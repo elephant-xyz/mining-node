@@ -26,7 +26,7 @@ agent() {
   plutil -insert Label -string "$name" "$plist"
   plutil -insert ProgramArguments -array "$plist"
   for argument in "$@"; do
-    plutil -insert ProgramArguments -append -string "$argument" "$plist"
+    plutil -insert ProgramArguments -string "$argument" -append "$plist"
   done
   plutil -insert WorkingDirectory -string "$root" "$plist"
   plutil -insert EnvironmentVariables -dictionary "$plist"
