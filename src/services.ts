@@ -10,6 +10,7 @@ import { requestGate, sitePacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 
 type Progress = {
+  blockedUntil?: number;
   gaps: number;
   cursor?: string;
   recent?: Window;
@@ -94,6 +95,14 @@ export function services(
         { ingressPrivate: true },
         async (ctx: r.ObjectContext, c: County): Promise<void> => {
           try {
+            const progress = (await ctx.get<Progress>("progress")) ?? {
+              gaps: 0,
+              unverified: 0,
+            };
+            let year: string | undefined;
+            const now = await ctx.date.now();
+            if (progress.blockedUntil && progress.blockedUntil > now) return;
+            delete progress.blockedUntil;
             if (
               !(await ctx.run("check-owner", () =>
                 verify(c).then(
@@ -104,12 +113,6 @@ export function services(
             )
               return;
             const queue = ctx.objectClient(ledger, ctx.key);
-            const progress = (await ctx.get<Progress>("progress")) ?? {
-              gaps: 0,
-              unverified: 0,
-            };
-            let year: string | undefined;
-            const now = await ctx.date.now();
             const gaps = (await ctx.get<Gap[]>("gaps")) ?? [];
             const pass = "history:" + c.backfill?.pass;
             progress.cursor =
@@ -125,6 +128,8 @@ export function services(
                 .serviceClient(worker)
                 .fetch({ c, row: item.row });
               await queue.finish({ lane, result, retryMs: c.retryMs });
+              if (result === "blocked")
+                progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
               if (result === "stored") progress.lastCommit = now;
               return true;
             }
@@ -134,6 +139,10 @@ export function services(
               const result = await ctx
                 .workflowClient(discovery, id)
                 .run({ c, slice, lane });
+              if (result.blocked) {
+                progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
+                return;
+              }
               if (result.gaps.length) {
                 gaps.push({
                   slice,
@@ -153,6 +162,7 @@ export function services(
               const range = progress.recent;
               if (!c.recent || !range) return false;
               await search("recent", { date: range.to });
+              if (progress.blockedUntil) return true;
               if (range.to === range.from) {
                 progress.lastRecent = progress.recentThrough ?? range.to;
                 delete progress.recentThrough;
@@ -200,6 +210,7 @@ export function services(
                 progress.cursor = day(backfill.through, -1);
               } else {
                 await search("history", { date });
+                if (progress.blockedUntil) return true;
                 progress.cursor = day(date, -1);
               }
               ctx.set(pass, progress.cursor);

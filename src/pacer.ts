@@ -24,7 +24,6 @@ export function permit(
   }
   for (const [key, expires] of Object.entries(state.leases))
     if (expires <= now) delete state.leases[key];
-  if (state.leases[id]) return { state, id };
   if (state.next > now) return { state, wait: state.next - now };
   if (state.count >= p.dailyCap)
     return { state, wait: (day + 1) * 86400000 - now };
@@ -32,7 +31,10 @@ export function permit(
   if (leases.length >= p.concurrency)
     return { state, wait: Math.min(...leases) - now };
   state.count++;
-  state.next = now + p.minGapMs;
+  state.next = Math.max(
+    now + p.minGapMs,
+    state.count >= p.dailyCap ? (day + 1) * 86400000 : 0,
+  );
   state.leases[id] = now + 300_000;
   return { state, id };
 }

@@ -114,6 +114,23 @@ export const ledger = r.object({
         ctx.set("counts", counts);
       },
     ),
+    retry: async (ctx: r.ObjectContext, requestIdentifier: string) => {
+      const id = "row:" + requestIdentifier;
+      const item = await ctx.get<Pending | "stored">(id);
+      if (
+        !item ||
+        item === "stored" ||
+        item.reason !== "transient" ||
+        item.due !== undefined
+      )
+        return false;
+      const counts = (await ctx.get<Counts>("counts"))!;
+      counts.review--;
+      ctx.set(id, { row: item.row, attempt: 0 });
+      await append(ctx, "recovery", id, counts);
+      ctx.set("counts", counts);
+      return true;
+    },
     status: r.handlers.object.shared(
       async (ctx: r.ObjectSharedContext) =>
         (await ctx.get<Counts>("counts")) ?? empty(),

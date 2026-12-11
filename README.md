@@ -14,7 +14,7 @@ storage:
 counties: {}
 ```
 
-For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start. Back up `restate-data` with the server stopped.
+For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
 
 On macOS use the following first-install sequence from a reviewed checkout. Place the checksum-verified arm64 server in `$HOME/.local/share/elephant-miner/bin/restate-server` first.
 
@@ -47,34 +47,36 @@ counties:
     packagePath: /absolute/path/to/duval.zip
     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
     requiresDisclaimer: true
-    params: {disclaimerApproved: false}
+    params: { disclaimerApproved: false }
     docTypes: [MTG]
-    recent: {timeZone: America/New_York, runAt: "02:00", lookbackDays: 30}
+    recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 30 }
     backfill:
       pass: initial
       startFrom: "2025-12-31"
       through: "2019-01-01"
-    pacing: {minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0}
+    pacing:
+      { minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0 }
 ```
 
 - Obtain county access approval and the operator's explicit consent to any disclaimer before enabling. Never buy documents, automate a human challenge or rotate exits. Verify fixed routing at the network level. The node compares the public address reported by api64.ipify.org with the pin before each portal request. This check cannot enforce the route followed by a particular host or browser.
 - Only use reviewed ZIPs from [county-scripts](https://github.com/elephant-xyz/county-scripts). Each contains one trusted ESM file named `handler.js` with `open`, `list` and `fetch`. It has the process's permissions. The host supplies HTTP, Cheerio, session state, restricted browser navigation and downloads, and document staging. The browser needs `browserPath` and a dedicated `profileDir`. It runs one page with scripted site content and subresources disabled. Cookie sessions rebuild on process restart. Keep secrets out of YAML and handler parameters because Restate journals inputs.
 - For S3, replace storage with `{provider: s3, bucket: elephant-mortgage-documents-904370092316, region: us-east-2}` after verifying the AWS account, permissions and credential renewal. Credentials come from the AWS SDK provider chain. Use a distinct Restate data directory for a different archive. Identity and storage changes need a restart.
 - Stop and drain the old miner and disable its scheduled restart before enabling a county. Every node must have a unique identity and share the same authoritative archive. A conditional write creates `progress/owners/<county>.json` on first assignment. For transfer, pause and drain the old owner, then replace that file conditionally with the new compact JSON object containing `nodeId` and a higher `generation`. Verify the new file before enabling the new owner. Independent local filesystems and legacy miners cannot coordinate through this mechanism.
-- The fleet reloads configuration every five seconds. Set `enabled: false` to stop admissions. Use the same site, exit and pacing settings across counties sharing a portal. Each request has a five-minute permit. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers a 15-minute cooldown. Limits reset at UTC midnight.
+- The fleet reloads configuration every five seconds. Set `enabled: false` to stop admissions. Use the same site, exit and pacing settings across counties sharing a portal. Each request has a five-minute permit. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers a 15-minute cooldown. Exhausting the daily quota pauses the site until UTC midnight. If an exit check fails, the county holds its current date until `blockedUntil` and tries again after `retryMs`.
 - Recent work runs by local time and covers days missed during outages. Historical dates are inclusive, newest first. Supply `backfill.importIndex: indexes/duval/job-name/` for a saved JSONL job instead of a portal backfill. Keep the date range and use a new `pass` for a deliberate rerun. A pass has its own cursor. Existing queued work survives changes. Configure the approved document codes. Indexes without codes must already be scoped to the approved types.
 
 ## Recovery and inspection
 
 Use [Restate UI](http://127.0.0.1:19070/) or POST to these loopback ingress paths.
 
-| Path | Information |
-| --- | --- |
-| `/HarvestFleet/mac-studio/status` | Last reconcile, version, assignment and site pauses |
-| `/HarvestCounty/duval/status` and `/HarvestCounty/duval/gaps` | Recent and backfill progress, incomplete searches and next repair times |
-| `/DocumentLedger/duval/status` | Stored, delayed, review and ready counts |
-| `/DocumentLedger/duval/lookup` | Pass the JSON string request identifier as the body |
-| `/SitePacer/duval-acclaim/status` | Leases, challenge, spacing and daily use |
+| Path                                                          | Information                                                                                                                        |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/mac-studio/status`                             | Last reconcile, version, assignment and site pauses                                                                                |
+| `/HarvestCounty/duval/status` and `/HarvestCounty/duval/gaps` | Recent and backfill progress, incomplete searches and next repair times                                                            |
+| `/DocumentLedger/duval/status`                                | Stored, delayed, review and ready counts                                                                                           |
+| `/DocumentLedger/duval/lookup`                                | Pass the JSON string request identifier as the body                                                                                |
+| `/DocumentLedger/duval/retry`                                 | After fixing a failure, POST the JSON string request identifier to requeue one document in review. Returns false for other states. |
+| `/SitePacer/duval-acclaim/status`                             | Leases, challenge, spacing and daily use                                                                                           |
 
 A search is one calendar day. Truncated days, malformed rows and count mismatches leave a durable gap. Known rows proceed while the search retries. Review persistent gaps with the county operator. A missing PDF retries daily. A transient failure backs off from one minute up to an hour, then enters review on the eighth attempt. Check unresolved records before declaring coverage complete. A stored receipt is the commit marker. A replay checks its files and hashes before downloading. PDF checks cover boundaries and hashes, not page-level semantics.
 
@@ -84,4 +86,4 @@ A search is one calendar day. Truncated days, malformed rows and count mismatche
 
 ## Verification
 
-Run `npm run check`, `npm run lint`, `npm run format:check` and `npm test`. Set `RESTATE_SERVER` to the absolute server binary and `CHROME_PATH` to a Chrome executable to include both integration suites. The tests use temporary storage, synthetic responses, local HTTP servers and mocked AWS and GitHub calls. No live county or production storage is required.
+Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary and `CHROME_PATH` to a Chrome executable to include both integration suites. The tests use temporary storage, synthetic responses, local HTTP servers and mocked AWS and GitHub calls. No live county or production storage is required.

@@ -54,14 +54,43 @@ export async function start({
     if (!deployments.ok) throw Error("Restate admin unavailable");
     const existing = (await deployments.json()).deployments as {
       uri: string;
+      id: string;
     }[];
-    if (!existing.some((d) => d.uri === uri)) {
-      const res = await fetch(admin + "/deployments", {
-        method: "POST",
+    const deployment = existing.find((d) => d.uri === uri);
+    const path =
+      admin + "/deployments" + (deployment ? "/" + deployment.id : "");
+    const register = (dry_run = false) =>
+      fetch(path, {
+        method: deployment ? "PATCH" : "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ uri }),
+        body: JSON.stringify(
+          deployment ? { uri, overwrite: true, dry_run } : { uri },
+        ),
         signal: AbortSignal.timeout(30000),
       });
+    async function handlers(response: Response) {
+      if (!response.ok)
+        throw Error("Cannot read deployment handlers " + response.status);
+      type Service = { name: string; handlers: { name: string }[] };
+      const { services }: { services: Service[] } = await response.json();
+      return new Set(
+        services.flatMap((s) => s.handlers.map((h) => s.name + "/" + h.name)),
+      );
+    }
+    async function needsUpdate() {
+      const registered = await handlers(
+        await fetch(path, { signal: AbortSignal.timeout(10000) }),
+      );
+      const local = await handlers(await register(true));
+      // A rollback may temporarily leave extra handlers in the registry.
+      // Never remove them while durable calls could still reference them.
+      if ([...local].every((name) => registered.has(name))) return false;
+      if ([...registered].some((name) => !local.has(name)))
+        throw Error("Handler removal requires a coordinated migration");
+      return true;
+    }
+    if (!deployment || (await needsUpdate())) {
+      const res = await register();
       if (!res.ok)
         throw Error(
           "Registration failed " +

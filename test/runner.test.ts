@@ -493,3 +493,23 @@ test(
     assert.equal((await runner.fetch(source, row, gate)).kind, "ok");
   },
 );
+
+import puppeteer from "puppeteer-core";
+test(
+  "a disconnected Chrome is replaced on retry with an unchanged county profile",
+  offlineChrome,
+  async (t) => {
+    const launches = t.mock.method(puppeteer, "launch");
+    const url = await portal(t, (req, res) => {
+      if (req.url === "/") return res.end("landing");
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.4\n%%EOF");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    assert.equal((await runner.fetch(source, row, gate)).kind, "ok");
+    const first = await launches.mock.calls[0].result;
+    await first!.close();
+    assert.equal((await runner.fetch(source, row, gate)).kind, "ok");
+    assert.equal(launches.mock.callCount(), 2);
+  },
+);

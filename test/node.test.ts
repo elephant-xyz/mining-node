@@ -87,7 +87,9 @@ test("site limits survive reports and retries across counties", () => {
   report(state, "a", 429, 100);
   assert.equal(permit(state, p, 2100, "b").wait, 898000);
   assert.equal(permit(state, p, 901000, "b").id, "b");
-  assert.ok(permit(state, p, 905000, "c").wait);
+  assert.equal(state.next, 86400000);
+  assert.equal(permit(state, p, 905000, "c").wait, 86400000 - 905000);
+  assert.equal(permit(state, p, 86400000, "c").id, "c");
 });
 test("a challenged site remains stopped until an operator advances the clearance generation", () => {
   const p = { minGapMs: 100, dailyCap: 100, concurrency: 1, clearChallenge: 2 };
@@ -131,4 +133,48 @@ test("a failed ownership or exit check does not consume the portal quota", async
     "https://api64.ipify.org",
     "https://api64.ipify.org",
   ]);
+});
+
+import { ledger } from "../src/ledger.ts";
+import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
+test("only a document in review can be manually retried and it re-enters recovery once", async () => {
+  const rows = new Map<string, unknown>();
+  const ctx = {
+    get: async (k: string) => structuredClone(rows.get(k) ?? null),
+    set: (k: string, v: unknown) => rows.set(k, structuredClone(v)),
+    clear: (k: string) => rows.delete(k),
+  } as unknown as ObjectContext;
+  const { object } = ledger as unknown as {
+    object: VirtualObject<typeof ledger>;
+  };
+  const id = "demo-or:1";
+  assert.equal(await object.retry(ctx, id), false);
+  const row = {
+    requestIdentifier: id,
+    county: "demo",
+    state: "FL",
+    recordDate: "2026-11-02",
+    instrumentNumber: "1",
+  };
+  await object.enqueue(ctx, { lane: "history", rows: [row] });
+  assert.equal(await object.retry(ctx, id), false);
+  rows.set("row:" + id, { row, attempt: 7 });
+  await object.finish(ctx, {
+    lane: "history",
+    result: "transient",
+    retryMs: 1000,
+  });
+  assert.equal((await object.status(ctx)).review, 1);
+  assert.equal(await object.retry(ctx, id), true);
+  assert.equal(await object.retry(ctx, id), false);
+  assert.deepEqual(await object.next(ctx, "recovery"), { row, attempt: 0 });
+  assert.equal((await object.status(ctx)).review, 0);
+  await object.finish(ctx, {
+    lane: "recovery",
+    result: "stored",
+    retryMs: 1000,
+  });
+  assert.equal(await object.retry(ctx, id), false);
+  assert.equal((await object.status(ctx)).recovery, 0);
+  assert.equal((await object.status(ctx)).stored, 1);
 });

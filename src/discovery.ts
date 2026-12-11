@@ -18,7 +18,7 @@ const identity = z.looseObject({
 export function discover(
   archive: Archive,
   runner: ReturnType<typeof createRunner>,
-  gate: (c: County) => Gate,
+  gate: (c: County) => Gate & { blocked: boolean },
   verify: (c: County) => Promise<void>,
 ) {
   return r.workflow({
@@ -35,12 +35,14 @@ export function discover(
           index ?? `indexes/${c.county}/${ctx.key}/${compact}-${compact}.jsonl`;
         const metadata = await ctx.run("list", async () => {
           if (index) return { count: null, gaps: [] as string[] };
+          const access = gate(c);
           try {
             const result = await runner.list(
               c,
               { from: date, to: date },
-              gate(c),
+              access,
             );
+            if (access.blocked) return "blocked";
             const gaps = [...(result.gaps ?? [])];
             if (result.truncated) gaps.push("truncated");
             const data = Buffer.from(
@@ -50,9 +52,11 @@ export function discover(
             await archive.put(key, data);
             return { count: result.portalTotal, gaps };
           } catch {
-            return null;
+            return access.blocked ? "blocked" : null;
           }
         });
+        if (metadata === "blocked")
+          return { key, gaps: [], verified: false, blocked: true };
         if (!metadata)
           return { key, gaps: ["listing failed"], verified: false };
         const queue = ctx.objectClient(ledger, c.county);

@@ -110,6 +110,7 @@ export async function openBrowser(executablePath: string, userDataDir: string) {
           expected = undefined;
         }
       },
+      connected: () => browser.connected,
       close: () => browser.close(),
     };
   } catch (error) {

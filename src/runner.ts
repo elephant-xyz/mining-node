@@ -131,6 +131,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (!source.browserPath || !source.profileDir)
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
+      if (state.browser && !state.browser.connected()) delete state.browser;
       const instance = (state.browser ??= await openBrowser(
         source.browserPath,
         source.profileDir,
