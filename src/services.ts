@@ -1,5 +1,4 @@
-import { join } from "node:path";
-import { readFile } from "node:fs/promises";
+import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
@@ -184,8 +183,8 @@ export function services(
                   for await (const key of archive.list(prefix)) {
                     if (
                       key.endsWith(".jsonl") &&
-                      (!last || key > last) &&
-                      (!next || key < next)
+                      (!last || key < last) &&
+                      (!next || key > next)
                     )
                       next = key;
                   }
@@ -282,14 +281,7 @@ export function services(
             const version = stage.version;
             const allowed = await ctx.run(
               "check-rejected",
-              async () =>
-                await readFile(
-                  join(cfg.platform!.directory, "rejected"),
-                  "utf8",
-                ).then(
-                  (s) => s.trim() !== version,
-                  (e) => e.code === "ENOENT",
-                ),
+              async () => (await rejected(cfg.platform!.directory)) !== version,
             );
             if (allowed) {
               const busy = (await ctx.stateKeys()).some((key) =>

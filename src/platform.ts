@@ -22,9 +22,9 @@ const manifest = z.strictObject({
     .regex(/^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
-async function rejected(directory: string) {
+export async function rejected(directory: string) {
   try {
-    return await readFile(join(directory, "rejected"), "utf8");
+    return (await readFile(join(directory, "rejected"), "utf8")).trim();
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
@@ -46,11 +46,7 @@ export async function stagePlatform(
     .split(".")
     .map((v, i) => Number(v) - parts[i])
     .find((n) => n !== 0);
-  if (
-    !delta ||
-    delta < 0 ||
-    (await rejected(cfg.directory))?.trim() === version
-  )
+  if (!delta || delta < 0 || (await rejected(cfg.directory)) === version)
     return null;
   const bytes = await asset("mining-node.zip", 8 * 1024 * 1024);
   if (createHash("sha256").update(bytes).digest("hex") !== release.sha256)

@@ -27,14 +27,13 @@ Construct a UTF-8 JSON payload like this, using the lowercase SHA-256 of the com
   "repository": "team/handlers",
   "sequence": 42,
   "handlerApi": 1,
-  "platformVersion": "0.2.0",
   "handlers": {
     "duval": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 }
 ```
 
-Use the exact repository spelling and a strictly increasing positive integer sequence. Keep all previously active counties in the snapshot. Only handler API 1 is supported. The optional `platformVersion` is an advisory three-part numeric version. The updater never downloads or replaces the running platform.
+Use the exact repository spelling and a strictly increasing positive integer sequence. Keep all previously active counties in the snapshot. Only handler API 1 is supported.
 
 Sign the exact payload bytes with Ed25519. Serialize this envelope as `mining-node.json` (maximum 1 MiB). The example uses Node's `crypto.sign` with an offline private key and a payload object.
 
@@ -54,7 +53,7 @@ Fleet checks send an internal `NodeUpdater.reconcile` call. Restate throttles at
 
 The updater stages verified ZIPs by digest and atomically renames the signed snapshot to `active.json` last. Resolve once at each county batch boundary and retain the chosen path and digest throughout that batch. The runner checks the digest again. A missing snapshot or unlisted county uses the configured fallback. Invalid local metadata fails closed. An identical release can repair missing or damaged ZIPs. Retain old ZIPs for pending work and replays. There is no automatic cleanup or runtime health rollback.
 
-Read the shared `NodeUpdater/<nodeId>/status` handler for the last attempt time (`checkedAt`, Unix milliseconds), `result` (`active` or `failed`) and the last successful sequence, payload SHA-256 (`id`) and optional platform version. Before the first attempt it returns null. Both the signed local snapshot and Restate state guard against older releases and conflicting payloads at the same sequence. Protect both stores. A fresh node without either record cannot detect replay of an older valid release. To restore previous code, publish its ZIP in a new signed snapshot with a higher sequence.
+Read the shared `NodeUpdater/<nodeId>/status` handler for the last attempt time (`checkedAt`, Unix milliseconds), `result` (`active` or `failed`) and the last successful sequence and payload SHA-256 (`id`). Before the first attempt it returns null. Both the signed local snapshot and Restate state guard against older releases and conflicting payloads at the same sequence. Protect both stores. A fresh node without either record cannot detect replay of an older valid release. To restore previous code, publish its ZIP in a new signed snapshot with a higher sequence.
 
 ## Application updates
 
@@ -64,4 +63,4 @@ Publish a protected `vX.Y.Z` tag matching the npm version from a reviewed commit
 
 Restate polls the application feed every 15 minutes when running under the supervisor. It checks the repository, signature, version, compatibility and ZIP digest, then installs production dependencies using the lockfile with install scripts disabled. A candidate needs access to the npm registry or a populated npm cache. When all admitted county batches have finished the supervisor starts the candidate. A successful fleet reconcile within 60 seconds commits it. A startup failure restores the previous release and records the rejected version. Publish a higher patch version to retry. This check covers startup only. Keep the previous release and Restate data for recovery. Replace the supervisor and Restate server during controlled maintenance.
 
-Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure. The optional advisory version on the county feed has no authority over the application.
+Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure.

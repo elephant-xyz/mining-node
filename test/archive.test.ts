@@ -365,3 +365,18 @@ test("rejects sparse page arrays and non-byte file payloads from handlers", asyn
   await assert.rejects(archive.save(row, [malformed], url, 1), /bytes/i);
   assert.deepEqual(await collect(archive.list("")), []);
 });
+
+test("a changed watermark can replace an interrupted PDF before the receipt commits", async (t) => {
+  const archive = await local(t);
+  const key = prefix + pdf.name;
+  const older = Buffer.from("%PDF-1.7\nolder watermark\n%%EOF\n");
+  await archive.put(key, older);
+  await archive.save(row, [pdf], url, 1);
+  assert.deepEqual(await archive.get(key), pdf.bytes);
+  assert.equal(await archive.has(row), true);
+  await assert.rejects(
+    archive.save(row, [{ ...pdf, bytes: older }], url, 2),
+    /conflict/i,
+  );
+  assert.equal(await archive.has(row), true);
+});

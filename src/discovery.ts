@@ -32,16 +32,7 @@ export function discover(
         const { date, index } = slice;
         const compact = date.replaceAll("-", "");
         const key =
-          index ??
-          "indexes/" +
-            c.county +
-            "/" +
-            ctx.key +
-            "/" +
-            compact +
-            "-" +
-            compact +
-            ".jsonl";
+          index ?? `indexes/${c.county}/${ctx.key}/${compact}-${compact}.jsonl`;
         const metadata = await ctx.run("list", async () => {
           if (index) return { count: null, gaps: [] as string[] };
           try {
@@ -66,16 +57,18 @@ export function discover(
           return { key, gaps: ["listing failed"], verified: false };
         const queue = ctx.objectClient(ledger, c.county);
         const gaps = metadata.gaps;
+        // This cache is local to one execution. On replay the first unjournaled
+        // batch reloads the immutable snapshot and resumes at its own offset.
+        let snapshot: string[] | undefined;
         let count = 0;
         for (let offset = 0; ; offset += 100) {
           const batch = await ctx.run("read-index", async () => {
-            const body = await archive.get(key);
-            if (!body) return null;
-            const lines = body
-              .toString()
+            snapshot ??= (await archive.get(key))
+              ?.toString()
               .split("\n")
-              .filter(Boolean)
-              .slice(offset, offset + 100);
+              .filter(Boolean);
+            if (!snapshot) return null;
+            const lines = snapshot.slice(offset, offset + 100);
             const rows: Row[] = [];
             let invalid = 0;
             for (const raw of lines) {

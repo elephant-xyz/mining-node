@@ -164,7 +164,7 @@ function pacing(events: string[]): Gate {
   };
 }
 
-test("paces open and listing with the current gate and reuses cookies across redirects", async (t) => {
+test("exposes redirects to the handler and retains cookies for its next paced request", async (t) => {
   const requests: string[] = [];
   const url = await portal(t, (req, res) => {
     let payload = "";
@@ -190,7 +190,10 @@ test("paces open and listing with the current gate and reuses cookies across red
   const { runner, source } = await fixture(
     t,
     `
-    export async function open({tools,params}){await tools.http.request({url:params.url,method:"POST",headers:{"x-input":"x"},body:"query"})}
+    export async function open({tools,params}){
+      const reply=await tools.http.request({url:params.url,method:"POST",headers:{"x-input":"x"},body:"query"})
+      if(reply.status!==303 || reply.headers.location!=="/landing")throw Error("handler lost redirect");
+    }
     export async function list({tools,params}){
       const r=await tools.http.request({url:params.url+"list"});
       return {rows:[],portalTotal:Number(tools.cheerio.load(r.body)("b").text()),truncated:r.status!==200 || !r.headers.date};
@@ -204,20 +207,12 @@ test("paces open and listing with the current gate and reuses cookies across red
     portalTotal: 42,
     truncated: false,
   });
-  assert.deepEqual(events, [
-    "acquire",
-    "permit 303",
-    "acquire",
-    "permit 200",
-    "acquire",
-    "permit 200",
-  ]);
+  assert.deepEqual(events, ["acquire", "permit 303", "acquire", "permit 200"]);
   const next: string[] = [];
   await runner.list(source, dates, pacing(next));
   assert.deepEqual(next, ["acquire", "permit 200"]);
   assert.deepEqual(requests, [
     "POST:/::x:query",
-    "GET:/landing:one=1; two=2:x:",
     "GET:/list:one=1; two=2::",
     "GET:/list:one=1; two=2::",
   ]);
@@ -229,7 +224,7 @@ const requestListing = `
     await tools.http.request(params);
     return {rows:[],truncated:false,portalTotal:null};
   }`;
-test("rejects undeclared destinations, including redirect hops, before requesting a permit", async (t) => {
+test("rejects undeclared destinations and leaves redirects unfollowed", async (t) => {
   let hits = 0;
   const other = await portal(t, (_, res) => {
     hits++;
@@ -242,12 +237,17 @@ test("rejects undeclared destinations, including redirect hops, before requestin
   const { runner, source } = await fixture(t, requestListing);
   source.hosts = [allowed.host];
   const events: string[] = [];
-  for (const url of [other.href, allowed.href, "data:text/plain,hello"]) {
+  for (const url of [other.href, "data:text/plain,hello"]) {
     await assert.rejects(
       runner.list({ ...source, params: { url } }, dates, pacing(events)),
       /destination/i,
     );
   }
+  await runner.list(
+    { ...source, params: { url: allowed.href } },
+    dates,
+    pacing(events),
+  );
   assert.equal(hits, 0);
   assert.deepEqual(events, ["acquire", "permit 302"]);
 });
@@ -455,3 +455,41 @@ test("overlapping requests cannot overwrite the same county's active search", as
     [[dates.from], [dates.to]],
   );
 });
+
+test(
+  "a changed handler can reopen the same Chrome profile without a process restart",
+  offlineChrome,
+  async (t) => {
+    const url = await portal(t, (req, res) => {
+      if (req.url === "/") return res.end("landing");
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.4\n%%EOF");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    const next = await fixture(t, browserHandler + "\n// Replacement package");
+    assert.equal((await runner.fetch(source, row, gate)).kind, "ok");
+    const replacement = {
+      ...source,
+      sha256: next.source.sha256,
+      packagePath: next.source.packagePath,
+    };
+    assert.equal((await runner.fetch(replacement, row, gate)).kind, "ok");
+  },
+);
+
+test(
+  "a failed Chrome launch can recover on the next attempt",
+  offlineChrome,
+  async (t) => {
+    const url = await portal(t, (req, res) => {
+      if (req.url === "/") return res.end("landing");
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.4\n%%EOF");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    await writeFile(source.profileDir!, "Temporary obstruction");
+    await assert.rejects(runner.fetch(source, row, gate));
+    await rm(source.profileDir!);
+    assert.equal((await runner.fetch(source, row, gate)).kind, "ok");
+  },
+);

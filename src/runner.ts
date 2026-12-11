@@ -46,10 +46,9 @@ type RequestSpec = {
   body?: string;
 };
 type State = {
-  tail: Promise<void>;
   session: Record<string, unknown>;
   jar: CookieJar;
-  browser?: ReturnType<typeof openBrowser>;
+  browser?: Awaited<ReturnType<typeof openBrowser>>;
 };
 
 async function paced(gate: Gate, send: () => Promise<Reply>) {
@@ -93,8 +92,8 @@ function checkDestination(source: Source, url: URL) {
 }
 function makeTools(source: Source, state: State, gate: Gate) {
   async function request(spec: RequestSpec) {
-    let url = new URL(spec.url);
-    let { method = "GET", body } = spec;
+    const url = new URL(spec.url);
+    const { method = "GET", body } = spec;
     const headers = new Headers(spec.headers);
     if (
       !["GET", "POST"].includes(method) ||
@@ -105,48 +104,37 @@ function makeTools(source: Source, state: State, gate: Gate) {
       )
     )
       throw new Error("Unsupported request method or headers");
-    for (let hop = 0; hop <= 10; hop++) {
-      checkDestination(source, url);
-      const cookie = await state.jar.getCookieString(url.href);
-      if (cookie) headers.set("cookie", cookie);
-      else headers.delete("cookie");
-      const result = await paced(gate, async () => {
-        const r = await fetch(url, {
-          method,
-          headers,
-          body,
-          redirect: "manual",
-          signal: AbortSignal.timeout(60000),
-        });
-        for (const c of r.headers.getSetCookie())
-          await state.jar.setCookie(c, url.href, { ignoreError: true });
-        return {
-          status: r.status,
-          headers: Object.fromEntries(r.headers),
-          body: Buffer.from(await r.arrayBuffer()),
-        };
+
+    checkDestination(source, url);
+    const cookie = await state.jar.getCookieString(url.href);
+    if (cookie) headers.set("cookie", cookie);
+
+    return paced(gate, async () => {
+      const r = await fetch(url, {
+        method,
+        headers,
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(60000),
       });
-      if (!redirects.has(result.status) || !result.headers.location)
-        return result;
-      url = new URL(result.headers.location, url);
-      if (
-        result.status === 303 ||
-        (method === "POST" && [301, 302].includes(result.status))
-      ) {
-        method = "GET";
-        body = undefined;
-        headers.delete("content-type");
-      }
-    }
-    throw new Error("Too many redirects");
+      for (const c of r.headers.getSetCookie())
+        await state.jar.setCookie(c, url.href, { ignoreError: true });
+      return {
+        status: r.status,
+        headers: Object.fromEntries(r.headers),
+        body: Buffer.from(await r.arrayBuffer()),
+      };
+    });
   }
   const browser = {
     async step<T>(name: string, action: (page: PageTools) => Promise<T>) {
       if (!source.browserPath || !source.profileDir)
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
-      state.browser ??= openBrowser(source.browserPath, source.profileDir);
-      const instance = await state.browser;
+      const instance = (state.browser ??= await openBrowser(
+        source.browserPath,
+        source.profileDir,
+      ));
       return instance.step(async (url, send) => {
         checkDestination(source, url);
         const result = await paced(gate, send);
@@ -190,17 +178,10 @@ async function loadHandler(source: Source): Promise<Handler> {
   );
 }
 
-async function dispose(state: State) {
-  await state.tail;
-  const browser = await state.browser?.catch(() => undefined);
-  await browser?.close();
-}
-
 export function createRunner() {
-  const sessions = new Map<
-    string,
-    Promise<{ handler: Handler; state: State }>
-  >();
+  type Session = { key: string; handler: Handler; state: State };
+  type Slot = { tail: Promise<void>; session?: Session };
+  const sessions = new Map<string, Slot>();
   async function start(source: Source, gate: Gate) {
     if (
       "requiresDisclaimer" in source &&
@@ -210,7 +191,6 @@ export function createRunner() {
       throw new Error("Disclaimer approval required");
     const handler = await loadHandler(source);
     const state: State = {
-      tail: Promise.resolve(),
       session: {},
       jar: new CookieJar(),
     };
@@ -220,7 +200,7 @@ export function createRunner() {
         tools: makeTools(source, state, gate),
       });
     } catch (error) {
-      await dispose(state);
+      await state.browser?.close();
       throw error;
     }
     return { handler, state };
@@ -230,24 +210,28 @@ export function createRunner() {
     gate: Gate,
     task: (handler: Handler, context: Context) => Promise<T>,
   ) {
+    // A county owns one cookie jar and browser profile. Serialize version changes
+    // with requests so a replacement cannot launch while the old profile is locked.
+    const slot: Slot = sessions.get(source.county) ?? {
+      tail: Promise.resolve(),
+    };
+    sessions.set(source.county, slot);
     const key = JSON.stringify(source);
-    let pending = sessions.get(key);
-    if (!pending) {
-      pending = start(source, gate);
-      sessions.set(key, pending);
-      pending.catch(() => {
-        if (sessions.get(key) === pending) sessions.delete(key);
-      });
-    }
-    const { handler, state } = await pending;
-    // Portal searches can modify server-side state associated with the session cookie.
-    const work = state.tail.then(() =>
-      task(handler, {
+    const work = slot.tail.then(async () => {
+      if (slot.session?.key !== key) {
+        if (slot.session) {
+          await slot.session.state.browser?.close();
+          delete slot.session;
+        }
+        slot.session = { key, ...(await start(source, gate)) };
+      }
+      const { handler, state } = slot.session;
+      return task(handler, {
         params: source.params,
         tools: makeTools(source, state, gate),
-      }),
-    );
-    state.tail = work.then(
+      });
+    });
+    slot.tail = work.then(
       () => {},
       () => {},
     );
@@ -300,12 +284,10 @@ export function createRunner() {
       const pending = [...sessions.values()];
       sessions.clear();
       await Promise.all(
-        pending.map((p) =>
-          p.then(
-            ({ state }) => dispose(state),
-            () => {},
-          ),
-        ),
+        pending.map(async (slot) => {
+          await slot.tail;
+          await slot.session?.state.browser?.close();
+        }),
       );
     },
   };

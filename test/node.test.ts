@@ -104,3 +104,31 @@ test("a challenged site remains stopped until an operator advances the clearance
     "y",
   );
 });
+
+import { requestGate } from "../src/pacer.ts";
+import type { County } from "../src/config.ts";
+test("a failed ownership or exit check does not consume the portal quota", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return url.startsWith("https:")
+      ? new Response("192.0.2.2")
+      : Response.json({ id: "lease" });
+  });
+  const cfg = { county: "demo", site: "demo", exitIp: "192.0.2.1" } as County;
+  const gate = requestGate("http://localhost", cfg, async () => {});
+  await assert.rejects(gate.acquire(), /Exit IP/);
+  assert.ok(gate.blocked);
+  const unassigned = requestGate(
+    "http://localhost",
+    { ...cfg, exitIp: "192.0.2.2" },
+    async () => {
+      throw Error("owner changed");
+    },
+  );
+  await assert.rejects(unassigned.acquire(), /owner changed/);
+  assert.deepEqual(calls, [
+    "https://api64.ipify.org",
+    "https://api64.ipify.org",
+  ]);
+});

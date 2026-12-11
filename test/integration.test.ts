@@ -188,7 +188,12 @@ test(
         }),
       )
       .join("\n");
-    await writeFile(join(imported, "legacy.jsonl"), rows);
+    await writeFile(join(imported, "20261101-20261101.jsonl"), rows);
+    await writeFile(
+      join(imported, "20261031-20261031.jsonl"),
+      rows.replaceAll("2026-11-01", "2026-10-31").replaceAll("104", "107"),
+    );
+    cfg.counties.demo.backfill.through = "2026-10-31";
     Object.assign(cfg.counties.demo.backfill, {
       pass: "import",
       importIndex: "indexes/demo/legacy/",
@@ -208,18 +213,27 @@ test(
     );
     assert.equal(await receipt("104"), null);
     await writeFile(owner, assignment);
+    const firstImport = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => !!s.lastIndex,
+    );
+    assert.equal(
+      firstImport.lastIndex,
+      "indexes/demo/legacy/20261101-20261101.jsonl",
+    );
     await eventually(
       () => rpc("DocumentLedger/demo/status"),
-      (s) => s.stored === 4 && s.delayed === 1,
+      (s) => s.stored === 5 && s.delayed === 1,
     );
     assert.ok(await receipt("104"));
+    assert.ok(await receipt("107"));
     assert.equal(await receipt("105"), null);
     const pending = await rpc("DocumentLedger/demo/lookup", "demo-or:106");
     assert.equal(pending.reason, "missing");
     assert.ok(pending.due > Date.now() + 80000000);
     assert.equal(
       (await rpc("HarvestCounty/demo/status")).lastIndex,
-      "indexes/demo/legacy/legacy.jsonl",
+      "indexes/demo/legacy/20261031-20261031.jsonl",
     );
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));

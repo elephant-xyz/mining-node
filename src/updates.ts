@@ -30,11 +30,6 @@ const metadata = z.strictObject({
   repository: z.string(),
   sequence: z.int().positive(),
   handlerApi: z.literal(1),
-  platformVersion: z
-    .string()
-    .max(48)
-    .regex(/^\d+\.\d+\.\d+$/)
-    .optional(),
   handlers: z.record(
     z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
     z.string().regex(/^[0-9a-f]{64}$/),
@@ -166,15 +161,12 @@ async function install(cfg: Updates, previous: Status | null) {
   const pin = {
     sequence: next.sequence,
     id: next.id,
-    platformVersion: next.platformVersion,
   };
   await mkdir(cfg.directory, { recursive: true, mode: 0o700 });
   for (const [county, sha] of Object.entries(next.handlers)) {
     const path = join(cfg.directory, sha + ".zip");
-    if (active?.id === next.id) {
-      const cached = await readFile(path).catch(() => undefined);
-      if (cached && digest(cached) === sha) continue;
-    }
+    const cached = await readFile(path).catch(() => undefined);
+    if (cached && digest(cached) === sha) continue;
     const zip = await asset(county + ".zip", 8 * MiB);
     if (digest(zip) !== sha) throw Error("ZIP digest mismatch");
     const entries = new AdmZip(zip).getEntries();
@@ -199,7 +191,6 @@ type Status = {
   checkedAt: number;
   sequence?: number;
   id?: string;
-  platformVersion?: string;
   result: "active" | "failed";
 };
 import { stagePlatform } from "./platform.ts";

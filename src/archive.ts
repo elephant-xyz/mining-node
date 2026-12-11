@@ -345,10 +345,7 @@ export function createArchive(config: Config) {
       throw new Error("Document content conflict");
     return true;
   }
-  async function has(row: Row) {
-    return existing(row);
-  }
-  async function save(
+  async function commit(
     row: Row,
     parts: Part[],
     sourceUrl: string,
@@ -387,7 +384,14 @@ export function createArchive(config: Config) {
       storedAt: new Date().toISOString(),
     };
     if (await existing(row, receipt.sha256)) return;
-    for (const [i, file] of files.entries()) await put(file.key, buffers[i]);
+    for (const [i, file] of files.entries()) {
+      // Never replace a committed part. A portal may re-watermark a PDF
+      // when recovering an upload interrupted before the receipt.
+      if (await store.write(file.key, buffers[i], false)) continue;
+      if ((await get(file.key))?.equals(buffers[i])) continue;
+      if (await existing(row, receipt.sha256)) return;
+      await put(file.key, buffers[i], true);
+    }
     const created = await store.write(
       base + "index.json",
       Buffer.from(JSON.stringify(receipt, null, 2)),
@@ -396,5 +400,20 @@ export function createArchive(config: Config) {
     if (!created && !(await existing(row, receipt.sha256)))
       throw new Error("Missing receipt after concurrent write");
   }
-  return { get, put, list, has, save };
+  const writes = new Map<string, Promise<void>>();
+  async function save(...args: Parameters<typeof commit>) {
+    const key = prefix(args[0]);
+    const pending = writes.get(key);
+    const write = (pending ?? Promise.resolve()).then(
+      () => commit(...args),
+      () => commit(...args),
+    );
+    writes.set(key, write);
+    try {
+      await write;
+    } finally {
+      if (writes.get(key) === write) writes.delete(key);
+    }
+  }
+  return { get, put, list, has: existing, save };
 }

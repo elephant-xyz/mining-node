@@ -205,7 +205,7 @@ test("a ZIP digest mismatch cannot corrupt the package used by a running batch",
   const original = f.publish(1);
   await f.poll();
   const active = await f.active();
-  f.publish(2, original);
+  f.publish(2, zip("handler.js", "unexpected"));
   f.assets.set("duval.zip", Buffer.concat([original, Buffer.from("changed")]));
   await f.poll();
   assert.equal((await f.status())?.sequence, 1);
@@ -333,12 +333,15 @@ test("oversized release metadata is rejected even without a Content-Length", asy
   assert.equal(await f.active(), undefined);
 });
 
-test("status reports the signed platform version as advisory metadata", async (t) => {
+test("a new snapshot reuses a verified ZIP from the previous release", async (t) => {
   const f = await fixture(t);
-  f.publish(1, undefined, { platformVersion: "1.2.3" });
+  const bytes = f.publish(1);
   await f.poll();
-  assert.equal((await f.status())?.platformVersion, "1.2.3");
-  assert.ok(await f.active());
+  f.publish(2, bytes);
+  f.requests.length = 0;
+  await f.poll();
+  assert.equal((await f.status())?.sequence, 2);
+  assert.equal(f.requests.length, 2);
 });
 
 test("an unchanged release repairs a missing local package", async (t) => {
@@ -362,18 +365,23 @@ test("a partial release leaves all counties on the earlier snapshot until all as
     Buffer.from("export function open(){ return 3 }"),
   );
   const replacement = revised.toBuffer();
+  revised.updateFile(
+    "handler.js",
+    Buffer.from("export function open(){ return 4 }"),
+  );
+  const newCounty = revised.toBuffer();
   f.publish(2, replacement, {
-    handlers: { duval: digest(replacement), baker: digest(original) },
+    handlers: { duval: digest(replacement), baker: digest(newCounty) },
   });
   await f.poll();
   assert.deepEqual(await f.active(), old);
   assert.equal(await resolvePackage(f.cfg, "baker"), undefined);
-  f.assets.set("baker.zip", original);
+  f.assets.set("baker.zip", newCounty);
   await f.poll();
   assert.equal((await f.active())?.sha256, digest(replacement));
   assert.equal(
     (await resolvePackage(f.cfg, "baker"))?.sha256,
-    digest(original),
+    digest(newCounty),
   );
   assert.deepEqual(await readFile(old!.packagePath), original);
 });

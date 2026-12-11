@@ -111,27 +111,21 @@ export function requestGate(
     blocked: false,
     async acquire() {
       this.blocked = true;
+      const response = await fetch("https://api64.ipify.org", {
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok || (await response.text()).trim() !== c.exitIp)
+        throw Error("Exit IP mismatch");
       for (;;) {
+        await verify();
         const decision = await post<{ id?: string; wait?: number }>("acquire", {
           county: c.county,
         });
         if (decision.id) {
-          const id = decision.id;
-          try {
-            await verify();
-            const response = await fetch("https://api64.ipify.org", {
-              redirect: "error",
-              signal: AbortSignal.timeout(10000),
-            });
-            if (!response.ok || (await response.text()).trim() !== c.exitIp)
-              throw Error("Exit IP mismatch");
-            current = id;
-            this.blocked = false;
-            return id;
-          } catch (error) {
-            await this.release(id, 0);
-            throw error;
-          }
+          current = decision.id;
+          this.blocked = false;
+          return current;
         }
         if (!decision.wait || decision.wait > 15000) throw Error("Site paused");
         await wait(decision.wait);
