@@ -1,0 +1,457 @@
+import assert from "node:assert/strict";
+import { createServer, type RequestListener } from "node:http";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import AdmZip from "adm-zip";
+import { createRunner, type Gate, type Source } from "../src/runner.ts";
+
+const dates = { from: "2026-01-01", to: "2026-01-02" };
+const gate: Gate = {
+  async acquire() {
+    return "permit";
+  },
+  async release() {},
+  async challenge() {},
+};
+async function fixture(t: TestContext, code: string, extra = false) {
+  const dir = await mkdtemp(join(tmpdir(), "runner-"));
+  const runner = createRunner();
+  t.after(async () => {
+    try {
+      await runner.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const zip = new AdmZip();
+  zip.addFile("handler.js", Buffer.from(code));
+  if (extra) zip.addFile("extra.js", Buffer.from("unused"));
+  const bytes = zip.toBuffer();
+  const packagePath = join(dir, "county.zip");
+  await writeFile(packagePath, bytes);
+  const source: Source = {
+    county: "county",
+    site: "portal",
+    packagePath,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    hosts: [],
+    params: {},
+    docTypes: ["MTG"],
+  };
+  return { runner, source };
+}
+
+test("checks the ZIP pin before evaluating any handler code", async (t) => {
+  const { runner, source } = await fixture(t, 'throw new Error("evaluated")');
+  source.sha256 = "0".repeat(64);
+  await assert.rejects(runner.list(source, dates, gate), /sha256/i);
+});
+
+test("refuses a pinned ZIP containing anything beside handler.js", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    'throw new Error("evaluated")',
+    true,
+  );
+  await assert.rejects(runner.list(source, dates, gate), /only handler.js/);
+});
+
+test("opens once per scoped session and forwards the listing inputs and gaps", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+    export function open({tools,params}) { tools.session.count=params.initial }
+    export function list({tools,window,docTypes}){
+      return {rows:[],portalTotal:++tools.session.count,truncated:true,gaps:[window.from,window.to,...docTypes]}
+    }`,
+  );
+  source.params = { initial: 4 };
+  const list = (s: Source) => runner.list(s, dates, gate);
+  assert.deepEqual(await list(source), {
+    rows: [],
+    portalTotal: 5,
+    truncated: true,
+    gaps: [dates.from, dates.to, "MTG"],
+  });
+  assert.equal((await list({ ...source })).portalTotal, 6);
+  assert.equal((await list({ ...source, county: "other" })).portalTotal, 5);
+  assert.equal(
+    (await list({ ...source, params: { initial: 1 } })).portalTotal,
+    2,
+  );
+  await runner.close();
+  assert.equal((await list(source)).portalTotal, 5);
+});
+
+const row = {
+  state: "AZ",
+  county: "county",
+  recordDate: dates.from,
+  instrumentNumber: "1",
+  requestIdentifier: "id:1",
+};
+test("delivers only the current fetch's staged document and preserves explicit non-success outcomes", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+    export function open({tools}){tools.session.name="document.pdf"}
+    export async function fetch({tools,row}){
+      if (row.kind) return {kind:row.kind,reason:"unavailable"};
+      await tools.store.saveDocument(row,[{name:tools.session.name,bytes:Buffer.from("sample")}]);
+      return {sourceUrl:"https://example.invalid/",expectedParts:1};
+    }`,
+  );
+  assert.deepEqual(await runner.fetch(source, row, gate), {
+    kind: "ok",
+    sourceUrl: "https://example.invalid/",
+    expectedParts: 1,
+    parts: [{ name: "document.pdf", bytes: Buffer.from("sample") }],
+  });
+  for (const kind of ["missing", "transient"])
+    assert.deepEqual(await runner.fetch(source, { ...row, kind }, gate), {
+      kind,
+      reason: "unavailable",
+    });
+});
+
+test("refuses missing, duplicate, or mismatched staging for a claimed row", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+    export function open(){}
+    export async function fetch({tools,row}){
+      const files=[{name:"document.pdf",bytes:Buffer.of(1)}];
+      if(row.mode==="other") await tools.store.saveDocument({...row,requestIdentifier:"other"},files);
+      if(row.mode==="twice") for(let i=0;i<2;i++) await tools.store.saveDocument(row,files);
+      return {sourceUrl:"https://example.invalid/"};
+    }`,
+  );
+  for (const mode of ["other", "twice", "none"])
+    await assert.rejects(
+      runner.fetch(source, { ...row, mode }, gate),
+      /document/i,
+    );
+});
+
+async function portal(t: TestContext, handle: RequestListener) {
+  const server = createServer(handle).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  return new URL("http://127.0.0.1:" + address.port);
+}
+function pacing(events: string[]): Gate {
+  return {
+    async acquire() {
+      events.push("acquire");
+      return "permit";
+    },
+    async release(id, status) {
+      events.push(id + " " + status);
+    },
+    async challenge() {
+      events.push("challenge");
+    },
+  };
+}
+
+test("paces open and listing with the current gate and reuses cookies across redirects", async (t) => {
+  const requests: string[] = [];
+  const url = await portal(t, (req, res) => {
+    let payload = "";
+    req.on("data", (chunk) => (payload += chunk));
+    req.on("end", () => {
+      requests.push(
+        [
+          req.method,
+          req.url,
+          req.headers.cookie,
+          req.headers["x-input"],
+          payload,
+        ].join(":"),
+      );
+      if (req.url === "/")
+        res.writeHead(303, {
+          "set-cookie": ["one=1; Path=/", "two=2; Path=/"],
+          location: "/landing",
+        });
+      res.end("<b>42</b>");
+    });
+  });
+  const { runner, source } = await fixture(
+    t,
+    `
+    export async function open({tools,params}){await tools.http.request({url:params.url,method:"POST",headers:{"x-input":"x"},body:"query"})}
+    export async function list({tools,params}){
+      const r=await tools.http.request({url:params.url+"list"});
+      return {rows:[],portalTotal:Number(tools.cheerio.load(r.body)("b").text()),truncated:r.status!==200 || !r.headers.date};
+    }`,
+  );
+  source.hosts = [url.host];
+  source.params = { url: url.href };
+  const events: string[] = [];
+  assert.deepEqual(await runner.list(source, dates, pacing(events)), {
+    rows: [],
+    portalTotal: 42,
+    truncated: false,
+  });
+  assert.deepEqual(events, [
+    "acquire",
+    "permit 303",
+    "acquire",
+    "permit 200",
+    "acquire",
+    "permit 200",
+  ]);
+  const next: string[] = [];
+  await runner.list(source, dates, pacing(next));
+  assert.deepEqual(next, ["acquire", "permit 200"]);
+  assert.deepEqual(requests, [
+    "POST:/::x:query",
+    "GET:/landing:one=1; two=2:x:",
+    "GET:/list:one=1; two=2::",
+    "GET:/list:one=1; two=2::",
+  ]);
+});
+
+const requestListing = `
+  export function open(){}
+  export async function list({tools,params}){
+    await tools.http.request(params);
+    return {rows:[],truncated:false,portalTotal:null};
+  }`;
+test("rejects undeclared destinations, including redirect hops, before requesting a permit", async (t) => {
+  let hits = 0;
+  const other = await portal(t, (_, res) => {
+    hits++;
+    res.end();
+  });
+  const allowed = await portal(t, (_, res) => {
+    res.writeHead(302, { location: other.href });
+    res.end();
+  });
+  const { runner, source } = await fixture(t, requestListing);
+  source.hosts = [allowed.host];
+  const events: string[] = [];
+  for (const url of [other.href, allowed.href, "data:text/plain,hello"]) {
+    await assert.rejects(
+      runner.list({ ...source, params: { url } }, dates, pacing(events)),
+      /destination/i,
+    );
+  }
+  assert.equal(hits, 0);
+  assert.deepEqual(events, ["acquire", "permit 302"]);
+});
+
+test("reports human checks to the gate, releases the permit and stops before the next request", async (t) => {
+  let hits = 0;
+  const url = await portal(t, (_, res) => {
+    hits++;
+    res.end("<html><title>Verify you are human</title></html>");
+  });
+  const { runner, source } = await fixture(
+    t,
+    requestListing.replace(
+      "await tools.http.request(params);",
+      "await tools.http.request(params); await tools.http.request(params);",
+    ),
+  );
+  source.hosts = [url.host];
+  source.params = { url: url.href };
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(source, dates, pacing(events)),
+    /challenge/i,
+  );
+  assert.equal(hits, 1);
+  assert.deepEqual(events, ["acquire", "challenge", "permit 200"]);
+});
+
+test("fails closed on unsupported methods, credential headers, and access or payment prompts", async (t) => {
+  let hits = 0;
+  const url = await portal(t, (req, res) => {
+    hits++;
+    res.statusCode = req.url === "/paid" ? 402 : 200;
+    res.end("Payment required to view this document");
+  });
+  const { runner, source } = await fixture(t, requestListing);
+  source.hosts = [url.host];
+  for (const input of [
+    { method: "PUT" },
+    { headers: { Authorization: "example" } },
+    { headers: { "Proxy-Authorization": "example" } },
+    { headers: { Cookie: "example" } },
+  ]) {
+    await assert.rejects(
+      runner.list(
+        { ...source, params: { url: url.href, ...input } },
+        dates,
+        gate,
+      ),
+      /unsupported/i,
+    );
+  }
+  assert.equal(hits, 0);
+  for (const path of ["paid", ""])
+    await assert.rejects(
+      runner.list({ ...source, params: { url: url.href + path } }, dates, gate),
+      /access/i,
+    );
+});
+
+const browserHandler = `
+  export function open(){}
+  export async function fetch({row,tools,params}){
+    return tools.browser.step("pdf",async page=>{
+      if(Object.keys(page).sort().join()!=="fetch,goto" || page.evaluate || page.click)throw new Error("unrestricted page");
+      const visit=await page.goto(params.url);
+      if(visit.status!==200 || !Buffer.isBuffer(visit.body))throw new Error("bad navigation");
+      const pdf=await page.fetch(params.url+"pdf");
+      if(pdf.status!==200 || pdf.headers["content-type"]!=="application/pdf")throw new Error("bad download");
+      await tools.store.saveDocument(row,[{name:"document.pdf",bytes:pdf.body}]);
+      return {sourceUrl:params.url};
+    });
+  }`;
+test("does not fall back to HTTP for unconfigured browser steps", async (t) => {
+  const { runner, source } = await fixture(t, browserHandler);
+  await assert.rejects(runner.fetch(source, row, gate), /browser.*config/i);
+});
+
+const chrome =
+  process.env.CHROME_PATH ??
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const offlineChrome = {
+  skip:
+    !existsSync(chrome) &&
+    "Set CHROME_PATH to enable local browser integration",
+};
+async function browserFixture(t: TestContext, url: URL) {
+  const { runner, source } = await fixture(t, browserHandler);
+  source.browserPath = chrome;
+  source.profileDir = source.packagePath + ".profile";
+  source.hosts = [url.host];
+  source.params = { url: url.href };
+  return { runner, source };
+}
+
+test(
+  "restricted Chrome navigation and PDF download share cookies, preserve binary bytes and use two permits",
+  offlineChrome,
+  async (t) => {
+    const hits: string[] = [];
+    const bytes = Buffer.from([37, 80, 68, 70, 0, 255]);
+    const url = await portal(t, (req, res) => {
+      hits.push(req.url + " " + (req.headers.cookie ?? ""));
+      if (req.url === "/") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": "token=fixture; HttpOnly",
+        });
+        res.end('<img src="/unused"><script>fetch("/unwanted")</script>');
+      } else {
+        res.writeHead(200, { "content-type": "application/pdf" });
+        res.end(bytes);
+      }
+    });
+    const { runner, source } = await browserFixture(t, url);
+    const events: string[] = [];
+    assert.deepEqual(await runner.fetch(source, row, pacing(events)), {
+      kind: "ok",
+      sourceUrl: url.href,
+      parts: [{ name: "document.pdf", bytes }],
+    });
+    assert.deepEqual(hits, ["/ ", "/pdf token=fixture"]);
+    assert.deepEqual(events, [
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 200",
+    ]);
+  },
+);
+
+test(
+  "browser redirects stop at the original response without contacting another host",
+  offlineChrome,
+  async (t) => {
+    let hits = 0;
+    const other = await portal(t, (_, res) => {
+      hits++;
+      res.end();
+    });
+    const allowed = await portal(t, (_, res) => {
+      res.writeHead(302, { location: other.href });
+      res.end();
+    });
+    const { runner, source } = await browserFixture(t, allowed);
+    const events: string[] = [];
+    await assert.rejects(
+      runner.fetch(source, row, pacing(events)),
+      /redirect|destination/i,
+    );
+    assert.equal(hits, 0);
+    assert.deepEqual(events, ["acquire", "permit 302"]);
+  },
+);
+
+test("a source requiring disclaimer approval cannot open until explicitly approved", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+    export function open(){}
+    export function list(){return {rows:[],portalTotal:0,truncated:false}}
+  `,
+  );
+  const protectedSource = { ...source, requiresDisclaimer: true };
+  await assert.rejects(
+    runner.list(protectedSource, dates, gate),
+    /disclaimer/i,
+  );
+  protectedSource.params.disclaimerApproved = true;
+  assert.equal(
+    (await runner.list(protectedSource, dates, gate)).portalTotal,
+    0,
+  );
+});
+
+test("refuses a fetch for another county before opening the session", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    'export function open(){throw Error("opened")}',
+  );
+  await assert.rejects(
+    runner.fetch(source, { ...row, county: "other" }, gate),
+    /county/i,
+  );
+});
+
+test("overlapping requests cannot overwrite the same county's active search", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+    export function open(){}
+    export async function list({tools,window}){
+      tools.session.active=window.from;
+      await new Promise(resolve=>setImmediate(resolve));
+      return {rows:[],truncated:false,portalTotal:null,gaps:[tools.session.active]};
+    }`,
+  );
+  const results = await Promise.all(
+    [dates.from, dates.to].map((from) =>
+      runner.list(source, { ...dates, from }, gate),
+    ),
+  );
+  assert.deepEqual(
+    results.map((r) => r.gaps),
+    [[dates.from], [dates.to]],
+  );
+});

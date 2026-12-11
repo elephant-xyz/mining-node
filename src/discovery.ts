@@ -1,0 +1,125 @@
+import * as r from "@restatedev/restate-sdk";
+import type { Row, createArchive } from "./archive.ts";
+import type { County } from "./config.ts";
+import type { Gate, createRunner } from "./runner.ts";
+import { ledger, type Lane } from "./ledger.ts";
+import { z } from "zod";
+
+type Archive = ReturnType<typeof createArchive>;
+export type Slice = { date: string; index?: string };
+const identity = z.looseObject({
+  state: z.string(),
+  county: z.string(),
+  recordDate: z.iso.date(),
+  instrumentNumber: z.string().trim().min(1),
+  requestIdentifier: z.string().trim().min(1),
+  docType: z.string().nullable().optional(),
+});
+export function discover(
+  archive: Archive,
+  runner: ReturnType<typeof createRunner>,
+  gate: (c: County) => Gate,
+  verify: (c: County) => Promise<void>,
+) {
+  return r.workflow({
+    name: "DiscoveryWindow",
+    options: { ingressPrivate: true },
+    handlers: {
+      run: async (
+        ctx: r.WorkflowContext,
+        { c, slice, lane }: { c: County; slice: Slice; lane: Lane },
+      ) => {
+        const { date, index } = slice;
+        const compact = date.replaceAll("-", "");
+        const key =
+          index ??
+          "indexes/" +
+            c.county +
+            "/" +
+            ctx.key +
+            "/" +
+            compact +
+            "-" +
+            compact +
+            ".jsonl";
+        const metadata = await ctx.run("list", async () => {
+          if (index) return { count: null, gaps: [] as string[] };
+          try {
+            const result = await runner.list(
+              c,
+              { from: date, to: date },
+              gate(c),
+            );
+            const gaps = [...(result.gaps ?? [])];
+            if (result.truncated) gaps.push("truncated");
+            const data = Buffer.from(
+              result.rows.map((row) => JSON.stringify(row) + "\n").join(""),
+            );
+            await verify(c);
+            await archive.put(key, data);
+            return { count: result.portalTotal, gaps };
+          } catch {
+            return null;
+          }
+        });
+        if (!metadata)
+          return { key, gaps: ["listing failed"], verified: false };
+        const queue = ctx.objectClient(ledger, c.county);
+        const gaps = metadata.gaps;
+        let count = 0;
+        for (let offset = 0; ; offset += 100) {
+          const batch = await ctx.run("read-index", async () => {
+            const body = await archive.get(key);
+            if (!body) return null;
+            const lines = body
+              .toString()
+              .split("\n")
+              .filter(Boolean)
+              .slice(offset, offset + 100);
+            const rows: Row[] = [];
+            let invalid = 0;
+            for (const raw of lines) {
+              try {
+                const row = identity.parse(JSON.parse(raw));
+                if (
+                  row.county !== c.county ||
+                  row.state !== c.state ||
+                  (!index && row.recordDate !== date)
+                )
+                  throw Error();
+                if (
+                  index &&
+                  c.backfill &&
+                  (row.recordDate < c.backfill.through ||
+                    row.recordDate > c.backfill.startFrom)
+                )
+                  continue;
+                if (
+                  row.docTypeCode != null &&
+                  !c.docTypes.includes(String(row.docTypeCode))
+                )
+                  continue;
+                rows.push(row);
+              } catch {
+                invalid++;
+              }
+            }
+            return { rows, invalid, total: lines.length };
+          });
+          if (!batch) {
+            gaps.push("missing index");
+            break;
+          }
+          if (batch.invalid) gaps.push("invalid rows at " + offset);
+          if (batch.rows.length)
+            await queue.enqueue({ rows: batch.rows, lane });
+          count += batch.total;
+          if (batch.total < 100) break;
+        }
+        if (metadata.count !== null && metadata.count !== count)
+          gaps.push("count mismatch");
+        return { key, gaps, verified: !gaps.length && metadata.count !== null };
+      },
+    },
+  });
+}

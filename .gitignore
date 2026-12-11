@@ -4,3 +4,7 @@ dist/
 .DS_Store
 data/
 *.log
+config.yaml
+restate-data/
+*.zip
+platform.json
