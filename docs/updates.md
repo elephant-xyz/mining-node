@@ -1,0 +1,66 @@
+# County handler updates
+
+Omit `updates` to keep the configured local packages. To opt in, add this top-level block and replace the example values. Obtain the Ed25519 public key through a trusted channel independent of the release.
+
+```yaml
+updates:
+  repository: team/handlers
+  directory: /var/lib/mining-node/handlers
+  publicKey: |
+    -----BEGIN PUBLIC KEY-----
+    <base64 SPKI public key>
+    -----END PUBLIC KEY-----
+```
+
+Give one node and one Restate object key exclusive write access to this persistent directory. All workers for that node need the same paths. Keep the configured county ZIP and SHA-256 as the initial fallback. Updates use GitHub and local disk independently of archive storage.
+
+For private repositories, supply a read-only, repository-scoped `GITHUB_TOKEN` through the service environment. Leave it unset for anonymous access. The updater sends it only to `https://api.github.com`. It follows one asset 302 to `release-assets.githubusercontent.com` or `objects.githubusercontent.com` over HTTPS without credentials. Tokens, signed URLs, response bodies and exception text stay out of updater logs and Restate results. Signed handlers run as trusted Node code and can access the process environment. Protect the signing key accordingly.
+
+## Release contents
+
+Publish a complete snapshot on the repository's latest GitHub Release. Attach a ZIP named `<county>.zip` for every listed county and an asset named `mining-node.json`. Use the exact configured county slug. Include only a nonempty regular `handler.js` at each ZIP root. Limit both the ZIP and its uncompressed entry to 8 MiB. Test the handler's `open`, `list` and `fetch` exports before signing. The updater checks the declared API and archive structure without executing code.
+
+Construct a UTF-8 JSON payload like this, using the lowercase SHA-256 of the complete ZIP bytes.
+
+```json
+{
+  "repository": "team/handlers",
+  "sequence": 42,
+  "handlerApi": 1,
+  "handlers": {
+    "duval": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}
+```
+
+Use the exact repository spelling and a strictly increasing positive integer sequence. Keep all previously active counties in the snapshot. Only handler API 1 is supported.
+
+Sign the exact payload bytes with Ed25519. Serialize this envelope as `mining-node.json` (maximum 1 MiB). The example uses Node's `crypto.sign` with an offline private key and a payload object.
+
+```js
+import { sign } from "node:crypto";
+
+const bytes = Buffer.from(JSON.stringify(payload), "utf8");
+const envelope = JSON.stringify({
+  payload: bytes.toString("base64"),
+  signature: sign(null, bytes, privateKey).toString("base64"),
+});
+```
+
+## Polling and recovery
+
+Fleet checks send an internal `NodeUpdater.reconcile` call. Restate throttles attempts to one every 15 minutes per node, including failures. Downloads share a 60-second timeout. The latest release response must fit in 4 MiB and include every asset in its asset list. Rate limits, missing assets, invalid signatures, incompatible snapshots and download failures leave the previous activation intact.
+
+The updater stages verified ZIPs by digest and atomically renames the signed snapshot to `active.json` last. Resolve once at each county batch boundary and retain the chosen path and digest throughout that batch. The runner checks the digest again. A missing snapshot or unlisted county uses the configured fallback. Invalid local metadata fails closed. An identical release can repair missing or damaged ZIPs. Retain old ZIPs for pending work and replays. There is no automatic cleanup or runtime health rollback.
+
+Read the shared `NodeUpdater/<nodeId>/status` handler for the last attempt time (`checkedAt`, Unix milliseconds), `result` (`active` or `failed`) and the last successful sequence and payload SHA-256 (`id`). Before the first attempt it returns null. Both the signed local snapshot and Restate state guard against older releases and conflicting payloads at the same sequence. Protect both stores. A fresh node without either record cannot detect replay of an older valid release. To restore previous code, publish its ZIP in a new signed snapshot with a higher sequence.
+
+## Application updates
+
+Set the optional top-level `platform` block with the same keys as `updates`. Use the application's GitHub repository, its own Ed25519 public key, and the absolute path of the supervisor's `MINING_RELEASES` directory. Each repository can use a different signing key. The Mac installer leaves both feeds off until configured.
+
+Publish a protected `vX.Y.Z` tag matching the npm version from a reviewed commit. Configure a PEM Ed25519 `RELEASE_SIGNING_KEY` in the repository's protected `releases` environment. GitHub Actions publishes `platform.json` and `mining-node.zip`. Only ship releases compatible with the existing Restate service signatures, state and paused invocations through this channel. On startup the node compares Restate’s registered handler names with a dry run and refreshes the existing deployment for additions. A rollback can leave extra names in the registry. Removing handlers or changing signatures requires planned maintenance. The compatibility field is a publisher assertion. A breaking change needs a coordinated offline migration and an explicit change of compatibility generation.
+
+Restate polls the application feed every 15 minutes when running under the supervisor. It checks the repository, signature, version, compatibility and ZIP digest, then installs production dependencies using the lockfile with install scripts disabled. A candidate needs access to the npm registry or a populated npm cache. When all admitted county batches have finished the supervisor starts the candidate. A successful fleet reconcile within 60 seconds commits it. A startup failure restores the previous release and records the rejected version. Publish a higher patch version to retry. This check covers startup only. Keep the previous release and Restate data for recovery. Replace the supervisor and Restate server during controlled maintenance.
+
+Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure.

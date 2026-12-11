@@ -1,0 +1,35 @@
+{
+  "name": "@elephant-xyz/mining-node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/app.ts",
+    "check": "npm run lint && npm run format:check && npm run typecheck",
+    "test": "node --test test/*.test.ts",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --deny-warnings .",
+    "format": "oxfmt --write .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1189.0",
+    "@restatedev/restate-sdk": "1.18.4",
+    "adm-zip": "0.6.1",
+    "cheerio": "1.2.0",
+    "puppeteer-core": "26.1.0",
+    "tough-cookie": "6.1.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "0.5.8",
+    "@types/node": "24.19.5",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=24.10"
+  }
+}

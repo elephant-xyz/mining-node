@@ -1,0 +1,326 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomInt, createHash } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
+import AdmZip from "adm-zip";
+import { start } from "../src/main.ts";
+import { createServer } from "node:http2";
+import * as r from "@restatedev/restate-sdk";
+
+async function eventually<T>(read: () => Promise<T>, done: (v: T) => boolean) {
+  for (let i = 0; i < 150; i++) {
+    const value = await read();
+    if (done(value)) return value;
+    await wait(100);
+  }
+  throw Error("Timed out waiting for " + done.toString());
+}
+
+const binary = process.env.RESTATE_SERVER;
+test(
+  "a pinned offline package writes the EC2 archive through real Restate",
+  { skip: !binary, timeout: 60000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "miner-"));
+    const port = randomInt(22000, 45000);
+    const config = join(root, "config.yaml");
+    const ingress = "http://127.0.0.1:" + port;
+    const admin = "http://127.0.0.1:" + (port + 1);
+    const toml = (await readFile("deploy/restate.toml", "utf8"))
+      .replace("15122", String(port + 2))
+      .replace("18080", String(port))
+      .replace("19070", String(port + 1));
+    await writeFile(join(root, "server.toml"), toml);
+    const server = spawn(
+      binary!,
+      ["-c", "server.toml", "--no-logo", "--log-filter", "error"],
+      { cwd: root, stdio: "inherit" },
+    );
+    let app: Awaited<ReturnType<typeof start>> | undefined;
+    t.after(async () => {
+      await app?.close();
+      if (server.exitCode === null) {
+        const exit = once(server, "exit");
+        server.kill();
+        await exit;
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    await eventually(
+      () =>
+        fetch(admin + "/health")
+          .then((r) => r.ok)
+          .catch(() => false),
+      Boolean,
+    );
+    const handler = new AdmZip();
+    handler.addFile(
+      "handler.js",
+      Buffer.from(`
+ export async function open({tools}){tools.session.ready=true}
+ export async function list({window,tools}){
+   if (window.from==="2026-11-02") {
+     await tools.http.request({url:"https://example.invalid/list"})
+     return {rows:[],truncated:false,portalTotal:0}
+   }
+   const retry=tools.session.listed
+   tools.session.listed=true
+   return {rows:(retry?['101','102','103']:['102','101']).map(id=>({schemaVersion:"elephant.mortgage-index.v1",county:"demo",state:"FL",recordDate:window.from,docTypeCode:"MTG",requestIdentifier:"demo-or:"+id,instrumentNumber:id})),truncated:!retry,portalTotal:3}
+ }
+ export async function fetch({row,tools}){
+   if(!tools.session.ready)throw Error('missing session')
+   if(row.instrumentNumber==="106")return {kind:"missing",reason:"Not published"}
+   if(row.instrumentNumber==="102" && !tools.session.failed){tools.session.failed=true;return {kind:"transient",reason:"temporary"}}
+   await tools.store.saveDocument(row,[{name:"document.pdf",bytes:Buffer.from("%PDF-1.4\\n%%EOF")}])
+   return {sourceUrl:"https://example.invalid/docs/"+row.instrumentNumber,expectedParts:1}
+ }`),
+    );
+    const bytes = handler.toBuffer();
+    const packagePath = join(root, "demo.zip");
+    await writeFile(packagePath, bytes);
+    const cfg = {
+      nodeId: "test",
+      storage: { provider: "filesystem", root },
+      counties: {
+        demo: {
+          owner: "test",
+          state: "FL",
+          enabled: true,
+          site: "demo",
+          retryMs: 2000,
+          exitIp: "192.0.2.1",
+          hosts: ["example.invalid"],
+          packagePath,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          docTypes: ["MTG"],
+          backfill: { startFrom: "2026-11-01", through: "2026-11-01" },
+        },
+      },
+    };
+    await writeFile(config, JSON.stringify(cfg));
+    // Simulate an earlier release at the same URI without the retry handler.
+    const legacy = r.object({
+      name: "DocumentLedger",
+      handlers: { lookup: r.handlers.object.shared(async () => null) },
+    });
+    const old = createServer(r.createEndpointHandler({ services: [legacy] }));
+    old.on("session", (session) =>
+      session.once("stream", (stream) =>
+        stream.once("close", () => session.close()),
+      ),
+    );
+    old.listen(port + 3, "127.0.0.1");
+    await once(old, "listening");
+    const registration = await fetch(admin + "/deployments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ uri: "http://127.0.0.1:" + (port + 3) + "/" }),
+    });
+    await new Promise<void>((resolve) => old.close(() => resolve()));
+    assert.ok(registration.ok);
+    const { id } = await registration.json();
+    app = await start({
+      config,
+      admin,
+      ingress,
+      port: port + 3,
+      interval: 150,
+    });
+
+    const upgraded = await (await fetch(admin + "/deployments/" + id)).json();
+    const documentLedger = upgraded.services.find(
+      (s: { name: string }) => s.name === "DocumentLedger",
+    );
+    assert.ok(
+      documentLedger.handlers.some((h: { name: string }) => h.name === "retry"),
+    );
+    const receipt = async (id: string) =>
+      readFile(join(root, "documents/FL/demo/2026", id, "index.json"), "utf8")
+        .then((raw) => JSON.parse(raw) as { requestIdentifier: string })
+        .catch(() => null);
+    const saved = await eventually(() => receipt("101"), Boolean);
+    assert.equal(saved?.requestIdentifier, "demo-or:101");
+    assert.equal(await receipt("102"), null);
+    assert.equal(
+      (await eventually(() => receipt("102"), Boolean))?.requestIdentifier,
+      "demo-or:102",
+    );
+    assert.ok(await eventually(() => receipt("103"), Boolean));
+    const rpc = async (path: string, body?: unknown) => {
+      const res = await fetch(ingress + "/" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(res.ok, path);
+      return res.json();
+    };
+    const ledger = await eventually(
+      () => rpc("DocumentLedger/demo/status"),
+      (s) => s.stored === 3,
+    );
+    assert.equal(ledger.delayed, 0);
+    assert.equal(await rpc("DocumentLedger/demo/retry", "demo-or:101"), false);
+    const progress = await rpc("HarvestCounty/demo/status");
+    assert.equal(progress.gaps, 0);
+    const report = await eventually(
+      () =>
+        readFile(join(root, "progress/demo-2026.json"), "utf8")
+          .then(JSON.parse)
+          .catch(() => null),
+      (s) => s?.stored === 3,
+    );
+    assert.equal(report.gaps, 0);
+    const permit = await rpc("SitePacer/demo/acquire", { county: "demo" });
+    assert.ok(permit.id);
+    await rpc("SitePacer/demo/challenge", { id: permit.id });
+    assert.ok(
+      (await rpc("SitePacer/demo/acquire", { county: "demo" })).blocked,
+    );
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s?.counties?.demo === "challenge",
+    );
+    Object.assign(cfg.counties.demo, { pacing: { clearChallenge: 1 } });
+    await writeFile(config, JSON.stringify(cfg));
+    const unpaused = await rpc("SitePacer/demo/acquire", { county: "demo" });
+    assert.ok(!unpaused.blocked);
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s?.counties?.demo === "assigned",
+    );
+    cfg.counties.demo.enabled = false;
+    await writeFile(config, JSON.stringify(cfg));
+    assert.ok(
+      (await rpc("SitePacer/demo/acquire", { county: "demo" })).blocked,
+    );
+    assert.equal(progress.cursor, "2026-10-31");
+    const owner = join(root, "progress/owners/demo.json");
+    const assignment = await readFile(owner, "utf8");
+    assert.equal(JSON.parse(assignment).nodeId, "test");
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s.counties.demo === "disabled",
+    );
+    await app.close();
+    await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
+    const imported = join(root, "indexes/demo/legacy");
+    await mkdir(imported, { recursive: true });
+    const rows = ["101", "104", "105", "106"]
+      .map((id) =>
+        JSON.stringify({
+          state: "FL",
+          county: "demo",
+          requestIdentifier: "demo-or:" + id,
+          recordDate: "2026-11-01",
+          docTypeCode: id === "105" ? "DEED" : "MTG",
+          instrumentNumber: id,
+        }),
+      )
+      .join("\n");
+    await writeFile(join(imported, "20261101-20261101.jsonl"), rows);
+    await writeFile(
+      join(imported, "20261031-20261031.jsonl"),
+      rows.replaceAll("2026-11-01", "2026-10-31").replaceAll("104", "107"),
+    );
+    cfg.counties.demo.backfill.through = "2026-10-31";
+    Object.assign(cfg.counties.demo.backfill, {
+      pass: "import",
+      importIndex: "indexes/demo/legacy/",
+    });
+    cfg.counties.demo.enabled = true;
+    await writeFile(config, JSON.stringify(cfg));
+    app = await start({
+      config,
+      admin,
+      ingress,
+      port: port + 3,
+      interval: 150,
+    });
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s?.counties?.demo === "owner mismatch",
+    );
+    assert.equal(await receipt("104"), null);
+    await writeFile(owner, assignment);
+    const firstImport = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => !!s.lastIndex,
+    );
+    assert.equal(
+      firstImport.lastIndex,
+      "indexes/demo/legacy/20261101-20261101.jsonl",
+    );
+    await eventually(
+      () => rpc("DocumentLedger/demo/status"),
+      (s) => s.stored === 5 && s.delayed === 1,
+    );
+    assert.ok(await receipt("104"));
+    assert.ok(await receipt("107"));
+    assert.equal(await receipt("105"), null);
+    const pending = await rpc("DocumentLedger/demo/lookup", "demo-or:106");
+    assert.equal(pending.reason, "missing");
+    assert.ok(pending.due > Date.now() + 80000000);
+    assert.equal(
+      (await rpc("HarvestCounty/demo/status")).lastIndex,
+      "indexes/demo/legacy/20261031-20261031.jsonl",
+    );
+    cfg.counties.demo.enabled = false;
+    await writeFile(config, JSON.stringify(cfg));
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s.counties.demo === "disabled",
+    );
+
+    // A failed exit check holds this exact date, even when the fleet polls again.
+    const fetchLocal = globalThis.fetch;
+    let checks = 0;
+    let requests = 0;
+    let exitIp = "192.0.2.2";
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async (url: string, init?: RequestInit) => {
+        if (String(url) === "https://api64.ipify.org") {
+          checks++;
+          return new Response(exitIp);
+        }
+        if (String(url) === "https://example.invalid/list") {
+          requests++;
+          return new Response("ok");
+        }
+        return fetchLocal(url, init);
+      },
+    );
+    await rpc("SitePacer/demo/release", { id: permit.id, status: 200 });
+    Object.assign(cfg.counties.demo, {
+      enabled: true,
+      backfill: {
+        pass: "probe",
+        startFrom: "2026-11-02",
+        through: "2026-11-02",
+      },
+    });
+    await writeFile(config, JSON.stringify(cfg));
+    const held = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => checks > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
+    );
+    assert.equal(held.gaps, 0);
+    assert.equal(held.cursor, "2026-11-02");
+    assert.equal(requests, 0);
+    assert.equal(checks, 1);
+    exitIp = "192.0.2.1";
+    await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => s.lastSearch === "2026-11-02",
+    );
+    assert.equal(requests, 1);
+    assert.equal(checks, 2);
+  },
+);
