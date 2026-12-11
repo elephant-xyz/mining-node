@@ -3,7 +3,9 @@ import { fork } from "node:child_process";
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
-const root = process.env.MINING_RELEASES;
+const root = process.env.MINING_RELEASES ?? "";
+if (!root) throw Error("Missing MINING_RELEASES");
+/** @param {string} name */
 function read(name) {
   try {
     const version = readFileSync(join(root, name), "utf8").trim();
@@ -11,17 +13,20 @@ function read(name) {
       throw Error("Invalid version");
     return version;
   } catch (e) {
-    if (e.code !== "ENOENT") throw e;
+    if (!(e instanceof Error && "code" in e && e.code === "ENOENT")) throw e;
   }
 }
+/** @param {string} name @param {string} value */
 function set(name, value) {
   writeFileSync(join(root, name + ".new"), value, { mode: 0o600 });
   renameSync(join(root, name + ".new"), join(root, name));
 }
+/** @type {import("node:child_process").ChildProcess} */
 let child;
 let stopping = false;
 function boot() {
   const current = read("current");
+  if (!current) throw Error("Missing current release");
   const pending = read("pending");
   const version = pending ?? current;
   let trying = !!pending && pending !== current;
@@ -38,7 +43,11 @@ function boot() {
       }
     } else if (
       !trying &&
-      /^\d+\.\d+\.\d+$/.test(message?.upgrade) &&
+      typeof message === "object" &&
+      message !== null &&
+      "upgrade" in message &&
+      typeof message.upgrade === "string" &&
+      /^\d+\.\d+\.\d+$/.test(message.upgrade) &&
       message.upgrade !== version
     ) {
       set("pending", message.upgrade);
@@ -57,7 +66,7 @@ function boot() {
     boot();
   });
 }
-for (const sig of ["SIGTERM", "SIGINT"])
+for (const sig of /** @type {const} */ (["SIGTERM", "SIGINT"]))
   process.once(sig, () => {
     stopping = true;
     child.kill(sig);

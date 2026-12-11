@@ -3,15 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": {
-    "node": ">=24.10"
-  },
   "scripts": {
     "start": "node src/app.ts",
-    "check": "tsc --noEmit",
+    "check": "npm run lint && npm run format:check && npm run typecheck",
     "test": "node --test test/*.test.ts",
-    "format:check": "prettier --check src test",
-    "lint": "eslint src test"
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --deny-warnings .",
+    "format": "oxfmt --write .",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1189.0",
@@ -26,9 +25,11 @@
   "devDependencies": {
     "@types/adm-zip": "0.5.8",
     "@types/node": "24.19.5",
-    "eslint": "9.39.5",
-    "prettier": "3.10.2",
-    "typescript": "5.9.3",
-    "typescript-eslint": "8.75.0"
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=24.10"
   }
 }

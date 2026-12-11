@@ -19,9 +19,9 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
-      - run: npm run check
       - run: npm run lint
       - run: npm run format:check
+      - run: npm run typecheck
       - name: Verify Restate and locate Chrome
         working-directory: ${{ runner.temp }}
         run: |
