@@ -215,7 +215,8 @@ test(
     const imported = join(root, "indexes/demo/legacy");
     await mkdir(imported, { recursive: true });
     const archive = createArchive({ provider: "filesystem", root });
-    for (const id of ["108", "109"]) {
+    const archived = Array.from({ length: 66 }, (_, i) => String(108 + i));
+    for (const id of archived) {
       const row = {
         state: "FL",
         county: "demo",
@@ -234,7 +235,7 @@ test(
       delete legacy.files;
       await archive.put(key, Buffer.from(JSON.stringify(legacy)), true);
     }
-    const rows = ["101", "108", "109", "104", "105", "106"]
+    const rows = ["101", ...archived, "104", "105", "106"]
       .map((id) =>
         JSON.stringify({
           state: "FL",
@@ -263,7 +264,9 @@ test(
       admin,
       ingress,
       port: port + 3,
-      interval: 150,
+      // No automatic polls during the import. A single reconcile must reach
+      // the first missing PDF beyond a full batch of archive hits.
+      interval: 120000,
     });
     await eventually(
       () => rpc("HarvestFleet/test/status"),
@@ -271,6 +274,7 @@ test(
     );
     assert.equal(await receipt("104"), null);
     await writeFile(owner, assignment);
+    await rpc("HarvestFleet/test/reconcile");
     const firstImport = await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => !!s.lastIndex,
@@ -279,11 +283,12 @@ test(
       firstImport.lastIndex,
       "indexes/demo/legacy/20261101-20261101.jsonl",
     );
+    assert.ok(await eventually(() => receipt("104"), Boolean));
     const importedStatus = await eventually(
       () => rpc("DocumentLedger/demo/status"),
-      (s) => s.stored === 7 && s.delayed === 1,
+      (s) => s.stored === 5 + archived.length && s.delayed === 1,
     );
-    assert.equal(importedStatus.skipped, 2);
+    assert.equal(importedStatus.skipped, archived.length);
     assert.ok(await receipt("104"));
     assert.ok(await receipt("107"));
     assert.equal(await receipt("105"), null);
@@ -296,10 +301,15 @@ test(
     );
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));
-    await eventually(
-      () => rpc("HarvestFleet/test/status"),
-      (s) => s.counties.demo === "disabled",
-    );
+    await rpc("HarvestFleet/test/reconcile");
+    await app.close();
+    app = await start({
+      config,
+      admin,
+      ingress,
+      port: port + 3,
+      interval: 150,
+    });
 
     // A failed exit check holds this exact date, even when the fleet polls again.
     const fetchLocal = globalThis.fetch;
@@ -365,5 +375,52 @@ test(
     );
     assert.equal(requests, 1);
     assert.equal(checks, 2);
+
+    // A rate-limited county may reuse its cached job and acknowledge archive
+    // hits, but the first missing PDF stays at the head until the hold ends.
+    const limited = await eventually(
+      () => rpc("SitePacer/demo/acquire", { county: "demo" }),
+      (s) => !!s.id,
+    );
+    await rpc("SitePacer/demo/release", { id: limited.id, status: 429 });
+    const hold = await rpc("SitePacer/demo/status");
+    const candidate = JSON.parse(cached[2]);
+    await archive.save(
+      candidate,
+      [{ name: "document.pdf", bytes: Buffer.from("%PDF-1.4\n%%EOF") }],
+      "https://example.invalid/old",
+      1,
+    );
+    await writeFile(
+      join(imported, "20261103-20261105.jsonl"),
+      [
+        cached[2],
+        JSON.stringify({
+          ...candidate,
+          instrumentNumber: "new",
+          requestIdentifier: "demo-or:new",
+        }),
+      ].join("\n"),
+    );
+    Object.assign(cfg.counties.demo.backfill, {
+      pass: "held",
+      startFrom: "2026-11-05",
+      through: "2026-11-05",
+    });
+    await writeFile(config, JSON.stringify(cfg));
+    const stopped = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => s.blockedUntil === hold.next,
+    );
+    assert.equal(stopped.gaps, 0);
+    const after = await rpc("DocumentLedger/demo/status");
+    assert.equal(after.history, 1);
+    assert.equal(after.skipped, archived.length + 1);
+    assert.equal(
+      (await rpc("DocumentLedger/demo/lookup", "demo-or:new")).attempt,
+      0,
+    );
+    assert.equal(await receipt("new"), null);
+    assert.equal((await rpc("SitePacer/demo/status")).count, hold.count);
   },
 );
