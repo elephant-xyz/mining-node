@@ -276,15 +276,7 @@ export function services(
             const counts = await queue.status();
             // Re-enter through the fleet so reassignment, upgrades and site holds
             // take effect between batches, even while draining long archives.
-            again =
-              !progress.blockedUntil &&
-              (counts.recent + counts.history + counts.recovery > 0 ||
-                !!progress.recent ||
-                !!(
-                  c.backfill &&
-                  progress.cursor &&
-                  progress.cursor >= c.backfill.through
-                ));
+            again = !progress.blockedUntil;
             await ctx.run("progress", async () => {
               try {
                 await verify(c);

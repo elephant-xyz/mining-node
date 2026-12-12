@@ -247,11 +247,14 @@ test(
         }),
       )
       .join("\n");
-    await writeFile(join(imported, "20261101-20261101.jsonl"), rows);
-    await writeFile(
-      join(imported, "20261031-20261031.jsonl"),
-      rows.replaceAll("2026-11-01", "2026-10-31").replaceAll("104", "107"),
-    );
+    const snapshots = [
+      [join(imported, "20261101-20261101.jsonl"), rows],
+      [
+        join(imported, "20261031-20261031.jsonl"),
+        rows.replaceAll("2026-11-01", "2026-10-31").replaceAll("104", "107"),
+      ],
+    ];
+    for (const [path, data] of snapshots) await writeFile(path, data + "\n{}");
     cfg.counties.demo.backfill.through = "2026-10-31";
     Object.assign(cfg.counties.demo.backfill, {
       pass: "import",
@@ -298,6 +301,17 @@ test(
     assert.equal(
       (await rpc("HarvestCounty/demo/status")).lastIndex,
       "indexes/demo/legacy/20261031-20261031.jsonl",
+    );
+    // Once the queue and backfill are empty, one reconcile must repair both
+    // overdue gaps, even when neither repaired index adds a document.
+    const gaps = await rpc("HarvestCounty/demo/gaps");
+    assert.equal(gaps.length, 2);
+    for (const [path, data] of snapshots) await writeFile(path, data);
+    await wait(Math.max(gaps[0].due, gaps[1].due) - Date.now() + 50);
+    await rpc("HarvestFleet/test/reconcile");
+    await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => s.gaps === 0,
     );
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));
