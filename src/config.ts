@@ -6,6 +6,10 @@ import { z } from "zod";
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 const absolute = z.string().refine(isAbsolute);
 const date = z.iso.date();
+const indexPrefix = z
+  .string()
+  .regex(/^indexes\/[a-z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/$/)
+  .optional();
 const policy = z.strictObject({
   minGapMs: z.int().min(100).default(1500),
   dailyCap: z.int().positive().default(10000),
@@ -56,10 +60,8 @@ const source = z.strictObject({
     .strictObject({
       startFrom: date,
       through: date,
-      importIndex: z
-        .string()
-        .regex(/^indexes\/[a-z0-9-]+\/[a-zA-Z0-9._-]+\/$/)
-        .optional(),
+      importIndex: indexPrefix,
+      cachedIndex: indexPrefix,
       pass: slug.default("initial"),
     })
     .optional(),
@@ -95,8 +97,10 @@ export function readConfig(yaml: string): Config {
     if (
       c.backfill &&
       (c.backfill.startFrom < c.backfill.through ||
-        (c.backfill.importIndex &&
-          !c.backfill.importIndex.startsWith("indexes/" + name + "/")))
+        (c.backfill.importIndex && c.backfill.cachedIndex) ||
+        [c.backfill.importIndex, c.backfill.cachedIndex].some(
+          (prefix) => prefix && !prefix.startsWith("indexes/" + name + "/"),
+        ))
     )
       throw Error(name + " invalid backfill");
     if (Boolean(c.browserPath) !== Boolean(c.profileDir))

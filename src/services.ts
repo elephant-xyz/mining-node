@@ -5,7 +5,7 @@ import { createRunner } from "./runner.ts";
 import type { Config, County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { day, schedule, type Window } from "./schedule.ts";
-import { discover, type Slice } from "./discovery.ts";
+import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 
@@ -60,7 +60,7 @@ export function services(
         ctx.run("download", async (): Promise<Outcome> => {
           const access = gate(c);
           try {
-            if (await archive.has(row)) return "stored";
+            if (await archive.has(row)) return "skipped";
             const t = Date.now();
             const doc = await runner.fetch(c, row, access);
             if (access.blocked) return "blocked";
@@ -121,16 +121,22 @@ export function services(
               progress.recent =
                 schedule(c.recent, now, progress.lastRecent) ?? undefined;
             async function attempt(lane: Lane) {
-              const item = await queue.next(lane);
-              if (!item) return false;
-              year = item.row.recordDate.slice(0, 4);
-              const result = await ctx
-                .serviceClient(worker)
-                .fetch({ c, row: item.row });
-              await queue.finish({ lane, result, retryMs: c.retryMs });
-              if (result === "blocked")
-                progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
-              if (result === "stored") progress.lastCommit = now;
+              // Drain consecutive archive hits without waiting for the next poll.
+              // Bound the journal and leave at most one portal fetch per turn.
+              for (let i = 0; i < 32; i++) {
+                const item = await queue.next(lane);
+                if (!item) return i > 0;
+                year = item.row.recordDate.slice(0, 4);
+                const result = await ctx
+                  .serviceClient(worker)
+                  .fetch({ c, row: item.row });
+                await queue.finish({ lane, result, retryMs: c.retryMs });
+                if (result === "blocked")
+                  progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
+                if (result === "skipped") continue;
+                if (result === "stored") progress.lastCommit = now;
+                break;
+              }
               return true;
             }
             async function search(lane: Lane, slice: Slice, attempt = 0) {
@@ -209,9 +215,16 @@ export function services(
                 if (!last) throw new r.TerminalError("No matching indexes");
                 progress.cursor = day(backfill.through, -1);
               } else {
-                await search("history", { date });
+                const prefix = backfill.cachedIndex;
+                const slice: Slice = prefix
+                  ? await ctx.run("cached-index", () =>
+                      cachedSlice(archive, prefix, date, backfill.through),
+                    )
+                  : { date };
+                await search("history", slice);
                 if (progress.blockedUntil) return true;
-                progress.cursor = day(date, -1);
+                if (slice.index) progress.lastIndex = slice.index;
+                progress.cursor = day(slice.from ?? date, -1);
               }
               ctx.set(pass, progress.cursor);
               return true;

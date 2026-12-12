@@ -6,7 +6,32 @@ import { ledger, type Lane } from "./ledger.ts";
 import { z } from "zod";
 
 type Archive = ReturnType<typeof createArchive>;
-export type Slice = { date: string; index?: string };
+export type Slice = { date: string; index?: string; from?: string };
+
+export async function cachedSlice(
+  archive: Archive,
+  prefix: string,
+  date: string,
+  through: string,
+): Promise<Slice> {
+  const iso = (compact: string) =>
+    compact.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+  for await (const index of archive.list(prefix)) {
+    const range = /^(\d{8})-(\d{8})\.jsonl$/.exec(index.slice(prefix.length));
+    if (!range) continue;
+    const from = iso(range[1]),
+      to = iso(range[2]);
+    if (
+      from <= date &&
+      date <= to &&
+      z.iso.date().safeParse(from).success &&
+      z.iso.date().safeParse(to).success
+    )
+      return { date, index, from: from < through ? through : from };
+  }
+  return { date };
+}
+
 const identity = z.looseObject({
   state: z.string(),
   county: z.string(),
@@ -87,8 +112,8 @@ export function discover(
                 if (
                   index &&
                   c.backfill &&
-                  (row.recordDate < c.backfill.through ||
-                    row.recordDate > c.backfill.startFrom)
+                  (row.recordDate < (slice.from ?? c.backfill.through) ||
+                    row.recordDate > (slice.from ? date : c.backfill.startFrom))
                 )
                   continue;
                 if (

@@ -17,6 +17,7 @@ import {
   S3Client,
   paginateListObjectsV2,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   type S3ServiceException,
 } from "@aws-sdk/client-s3";
@@ -53,7 +54,6 @@ function identity({
   state,
   instrumentNumber,
   recordDate,
-  docType,
 }: Row) {
   return {
     requestIdentifier,
@@ -61,7 +61,6 @@ function identity({
     state,
     instrumentNumber,
     recordDate,
-    docType: docType ?? null,
   };
 }
 
@@ -146,8 +145,16 @@ function parseManifest(raw: Buffer, row: Row) {
     if (manifest?.[field] !== value)
       throw new Error("Document identity conflict in manifest");
   }
-  const files: Entry[] = manifest.files;
+  // Clerk labels can change after recording. Only stable fields identify a document.
+  if (manifest.docType != null && typeof manifest.docType !== "string")
+    throw invalid;
   const pdf = manifest.contentType === "application/pdf";
+  // Older EC2 receipts describe the PDF at the top level.
+  if (pdf && manifest.files === undefined) {
+    const { objectKey: key, bytes, sha256 } = manifest;
+    manifest.files = [{ key, bytes, sha256 }];
+  }
+  const files: Entry[] = manifest.files;
   const base = prefix(row);
   if (
     !Array.isArray(files) ||
@@ -200,6 +207,23 @@ function s3(Bucket: string, region: string) {
         if ((error as Error).name === "NoSuchKey") return null;
         throw error;
       }
+    },
+    async verify(file: Entry) {
+      const head = await client.send(
+        new HeadObjectCommand({
+          Bucket,
+          Key: file.key,
+          ChecksumMode: "ENABLED",
+        }),
+      );
+      if (
+        head.ContentLength !== file.bytes ||
+        (head.ChecksumSHA256 &&
+          head.ChecksumType !== "COMPOSITE" &&
+          head.ChecksumSHA256 !==
+            Buffer.from(file.sha256, "hex").toString("base64"))
+      )
+        throw new Error("Corrupt archived file");
     },
     async write(Key: string, Body: Buffer, replace: boolean) {
       try {
@@ -287,6 +311,16 @@ function filesystem(root: string) {
         throw error;
       }
     },
+    async verify(file: Entry) {
+      const stat = await lstat(await pathFor(file.key)).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") throw new Error("Missing archived file");
+          throw error;
+        },
+      );
+      if (!stat.isFile() || stat.size !== file.bytes)
+        throw new Error("Corrupt archived file");
+    },
     async write(key: string, data: Buffer, replace: boolean) {
       const path = await pathFor(key);
       await mkdir(dirname(path), { recursive: true });
@@ -330,11 +364,15 @@ export function createArchive(config: Config) {
       throw new Error(`Archive conflict at ${key}`);
     }
   }
-  async function existing(row: Row, expectedHash?: string) {
+  async function existing(row: Row, audit: boolean, expectedHash?: string) {
     const raw = await get(prefix(row) + "index.json");
     if (!raw) return false;
     const manifest = parseManifest(raw, row);
     for (const file of manifest.files) {
+      if (!audit) {
+        await store.verify(file);
+        continue;
+      }
       const bytes = await get(file.key);
       if (!bytes) throw new Error(`Missing archived file ${file.key}`);
       if (bytes.length !== file.bytes || digest(bytes) !== file.sha256)
@@ -378,18 +416,19 @@ export function createArchive(config: Config) {
     }));
     const receipt = {
       ...identity(row),
+      docType: row.docType ?? null,
       sourceUrl: safeUrl(sourceUrl),
       ...summary(files, pdf),
       fetchSeconds: Math.round(fetchSeconds * 10) / 10,
       storedAt: new Date().toISOString(),
     };
-    if (await existing(row, receipt.sha256)) return;
+    if (await existing(row, true, receipt.sha256)) return;
     for (const [i, file] of files.entries()) {
       // Never replace a committed part. A portal may re-watermark a PDF
       // when recovering an upload interrupted before the receipt.
       if (await store.write(file.key, buffers[i], false)) continue;
       if ((await get(file.key))?.equals(buffers[i])) continue;
-      if (await existing(row, receipt.sha256)) return;
+      if (await existing(row, true, receipt.sha256)) return;
       await put(file.key, buffers[i], true);
     }
     const created = await store.write(
@@ -397,7 +436,7 @@ export function createArchive(config: Config) {
       Buffer.from(JSON.stringify(receipt, null, 2)),
       false,
     );
-    if (!created && !(await existing(row, receipt.sha256)))
+    if (!created && !(await existing(row, true, receipt.sha256)))
       throw new Error("Missing receipt after concurrent write");
   }
   const writes = new Map<string, Promise<void>>();
@@ -415,5 +454,12 @@ export function createArchive(config: Config) {
       if (writes.get(key) === write) writes.delete(key);
     }
   }
-  return { get, put, list, has: existing, save };
+  return {
+    get,
+    put,
+    list,
+    has: (row: Row) => existing(row, false),
+    audit: (row: Row) => existing(row, true),
+    save,
+  };
 }

@@ -2,10 +2,16 @@ import * as r from "@restatedev/restate-sdk";
 import type { Row } from "./archive.ts";
 
 export type Lane = "recent" | "history" | "recovery";
-export type Outcome = "stored" | "transient" | "missing" | "blocked";
+export type Outcome =
+  | "stored"
+  | "skipped"
+  | "transient"
+  | "missing"
+  | "blocked";
 type Pending = { row: Row; attempt: number; due?: number; reason?: Outcome };
 type Counts = {
   stored: number;
+  skipped: number;
   delayed: number;
   review: number;
   recent: number;
@@ -14,6 +20,7 @@ type Counts = {
 };
 const empty = (): Counts => ({
   stored: 0,
+  skipped: 0,
   delayed: 0,
   review: 0,
   recent: 0,
@@ -78,7 +85,8 @@ export const ledger = r.object({
         ctx.clear(key);
         ctx.set(lane, head + 1);
         counts[lane]--;
-        if (result === "stored") {
+        if (result === "stored" || result === "skipped") {
+          if (result === "skipped") counts.skipped = (counts.skipped ?? 0) + 1;
           ctx.set(id, "stored");
           counts.stored++;
         } else {
