@@ -27,6 +27,12 @@ const source = z.strictObject({
   requiresDisclaimer: z.boolean().default(false),
   browserPath: absolute.optional(),
   profileDir: absolute.optional(),
+  browserPdfRedirect: z
+    .strictObject({
+      from: z.string().regex(/^\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)?$/),
+      directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
+    })
+    .optional(),
   retryMs: z.int().min(1000).max(86400000).default(60000),
   pacing: policy.prefault({}),
   recent: z
@@ -78,6 +84,8 @@ export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();
   for (const [name, c] of Object.entries(cfg.counties)) {
+    if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
+      throw Error(name + " PDF delivery requires a browser profile");
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (!c.exitIp) throw Error(name + " needs exitIp");
