@@ -513,3 +513,81 @@ test(
     assert.equal(launches.mock.callCount(), 2);
   },
 );
+
+test(
+  "Chrome permits one configured same-origin PDF delivery hop with a separate permit",
+  offlineChrome,
+  async (t) => {
+    const hits: string[] = [];
+    const url = await portal(t, (req, res) => {
+      hits.push(req.url!);
+      if (req.url === "/") return res.end("landing");
+      if (req.url === "/pdf") {
+        res.writeHead(302, { location: "/UnOfficialDocs/pdf/example.pdf" });
+        return res.end();
+      }
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.7");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    const events: string[] = [];
+    const configured = {
+      ...source,
+      browserPdfRedirect: { from: "/pdf", directory: "/UnOfficialDocs/pdf/" },
+    };
+    const result = await runner.fetch(configured, row, pacing(events));
+    assert.equal(result.kind, "ok");
+    assert.deepEqual(hits, ["/", "/pdf", "/UnOfficialDocs/pdf/example.pdf"]);
+    assert.deepEqual(events, [
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 302",
+      "acquire",
+      "permit 200",
+    ]);
+  },
+);
+
+test(
+  "PDF delivery blocks unconfigured, cross-origin, non-PDF and chained redirects",
+  offlineChrome,
+  async (t) => {
+    const hits: string[] = [];
+    const other = await portal(t, (_, res) => {
+      hits.push("other");
+      res.end("unexpected");
+    });
+    let location = "/files/a.pdf";
+    const url = await portal(t, (req, res) => {
+      if (req.url === "/") return res.end("landing");
+      hits.push(req.url!);
+      res.writeHead(302, {
+        location: req.url === "/pdf" ? location : "/files/b.pdf",
+      });
+      res.end();
+    });
+    const { runner, source } = await browserFixture(t, url);
+    await assert.rejects(runner.fetch(source, row, gate), /redirect/i);
+    assert.deepEqual(hits, ["/pdf"]);
+    const configured = {
+      ...source,
+      browserPdfRedirect: { from: "/pdf", directory: "/files/" },
+    };
+    for (const path of [
+      other.href + "files/a.pdf",
+      "/login",
+      "/files/../a.pdf",
+      "/files/a.pdf?next=x",
+      "/files/a.pdf",
+    ]) {
+      hits.length = 0;
+      location = path;
+      await assert.rejects(runner.fetch(configured, row, gate), /redirect/i);
+      assert.deepEqual(
+        hits,
+        path === "/files/a.pdf" ? ["/pdf", "/files/a.pdf"] : ["/pdf"],
+      );
+    }
+  },
+);

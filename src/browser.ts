@@ -4,7 +4,7 @@ export type Reply = {
   body: Buffer;
   headers: Record<string, string>;
 };
-export const redirects = new Set([301, 302, 303, 307, 308]);
+const redirects = new Set([301, 302, 303, 307, 308]);
 
 export type PageTools = {
   goto(url: string): Promise<Reply>;
@@ -36,8 +36,9 @@ export async function openBrowser(executablePath: string, userDataDir: string) {
     });
 
     let redirect: Reply | undefined;
+    let active: string | undefined;
     page.on("response", (response) => {
-      if (redirects.has(response.status()))
+      if (response.url() === active && redirects.has(response.status()))
         redirect = {
           status: response.status(),
           headers: response.headers(),
@@ -62,7 +63,9 @@ export async function openBrowser(executablePath: string, userDataDir: string) {
         expected = url;
         const r = await page.evaluate(async (target) => {
           const response = await fetch(target, {
-            redirect: "error",
+            // Interception aborts every redirect before the second request.
+            // Chrome then exposes the original 302 and Location to Puppeteer.
+            redirect: "follow",
             signal: AbortSignal.timeout(60000),
           });
           const data = new Uint8Array(await response.arrayBuffer());
@@ -85,11 +88,13 @@ export async function openBrowser(executablePath: string, userDataDir: string) {
       async step<T>(
         call: (url: URL, send: () => Promise<Reply>) => Promise<Reply>,
         action: (page: PageTools) => Promise<T>,
+        pdf?: { from: string; directory: string },
       ) {
         if (busy) throw new Error("Browser session busy");
         busy = true;
         const send = (method: keyof PageTools, target: string) => {
           const url = new URL(target);
+          active = url.href;
           redirect = undefined;
           return call(url, async () => {
             try {
@@ -100,10 +105,35 @@ export async function openBrowser(executablePath: string, userDataDir: string) {
             }
           });
         };
+        const checked = async (method: keyof PageTools, url: string) => {
+          const reply = await send(method, url);
+          if (redirects.has(reply.status))
+            throw new Error("Browser redirect blocked");
+          return reply;
+        };
         try {
           return await action({
-            goto: (url) => send("goto", url),
-            fetch: (url) => send("fetch", url),
+            goto: (url) => checked("goto", url),
+            async fetch(url) {
+              const source = new URL(url);
+              if (!pdf || source.pathname !== pdf.from)
+                return checked("fetch", url);
+              const first = await send("fetch", url);
+              if (!redirects.has(first.status)) return first;
+              const target = new URL(first.headers.location ?? "", source);
+              if (
+                first.status !== 302 ||
+                target.origin !== source.origin ||
+                !target.pathname.startsWith(pdf.directory) ||
+                !/^[\w.-]+\.pdf$/i.test(
+                  target.pathname.slice(pdf.directory.length),
+                ) ||
+                target.search ||
+                target.hash
+              )
+                throw new Error("Browser redirect blocked");
+              return checked("fetch", target.href);
+            },
           });
         } finally {
           busy = false;

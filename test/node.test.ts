@@ -178,3 +178,39 @@ test("only a document in review can be manually retried and it re-enters recover
   assert.equal((await object.status(ctx)).recovery, 0);
   assert.equal((await object.status(ctx)).stored, 1);
 });
+
+test("PDF delivery configuration requires a dedicated browser and a specific directory", () => {
+  const source = {
+    state: "AZ",
+    site: "county",
+    owner: "studio",
+    hosts: ["example.invalid"],
+    docTypes: ["DT"],
+    packagePath: "/tmp/fixture.zip",
+    sha256: "a".repeat(64),
+    browserPath: "/tmp/chrome",
+    profileDir: "/tmp/profile",
+  };
+  const load = (extras: object) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        counties: { county: { ...source, ...extras } },
+      }),
+    );
+  const browserPdfRedirect = {
+    from: "/recdocdata/unofficialpdfdocs.aspx",
+    directory: "/UnOfficialDocs/pdf/",
+  };
+  assert.deepEqual(
+    load({ browserPdfRedirect }).counties.county.browserPdfRedirect,
+    browserPdfRedirect,
+  );
+  for (const directory of ["/", "/../", "/docs", "//example.invalid/"]) {
+    assert.throws(() =>
+      load({ browserPdfRedirect: { ...browserPdfRedirect, directory } }),
+    );
+  }
+  assert.throws(() => load({ browserPdfRedirect, browserPath: undefined }));
+});

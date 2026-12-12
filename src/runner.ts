@@ -1,9 +1,4 @@
-import {
-  openBrowser,
-  redirects,
-  type PageTools,
-  type Reply,
-} from "./browser.ts";
+import { openBrowser, type PageTools, type Reply } from "./browser.ts";
 import type { Row, Part } from "./archive.ts";
 import { load } from "cheerio";
 import { CookieJar } from "tough-cookie";
@@ -21,6 +16,7 @@ export type Source = {
   docTypes: string[];
   browserPath?: string;
   profileDir?: string;
+  browserPdfRedirect?: { from: string; directory: string };
 };
 export type Gate = {
   acquire(): Promise<string>;
@@ -136,13 +132,14 @@ function makeTools(source: Source, state: State, gate: Gate) {
         source.browserPath,
         source.profileDir,
       ));
-      return instance.step(async (url, send) => {
-        checkDestination(source, url);
-        const result = await paced(gate, send);
-        if (redirects.has(result.status))
-          throw new Error("Browser redirect blocked");
-        return result;
-      }, action);
+      return instance.step(
+        async (url, send) => {
+          checkDestination(source, url);
+          return paced(gate, send);
+        },
+        action,
+        source.browserPdfRedirect,
+      );
     },
   };
   return {
