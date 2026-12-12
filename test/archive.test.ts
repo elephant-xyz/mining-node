@@ -8,6 +8,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { createArchive } from "../src/archive.ts";
@@ -237,14 +238,16 @@ test("malformed or inconsistent manifests stop both resume and save", async (t) 
   await assert.rejects(archive.has(row), /manifest/i);
 });
 
-test("resume verifies each archived file even if the receipt is internally consistent", async (t) => {
+test("audit verifies individual content hashes, resume checks file metadata", async (t) => {
   const archive = await local(t);
   await archive.save(row, pages, url, 1);
   await archive.put(prefix + pages[1].name, pages[0].bytes, true);
-  await assert.rejects(archive.has(row), /corrupt|hash/i);
+  await assert.rejects(archive.audit(row), /corrupt|hash/i);
+  await archive.put(prefix + pages[1].name, Buffer.alloc(1), true);
+  await assert.rejects(archive.has(row), /corrupt/i);
   const empty = await local(t);
   await empty.put(index, (await archive.get(index))!);
-  await assert.rejects(empty.has(row), /missing/i);
+  await assert.rejects(empty.has(row), { code: "ENOENT" });
 });
 
 const s3Config = {
@@ -253,12 +256,68 @@ const s3Config = {
   region: "us-east-2",
 };
 
+test("legacy PDF skips use only the receipt and S3 metadata, even after a label change", async (t) => {
+  const archive = createArchive(s3Config);
+  const receipt = {
+    ...row,
+    docType: "MORTGAGE",
+    sourceUrl: url,
+    fetchSeconds: 1,
+    storedAt: new Date().toISOString(),
+    contentType: "application/pdf",
+    bytes: pdf.bytes.length,
+    objectKey: prefix + pdf.name,
+    sha256: digest(pdf.bytes),
+  };
+  const meta = {
+    ContentLength: receipt.bytes,
+    ChecksumSHA256: Buffer.from(receipt.sha256, "hex").toString("base64"),
+    ChecksumType: "FULL_OBJECT",
+  };
+  const calls: string[] = [];
+  t.mock.method(
+    S3Client.prototype,
+    "send",
+    async (cmd: GetObjectCommand | HeadObjectCommand) => {
+      calls.push(cmd.constructor.name);
+      if (cmd instanceof HeadObjectCommand) {
+        assert.equal(cmd.input.Key, receipt.objectKey);
+        assert.equal(cmd.input.ChecksumMode, "ENABLED");
+        return meta;
+      }
+      assert.equal(cmd.input.Key, index);
+      return {
+        Body: {
+          transformToByteArray: async () =>
+            Buffer.from(JSON.stringify(receipt)),
+        },
+      };
+    },
+  );
+  assert.equal(
+    await archive.has({ ...row, docType: "MORTGAGE NO INTANGIBLE TAXES" }),
+    true,
+  );
+  assert.deepEqual(calls, ["GetObjectCommand", "HeadObjectCommand"]);
+  // Old jobs may use a numeric label. It isn't part of the document key.
+  Object.assign(receipt, { docType: 1 });
+  assert.equal(await archive.has(row), true);
+  meta.ChecksumSHA256 = "wrong";
+  await assert.rejects(archive.has(row), /corrupt/i);
+  meta.ChecksumType = "COMPOSITE";
+  assert.equal(await archive.has(row), true);
+  meta.ContentLength--;
+  await assert.rejects(archive.has(row), /corrupt/i);
+  Object.assign(receipt, { files: null });
+  await assert.rejects(archive.has(row), /manifest/i);
+});
+
 test("S3 publishes conditional, checksummed objects and reads them back on conflict", async (t) => {
   const objects = new Map<string, Buffer>();
   t.mock.method(
     S3Client.prototype,
     "send",
-    async (cmd: PutObjectCommand | GetObjectCommand) => {
+    async (cmd: PutObjectCommand | GetObjectCommand | HeadObjectCommand) => {
       assert.equal(cmd.input.Bucket, s3Config.bucket);
       const key = cmd.input.Key!;
       const current = objects.get(key);
@@ -281,6 +340,8 @@ test("S3 publishes conditional, checksummed objects and reads them back on confl
         return {};
       }
       if (!current) throw Object.assign(new Error(), { name: "NoSuchKey" });
+      if (cmd instanceof HeadObjectCommand)
+        return { ContentLength: current.length };
       return { Body: { transformToByteArray: async () => current } };
     },
   );

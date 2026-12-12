@@ -59,6 +59,25 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     readConfig(
       JSON.stringify({ ...c, counties: { duval: { ...base, ...extras } } }),
     );
+  const cached = (options: object) =>
+    load({
+      exitIp: "192.0.2.1",
+      params: { disclaimerApproved: true },
+      backfill: {
+        ...base.backfill,
+        cachedIndex: "indexes/duval/old/",
+        ...options,
+      },
+    });
+  assert.ok(cached({}).counties.duval.backfill?.cachedIndex);
+  assert.throws(
+    () => cached({ cachedIndex: "indexes/other/old/" }),
+    /backfill/,
+  );
+  assert.throws(
+    () => cached({ importIndex: "indexes/duval/other/" }),
+    /backfill/,
+  );
   assert.throws(() => load({}), /exitIp/);
   assert.throws(() => load({ exitIp: "192.0.2.1" }), /disclaimer/);
   assert.equal(
@@ -177,6 +196,20 @@ test("only a document in review can be manually retried and it re-enters recover
   assert.equal(await object.retry(ctx, id), false);
   assert.equal((await object.status(ctx)).recovery, 0);
   assert.equal((await object.status(ctx)).stored, 1);
+  // Existing Restate counts predate the skip counter.
+  const counts = rows.get("counts") as { skipped?: number };
+  delete counts.skipped;
+  const old = { ...row, requestIdentifier: "demo-or:2", instrumentNumber: "2" };
+  await object.enqueue(ctx, { lane: "history", rows: [old] });
+  await object.finish(ctx, {
+    lane: "history",
+    result: "skipped",
+    retryMs: 1000,
+  });
+  await object.enqueue(ctx, { lane: "history", rows: [old] });
+  assert.equal((await object.status(ctx)).stored, 2);
+  assert.equal((await object.status(ctx)).skipped, 1);
+  assert.equal(await object.next(ctx, "history"), null);
 });
 
 test("PDF delivery configuration requires a dedicated browser and a specific directory", () => {

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { randomInt, createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
+import { createArchive } from "../src/archive.ts";
 import { start } from "../src/main.ts";
 import { createServer } from "node:http2";
 import * as r from "@restatedev/restate-sdk";
@@ -64,6 +65,7 @@ test(
       Buffer.from(`
  export async function open({tools}){tools.session.ready=true}
  export async function list({window,tools}){
+   if (window.from==="2026-11-03" || window.from==="2026-11-04")throw Error("searched cached date")
    if (window.from==="2026-11-02") {
      await tools.http.request({url:"https://example.invalid/list"})
      return {rows:[],truncated:false,portalTotal:0}
@@ -74,6 +76,7 @@ test(
  }
  export async function fetch({row,tools}){
    if(!tools.session.ready)throw Error('missing session')
+   if(["108","109"].includes(row.instrumentNumber))throw Error("fetched archived document")
    if(row.instrumentNumber==="106")return {kind:"missing",reason:"Not published"}
    if(row.instrumentNumber==="102" && !tools.session.failed){tools.session.failed=true;return {kind:"transient",reason:"temporary"}}
    await tools.store.saveDocument(row,[{name:"document.pdf",bytes:Buffer.from("%PDF-1.4\\n%%EOF")}])
@@ -211,7 +214,27 @@ test(
     await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
     const imported = join(root, "indexes/demo/legacy");
     await mkdir(imported, { recursive: true });
-    const rows = ["101", "104", "105", "106"]
+    const archive = createArchive({ provider: "filesystem", root });
+    for (const id of ["108", "109"]) {
+      const row = {
+        state: "FL",
+        county: "demo",
+        requestIdentifier: "demo-or:" + id,
+        instrumentNumber: id,
+        recordDate: "2026-11-01",
+      };
+      await archive.save(
+        row,
+        [{ name: "document.pdf", bytes: Buffer.from("%PDF-1.4\n%%EOF") }],
+        "https://example.invalid/old",
+        1,
+      );
+      const key = "documents/FL/demo/2026/" + id + "/index.json";
+      const legacy = JSON.parse((await archive.get(key))!.toString());
+      delete legacy.files;
+      await archive.put(key, Buffer.from(JSON.stringify(legacy)), true);
+    }
+    const rows = ["101", "108", "109", "104", "105", "106"]
       .map((id) =>
         JSON.stringify({
           state: "FL",
@@ -256,10 +279,11 @@ test(
       firstImport.lastIndex,
       "indexes/demo/legacy/20261101-20261101.jsonl",
     );
-    await eventually(
+    const importedStatus = await eventually(
       () => rpc("DocumentLedger/demo/status"),
-      (s) => s.stored === 5 && s.delayed === 1,
+      (s) => s.stored === 7 && s.delayed === 1,
     );
+    assert.equal(importedStatus.skipped, 2);
     assert.ok(await receipt("104"));
     assert.ok(await receipt("107"));
     assert.equal(await receipt("105"), null);
@@ -298,11 +322,26 @@ test(
       },
     );
     await rpc("SitePacer/demo/release", { id: permit.id, status: 200 });
+    const cached = ["2026-11-03", "2026-11-04", "2026-11-05"].map((date) =>
+      JSON.stringify({
+        state: "FL",
+        county: "demo",
+        recordDate: date,
+        docTypeCode: "MTG",
+        instrumentNumber: date,
+        requestIdentifier: "demo-or:" + date,
+      }),
+    );
+    await writeFile(
+      join(imported, "20261103-20261105.jsonl"),
+      cached.join("\n"),
+    );
     Object.assign(cfg.counties.demo, {
       enabled: true,
       backfill: {
         pass: "probe",
-        startFrom: "2026-11-02",
+        startFrom: "2026-11-04",
+        cachedIndex: "indexes/demo/legacy/",
         through: "2026-11-02",
       },
     });
@@ -313,6 +352,10 @@ test(
     );
     assert.equal(held.gaps, 0);
     assert.equal(held.cursor, "2026-11-02");
+    assert.ok(await receipt("2026-11-03"));
+    assert.ok(await receipt("2026-11-04"));
+    assert.equal(await receipt("2026-11-05"), null);
+    assert.equal(held.lastIndex, "indexes/demo/legacy/20261103-20261105.jsonl");
     assert.equal(requests, 0);
     assert.equal(checks, 1);
     exitIp = "192.0.2.1";

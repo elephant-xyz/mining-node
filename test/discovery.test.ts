@@ -6,15 +6,15 @@ import { createRunner } from "../src/runner.ts";
 import { discover } from "../src/discovery.ts";
 import type { County } from "../src/config.ts";
 
-test("a multi-batch index is read once, with at most 100 rows in each ledger call", async (t) => {
-  const index = "indexes/demo/full/20261101-20261101.jsonl";
+test("batch a saved index once per run and preserve the original dates on recovery", async (t) => {
+  const index = "indexes/demo/full/20261031-20261102.jsonl";
   const date = "2026-11-01";
   const archive = createArchive({ provider: "filesystem", root: "/unused" });
   const c = {
     county: "demo",
     state: "FL",
     docTypes: ["MTG"],
-    backfill: { startFrom: date, through: date },
+    backfill: { startFrom: "2026-11-02", through: "2026-10-31" },
   } as County;
   const body = Buffer.from(
     Array.from({ length: 201 }, (_, i) =>
@@ -23,7 +23,7 @@ test("a multi-batch index is read once, with at most 100 rows in each ledger cal
         state: "FL",
         instrumentNumber: String(i),
         requestIdentifier: "demo-or:" + i,
-        recordDate: date,
+        recordDate: i === 0 ? "2026-10-31" : i === 200 ? "2026-11-02" : date,
       }),
     ).join("\n"),
   );
@@ -57,4 +57,14 @@ test("a multi-batch index is read once, with at most 100 rows in each ledger cal
   assert.deepEqual(result.gaps, []);
   assert.deepEqual(sizes, [100, 100, 1]);
   assert.equal(read.mock.callCount(), 1);
+
+  // The operator removed backfill before a one-day cached gap retried.
+  sizes.length = 0;
+  const replay = await workflow.run(ctx, {
+    c: { ...c, backfill: undefined },
+    slice: { index, date, from: date },
+    lane: "recovery",
+  });
+  assert.deepEqual(replay.gaps, []);
+  assert.deepEqual(sizes, [99, 100]);
 });
