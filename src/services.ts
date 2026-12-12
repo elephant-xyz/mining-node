@@ -207,7 +207,11 @@ export function services(
                   return next;
                 });
                 if (index) {
-                  await search("history", { date, index });
+                  await search("history", {
+                    date,
+                    index,
+                    from: backfill.through,
+                  });
                   ctx.set(pass + ":last", index);
                   progress.lastIndex = index;
                   return true;

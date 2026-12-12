@@ -141,13 +141,11 @@ function parseManifest(raw: Buffer, row: Row) {
   } catch {
     throw invalid;
   }
+  // Clerk labels can change after recording. Only stable fields identify a document.
   for (const [field, value] of Object.entries(identity(row))) {
     if (manifest?.[field] !== value)
       throw new Error("Document identity conflict in manifest");
   }
-  // Clerk labels can change after recording. Only stable fields identify a document.
-  if (manifest.docType != null && typeof manifest.docType !== "string")
-    throw invalid;
   const pdf = manifest.contentType === "application/pdf";
   // Older EC2 receipts describe the PDF at the top level.
   if (pdf && manifest.files === undefined) {
@@ -312,12 +310,7 @@ function filesystem(root: string) {
       }
     },
     async verify(file: Entry) {
-      const stat = await lstat(await pathFor(file.key)).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") throw new Error("Missing archived file");
-          throw error;
-        },
-      );
+      const stat = await lstat(await pathFor(file.key));
       if (!stat.isFile() || stat.size !== file.bytes)
         throw new Error("Corrupt archived file");
     },

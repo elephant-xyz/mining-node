@@ -55,6 +55,9 @@ export function discover(
         { c, slice, lane }: { c: County; slice: Slice; lane: Lane },
       ) => {
         const { date, index } = slice;
+        // A gap can outlive the configuration that selected these dates.
+        const from = slice.from ?? c.backfill?.through;
+        const to = slice.from ? date : c.backfill?.startFrom;
         const compact = date.replaceAll("-", "");
         const key =
           index ?? `indexes/${c.county}/${ctx.key}/${compact}-${compact}.jsonl`;
@@ -111,9 +114,8 @@ export function discover(
                   throw Error();
                 if (
                   index &&
-                  c.backfill &&
-                  (row.recordDate < (slice.from ?? c.backfill.through) ||
-                    row.recordDate > (slice.from ? date : c.backfill.startFrom))
+                  ((from && row.recordDate < from) ||
+                    (to && row.recordDate > to))
                 )
                   continue;
                 if (

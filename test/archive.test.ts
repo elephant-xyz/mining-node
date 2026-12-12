@@ -247,7 +247,7 @@ test("audit verifies individual content hashes, resume checks file metadata", as
   await assert.rejects(archive.has(row), /corrupt/i);
   const empty = await local(t);
   await empty.put(index, (await archive.get(index))!);
-  await assert.rejects(empty.has(row), /missing/i);
+  await assert.rejects(empty.has(row), { code: "ENOENT" });
 });
 
 const s3Config = {
@@ -299,6 +299,9 @@ test("legacy PDF skips use only the receipt and S3 metadata, even after a label 
     true,
   );
   assert.deepEqual(calls, ["GetObjectCommand", "HeadObjectCommand"]);
+  // Old jobs may use a numeric label. It isn't part of the document key.
+  Object.assign(receipt, { docType: 1 });
+  assert.equal(await archive.has(row), true);
   meta.ChecksumSHA256 = "wrong";
   await assert.rejects(archive.has(row), /corrupt/i);
   meta.ChecksumType = "COMPOSITE";
