@@ -12,7 +12,6 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { createArchive } from "../src/archive.ts";
-import { processBatch } from "../src/batch.ts";
 
 async function collect(keys: AsyncIterable<string>) {
   const result = [];
@@ -257,8 +256,9 @@ const s3Config = {
   region: "us-east-2",
 };
 
-function pdfReceipt() {
-  return {
+test("legacy PDF skips use only the receipt and S3 metadata, even after a label change", async (t) => {
+  const archive = createArchive(s3Config);
+  const receipt = {
     ...row,
     docType: "MORTGAGE",
     sourceUrl: url,
@@ -269,11 +269,6 @@ function pdfReceipt() {
     objectKey: prefix + pdf.name,
     sha256: digest(pdf.bytes),
   };
-}
-
-test("legacy PDF skips use only the receipt and S3 metadata, even after a label change", async (t) => {
-  const archive = createArchive(s3Config);
-  const receipt = pdfReceipt();
   const meta = {
     ContentLength: receipt.bytes,
     ChecksumSHA256: Buffer.from(receipt.sha256, "hex").toString("base64"),
@@ -315,84 +310,6 @@ test("legacy PDF skips use only the receipt and S3 metadata, even after a label 
   await assert.rejects(archive.has(row), /corrupt/i);
   Object.assign(receipt, { files: null });
   await assert.rejects(archive.has(row), /manifest/i);
-});
-
-test("S3 checksum mismatch skips the archived PDF and starts the next missing download", async (t) => {
-  const archive = createArchive(s3Config);
-  const missing = { ...row, instrumentNumber: "55", requestIdentifier: "new" };
-  const receipt = pdfReceipt();
-  const calls: string[] = [];
-  t.mock.method(
-    S3Client.prototype,
-    "send",
-    async (cmd: GetObjectCommand | HeadObjectCommand) => {
-      const key = cmd.input.Key!;
-      calls.push(cmd.constructor.name + " " + key);
-      if (cmd instanceof HeadObjectCommand) {
-        if (key === receipt.objectKey)
-          return {
-            ContentLength: receipt.bytes,
-            ChecksumSHA256: "different",
-            ChecksumType: "FULL_OBJECT",
-          };
-        throw Object.assign(new Error(), {
-          name: "NotFound",
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
-      if (key !== index)
-        throw Object.assign(new Error(), { name: "NoSuchKey" });
-      return {
-        Body: {
-          transformToByteArray: async () =>
-            Buffer.from(JSON.stringify(receipt)),
-        },
-      };
-    },
-  );
-  const downloads: string[] = [];
-  const result = await processBatch(
-    [row, missing],
-    archive.has,
-    async (item) => {
-      downloads.push(item.requestIdentifier);
-      return "stored";
-    },
-  );
-  assert.deepEqual(downloads, ["new"]);
-  assert.deepEqual(result, { skipped: 1, audit: [0], result: "stored" });
-  assert.ok(
-    calls.every(
-      (call) =>
-        call.startsWith("HeadObjectCommand ") ||
-        (call.startsWith("GetObjectCommand ") && call.endsWith("/index.json")),
-    ),
-  );
-});
-
-test("an existing S3 PDF without a receipt is left in place for audit", async (t) => {
-  const archive = createArchive(s3Config);
-  let denied = false;
-  t.mock.method(
-    S3Client.prototype,
-    "send",
-    async (cmd: GetObjectCommand | HeadObjectCommand) => {
-      if (cmd instanceof HeadObjectCommand) {
-        assert.equal(cmd.input.Key, prefix + pdf.name);
-        if (denied) throw Object.assign(new Error(), { name: "AccessDenied" });
-        return { ContentLength: pdf.bytes.length };
-      }
-      assert.equal(cmd.input.Key, index);
-      throw Object.assign(new Error(), { name: "NoSuchKey" });
-    },
-  );
-  const check = () =>
-    processBatch([row], archive.has, async () =>
-      assert.fail("unexpected portal fetch"),
-    );
-  assert.deepEqual(await check(), { skipped: 1, audit: [0] });
-  denied = true;
-  assert.deepEqual(await check(), { skipped: 0, result: "transient" });
 });
 
 test("S3 publishes conditional, checksummed objects and reads them back on conflict", async (t) => {

@@ -67,6 +67,7 @@ export function services(
         doc.sourceUrl,
         (Date.now() - t) / 1000,
         doc.expectedParts,
+        c.generation,
       );
       return "stored";
     } catch {
@@ -88,7 +89,7 @@ export function services(
         ctx.run("download", () =>
           processBatch(
             rows,
-            archive.has,
+            (row) => archive.present(row, c.generation),
             archiveOnly ? undefined : (row) => download(c, row),
           ),
         ),
