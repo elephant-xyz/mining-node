@@ -335,8 +335,8 @@ const offlineChrome = {
     !existsSync(chrome) &&
     "Set CHROME_PATH to enable local browser integration",
 };
-async function browserFixture(t: TestContext, url: URL) {
-  const { runner, source } = await fixture(t, browserHandler);
+async function browserFixture(t: TestContext, url: URL, code = browserHandler) {
+  const { runner, source } = await fixture(t, code);
   source.browserPath = chrome;
   source.profileDir = source.packagePath + ".profile";
   source.hosts = [url.host];
@@ -851,24 +851,22 @@ test(
         );
       });
     });
-    const { runner, source } = await fixture(
+    const { runner, source } = await browserFixture(
       t,
+      url,
       `
     export function open(){}
     export function list({tools,params}){
       return tools.browser.step("search",async page=>{
         if(!page.submitSearch) throw Error("search unavailable");
         await page.goto(params.url);
-        const reply=await page.submitSearch("code=DT&code=MTG","/ignored");
+        const reply=await page.submitSearch("code=DT&code=MTG","/ignored")
+          .catch(error=>{throw Error("Rejected search: "+error.message)});
         return {rows:[],gaps:JSON.parse(reply.body.toString()),truncated:false,portalTotal:0};
       });
     }
   `,
     );
-    source.browserPath = chrome;
-    source.profileDir = source.packagePath + ".profile";
-    source.hosts = [url.host];
-    source.params = { url: url.href };
     await assert.rejects(
       runner.list(source, dates, gate),
       /search unavailable/,
@@ -915,7 +913,7 @@ test(
     const foreign = url.href.replace("127.0.0.1", "localhost") + "search";
     source.hosts.push(new URL(foreign).host);
     await assert.rejects(use(2, gate, foreign), /operator review/);
-    await assert.rejects(use(3, gate, foreign), /origin/i);
+    await assert.rejects(use(3, gate, foreign), /Rejected search: .*origin/i);
     assert.deepEqual(hits, [
       "GET /",
       "POST /search",

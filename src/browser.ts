@@ -107,6 +107,7 @@ export async function openBrowser(
         return { ...r, body: Buffer.from(r.body, "base64") };
       },
     };
+    type Method = keyof typeof transport;
     let busy = false;
     return {
       async step<T>(
@@ -117,11 +118,7 @@ export async function openBrowser(
       ) {
         if (busy) throw new Error("Browser session busy");
         busy = true;
-        const send = (
-          method: keyof typeof transport,
-          target: string,
-          body?: string,
-        ) => {
+        const send = (method: Method, target: string, body?: string) => {
           const url = new URL(target);
           active = url.href;
           redirect = undefined;
@@ -134,11 +131,7 @@ export async function openBrowser(
             }
           });
         };
-        const checked = async (
-          method: keyof typeof transport,
-          url: string,
-          body?: string,
-        ) => {
+        const checked = async (method: Method, url: string, body?: string) => {
           const reply = await send(method, url, body);
           if (redirects.has(reply.status))
             throw new Error("Browser redirect blocked");
@@ -149,7 +142,7 @@ export async function openBrowser(
             goto: (url) => checked("goto", url),
             ...(operator && search
               ? {
-                  submitSearch(body: string) {
+                  async submitSearch(body: string) {
                     if (
                       typeof body !== "string" ||
                       new URL(page.url()).origin !== new URL(search).origin
