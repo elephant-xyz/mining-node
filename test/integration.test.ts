@@ -103,7 +103,6 @@ test(
           enabled: true,
           site: "demo",
           retryMs: 2000,
-          exitIp: "192.0.2.1",
           hosts: ["example.invalid"],
           packagePath,
           sha256: createHash("sha256").update(bytes).digest("hex"),
@@ -332,24 +331,24 @@ test(
       interval: 150,
     });
 
-    // A failed exit check holds this exact date, even when the fleet polls again.
+    // A refused site permit holds the exact date across fleet polls.
     const starts: number[] = [];
     let slow = "";
     const releaseSlow = Promise.withResolvers<void>();
     const releaseLimited = Promise.withResolvers<void>();
     const limitedRequests: string[] = [];
     const fetchLocal = globalThis.fetch;
-    let checks = 0;
+    let permits = 0;
     let requests = 0;
-    let exitIp = "192.0.2.2";
     t.mock.method(
       globalThis,
       "fetch",
       async (url: string, init?: RequestInit) => {
-        if (String(url) === "https://api64.ipify.org") {
-          checks++;
-          return new Response(exitIp);
-        }
+        if (
+          String(url) === ingress + "/SitePacer/demo/acquire" &&
+          ++permits === 1
+        )
+          return Response.json({ blocked: true });
         if (String(url) === "https://example.invalid/list") {
           requests++;
           return new Response("ok");
@@ -402,7 +401,7 @@ test(
     await writeFile(config, JSON.stringify(cfg));
     const held = await eventually(
       () => rpc("HarvestCounty/demo/status"),
-      (s) => checks > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
+      (s) => permits > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
     );
     assert.equal(held.gaps, 0);
     assert.equal(held.cursor, "2026-11-02");
@@ -411,14 +410,13 @@ test(
     assert.equal(await receipt("2026-11-05"), null);
     assert.equal(held.lastIndex, "indexes/demo/legacy/20261103-20261105.jsonl");
     assert.equal(requests, 0);
-    assert.equal(checks, 1);
-    exitIp = "192.0.2.1";
+    assert.equal(permits, 1);
     await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => s.lastSearch === "2026-11-02",
     );
     assert.equal(requests, 1);
-    assert.equal(checks, 2);
+    assert.equal(permits, 2);
 
     // Either slot can get the first permit. Hold it until the other slot
     // has been refilled and saved the third row.

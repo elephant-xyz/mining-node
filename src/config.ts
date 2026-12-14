@@ -23,59 +23,62 @@ const login = z.strictObject({
   username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
   password: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
 });
-const source = z.strictObject({
-  login: login.optional(),
-  generation: z.int().positive().default(1),
-  enabled: z.boolean().default(false),
-  owner: slug,
-  state: z.string().regex(/^[A-Z]{2}$/),
-  site: slug,
-  packagePath: absolute,
-  sha256: z.string().regex(/^[0-9a-f]{64}$/),
-  hosts: z.array(z.hostname()).min(1),
-  params: z.record(z.string(), z.unknown()).default({}),
-  docTypes: z.array(z.string().min(1)).min(1),
-  exitIp: z.union([z.ipv4(), z.ipv6()]).optional(),
-  requiresDisclaimer: z.boolean().default(false),
-  browserPath: absolute.optional(),
-  operatorBrowser: z.boolean().optional(),
-  browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
-  profileDir: absolute.optional(),
-  browserPdfRedirect: z
-    .strictObject({
-      from: z.string().regex(/^\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)?$/),
-      directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
-    })
-    .optional(),
-  retryMs: z.int().min(1000).max(86400000).default(60000),
-  pacing: policy.prefault({}),
-  recent: z
-    .strictObject({
-      timeZone: z.string().refine((t) => {
-        try {
-          new Intl.DateTimeFormat("en", { timeZone: t });
-          return true;
-        } catch {
-          return false;
-        }
-      }),
-      runAt: z
-        .string()
-        .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
-        .default("02:00"),
-      lookbackDays: z.int().min(1).max(365).default(30),
-    })
-    .optional(),
-  backfill: z
-    .strictObject({
-      startFrom: date,
-      through: date,
-      importIndex: indexPrefix,
-      cachedIndex: indexPrefix,
-      pass: slug.default("initial"),
-    })
-    .optional(),
-});
+const source = z
+  .strictObject({
+    login: login.optional(),
+    generation: z.int().positive().default(1),
+    enabled: z.boolean().default(false),
+    owner: slug,
+    state: z.string().regex(/^[A-Z]{2}$/),
+    site: slug,
+    packagePath: absolute,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    hosts: z.array(z.hostname()).min(1),
+    params: z.record(z.string(), z.unknown()).default({}),
+    docTypes: z.array(z.string().min(1)).min(1),
+    // Read old configs without carrying obsolete network settings into sessions.
+    exitIp: z.unknown().optional(),
+    requiresDisclaimer: z.boolean().default(false),
+    browserPath: absolute.optional(),
+    operatorBrowser: z.boolean().optional(),
+    browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
+    profileDir: absolute.optional(),
+    browserPdfRedirect: z
+      .strictObject({
+        from: z.string().regex(/^\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)?$/),
+        directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
+      })
+      .optional(),
+    retryMs: z.int().min(1000).max(86400000).default(60000),
+    pacing: policy.prefault({}),
+    recent: z
+      .strictObject({
+        timeZone: z.string().refine((t) => {
+          try {
+            new Intl.DateTimeFormat("en", { timeZone: t });
+            return true;
+          } catch {
+            return false;
+          }
+        }),
+        runAt: z
+          .string()
+          .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+          .default("02:00"),
+        lookbackDays: z.int().min(1).max(365).default(30),
+      })
+      .optional(),
+    backfill: z
+      .strictObject({
+        startFrom: date,
+        through: date,
+        importIndex: indexPrefix,
+        cachedIndex: indexPrefix,
+        pass: slug.default("initial"),
+      })
+      .optional(),
+  })
+  .transform(({ exitIp: _legacy, ...county }) => county);
 const schema = z.strictObject({
   platform: updatesSchema.optional(),
   updates: updatesSchema.optional(),
@@ -134,7 +137,6 @@ export function readConfig(yaml: string): Config {
     }
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
-    if (!c.exitIp) throw Error(name + " needs exitIp");
     if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
       throw Error(name + " requires disclaimer approval");
     if (!c.backfill && !c.recent) throw Error(name + " missing schedule");
@@ -149,7 +151,7 @@ export function readConfig(yaml: string): Config {
       throw Error(name + " invalid backfill");
     if (Boolean(c.browserPath) !== Boolean(c.profileDir))
       throw Error(name + " needs browserPath and profileDir together");
-    const settings = JSON.stringify([c.pacing, c.exitIp]);
+    const settings = JSON.stringify(c.pacing);
     if (sites.has(c.site) && sites.get(c.site) !== settings)
       throw Error("Inconsistent site policy for " + c.site);
     sites.set(c.site, settings);
