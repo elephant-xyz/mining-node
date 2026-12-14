@@ -734,3 +734,81 @@ test("login failures stop repeated attempts without disclosing the response", as
     assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
   }
 });
+
+test(
+  "operator Chrome waits for a person and retains the same session across clearance",
+  offlineChrome,
+  async (t) => {
+    const launch = puppeteer.launch.bind(puppeteer);
+    const launches = t.mock.method(
+      puppeteer,
+      "launch",
+      (options: Parameters<typeof puppeteer.launch>[0]) =>
+        launch({ ...options, headless: true }),
+    );
+    let denial = 0;
+    const hits: string[] = [];
+    const url = await portal(t, (req, res) => {
+      hits.push(req.url!);
+      if (denial === 200) return res.end("Access denied");
+      if (denial) {
+        res.writeHead(denial, { location: "/manual" });
+        return res.end();
+      }
+      if (req.url === "/manual") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": "session=fixture; Path=/; HttpOnly",
+        });
+        return res.end('<link rel="icon" href="data:,">fixture');
+      }
+      if (req.headers.cookie !== "session=fixture")
+        return res.end("no session");
+      if (req.url === "/") return res.end("authorized");
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.4\n%%EOF");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    const use = (clearChallenge: number, permit: Gate) =>
+      runner.fetch(
+        { ...source, operatorBrowser: true, pacing: { clearChallenge } },
+        row,
+        permit,
+      );
+    await assert.rejects(
+      use(0, {
+        ...gate,
+        async acquire() {
+          throw Error("Assignment changed");
+        },
+      }),
+      /Assignment changed/,
+    );
+    const events: string[] = [];
+    await assert.rejects(use(1, pacing(events)), /operator review/);
+    assert.deepEqual(events, ["acquire", "challenge", "permit 0"]);
+    assert.deepEqual(hits, []);
+    const held = launches.mock.calls[1];
+    assert.equal(held.arguments[0]?.headless, false);
+    const browser = await held.result;
+    const [manual] = await browser!.pages();
+    await manual.goto(url.href + "manual");
+    const result = await use(2, gate);
+    assert.equal(result.kind, "ok");
+    assert.deepEqual(hits, ["/manual", "/", "/pdf"]);
+    let clear = 2;
+    for (denial of [302, 200, 402]) {
+      const stopped: string[] = [];
+      hits.length = 0;
+      await assert.rejects(use(clear++, pacing(stopped)), /operator review/);
+      assert.deepEqual(stopped, ["acquire", "challenge", "permit " + denial]);
+      assert.deepEqual(hits, ["/"]);
+    }
+    denial = 0;
+    assert.equal((await use(clear, gate)).kind, "ok");
+    assert.equal(launches.mock.callCount(), 2);
+    await rm(source.packagePath);
+    await assert.rejects(use(clear + 1, gate), { code: "ENOENT" });
+    assert.equal(browser!.connected, false);
+  },
+);

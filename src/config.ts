@@ -38,6 +38,7 @@ const source = z.strictObject({
   exitIp: z.union([z.ipv4(), z.ipv6()]).optional(),
   requiresDisclaimer: z.boolean().default(false),
   browserPath: absolute.optional(),
+  operatorBrowser: z.boolean().optional(),
   profileDir: absolute.optional(),
   browserPdfRedirect: z
     .strictObject({
@@ -94,6 +95,13 @@ export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();
   for (const [name, c] of Object.entries(cfg.counties)) {
+    if (
+      c.operatorBrowser &&
+      (!c.browserPath || !c.profileDir || c.browserPdfRedirect)
+    )
+      throw Error(
+        name + " needs a dedicated browser profile without PDF redirects",
+      );
     if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
       throw Error(name + " PDF delivery requires a browser profile");
     if (c.login) {

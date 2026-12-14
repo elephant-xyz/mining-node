@@ -11,14 +11,21 @@ export type PageTools = {
   fetch(url: string): Promise<Reply>;
 };
 
-export async function openBrowser(executablePath: string, userDataDir: string) {
+export async function openBrowser(
+  executablePath: string,
+  userDataDir: string,
+  operator = false,
+) {
   const browser = await puppeteer.launch({
     executablePath,
     userDataDir,
-    headless: true,
+    headless: !operator,
   });
   try {
+    // Keep the original blank tab for the person. Handlers only see the restricted page.
+    const manual = operator ? (await browser.pages())[0] : undefined;
     const page = await browser.newPage();
+    await manual?.bringToFront();
     await page.setBypassServiceWorker(true);
     await page.setCacheEnabled(false);
     await page.setJavaScriptEnabled(false);

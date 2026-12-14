@@ -59,6 +59,26 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     readConfig(
       JSON.stringify({ ...c, counties: { duval: { ...base, ...extras } } }),
     );
+  const operator = {
+    exitIp: "192.0.2.1",
+    params: { disclaimerApproved: true },
+    operatorBrowser: true,
+  };
+  assert.throws(() => load(operator), /profile/);
+  const visible = {
+    ...operator,
+    browserPath: "/chrome",
+    profileDir: "/profile",
+  };
+  assert.ok(load(visible).counties.duval.operatorBrowser);
+  assert.throws(
+    () =>
+      load({
+        ...visible,
+        browserPdfRedirect: { from: "/viewer", directory: "/files/" },
+      }),
+    /redirect/i,
+  );
   const form = {
     url: "https://or.duvalclerk.com/signin",
     deniedPath: "/Message.aspx",

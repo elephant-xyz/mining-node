@@ -18,6 +18,8 @@ export type Source = {
   params: Record<string, unknown>;
   docTypes: string[];
   browserPath?: string;
+  operatorBrowser?: boolean;
+  pacing?: { clearChallenge: number };
   profileDir?: string;
   browserPdfRedirect?: { from: string; directory: string };
 };
@@ -47,12 +49,13 @@ type RequestSpec = {
 type State = {
   session: Record<string, unknown>;
   jar: CookieJar;
+  awaitingOperator?: boolean;
   browser?: Awaited<ReturnType<typeof openBrowser>>;
 };
 
-async function paced(
+async function paced<T extends Reply>(
   gate: Gate,
-  send: () => Promise<Reply>,
+  send: () => Promise<T>,
   denied?: (reply: Reply, sample: string) => boolean,
 ) {
   const id = await gate.acquire();
@@ -201,14 +204,35 @@ function makeTools(source: Source, state: State, gate: Gate) {
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
       if (state.browser && !state.browser.connected()) delete state.browser;
-      const instance = (state.browser ??= await openBrowser(
-        source.browserPath,
-        source.profileDir,
-      ));
-      return instance.step(
+      if (!state.browser) {
+        state.browser = await openBrowser(
+          source.browserPath,
+          source.profileDir,
+          source.operatorBrowser,
+        );
+        state.awaitingOperator = source.operatorBrowser;
+      }
+      if (state.awaitingOperator)
+        return paced(gate, async () => {
+          await gate.challenge();
+          state.awaitingOperator = false;
+          throw Error("Browser needs operator review");
+        });
+      return state.browser.step(
         async (url, send) => {
           checkDestination(source, url);
-          return paced(gate, send);
+          return paced(
+            gate,
+            send,
+            source.operatorBrowser
+              ? (reply, sample) =>
+                  (reply.status >= 300 && reply.status < 400) ||
+                  [401, 402, 407].includes(reply.status) ||
+                  /access\s+denied|submitDisclaimerAccept|cf-turnstile|(?:payment|purchase|subscription|login|sign in) required/i.test(
+                    sample,
+                  )
+              : undefined,
+          );
         },
         action,
         source.browserPdfRedirect,
@@ -250,31 +274,28 @@ async function loadHandler(source: Source): Promise<Handler> {
 }
 
 export function createRunner() {
-  type Session = { key: string; handler: Handler; state: State };
+  type Session = { key: string; handler: Handler; state: State; clear: number };
   type Slot = { tail: Promise<void>; session?: Session };
   const sessions = new Map<string, Slot>();
-  async function start(source: Source, gate: Gate) {
-    if (
-      "requiresDisclaimer" in source &&
-      source.requiresDisclaimer &&
-      source.params.disclaimerApproved !== true
-    )
-      throw new Error("Disclaimer approval required");
-    const handler = await loadHandler(source);
-    const state: State = {
-      session: {},
-      jar: new CookieJar(),
-    };
+  async function start(source: Source, gate: Gate, browser?: State["browser"]) {
+    const state: State = { session: {}, jar: new CookieJar(), browser };
     try {
+      if (
+        "requiresDisclaimer" in source &&
+        source.requiresDisclaimer &&
+        source.params.disclaimerApproved !== true
+      )
+        throw new Error("Disclaimer approval required");
+      const handler = await loadHandler(source);
       await handler.open({
         params: source.params,
         tools: makeTools(source, state, gate),
       });
+      return { handler, state };
     } catch (error) {
       await state.browser?.close();
       throw error;
     }
-    return { handler, state };
   }
   async function run<T>(
     source: Source,
@@ -287,14 +308,25 @@ export function createRunner() {
       tail: Promise.resolve(),
     };
     sessions.set(source.county, slot);
-    const key = JSON.stringify(source);
+    // Only a human clearance may carry the browser to a fresh handler session.
+    const clear = source.pacing?.clearChallenge ?? 0;
+    const key = JSON.stringify({
+      ...source,
+      pacing: { ...source.pacing, clearChallenge: 0 },
+    });
     const work = slot.tail.then(async () => {
-      if (slot.session?.key !== key) {
-        if (slot.session) {
-          await slot.session.state.browser?.close();
-          delete slot.session;
-        }
-        slot.session = { key, ...(await start(source, gate)) };
+      if (slot.session?.key !== key || slot.session.clear !== clear) {
+        const previous = slot.session;
+        delete slot.session;
+        const browser =
+          source.operatorBrowser &&
+          previous?.key === key &&
+          clear > previous.clear &&
+          !previous.state.awaitingOperator
+            ? previous.state.browser
+            : undefined;
+        if (!browser) await previous?.state.browser?.close();
+        slot.session = { key, clear, ...(await start(source, gate, browser)) };
       }
       const { handler, state } = slot.session;
       return task(handler, {
