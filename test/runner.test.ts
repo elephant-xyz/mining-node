@@ -335,6 +335,15 @@ const offlineChrome = {
     !existsSync(chrome) &&
     "Set CHROME_PATH to enable local browser integration",
 };
+function headless(t: TestContext) {
+  const launch = puppeteer.launch.bind(puppeteer);
+  return t.mock.method(
+    puppeteer,
+    "launch",
+    (options: Parameters<typeof puppeteer.launch>[0]) =>
+      launch({ ...options, headless: true }),
+  );
+}
 async function browserFixture(t: TestContext, url: URL, code = browserHandler) {
   const { runner, source } = await fixture(t, code);
   source.browserPath = chrome;
@@ -739,13 +748,7 @@ test(
   "operator Chrome waits for a person and retains the same session across clearance",
   offlineChrome,
   async (t) => {
-    const launch = puppeteer.launch.bind(puppeteer);
-    const launches = t.mock.method(
-      puppeteer,
-      "launch",
-      (options: Parameters<typeof puppeteer.launch>[0]) =>
-        launch({ ...options, headless: true }),
-    );
+    const launches = headless(t);
     let denial = 0;
     const hits: string[] = [];
     const url = await portal(t, (req, res) => {
@@ -817,13 +820,7 @@ test(
   "browser search uses one pinned same-origin POST with the live session, pacing and redirect hold",
   offlineChrome,
   async (t) => {
-    const launch = puppeteer.launch.bind(puppeteer);
-    t.mock.method(
-      puppeteer,
-      "launch",
-      (options: Parameters<typeof puppeteer.launch>[0]) =>
-        launch({ ...options, headless: true }),
-    );
+    headless(t);
     let redirect = false;
     let restricted = false;
     const hits: string[] = [];
