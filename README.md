@@ -70,6 +70,12 @@ counties:
 
 - To reuse a completed historical job while still searching uncovered days, set `backfill.cachedIndex` to a county prefix such as `indexes/duval/full-20261126/`. Use a trusted set of non-overlapping `YYYYMMDD-YYYYMMDD.jsonl` snapshots. Only the remaining dates in the pass are imported. A saved snapshot cannot discover later additions. Recent searches still run on schedule. Use either `cachedIndex` or `importIndex` per pass.
 
+## Human verification in the same browser
+
+Set `operatorBrowser: true` only on a browser county with a dedicated profile and no PDF redirect rule. Use a handler that initializes the browser in a fetch or listing step, after `open`. Every fresh Chrome process starts visible and puts the site on hold before the first automated navigation. It reserves one permit to register that hold. The initial blank tab is for the operator. The second tab only permits the worker's restricted GETs.
+
+Open the approved clerk site in the first tab, complete any verification personally and accept only approved terms. Leave Chrome open. After confirming normal access, increment only `pacing.clearChallenge` for the site. The worker starts a fresh handler session in that same browser. Redirects pause the site again. A restart, a different package or another configuration change requires a fresh handoff. Never advance the counter to get past a denial or a payment prompt.
+
 ## Recovery and inspection
 
 Use [Restate UI](http://127.0.0.1:19070/) or POST to these loopback ingress paths.

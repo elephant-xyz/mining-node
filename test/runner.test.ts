@@ -734,3 +734,65 @@ test("login failures stop repeated attempts without disclosing the response", as
     assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
   }
 });
+
+test(
+  "operator Chrome waits for a person and retains the same session across clearance",
+  offlineChrome,
+  async (t) => {
+    const launch = puppeteer.launch.bind(puppeteer);
+    const launches = t.mock.method(
+      puppeteer,
+      "launch",
+      (options: Parameters<typeof puppeteer.launch>[0]) =>
+        launch({ ...options, headless: true }),
+    );
+    let expired = false;
+    const hits: string[] = [];
+    const url = await portal(t, (req, res) => {
+      hits.push(req.url!);
+      if (expired) {
+        res.writeHead(302, { location: "/manual" });
+        return res.end();
+      }
+      if (req.url === "/manual") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": "session=fixture; Path=/; HttpOnly",
+        });
+        return res.end('<link rel="icon" href="data:,">fixture');
+      }
+      if (req.headers.cookie !== "session=fixture")
+        return res.end("no session");
+      if (req.url === "/") return res.end("authorized");
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end("%PDF-1.4\n%%EOF");
+    });
+    const { runner, source } = await browserFixture(t, url);
+    const use = (clearChallenge: number, events: string[]) =>
+      runner.fetch(
+        { ...source, operatorBrowser: true, pacing: { clearChallenge } },
+        row,
+        pacing(events),
+      );
+    const events: string[] = [];
+    await assert.rejects(use(0, events), /operator review/);
+    assert.deepEqual(events, ["acquire", "challenge", "permit 0"]);
+    assert.deepEqual(hits, []);
+    const first = launches.mock.calls[0];
+    assert.equal(first.arguments[0]?.headless, false);
+    const browser = await first.result;
+    const [manual] = await browser!.pages();
+    await manual.goto(url.href + "manual");
+    const result = await use(1, events);
+    assert.equal(result.kind, "ok");
+    assert.deepEqual(hits, ["/manual", "/", "/pdf"]);
+    expired = true;
+    const second: string[] = [];
+    await assert.rejects(use(1, second), /operator review/);
+    assert.deepEqual(second, ["acquire", "challenge", "permit 302"]);
+    assert.equal(hits.at(-1), "/");
+    expired = false;
+    assert.equal((await use(2, [])).kind, "ok");
+    assert.equal(launches.mock.callCount(), 1);
+  },
+);
