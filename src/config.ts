@@ -16,7 +16,15 @@ const policy = z.strictObject({
   concurrency: z.int().min(1).max(8).default(1),
   clearChallenge: z.int().nonnegative().default(0),
 });
+const login = z.strictObject({
+  deniedPath: z.string().regex(/^\/[\w./-]+$/),
+  url: z.url({ protocol: /^https$/ }),
+  region: z.string().regex(/^[a-z]{2}(-[a-z]+)+-\d+$/),
+  username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
+  password: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
+});
 const source = z.strictObject({
+  login: login.optional(),
   generation: z.int().positive().default(1),
   enabled: z.boolean().default(false),
   owner: slug,
@@ -88,6 +96,22 @@ export function readConfig(yaml: string): Config {
   for (const [name, c] of Object.entries(cfg.counties)) {
     if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
       throw Error(name + " PDF delivery requires a browser profile");
+    if (c.login) {
+      const url = new URL(c.login.url);
+      if (
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        !c.hosts.includes(url.host) ||
+        c.login.username === c.login.password ||
+        c.browserPath ||
+        c.pacing.concurrency !== 1
+      )
+        throw Error(
+          name + " needs one session and a dedicated HTTPS login form",
+        );
+    }
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (!c.exitIp) throw Error(name + " needs exitIp");

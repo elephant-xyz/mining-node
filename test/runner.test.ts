@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { SSMClient } from "@aws-sdk/client-ssm";
 import AdmZip from "adm-zip";
 import { createRunner, type Gate, type Source } from "../src/runner.ts";
 
@@ -591,3 +592,145 @@ test(
     }
   },
 );
+
+const loginPolicy = {
+  url: "https://example.invalid/registration/login",
+  deniedPath: "/Message.aspx",
+  username: "/demo/user",
+  password: "/demo/pass",
+  region: "us-east-2",
+};
+const loginPackage = `
+  export function open(){}
+  export async function list({tools,params}){
+    const status = await tools.http.login(params.url,"name","password","state=123");
+    return {rows:[],portalTotal:status,truncated:false};
+  }`;
+
+test("scoped login submits only to the pinned HTTPS form and returns no body", async (t) => {
+  const { runner, source } = await fixture(t, loginPackage);
+  const events: string[] = [];
+  source.hosts = ["example.invalid"];
+  source.login = loginPolicy;
+  source.params = { url: loginPolicy.url };
+  t.mock.method(
+    SSMClient.prototype,
+    "send",
+    async (cmd: { input: unknown }) => {
+      assert.deepEqual(cmd.input, {
+        Names: ["/demo/user", "/demo/pass"],
+        WithDecryption: true,
+      });
+      return {
+        Parameters: [
+          { Name: "/demo/pass", Type: "SecureString", Value: "fake&test" },
+          { Name: "/demo/user", Type: "SecureString", Value: "fixture" },
+        ],
+      };
+    },
+  );
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.href, loginPolicy.url);
+    assert.equal(init.redirect, "manual");
+    assert.equal(init.method, "POST");
+    assert.deepEqual(
+      Object.fromEntries(new URLSearchParams(String(init.body))),
+      { name: "fixture", password: "fake&test", state: "123" },
+    );
+    return new Response("private", { status: 302 });
+  });
+  assert.deepEqual(await runner.list(source, dates, pacing(events)), {
+    rows: [],
+    portalTotal: 302,
+    truncated: false,
+  });
+  assert.deepEqual(events, ["acquire", "permit 302"]);
+});
+
+test("rejects login outside the configured form before loading credentials", async (t) => {
+  const { runner, source } = await fixture(t, loginPackage);
+  const send = t.mock.method(SSMClient.prototype, "send", async () => ({}));
+  source.hosts = ["example.invalid"];
+  source.params = { url: loginPolicy.url };
+  await assert.rejects(runner.list(source, dates, gate), /login destination/i);
+  source.login = loginPolicy;
+  for (const url of [
+    loginPolicy.url + "?wrong=1",
+    loginPolicy.url + "/other",
+  ]) {
+    source.params = { url };
+    await assert.rejects(
+      runner.list(source, dates, gate),
+      /login destination/i,
+    );
+  }
+  const insecure = loginPolicy.url.replace("https:", "http:");
+  source.login = { ...loginPolicy, url: insecure };
+  source.params = { url: insecure };
+  await assert.rejects(runner.list(source, dates, gate), /login destination/i);
+
+  source.login = loginPolicy;
+  source.params = { url: loginPolicy.url };
+  source.hosts = [];
+  await assert.rejects(
+    runner.list(source, dates, gate),
+    /disallowed destination/i,
+  );
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test("login sites pause before following a configured denial redirect or on an access denied page", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+ export function open(){}
+ export async function list({tools}){
+  await tools.http.request({url:"https://example.invalid/document"});
+  return {rows:[],portalTotal:0,truncated:false}
+ }`,
+  );
+  source.hosts = ["example.invalid"];
+  source.login = loginPolicy;
+  const replies = [
+    new Response("", {
+      status: 302,
+      headers: { location: "/message.aspx?temporary" },
+    }),
+    new Response("<b>Access Denied</b>"),
+    new Response("%PDF-1.4\nAccess Denied\n%%EOF"),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (const status of [302, 200, 200]) {
+    const events: string[] = [];
+    await assert.rejects(
+      runner.list(source, dates, pacing(events)),
+      /operator review/i,
+    );
+    assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
+  }
+});
+
+test("login failures stop repeated attempts without disclosing the response", async (t) => {
+  const { runner, source } = await fixture(t, loginPackage);
+  source.hosts = ["example.invalid"];
+  source.login = loginPolicy;
+  source.params = { url: loginPolicy.url };
+  t.mock.method(SSMClient.prototype, "send", async () => ({
+    Parameters: [
+      { Name: "/demo/user", Type: "SecureString", Value: "fake" },
+      { Name: "/demo/pass", Type: "SecureString", Value: "fake2" },
+    ],
+  }));
+  const replies = [
+    new Response("Invalid login for fake"),
+    new Response("", { status: 429 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (const status of [200, 429]) {
+    const events: string[] = [];
+    await assert.rejects(runner.list(source, dates, pacing(events)), {
+      message: "Login unavailable",
+    });
+    assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
+  }
+});

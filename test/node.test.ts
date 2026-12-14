@@ -59,6 +59,41 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     readConfig(
       JSON.stringify({ ...c, counties: { duval: { ...base, ...extras } } }),
     );
+  const form = {
+    url: "https://or.duvalclerk.com/signin",
+    deniedPath: "/Message.aspx",
+    region: "us-east-2",
+    username: "/fixture/user",
+    password: "/fixture/pass",
+  };
+  const login = (options: object, concurrency = 1) =>
+    load({
+      enabled: false,
+      login: { ...form, ...options },
+      pacing: { concurrency },
+    });
+  assert.ok(login({}).counties.duval.login);
+  assert.throws(() => login({ deniedPath: undefined }), /deniedPath/);
+  assert.throws(
+    () => login({ deniedPath: "/Message.aspx?key=1" }),
+    /deniedPath/,
+  );
+  assert.throws(() => login({}, 2));
+  assert.throws(
+    () =>
+      load({
+        enabled: false,
+        login: form,
+        browserPath: "/chrome",
+        profileDir: "/profile",
+      }),
+    /one session/,
+  );
+  assert.throws(() => login({ url: "https://example.invalid/signin" }));
+  assert.throws(() => login({ url: "http://or.duvalclerk.com/signin" }));
+  assert.throws(() => login({ url: form.url + "?data=secret" }));
+  assert.throws(() => login({ password: form.username }));
+  assert.throws(() => login({ password: "literal" }));
   const cached = (options: object) =>
     load({
       exitIp: "192.0.2.1",
