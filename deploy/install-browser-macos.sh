@@ -22,8 +22,7 @@ for arg in "$chrome" "--user-data-dir=$profile" --remote-debugging-address=127.0
   plutil -insert ProgramArguments -string "$arg" -append "$plist"
 done
 plutil -insert RunAtLoad -bool YES "$plist"
-plutil -insert KeepAlive -dictionary "$plist"
-plutil -insert KeepAlive.SuccessfulExit -bool NO "$plist"
+plutil -insert KeepAlive -json '{"SuccessfulExit":false}' "$plist"
 plutil -insert ThrottleInterval -integer 15 "$plist"
 plutil -lint "$plist"
 launchctl bootstrap "gui/$(id -u)" "$plist"

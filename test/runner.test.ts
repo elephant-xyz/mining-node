@@ -1139,6 +1139,30 @@ test(
       "XMLHttpRequest",
     ]);
     assert((await browser.pages()).every((p) => p.url() === "about:blank"));
+    // Expire the form while its script waits for the second permit.
+    const schedule = globalThis.setTimeout;
+    let expire: () => void;
+    const timer = t.mock.method(
+      globalThis,
+      "setTimeout",
+      (fn: () => void, delay: number, ...args: unknown[]) => {
+        if (delay === 210000) expire ??= fn;
+        return schedule(fn, delay, ...args);
+      },
+    );
+    let permits = 0;
+    await assert.rejects(
+      runner.list(current, dates, {
+        ...gate,
+        async acquire() {
+          if (++permits === 2) expire();
+          return "permit";
+        },
+      }),
+    );
+    timer.mock.restore();
+    assert.equal(permits, 2);
+    assert.deepEqual(hits.splice(0), ["GET /"]);
     throttle = true;
     await assert.rejects(runner.list(current, dates, gate), /limit/i);
     assert.deepEqual(hits.splice(0), ["GET /", "GET /main.js"]);

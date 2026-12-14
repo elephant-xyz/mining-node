@@ -52,7 +52,7 @@ export async function attach(profile: string, policy: string, clear: number) {
       await pages[0]?.bringToFront();
     }
     const target = await targetId(page);
-    async function record(heldAt: number) {
+    async function record(heldAt?: number) {
       const tmp = marker + "." + process.pid;
       await writeFile(tmp, JSON.stringify({ identity, target, heldAt }), {
         mode: 0o600,
@@ -60,7 +60,7 @@ export async function attach(profile: string, policy: string, clear: number) {
       });
       await rename(tmp, marker);
     }
-    if (!resumed && !(known && saved.heldAt === clear)) await record(-1);
+    if (!known) await record();
     return { browser, page, resumed, held: () => record(clear) };
   } catch (e) {
     await browser.disconnect();
@@ -90,23 +90,18 @@ export async function renderedForm(
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), 210000);
   function permit(r: HTTPRequest) {
-    if (
-      main &&
-      r.isNavigationRequest() &&
-      r.frame() === page.mainFrame() &&
-      r.url() === url.href &&
+    const plain =
       r.method() === "GET" &&
-      !r.redirectChain().length
-    ) {
+      r.frame() === page.mainFrame() &&
+      !r.redirectChain().length;
+    if (main && plain && r.isNavigationRequest() && r.url() === url.href) {
       main = false;
       void r.continue().catch(() => {});
       return;
     }
     if (
       main ||
-      r.redirectChain().length ||
-      r.method() !== "GET" ||
-      r.frame() !== page.mainFrame() ||
+      !plain ||
       !["script", "stylesheet"].includes(r.resourceType()) ||
       URL.parse(r.url())?.origin !== url.origin
     ) {
@@ -117,6 +112,7 @@ export async function renderedForm(
       .then(async () => {
         if (failure || stop.signal.aborted) throw Error("Search stopped");
         const result = await call(new URL(r.url()), async () => {
+          stop.signal.throwIfAborted();
           const reply = page.waitForResponse((res) => res.request() === r, {
             timeout: 60000,
             signal: stop.signal,
@@ -143,8 +139,9 @@ export async function renderedForm(
   try {
     await page.setJavaScriptEnabled(true);
     access(permit);
-    let navigation: Promise<void> | undefined;
+    let navigation: Promise<unknown> | undefined;
     const reply = await call(url, async () => {
+      stop.signal.throwIfAborted();
       const response = page.waitForResponse(
         (r) =>
           r.request().isNavigationRequest() &&
@@ -154,7 +151,6 @@ export async function renderedForm(
       );
       navigation = page
         .goto(url.href, { waitUntil: "domcontentloaded", timeout: 210000 })
-        .then(() => {})
         .catch((e) => {
           failure ??= e;
           stop.abort();
