@@ -39,16 +39,11 @@ export async function attach(profile: string, policy: string, clear: number) {
       .then((text) => JSON.parse(text))
       .catch(() => null);
     const pages = await browser.pages();
-    let page: Page | undefined;
-    if (saved)
-      for (const p of pages)
-        if ((await targetId(p)) === saved.target) {
-          page = p;
-          break;
-        }
+    const ids = await Promise.all(pages.map(targetId));
+    let page = pages[ids.indexOf(saved?.target)];
+    const known = !!page && saved.identity === identity;
     const resumed =
-      !!page &&
-      saved.identity === identity &&
+      known &&
       Number.isSafeInteger(saved.heldAt) &&
       saved.heldAt >= 0 &&
       clear > saved.heldAt;
@@ -65,7 +60,7 @@ export async function attach(profile: string, policy: string, clear: number) {
       });
       await rename(tmp, marker);
     }
-    if (!resumed) await record(-1);
+    if (!resumed && !(known && saved.heldAt === clear)) await record(-1);
     return { browser, page, resumed, held: () => record(clear) };
   } catch (e) {
     await browser.disconnect();
@@ -123,7 +118,7 @@ export async function renderedForm(
         if (failure || stop.signal.aborted) throw Error("Search stopped");
         const result = await call(new URL(r.url()), async () => {
           const reply = page.waitForResponse((res) => res.request() === r, {
-            timeout: 15000,
+            timeout: 60000,
             signal: stop.signal,
           });
           const [res] = await Promise.all([reply, r.continue()]);
@@ -155,7 +150,7 @@ export async function renderedForm(
           r.request().isNavigationRequest() &&
           r.frame() === page.mainFrame() &&
           r.url() === url.href,
-        { signal: stop.signal },
+        { timeout: 60000, signal: stop.signal },
       );
       navigation = page
         .goto(url.href, { waitUntil: "domcontentloaded", timeout: 210000 })

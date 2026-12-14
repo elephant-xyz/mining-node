@@ -973,6 +973,18 @@ test(
     );
     assert.deepEqual(events, ["acquire", "challenge", "permit 0"]);
     assert.equal(calls.length, 0);
+    await runner.close();
+    await assert.rejects(
+      next.list(current, dates, {
+        ...gate,
+        async acquire() {
+          throw Error("Site paused");
+        },
+      }),
+      /Site paused/,
+    );
+    await next.close();
+    assert.equal(calls.length, 0);
     const [manual] = await browser.pages();
     await manual.goto(base.href + "verify");
     current.pacing.clearChallenge++;
