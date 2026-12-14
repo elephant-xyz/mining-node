@@ -1,4 +1,5 @@
-import puppeteer from "puppeteer-core";
+import puppeteer, { type HTTPRequest } from "puppeteer-core";
+import { attach, renderedForm } from "./interactive.ts";
 export type Reply = {
   status: number;
   body: Buffer;
@@ -9,6 +10,7 @@ const redirects = new Set([301, 302, 303, 307, 308]);
 export type PageTools = {
   goto(url: string): Promise<Reply>;
   fetch(url: string): Promise<Reply>;
+  searchForm?(url: string): Promise<Reply>;
   submitSearch?(body: string): Promise<Reply>;
 };
 
@@ -16,24 +18,33 @@ export async function openBrowser(
   executablePath: string,
   userDataDir: string,
   operator = false,
+  interactive?: { policy: string; clear: number },
 ) {
-  const browser = await puppeteer.launch({
-    executablePath,
-    userDataDir,
-    headless: !operator,
-  });
+  const linked = interactive
+    ? await attach(userDataDir, interactive.policy, interactive.clear)
+    : undefined;
+  const browser =
+    linked?.browser ??
+    (await puppeteer.launch({
+      executablePath,
+      userDataDir,
+      headless: !operator,
+    }));
+  const close = () => (linked ? browser.disconnect() : browser.close());
   try {
-    // Keep the original blank tab for the person. Handlers only see the restricted page.
-    const manual = operator ? (await browser.pages())[0] : undefined;
-    const page = await browser.newPage();
+    // Only the worker tab is exposed to handlers.
+    const manual = operator && !linked ? (await browser.pages())[0] : undefined;
+    const page = linked?.page ?? (await browser.newPage());
     await manual?.bringToFront();
     await page.setBypassServiceWorker(true);
     await page.setCacheEnabled(false);
     await page.setJavaScriptEnabled(false);
     await page.setRequestInterception(true);
     // Permit one explicit navigation or download. Deny subresources and redirects.
+    let resources: ((r: HTTPRequest) => void) | undefined;
     let expected: { url: string; method: string } | undefined;
     page.on("request", (request) => {
+      if (resources) return resources(request);
       const allow =
         expected?.url === request.url() &&
         request.method() === expected.method &&
@@ -43,6 +54,8 @@ export async function openBrowser(
       void (allow ? request.continue() : request.abort()).catch(() => {});
     });
 
+    // A previous worker may have exited in the middle of a navigation.
+    if (linked && page.url() !== "about:blank") await page.goto("about:blank");
     let redirect: Reply | undefined;
     let active: string | undefined;
     page.on("response", (response) => {
@@ -53,8 +66,10 @@ export async function openBrowser(
           body: Buffer.alloc(0),
         };
     });
+    let searchReady = false;
     const transport = {
       async goto(url: string) {
+        searchReady = false;
         expected = { url, method: "GET" };
         const r = await page.goto(url, {
           waitUntil: "domcontentloaded",
@@ -70,7 +85,7 @@ export async function openBrowser(
       async fetch(url: string, body?: string) {
         expected = { url, method: body === undefined ? "GET" : "POST" };
         const r = await page.evaluate(
-          async (target, form) => {
+          async (target, form, result) => {
             const response = await fetch(target, {
               ...(typeof form === "string"
                 ? {
@@ -81,9 +96,15 @@ export async function openBrowser(
                       "Content-Type":
                         "application/x-www-form-urlencoded; charset=UTF-8",
                       "X-Requested-With": "XMLHttpRequest",
+                      Accept: "application/json, text/javascript, */*; q=0.01",
                     },
                   }
-                : {}),
+                : result
+                  ? {
+                      mode: "same-origin",
+                      headers: { "X-Requested-With": "XMLHttpRequest" },
+                    }
+                  : {}),
               // Interception aborts every redirect before the second request.
               // Chrome then exposes the original 302 and Location to Puppeteer.
               redirect: "follow",
@@ -103,6 +124,7 @@ export async function openBrowser(
           },
           url,
           body,
+          searchReady,
         );
         return { ...r, body: Buffer.from(r.body, "base64") };
       },
@@ -115,6 +137,7 @@ export async function openBrowser(
         action: (page: PageTools) => Promise<T>,
         pdf?: { from: string; directory: string },
         search?: string,
+        inspect?: (html: string) => Promise<void>,
       ) {
         if (busy) throw new Error("Browser session busy");
         busy = true;
@@ -142,8 +165,27 @@ export async function openBrowser(
             goto: (url) => checked("goto", url),
             ...(operator && search
               ? {
+                  ...(linked && inspect
+                    ? {
+                        async searchForm(url: string) {
+                          const reply = await renderedForm(
+                            page,
+                            call,
+                            new URL(url),
+                            search,
+                            (fn) => {
+                              resources = fn;
+                            },
+                            inspect,
+                          );
+                          searchReady = true;
+                          return reply;
+                        },
+                      }
+                    : {}),
                   async submitSearch(body: string) {
                     if (
+                      (linked && !searchReady) ||
                       typeof body !== "string" ||
                       new URL(page.url()).origin !== new URL(search).origin
                     )
@@ -174,15 +216,20 @@ export async function openBrowser(
             },
           });
         } finally {
-          busy = false;
           expected = undefined;
+          searchReady = false;
+          if (linked && !page.isClosed())
+            await page.goto("about:blank", { timeout: 5000 }).catch(() => {});
+          busy = false;
         }
       },
-      connected: () => browser.connected,
-      close: () => browser.close(),
+      connected: () => browser.connected && !page.isClosed(),
+      resumed: linked?.resumed,
+      held: linked?.held,
+      close,
     };
   } catch (error) {
-    await browser.close();
+    await close();
     throw error;
   }
 }

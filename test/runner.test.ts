@@ -922,3 +922,282 @@ test(
     ]);
   },
 );
+
+test(
+  "a managed Chrome session outlives the runner and package, but a replacement browser needs fresh clearance",
+  offlineChrome,
+  async (t) => {
+    const calls: string[] = [];
+    const base = await portal(t, (req, res) => {
+      if (req.url === "/verify")
+        res.setHeader("Set-Cookie", "approved=fixture; HttpOnly; Path=/");
+      else calls.push(req.headers.cookie ?? "none");
+      res.setHeader("Content-Type", "text/html");
+      res.end('<link rel="icon" href="data:,">sample');
+    });
+    const { runner, source } = await browserFixture(
+      t,
+      base,
+      `
+ export function open(){}
+ export function list({tools,params}){
+   return tools.browser.step("records",async page=>{
+     await page.goto(params.url)
+     return {rows:[],truncated:false,portalTotal:0}
+   })
+ }
+ `,
+    );
+    const launch = () =>
+      puppeteer.launch({
+        executablePath: chrome,
+        userDataDir: source.profileDir,
+        headless: true,
+      });
+    let browser = await launch();
+    const next = createRunner();
+    t.after(async () => {
+      await next.close();
+      await browser.close();
+    });
+    const current = {
+      ...source,
+      operatorBrowser: true,
+      interactiveBrowser: true,
+      pacing: { clearChallenge: 1 },
+    };
+    const events: string[] = [];
+    await assert.rejects(
+      runner.list(current, dates, pacing(events)),
+      /operator review/,
+    );
+    assert.deepEqual(events, ["acquire", "challenge", "permit 0"]);
+    assert.equal(calls.length, 0);
+    await runner.close();
+    await assert.rejects(
+      next.list(current, dates, {
+        ...gate,
+        async acquire() {
+          throw Error("Site paused");
+        },
+      }),
+      /Site paused/,
+    );
+    await next.close();
+    assert.equal(calls.length, 0);
+    const [manual] = await browser.pages();
+    await manual.goto(base.href + "verify");
+    current.pacing.clearChallenge++;
+    await runner.list(current, dates, gate);
+    await runner.close();
+    assert(browser.connected);
+    assert.equal(manual.url(), base.href + "verify");
+    const worker = (await browser.pages()).find((p) => p !== manual)!;
+    await worker.goto("data:text/html,interrupted");
+    await next.list(current, dates, {
+      ...gate,
+      async acquire() {
+        assert.equal(worker.url(), "about:blank");
+        return "permit";
+      },
+    });
+    await next.list(
+      { ...current, params: { ...current.params, updated: true } },
+      dates,
+      gate,
+    );
+    assert.deepEqual(calls, [
+      "approved=fixture",
+      "approved=fixture",
+      "approved=fixture",
+    ]);
+    assert.equal((await browser.pages()).length, 2);
+    await worker.close();
+    const missing: string[] = [];
+    await assert.rejects(
+      next.list(current, dates, pacing(missing)),
+      /operator review/,
+    );
+    assert.deepEqual(missing, ["acquire", "challenge", "permit 0"]);
+    assert.equal((await browser.pages()).length, 2);
+    assert.equal(manual.url(), base.href + "verify");
+    await browser.close();
+    const closed: string[] = [];
+    await assert.rejects(
+      next.list(current, dates, pacing(closed)),
+      /operator review/,
+    );
+    assert.deepEqual(closed, ["acquire", "challenge", "permit 0"]);
+    browser = await launch();
+    await assert.rejects(next.list(current, dates, gate), /operator review/);
+    assert.equal(calls.length, 3);
+  },
+);
+
+test(
+  "interactive Chrome waits for a delayed form, paces script loads and stops when the session expires",
+  offlineChrome,
+  async (t) => {
+    const hits: string[] = [];
+    let expired = false;
+    let dynamic = false;
+    let wrong = false;
+    let redirectForm = false;
+    let throttle = false;
+    const other = await portal(t, (_, res) => {
+      hits.push("foreign");
+      res.end();
+    });
+    const u = await portal(t, (req, res) => {
+      hits.push(req.method + " " + req.url);
+      res.setHeader("Content-Type", "text/html");
+      if (req.url === "/result")
+        return res.end(req.headers["x-requested-with"]?.toString());
+      if (req.url === "/main.js") {
+        if (throttle) {
+          res.statusCode = 429;
+          return res.end("wait");
+        }
+        res.setHeader("Content-Type", "application/javascript");
+        return res.end(
+          `setTimeout(()=>{document.body.innerHTML='<form action="/search" method="post"><input name="code" value="DT"></form>'},50)`,
+        );
+      }
+      if (req.url === "/search") {
+        let body = "";
+        req
+          .on("data", (d) => (body += d))
+          .on("end", () =>
+            res.end(
+              JSON.stringify([
+                body,
+                req.headers.accept,
+                req.headers["x-requested-with"],
+              ]),
+            ),
+          );
+        return;
+      }
+      if (wrong)
+        return res.end('<form action="/login"><input name="code"></form>');
+      if (redirectForm) {
+        res.writeHead(302, { Location: "/denied" });
+        return res.end();
+      }
+      if (dynamic)
+        return res.end(
+          '<script>setTimeout(()=>document.body.innerHTML="<form action=/search><input name=code></form>Session expired",50)</script><body>Loading',
+        );
+      if (expired) return res.end("<h1>Session expired</h1>");
+      res.end(
+        `<link rel="icon" href="data:,"><script src="${other.href}foreign.js"></script><script src="/main.js"></script><body>Waiting</body>`,
+      );
+    });
+    const { source, runner } = await browserFixture(
+      t,
+      u,
+      `
+ export function open(){}
+ export function list({tools,params}){
+   return tools.browser.step("records",async page=>{
+     const form=await page.searchForm(params.url);
+     const $=tools.cheerio.load(form.body);
+     const reply=await page.submitSearch($("form").serialize());
+     const result=await page.fetch(params.url+"result")
+     return {rows:[],truncated:false,portalTotal:0,gaps:[...JSON.parse(reply.body),result.body.toString()]}
+   })
+ }
+ `,
+    );
+    const browser = await puppeteer.launch({
+      executablePath: chrome,
+      userDataDir: source.profileDir,
+    });
+    t.after(() => browser.close());
+    const current = {
+      ...source,
+      operatorBrowser: true,
+      interactiveBrowser: true,
+      browserSearchUrl: u.href + "search",
+      pacing: { clearChallenge: 0 },
+    };
+    await assert.rejects(runner.list(current, dates, gate), /operator review/);
+    current.pacing.clearChallenge++;
+    const events: string[] = [];
+    const result = await runner.list(current, dates, pacing(events));
+    assert.deepEqual(hits.splice(0), [
+      "GET /",
+      "GET /main.js",
+      "POST /search",
+      "GET /result",
+    ]);
+    assert.deepEqual(events, Array(4).fill(["acquire", "permit 200"]).flat());
+    assert.deepEqual(result.gaps, [
+      "code=DT",
+      "application/json, text/javascript, */*; q=0.01",
+      "XMLHttpRequest",
+      "XMLHttpRequest",
+    ]);
+    assert((await browser.pages()).every((p) => p.url() === "about:blank"));
+    // Expire the form while its script waits for the second permit.
+    const schedule = globalThis.setTimeout;
+    let expire: () => void;
+    const timer = t.mock.method(
+      globalThis,
+      "setTimeout",
+      (fn: () => void, delay: number, ...args: unknown[]) => {
+        if (delay === 210000) expire ??= fn;
+        return schedule(fn, delay, ...args);
+      },
+    );
+    let permits = 0;
+    await assert.rejects(
+      runner.list(current, dates, {
+        ...gate,
+        async acquire() {
+          if (++permits === 2) expire();
+          return "permit";
+        },
+      }),
+    );
+    timer.mock.restore();
+    assert.equal(permits, 2);
+    assert.deepEqual(hits.splice(0), ["GET /"]);
+    throttle = true;
+    await assert.rejects(runner.list(current, dates, gate), /limit/i);
+    assert.deepEqual(hits.splice(0), ["GET /", "GET /main.js"]);
+    throttle = false;
+    wrong = true;
+    await assert.rejects(runner.list(current, dates, gate), /search form/i);
+    assert.deepEqual(hits.splice(0), ["GET /"]);
+    wrong = false;
+    redirectForm = true;
+    const redirects: string[] = [];
+    await assert.rejects(
+      runner.list(current, dates, pacing(redirects)),
+      /operator review/,
+    );
+    assert.deepEqual(redirects, ["acquire", "challenge", "permit 302"]);
+    assert.deepEqual(hits.splice(0), ["GET /"]);
+    redirectForm = false;
+    current.pacing.clearChallenge++;
+    dynamic = true;
+    const delayed: string[] = [];
+    await assert.rejects(
+      runner.list(current, dates, pacing(delayed)),
+      /operator review/,
+    );
+    assert(delayed.includes("challenge"));
+    assert.deepEqual(hits.splice(0), ["GET /"]);
+    current.pacing.clearChallenge++;
+    dynamic = false;
+    expired = true;
+    const denial: string[] = [];
+    await assert.rejects(
+      runner.list(current, dates, pacing(denial)),
+      /operator review/,
+    );
+    assert.deepEqual(denial, ["acquire", "challenge", "permit 200"]);
+    assert.deepEqual(hits, ["GET /"]);
+  },
+);
