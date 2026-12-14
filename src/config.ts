@@ -39,6 +39,7 @@ const source = z.strictObject({
   requiresDisclaimer: z.boolean().default(false),
   browserPath: absolute.optional(),
   operatorBrowser: z.boolean().optional(),
+  browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
   profileDir: absolute.optional(),
   browserPdfRedirect: z
     .strictObject({
@@ -104,6 +105,17 @@ export function readConfig(yaml: string): Config {
       );
     if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
       throw Error(name + " PDF delivery requires a browser profile");
+    if (c.browserSearchUrl) {
+      const url = new URL(c.browserSearchUrl);
+      if (
+        !c.operatorBrowser ||
+        !c.hosts.includes(url.host) ||
+        url.origin + url.pathname !== c.browserSearchUrl
+      )
+        throw Error(
+          name + " needs an operator browser and one approved search URL",
+        );
+    }
     if (c.login) {
       const url = new URL(c.login.url);
       if (
