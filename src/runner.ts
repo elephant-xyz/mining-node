@@ -132,21 +132,20 @@ function makeTools(source: Source, state: State, gate: Gate) {
           body: Buffer.from(await r.arrayBuffer()),
         };
       },
-      deniedPath === undefined
-        ? undefined
-        : (reply) => {
-            if (signingIn && reply.status !== 302) return true;
-            const destination = reply.headers.location;
-            if (
-              destination &&
-              URL.parse(destination, url)?.pathname.toLowerCase() === deniedPath
-            )
-              return true;
-            return (
-              !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
-              /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
-            );
-          },
+      source.login &&
+        ((reply) => {
+          if (signingIn && reply.status !== 302) return true;
+          const destination = reply.headers.location;
+          if (
+            destination &&
+            URL.parse(destination, url)?.pathname.toLowerCase() === deniedPath
+          )
+            return true;
+          return (
+            !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
+            /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
+          );
+        }),
     );
   }
   async function login(

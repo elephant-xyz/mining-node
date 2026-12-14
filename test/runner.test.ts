@@ -649,6 +649,8 @@ test("scoped login submits only to the pinned HTTPS form and returns no body", a
 
 test("rejects login outside the configured form before loading credentials", async (t) => {
   const { runner, source } = await fixture(t, loginPackage);
+  const { SSMClient } = await import("@aws-sdk/client-ssm");
+  const send = t.mock.method(SSMClient.prototype, "send", async () => ({}));
   source.hosts = ["example.invalid"];
   source.params = { url: loginPolicy.url };
   await assert.rejects(runner.list(source, dates, gate), /login destination/i);
@@ -656,7 +658,6 @@ test("rejects login outside the configured form before loading credentials", asy
   for (const url of [
     loginPolicy.url + "?wrong=1",
     loginPolicy.url + "/other",
-    loginPolicy.url.replace("https:", "http:"),
   ]) {
     source.params = { url };
     await assert.rejects(
@@ -664,6 +665,19 @@ test("rejects login outside the configured form before loading credentials", asy
       /login destination/i,
     );
   }
+  const insecure = loginPolicy.url.replace("https:", "http:");
+  source.login = { ...loginPolicy, url: insecure };
+  source.params = { url: insecure };
+  await assert.rejects(runner.list(source, dates, gate), /login destination/i);
+
+  source.login = loginPolicy;
+  source.params = { url: loginPolicy.url };
+  source.hosts = [];
+  await assert.rejects(
+    runner.list(source, dates, gate),
+    /disallowed destination/i,
+  );
+  assert.equal(send.mock.callCount(), 0);
 });
 
 test("login sites pause before following a configured denial redirect or on an access denied page", async (t) => {
