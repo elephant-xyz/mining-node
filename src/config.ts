@@ -105,6 +105,7 @@ export function readConfig(yaml: string): Config {
         url.hash ||
         !c.hosts.includes(url.host) ||
         c.login.username === c.login.password ||
+        c.browserPath ||
         c.pacing.concurrency !== 1
       )
         throw Error(

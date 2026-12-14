@@ -79,6 +79,16 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     /deniedPath/,
   );
   assert.throws(() => login({}, 2));
+  assert.throws(
+    () =>
+      load({
+        enabled: false,
+        login: form,
+        browserPath: "/chrome",
+        profileDir: "/profile",
+      }),
+    /one session/,
+  );
   assert.throws(() => login({ url: "https://example.invalid/signin" }));
   assert.throws(() => login({ url: "http://or.duvalclerk.com/signin" }));
   assert.throws(() => login({ url: form.url + "?data=secret" }));
