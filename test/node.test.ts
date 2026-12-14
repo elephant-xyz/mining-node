@@ -166,33 +166,26 @@ const documents = (n: number): Row[] =>
     requestIdentifier: "demo:" + i,
   }));
 
-test("start the first missing download in order while later metadata checks are in flight", async () => {
-  const rows = documents(12);
-  const seen: string[] = [];
-  const fetched: string[] = [];
-  const slow = Promise.withResolvers<boolean>();
-  const started = Promise.withResolvers<void>();
-  const work = processBatch(
+test("stop at the first missing document without loading later years", async () => {
+  const rows = documents(4);
+  rows[3].recordDate = "2025-12-31";
+  const checked: string[] = [];
+  const result = await processBatch(
     rows,
     async (row) => {
-      seen.push(row.instrumentNumber);
-      if (row === rows[3]) return slow.promise;
-      return row !== rows[2] && row !== rows[4];
+      checked.push(row.instrumentNumber);
+      return row !== rows[2];
     },
     async (row) => {
-      fetched.push(row.instrumentNumber);
-      started.resolve();
+      assert.equal(row, rows[2]);
       return "stored";
     },
   );
-  await started.promise;
-  assert.equal(seen.length, 8);
-  assert.deepEqual(fetched, ["2"]);
-  slow.resolve(true);
-  assert.deepEqual(await work, { skipped: 2, result: "stored" });
+  assert.deepEqual(result, { skipped: 2, result: "stored" });
+  assert.deepEqual(checked, ["0", "1", "2"]);
 });
 
-test("a portal cooldown allows metadata checks and stops at the first missing receipt", async () => {
+test("a portal cooldown allows local skips and stops at the first missing document", async () => {
   const rows = documents(12);
   const has = async (row: Row) => row !== rows[9];
   assert.deepEqual(await processBatch(rows, has), { skipped: 9 });
@@ -200,7 +193,7 @@ test("a portal cooldown allows metadata checks and stops at the first missing re
   assert.deepEqual(await processBatch(rows, async () => true), { skipped: 12 });
 });
 
-test("a receipt error stops the acknowledged prefix and never becomes a portal request", async () => {
+test("an inventory error stops the acknowledged prefix and never becomes a portal request", async () => {
   const rows = documents(4);
   const has = async (row: Row) => {
     if (row === rows[1] || row === rows[3]) throw Error("unreadable");

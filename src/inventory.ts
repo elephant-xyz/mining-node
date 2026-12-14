@@ -30,7 +30,10 @@ export function inventory(
     }
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const tmp = path + "." + randomUUID();
-    await writeFile(tmp, [...ids].join("\n") + "\n", { mode: 0o600 });
+    await writeFile(tmp, [...ids].join("\n") + "\n", {
+      mode: 0o600,
+      flush: true,
+    });
     await rename(tmp, path);
     return ids;
   }
@@ -56,8 +59,8 @@ export function inventory(
         // A county has one writer. A crash during a PUT leaves no published
         // snapshot, forcing a fresh bulk listing before the next download.
         const dirty = path + ".pending";
-        await rename(path, dirty);
         try {
+          await rename(path, dirty);
           const created = await write();
           await appendFile(dirty, id + "\n", { flush: true });
           await rename(dirty, path);

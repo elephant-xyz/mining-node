@@ -203,3 +203,35 @@ test("a failed network response after a PDF write refreshes the uncertain invent
   assert.equal(await archive.present(r, 1), true);
   assert.equal(listed, 2);
 });
+
+test("losing the local inventory before a write forces a new listing on retry", async (t) => {
+  const dir = await directory(t);
+  const archive = createArchive(config, dir);
+  let listed = 0;
+  t.mock.method(
+    S3Client.prototype,
+    "send",
+    async (cmd: ListObjectsV2Command) => {
+      assert.ok(cmd instanceof ListObjectsV2Command);
+      return ++listed === 1
+        ? {}
+        : { Contents: [{ Key: year + "99/document.pdf" }] };
+    },
+  );
+  const r = row("99");
+  assert.equal(await archive.present(r, 1), false);
+  await rm(dir, { recursive: true });
+  await assert.rejects(
+    archive.save(
+      r,
+      [{ name: "document.pdf", bytes: Buffer.from("%PDF-1.4\n%%EOF") }],
+      "https://example.invalid",
+      1,
+      1,
+      1,
+    ),
+    { code: "ENOENT" },
+  );
+  assert.equal(await archive.present(r, 1), true);
+  assert.equal(listed, 2);
+});

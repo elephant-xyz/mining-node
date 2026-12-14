@@ -18,7 +18,6 @@ import {
   S3Client,
   paginateListObjectsV2,
   GetObjectCommand,
-  HeadObjectCommand,
   PutObjectCommand,
   type S3ServiceException,
 } from "@aws-sdk/client-s3";
@@ -209,23 +208,6 @@ function s3(Bucket: string, region: string) {
         throw error;
       }
     },
-    async verify(file: Entry) {
-      const head = await client.send(
-        new HeadObjectCommand({
-          Bucket,
-          Key: file.key,
-          ChecksumMode: "ENABLED",
-        }),
-      );
-      if (
-        head.ContentLength !== file.bytes ||
-        (head.ChecksumSHA256 &&
-          head.ChecksumType !== "COMPOSITE" &&
-          head.ChecksumSHA256 !==
-            Buffer.from(file.sha256, "hex").toString("base64"))
-      )
-        throw new Error("Corrupt archived file");
-    },
     async write(Key: string, Body: Buffer, replace: boolean) {
       try {
         await client.send(
@@ -365,7 +347,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
     if (!raw) return false;
     const manifest = parseManifest(raw, row);
     for (const file of manifest.files) {
-      if (!audit) {
+      if (!audit && "verify" in store) {
         await store.verify(file);
         continue;
       }
@@ -481,7 +463,6 @@ export function createArchive(config: Config, directory = "data/inventory") {
     put,
     list,
     present,
-    has: (row: Row) => existing(row, false),
     audit: (row: Row) => existing(row, true),
     save,
   };
