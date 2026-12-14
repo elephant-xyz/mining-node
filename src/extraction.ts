@@ -11,7 +11,13 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { extract, fieldNames, type Fields, type OcrItem } from "./parser.ts";
+import {
+  extract,
+  fieldNames,
+  parcelId,
+  type Fields,
+  type OcrItem,
+} from "./parser.ts";
 
 const run = promisify(execFile);
 export const parserVersion = "mac-ocr-regex-1";
@@ -171,6 +177,7 @@ export async function extractDocument(
       engines,
     );
     let used = want.slice(0, out.pages.length);
+    let cover: OcrPage | undefined;
     if (
       out.pages.length &&
       isCoverSheet(textOf(out.pages.slice(0, 1), "vision", orderPage))
@@ -181,6 +188,7 @@ export async function extractDocument(
         engines,
       );
       if (next.pages.length) {
+        cover = out.pages[0];
         out = { ...next, seconds: out.seconds + next.seconds };
         used = want.slice(1, 1 + next.pages.length);
       }
@@ -191,6 +199,41 @@ export async function extractDocument(
       parsed[engine] = extract(textOf(out.pages, engine, orderPage));
     }
     const { fields, sources, review } = combine(parsed);
+    // The parcel number usually sits next to the property address, often on page 3, or on
+    // a county cover sheet. Vision first, then LiveText, as for the other fields.
+    let parcelPage: number | undefined;
+    const parcelFrom = (page: OcrPage, n: number) => {
+      for (const engine of ["vision", "livetext"] as const) {
+        const id = page[engine] ? parcelId(orderPage(page[engine])) : null;
+        if (id) {
+          fields.parcel_id = id;
+          sources.parcel_id = engine;
+          parcelPage = n;
+          return;
+        }
+      }
+    };
+    if (!fields.parcel_id && cover) parcelFrom(cover, 1);
+    const next = used.at(-1)! + 1;
+    if (!fields.parcel_id && (pdf || stored[next - 1])) {
+      let input = files;
+      if (!pdf) {
+        input = files.slice(next - 1, next);
+        if (!input.length) {
+          const bytes = await store.get(stored[next - 1].key);
+          if (bytes) {
+            const path = join(dir, stored[next - 1].key.split("/").at(-1)!);
+            await writeFile(path, bytes, { mode: 0o600 });
+            input = [path];
+          }
+        }
+      }
+      if (input.length) {
+        const more = await ocr(input, pdf ? [next] : [], engines);
+        out.seconds += more.seconds;
+        if (more.pages[0]) parcelFrom(more.pages[0], next);
+      }
+    }
     const record = {
       requestIdentifier: manifest.requestIdentifier,
       instrumentNumber: manifest.instrumentNumber,
@@ -206,6 +249,7 @@ export async function extractDocument(
       mortgage_type: fields.program ? mortgageType[fields.program] : null,
       prepayment_penalty_indicator: fields.prepayment_penalty,
       mers_min: fields.mers_min,
+      parcel_id: fields.parcel_id,
       // Names read from the document. The county index stays the source of truth for parties.
       lender_name: fields.lender,
       borrower_names: fields.borrowers,
@@ -216,6 +260,7 @@ export async function extractDocument(
         parser: parserVersion,
         engines: Object.keys(parsed),
         pages: used,
+        parcelPage,
         ocrSeconds: Math.round(out.seconds * 10) / 10,
       },
       extractedAt: new Date().toISOString(),

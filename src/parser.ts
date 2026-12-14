@@ -17,6 +17,7 @@ export type Fields = {
   mers_min: string | null;
   program: Program | null;
   prepayment_penalty: boolean | null;
+  parcel_id: string | null;
 };
 export const fieldNames = [
   "borrowers",
@@ -28,6 +29,7 @@ export const fieldNames = [
   "mers_min",
   "program",
   "prepayment_penalty",
+  "parcel_id",
 ] as const;
 
 const MONTHS = [
@@ -436,5 +438,49 @@ export function extract(input: string): Fields {
     mers_min,
     program,
     prepayment_penalty,
+    parcel_id: parcelId(text),
   };
+}
+
+// Parcel (tax account) number as printed on the instrument: next to the property address
+// ("APN #:", "Parcel ID Number:", "Tax/Parcel ID Number:") or in the header ("PIN:", which on
+// these forms is the Parcel Identification Number). Specific labels win over "PIN".
+const PARCEL_LABELS = [
+  String.raw`A\.?\s?P\.?\s?N\.?`,
+  String.raw`Assessor'?s?\s+Parcel\s*(?:No\.?|Number|#|I\.?D\.?)`,
+  String.raw`Tax\s*\/?\s*Parcel\s*(?:I\.?D\.?)?\s*(?:No\.?|Number\(?s?\)?|#)?`,
+  String.raw`Parcel\s*(?:I\.?D\.?|Identification)\s*(?:No\.?|Number|#)?`,
+  String.raw`Tax\s+Account\s+Number\(?s?\)?(?:\s+of\s+Real\s+Property)?`,
+  String.raw`Tax\s+I\.?D\.?\s+or\s+PIN\s*#?`,
+  String.raw`(?:Property|Folio)\s*(?:I\.?D\.?|No\.?|Number)`,
+  String.raw`\bPIN\b`,
+].map(
+  (label) =>
+    new RegExp(
+      String.raw`(?:^|[^A-Za-z])(?:` +
+        label +
+        String.raw`)\s*[#:.]?\s*[#:]?\s*(.*)`,
+      "i",
+    ),
+);
+
+export function parcelId(text: string): string | null {
+  const lines = text.split("\n");
+  for (const label of PARCEL_LABELS) {
+    for (const [i, line] of lines.entries()) {
+      const m = label.exec(line);
+      if (!m) continue;
+      // The value follows the label, or sits alone on the next line.
+      const rest = m[1].trim() || (lines[i + 1] ?? "").trim();
+      const token = /^[A-Z0-9][A-Z0-9.-]*[A-Z0-9]/i.exec(
+        rest.split(/\s+which\b/i)[0],
+      )?.[0];
+      if (!token) continue;
+      const digits = token.replace(/\D/g, "");
+      // A parcel number has digits; an 18-digit Luhn-valid number is a MERS MIN, not a parcel.
+      if (digits.length < 4 || (digits.length === 18 && luhn(digits))) continue;
+      return token.replace(/[.]$/, "").toUpperCase();
+    }
+  }
+  return null;
 }

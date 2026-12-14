@@ -10,6 +10,7 @@ import {
   extract,
   luhn,
   orderPage,
+  parcelId,
   parseDate,
   similarity,
   splitNames,
@@ -62,6 +63,7 @@ test("parse a standard uniform instrument", () => {
     mers_min: goodMin,
     program: "GSE",
     prepayment_penalty: false,
+    parcel_id: null,
   });
 });
 
@@ -135,6 +137,30 @@ test("strip vesting words and keep wrapped names whole", () => {
     ["JANE SAMPLE", "JOHN EXAMPLE"],
   );
   assert.deepEqual(splitNames("JOHN EXAMPLE, A SINGLÉ MAN"), ["JOHN EXAMPLE"]);
+});
+
+test("read parcel numbers under their different labels", () => {
+  assert.equal(
+    parcelId(
+      "APN #: 05106-221-0350 which currently has the address of 1 Test Rd",
+    ),
+    "05106-221-0350",
+  );
+  assert.equal(parcelId("Parcel ID Number: 00001234567"), "00001234567");
+  assert.equal(parcelId("Tax/Parcel ID Number: 231-217-86"), "231-217-86");
+  assert.equal(parcelId("PARCEL ID:\n036704-0020"), "036704-0020");
+  assert.equal(parcelId("Tax ID or PIN #: 379210024639"), "379210024639");
+  assert.equal(
+    parcelId("Assessor's Parcel No. 005-361-11. Neither the"),
+    "005-361-11",
+  );
+  assert.equal(parcelId("Tax Parcel Number(s): R82220"), "R82220");
+  assert.equal(parcelId(`MIN: ${goodMin}\nPIN: 205790-0000`), "205790-0000");
+  // A specific label wins over the header PIN; a MIN is never a parcel number.
+  assert.equal(parcelId("PIN: 111111\nAPN #: 222-333-44"), "222-333-44");
+  assert.equal(parcelId(`PIN: ${goodMin}`), null);
+  assert.equal(parcelId("PIN: 12"), null);
+  assert.equal(parcelId("No parcel here, PINE STREET 1234"), null);
 });
 
 test("dates, terms and fuzzy month names", () => {
@@ -218,14 +244,26 @@ test("extract a stored document and write one record", async () => {
   const body = uniform().split("\n");
   const page1 = lines(body.slice(0, 7).join("\n"));
   const page2 = lines(body.slice(7).join("\n"));
-  const ocr: Ocr = async (files) => ({
-    pages: files.map((_, i): OcrPage => ({
-      vision: [page1, page2][i],
-      livetext: [page1, page2][i],
-    })),
-    livetext: true,
-    seconds: 0.5,
-  });
+  const page3 = lines(
+    'SEE LEGAL DESCRIPTION ATTACHED AS "EXHIBIT A".\nAPN #: 01234-567-0890\nwhich currently has the address of 1 Test Road',
+  );
+  const calls: string[][] = [];
+  const ocr: Ocr = async (files, _pages, engines) => {
+    calls.push(engines);
+    const byName: Record<string, OcrItem[]> = {
+      "page-0001.png": page1,
+      "page-0002.png": page2,
+      "page-0003.png": page3,
+    };
+    return {
+      pages: files.map((f): OcrPage => {
+        const items = byName[f.split("/").at(-1)!];
+        return { vision: items, livetext: items };
+      }),
+      livetext: true,
+      seconds: 0.5,
+    };
+  };
   assert.equal(await extractDocument(s, base, ocr, orderPage), "extracted");
   const record = JSON.parse(
     s.data.get("extracted/TX/sample/2026/D1.json")!.toString(),
@@ -236,13 +274,17 @@ test("extract a stored document and write one record", async () => {
   assert.equal(record.mortgage_type, "Conventional");
   assert.equal(record.needs_review, false);
   assert.deepEqual(record.method.pages, [1, 2]);
+  // The parcel number was not on pages 1-2: page 3 is read for it.
+  assert.equal(record.parcel_id, "01234-567-0890");
+  assert.equal(record.method.parcelPage, 3);
+  assert.equal(calls.length, 2);
   assert.equal(await extractDocument(s, base, ocr, orderPage), "exists");
 });
 
 test("skip a county cover sheet and flag a document with missing key fields", async () => {
   const s = store();
   const cover = lines(
-    "ERecordings-RP\nDEED OF TRUST\nNumber of Pages: 25\nRecorded On: May 05, 2026",
+    "ERecordings-RP\nDEED OF TRUST\nNumber of Pages: 25\nRecorded On: May 05, 2026\nParcel ID: 999-888-77",
   );
   const body = lines(uniform({ amount: "Dollars", maturity: "" }));
   const calls: string[][] = [];
@@ -265,6 +307,9 @@ test("skip a county cover sheet and flag a document with missing key fields", as
     s.data.get("extracted/TX/sample/2026/D1.json")!.toString(),
   );
   assert.deepEqual(record.method.pages, [2, 3]);
+  // The skipped cover sheet still supplies the parcel number.
+  assert.equal(record.parcel_id, "999-888-77");
+  assert.equal(record.method.parcelPage, 1);
   assert.deepEqual(record.method.engines, ["vision"]);
   assert.deepEqual(record.review, [
     "missing loan_amount",
