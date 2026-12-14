@@ -53,7 +53,7 @@ type State = {
 async function paced(
   gate: Gate,
   send: () => Promise<Reply>,
-  denied?: (reply: Reply) => boolean,
+  denied?: (reply: Reply, sample: string) => boolean,
 ) {
   const id = await gate.acquire();
   let status = 0;
@@ -63,7 +63,7 @@ async function paced(
     const sample = response.body.toString("utf8", 0, 65536);
     if (
       status === 403 ||
-      denied?.(response) ||
+      denied?.(response, sample) ||
       response.headers["cf-mitigated"] === "challenge" ||
       /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
         sample,
@@ -133,7 +133,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
         };
       },
       source.login &&
-        ((reply) => {
+        ((reply, sample) => {
           if (signingIn && reply.status !== 302) return true;
           const destination = reply.headers.location;
           if (
@@ -141,10 +141,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
             URL.parse(destination, url)?.pathname.toLowerCase() === deniedPath
           )
             return true;
-          return (
-            !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
-            /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
-          );
+          return /access\s+denied/i.test(sample);
         }),
     );
   }

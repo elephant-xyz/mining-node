@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { SSMClient } from "@aws-sdk/client-ssm";
 import AdmZip from "adm-zip";
 import { createRunner, type Gate, type Source } from "../src/runner.ts";
 
@@ -612,7 +613,6 @@ test("scoped login submits only to the pinned HTTPS form and returns no body", a
   source.hosts = ["example.invalid"];
   source.login = loginPolicy;
   source.params = { url: loginPolicy.url };
-  const { SSMClient } = await import("@aws-sdk/client-ssm");
   t.mock.method(
     SSMClient.prototype,
     "send",
@@ -649,7 +649,6 @@ test("scoped login submits only to the pinned HTTPS form and returns no body", a
 
 test("rejects login outside the configured form before loading credentials", async (t) => {
   const { runner, source } = await fixture(t, loginPackage);
-  const { SSMClient } = await import("@aws-sdk/client-ssm");
   const send = t.mock.method(SSMClient.prototype, "send", async () => ({}));
   source.hosts = ["example.invalid"];
   source.params = { url: loginPolicy.url };
@@ -698,9 +697,10 @@ test("login sites pause before following a configured denial redirect or on an a
       headers: { location: "/message.aspx?temporary" },
     }),
     new Response("<b>Access Denied</b>"),
+    new Response("%PDF-1.4\nAccess Denied\n%%EOF"),
   ];
   t.mock.method(globalThis, "fetch", async () => replies.shift());
-  for (const status of [302, 200]) {
+  for (const status of [302, 200, 200]) {
     const events: string[] = [];
     await assert.rejects(
       runner.list(source, dates, pacing(events)),
@@ -715,7 +715,6 @@ test("login failures stop repeated attempts without disclosing the response", as
   source.hosts = ["example.invalid"];
   source.login = loginPolicy;
   source.params = { url: loginPolicy.url };
-  const { SSMClient } = await import("@aws-sdk/client-ssm");
   t.mock.method(SSMClient.prototype, "send", async () => ({
     Parameters: [
       { Name: "/demo/user", Type: "SecureString", Value: "fake" },
