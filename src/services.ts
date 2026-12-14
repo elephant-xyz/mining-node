@@ -93,12 +93,9 @@ export function services(
           archiveOnly,
         }: { c: County; rows: Row[]; archiveOnly: boolean },
       ) => {
+        const has = (row: Row) => archive.present(row, c.generation);
         const plan = await ctx.run("inventory", () =>
-          planBatch(
-            rows,
-            (row) => archive.present(row, c.generation),
-            archiveOnly ? 0 : windowSize(c),
-          ),
+          planBatch(rows, has, archiveOnly ? 0 : windowSize(c)),
         );
         const outcomes: Outcome[] = [];
         const active = new Map<
@@ -124,15 +121,9 @@ export function services(
               ctx.run("download:" + index, async () => {
                 const row = rows[index];
                 // On replay, a previous attempt may already have saved the PDF.
-                const hit = await archive
-                  .present(row, c.generation)
-                  .catch(() => null);
+                const [action] = await planBatch([row], has);
                 const result =
-                  hit === null
-                    ? "transient"
-                    : hit
-                      ? "skipped"
-                      : await download(c, row, slot);
+                  action === "fetch" ? await download(c, row, slot) : action;
                 return { slot, index, result };
               }),
             );
@@ -477,8 +468,6 @@ export function services(
   });
   return {
     definitions: [fleet, county, discovery, worker, ledger, nodeUpdater, pacer],
-    close: async () => {
-      await Promise.all(runners.map((runner) => runner.close()));
-    },
+    close: () => Promise.all(runners.map((runner) => runner.close())),
   };
 }

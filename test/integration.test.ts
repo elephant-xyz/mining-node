@@ -334,8 +334,7 @@ test(
 
     // A failed exit check holds this exact date, even when the fleet polls again.
     const starts: number[] = [];
-    let active = 0;
-    let peak = 0;
+    let slow = "";
     const releaseSlow = Promise.withResolvers<void>();
     const releaseLimited = Promise.withResolvers<void>();
     const limitedRequests: string[] = [];
@@ -364,12 +363,13 @@ test(
             await releaseLimited.promise;
           } else {
             starts.push(Date.now());
-            peak = Math.max(peak, ++active);
-            if (id === "parallel-1") await releaseSlow.promise;
-            active--;
+            if (!slow) {
+              slow = id;
+              await releaseSlow.promise;
+            }
           }
           return new Response("ok", {
-            status: id === "parallel-2" ? 404 : 200,
+            status: id === "parallel-7" ? 404 : 200,
           });
         }
         return fetchLocal(url, init);
@@ -420,8 +420,8 @@ test(
     assert.equal(requests, 1);
     assert.equal(checks, 2);
 
-    // Hold one request while the other slot finishes a missing row and
-    // starts another. A ready receipt must survive the first slot's delay.
+    // Either slot can get the first permit. Hold it until the other slot
+    // has been refilled and saved the third row.
     const parallelRows = (ids: (number | string)[], county = "demo") =>
       ids.map((i) =>
         JSON.stringify({
@@ -448,8 +448,8 @@ test(
     await writeFile(config, JSON.stringify(cfg));
     try {
       await eventually(() => receipt("parallel-3"), Boolean);
-      assert.equal(peak, 2);
-      assert.equal(await receipt("parallel-1"), null);
+      assert.ok(["parallel-1", "parallel-2"].includes(slow));
+      assert.equal(await receipt(slow), null);
     } finally {
       releaseSlow.resolve();
     }
@@ -459,10 +459,10 @@ test(
     );
     assert.equal(done.review, 0);
     assert.equal(
-      (await rpc("DocumentLedger/demo/lookup", "demo-or:parallel-2")).reason,
+      (await rpc("DocumentLedger/demo/lookup", "demo-or:parallel-7")).reason,
       "missing",
     );
-    for (const i of [1, 3, 4, 5, 6, 7])
+    for (const i of [1, 2, 3, 4, 5, 6])
       assert.ok(await receipt("parallel-" + i));
     assert.equal(starts.length, 7);
     for (let i = 1; i < starts.length; i++)
