@@ -335,8 +335,17 @@ const offlineChrome = {
     !existsSync(chrome) &&
     "Set CHROME_PATH to enable local browser integration",
 };
-async function browserFixture(t: TestContext, url: URL) {
-  const { runner, source } = await fixture(t, browserHandler);
+function headless(t: TestContext) {
+  const launch = puppeteer.launch.bind(puppeteer);
+  return t.mock.method(
+    puppeteer,
+    "launch",
+    (options: Parameters<typeof puppeteer.launch>[0]) =>
+      launch({ ...options, headless: true }),
+  );
+}
+async function browserFixture(t: TestContext, url: URL, code = browserHandler) {
+  const { runner, source } = await fixture(t, code);
   source.browserPath = chrome;
   source.profileDir = source.packagePath + ".profile";
   source.hosts = [url.host];
@@ -739,13 +748,7 @@ test(
   "operator Chrome waits for a person and retains the same session across clearance",
   offlineChrome,
   async (t) => {
-    const launch = puppeteer.launch.bind(puppeteer);
-    const launches = t.mock.method(
-      puppeteer,
-      "launch",
-      (options: Parameters<typeof puppeteer.launch>[0]) =>
-        launch({ ...options, headless: true }),
-    );
+    const launches = headless(t);
     let denial = 0;
     const hits: string[] = [];
     const url = await portal(t, (req, res) => {
@@ -810,5 +813,112 @@ test(
     await rm(source.packagePath);
     await assert.rejects(use(clear + 1, gate), { code: "ENOENT" });
     assert.equal(browser!.connected, false);
+  },
+);
+
+test(
+  "browser search uses one pinned same-origin POST with the live session, pacing and redirect hold",
+  offlineChrome,
+  async (t) => {
+    headless(t);
+    let redirect = false;
+    let restricted = false;
+    const hits: string[] = [];
+    const url = await portal(t, (req, res) => {
+      hits.push(req.method + " " + req.url);
+      if (req.url === "/") {
+        res.writeHead(200, { "set-cookie": "fixture=valid; HttpOnly" });
+        return res.end("form");
+      }
+      if (restricted) return res.end("Pay to view");
+      if (redirect) {
+        res.writeHead(307, { location: "/blocked" });
+        return res.end();
+      }
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        res.end(
+          JSON.stringify([
+            req.headers.cookie,
+            req.headers["content-type"],
+            req.headers["x-requested-with"],
+            body,
+          ]),
+        );
+      });
+    });
+    const { runner, source } = await browserFixture(
+      t,
+      url,
+      `
+    export function open(){}
+    export function list({tools,params}){
+      return tools.browser.step("search",async page=>{
+        if(!page.submitSearch) throw Error("search unavailable");
+        await page.goto(params.url);
+        const reply=await page.submitSearch("code=DT&code=MTG","/ignored")
+          .catch(error=>{throw Error("Rejected search: "+error.message)});
+        return {rows:[],gaps:JSON.parse(reply.body.toString()),truncated:false,portalTotal:0};
+      });
+    }
+  `,
+    );
+    await assert.rejects(
+      runner.list(source, dates, gate),
+      /search unavailable/,
+    );
+    const use = (
+      clearChallenge: number,
+      g: Gate,
+      search = url.href + "search",
+    ) =>
+      runner.list(
+        {
+          ...source,
+          operatorBrowser: true,
+          browserSearchUrl: search,
+          pacing: { clearChallenge },
+        },
+        dates,
+        g,
+      );
+    await assert.rejects(use(0, gate), /operator review/);
+    const events: string[] = [];
+    const result = await use(1, pacing(events));
+    assert.deepEqual(result.gaps, [
+      "fixture=valid",
+      "application/x-www-form-urlencoded; charset=UTF-8",
+      "XMLHttpRequest",
+      "code=DT&code=MTG",
+    ]);
+    assert.deepEqual(events, [
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 200",
+    ]);
+    redirect = true;
+    const denied: string[] = [];
+    await assert.rejects(use(1, pacing(denied)), /operator review/);
+    assert.deepEqual(denied.slice(-3), ["acquire", "challenge", "permit 307"]);
+    redirect = false;
+    restricted = true;
+    const paywall: string[] = [];
+    await assert.rejects(use(2, pacing(paywall)), /operator review/);
+    assert.deepEqual(paywall.slice(-3), ["acquire", "challenge", "permit 200"]);
+    const foreign = url.href.replace("127.0.0.1", "localhost") + "search";
+    source.hosts.push(new URL(foreign).host);
+    await assert.rejects(use(2, gate, foreign), /operator review/);
+    await assert.rejects(use(3, gate, foreign), /Rejected search: .*origin/i);
+    assert.deepEqual(hits, [
+      "GET /",
+      "POST /search",
+      "GET /",
+      "POST /search",
+      "GET /",
+      "POST /search",
+      "GET /",
+    ]);
   },
 );

@@ -71,6 +71,18 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     profileDir: "/profile",
   };
   assert.ok(load(visible).counties.duval.operatorBrowser);
+  const browserSearchUrl = "https://or.duvalclerk.com/searchPost/form";
+  const search = { ...visible, browserSearchUrl };
+  assert.equal(load(search).counties.duval.browserSearchUrl, browserSearchUrl);
+  assert.throws(() => load({ ...search, operatorBrowser: false }), /search/i);
+  for (const url of [
+    "http://or.duvalclerk.com/search",
+    "https://other.invalid/search",
+    "https://user@or.duvalclerk.com/search",
+    browserSearchUrl + "?action=other",
+    browserSearchUrl + "#other",
+  ])
+    assert.throws(() => load({ ...search, browserSearchUrl: url }));
   assert.throws(
     () =>
       load({

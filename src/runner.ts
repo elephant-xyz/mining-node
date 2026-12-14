@@ -19,6 +19,7 @@ export type Source = {
   docTypes: string[];
   browserPath?: string;
   operatorBrowser?: boolean;
+  browserSearchUrl?: string;
   pacing?: { clearChallenge: number };
   profileDir?: string;
   browserPdfRedirect?: { from: string; directory: string };
@@ -53,6 +54,15 @@ type State = {
   browser?: Awaited<ReturnType<typeof openBrowser>>;
 };
 
+function restricted(status: number, sample: string) {
+  return (
+    [401, 402, 407].includes(status) ||
+    /(?:payment|subscription|purchase) required|purchase (?:this |the )?document|pay to (?:view|download)/i.test(
+      sample,
+    )
+  );
+}
+
 async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
@@ -75,13 +85,7 @@ async function paced<T extends Reply>(
       await gate.challenge();
       throw new Error("Human challenge requires operator review");
     }
-    if (
-      [401, 402, 407].includes(status) ||
-      /(?:payment|subscription|purchase) required|purchase (?:this |the )?document|pay to (?:view|download)/i.test(
-        sample,
-      )
-    )
-      throw new Error("Restricted access");
+    if (restricted(status, sample)) throw new Error("Restricted access");
     return response;
   } finally {
     await gate.release(id, status);
@@ -227,8 +231,8 @@ function makeTools(source: Source, state: State, gate: Gate) {
             source.operatorBrowser
               ? (reply, sample) =>
                   (reply.status >= 300 && reply.status < 400) ||
-                  [401, 402, 407].includes(reply.status) ||
-                  /access\s+denied|submitDisclaimerAccept|cf-turnstile|(?:payment|purchase|subscription|login|sign in) required/i.test(
+                  restricted(reply.status, sample) ||
+                  /access\s+denied|submitDisclaimerAccept|cf-turnstile|(?:login|sign in) required/i.test(
                     sample,
                   )
               : undefined,
@@ -236,6 +240,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
         },
         action,
         source.browserPdfRedirect,
+        source.browserSearchUrl,
       );
     },
   };

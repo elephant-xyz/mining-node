@@ -72,9 +72,11 @@ counties:
 
 ## Human verification in the same browser
 
-Set `operatorBrowser: true` only on a browser county with a dedicated profile and no PDF redirect rule. Use a handler that initializes the browser in a fetch or listing step, after `open`. Every fresh Chrome process starts visible and puts the site on hold before the first automated navigation. It reserves one permit to register that hold. The initial blank tab is for the operator. The second tab only permits the worker's restricted GETs.
+Set `operatorBrowser: true` only on a browser county with a dedicated profile and no PDF redirect rule. Use a handler that initializes the browser in a fetch or listing step, after `open`. Every fresh Chrome process starts visible and puts the site on hold before the first automated navigation. It reserves one permit to register that hold. The initial blank tab is for the operator. By default the worker can only make restricted GET requests from the second tab.
 
-Open the approved clerk site in the first tab, complete any verification personally and accept only approved terms. Leave Chrome open. After confirming normal access, increment only `pacing.clearChallenge` for the site. The worker starts a fresh handler session in that same browser. Redirects pause the site again. A restart, a different package or another configuration change requires a fresh handoff. Never advance the counter to get past a denial or a payment prompt.
+For a public records search that requires a form submission, set `browserSearchUrl` to the exact approved HTTPS search endpoint on an allowed host. This setting enables `page.submitSearch(body)` only in an operator browser. Each call checks that the worker tab is on the configured origin before requesting a permit. The form uses the current browser session. The handler cannot choose a destination or headers. Keep login, payment, disclaimer and verification forms out of this setting.
+
+Open the approved clerk site in the first tab, complete any verification personally and accept only approved terms. Leave Chrome open. After confirming normal access, increment only `pacing.clearChallenge` for the site. The worker starts a fresh handler session in that same browser. Redirects pause the site again. A restart, a different package or another configuration change requires a fresh handoff. If Chrome closes during the initial blank-tab hold, the site stays paused. After confirming that the hold was for the initial handoff, advance once to reopen a blank browser and again only after completing the new handoff. Never advance the counter to get past a denial or a payment prompt.
 
 ## Recovery and inspection
 
