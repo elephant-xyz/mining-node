@@ -32,7 +32,7 @@ test("respect local nightly time, overlap on each new day and deduplicate same-d
 });
 
 import { readConfig } from "../src/config.ts";
-test("reject unsafe startup without the site owner, exit pin or disclaimer approval", () => {
+test("require the site owner and disclaimer approval on every network", () => {
   const c = {
     nodeId: "studio",
     storage: { provider: "filesystem", root: "/tmp/test" },
@@ -60,7 +60,6 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
       JSON.stringify({ ...c, counties: { duval: { ...base, ...extras } } }),
     );
   const operator = {
-    exitIp: "192.0.2.1",
     params: { disclaimerApproved: true },
     operatorBrowser: true,
   };
@@ -128,7 +127,6 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
   assert.throws(() => login({ password: "literal" }));
   const cached = (options: object) =>
     load({
-      exitIp: "192.0.2.1",
       params: { disclaimerApproved: true },
       backfill: {
         ...base.backfill,
@@ -145,13 +143,12 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     () => cached({ importIndex: "indexes/duval/other/" }),
     /backfill/,
   );
-  assert.throws(() => load({}), /exitIp/);
-  assert.throws(() => load({ exitIp: "192.0.2.1" }), /disclaimer/);
-  assert.equal(
-    load({ exitIp: "192.0.2.1", params: { disclaimerApproved: true } }).counties
-      .duval.enabled,
-    true,
-  );
+  assert.throws(() => load({}), /disclaimer/);
+  const approved = { params: { disclaimerApproved: true } };
+  const current = load(approved);
+  assert.ok(current.counties.duval.enabled);
+  // Old configuration files must be safe to load and clean up during rollout.
+  assert.deepEqual(load({ ...approved, exitIp: "192.0.2.1" }), current);
 });
 
 import { permit, report } from "../src/pacer.ts";
@@ -196,14 +193,10 @@ test("a challenged site remains stopped until an operator advances the clearance
 import { requestGate } from "../src/pacer.ts";
 import type { County } from "../src/config.ts";
 test("a 429 stops slot refills without charging the document a retry", async (t) => {
-  t.mock.method(globalThis, "fetch", async (url: string) =>
-    url.startsWith("https:")
-      ? new Response("192.0.2.2")
-      : Response.json({ id: "held" }),
-  );
+  t.mock.method(globalThis, "fetch", async () => Response.json({ id: "held" }));
   const access = requestGate(
     "http://localhost",
-    { exitIp: "192.0.2.2" } as County,
+    { county: "demo", site: "demo" } as County,
     async () => {},
   );
   const id = await access.acquire();
@@ -212,29 +205,31 @@ test("a 429 stops slot refills without charging the document a retry", async (t)
   assert.equal(access.blocked, true);
 });
 
-test("a failed ownership or exit check does not consume the portal quota", async (t) => {
+test("each request checks ownership then contacts only the shared site pacer", async (t) => {
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
     calls.push(url);
-    return url.startsWith("https:")
-      ? new Response("192.0.2.2")
-      : Response.json({ id: "lease" });
+    return Response.json({ id: "lease" });
   });
-  const cfg = { county: "demo", site: "demo", exitIp: "192.0.2.1" } as County;
-  const gate = requestGate("http://localhost", cfg, async () => {});
-  await assert.rejects(gate.acquire(), /Exit IP/);
-  assert.ok(gate.blocked);
-  const unassigned = requestGate(
+  let assigned = true;
+  const gate = requestGate(
     "http://localhost",
-    { ...cfg, exitIp: "192.0.2.2" },
+    { county: "demo", site: "demo" } as County,
     async () => {
-      throw Error("owner changed");
+      calls.push("verify");
+      if (!assigned) throw Error("owner changed");
     },
   );
-  await assert.rejects(unassigned.acquire(), /owner changed/);
+  const id = await gate.acquire();
+  await gate.release(id, 200);
+  assigned = false;
+  await assert.rejects(gate.acquire(), /owner changed/);
+  assert.ok(gate.blocked);
   assert.deepEqual(calls, [
-    "https://api64.ipify.org",
-    "https://api64.ipify.org",
+    "verify",
+    "http://localhost/SitePacer/demo/acquire",
+    "http://localhost/SitePacer/demo/release",
+    "verify",
   ]);
 });
 

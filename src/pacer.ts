@@ -113,12 +113,6 @@ export function requestGate(
     blocked: false,
     async acquire() {
       this.blocked = true;
-      const response = await fetch("https://api64.ipify.org", {
-        redirect: "error",
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!response.ok || (await response.text()).trim() !== c.exitIp)
-        throw Error("Exit IP mismatch");
       for (;;) {
         await verify();
         const decision = await post<{ id?: string; wait?: number }>("acquire", {
