@@ -212,13 +212,12 @@ function makeTools(source: Source, state: State, gate: Gate) {
         );
         state.awaitingOperator = source.operatorBrowser;
       }
-      if (state.awaitingOperator) {
+      if (state.awaitingOperator)
         return paced(gate, async () => {
           await gate.challenge();
           state.awaitingOperator = false;
           throw Error("Browser needs operator review");
         });
-      }
       return state.browser.step(
         async (url, send) => {
           checkDestination(source, url);
@@ -275,37 +274,28 @@ async function loadHandler(source: Source): Promise<Handler> {
 }
 
 export function createRunner() {
-  type Session = {
-    key: string;
-    handler: Handler;
-    state: State;
-    clear: number;
-  };
+  type Session = { key: string; handler: Handler; state: State; clear: number };
   type Slot = { tail: Promise<void>; session?: Session };
   const sessions = new Map<string, Slot>();
   async function start(source: Source, gate: Gate, browser?: State["browser"]) {
-    if (
-      "requiresDisclaimer" in source &&
-      source.requiresDisclaimer &&
-      source.params.disclaimerApproved !== true
-    )
-      throw new Error("Disclaimer approval required");
-    const handler = await loadHandler(source);
-    const state: State = {
-      session: {},
-      jar: new CookieJar(),
-      browser,
-    };
+    const state: State = { session: {}, jar: new CookieJar(), browser };
     try {
+      if (
+        "requiresDisclaimer" in source &&
+        source.requiresDisclaimer &&
+        source.params.disclaimerApproved !== true
+      )
+        throw new Error("Disclaimer approval required");
+      const handler = await loadHandler(source);
       await handler.open({
         params: source.params,
         tools: makeTools(source, state, gate),
       });
+      return { handler, state };
     } catch (error) {
       await state.browser?.close();
       throw error;
     }
-    return { handler, state };
   }
   async function run<T>(
     source: Source,

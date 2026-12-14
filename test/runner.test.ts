@@ -746,12 +746,13 @@ test(
       (options: Parameters<typeof puppeteer.launch>[0]) =>
         launch({ ...options, headless: true }),
     );
-    let expired = false;
+    let denial = 0;
     const hits: string[] = [];
     const url = await portal(t, (req, res) => {
       hits.push(req.url!);
-      if (expired) {
-        res.writeHead(302, { location: "/manual" });
+      if (denial === 200) return res.end("Access denied");
+      if (denial) {
+        res.writeHead(denial, { location: "/manual" });
         return res.end();
       }
       if (req.url === "/manual") {
@@ -795,13 +796,19 @@ test(
     const result = await use(2, gate);
     assert.equal(result.kind, "ok");
     assert.deepEqual(hits, ["/manual", "/", "/pdf"]);
-    expired = true;
-    const second: string[] = [];
-    await assert.rejects(use(2, pacing(second)), /operator review/);
-    assert.deepEqual(second, ["acquire", "challenge", "permit 302"]);
-    assert.equal(hits.at(-1), "/");
-    expired = false;
-    assert.equal((await use(3, gate)).kind, "ok");
+    let clear = 2;
+    for (denial of [302, 200, 402]) {
+      const stopped: string[] = [];
+      hits.length = 0;
+      await assert.rejects(use(clear++, pacing(stopped)), /operator review/);
+      assert.deepEqual(stopped, ["acquire", "challenge", "permit " + denial]);
+      assert.deepEqual(hits, ["/"]);
+    }
+    denial = 0;
+    assert.equal((await use(clear, gate)).kind, "ok");
     assert.equal(launches.mock.callCount(), 2);
+    await rm(source.packagePath);
+    await assert.rejects(use(clear + 1, gate), { code: "ENOENT" });
+    assert.equal(browser!.connected, false);
   },
 );
