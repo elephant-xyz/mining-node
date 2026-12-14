@@ -594,6 +594,7 @@ test(
 
 const loginPolicy = {
   url: "https://example.invalid/registration/login",
+  deniedPath: "/Message.aspx",
   username: "/demo/user",
   password: "/demo/pass",
   region: "us-east-2",
@@ -676,7 +677,7 @@ test("login sites pause before following a configured denial redirect or on an a
  }`,
   );
   source.hosts = ["example.invalid"];
-  source.login = { ...loginPolicy, deniedPath: "/Message.aspx" };
+  source.login = loginPolicy;
   const replies = [
     new Response("", {
       status: 302,
@@ -707,14 +708,16 @@ test("login failures stop repeated attempts without disclosing the response", as
       { Name: "/demo/pass", Type: "SecureString", Value: "fake2" },
     ],
   }));
-  t.mock.method(
-    globalThis,
-    "fetch",
-    async () => new Response("Invalid login for fake"),
-  );
-  const events: string[] = [];
-  await assert.rejects(runner.list(source, dates, pacing(events)), {
-    message: "Login unavailable",
-  });
-  assert.deepEqual(events, ["acquire", "challenge", "permit 200"]);
+  const replies = [
+    new Response("Invalid login for fake"),
+    new Response("", { status: 429 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (const status of [200, 429]) {
+    const events: string[] = [];
+    await assert.rejects(runner.list(source, dates, pacing(events)), {
+      message: "Login unavailable",
+    });
+    assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
+  }
 });

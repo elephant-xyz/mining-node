@@ -17,10 +17,7 @@ const policy = z.strictObject({
   clearChallenge: z.int().nonnegative().default(0),
 });
 const login = z.strictObject({
-  deniedPath: z
-    .string()
-    .regex(/^\/[\w./-]+$/)
-    .optional(),
+  deniedPath: z.string().regex(/^\/[\w./-]+$/),
   url: z.url({ protocol: /^https$/ }),
   region: z.string().regex(/^[a-z]{2}(-[a-z]+)+-\d+$/),
   username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),

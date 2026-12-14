@@ -95,6 +95,7 @@ function checkDestination(source: Source, url: URL) {
     throw new Error("Disallowed destination");
 }
 function makeTools(source: Source, state: State, gate: Gate) {
+  const deniedPath = source.login?.deniedPath.toLowerCase();
   async function request(spec: RequestSpec, signingIn = false) {
     const url = new URL(spec.url);
     const { method = "GET", body } = spec;
@@ -131,24 +132,21 @@ function makeTools(source: Source, state: State, gate: Gate) {
           body: Buffer.from(await r.arrayBuffer()),
         };
       },
-      source.login &&
-        ((reply) => {
-          if (signingIn && reply.status !== 302 && reply.status !== 429)
-            return true;
-          const path = source.login?.deniedPath;
-          const destination = reply.headers.location;
-          if (
-            path &&
-            destination &&
-            URL.parse(destination, url)?.pathname.toLowerCase() ===
-              path.toLowerCase()
-          )
-            return true;
-          return (
-            !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
-            /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
-          );
-        }),
+      deniedPath === undefined
+        ? undefined
+        : (reply) => {
+            if (signingIn && reply.status !== 302) return true;
+            const destination = reply.headers.location;
+            if (
+              destination &&
+              URL.parse(destination, url)?.pathname.toLowerCase() === deniedPath
+            )
+              return true;
+            return (
+              !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
+              /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
+            );
+          },
     );
   }
   async function login(

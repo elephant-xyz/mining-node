@@ -61,6 +61,7 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
     );
   const form = {
     url: "https://or.duvalclerk.com/signin",
+    deniedPath: "/Message.aspx",
     region: "us-east-2",
     username: "/fixture/user",
     password: "/fixture/pass",
@@ -72,6 +73,11 @@ test("reject unsafe startup without the site owner, exit pin or disclaimer appro
       pacing: { concurrency },
     });
   assert.ok(login({}).counties.duval.login);
+  assert.throws(() => login({ deniedPath: undefined }), /deniedPath/);
+  assert.throws(
+    () => login({ deniedPath: "/Message.aspx?key=1" }),
+    /deniedPath/,
+  );
   assert.throws(() => login({}, 2));
   assert.throws(() => login({ url: "https://example.invalid/signin" }));
   assert.throws(() => login({ url: "http://or.duvalclerk.com/signin" }));
