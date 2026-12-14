@@ -128,6 +128,23 @@ test("a challenged site remains stopped until an operator advances the clearance
 
 import { requestGate } from "../src/pacer.ts";
 import type { County } from "../src/config.ts";
+test("a 429 stops slot refills without charging the document a retry", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url: string) =>
+    url.startsWith("https:")
+      ? new Response("192.0.2.2")
+      : Response.json({ id: "held" }),
+  );
+  const access = requestGate(
+    "http://localhost",
+    { exitIp: "192.0.2.2" } as County,
+    async () => {},
+  );
+  const id = await access.acquire();
+  assert.equal(access.blocked, false);
+  await access.release(id, 429);
+  assert.equal(access.blocked, true);
+});
+
 test("a failed ownership or exit check does not consume the portal quota", async (t) => {
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
@@ -155,7 +172,7 @@ test("a failed ownership or exit check does not consume the portal quota", async
 });
 
 import { ledger } from "../src/ledger.ts";
-import { processBatch } from "../src/batch.ts";
+import { planBatch } from "../src/batch.ts";
 import type { Row } from "../src/archive.ts";
 const documents = (n: number): Row[] =>
   Array.from({ length: n }, (_, i) => ({
@@ -166,47 +183,63 @@ const documents = (n: number): Row[] =>
     requestIdentifier: "demo:" + i,
   }));
 
-test("stop at the first missing document without loading later years", async () => {
+test("plan only the first new document by default and leave later years alone", async () => {
   const rows = documents(4);
-  rows[3].recordDate = "2025-12-31";
   const checked: string[] = [];
-  const result = await processBatch(
-    rows,
-    async (row) => {
-      checked.push(row.instrumentNumber);
-      return row !== rows[2];
-    },
-    async (row) => {
-      assert.equal(row, rows[2]);
-      return "stored";
-    },
-  );
-  assert.deepEqual(result, { skipped: 2, result: "stored" });
+  const results = await planBatch(rows, async (row) => {
+    checked.push(row.instrumentNumber);
+    return row !== rows[2];
+  });
+  assert.deepEqual(results, ["skipped", "skipped", "fetch"]);
   assert.deepEqual(checked, ["0", "1", "2"]);
 });
 
-test("a portal cooldown allows local skips and stops at the first missing document", async () => {
-  const rows = documents(12);
-  const has = async (row: Row) => row !== rows[9];
-  assert.deepEqual(await processBatch(rows, has), { skipped: 9 });
-  assert.deepEqual(await processBatch(rows.slice(9), has), { skipped: 0 });
-  assert.deepEqual(await processBatch(rows, async () => true), { skipped: 12 });
+test("plan a bounded run of misses among hits without starting another year", async () => {
+  const rows = documents(8);
+  const has = async (row: Row) => row === rows[1];
+  assert.deepEqual(await planBatch(rows, has, 3), [
+    "fetch",
+    "skipped",
+    "fetch",
+    "fetch",
+  ]);
+  rows[3].recordDate = "2025-12-23";
+  assert.deepEqual(await planBatch(rows, has, 3), [
+    "fetch",
+    "skipped",
+    "fetch",
+  ]);
 });
 
-test("an inventory error stops the acknowledged prefix and never becomes a portal request", async () => {
+test("never fetch the same normalized archive path in parallel", async () => {
+  const rows = documents(3);
+  rows[0].instrumentNumber = "123/4";
+  rows[2].instrumentNumber = "123_4";
+  assert.deepEqual(await planBatch(rows, async () => false, 4), [
+    "fetch",
+    "fetch",
+  ]);
+});
+
+test("a portal cooldown allows skips and stops at the first missing document", async () => {
+  const rows = documents(12);
+  const has = async (row: Row) => row !== rows[9];
+  assert.deepEqual(await planBatch(rows, has, 0), Array(9).fill("skipped"));
+  assert.deepEqual(await planBatch(rows.slice(9), has, 0), []);
+  assert.deepEqual(
+    await planBatch(rows, async () => true),
+    Array(12).fill("skipped"),
+  );
+});
+
+test("an inventory error stops the plan without requesting the document", async () => {
   const rows = documents(4);
   const has = async (row: Row) => {
     if (row === rows[1] || row === rows[3]) throw Error("unreadable");
     return row === rows[0];
   };
-  assert.deepEqual(
-    await processBatch(rows, has, async () => assert.fail("unexpected fetch")),
-    { skipped: 1, result: "transient" },
-  );
-  assert.deepEqual(
-    await processBatch(rows.slice(2), has, async () => "stored"),
-    { skipped: 0, result: "stored" },
-  );
+  assert.deepEqual(await planBatch(rows, has, 2), ["skipped", "transient"]);
+  assert.deepEqual(await planBatch(rows.slice(2), has), ["fetch"]);
 });
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
 function ledgerFixture() {
@@ -227,17 +260,16 @@ test("a batch commits only its checked prefix and protects later entries from st
   const rows = documents(67);
   const lane = "history";
   await object.enqueue(ctx, { lane, rows });
-  const batch = await object.next(ctx, lane);
+  const batch = await object.next(ctx, { lane, limit: 1 });
   assert.deepEqual(batch, { head: 0, rows: rows.slice(0, 64) });
   const update = {
     lane,
     head: 0,
-    skipped: 15,
-    result: "stored",
+    outcomes: [...Array(15).fill("skipped"), "stored"],
     retryMs: 1000,
   } as const;
   await object.finish(ctx, update);
-  assert.deepEqual(await object.next(ctx, lane), {
+  assert.deepEqual(await object.next(ctx, { lane, limit: 1 }), {
     head: 16,
     rows: rows.slice(16),
   });
@@ -245,14 +277,19 @@ test("a batch commits only its checked prefix and protects later entries from st
   assert.equal((await object.status(ctx)).stored, 16);
   await assert.rejects(object.finish(ctx, update), /batch/i);
   assert.equal((await object.status(ctx)).history, 51);
-  await object.finish(ctx, { lane, head: 16, skipped: 51, retryMs: 1000 });
+  await object.finish(ctx, {
+    lane,
+    head: 16,
+    outcomes: Array(51).fill("skipped"),
+    retryMs: 1000,
+  });
   assert.equal((await object.status(ctx)).history, 0);
   assert.equal((await object.status(ctx)).stored, 67);
   assert.equal((await object.status(ctx)).skipped, 66);
   assert.equal(await object.lookup(ctx, rows[66].requestIdentifier), "stored");
 });
 
-test("consecutive new downloads avoid repeating the same lookahead until an archive hit", async () => {
+test("consecutive downloads read only a small queue window until an archive hit", async () => {
   const { ctx, object } = ledgerFixture();
   const rows = documents(12);
   const lane = "recent";
@@ -260,15 +297,73 @@ test("consecutive new downloads avoid repeating the same lookahead until an arch
   await object.finish(ctx, {
     lane,
     head: 0,
-    skipped: 0,
-    result: "stored",
+    outcomes: ["stored"],
     retryMs: 1000,
   });
-  assert.deepEqual(await object.next(ctx, lane), { head: 1, rows: [rows[1]] });
-  await object.finish(ctx, { lane, head: 1, skipped: 1, retryMs: 1000 });
-  assert.deepEqual(await object.next(ctx, lane), {
+  assert.deepEqual(await object.next(ctx, { lane, limit: 1 }), {
+    head: 1,
+    rows: [rows[1]],
+  });
+  await object.finish(ctx, {
+    lane,
+    head: 1,
+    outcomes: ["skipped"],
+    retryMs: 1000,
+  });
+  assert.deepEqual(await object.next(ctx, { lane, limit: 1 }), {
     head: 2,
     rows: rows.slice(2),
+  });
+});
+
+test("mixed completions save successes and independently delay only failed rows", async () => {
+  const { ctx, object } = ledgerFixture();
+  const lane = "history";
+  const rows = documents(9);
+  const retries: string[] = [];
+  Object.assign(ctx, {
+    date: { now: async () => 0 },
+    objectSendClient: () => ({ wake: (id: string) => retries.push(id) }),
+  });
+  await object.enqueue(ctx, { lane, rows });
+  await object.finish(ctx, {
+    lane,
+    head: 0,
+    retryMs: 1000,
+    outcomes: [
+      "transient",
+      "stored",
+      "skipped",
+      "missing",
+      "blocked",
+      "stored",
+    ],
+  });
+  assert.deepEqual(retries, ["row:demo:0", "row:demo:3", "row:demo:4"]);
+  assert.deepEqual(await object.status(ctx), {
+    recent: 0,
+    recovery: 0,
+    review: 0,
+    history: 3,
+    stored: 3,
+    skipped: 1,
+    delayed: 3,
+  });
+  for (const i of [1, 2, 5])
+    assert.equal(await object.lookup(ctx, rows[i].requestIdentifier), "stored");
+  for (const [i, attempt, due] of [
+    [0, 1, 1000],
+    [3, 1, 86400000],
+    [4, 0, 1000],
+  ]) {
+    const record = await object.lookup(ctx, rows[i].requestIdentifier);
+    assert.ok(record && typeof record !== "string");
+    assert.equal(record.attempt, attempt);
+    assert.equal(record.due, due);
+  }
+  assert.deepEqual(await object.next(ctx, { lane, limit: 2 }), {
+    head: 6,
+    rows: rows.slice(6),
   });
 });
 
@@ -289,14 +384,13 @@ test("only a document in review can be manually retried and it re-enters recover
   await object.finish(ctx, {
     lane: "history",
     head: 0,
-    skipped: 0,
-    result: "transient",
+    outcomes: ["transient"],
     retryMs: 1000,
   });
   assert.equal((await object.status(ctx)).review, 1);
   assert.equal(await object.retry(ctx, id), true);
   assert.equal(await object.retry(ctx, id), false);
-  assert.deepEqual(await object.next(ctx, "recovery"), {
+  assert.deepEqual(await object.next(ctx, { lane: "recovery", limit: 1 }), {
     head: 0,
     rows: [row],
   });
@@ -304,8 +398,7 @@ test("only a document in review can be manually retried and it re-enters recover
   await object.finish(ctx, {
     lane: "recovery",
     head: 0,
-    skipped: 0,
-    result: "stored",
+    outcomes: ["stored"],
     retryMs: 1000,
   });
   assert.equal(await object.retry(ctx, id), false);
@@ -319,13 +412,13 @@ test("only a document in review can be manually retried and it re-enters recover
   await object.finish(ctx, {
     lane: "history",
     head: 1,
-    skipped: 1,
+    outcomes: ["skipped"],
     retryMs: 1000,
   });
   await object.enqueue(ctx, { lane: "history", rows: [old] });
   assert.equal((await object.status(ctx)).stored, 2);
   assert.equal((await object.status(ctx)).skipped, 1);
-  assert.equal(await object.next(ctx, "history"), null);
+  assert.equal(await object.next(ctx, { lane: "history", limit: 1 }), null);
 });
 
 test("PDF delivery configuration requires a dedicated browser and a specific directory", () => {

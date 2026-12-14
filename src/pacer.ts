@@ -134,6 +134,7 @@ export function requestGate(
       }
     },
     async release(id, status) {
+      if (status === 429) this.blocked = true;
       await post("release", { id, status });
     },
     async challenge() {
