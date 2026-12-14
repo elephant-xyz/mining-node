@@ -31,6 +31,7 @@ type Pending = { row: Row; attempt: number; due?: number; reason?: Outcome };
 type Counts = {
   stored: number;
   skipped: number;
+  audit?: number;
   delayed: number;
   review: number;
   recent: number;
@@ -101,16 +102,20 @@ export const ledger = r.object({
           lane,
           head,
           skipped,
+          audit = [],
           result,
           retryMs,
         }: BatchResult & { lane: Lane; head: number; retryMs: number },
       ): Promise<void> => {
         const size = skipped + (result ? 1 : 0);
+        const flagged = new Set(audit);
         const counts = (await ctx.get<Counts>("counts"))!;
         if (
           head !== ((await ctx.get<number>(lane)) ?? 0) ||
           !Number.isInteger(skipped) ||
           skipped < 0 ||
+          flagged.size !== audit.length ||
+          audit.some((i) => !Number.isInteger(i) || i < 0 || i >= skipped) ||
           !size ||
           size > Math.min(batchSize, counts[lane])
         )
@@ -118,13 +123,15 @@ export const ledger = r.object({
         const ids = await batchIds(ctx, lane, head, size);
         for (const [i, id] of ids.entries()) {
           ctx.clear(lane + ":" + (head + i));
-          if (i < skipped || result === "stored") ctx.set(id, "stored");
+          if (i < skipped || result === "stored")
+            ctx.set(id, flagged.has(i) ? "audit" : "stored");
         }
         ctx.set("single:" + lane, skipped === 0);
         ctx.set(lane, head + size);
         counts[lane] -= size;
         counts.stored += skipped + (result === "stored" ? 1 : 0);
         counts.skipped = (counts.skipped ?? 0) + skipped;
+        counts.audit = (counts.audit ?? 0) + audit.length;
         if (result && result !== "stored") {
           const id = ids[skipped];
           const pending = (await ctx.get<Pending>(id))!;
@@ -165,7 +172,7 @@ export const ledger = r.object({
       const item = await ctx.get<Pending | "stored">(id);
       if (
         !item ||
-        item === "stored" ||
+        typeof item === "string" ||
         item.reason !== "transient" ||
         item.due !== undefined
       )

@@ -259,6 +259,55 @@ test("a batch commits only its checked prefix and protects later entries from st
   assert.equal(await object.lookup(ctx, rows[66].requestIdentifier), "stored");
 });
 
+test("audit flags survive a recovery batch without retrying existing documents", async () => {
+  const { ctx, object } = ledgerFixture();
+  const rows = documents(5);
+  const lane = "recovery";
+  await object.enqueue(ctx, { lane, rows });
+  await object.finish(ctx, {
+    lane,
+    head: 0,
+    skipped: 3,
+    audit: [0, 2],
+    result: "stored",
+    retryMs: 1000,
+  });
+  const counts = await object.status(ctx);
+  assert.equal(counts.audit, 2);
+  assert.equal(counts.skipped, 3);
+  assert.equal(counts.stored, 4);
+  assert.equal(counts.delayed, 0);
+  assert.equal(counts.review, 0);
+  assert.equal(await object.lookup(ctx, rows[2].requestIdentifier), "audit");
+  assert.equal(await object.lookup(ctx, rows[3].requestIdentifier), "stored");
+  assert.equal(await object.retry(ctx, rows[0].requestIdentifier), false);
+  await object.enqueue(ctx, { lane, rows });
+  assert.deepEqual(await object.next(ctx, lane), {
+    head: 4,
+    rows: rows.slice(4),
+  });
+});
+
+test("audit flags cannot claim a download or count the same skipped row twice", async () => {
+  const { ctx, object } = ledgerFixture();
+  const lane = "history";
+  await object.enqueue(ctx, { lane, rows: documents(3) });
+  for (const audit of [[1], [0, 0], [-1], [0.5]]) {
+    await assert.rejects(
+      object.finish(ctx, {
+        lane,
+        head: 0,
+        skipped: 1,
+        audit,
+        result: "stored",
+        retryMs: 1000,
+      }),
+      /batch/i,
+    );
+  }
+  assert.equal((await object.status(ctx)).history, 3);
+});
+
 test("consecutive new downloads avoid repeating the same lookahead until an archive hit", async () => {
   const { ctx, object } = ledgerFixture();
   const rows = documents(12);

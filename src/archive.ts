@@ -185,6 +185,9 @@ type Config =
   | { provider: "filesystem"; root: string }
   | { provider: "s3"; bucket: string; region: string };
 
+// Existing PDF bytes must be left alone even when the receipt disagrees.
+export class ArchiveMismatch extends Error {}
+
 function s3(Bucket: string, region: string) {
   const client = new S3Client({ region });
   return {
@@ -206,6 +209,15 @@ function s3(Bucket: string, region: string) {
         throw error;
       }
     },
+    async hasPdf(Key: string) {
+      try {
+        const head = await client.send(new HeadObjectCommand({ Bucket, Key }));
+        return !!head.ContentLength;
+      } catch (error) {
+        if ((error as Error).name === "NotFound") return false;
+        throw error;
+      }
+    },
     async verify(file: Entry) {
       const head = await client.send(
         new HeadObjectCommand({
@@ -220,8 +232,11 @@ function s3(Bucket: string, region: string) {
           head.ChecksumType !== "COMPOSITE" &&
           head.ChecksumSHA256 !==
             Buffer.from(file.sha256, "hex").toString("base64"))
-      )
+      ) {
+        if (file.key.endsWith("/document.pdf") && head.ContentLength)
+          throw new ArchiveMismatch("Corrupt archived file metadata");
         throw new Error("Corrupt archived file");
+      }
     },
     async write(Key: string, Body: Buffer, replace: boolean) {
       try {
@@ -336,7 +351,7 @@ function filesystem(root: string) {
 }
 
 export function createArchive(config: Config) {
-  const store =
+  const store: ReturnType<typeof filesystem | typeof s3> =
     config.provider === "filesystem"
       ? filesystem(config.root)
       : s3(config.bucket, config.region);
@@ -358,8 +373,17 @@ export function createArchive(config: Config) {
     }
   }
   async function existing(row: Row, audit: boolean, expectedHash?: string) {
-    const raw = await get(prefix(row) + "index.json");
-    if (!raw) return false;
+    const base = prefix(row);
+    const raw = await get(base + "index.json");
+    if (!raw) {
+      if (
+        !audit &&
+        "hasPdf" in store &&
+        (await store.hasPdf(base + "document.pdf"))
+      )
+        throw new ArchiveMismatch("Unreceipted S3 PDF");
+      return false;
+    }
     const manifest = parseManifest(raw, row);
     for (const file of manifest.files) {
       if (!audit) {
@@ -417,9 +441,9 @@ export function createArchive(config: Config) {
     };
     if (await existing(row, true, receipt.sha256)) return;
     for (const [i, file] of files.entries()) {
-      // Never replace a committed part. A portal may re-watermark a PDF
-      // when recovering an upload interrupted before the receipt.
+      // An S3 object can appear between the initial check and the write.
       if (await store.write(file.key, buffers[i], false)) continue;
+      if (config.provider === "s3" && pdf) throw new Error("S3 PDF conflict");
       if ((await get(file.key))?.equals(buffers[i])) continue;
       if (await existing(row, true, receipt.sha256)) return;
       await put(file.key, buffers[i], true);
