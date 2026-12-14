@@ -29,7 +29,6 @@ export async function attach(profile: string, policy: string, clear: number) {
   const browser = await puppeteer.connect({
     browserWSEndpoint: endpoint,
     defaultViewport: null,
-    protocolTimeout: 15000,
   });
   try {
     const identity = createHash("sha256")
@@ -86,7 +85,8 @@ export async function renderedForm(
   access: (handle?: (r: HTTPRequest) => void) => void,
   inspect: (html: string) => Promise<void>,
 ) {
-  if (url.origin !== new URL(action).origin)
+  const endpoint = new URL(action);
+  if (url.origin !== endpoint.origin)
     throw Error("Search requires a same-origin form");
   const ready = Promise.withResolvers<void>();
   let queue = ready.promise;
@@ -183,14 +183,13 @@ export async function renderedForm(
             (f) => f.action === target && f.elements.length > 0,
           ),
         { timeout: 15000, signal: stop.signal, polling: "mutation" },
-        action,
+        endpoint.href,
       )
       .catch((error) => {
         if (error.name !== "TimeoutError") throw error;
       });
     await queue;
     if (failure) throw failure;
-    await page.setJavaScriptEnabled(false);
     const html = await page.content();
     await inspect(html);
     if (!matched) throw Error("No matching search form");
@@ -201,6 +200,7 @@ export async function renderedForm(
     clearTimeout(timer);
     stop.abort();
     ready.resolve();
+    await page.setJavaScriptEnabled(false).catch(() => {});
     await queue;
   }
 }

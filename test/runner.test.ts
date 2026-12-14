@@ -980,7 +980,15 @@ test(
     await runner.close();
     assert(browser.connected);
     assert.equal(manual.url(), base.href + "verify");
-    await next.list(current, dates, gate);
+    const worker = (await browser.pages()).find((p) => p !== manual)!;
+    await worker.goto("data:text/html,interrupted");
+    await next.list(current, dates, {
+      ...gate,
+      async acquire() {
+        assert.equal(worker.url(), "about:blank");
+        return "permit";
+      },
+    });
     await next.list(
       { ...current, params: { ...current.params, updated: true } },
       dates,
@@ -992,7 +1000,6 @@ test(
       "approved=fixture",
     ]);
     assert.equal((await browser.pages()).length, 2);
-    const worker = (await browser.pages()).find((p) => p !== manual)!;
     await worker.close();
     const missing: string[] = [];
     await assert.rejects(

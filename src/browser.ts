@@ -54,6 +54,8 @@ export async function openBrowser(
       void (allow ? request.continue() : request.abort()).catch(() => {});
     });
 
+    // A previous worker may have exited in the middle of a navigation.
+    if (linked && page.url() !== "about:blank") await page.goto("about:blank");
     let redirect: Reply | undefined;
     let active: string | undefined;
     page.on("response", (response) => {
@@ -64,11 +66,10 @@ export async function openBrowser(
           body: Buffer.alloc(0),
         };
     });
-    let form = false;
+    let searchReady = false;
     const transport = {
       async goto(url: string) {
-        form = false;
-        if (linked) await page.setJavaScriptEnabled(false);
+        searchReady = false;
         expected = { url, method: "GET" };
         const r = await page.goto(url, {
           waitUntil: "domcontentloaded",
@@ -123,7 +124,7 @@ export async function openBrowser(
           },
           url,
           body,
-          form,
+          searchReady,
         );
         return { ...r, body: Buffer.from(r.body, "base64") };
       },
@@ -177,14 +178,14 @@ export async function openBrowser(
                             },
                             inspect,
                           );
-                          form = true;
+                          searchReady = true;
                           return reply;
                         },
                       }
                     : {}),
                   async submitSearch(body: string) {
                     if (
-                      (linked && !form) ||
+                      (linked && !searchReady) ||
                       typeof body !== "string" ||
                       new URL(page.url()).origin !== new URL(search).origin
                     )
@@ -216,7 +217,7 @@ export async function openBrowser(
           });
         } finally {
           expected = undefined;
-          form = false;
+          searchReady = false;
           if (linked && !page.isClosed())
             await page.goto("about:blank", { timeout: 5000 }).catch(() => {});
           busy = false;
