@@ -215,6 +215,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (state.awaitingOperator) {
         return paced(gate, async () => {
           await gate.challenge();
+          state.awaitingOperator = false;
           throw Error("Browser needs operator review");
         });
       }
@@ -278,7 +279,7 @@ export function createRunner() {
     key: string;
     handler: Handler;
     state: State;
-    clear?: number;
+    clear: number;
   };
   type Slot = { tail: Promise<void>; session?: Session };
   const sessions = new Map<string, Slot>();
@@ -318,30 +319,24 @@ export function createRunner() {
     };
     sessions.set(source.county, slot);
     // Only a human clearance may carry the browser to a fresh handler session.
-    const key = JSON.stringify(
-      source.operatorBrowser && source.pacing
-        ? { ...source, pacing: { ...source.pacing, clearChallenge: 0 } }
-        : source,
-    );
+    const clear = source.pacing?.clearChallenge ?? 0;
+    const key = JSON.stringify({
+      ...source,
+      pacing: { ...source.pacing, clearChallenge: 0 },
+    });
     const work = slot.tail.then(async () => {
-      const clear = source.pacing?.clearChallenge;
       if (slot.session?.key !== key || slot.session.clear !== clear) {
         const previous = slot.session;
         delete slot.session;
-        const keep =
+        const browser =
           source.operatorBrowser &&
           previous?.key === key &&
-          (clear ?? 0) > (previous.clear ?? 0);
-        if (!keep) await previous?.state.browser?.close();
-        slot.session = {
-          key,
-          clear,
-          ...(await start(
-            source,
-            gate,
-            keep ? previous.state.browser : undefined,
-          )),
-        };
+          clear > previous.clear &&
+          !previous.state.awaitingOperator
+            ? previous.state.browser
+            : undefined;
+        if (!browser) await previous?.state.browser?.close();
+        slot.session = { key, clear, ...(await start(source, gate, browser)) };
       }
       const { handler, state } = slot.session;
       return task(handler, {

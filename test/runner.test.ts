@@ -768,31 +768,40 @@ test(
       res.end("%PDF-1.4\n%%EOF");
     });
     const { runner, source } = await browserFixture(t, url);
-    const use = (clearChallenge: number, events: string[]) =>
+    const use = (clearChallenge: number, permit: Gate) =>
       runner.fetch(
         { ...source, operatorBrowser: true, pacing: { clearChallenge } },
         row,
-        pacing(events),
+        permit,
       );
+    await assert.rejects(
+      use(0, {
+        ...gate,
+        async acquire() {
+          throw Error("Assignment changed");
+        },
+      }),
+      /Assignment changed/,
+    );
     const events: string[] = [];
-    await assert.rejects(use(0, events), /operator review/);
+    await assert.rejects(use(1, pacing(events)), /operator review/);
     assert.deepEqual(events, ["acquire", "challenge", "permit 0"]);
     assert.deepEqual(hits, []);
-    const first = launches.mock.calls[0];
-    assert.equal(first.arguments[0]?.headless, false);
-    const browser = await first.result;
+    const held = launches.mock.calls[1];
+    assert.equal(held.arguments[0]?.headless, false);
+    const browser = await held.result;
     const [manual] = await browser!.pages();
     await manual.goto(url.href + "manual");
-    const result = await use(1, events);
+    const result = await use(2, gate);
     assert.equal(result.kind, "ok");
     assert.deepEqual(hits, ["/manual", "/", "/pdf"]);
     expired = true;
     const second: string[] = [];
-    await assert.rejects(use(1, second), /operator review/);
+    await assert.rejects(use(2, pacing(second)), /operator review/);
     assert.deepEqual(second, ["acquire", "challenge", "permit 302"]);
     assert.equal(hits.at(-1), "/");
     expired = false;
-    assert.equal((await use(2, [])).kind, "ok");
-    assert.equal(launches.mock.callCount(), 1);
+    assert.equal((await use(3, gate)).kind, "ok");
+    assert.equal(launches.mock.callCount(), 2);
   },
 );
