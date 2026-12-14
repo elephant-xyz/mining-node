@@ -25,7 +25,7 @@ async function eventually<T>(read: () => Promise<T>, done: (v: T) => boolean) {
 const binary = process.env.RESTATE_SERVER;
 test(
   "a pinned offline package writes the EC2 archive through real Restate",
-  { skip: !binary, timeout: 60000 },
+  { skip: !binary, timeout: 90000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "miner-"));
     const port = randomInt(22000, 45000);
@@ -76,6 +76,13 @@ test(
  }
  export async function fetch({row,tools}){
    if(!tools.session.ready)throw Error('missing session')
+   if(row.instrumentNumber.startsWith("parallel-")){
+     if(tools.session.busy)throw Error("shared session")
+     tools.session.busy=true
+     const r=await tools.http.request({url:"https://example.invalid/"+row.instrumentNumber})
+     tools.session.busy=false
+     if(r.status===404)return {kind:"missing",reason:"unavailable"}
+   }
    if(["108","109"].includes(row.instrumentNumber))throw Error("fetched archived document")
    if(row.instrumentNumber==="106")return {kind:"missing",reason:"Not published"}
    if(row.instrumentNumber==="102" && !tools.session.failed){tools.session.failed=true;return {kind:"transient",reason:"temporary"}}
@@ -326,6 +333,12 @@ test(
     });
 
     // A failed exit check holds this exact date, even when the fleet polls again.
+    const starts: number[] = [];
+    let active = 0;
+    let peak = 0;
+    const releaseSlow = Promise.withResolvers<void>();
+    const releaseLimited = Promise.withResolvers<void>();
+    const limitedRequests: string[] = [];
     const fetchLocal = globalThis.fetch;
     let checks = 0;
     let requests = 0;
@@ -341,6 +354,23 @@ test(
         if (String(url) === "https://example.invalid/list") {
           requests++;
           return new Response("ok");
+        }
+        if (String(url).startsWith("https://example.invalid/parallel-")) {
+          const id = String(url).split("/").at(-1)!;
+          if (id.startsWith("parallel-held")) {
+            limitedRequests.push(id);
+            if (limitedRequests.length > 1)
+              return new Response("slow down", { status: 429 });
+            await releaseLimited.promise;
+          } else {
+            starts.push(Date.now());
+            peak = Math.max(peak, ++active);
+            if (id === "parallel-1") await releaseSlow.promise;
+            active--;
+          }
+          return new Response("ok", {
+            status: id === "parallel-2" ? 404 : 200,
+          });
         }
         return fetchLocal(url, init);
       },
@@ -390,6 +420,54 @@ test(
     assert.equal(requests, 1);
     assert.equal(checks, 2);
 
+    // Hold one request while the other slot finishes a missing row and
+    // starts another. A ready receipt must survive the first slot's delay.
+    const parallelRows = (ids: (number | string)[], county = "demo") =>
+      ids.map((i) =>
+        JSON.stringify({
+          ...JSON.parse(cached[0]),
+          county,
+          recordDate: "2026-11-06",
+          instrumentNumber: "parallel-" + i,
+          requestIdentifier: "demo-or:parallel-" + i,
+        }),
+      );
+    await writeFile(
+      join(imported, "20261106-20261106.jsonl"),
+      parallelRows([1, 2, 3, 4, 5, 6, 7]).join("\n"),
+    );
+    Object.assign(cfg.counties.demo, {
+      pacing: { concurrency: 2, minGapMs: 150, clearChallenge: 1 },
+      backfill: {
+        ...cfg.counties.demo.backfill,
+        pass: "overlap",
+        startFrom: "2026-11-06",
+        through: "2026-11-06",
+      },
+    });
+    await writeFile(config, JSON.stringify(cfg));
+    try {
+      await eventually(() => receipt("parallel-3"), Boolean);
+      assert.equal(peak, 2);
+      assert.equal(await receipt("parallel-1"), null);
+    } finally {
+      releaseSlow.resolve();
+    }
+    const done = await eventually(
+      () => rpc("DocumentLedger/demo/status"),
+      (s) => s.history === 0 && s.delayed === 2,
+    );
+    assert.equal(done.review, 0);
+    assert.equal(
+      (await rpc("DocumentLedger/demo/lookup", "demo-or:parallel-2")).reason,
+      "missing",
+    );
+    for (const i of [1, 3, 4, 5, 6, 7])
+      assert.ok(await receipt("parallel-" + i));
+    assert.equal(starts.length, 7);
+    for (let i = 1; i < starts.length; i++)
+      assert.ok(starts[i] - starts[i - 1] >= 100);
+
     // A rate-limited county may reuse its cached job and acknowledge archive
     // hits, but the first missing PDF stays at the head until the hold ends.
     const limited = await eventually(
@@ -436,5 +514,54 @@ test(
     );
     assert.equal(await receipt("new"), null);
     assert.equal((await rpc("SitePacer/demo/status")).count, hold.count);
+
+    // A 429 in one slot stops refills but doesn't discard an in-flight success.
+    const limitedDir = join(root, "indexes/limited/legacy");
+    await mkdir(limitedDir, { recursive: true });
+    await writeFile(
+      join(limitedDir, "20261106-20261106.jsonl"),
+      parallelRows(["held1", "held2", "held3", "held4"], "limited").join("\n"),
+    );
+    Object.assign(cfg.counties, {
+      limited: {
+        ...cfg.counties.demo,
+        site: "limited",
+        retryMs: 60000,
+        backfill: {
+          cachedIndex: "indexes/limited/legacy/",
+          startFrom: "2026-11-06",
+          through: "2026-11-06",
+        },
+      },
+    });
+    cfg.counties.demo.enabled = false;
+    await writeFile(config, JSON.stringify(cfg));
+    try {
+      await eventually(
+        () => rpc("SitePacer/limited/status"),
+        (s) => s?.next > Date.now() + 60000,
+      );
+    } finally {
+      releaseLimited.resolve();
+    }
+    const paused = await eventually(
+      () => rpc("DocumentLedger/limited/status"),
+      (s) => s.stored === 1 && s.delayed === 1,
+    );
+    assert.equal(paused.history, 2);
+    assert.equal(limitedRequests.length, 2);
+    assert.equal(
+      await rpc(
+        "DocumentLedger/limited/lookup",
+        "demo-or:" + limitedRequests[0],
+      ),
+      "stored",
+    );
+    const blocked = await rpc(
+      "DocumentLedger/limited/lookup",
+      "demo-or:" + limitedRequests[1],
+    );
+    assert.equal(blocked.attempt, 0);
+    assert.equal(blocked.reason, "blocked");
   },
 );

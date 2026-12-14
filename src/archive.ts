@@ -33,7 +33,7 @@ export type Row = {
 };
 export type Part = { name: string; bytes: Uint8Array };
 
-function prefix(row: Row) {
+export function prefix(row: Row) {
   if (
     ![row.state, row.county, row.requestIdentifier, row.instrumentNumber].every(
       (v) => typeof v === "string" && v.trim(),
@@ -435,7 +435,8 @@ export function createArchive(config: Config, directory = "data/inventory") {
   }
   const writes = new Map<string, Promise<void>>();
   async function save(...args: Parameters<typeof commit>) {
-    const key = prefix(args[0]);
+    // Downloads overlap, but the inventory has a single writer per county.
+    const key = args[0].county;
     const pending = writes.get(key);
     const write = (pending ?? Promise.resolve()).then(
       () => commit(...args),

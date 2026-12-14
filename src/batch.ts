@@ -1,18 +1,31 @@
-import type { Row } from "./archive.ts";
-import type { Outcome } from "./ledger.ts";
+import { prefix, type Row } from "./archive.ts";
 
-export type BatchResult = { skipped: number; result?: Outcome };
+export type Plan = ("skipped" | "fetch" | "transient")[];
 
-export async function processBatch(
+export async function planBatch(
   rows: Row[],
   has: (row: Row) => Promise<boolean>,
-  download?: (row: Row) => Promise<Outcome>,
-): Promise<BatchResult> {
-  for (const [skipped, row] of rows.entries()) {
+  limit = 1,
+): Promise<Plan> {
+  const plan: Plan = [];
+  const year = rows[0]?.recordDate.slice(0, 4);
+  const scheduled = new Set<string>();
+  for (const row of rows) {
+    if (row.recordDate.slice(0, 4) !== year) break;
     const hit = await has(row).catch(() => null);
-    if (hit) continue;
-    const result = hit === null ? "transient" : await download?.(row);
-    return result ? { skipped, result } : { skipped };
+    if (hit === null) {
+      plan.push("transient");
+      break;
+    }
+    if (hit) plan.push("skipped");
+    else {
+      if (limit === 0) break;
+      const key = prefix(row);
+      if (scheduled.has(key)) break;
+      scheduled.add(key);
+      plan.push("fetch");
+      if (scheduled.size === limit) break;
+    }
   }
-  return { skipped: rows.length };
+  return plan;
 }

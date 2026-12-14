@@ -86,7 +86,11 @@ For S3, the node lists object keys once per bucket, county, year and ownership g
 
 The single county writer adds each new PDF or page-set receipt to the inventory at upload. It uses conditional writes for PDFs and receipts. If the process loses the response to that write, the next run rebuilds the affected year from a bulk listing. Keep other writers off the prefix. The node does not detect external deletions. After an external import, drain the worker and move the corresponding local inventory files aside before restarting. The ledger still retains completed IDs. Use a new ownership generation for a transfer.
 
-The worker reads up to 64 queue entries, starts the first missing download in order, and acknowledges only the skipped prefix and the attempted document. Further entries stay queued.
+The worker reads up to 64 queue entries from one lane. It plans work within one year, skips known documents and records an outcome for each processed row. Successful files are saved as they arrive. Only failed documents go to retry or review. Unstarted rows stay queued.
+
+For HTTP handlers that can use independent sessions, set `pacing.concurrency` to the maximum simultaneous downloads per county (1 by default, up to 8). The site also enforces that limit across counties, including `minGapMs` between request starts and a shared daily cap. Browser and disclaimer sessions stay serial. Keep other session-dependent handlers at 1. Each slot has its own cookie jar and handler state. Archive writes stay serial per county.
+
+At 1 the worker stops at the first missing document. At 2 it can attempt up to four missing documents in a turn, refilling a free slot while another download is still running. Larger settings allow up to twice the slot count per turn. A blocked result stops refills and lets requests already in flight finish. To return to serial downloads, set `pacing.concurrency` to 1. Drain before switching code versions.
 
 The fleet schedules ready work immediately through the same ownership, configuration and site checks. Website requests still require individual permits. During a long cooldown, the node can process cached listings and archived documents until it encounters work that requires the portal. A human challenge pauses the whole site. Drain active work before upgrading or rolling back because the private batch messages have changed.
 

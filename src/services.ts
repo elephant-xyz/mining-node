@@ -4,7 +4,7 @@ import { createArchive, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
 import type { Config, County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
-import { processBatch } from "./batch.ts";
+import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer } from "./pacer.ts";
@@ -30,7 +30,7 @@ export function services(
   load: () => Promise<Config>,
 ) {
   const archive = createArchive(initial.storage);
-  const runner = createRunner();
+  const runners = [createRunner()];
   const pacer = sitePacer(load);
   const ownerKey = (name: string) => "progress/owners/" + name + ".json";
   const owner = (c: Config["counties"][string]) =>
@@ -53,10 +53,11 @@ export function services(
       throw Error("Assignment changed");
   }
   const gate = (c: County) => requestGate(ingress, c, () => verify(c));
-  async function download(c: County, row: Row): Promise<Outcome> {
+  async function download(c: County, row: Row, slot: number): Promise<Outcome> {
     const access = gate(c);
     try {
       const t = Date.now();
+      const runner = (runners[slot] ??= createRunner());
       const doc = await runner.fetch(c, row, access);
       if (access.blocked) return "blocked";
       if (doc.kind !== "ok") return doc.kind;
@@ -74,6 +75,12 @@ export function services(
       return access.blocked ? "blocked" : "transient";
     }
   }
+  // Browser profiles and disclaimer sessions stay exclusive. Bound each turn
+  // to two waves so a drain or a recent search need not wait for 64 PDFs.
+  function width(c: County) {
+    return c.browserPath || c.requiresDisclaimer ? 1 : c.pacing.concurrency;
+  }
+  const windowSize = (c: County) => (width(c) === 1 ? 1 : 2 * width(c));
   const worker = r.service({
     name: "DocumentWorker",
     options: { ingressPrivate: true },
@@ -85,17 +92,68 @@ export function services(
           rows,
           archiveOnly,
         }: { c: County; rows: Row[]; archiveOnly: boolean },
-      ) =>
-        ctx.run("download", () =>
-          processBatch(
+      ) => {
+        const plan = await ctx.run("inventory", () =>
+          planBatch(
             rows,
             (row) => archive.present(row, c.generation),
-            archiveOnly ? undefined : (row) => download(c, row),
+            archiveOnly ? 0 : windowSize(c),
           ),
-        ),
+        );
+        const outcomes: Outcome[] = [];
+        const active = new Map<
+          number,
+          r.RestatePromise<{
+            slot: number;
+            index: number;
+            result: Outcome;
+          }>
+        >();
+        let next = 0;
+        let paused = false;
+        function fill(slot: number) {
+          while (next < plan.length && !paused) {
+            const index = next++;
+            const task = plan[index];
+            if (task !== "fetch") {
+              outcomes[index] = task;
+              continue;
+            }
+            active.set(
+              slot,
+              ctx.run("download:" + index, async () => {
+                const row = rows[index];
+                // On replay, a previous attempt may already have saved the PDF.
+                const hit = await archive
+                  .present(row, c.generation)
+                  .catch(() => null);
+                const result =
+                  hit === null
+                    ? "transient"
+                    : hit
+                      ? "skipped"
+                      : await download(c, row, slot);
+                return { slot, index, result };
+              }),
+            );
+            return;
+          }
+        }
+        for (let slot = 0; slot < width(c); slot++) fill(slot);
+        while (active.size) {
+          const { slot, index, result } = await r.RestatePromise.race([
+            ...active.values(),
+          ]);
+          active.delete(slot);
+          outcomes[index] = result;
+          if (result === "blocked") paused = true;
+          fill(slot);
+        }
+        return outcomes;
+      },
     },
   });
-  const discovery = discover(archive, runner, gate, verify);
+  const discovery = discover(archive, runners[0], gate, verify);
   const county = r.object({
     name: "HarvestCounty",
     handlers: {
@@ -140,30 +198,21 @@ export function services(
               progress.recent =
                 schedule(c.recent, now, progress.lastRecent) ?? undefined;
             async function attempt(lane: Lane) {
-              const batch = await queue.next(lane);
+              const batch = await queue.next({ lane, limit: windowSize(c) });
               if (!batch) return false;
               const { head, rows } = batch;
-              const outcome = await ctx
+              const outcomes = await ctx
                 .serviceClient(worker)
                 .fetch({ c, rows, archiveOnly: !!cooldown });
-              const { skipped, result } = outcome;
-              if (!result && skipped < rows.length) {
+              if (!outcomes.length) {
                 progress.blockedUntil = cooldown;
-                if (!skipped) return true;
+                return true;
               }
-              year = rows[result ? skipped : skipped - 1].recordDate.slice(
-                0,
-                4,
-              );
-              await queue.finish({
-                lane,
-                head,
-                ...outcome,
-                retryMs: c.retryMs,
-              });
-              if (result === "blocked")
+              year = rows[0].recordDate.slice(0, 4);
+              await queue.finish({ lane, head, outcomes, retryMs: c.retryMs });
+              if (outcomes.includes("blocked"))
                 progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
-              if (result === "stored")
+              if (outcomes.includes("stored"))
                 progress.lastCommit = await ctx.date.now();
               return true;
             }
@@ -428,6 +477,8 @@ export function services(
   });
   return {
     definitions: [fleet, county, discovery, worker, ledger, nodeUpdater, pacer],
-    close: runner.close,
+    close: async () => {
+      await Promise.all(runners.map((runner) => runner.close()));
+    },
   };
 }
