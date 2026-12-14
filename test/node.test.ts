@@ -70,6 +70,31 @@ test("require the site owner and disclaimer approval on every network", () => {
     profileDir: "/profile",
   };
   assert.ok(load(visible).counties.duval.operatorBrowser);
+  const managed = { ...visible, interactiveBrowser: true };
+  assert.ok(load(managed).counties.duval.interactiveBrowser);
+  assert.throws(
+    () => load({ ...managed, operatorBrowser: false }),
+    /operator/i,
+  );
+  assert.throws(
+    () => load({ ...managed, pacing: { concurrency: 2 } }),
+    /serial/i,
+  );
+  const assigned = { ...base, ...managed };
+  for (const other of [
+    { ...assigned, site: "elsewhere" },
+    { ...assigned, profileDir: "/other" },
+  ])
+    assert.throws(
+      () =>
+        readConfig(
+          JSON.stringify({
+            ...c,
+            counties: { duval: assigned, second: other },
+          }),
+        ),
+      /dedicated/i,
+    );
   const browserSearchUrl = "https://or.duvalclerk.com/searchPost/form";
   const search = { ...visible, browserSearchUrl };
   assert.equal(load(search).counties.duval.browserSearchUrl, browserSearchUrl);

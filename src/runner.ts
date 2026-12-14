@@ -19,6 +19,8 @@ export type Source = {
   docTypes: string[];
   browserPath?: string;
   operatorBrowser?: boolean;
+  interactiveBrowser?: boolean;
+  generation?: number;
   browserSearchUrl?: string;
   pacing?: { clearChallenge: number };
   profileDir?: string;
@@ -63,6 +65,20 @@ function restricted(status: number, sample: string) {
   );
 }
 
+function verification(sample: string) {
+  return /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
+    sample,
+  );
+}
+function operatorHold(sample: string, status = 200) {
+  return (
+    restricted(status, sample) ||
+    /access\s+denied|session (?:has )?expired|submitDisclaimerAccept|cf-turnstile|(?:login|sign in) required|type=["']password/i.test(
+      sample,
+    )
+  );
+}
+
 async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
@@ -78,9 +94,7 @@ async function paced<T extends Reply>(
       status === 403 ||
       denied?.(response, sample) ||
       response.headers["cf-mitigated"] === "challenge" ||
-      /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
-        sample,
-      )
+      verification(sample)
     ) {
       await gate.challenge();
       throw new Error("Human challenge requires operator review");
@@ -207,18 +221,43 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (!source.browserPath || !source.profileDir)
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
-      if (state.browser && !state.browser.connected()) delete state.browser;
+      if (state.browser && !state.browser.connected()) {
+        await state.browser.close().catch(() => {});
+        delete state.browser;
+      }
       if (!state.browser) {
-        state.browser = await openBrowser(
-          source.browserPath,
-          source.profileDir,
-          source.operatorBrowser,
-        );
-        state.awaitingOperator = source.operatorBrowser;
+        try {
+          state.browser = await openBrowser(
+            source.browserPath,
+            source.profileDir,
+            source.operatorBrowser,
+            source.interactiveBrowser
+              ? {
+                  policy: JSON.stringify([
+                    source.county,
+                    source.site,
+                    source.generation,
+                    source.hosts,
+                    source.browserSearchUrl,
+                  ]),
+                  clear: source.pacing?.clearChallenge ?? 0,
+                }
+              : undefined,
+          );
+        } catch (e) {
+          if (!source.interactiveBrowser) throw e;
+          return paced(gate, async () => {
+            await gate.challenge();
+            throw Error("Browser unavailable, needs operator review");
+          });
+        }
+        state.awaitingOperator =
+          source.operatorBrowser && !state.browser.resumed;
       }
       if (state.awaitingOperator)
         return paced(gate, async () => {
           await gate.challenge();
+          await state.browser?.held?.();
           state.awaitingOperator = false;
           throw Error("Browser needs operator review");
         });
@@ -231,16 +270,20 @@ function makeTools(source: Source, state: State, gate: Gate) {
             source.operatorBrowser
               ? (reply, sample) =>
                   (reply.status >= 300 && reply.status < 400) ||
-                  restricted(reply.status, sample) ||
-                  /access\s+denied|submitDisclaimerAccept|cf-turnstile|(?:login|sign in) required/i.test(
-                    sample,
-                  )
+                  operatorHold(sample, reply.status)
               : undefined,
           );
         },
         action,
         source.browserPdfRedirect,
         source.browserSearchUrl,
+        async (html) => {
+          if (verification(html) || operatorHold(html))
+            return paced(gate, async () => {
+              await gate.challenge();
+              throw Error("Browser needs operator review");
+            });
+        },
       );
     },
   };

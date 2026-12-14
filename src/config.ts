@@ -1,5 +1,5 @@
 import { updatesSchema } from "./updates.ts";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
@@ -41,6 +41,7 @@ const source = z
     requiresDisclaimer: z.boolean().default(false),
     browserPath: absolute.optional(),
     operatorBrowser: z.boolean().optional(),
+    interactiveBrowser: z.boolean().optional(),
     browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
     profileDir: absolute.optional(),
     browserPdfRedirect: z
@@ -106,6 +107,22 @@ export function readConfig(yaml: string): Config {
       throw Error(
         name + " needs a dedicated browser profile without PDF redirects",
       );
+    if (c.interactiveBrowser) {
+      if (!c.operatorBrowser || c.pacing.concurrency !== 1)
+        throw Error(name + " needs a serial operator browser");
+      if (
+        c.enabled &&
+        Object.values(cfg.counties).some(
+          (other) =>
+            other !== c &&
+            other.enabled &&
+            (other.site === c.site ||
+              (other.profileDir &&
+                resolve(other.profileDir) === resolve(c.profileDir!))),
+        )
+      )
+        throw Error(name + " needs a dedicated site and profile");
+    }
     if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
       throw Error(name + " PDF delivery requires a browser profile");
     if (c.browserSearchUrl) {
