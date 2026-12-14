@@ -1,3 +1,5 @@
+import { GetParametersCommand, SSMClient } from "@aws-sdk/client-ssm";
+import type { County } from "./config.ts";
 import { openBrowser, type PageTools, type Reply } from "./browser.ts";
 import type { Row, Part } from "./archive.ts";
 import { load } from "cheerio";
@@ -7,6 +9,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 export type Source = {
+  login?: County["login"];
   county: string;
   site: string;
   packagePath: string;
@@ -47,7 +50,11 @@ type State = {
   browser?: Awaited<ReturnType<typeof openBrowser>>;
 };
 
-async function paced(gate: Gate, send: () => Promise<Reply>) {
+async function paced(
+  gate: Gate,
+  send: () => Promise<Reply>,
+  denied?: (reply: Reply) => boolean,
+) {
   const id = await gate.acquire();
   let status = 0;
   try {
@@ -56,6 +63,7 @@ async function paced(gate: Gate, send: () => Promise<Reply>) {
     const sample = response.body.toString("utf8", 0, 65536);
     if (
       status === 403 ||
+      denied?.(response) ||
       response.headers["cf-mitigated"] === "challenge" ||
       /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
         sample,
@@ -87,7 +95,7 @@ function checkDestination(source: Source, url: URL) {
     throw new Error("Disallowed destination");
 }
 function makeTools(source: Source, state: State, gate: Gate) {
-  async function request(spec: RequestSpec) {
+  async function request(spec: RequestSpec, signingIn = false) {
     const url = new URL(spec.url);
     const { method = "GET", body } = spec;
     const headers = new Headers(spec.headers);
@@ -105,22 +113,93 @@ function makeTools(source: Source, state: State, gate: Gate) {
     const cookie = await state.jar.getCookieString(url.href);
     if (cookie) headers.set("cookie", cookie);
 
-    return paced(gate, async () => {
-      const r = await fetch(url, {
-        method,
-        headers,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(60000),
-      });
-      for (const c of r.headers.getSetCookie())
-        await state.jar.setCookie(c, url.href, { ignoreError: true });
-      return {
-        status: r.status,
-        headers: Object.fromEntries(r.headers),
-        body: Buffer.from(await r.arrayBuffer()),
+    return paced(
+      gate,
+      async () => {
+        const r = await fetch(url, {
+          method,
+          headers,
+          body,
+          redirect: "manual",
+          signal: AbortSignal.timeout(60000),
+        });
+        for (const c of r.headers.getSetCookie())
+          await state.jar.setCookie(c, url.href, { ignoreError: true });
+        return {
+          status: r.status,
+          headers: Object.fromEntries(r.headers),
+          body: Buffer.from(await r.arrayBuffer()),
+        };
+      },
+      source.login &&
+        ((reply) => {
+          if (signingIn && reply.status !== 302 && reply.status !== 429)
+            return true;
+          const path = source.login?.deniedPath;
+          const destination = reply.headers.location;
+          if (
+            path &&
+            destination &&
+            URL.parse(destination, url)?.pathname.toLowerCase() ===
+              path.toLowerCase()
+          )
+            return true;
+          return (
+            !reply.body.subarray(0, 5).equals(Buffer.from("%PDF-")) &&
+            /access\s+denied/i.test(reply.body.toString("utf8", 0, 65536))
+          );
+        }),
+    );
+  }
+  async function login(
+    url: string,
+    user: string,
+    pass: string,
+    fields: string,
+  ) {
+    const policy = source.login;
+    if (
+      !policy ||
+      url !== policy.url ||
+      new URL(url).protocol !== "https:" ||
+      !user ||
+      !pass ||
+      user === pass
+    )
+      throw Error("Invalid login destination or fields");
+    checkDestination(source, new URL(url));
+    const client = new SSMClient({ region: policy.region });
+    try {
+      const { Parameters } = await client.send(
+        new GetParametersCommand({
+          Names: [policy.username, policy.password],
+          WithDecryption: true,
+        }),
+      );
+      const value = (name: string) => {
+        const parameter = Parameters?.find((p) => p.Name === name);
+        if (parameter?.Type !== "SecureString" || !parameter.Value)
+          throw Error();
+        return parameter.Value;
       };
-    });
+      const body = new URLSearchParams(fields);
+      body.set(user, value(policy.username));
+      body.set(pass, value(policy.password));
+      const reply = await request(
+        {
+          url,
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        },
+        true,
+      );
+      return reply.status;
+    } catch {
+      throw Error("Login unavailable");
+    } finally {
+      client.destroy();
+    }
   }
   const browser = {
     async step<T>(name: string, action: (page: PageTools) => Promise<T>) {
@@ -145,7 +224,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
   return {
     session: state.session,
     cheerio: { load },
-    http: { request },
+    http: { request, login },
     browser,
   };
 }
