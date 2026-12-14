@@ -4,6 +4,7 @@ import { createArchive, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
 import type { Config, County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
+import { processBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer } from "./pacer.ts";
@@ -52,32 +53,46 @@ export function services(
       throw Error("Assignment changed");
   }
   const gate = (c: County) => requestGate(ingress, c, () => verify(c));
+  async function download(c: County, row: Row): Promise<Outcome> {
+    const access = gate(c);
+    try {
+      const t = Date.now();
+      const doc = await runner.fetch(c, row, access);
+      if (access.blocked) return "blocked";
+      if (doc.kind !== "ok") return doc.kind;
+      await verify(c);
+      await archive.save(
+        row,
+        doc.parts,
+        doc.sourceUrl,
+        (Date.now() - t) / 1000,
+        doc.expectedParts,
+        c.generation,
+      );
+      return "stored";
+    } catch {
+      return access.blocked ? "blocked" : "transient";
+    }
+  }
   const worker = r.service({
     name: "DocumentWorker",
     options: { ingressPrivate: true },
     handlers: {
-      fetch: async (ctx: r.Context, { c, row }: { c: County; row: Row }) =>
-        ctx.run("download", async (): Promise<Outcome> => {
-          const access = gate(c);
-          try {
-            if (await archive.has(row)) return "skipped";
-            const t = Date.now();
-            const doc = await runner.fetch(c, row, access);
-            if (access.blocked) return "blocked";
-            if (doc.kind !== "ok") return doc.kind;
-            await verify(c);
-            await archive.save(
-              row,
-              doc.parts,
-              doc.sourceUrl,
-              (Date.now() - t) / 1000,
-              doc.expectedParts,
-            );
-            return "stored";
-          } catch {
-            return access.blocked ? "blocked" : "transient";
-          }
-        }),
+      fetch: async (
+        ctx: r.Context,
+        {
+          c,
+          rows,
+          archiveOnly,
+        }: { c: County; rows: Row[]; archiveOnly: boolean },
+      ) =>
+        ctx.run("download", () =>
+          processBatch(
+            rows,
+            (row) => archive.present(row, c.generation),
+            archiveOnly ? undefined : (row) => download(c, row),
+          ),
+        ),
     },
   });
   const discovery = discover(archive, runner, gate, verify);
@@ -93,7 +108,11 @@ export function services(
       ),
       advance: r.handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: r.ObjectContext, c: County): Promise<void> => {
+        async (
+          ctx: r.ObjectContext,
+          { c, cooldown }: { c: County; cooldown?: number },
+        ): Promise<void> => {
+          let again = false;
           try {
             const progress = (await ctx.get<Progress>("progress")) ?? {
               gaps: 0,
@@ -121,25 +140,38 @@ export function services(
               progress.recent =
                 schedule(c.recent, now, progress.lastRecent) ?? undefined;
             async function attempt(lane: Lane) {
-              // Drain consecutive archive hits without waiting for the next poll.
-              // Bound the journal and leave at most one portal fetch per turn.
-              for (let i = 0; i < 32; i++) {
-                const item = await queue.next(lane);
-                if (!item) return i > 0;
-                year = item.row.recordDate.slice(0, 4);
-                const result = await ctx
-                  .serviceClient(worker)
-                  .fetch({ c, row: item.row });
-                await queue.finish({ lane, result, retryMs: c.retryMs });
-                if (result === "blocked")
-                  progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
-                if (result === "skipped") continue;
-                if (result === "stored") progress.lastCommit = now;
-                break;
+              const batch = await queue.next(lane);
+              if (!batch) return false;
+              const { head, rows } = batch;
+              const outcome = await ctx
+                .serviceClient(worker)
+                .fetch({ c, rows, archiveOnly: !!cooldown });
+              const { skipped, result } = outcome;
+              if (!result && skipped < rows.length) {
+                progress.blockedUntil = cooldown;
+                if (!skipped) return true;
               }
+              year = rows[result ? skipped : skipped - 1].recordDate.slice(
+                0,
+                4,
+              );
+              await queue.finish({
+                lane,
+                head,
+                ...outcome,
+                retryMs: c.retryMs,
+              });
+              if (result === "blocked")
+                progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
+              if (result === "stored")
+                progress.lastCommit = await ctx.date.now();
               return true;
             }
             async function search(lane: Lane, slice: Slice, attempt = 0) {
+              if (cooldown && !slice.index) {
+                progress.blockedUntil = cooldown;
+                return;
+              }
               year = slice.date.slice(0, 4);
               const id = c.county + "-" + ctx.rand.uuidv4();
               const result = await ctx
@@ -243,6 +275,9 @@ export function services(
             ctx.set("progress", progress);
             if (!year) return;
             const counts = await queue.status();
+            // Re-enter through the fleet so reassignment, upgrades and site holds
+            // take effect between batches, even while draining long archives.
+            again = !progress.blockedUntil;
             await ctx.run("progress", async () => {
               try {
                 await verify(c);
@@ -264,7 +299,9 @@ export function services(
               }
             });
           } finally {
-            ctx.objectSendClient(fleet, initial.nodeId).done(ctx.key);
+            ctx
+              .objectSendClient(fleet, initial.nodeId)
+              .done({ name: ctx.key, again });
           }
         },
       ),
@@ -275,8 +312,12 @@ export function services(
     handlers: {
       done: r.handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: r.ObjectContext, name: string): Promise<void> => {
+        async (
+          ctx: r.ObjectContext,
+          { name, again }: { name: string; again: boolean },
+        ): Promise<void> => {
           ctx.clear("busy:" + name);
+          if (again) ctx.objectSendClient(fleet, ctx.key).reconcile();
         },
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
@@ -339,12 +380,12 @@ export function services(
             counties[name] = "challenge";
             continue;
           }
-          if (site && site.next - (await ctx.date.now()) > 15000) {
-            counties[name] = "cooldown";
-            continue;
-          }
+          const cooldown =
+            site && site.next - (await ctx.date.now()) > 15000
+              ? site.next
+              : undefined;
           if (await ctx.get("busy:" + name)) {
-            counties[name] = "running";
+            counties[name] = cooldown ? "cooldown" : "running";
             continue;
           }
           const pin = await ctx.run("assignment", async () => {
@@ -360,7 +401,9 @@ export function services(
             }
           });
           counties[name] = pin
-            ? "assigned"
+            ? cooldown
+              ? "cooldown"
+              : "assigned"
             : pin === null
               ? "owner mismatch"
               : "assignment or package error";
@@ -368,7 +411,7 @@ export function services(
             ctx.set("busy:" + name, true);
             ctx
               .objectSendClient(county, name)
-              .advance({ ...c, ...pin, county: name });
+              .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
         ctx.set("status", {

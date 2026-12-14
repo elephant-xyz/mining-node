@@ -1,13 +1,32 @@
 import * as r from "@restatedev/restate-sdk";
 import type { Row } from "./archive.ts";
+import type { BatchResult } from "./batch.ts";
+
+const batchSize = 64;
+
+// Issue reads together, then let a single await drive the Restate context.
+async function readMany<T>(ctx: r.ObjectSharedContext, keys: string[]) {
+  const reads = keys.map((key) => ctx.get<T>(key));
+  const values: T[] = [];
+  for (const read of reads) {
+    const value = await read;
+    if (value === null) throw new r.TerminalError("Missing queue entry");
+    values.push(value);
+  }
+  return values;
+}
+async function batchIds(
+  ctx: r.ObjectSharedContext,
+  lane: Lane,
+  head: number,
+  size: number,
+) {
+  const keys = Array.from({ length: size }, (_, i) => lane + ":" + (head + i));
+  return readMany<string>(ctx, keys);
+}
 
 export type Lane = "recent" | "history" | "recovery";
-export type Outcome =
-  | "stored"
-  | "skipped"
-  | "transient"
-  | "missing"
-  | "blocked";
+export type Outcome = "stored" | "transient" | "missing" | "blocked";
 type Pending = { row: Row; attempt: number; due?: number; reason?: Outcome };
 type Counts = {
   stored: number;
@@ -63,8 +82,15 @@ export const ledger = r.object({
       { ingressPrivate: true },
       async (ctx: r.ObjectSharedContext, lane: Lane) => {
         const head = (await ctx.get<number>(lane)) ?? 0;
-        const id = await ctx.get<string>(lane + ":" + head);
-        return id ? ctx.get<Pending>(id) : null;
+        const count = (await ctx.get<Counts>("counts"))?.[lane];
+        if (!count) return null;
+        // Avoid rechecking a full lookahead on every download in a run of new rows.
+        const limit = (await ctx.get<boolean>("single:" + lane))
+          ? 1
+          : batchSize;
+        const ids = await batchIds(ctx, lane, head, Math.min(count, limit));
+        const items = await readMany<Pending>(ctx, ids);
+        return { head, rows: items.map((item) => item.row) };
       },
     ),
     finish: r.handlers.object.exclusive(
@@ -73,23 +99,35 @@ export const ledger = r.object({
         ctx: r.ObjectContext,
         {
           lane,
+          head,
+          skipped,
           result,
           retryMs,
-        }: { lane: Lane; result: Outcome; retryMs: number },
+        }: BatchResult & { lane: Lane; head: number; retryMs: number },
       ): Promise<void> => {
-        const head = (await ctx.get<number>(lane)) ?? 0;
-        const key = lane + ":" + head;
-        const id = (await ctx.get<string>(key))!;
-        const pending = (await ctx.get<Pending>(id))!;
+        const size = skipped + (result ? 1 : 0);
         const counts = (await ctx.get<Counts>("counts"))!;
-        ctx.clear(key);
-        ctx.set(lane, head + 1);
-        counts[lane]--;
-        if (result === "stored" || result === "skipped") {
-          if (result === "skipped") counts.skipped = (counts.skipped ?? 0) + 1;
-          ctx.set(id, "stored");
-          counts.stored++;
-        } else {
+        if (
+          head !== ((await ctx.get<number>(lane)) ?? 0) ||
+          !Number.isInteger(skipped) ||
+          skipped < 0 ||
+          !size ||
+          size > Math.min(batchSize, counts[lane])
+        )
+          throw new r.TerminalError("Invalid or stale ledger batch");
+        const ids = await batchIds(ctx, lane, head, size);
+        for (const [i, id] of ids.entries()) {
+          ctx.clear(lane + ":" + (head + i));
+          if (i < skipped || result === "stored") ctx.set(id, "stored");
+        }
+        ctx.set("single:" + lane, skipped === 0);
+        ctx.set(lane, head + size);
+        counts[lane] -= size;
+        counts.stored += skipped + (result === "stored" ? 1 : 0);
+        counts.skipped = (counts.skipped ?? 0) + skipped;
+        if (result && result !== "stored") {
+          const id = ids[skipped];
+          const pending = (await ctx.get<Pending>(id))!;
           if (result !== "blocked") pending.attempt++;
           pending.reason = result;
           if (result === "transient" && pending.attempt >= 8) {

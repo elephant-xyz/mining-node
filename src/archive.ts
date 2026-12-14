@@ -1,3 +1,4 @@
+import { inventory } from "./inventory.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
@@ -17,7 +18,6 @@ import {
   S3Client,
   paginateListObjectsV2,
   GetObjectCommand,
-  HeadObjectCommand,
   PutObjectCommand,
   type S3ServiceException,
 } from "@aws-sdk/client-s3";
@@ -193,6 +193,8 @@ function s3(Bucket: string, region: string) {
         { client },
         { Bucket, Prefix },
       )) {
+        if (page.IsTruncated && !page.NextContinuationToken)
+          throw new Error("Incomplete S3 listing");
         for (const item of page.Contents ?? []) if (item.Key) yield item.Key;
       }
     },
@@ -205,23 +207,6 @@ function s3(Bucket: string, region: string) {
         if ((error as Error).name === "NoSuchKey") return null;
         throw error;
       }
-    },
-    async verify(file: Entry) {
-      const head = await client.send(
-        new HeadObjectCommand({
-          Bucket,
-          Key: file.key,
-          ChecksumMode: "ENABLED",
-        }),
-      );
-      if (
-        head.ContentLength !== file.bytes ||
-        (head.ChecksumSHA256 &&
-          head.ChecksumType !== "COMPOSITE" &&
-          head.ChecksumSHA256 !==
-            Buffer.from(file.sha256, "hex").toString("base64"))
-      )
-        throw new Error("Corrupt archived file");
     },
     async write(Key: string, Body: Buffer, replace: boolean) {
       try {
@@ -335,7 +320,7 @@ function filesystem(root: string) {
   };
 }
 
-export function createArchive(config: Config) {
+export function createArchive(config: Config, directory = "data/inventory") {
   const store =
     config.provider === "filesystem"
       ? filesystem(config.root)
@@ -362,7 +347,7 @@ export function createArchive(config: Config) {
     if (!raw) return false;
     const manifest = parseManifest(raw, row);
     for (const file of manifest.files) {
-      if (!audit) {
+      if (!audit && "verify" in store) {
         await store.verify(file);
         continue;
       }
@@ -382,6 +367,7 @@ export function createArchive(config: Config) {
     sourceUrl: string,
     fetchSeconds: number,
     expectedParts = parts.length,
+    generation?: number,
   ) {
     if (
       !Number.isFinite(fetchSeconds) ||
@@ -415,20 +401,35 @@ export function createArchive(config: Config) {
       fetchSeconds: Math.round(fetchSeconds * 10) / 10,
       storedAt: new Date().toISOString(),
     };
-    if (await existing(row, true, receipt.sha256)) return;
+    checkKey(base + "index.json");
+    const entry =
+      generation !== undefined && catalog
+        ? await catalog(base, generation)
+        : undefined;
+    if (entry ? entry.present : await existing(row, true, receipt.sha256))
+      return;
     for (const [i, file] of files.entries()) {
-      // Never replace a committed part. A portal may re-watermark a PDF
-      // when recovering an upload interrupted before the receipt.
-      if (await store.write(file.key, buffers[i], false)) continue;
+      // An S3 object can appear between the listing and the write.
+      const write = () => store.write(file.key, buffers[i], false);
+      const written = pdf && entry ? await entry.record(write) : await write();
+      if (written) continue;
+      if (config.provider === "s3" && pdf) throw new Error("S3 PDF conflict");
       if ((await get(file.key))?.equals(buffers[i])) continue;
       if (await existing(row, true, receipt.sha256)) return;
       await put(file.key, buffers[i], true);
     }
-    const created = await store.write(
-      base + "index.json",
-      Buffer.from(JSON.stringify(receipt, null, 2)),
-      false,
-    );
+    const publish = () =>
+      store.write(
+        base + "index.json",
+        Buffer.from(JSON.stringify(receipt, null, 2)),
+        false,
+      );
+    const created =
+      !pdf && entry ? await entry.record(publish) : await publish();
+    if (entry) {
+      if (!created) throw new Error("S3 receipt conflict");
+      return;
+    }
     if (!created && !(await existing(row, true, receipt.sha256)))
       throw new Error("Missing receipt after concurrent write");
   }
@@ -447,11 +448,21 @@ export function createArchive(config: Config) {
       if (writes.get(key) === write) writes.delete(key);
     }
   }
+  const catalog =
+    config.provider === "s3"
+      ? inventory(directory, config.bucket, list)
+      : undefined;
+  async function present(row: Row, generation: number) {
+    if (!catalog) return existing(row, false);
+    const base = prefix(row);
+    checkKey(base + "index.json");
+    return (await catalog(base, generation)).present;
+  }
   return {
     get,
     put,
     list,
-    has: (row: Row) => existing(row, false),
+    present,
     audit: (row: Row) => existing(row, true),
     save,
   };

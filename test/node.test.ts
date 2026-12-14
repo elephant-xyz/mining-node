@@ -155,8 +155,61 @@ test("a failed ownership or exit check does not consume the portal quota", async
 });
 
 import { ledger } from "../src/ledger.ts";
+import { processBatch } from "../src/batch.ts";
+import type { Row } from "../src/archive.ts";
+const documents = (n: number): Row[] =>
+  Array.from({ length: n }, (_, i) => ({
+    state: "FL",
+    county: "demo",
+    recordDate: "2026-12-01",
+    instrumentNumber: String(i),
+    requestIdentifier: "demo:" + i,
+  }));
+
+test("stop at the first missing document without loading later years", async () => {
+  const rows = documents(4);
+  rows[3].recordDate = "2025-12-31";
+  const checked: string[] = [];
+  const result = await processBatch(
+    rows,
+    async (row) => {
+      checked.push(row.instrumentNumber);
+      return row !== rows[2];
+    },
+    async (row) => {
+      assert.equal(row, rows[2]);
+      return "stored";
+    },
+  );
+  assert.deepEqual(result, { skipped: 2, result: "stored" });
+  assert.deepEqual(checked, ["0", "1", "2"]);
+});
+
+test("a portal cooldown allows local skips and stops at the first missing document", async () => {
+  const rows = documents(12);
+  const has = async (row: Row) => row !== rows[9];
+  assert.deepEqual(await processBatch(rows, has), { skipped: 9 });
+  assert.deepEqual(await processBatch(rows.slice(9), has), { skipped: 0 });
+  assert.deepEqual(await processBatch(rows, async () => true), { skipped: 12 });
+});
+
+test("an inventory error stops the acknowledged prefix and never becomes a portal request", async () => {
+  const rows = documents(4);
+  const has = async (row: Row) => {
+    if (row === rows[1] || row === rows[3]) throw Error("unreadable");
+    return row === rows[0];
+  };
+  assert.deepEqual(
+    await processBatch(rows, has, async () => assert.fail("unexpected fetch")),
+    { skipped: 1, result: "transient" },
+  );
+  assert.deepEqual(
+    await processBatch(rows.slice(2), has, async () => "stored"),
+    { skipped: 0, result: "stored" },
+  );
+});
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
-test("only a document in review can be manually retried and it re-enters recovery once", async () => {
+function ledgerFixture() {
   const rows = new Map<string, unknown>();
   const ctx = {
     get: async (k: string) => structuredClone(rows.get(k) ?? null),
@@ -166,6 +219,61 @@ test("only a document in review can be manually retried and it re-enters recover
   const { object } = ledger as unknown as {
     object: VirtualObject<typeof ledger>;
   };
+  return { rows, ctx, object };
+}
+
+test("a batch commits only its checked prefix and protects later entries from stale acknowledgements", async () => {
+  const { ctx, object } = ledgerFixture();
+  const rows = documents(67);
+  const lane = "history";
+  await object.enqueue(ctx, { lane, rows });
+  const batch = await object.next(ctx, lane);
+  assert.deepEqual(batch, { head: 0, rows: rows.slice(0, 64) });
+  const update = {
+    lane,
+    head: 0,
+    skipped: 15,
+    result: "stored",
+    retryMs: 1000,
+  } as const;
+  await object.finish(ctx, update);
+  assert.deepEqual(await object.next(ctx, lane), {
+    head: 16,
+    rows: rows.slice(16),
+  });
+  assert.equal((await object.status(ctx)).skipped, 15);
+  assert.equal((await object.status(ctx)).stored, 16);
+  await assert.rejects(object.finish(ctx, update), /batch/i);
+  assert.equal((await object.status(ctx)).history, 51);
+  await object.finish(ctx, { lane, head: 16, skipped: 51, retryMs: 1000 });
+  assert.equal((await object.status(ctx)).history, 0);
+  assert.equal((await object.status(ctx)).stored, 67);
+  assert.equal((await object.status(ctx)).skipped, 66);
+  assert.equal(await object.lookup(ctx, rows[66].requestIdentifier), "stored");
+});
+
+test("consecutive new downloads avoid repeating the same lookahead until an archive hit", async () => {
+  const { ctx, object } = ledgerFixture();
+  const rows = documents(12);
+  const lane = "recent";
+  await object.enqueue(ctx, { lane, rows });
+  await object.finish(ctx, {
+    lane,
+    head: 0,
+    skipped: 0,
+    result: "stored",
+    retryMs: 1000,
+  });
+  assert.deepEqual(await object.next(ctx, lane), { head: 1, rows: [rows[1]] });
+  await object.finish(ctx, { lane, head: 1, skipped: 1, retryMs: 1000 });
+  assert.deepEqual(await object.next(ctx, lane), {
+    head: 2,
+    rows: rows.slice(2),
+  });
+});
+
+test("only a document in review can be manually retried and it re-enters recovery once", async () => {
+  const { rows, ctx, object } = ledgerFixture();
   const id = "demo-or:1";
   assert.equal(await object.retry(ctx, id), false);
   const row = {
@@ -180,16 +288,23 @@ test("only a document in review can be manually retried and it re-enters recover
   rows.set("row:" + id, { row, attempt: 7 });
   await object.finish(ctx, {
     lane: "history",
+    head: 0,
+    skipped: 0,
     result: "transient",
     retryMs: 1000,
   });
   assert.equal((await object.status(ctx)).review, 1);
   assert.equal(await object.retry(ctx, id), true);
   assert.equal(await object.retry(ctx, id), false);
-  assert.deepEqual(await object.next(ctx, "recovery"), { row, attempt: 0 });
+  assert.deepEqual(await object.next(ctx, "recovery"), {
+    head: 0,
+    rows: [row],
+  });
   assert.equal((await object.status(ctx)).review, 0);
   await object.finish(ctx, {
     lane: "recovery",
+    head: 0,
+    skipped: 0,
     result: "stored",
     retryMs: 1000,
   });
@@ -203,7 +318,8 @@ test("only a document in review can be manually retried and it re-enters recover
   await object.enqueue(ctx, { lane: "history", rows: [old] });
   await object.finish(ctx, {
     lane: "history",
-    result: "skipped",
+    head: 1,
+    skipped: 1,
     retryMs: 1000,
   });
   await object.enqueue(ctx, { lane: "history", rows: [old] });
