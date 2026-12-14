@@ -9,6 +9,7 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
+import { extractor } from "./extractor.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -467,7 +468,16 @@ export function services(
     },
   });
   return {
-    definitions: [fleet, county, discovery, worker, ledger, nodeUpdater, pacer],
+    definitions: [
+      fleet,
+      county,
+      discovery,
+      worker,
+      ledger,
+      nodeUpdater,
+      pacer,
+      extractor(archive, load),
+    ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
 }

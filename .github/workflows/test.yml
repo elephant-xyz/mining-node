@@ -48,7 +48,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zip -qX mining-node.zip package.json package-lock.json src/*.ts
+      - run: zip -qX mining-node.zip package.json package-lock.json src/*.ts src/*.swift
       - run: node deploy/sign.js
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}

@@ -104,6 +104,22 @@ export async function start({
     throw e;
   }
   let healthy = false;
+  let polls = 0;
+  // Extraction runs on macOS only. Nudge each configured county about once a minute;
+  // a county whose loop is already scheduled ignores the nudge.
+  async function nudgeExtraction() {
+    if (process.platform !== "darwin") return;
+    const cfg = await load().catch(() => null);
+    if (!cfg?.extraction?.enabled) return;
+    for (const county of cfg.extraction.counties) {
+      const res = await fetch(
+        ingress + "/DocumentExtractor/" + county + "/start/send",
+        { method: "POST", signal: AbortSignal.timeout(10000) },
+      ).catch(() => null);
+      if (!res?.ok && !stopped)
+        console.error("Extraction start failed", county);
+    }
+  }
   async function poll() {
     try {
       const res = await fetch(
@@ -117,6 +133,7 @@ export async function start({
         healthy = true;
       }
       if (upgrade) process.send?.({ upgrade });
+      if (polls++ % 12 === 0) await nudgeExtraction();
     } catch (e) {
       if (!stopped) console.error("Fleet reconcile failed", String(e));
     } finally {

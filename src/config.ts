@@ -80,8 +80,30 @@ const source = z
       .optional(),
   })
   .transform(({ exitIp: _legacy, ...county }) => county);
+// Loan-field extraction from archived documents with the macOS OCR engines (see extraction.ts).
+const extraction = z.strictObject({
+  enabled: z.boolean().default(false),
+  counties: z.array(slug).min(1),
+  years: z.strictObject({
+    from: z.int().min(1800).max(2100),
+    through: z.int().min(1800).max(2100),
+  }),
+  pages: z.int().min(1).max(4).default(2),
+  engines: z
+    .array(z.enum(["vision", "livetext"]))
+    .min(1)
+    .default(["vision", "livetext"]),
+  concurrency: z.int().min(1).max(8).default(2),
+  batch: z.int().min(1).max(256).default(32),
+  idleMs: z.int().min(60000).max(86400000).default(3600000),
+  outputPrefix: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,62}$/)
+    .default("extracted"),
+});
 const schema = z.strictObject({
   platform: updatesSchema.optional(),
+  extraction: extraction.optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
   storage: z.discriminatedUnion("provider", [
@@ -98,6 +120,16 @@ export type Config = z.infer<typeof schema>;
 export type County = Config["counties"][string] & { county: string };
 export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
+  const ex = cfg.extraction;
+  if (ex) {
+    if (ex.years.from < ex.years.through)
+      throw Error("extraction years run newest first");
+    if (["documents", "progress", "indexes"].includes(ex.outputPrefix))
+      throw Error("extraction outputPrefix collides with the archive");
+    for (const name of ex.counties)
+      if (!cfg.counties[name])
+        throw Error(name + " extraction needs a county entry for its state");
+  }
   const sites = new Map<string, string>();
   for (const [name, c] of Object.entries(cfg.counties)) {
     if (

@@ -119,6 +119,27 @@ The fleet schedules ready work immediately through the same ownership, configura
 - `documents/<ST>/<county>/<year>/<instrument>/` holds `document.pdf` or numbered PNGs and the final `index.json`. Join by `requestIdentifier`.
 - `progress/<county>-<year>.json` mirrors the latest county-wide snapshot for work touching that year. Restate remains authoritative for scheduling.
 
+## Extract loan fields (macOS)
+
+The node can read loan fields from archived documents with the free macOS OCR engines, Apple Vision and LiveText, and a rule-based parser (`src/parser.ts`). No document leaves the machine. Install the Xcode command-line tools (`xcode-select --install`) so `swiftc` is on the service `PATH`. On first use the node compiles `src/mac-ocr.swift` into `data/bin/` in the service working directory. LiveText is reached through a private Apple class, as the `ocrmac` package does. If a macOS update removes it, extraction continues with Vision alone and each record lists the engines it used.
+
+```yaml
+extraction:
+  enabled: true
+  counties: [duval, tarrant]
+  years: { from: 2026, through: 2019 }
+  pages: 2
+  concurrency: 2
+```
+
+- Each listed county needs an entry under `counties` for its state. Downloads for that county may stay disabled.
+- `DocumentExtractor/<county>` walks `documents/<ST>/<county>/<year>/` newest year first, in batches of `batch` (32). It processes documents without a record, then waits `idleMs` (one hour) before the next pass. The node starts each county's loop from its poll on macOS.
+- It reads the first `pages` pages. A short first page without any instrument wording counts as a county cover sheet and is skipped.
+- It writes `extracted/<ST>/<county>/<year>/<instrument>.json` and never overwrites one. Fields: `loan_amount`, `note_amount`, `note_date`, `end_date`, `term_months`, `mortgage_type`, `prepayment_penalty_indicator`, `mers_min`, plus `lender_name` and `borrower_names` as read from the document. The county index stays the source for parties.
+- Each field comes from Vision, or from LiveText when Vision left it blank. `sources` names the engine per field. A missing loan amount, note date or maturity date, or a disagreement between the engines on one of them, sets `needs_review` and lists the reasons. Values are never guessed.
+- A document that fails three times gets a record with `needs_review` and the reason. To redo one, delete its record.
+- `/DocumentExtractor/<county>/status` reports the current year, passes and counts.
+
 ## Verification
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary and `CHROME_PATH` to a Chrome executable to include both integration suites. The tests use temporary storage, synthetic responses, local HTTP servers and mocked AWS and GitHub calls. No live county or production storage is required.

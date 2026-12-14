@@ -58,7 +58,8 @@ export async function stagePlatform(
     await mkdir(join(temp, "src"));
     for (const entry of new AdmZip(bytes).getEntries()) {
       if (
-        !/^(?:src\/[a-z0-9-]+\.ts|package(?:-lock)?\.json)$/.test(
+        // .swift: the macOS OCR helper, compiled locally from the signed release.
+        !/^(?:src\/[a-z0-9-]+\.(?:ts|swift)|package(?:-lock)?\.json)$/.test(
           entry.entryName,
         ) ||
         entry.header.size > 4 * 1024 * 1024
