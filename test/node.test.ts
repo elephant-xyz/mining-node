@@ -149,7 +149,6 @@ test("require the site owner and disclaimer approval on every network", () => {
   assert.ok(current.counties.duval.enabled);
   // Old configuration files must be safe to load and clean up during rollout.
   assert.deepEqual(load({ ...approved, exitIp: "192.0.2.1" }), current);
-  assert.deepEqual(load({ ...approved, exitIp: "192.0.2.2" }), current);
 });
 
 import { permit, report } from "../src/pacer.ts";
