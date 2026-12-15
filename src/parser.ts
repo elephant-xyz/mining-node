@@ -708,6 +708,15 @@ export function instrumentFacts(text: string) {
       );
     if (see) legal_description = tidyPhrase(see[1], 600);
   }
+  // A page footer read into the text ("TEXAS-Single Family-Fannie Mae/Freddie Mac UNIFORM
+  // INSTRUMENT") is not part of the description.
+  if (legal_description)
+    legal_description = tidyPhrase(
+      legal_description.split(
+        /\s+\S{0,8}\s*-?\s*(?:Sing\w*\s+Famil|Fannie\s*Ma[ce]|UNIFORM INSTRUMENT)/i,
+      )[0],
+      600,
+    );
   const condominium_rider = riderTicked(flat, "Condominium Rider");
   const pud_rider = riderTicked(flat, "Planned Unit Development Rider");
   const arm = riderTicked(flat, "Adjustable Rate Rider");

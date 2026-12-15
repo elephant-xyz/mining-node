@@ -823,3 +823,12 @@ test("read lender labels and the beneficiary of a deed of trust", () => {
     null,
   );
 });
+
+test("drop a page footer read into the legal description", () => {
+  assert.equal(
+    instrumentFacts(
+      "the following described SEE LEGAL DESCRIPTION ATTACHED HERETO AS EXHIBIT NEXAS sing Family-Fannie Mac/reddie Mac UNIFORM INSTRUMENT Form 3044. which currently has the address of 1 Oak",
+    ).legal_description,
+    "SEE LEGAL DESCRIPTION ATTACHED HERETO AS EXHIBIT",
+  );
+});
