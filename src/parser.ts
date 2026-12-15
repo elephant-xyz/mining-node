@@ -679,7 +679,7 @@ export function instrumentFacts(text: string) {
   // Trustee of a deed of trust: '(C) "Trustee" is NAME.' or '... to NAME, as trustee'.
   let trustee_name: string | null = null;
   const t =
-    /"?Trustee"?\s+is\s+(.+?)(?:\.\s+Trustee'?s address|,?\s+whose address|\.\s+The term|\s+Trustee'?s address|\s+with an address|\.\s*\(D\))/i.exec(
+    /"?Trustee"?\s+is\s+(.+?)(?:\.\s+Trustee'?s (?:mailing )?address|,?\s+whose address|\.\s+The term|\s+Trustee'?s address|\s+with an address|\.\s*\(D\))/i.exec(
       flat,
     );
   if (t)

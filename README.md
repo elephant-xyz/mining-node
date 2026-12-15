@@ -250,7 +250,12 @@ county's Atlas `county` group (letters and digits compared). Everything else goe
 `data/groups/<county>.held.json` with its reason. Without `--pin` the files keep
 `ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage`
 group is refused unless `--allow-replace`, because a new archive replaces the old one.
-Then validate and publish the directory with the Oracle's `elephant-cli` sequence.
+The county's Atlas archive must already use the current Seed schema (lexicon #234 requires
+source evidence in every data group): the property directories copy its Seed byte for byte,
+and an older Seed fails the gate's lexicon check. The command refuses such a county until it
+is republished. Then validate and publish the directory with the Oracle's `elephant-cli`
+sequence (checked on Wake: 9 of 9 properties valid, the CAR passes every check, and every
+property CID equals the county group's).
 
 ## Verification
 

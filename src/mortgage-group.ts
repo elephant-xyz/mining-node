@@ -21,6 +21,7 @@ import {
   parcelKey,
   publishedRecord,
   seedFiles,
+  seedSchemaOf,
   type AtlasOptions,
   type FoundParcel,
   type GroupEntry,
@@ -150,24 +151,18 @@ export function addLoan(
   const req = sourceRequest(
     manifest.sourceUrl ?? `https://elephant.xyz/${record.requestIdentifier}`,
   );
-  const id = record.requestIdentifier;
   const rel = (name: string, from: string, to: string) => {
     const file = `${name}_${k}_${(relationships[name]?.length ?? 0) + 1}.json`;
     files.set(file, { from: { "/": "./" + from }, to: { "/": "./" + to } });
     (relationships[name] ??= []).push({ "/": "./" + file });
   };
   const loanFile = `loan_${k}.json`;
-  files.set(loanFile, {
-    source_http_request: req,
-    request_identifier: id,
-    ...toLoan(record, fips),
-  });
+  // The loan class carries its own identifier (loan_identifier) and no request fields.
+  files.set(loanFile, toLoan(record, fips));
   rel("parcel_has_loan", "parcel.json", loanFile);
   pinned.forEach((p, i) => {
     const name = `file_${k}_${i + 1}.json`;
     files.set(name, {
-      source_http_request: req,
-      request_identifier: pinned.length > 1 ? `${id}:page:${i + 1}` : id,
       document_type: null,
       file_format: p.format,
       ipfs_url: p.pin?.ipfsUrl ?? null,
@@ -177,13 +172,10 @@ export function addLoan(
     rel("loan_has_file", loanFile, name);
   });
   (record.borrower_names ?? []).forEach((raw, i) => {
-    const identifier = `${id}:borrower:${i + 1}`;
     const person = ORG.test(raw) ? null : personName(raw);
     if (ORG.test(raw)) {
       const name = `company_${k}_${i + 1}.json`;
       files.set(name, {
-        source_http_request: req,
-        request_identifier: identifier,
         name: raw.trim(),
         sunbiz_document_number: null,
       });
@@ -191,8 +183,6 @@ export function addLoan(
     } else if (person) {
       const name = `person_${k}_${i + 1}.json`;
       files.set(name, {
-        source_http_request: req,
-        request_identifier: identifier,
         ...person,
         prefix_name: null,
         birth_date: null,
@@ -228,6 +218,7 @@ export type BuildOptions = {
   pin: Pin | null; // null: dry run, file.ipfs_url stays null (never publish that)
   recordsPrefix?: string; // where the .txt beside each record lives
   allowReplace?: boolean; // the county already publishes a mortgage group
+  allowOldSeed?: boolean; // build anyway on a county archive with an older Seed (dry runs)
   atlas?: AtlasOptions & {
     schemas?: Record<string, string>;
     atlasDir?: string;
@@ -271,6 +262,15 @@ export async function buildMortgageGroup(o: BuildOptions) {
       });
     return !!r.parcel_id;
   });
+  // The property's Seed keeps the schema the county archive used, so its CID is the county's.
+  const seedSchema = await seedSchemaOf(group, o.atlas);
+  // Lexicon #234 (2026-12-14) requires source evidence in every data group, Seed included. A
+  // county archive published before it carries an older Seed that no longer validates, so a
+  // Mortgage archive on top of it would fail the Atlas gate: republish the county first.
+  if (schemas.Seed && seedSchema !== schemas.Seed && !o.allowOldSeed)
+    throw Error(
+      `${o.state}/${o.county}: its Atlas county archive uses Seed ${seedSchema}, not the current ${schemas.Seed}; republish the county group before its mortgage group`,
+    );
   const found = await findParcels(
     group,
     withParcel.map((r) => r.parcel_id!),
@@ -304,7 +304,7 @@ export async function buildMortgageGroup(o: BuildOptions) {
     try {
       for (const [name, value] of await seedFiles(
         parcel.property_cid,
-        schemas.Seed,
+        seedSchema,
         o.atlas,
       ))
         files.set(name, value);

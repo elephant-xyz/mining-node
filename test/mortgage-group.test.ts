@@ -129,6 +129,22 @@ const blocks: Record<string, unknown> = {
   },
   baguqeeraprop: { request_identifier: "P1" },
   baguqeeraaddr: { unnormalized_address: "1 OAK ST" },
+  // The county archive's index: its first property names the Seed schema the county used.
+  baguqeeracountyarchive: {
+    label: "CountyIndex",
+    shards: [{ "/": "baguqeerashard" }],
+  },
+  baguqeerashard: {
+    properties: [
+      {
+        property_cid: { "/": "baguqeeraseedroot" },
+        data_groups: {
+          [SEED]: { "/": "baguqeeraseedroot" },
+          bafkreicountyschema: { "/": "baguqeeracountyroot" },
+        },
+      },
+    ],
+  },
   baguqeeracountyroot: {
     label: "County",
     entities: {
@@ -152,7 +168,7 @@ function county(mortgageGroup = false) {
       fips: "04013",
       groups: {
         county: {
-          cid: "x",
+          cid: "baguqeeracountyarchive",
           schema: "bafkreicountyschema",
           tables: "baguqeeratables",
         },
@@ -331,12 +347,7 @@ test("build one property directory per linked parcel, with every edge and the pi
   );
   const loan = read("loan_1.json");
   assert.equal(loan.loan_identifier, "04013:D1");
-  assert.equal(loan.request_identifier, "sample-or:D1");
-  assert.deepEqual(loan.source_http_request, {
-    method: "GET",
-    url: "https://recorder.example.gov/docs.aspx",
-    multiValueQueryString: { rec: ["D1"] },
-  });
+  assert.equal(loan.source_http_request, undefined); // not part of the loan class
   const file = read("file_1_1.json");
   assert.match(file.ipfs_url, /^ipfs:\/\/bafkrei/);
   assert.equal(file.file_format, "png");
@@ -432,4 +443,24 @@ test("match a printed parcel number to the form the county publishes, never two 
     "193135B82000037000120U",
   );
   assert.equal(found.get(parcelKey("999")), undefined);
+});
+
+test("refuse a county whose Atlas archive predates the current Seed schema", async () => {
+  const { dir, store, records, atlas } = county();
+  await assert.rejects(
+    buildMortgageGroup({
+      store,
+      records: records as never,
+      state: "AZ",
+      county: "sample",
+      fips: "04013",
+      out: join(dir, "groups", "sample"),
+      pin: null,
+      atlas: {
+        ...atlas,
+        schemas: { Seed: "bafkreinewerseed", Mortgage: MORTGAGE },
+      },
+    }),
+    /republish the county group/,
+  );
 });

@@ -291,6 +291,23 @@ async function groupRoot(
   return cid ? block(cid, options) : null;
 }
 
+// The Seed schema the county archive was published with (it can be older than the
+// manifest's): the data-group key of the archive's first property that is not the group's own.
+export async function seedSchemaOf(
+  group: GroupEntry,
+  options: AtlasOptions = {},
+): Promise<string> {
+  const root = (await block(group.cid, options)) as { shards: Link[] };
+  const shard = (await block(root.shards[0]["/"], options)) as {
+    properties: { data_groups: Record<string, Link> }[];
+  };
+  const seed = Object.keys(shard.properties[0]?.data_groups ?? {}).find(
+    (k) => k !== group.schema,
+  );
+  if (!seed) throw Error("No Seed group in the county archive " + group.cid);
+  return seed;
+}
+
 // The property's Seed group as files that `elephant-cli hash` turns back into the same CIDs:
 // every block becomes `<cid>.json` with its links rewritten to `./<cid>.json`, and the root is
 // named after the Seed schema so the CLI recognises the group.
