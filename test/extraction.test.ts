@@ -10,6 +10,7 @@ import {
   extract,
   luhn,
   instrumentFacts,
+  namedBefore,
   orderPage,
   parcelId,
   riderTicked,
@@ -23,6 +24,7 @@ import {
   combine,
   extractDocument,
   isCoverSheet,
+  isPageFile,
   macOcr,
   pending,
   type Ocr,
@@ -247,7 +249,7 @@ test("prefer Vision, fill blanks from LiveText and flag gaps or disagreements", 
 const lines = (text: string): OcrItem[] =>
   text.split("\n").map((t, i) => [t, 0.1, 0.05 + i * 0.03, 0.012, 0.8, 1]);
 
-function memoryStore(files: Record<string, string>) {
+function memoryStore(files: Record<string, string | Buffer>) {
   const data = new Map<string, Buffer>(
     Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]),
   );
@@ -277,12 +279,14 @@ const manifest = {
   contentType: "image/png",
   files: [1, 2, 3].map((n) => ({ key: base + `page-000${n}.png` })),
 };
+// A stored page starts with the PNG signature; the fake engines below ignore its content.
+const PNG = "\x89PNG\r\n\x1a\n";
 const store = () =>
   memoryStore({
     [base + "index.json"]: JSON.stringify(manifest),
-    [base + "page-0001.png"]: "p1",
-    [base + "page-0002.png"]: "p2",
-    [base + "page-0003.png"]: "p3",
+    [base + "page-0001.png"]: Buffer.from(PNG + "p1", "latin1"),
+    [base + "page-0002.png"]: Buffer.from(PNG + "p2", "latin1"),
+    [base + "page-0003.png"]: Buffer.from(PNG + "p3", "latin1"),
   });
 
 test("extract a stored document and write one record", async () => {
@@ -319,8 +323,9 @@ test("extract a stored document and write one record", async () => {
   assert.equal(record.end_date, "2056-04-01");
   assert.equal(record.mortgage_type, "Conventional");
   assert.equal(record.needs_review, false);
-  assert.deepEqual(record.method.pages, [1, 2]);
-  // The parcel number was not on pages 1-2: page 3 is read for it.
+  assert.deepEqual(record.method.pages, [1, 2, 3]);
+  // The parcel number and address were not on pages 1-2: page 3 is read for them.
+  assert.equal(record.property_address, "1 Test Road");
   assert.equal(record.parcel_id, "01234-567-0890");
   assert.equal(record.method.parcelPage, 3);
   assert.equal(calls.length, 2);
@@ -363,6 +368,35 @@ test("skip a county cover sheet and flag a document with missing key fields", as
   ]);
   assert.ok(isCoverSheet("ERecordings-RP\nNumber of Pages: 25"));
   assert.ok(!isCoverSheet(uniform()));
+});
+
+test("skip a stored page that is a county error text, not an image", async () => {
+  const s = store();
+  s.data.set(
+    base + "page-0002.png",
+    Buffer.from("Fatal System Error: <pre>System.Web.HttpException</pre>"),
+  );
+  const body = lines(uniform());
+  const seen: string[][] = [];
+  const ocr: Ocr = async (files) => {
+    seen.push(files.map((f) => f.split("/").at(-1)!));
+    return {
+      pages: files.map((): OcrPage => ({ vision: body })),
+      livetext: false,
+      seconds: 0.1,
+    };
+  };
+  await extractDocument(s, base, ocr, orderPage);
+  assert.deepEqual(seen[0], ["page-0001.png", "page-0003.png"]);
+  const record = JSON.parse(
+    s.data.get("extracted/TX/sample/2026/D1.json")!.toString(),
+  );
+  assert.ok(
+    record.review.includes("stored pages are not images: page-0002.png"),
+  );
+  assert.ok(isPageFile(Buffer.from(PNG + "x", "latin1")));
+  assert.ok(isPageFile(Buffer.from("%PDF-1.7")));
+  assert.ok(!isPageFile(Buffer.from("<html>")));
 });
 
 test("plan only documents without a record, newest instrument first", async () => {
@@ -463,3 +497,183 @@ test(
     assert.deepEqual(out.pages[0].vision, []);
   },
 );
+
+// ---------- wording seen across counties (invented values) ----------
+
+test("read older and commercial wording for dates, amounts and parties", () => {
+  const older = extract(
+    [
+      "THIS MORTGAGE is made on May 9, 2025. The mortgagor is JANE Q SAMPLE, A SINGLE WOMAN.",
+      'This Mortgage is given to Example Credit Union, a State Chartered Credit Union, whose address is 1 Bay St, Testville, FL 32202 (herein "Lender").',
+      'which has the address of 12 Oak Ave, Testville, Florida 32210 (herein "Property Address");',
+    ].join("\n"),
+  );
+  assert.equal(older.note_date, "2025-05-09");
+  assert.deepEqual(older.borrowers, ["JANE Q SAMPLE"]);
+  assert.equal(older.lender, "Example Credit Union");
+  assert.equal(older.property_address, "12 Oak Ave, Testville, Florida 32210");
+
+  const texas = extract(
+    'THIS DEED OF TRUST is dated June 22, 2026, among JOHN R SAMPLE, whose address is 1 Elm Rd, Testtown, TX 76028 and MARY SAMPLE, whose address is 1 Elm Rd, Testtown, TX 76028 ("Grantor"); Example State Bank ("Lender"). to secure a business loan (the "Loan") in the principal amou SIX MILLION THIRTY-SEVEN THOUSAND AND NO/100 DOLLARS ($6,037,000/00), maturing on June 1, 2055 (the "Maturity Date")',
+  );
+  assert.equal(texas.note_date, "2026-06-22");
+  assert.deepEqual(texas.borrowers, ["JOHN R SAMPLE", "MARY SAMPLE"]);
+  assert.equal(texas.lender, "Example State Bank");
+  assert.equal(texas.loan_amount, 6037000);
+  assert.equal(texas.maturity_date, "2055-06-01");
+
+  const made = extract(
+    'This Mortgage is made this 28th day of August, 2026, between the Mortgagor, ANN SAMPLE (herein "Borrower"), and EXAMPLE BANK, a Florida banking corporation, whose address is 2 Main St (herein "Lender").',
+  );
+  assert.equal(made.note_date, "2026-08-28");
+  assert.deepEqual(made.borrowers, ["ANN SAMPLE"]);
+  assert.equal(made.lender, "EXAMPLE BANK");
+
+  // Words and figures agree: the amount is taken even without a principal label.
+  const words = extract(
+    "at any one time is Five Hundred Fifty Thousand & 00/100 Dollars ($550,000.00.)",
+  );
+  assert.equal(words.loan_amount, 550000);
+  // Figures that disagree with the words are not taken.
+  assert.equal(
+    extract("is Five Hundred Thousand & 00/100 Dollars ($550,000.00.)")
+      .loan_amount,
+    null,
+  );
+  // A label: "(B) "Borrower" is NAME • Lender is a ..." ends at the lender definition.
+  assert.deepEqual(
+    extract(
+      '(B) "Borrower" is Ann Sample, an unmarried woman • Lender is a Credit Union',
+    ).borrowers,
+    ["ANN SAMPLE"],
+  );
+  assert.equal(
+    extract('Example Lending, LIC ("Lender") is organized and existing').lender,
+    "Example Lending, LLC",
+  );
+  assert.equal(extract("TEXAS FHA DEED OF TRUST - MERS").program, "FHA");
+});
+
+test("name the party before its defined term, never a guess", () => {
+  // OCR lost the ")" after "Owner": never take the owner's name as the lender.
+  assert.equal(
+    namedBefore(
+      'between Jo Sample, whose address is 1 Bay Dr, Testtown, TX 76248 (referred to below as "Owner"/and EXAMPLE BANK, whose address is P. O. BOX 1, TESTTOWN, TX 78296 (referred to below as "Lender").',
+      "Lender",
+    ),
+    "EXAMPLE BANK",
+  );
+  assert.equal(
+    namedBefore(
+      'Testtown, TX 76100: Example Title Co. d/b/a Example Trustee Services, as trustee ("Trustee") whose address',
+      "Trustee",
+    ),
+    "Example Title Co. d/b/a Example Trustee Services",
+  );
+  assert.equal(
+    namedBefore(
+      'Bronx; New York 10466; Sample Law, as trustee ("Trustee"); and',
+      "Trustee",
+    ),
+    "Sample Law",
+  );
+  // Only an address before the term: unknown.
+  assert.equal(
+    namedBefore(
+      'PO Box 1, Testville, CT 06066, its successors and assigns ("Lender")',
+      "Lender",
+    ),
+    null,
+  );
+  assert.equal(
+    instrumentFacts(
+      '(D) "Trustee" is Alex Sample with an address of 1 Way, Testville',
+    ).trustee_name,
+    "Alex Sample",
+  );
+});
+
+test("read rider marks as OCR prints them", () => {
+  const list = (marks: string) => '(J) "Riders" means all Riders. ' + marks;
+  // OCR reads empty boxes as "]", "I", "L", "_", "•".
+  const flat = list(
+    "] Condominium Rider I Second Home Rider _ Adjustable Rate Rider X] V.A. Rider L Planned Unit Development Rider",
+  );
+  assert.equal(riderTicked(flat, "Condominium Rider"), false);
+  assert.equal(riderTicked(flat, "Second Home Rider"), false);
+  assert.equal(riderTicked(flat, "Adjustable Rate Rider"), false);
+  assert.equal(riderTicked(flat, "V.A. Rider"), true);
+  assert.equal(riderTicked(flat, "Planned Unit Development Rider"), false);
+  // A box lost entirely: unknown, even when another rider is ticked.
+  const lost = list(
+    "Adjustable Rate Rider Condominium Rider XI Planned Unit Development Rider",
+  );
+  assert.equal(riderTicked(lost, "Condominium Rider"), null);
+  assert.equal(riderTicked(lost, "Planned Unit Development Rider"), true);
+  // No marks at all: unknown.
+  const bare = list(
+    "Adjustable Rate Rider Condominium Rider Second Home Rider",
+  );
+  assert.equal(riderTicked(bare, "Condominium Rider"), null);
+});
+
+test("read the legal description up to the address clause", () => {
+  const facts = instrumentFacts(
+    'convey to Lender, the following described property, situate, lying and being in Sample County, Florida: Lot 18, Sample Annex, according to the plat thereof, as recorded in Plat Book 17, Page 2. which has the address of 1 Oak Ave, Testville, FL 32210 (herein "Property Address")',
+  );
+  assert.equal(
+    facts.legal_description,
+    "Lot 18, Sample Annex, according to the plat thereof, as recorded in Plat Book 17, Page 2.",
+  );
+  assert.equal(facts.property_address, "1 Oak Ave, Testville, FL 32210");
+  assert.equal(
+    instrumentFacts("Property Address: 55 Pine Rd, Testville, NC 28202")
+      .property_address,
+    "55 Pine Rd, Testville, NC 28202",
+  );
+});
+
+test("leave a value blank rather than take the wrong party or a parcel number", () => {
+  // Several lenders under one term: no single lender name.
+  assert.equal(
+    namedBefore(
+      'Sample LLC, as to a 37.55% undivided interest; Jo Sample, as to a 11.27% undivided interest, and its successors and assigns, (hereinafter collectively referred to, whether singular or plural, as the "Lender")',
+      "Lender",
+    ),
+    null,
+  );
+  assert.equal(
+    namedBefore(
+      '(referred to below as "Beneficiary"); and Marin J. Sample, whose address is 1 Way (referred to below as "Trustee").',
+      "Trustee",
+    ),
+    "Marin J. Sample",
+  );
+  assert.equal(
+    namedBefore(
+      'among the Grantor, (herein "Borrower"), Sample PA (herein "Trustee"), and the Beneficiary Example Federal Credit Union, a Federal Credit Union (herein "Lender")',
+      "Lender",
+    ),
+    "Example Federal Credit Union",
+  );
+  // A parcel number after "Parcel ID Number:" is not the legal description.
+  assert.equal(
+    instrumentFacts(
+      'the following described property located in the County of Sample. LEGAL DESCRIPTION IS ATTACHED AS EXHIBIT "A" Parcel ID Number: 2899876 which currently has the address of 1 Oak St',
+    ).legal_description,
+    'LEGAL DESCRIPTION IS ATTACHED AS EXHIBIT "A"',
+  );
+  assert.equal(
+    instrumentFacts(
+      "the following described property located in th SEE EXHIBIT A. APN #: 004258-0370 which currently has the address of 1 Oak St",
+    ).legal_description,
+    null,
+  );
+  // OCR slips in "currently residing": the city after it is not a borrower.
+  assert.deepEqual(
+    extract(
+      '(A) "Borrower" is JO Q SAMPLE, A SINGLE MAN curiently rosiding at 1 North St, Charlotte, NC 28206. (B) "Lender" is Example Inc.',
+    ).borrowers,
+    ["JO Q SAMPLE"],
+  );
+});

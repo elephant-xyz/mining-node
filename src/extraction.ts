@@ -16,12 +16,13 @@ import {
   extract,
   fieldNames,
   parcelId,
+  termFromDates,
   type Fields,
   type OcrItem,
 } from "./parser.ts";
 
 const run = promisify(execFile);
-export const parserVersion = "mac-ocr-regex-2";
+export const parserVersion = "mac-ocr-regex-3";
 export type Engine = "vision" | "livetext";
 export type OcrPage = Partial<Record<Engine, OcrItem[]>>;
 export type Ocr = (
@@ -86,6 +87,41 @@ const mortgageType = {
   USDA: "UsdaRuralDevelopment",
   GSE: "Conventional",
 };
+// A stored page must be a real image or PDF: some county sites answer a page request with an
+// error text that the archive saved under the page's name.
+export function isPageFile(bytes: Buffer) {
+  const head = bytes.subarray(0, 8);
+  return (
+    head.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) || // PNG
+    head.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) || // JPEG
+    head.subarray(0, 4).toString("latin1") === "%PDF" ||
+    ["II*\0", "MM\0*"].includes(head.subarray(0, 4).toString("latin1")) || // TIFF
+    head.subarray(0, 3).toString("latin1") === "GIF"
+  );
+}
+
+// Fields read again from the following page when the first pages left them blank: the
+// property clause, parcel number and riders often continue there. Party names and the
+// MERS MIN are defined on the first pages only.
+const laterPage = [
+  "loan_amount",
+  "note_date",
+  "maturity_date",
+  "term_months",
+  "program",
+  "prepayment_penalty",
+  "parcel_id",
+  "trustee_name",
+  "property_address",
+  "legal_description",
+  "condominium_rider",
+  "pud_rider",
+  "interest_rate_type",
+  "loan_purpose",
+  "lien_priority",
+  "occupancy",
+] as const;
+
 const blank = (v: unknown) => v === null || (Array.isArray(v) && !v.length);
 const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
@@ -166,13 +202,21 @@ export async function extractDocument(
       (manifest.objectKey ? [{ key: manifest.objectKey }] : []);
     if (!stored.length) return "missing";
     const files: string[] = [];
-    for (const file of pdf ? stored.slice(0, 1) : stored.slice(0, pages + 1)) {
+    const notPages: string[] = [];
+    // Read past stored pages that are not images (see isPageFile), up to pages + 2 real ones.
+    for (const file of pdf ? stored.slice(0, 1) : stored) {
+      if (files.length === pages + 2) break;
       const bytes = await store.get(file.key);
       if (!bytes) return "missing";
+      if (!isPageFile(bytes)) {
+        notPages.push(file.key.split("/").at(-1)!);
+        continue;
+      }
       const path = join(dir, file.key.split("/").at(-1)!);
       await writeFile(path, bytes, { mode: 0o600 });
       files.push(path);
     }
+    if (!files.length) return "missing";
     let out = await ocr(
       pdf ? files : files.slice(0, pages),
       pdf ? want.slice(0, pages) : [],
@@ -201,41 +245,54 @@ export async function extractDocument(
       parsed[engine] = extract(textOf(out.pages, engine, orderPage));
     }
     const { fields, sources, review } = combine(parsed);
-    // The parcel number usually sits next to the property address, often on page 3, or on
-    // a county cover sheet. Vision first, then LiveText, as for the other fields.
-    let parcelPage: number | undefined;
-    const parcelFrom = (page: OcrPage, n: number) => {
+    // The property clause, parcel number and riders often continue on the next page; a
+    // parcel number may also sit on a county cover sheet. Read the next page with both
+    // engines and fill only what is still blank, Vision first, then LiveText.
+    let extraPage: number | undefined;
+    let extraPages: OcrPage[] = [];
+    const next = used.at(-1)! + 1;
+    const input = pdf ? files : files.slice(next - 1, next);
+    if (laterPage.some((f) => blank(fields[f])) && input.length) {
+      const more = await ocr(input, pdf ? [next] : [], engines);
+      out.seconds += more.seconds;
+      if (more.pages[0]) {
+        extraPages = [more.pages[0]];
+        extraPage = next;
+      }
+    }
+    const allPages = [...out.pages, ...extraPages];
+    const parcelBefore = fields.parcel_id;
+    if (extraPages.length)
+      for (const engine of Object.keys(parsed) as Engine[]) {
+        const again = extract(textOf(allPages, engine, orderPage));
+        for (const f of laterPage)
+          if (blank(fields[f]) && !blank(again[f])) {
+            (fields as Record<string, unknown>)[f] = again[f];
+            sources[f] = engine;
+          }
+      }
+    let parcelPage: number | undefined =
+      !parcelBefore && fields.parcel_id ? extraPage : undefined;
+    if (!fields.parcel_id && cover)
       for (const engine of ["vision", "livetext"] as const) {
-        const id = page[engine] ? parcelId(orderPage(page[engine])) : null;
+        const id = cover[engine] ? parcelId(orderPage(cover[engine])) : null;
         if (id) {
           fields.parcel_id = id;
           sources.parcel_id = engine;
-          parcelPage = n;
-          return;
+          parcelPage = 1;
+          break;
         }
       }
-    };
-    if (!fields.parcel_id && cover) parcelFrom(cover, 1);
-    const next = used.at(-1)! + 1;
-    if (!fields.parcel_id && (pdf || stored[next - 1])) {
-      let input = files;
-      if (!pdf) {
-        input = files.slice(next - 1, next);
-        if (!input.length) {
-          const bytes = await store.get(stored[next - 1].key);
-          if (bytes) {
-            const path = join(dir, stored[next - 1].key.split("/").at(-1)!);
-            await writeFile(path, bytes, { mode: 0o600 });
-            input = [path];
-          }
-        }
+    fields.term_months =
+      termFromDates(fields.note_date, fields.maturity_date) ??
+      fields.term_months;
+    for (const f of ["loan_amount", "note_date", "maturity_date"] as const)
+      if (!blank(fields[f])) {
+        const i = review.indexOf("missing " + f);
+        if (i >= 0) review.splice(i, 1);
       }
-      if (input.length) {
-        const more = await ocr(input, pdf ? [next] : [], engines);
-        out.seconds += more.seconds;
-        if (more.pages[0]) parcelFrom(more.pages[0], next);
-      }
-    }
+    if (notPages.length)
+      review.push("stored pages are not images: " + notPages.join(", "));
     const record = {
       requestIdentifier: manifest.requestIdentifier,
       instrumentNumber: manifest.instrumentNumber,
@@ -276,14 +333,14 @@ export async function extractDocument(
           review,
         },
         Object.keys(parsed).map((e) =>
-          textOf(out.pages, e as Engine, orderPage),
+          textOf(allPages, e as Engine, orderPage),
         ),
         manifest.recordDate,
       ),
       method: {
         parser: parserVersion,
         engines: Object.keys(parsed),
-        pages: used,
+        pages: extraPage ? [...used, extraPage] : used,
         parcelPage,
         ocrSeconds: Math.round(out.seconds * 10) / 10,
       },
@@ -298,7 +355,7 @@ export async function extractDocument(
             Object.keys(parsed)
               .map(
                 (e) =>
-                  `##### ${e}\n` + textOf(out.pages, e as Engine, orderPage),
+                  `##### ${e}\n` + textOf(allPages, e as Engine, orderPage),
               )
               .join("\n"),
           ),

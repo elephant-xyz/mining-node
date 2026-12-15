@@ -3,6 +3,8 @@
 // wording (Fannie Mae/Freddie Mac uniform instruments, state-agency and commercial deeds of
 // trust, home-equity liens), not a particular source.
 
+import { amountInWords } from "./checks.ts";
+
 // [text, left, top, height, width, confidence?], fractions of the page, top-left origin.
 export type OcrItem = [string, number, number, number, number, number?];
 
@@ -235,10 +237,73 @@ export function splitNames(raw: string, onePerLine = false): string[] | null {
       (p) =>
         p &&
         p.length > 2 &&
+        p.includes(" ") && // one word is a city or a stray word, not a person or company
         !["A", "AN", "THE"].includes(p) &&
         !/RESID|ADDRESS|AGREEMENT|INSTRUMENT|SUBMITTER|\d/.test(p), // boilerplate, not a name
     );
   return parts.length ? parts : null;
+}
+
+// The party named just before a defined term: 'and ACME BANK, a Florida corporation, whose
+// address is ... (herein "Lender")', 'Rocket Mortgage, LLC ("Lender")', '; Soto Law, as
+// trustee ("Trustee")'. The name runs from the nearest opening word or sentence break up to
+// its description (", a ...", ", whose address ...", ", as trustee"). Null when unclear.
+export function namedBefore(flat: string, role: string): string | null {
+  const term = new RegExp(
+    String.raw`\(([^()]{0,80}?)["“”']{1,2}` +
+      role +
+      String.raw`["“”']{0,2}\s*\)`,
+    "g",
+  );
+  for (const t of flat.matchAll(term)) {
+    // Several parties under one term ("collectively ... as the "Lender"") have no one name.
+    if (/\b(?:Bond|Owner|Borrower|collectively)\b/i.test(t[1])) continue;
+    const window = flat.slice(Math.max(0, t.index - 320), t.index);
+    const before = window.split(")").at(-1)!;
+    // The window's first character opens a name only at the start of the text or after a ")".
+    const whole = t.index <= 320 || before.length < window.length;
+    const starts = [
+      ...before.matchAll(
+        /(?:^|(?<!\b[A-Z]|\b(?:Co|Inc|Corp|Ltd|St|Jr|Sr|Mr|Mrs|Ms|Dr|N\.A))\.\s+|[;:]\s+|\b(?:between|among|to|in favor of|for the benefit of|by|and)\s+)(?=\S)/g,
+      ),
+    ]
+      .filter((s) => s.index > 0 || s[0] !== "" || whole)
+      .reverse();
+    for (const s of starts) {
+      // "and" opens a name only after the other party ('JANE DOE ("Borrower"), and ...').
+      if (
+        /\band\s+$/.test(s[0]) &&
+        !/(?:^|,|Borrower|Mortgagor|Grantor|Trustor|[;"”/])\s*$/.test(
+          before.slice(0, s.index),
+        )
+      )
+        continue;
+      const rest = before.slice(s.index + s[0].length);
+      // Never reach back across the other party's own defined term.
+      if (/["“”'](?:Owner|Borrower|Grantor|Mortgagor|Trustor)s?\b/i.test(rest))
+        break;
+      const described =
+        /,?\s+(?:an?|whose|its|which|organized|having|with|as|being)\s/i.exec(
+          rest,
+        );
+      const name = (described ? rest.slice(0, described.index) : rest)
+        .replace(/^[\s;:.,]*(?:the\s+)?/i, "")
+        .replace(/^(?:Mortgagee|Beneficiary|Lender|Trustee)\b[\s,]*/i, "")
+        .replace(/[\s,]+(?:and)?$/i, "");
+      if (!/^[A-Z0-9]/.test(name) || name.length > 100) continue;
+      // The tail of an address is not a name: look further back.
+      if (
+        /\b\d{5}(?:-\d{4})?$|\b(?:P\.?\s?O\.? Box|Street|St|Ave|Avenue|Road|Rd|Suite|Drive|Dr|Blvd|Lane|Way)\b/i.test(
+          name,
+        )
+      )
+        continue;
+      if (/\b(?:Borrower|Mortgagor|Grantor|Trustor|address)\b/i.test(name))
+        break;
+      return name;
+    }
+  }
+  return null;
 }
 
 function tidyLender(value: string): string | null {
@@ -253,9 +318,9 @@ function tidyLender(value: string): string | null {
   return v.replace(/[^A-Za-z]/g, "").length >= 5 ? v : null; // a few stray letters are not a lender
 }
 
-// A figure like 150,228.00 / 150.228.00 / 1,443, 750.00 / 325,000. / 513,739.0. Thousands
-// may use "," or "." (OCR swaps them); only a final two-digit group counts as cents.
-const MONEY = String.raw`(\d{1,3}(?:\s?[.,]\s?\d{3})+|\d{4,9})(?:\s?[.,]\s?(\d{1,2}))?(?!\d)`;
+// A figure like 150,228.00 / 150.228.00 / 1,443, 750.00 / 325,000. / 513,739.0 / 6,037,000/00.
+// Thousands may use "," or "." (OCR swaps them); only a final two-digit group counts as cents.
+const MONEY = String.raw`(\d{1,3}(?:\s?[.,]\s?\d{3})+|\d{4,9})(?:\s?[.,/]\s?(\d{1,2}))?(?!\d)`;
 function amountOf(whole: string, decimals: string | undefined): number | null {
   const value = Number(
     whole.replace(/\D/g, "") + "." + (decimals?.length === 2 ? decimals : "00"),
@@ -303,46 +368,84 @@ export function extract(input: string): Fields {
     // Other instruments name the principal in their own words: credit lines, reverse
     // mortgages, commercial and agency loans. Recording fees and taxes never use these phrases.
     const m = new RegExp(
-      String.raw`(?:principal (?:amount|sum|balance)|Note Amount|in the (?:sum|amount) of|credit limit|Maximum Principal Balance|Maximum Credit)[^$]{0,140}?\$\s?` +
+      String.raw`(?:principal (?:amou\w*|sum|balance)|Note Amount|in the (?:sum|amount) of|credit limit|Maximum Principal Balance|Maximum Credit)[^$]{0,140}?\$\s?` +
         MONEY,
       "i",
     ).exec(flat);
     if (m) loan_amount = amountOf(m[1], m[2]);
   }
+  if (loan_amount === null) {
+    // Any "... Dollars ($NNN,NNN.NN)" whose figures equal the words written before them.
+    for (const m of flat.matchAll(
+      new RegExp(
+        String.raw`Dollars\W{0,8}(?:U\.?\s?S\.?\s*)?\$\s?` + MONEY,
+        "gi",
+      ),
+    )) {
+      const value = amountOf(m[1], m[2]);
+      const words = amountInWords(
+        flat.slice(Math.max(0, m.index - 260), m.index + 7),
+      );
+      if (value !== null && words !== null && Math.abs(words - value) < 0.5) {
+        loan_amount = value;
+        break;
+      }
+    }
+  }
 
-  // Dates
+  // Dates. "the 9th day of May, 2025" reads as "May 9, 2025".
+  const dated = flat.replace(
+    /\b(\d{1,2})\s*(?:st|nd|rd|th)?\s+day\s+of\s+([A-Za-z]{3,10})\.?,?\s*(\d{4})/gi,
+    "$2 $1, $3",
+  );
   const noteMatch =
-    new RegExp(String.raw`promissory note dated\s+` + DATE, "i").exec(flat) ??
-    new RegExp(String.raw`\bnote,?\s+dated\s+` + DATE, "i").exec(flat) ??
-    new RegExp(String.raw`which is dated\s+` + DATE, "i").exec(flat) ??
-    new RegExp(String.raw`is dated as of\s+` + DATE, "i").exec(flat) ??
+    new RegExp(String.raw`promissory note dated\s+` + DATE, "i").exec(dated) ??
+    new RegExp(String.raw`\bnote,?\s+dated\s+` + DATE, "i").exec(dated) ??
+    new RegExp(String.raw`\bis dated\s+(?:as of\s+)?` + DATE, "i").exec(
+      dated,
+    ) ??
     new RegExp(
       String.raw`(?:Note|Agreement)\b[^.]{0,60}?\bdated\s+` + DATE,
       "i",
-    ).exec(flat);
+    ).exec(dated) ??
+    // The instrument's own date: "THIS MORTGAGE is made on May 9, 2025", "THIS HOMESTEAD
+    // LIEN CONTRACT AND DEED OF TRUST dated March 18, 2026", "This Mortgage is made this
+    // 9th day of May, 2025".
+    new RegExp(
+      String.raw`\b(?:THIS|This)\s+(?:[A-Z][A-Za-z,'-]*\s+){1,9}?(?:is\s+|was\s+)?(?:made|dated|executed)\b[^.]{0,20}?` +
+        DATE,
+    ).exec(dated);
   const note_date = noteMatch ? parseDate(noteMatch[1]) : null;
   const maturityMatch =
-    new RegExp(String.raw`later than\s+` + DATE, "i").exec(flat) ??
+    new RegExp(String.raw`later than\s+` + DATE, "i").exec(dated) ??
     new RegExp(
       String.raw`\blater\b[^.]{0,30}?than\W[^.]{0,15}?` + DATE,
       "i",
-    ).exec(flat) ??
+    ).exec(dated) ??
     // Credit lines, balloon and commercial notes state the maturity date directly.
     new RegExp(
-      String.raw`(?:maturity date (?:of|is|shall be)?|matures? on|due (?:and payable )?(?:upon|on))\s*,?\s*` +
+      String.raw`(?:maturity date,?\s*(?:of|is|shall be)?|matures? on|maturing on|due (?:and payable )?(?:upon|on))\s*,?\s*` +
         DATE,
       "i",
-    ).exec(flat);
+    ).exec(dated);
   const maturity_date = maturityMatch ? parseDate(maturityMatch[1]) : null;
 
   // Borrower(s)
   let raw: string | null = null;
   let onePerLine = false;
   let m: RegExpExecArray | null =
-    /(?:\(A\)\s*\W{0,2}Borrower\W{0,3}|Borrower[»"”'’])\s*(?:is|a|i|1s|ls)\s+(.+?)(?:,?\s*curren\w*\s+resid|\.?\s*Borrower is the|\n\s*Borrower is)/is.exec(
+    /(?:\(A\)\s*\W{0,2}Borrower\W{0,3}|Borrower[»"”'’])\s*(?:is|a|i|1s|ls)\s+(.+?)(?:,?\s*curren\w*\s+resid|,?\s*\w*ntly\s+\w*s\w?ding\b|\s+residing\s+at\b|\.?\s*Borrower is t\w{0,3}\s|\n\s*Borrower is|[\s•.]*\(B\)|[\s•.]*["“]?Lender["”]?\s+is\b)/is.exec(
       text,
     );
   if (m && m[1].length < 300) raw = m[1];
+  if (raw === null) {
+    // Older forms: "THIS MORTGAGE is made on May 9, 2025. The mortgagor is JANE DOE, A SINGLE WOMAN."
+    m =
+      /\bThe\s+(?:mortgagor|grantor|trustor)s?\s+(?:is|are)\s+(.+?)(?:\.\s|,?\s+whose (?:mailing )?address|\s*\()/i.exec(
+        flat,
+      );
+    if (m && m[1].length < 300) raw = m[1];
+  }
   if (raw === null) {
     m =
       /(?<![A-Za-z])by[\W_]*\s*(.+?)\s*(?:[\W_]*[[I]?NOTE:|\(individually and collectively)/is.exec(
@@ -359,11 +462,14 @@ export function extract(input: string): Fields {
     if (m) raw = m[1];
   }
   if (raw === null) {
+    // "between X (referred to below as "Owner")", "among X, whose address is ... ("Grantor")",
+    // "between the Mortgagor, X (herein "Borrower")".
     m =
-      /\bbetween\s+(.+?)\s*\(referred to below as "?(?:Owner|Borrower|Grantor)"?\)/i.exec(
+      /\b(?:between|among)\s+(?:the\s+(?:Mortgagor|Grantor|Trustor),?\s+)?(.+?)\s*\((?:herein(?:after)?|referred to below as|the|collectively)?[^()"“”]{0,40}["“”']{0,2}(?:Owner|Borrower|Grantor|Mortgagor|Trustor)s?["“”']{0,3}\)/i.exec(
         flat,
       );
-    if (m) raw = m[1].replace(/,\s*whose address is.*?(?=\s+and\s+|$)/gi, "");
+    if (m && m[1].length < 300)
+      raw = m[1].replace(/,\s*whose address is.*?(?=\s+and\s+|$)/gi, "");
   }
   if (raw === null) {
     // Label lost under a watermark: the first line of the Parties section.
@@ -380,6 +486,10 @@ export function extract(input: string): Fields {
     lender = tidyLender(l[1]);
     if (lender && !/^the\s/i.test(lender)) break;
     lender = null;
+  }
+  if (lender === null) {
+    const named = namedBefore(flat, "Lender");
+    if (named) lender = tidyLender(named);
   }
   if (lender === null) {
     m = /for the benefit of\s+(.+?),\s+an?\s/i.exec(flat);
@@ -424,7 +534,9 @@ export function extract(input: string): Fields {
 
   // Program: FHA / VA / USDA markers beat the GSE uniform-instrument footer.
   const program: Program | null =
-    /FHA Case|Modified for FHA|HUD Handbook/i.test(flat)
+    /FHA Case|Modified for FHA|HUD Handbook|\bFHA\s+(?:[A-Z][a-z]+\s+){0,2}(?:Deed of Trust|Mortgage)\b|\bFHA\s+DEED OF TRUST\b/i.test(
+      flat,
+    )
       ? "FHA"
       : /VA Case|Modified for VA|Veterans Affairs|VA Guaranteed|\b\d{2}-\d{2}-\d-\d{6,8}\b/i.test(
             flat,
@@ -466,28 +578,49 @@ export function extract(input: string): Fields {
 // these forms is the Parcel Identification Number). Specific labels win over "PIN".
 // ---------- facts the instrument states about itself ----------
 
-// A rider is ticked only when a tick mark directly precedes its name in the riders list;
-// an empty box means not ticked; anything else is unknown.
-export function riderTicked(flat: string, name: string): boolean | null {
-  const list = /"?Riders"?\s*means/i.exec(flat);
-  if (!list) return null;
-  const window = flat.slice(list.index, list.index + 900);
-  // The mark is a whole bracketed box ("[ ]", "[X]") or up to 4 characters ("☒", "X").
+// The riders list ('"Riders" means ... [X] Adjustable Rate Rider [ ] Condominium Rider ...').
+// A rider is ticked when a tick mark directly precedes its name and not ticked when an empty
+// box does. OCR reads an empty box as "[ ]", "]", "I", "L", "J", "_", "•" and the like. A
+// rider printed with no box at all is unknown: the lost box may have been the ticked one.
+const CHECKED = /^[[(|]?[xX×☒☑✓✔Ⓧ][\])|IlJ1]?$/;
+const EMPTY =
+  /^(?:\[\s*[\]J|]?|\[\]|\(\s*\)|[\]|IlJLCUD0Oo•·_—–☐□口▢-]|L\/|LJ|LI|_+)$/;
+
+function riderMark(window: string, name: string): boolean | "absent" | null {
+  const words = name
+    .replace(/\./g, String.raw`\.?`)
+    .split(" ")
+    .join(String.raw`\s*`);
   const m = new RegExp(
-    String.raw`(\[\s*[^\]\s]?\s*\]|\S{0,4})\s*` + name,
+    String.raw`(\[\s*[^\]\s]?\s*\]|\S{0,4})\s*` + words,
     "i",
   ).exec(window);
   if (!m) return null;
   const mark = m[1];
-  if (/^\[?[xX×☒✓✔]\]?$/.test(mark)) return true;
-  if (/^(?:\[\s*[\]J]?|☐|□|口|•|_|O|0|\(\)|\[\])$/.test(mark) || mark === "")
-    return mark === "" ? null : false;
+  if (CHECKED.test(mark)) return true;
+  if (EMPTY.test(mark)) return false;
+  // Nothing in front of the name, or the end of the previous rider's name.
+  if (mark === "" || /^(?:ider|der|er|r|s)$/i.test(mark)) return "absent";
   return null;
 }
 
+export function riderTicked(flat: string, name: string): boolean | null {
+  const list = /"?Riders"?\s*means/i.exec(flat);
+  if (!list) return null;
+  const window = flat.slice(list.index, list.index + 900);
+  const mark = riderMark(window, name);
+  return mark === "absent" ? null : mark;
+}
+
+// Street and city labels printed under the blanks: "[Street]", "(City]", "[Zip Codel".
 function tidyPhrase(v: string, max: number): string | null {
   const t = v
-    .replace(/\[(?:Street|City|Zip Code|State|County)\]/gi, " ")
+    .replace(
+      /[[(|]\s*(?:Str\w*|City\w*|Zip\s*Cod\w*|State|County)\s*[\])|]?|\b(?:city|street)l\b/gi,
+      " ",
+    )
+    .replace(/\[(?:Type|Name) of Recording Jurisdiction\]/gi, " ")
+    .replace(/\s[|!]+(?=\s)/g, " ")
     .replace(/\s+/g, " ")
     .replace(/^[\s:,.]+|[\s:,(]+$/g, "")
     .trim();
@@ -499,22 +632,45 @@ export function instrumentFacts(text: string) {
   // Trustee of a deed of trust: '(C) "Trustee" is NAME.' or '... to NAME, as trustee'.
   let trustee_name: string | null = null;
   const t =
-    /"?Trustee"?\s+is\s+(.+?)(?:\.\s+Trustee'?s address|,?\s+whose address|\.\s+The term|\s+Trustee'?s address|\.\s*\(D\))/i.exec(
+    /"?Trustee"?\s+is\s+(.+?)(?:\.\s+Trustee'?s address|,?\s+whose address|\.\s+The term|\s+Trustee'?s address|\s+with an address|\.\s*\(D\))/i.exec(
       flat,
-    ) ??
-    /\bto\s+([A-Z][A-Za-z0-9 .,&'-]{3,80}?),\s+(?:as\s+)?trustee\b/.exec(flat);
-  if (t) trustee_name = tidyPhrase(t[1], 120);
-  // "which currently has the address of 1 Main St [Street] City [City], Texas 75001 [Zip Code]"
+    );
+  if (t)
+    trustee_name = tidyPhrase(
+      t[1].replace(/^.*\b(?:Instrument|Agreement)\s+is\s+/i, ""),
+      120,
+    );
+  // '...; Soto Law, as trustee ("Trustee"); and ...'
+  if (!trustee_name) {
+    const named = namedBefore(flat, "Trustee");
+    if (named) trustee_name = tidyPhrase(named, 120);
+  }
+  if (!trustee_name) {
+    const to =
+      /\bto\s+([A-Z][A-Za-z0-9 .,&'-]{3,80}?),\s+(?:as\s+)?trustee\b/.exec(
+        flat,
+      );
+    if (to) trustee_name = tidyPhrase(to[1], 120);
+  }
+  // "which currently has the address of 1 Main St [Street] City [City], Texas 75001 [Zip Code]
+  // ("Property Address")", "which has the address of ... (herein "Property Address")".
   let property_address: string | null = null;
   const a =
-    /which currently has the address of\s+(.+?)(?:\(\s*"?Property Address"?\s*\)|TO HAVE AND TO HOLD|Borrower covenants|$)/i.exec(
+    /\bhas the address of\s+(.+?)(?:\(\s*(?:herein\s+)?["“]{0,2}Property Address|TO HAVE AND TO HOLD|TOGETHER WITH|Borrower covenants|$)/i.exec(
       flat,
     );
   if (a) property_address = tidyPhrase(a[1].slice(0, 200), 200);
+  if (!property_address) {
+    // A "Property Address: 1 Main St, City, ST 12345" line in the header or beside the parcel.
+    const line = /^.*?\bProperty Address\s*[:#]\s*(\d[^\n]{8,150})$/im.exec(
+      text,
+    );
+    if (line) property_address = tidyPhrase(line[1], 200);
+  }
   // Legal description as written (often "See Exhibit A") before the address clause.
   let legal_description: string | null = null;
   const l =
-    /(?:described property located in the|following described (?:real )?property)[^:]{0,120}:\s*(.+?)(?=\s+(?:APN|A\.P\.N|Parcel ID|Tax\s*\/?\s*Parcel|which currently has the address))/i.exec(
+    /(?:described property located in the|following described (?:real )?property)(?:(?!APN|A\.P\.N|Parcel|Tax\b)[^:]){0,160}?(?::|County of [A-Z][a-z]+\.)\s*(.{6,1500}?)(?=\s+(?:APN|A\.P\.N|Parcel ID|Tax\s*\/?\s*Parcel|(?:which\s+)?(?:currently\s+)?has the address|Property Address|TOGETHER WITH|TO HAVE AND TO HOLD))/i.exec(
       flat,
     );
   if (l) legal_description = tidyPhrase(l[1], 600);

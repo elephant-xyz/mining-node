@@ -74,6 +74,7 @@ export function amountInWords(text: string): number | null {
     const head = cents ? before.slice(0, cents.index) : before;
     const tokens = head
       .replace(/[*_.,]/g, " ")
+      .replace(/&/g, " AND ")
       .split(/[\s-]+/)
       .filter(Boolean);
     const run: string[] = [];

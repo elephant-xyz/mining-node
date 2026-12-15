@@ -117,7 +117,7 @@ test("label a record with consistency checks", () => {
 
 function memoryStore(files: Record<string, string>) {
   const data = new Map<string, Buffer>(
-    Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]),
+    Object.entries(files).map(([k, v]) => [k, Buffer.from(v, "latin1")]),
   );
   return {
     data,
@@ -161,14 +161,14 @@ function county(texts: string[]) {
       contentType: "image/png",
       files: [{ key: b + "page-0001.png" }],
     });
-    files[b + "page-0001.png"] = t;
+    files[b + "page-0001.png"] = "\x89PNG\r\n\x1a\n" + t;
   });
   const store = memoryStore(files);
   // The fake engine "reads" the text written in the temporary page file it is given.
   const ocr: Ocr = async (paths) => ({
     pages: await Promise.all(
       paths.map(async (p): Promise<OcrPage> => {
-        const items = lines(await readFile(p, "utf8"));
+        const items = lines((await readFile(p, "latin1")).slice(8));
         return { vision: items, livetext: items };
       }),
     ),
