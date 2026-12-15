@@ -339,16 +339,22 @@ test(
     const limitedRequests: string[] = [];
     const fetchLocal = globalThis.fetch;
     let permits = 0;
+    let delayNextGrant = false;
     let requests = 0;
     t.mock.method(
       globalThis,
       "fetch",
       async (url: string, init?: RequestInit) => {
-        if (
-          String(url) === ingress + "/SitePacer/demo/acquire" &&
-          ++permits === 1
-        )
-          return Response.json({ blocked: true });
+        if (String(url) === ingress + "/SitePacer/demo/acquire") {
+          if (++permits === 1) return Response.json({ blocked: true });
+          const response = await fetchLocal(url, init);
+          // Restate can grant a permit well before its caller receives it.
+          if (delayNextGrant && (await response.clone().json()).id) {
+            delayNextGrant = false;
+            await wait(120);
+          }
+          return response;
+        }
         if (String(url) === "https://example.invalid/list") {
           requests++;
           return new Response("ok");
@@ -420,6 +426,7 @@ test(
 
     // Either slot can get the first permit. Hold it until the other slot
     // has been refilled and saved the third row.
+    delayNextGrant = true;
     const parallelRows = (ids: (number | string)[], county = "demo") =>
       ids.map((i) =>
         JSON.stringify({
@@ -463,8 +470,12 @@ test(
     for (const i of [1, 2, 3, 4, 5, 6])
       assert.ok(await receipt("parallel-" + i));
     assert.equal(starts.length, 7);
+    assert.equal(delayNextGrant, false);
     for (let i = 1; i < starts.length; i++)
-      assert.ok(starts[i] - starts[i - 1] >= 100);
+      assert.ok(
+        starts[i] - starts[i - 1] >= 100,
+        `Gap at ${i}: ${starts[i] - starts[i - 1]} ms`,
+      );
 
     // A rate-limited county may reuse its cached job and acknowledge archive
     // hits, but the first missing PDF stays at the head until the hold ends.

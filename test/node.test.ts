@@ -217,12 +217,50 @@ test("a challenged site remains stopped until an operator advances the clearance
 
 import { requestGate } from "../src/pacer.ts";
 import type { County } from "../src/config.ts";
+const demo = {
+  county: "demo",
+  site: "demo",
+  pacing: { minGapMs: 100 },
+} as County;
+test(
+  "an ownership failure unblocks the next county on that site without stalling another site",
+  { timeout: 3000 },
+  async (t) => {
+    const starts = new Map<string, Promise<number>>();
+    const owner = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async (_url: string, init: RequestInit) => {
+        const { county } = JSON.parse(String(init.body));
+        calls.push(county);
+        return Response.json({ id: county });
+      },
+    );
+    const gate = (c: County, verify = async () => {}) =>
+      requestGate("http://localhost", c, verify, starts);
+    const first = assert.rejects(
+      gate(demo, () => owner.promise).acquire(),
+      /owner changed/,
+    );
+    const next = gate({ ...demo, county: "next" }).acquire();
+    await gate({ ...demo, site: "other", county: "other" }).acquire();
+    assert.deepEqual(calls, ["other"]);
+    owner.reject(Error("owner changed"));
+    await first;
+    assert.equal(await next, "next");
+    assert.deepEqual(calls, ["other", "next"]);
+  },
+);
+
 test("a 429 stops slot refills without charging the document a retry", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ id: "held" }));
   const access = requestGate(
     "http://localhost",
-    { county: "demo", site: "demo" } as County,
+    demo,
     async () => {},
+    new Map(),
   );
   const id = await access.acquire();
   assert.equal(access.blocked, false);
@@ -239,11 +277,12 @@ test("each request checks ownership then contacts only the shared site pacer", a
   let assigned = true;
   const gate = requestGate(
     "http://localhost",
-    { county: "demo", site: "demo" } as County,
+    demo,
     async () => {
       calls.push("verify");
       if (!assigned) throw Error("owner changed");
     },
+    new Map(),
   );
   const id = await gate.acquire();
   await gate.release(id, 200);
