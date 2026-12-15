@@ -30,6 +30,11 @@ const source = z
     enabled: z.boolean().default(false),
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
+    // Five-digit county FIPS code; a county without one sends no heartbeat.
+    fips: z
+      .string()
+      .regex(/^[0-9]{5}$/)
+      .optional(),
     site: slug,
     packagePath: absolute,
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
@@ -84,6 +89,15 @@ const schema = z.strictObject({
   platform: updatesSchema.optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
+  // Send a status heartbeat per county. The API key comes from the
+  // HEARTBEAT_API_KEY environment variable, never from this file.
+  heartbeat: z
+    .strictObject({
+      url: z.url({ protocol: /^https$/ }),
+      ipAddress: z.ipv4(),
+      intervalMs: z.int().min(10000).max(600000).default(60000),
+    })
+    .optional(),
   storage: z.discriminatedUnion("provider", [
     z.strictObject({ provider: z.literal("filesystem"), root: absolute }),
     z.strictObject({

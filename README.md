@@ -87,6 +87,22 @@ For a configured search endpoint, `page.searchForm(url)` allows the same origin'
 
 A missing browser, replacement worker tab, new Chrome process, changed assignment or expired portal session requires human review. If Chrome was quit, use `launchctl kickstart "gui/$(id -u)/xyz.elephant.miner.chrome.<site>"` to start it. A hold registered while Chrome was unavailable requires one advance to attach the new browser and a second after human verification. Never clear an unresolved portal denial.
 
+## Status heartbeats
+
+To report each county's mining status, add a `heartbeat` block and a five-digit `fips` code to each county that should report:
+
+```yaml
+heartbeat:
+  url: https://<account-domain>/system/flows/heartbeat-ingest/invocations
+  ipAddress: 203.0.113.7
+  intervalMs: 60000
+counties:
+  dallas:
+    fips: "48113"
+```
+
+Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. Backfill discovery is reported as the `prepare` stage, with `target_date` at `backfill.through` and `done_date` at the current cursor. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+
 ## Recovery and inspection
 
 Use [Restate UI](http://127.0.0.1:19070/) or POST to these loopback ingress paths.
