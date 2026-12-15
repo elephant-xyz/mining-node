@@ -121,10 +121,10 @@ export function requestGate(
       starts.set(c.site, turn.promise);
       let next = (await previous) ?? 0;
       try {
-        const remaining = next - performance.now();
-        if (remaining > 15000) throw Error("Site paused");
-        if (remaining > 0) await wait(Math.ceil(remaining));
+        let delay = next - performance.now();
         for (;;) {
+          if (delay > 15000) throw Error("Site paused");
+          if (delay > 0) await wait(Math.ceil(delay));
           await verify();
           const decision = await post<{ id?: string; wait?: number }>(
             "acquire",
@@ -136,9 +136,7 @@ export function requestGate(
             this.blocked = false;
             return current;
           }
-          if (!decision.wait || decision.wait > 15000)
-            throw Error("Site paused");
-          await wait(decision.wait);
+          delay = decision.wait || Infinity;
         }
       } finally {
         turn.resolve(next);

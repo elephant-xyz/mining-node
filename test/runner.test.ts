@@ -954,12 +954,10 @@ test(
         userDataDir: source.profileDir,
         headless: true,
       });
-    let browser = await launch();
+    // Close the independent Chrome before fixture cleanup removes its profile.
+    await using browser = await launch();
     const next = createRunner();
-    t.after(async () => {
-      await next.close();
-      await browser.close();
-    });
+    t.after(() => next.close());
     const current = {
       ...source,
       operatorBrowser: true,
@@ -1028,8 +1026,9 @@ test(
       /operator review/,
     );
     assert.deepEqual(closed, ["acquire", "challenge", "permit 0"]);
-    browser = await launch();
+    await using replacement = await launch();
     await assert.rejects(next.list(current, dates, gate), /operator review/);
+    assert(replacement.connected);
     assert.equal(calls.length, 3);
   },
 );
@@ -1109,11 +1108,10 @@ test(
  }
  `,
     );
-    const browser = await puppeteer.launch({
+    await using browser = await puppeteer.launch({
       executablePath: chrome,
       userDataDir: source.profileDir,
     });
-    t.after(() => browser.close());
     const current = {
       ...source,
       operatorBrowser: true,

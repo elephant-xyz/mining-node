@@ -169,6 +169,32 @@ test(
       assert.ok(res.ok, path);
       return res.json();
     };
+    // Disabling a county prevents new work. Drain the current turn too, so a
+    // restart's single poll can check ownership instead of seeing a busy county.
+    const drain = async () => {
+      await rpc("HarvestFleet/test/reconcile");
+      assert.equal(
+        (await rpc("HarvestFleet/test/status")).counties.demo,
+        "disabled",
+      );
+      const query =
+        "SELECT key FROM state WHERE service_name = 'HarvestFleet' AND key = 'busy:demo'";
+      await eventually(
+        async () => {
+          const res = await fetch(admin + "/query", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+            },
+            body: JSON.stringify({ query }),
+          });
+          assert.ok(res.ok);
+          return (await res.json()).rows;
+        },
+        (rows) => rows.length === 0,
+      );
+    };
     const ledger = await eventually(
       () => rpc("DocumentLedger/demo/status"),
       (s) => s.stored === 3,
@@ -212,10 +238,7 @@ test(
     const owner = join(root, "progress/owners/demo.json");
     const assignment = await readFile(owner, "utf8");
     assert.equal(JSON.parse(assignment).nodeId, "test");
-    await eventually(
-      () => rpc("HarvestFleet/test/status"),
-      (s) => s.counties.demo === "disabled",
-    );
+    await drain();
     await app.close();
     await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
     const imported = join(root, "indexes/demo/legacy");
@@ -321,7 +344,7 @@ test(
     );
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));
-    await rpc("HarvestFleet/test/reconcile");
+    await drain();
     await app.close();
     app = await start({
       config,
