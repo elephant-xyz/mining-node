@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -70,10 +71,6 @@ function attachMockWebSocket(
       buf = buf.subarray(offset + maskLen + length);
       if (mask) for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3];
       if (opcode === 0x8) return socket.end();
-      if (opcode === 0x9) {
-        socket.write(Buffer.concat([Buffer.of(0x8a, raw.length), raw]));
-        continue;
-      }
       if (opcode === 0x1) onMessage(raw.toString("utf8"), send);
     }
   });
@@ -113,12 +110,7 @@ async function startMockPortal(
 ) {
   const hits: string[] = [];
   const sockets = new Set<Socket>();
-  const state = {
-    jsCheck: Boolean(options.jsCheck),
-    challengeText: options.challengeText ?? "",
-    challengeHtml: options.challengeHtml ?? "",
-    redirectTarget: options.redirectTarget ?? "",
-  };
+  const state = { ...options };
 
   const server = createServer((req, res) => {
     const reqUrl = req.url ?? "/";
@@ -156,9 +148,7 @@ async function startMockPortal(
       return res.end("<html><body>Login</body></html>");
     }
     if (reqUrl === "/redirect-out") {
-      res.writeHead(302, {
-        location: state.redirectTarget || "http://other.invalid/secret",
-      });
+      res.writeHead(302, { location: state.redirectTarget! });
       return res.end();
     }
     if (reqUrl.startsWith("/files/")) {
@@ -207,30 +197,7 @@ async function startMockPortal(
 <head><title>Mock County Portal</title></head>
 <body>
   <div id="app">Portal Ready</div>
-  <script>
-    (function () {
-      const ws = new WebSocket("ws://" + location.host + "/ws");
-      let token = null;
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.authToken) token = msg.authToken;
-        } catch {}
-      };
-      addEventListener("popstate", () => {
-        const match = /^\\/doc\\/(\\d+)$/.exec(location.pathname);
-        if (match && ws.readyState === 1) {
-          ws.send(JSON.stringify({
-            type: "fetch-a-document",
-            payload: { id: Number(match[1]) },
-            authToken: token,
-            correlationId: "spa-" + match[1],
-            sync: true
-          }));
-        }
-      });
-    })();
-  </script>
+  <script>new WebSocket("ws://" + location.host + "/ws");</script>
 </body>
 </html>`);
   });
@@ -255,18 +222,8 @@ async function startMockPortal(
       } catch {
         return;
       }
-      const type = String(msg.type ?? "");
       const correlationId = msg.correlationId;
-      if (
-        [
-          "fetch-shopping-cart-for-a-user",
-          "fetch-content-panel",
-          "fetch-tenant-banner",
-        ].includes(type)
-      ) {
-        return reply(JSON.stringify({ type: `${type}-ok`, correlationId }));
-      }
-      if (type === "fetch-a-document") {
+      if (msg.type === "fetch-a-document") {
         if (msg.authToken !== "tok-local-123")
           return reply(
             JSON.stringify({
@@ -283,8 +240,6 @@ async function startMockPortal(
             correlationId,
             payload: {
               id: payload.id,
-              docNumber: "202600185091",
-              isSecured: false,
               urls: [
                 "/files/page-1.png?sig=sig1",
                 "/files/page-2.png?sig=sig2",
@@ -1256,17 +1211,11 @@ test(
 
           const doc = await page.evaluate(
             \`async ({ token, docId }) => {
-              const bootstrap = [
-                { type: "fetch-shopping-cart-for-a-user", authToken: token, correlationId: crypto.randomUUID(), sync: true },
-                { type: "fetch-content-panel", authToken: token, correlationId: crypto.randomUUID(), sync: true },
-                { type: "fetch-tenant-banner", authToken: token, correlationId: crypto.randomUUID(), sync: true },
-              ];
               return await new Promise((resolve, reject) => {
                 const ws = new WebSocket("ws://" + location.host + "/ws");
                 const timer = setTimeout(() => { ws.close(); reject(new Error("ws timeout")); }, 10000);
                 ws.onerror = () => { clearTimeout(timer); reject(new Error("ws error")); };
                 ws.onopen = () => {
-                  for (const frame of bootstrap) ws.send(JSON.stringify(frame));
                   ws.send(JSON.stringify({
                     type: "fetch-a-document",
                     payload: { id: docId },
@@ -1353,5 +1302,82 @@ test(
       /challenge|operator review/i,
     );
     assert.deepEqual(challengeEvents, ["acquire", "challenge", "permit 403"]);
+  },
+);
+
+test(
+  "SIGKILLing the Node parent mid-evaluate escalates and leaves no orphan Camoucat processes",
+  realCamoucat,
+  async (t) => {
+    const portal = await startMockPortal(t);
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import { openCamoucat } from "./src/camoucat.ts";
+        const session = await openCamoucat(
+          { engine: "camoucat", pythonPath: ${JSON.stringify(camoucatPython)}, headless: true, geoip: false },
+          { allowedHosts: [${JSON.stringify(portal.url.host)}] },
+        );
+        await session.step(
+          async (_url, send) => send(),
+          async (page) => {
+            await page.goto(${JSON.stringify(portal.url.href)}, { waitForWebSocket: true, timeoutMs: 30000 });
+            console.log("READY");
+            await page.evaluate("() => new Promise(() => {})");
+          },
+        );
+        `,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    t.after(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        out += chunk;
+        if (out.includes("READY")) resolve();
+      });
+      child.once("exit", (code) =>
+        reject(new Error(`child exited before READY (${code})`)),
+      );
+    });
+    // Let the evaluate RPC enter Playwright before SIGKILLing the parent.
+    await new Promise((r) => setTimeout(r, 400));
+    const sidecarPid = Number(
+      execFileSync("pgrep", ["-P", String(child.pid)], {
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\s+/)[0],
+    );
+    assert.ok(sidecarPid > 0, "expected running sidecar child PID");
+
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+
+    let gone = false;
+    for (let i = 0; i < 120; i++) {
+      try {
+        process.kill(sidecarPid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch {
+        gone = true;
+        break;
+      }
+    }
+    assert.ok(
+      gone,
+      "sidecar and browser should terminate after parent SIGKILL",
+    );
   },
 );

@@ -104,7 +104,7 @@ python3.12 -m venv "$HOME/.local/share/elephant-miner/camoucat-venv"
 "$HOME/.local/share/elephant-miner/camoucat-venv/bin/python" -m camoucat fetch
 ```
 
-Camoucat 0.5.12 recommends `headless: true` on macOS and Linux (`headless: false` runs headed; `headless: "virtual"` is also accepted for Xvfb on Linux, though Camoucat 0.5.12 marks it deprecated).
+Camoucat 0.5.12 recommends `headless: true` on macOS and Linux (`headless: false` runs headed; `headless: "virtual"` is also accepted for Xvfb on Linux, though Camoucat 0.5.12 marks it deprecated and starts Xvfb in its own session so a forced kill can leave Xvfb behind).
 
 ### Configure a Camoucat county
 

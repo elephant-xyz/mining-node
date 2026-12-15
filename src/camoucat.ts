@@ -13,7 +13,7 @@ import {
 } from "./browser.ts";
 import type { County } from "./config.ts";
 
-export type CamoucatConfig = Extract<
+type CamoucatConfig = Extract<
   NonNullable<County["browser"]>,
   { engine: "camoucat" }
 >;
@@ -72,7 +72,8 @@ def _watch_parent() -> None:
         time.sleep(1.0)
         if os.getppid() != _initial_ppid:
             os.kill(os.getpid(), signal.SIGTERM)
-            return
+            time.sleep(5.0)
+            os.killpg(0, signal.SIGKILL)
 
 
 threading.Thread(target=_watch_parent, daemon=True).start()
@@ -269,7 +270,6 @@ class Session:
         if params["mainWorld"] and not expr.startswith("mw:"):
             expr = "mw:" + expr
         return {
-            "challenge": False,
             "value": self.page.evaluate(expr, params.get("arg")),
             "url": self.page.url,
         }
@@ -278,14 +278,13 @@ class Session:
         wait_ms = params.get("waitMs", 0)
         if wait_ms > 0:
             self.page.wait_for_timeout(wait_ms)
-        challenged = self._read_page_state()[2] if params.get("checkChallenge") else False
         since = params.get("since")
         matched = [f for f in self._ws_frames if since is None or f["seq"] > since]
         return {
             "urls": list(self._ws_urls),
             "frames": matched,
             "lastSeq": self._next_seq,
-            "challenge": challenged,
+            "challenge": self._read_page_state()[2],
         }
 
     def screenshot(self, _params: dict) -> dict:
@@ -426,8 +425,8 @@ export async function openCamoucat(
 
   function rpc(
     method: string,
-    params: Record<string, unknown> = {},
-    timeoutMs = 150000,
+    params: Record<string, unknown>,
+    timeoutMs: number,
   ): Promise<Record<string, unknown>> {
     if (!alive)
       return Promise.reject(new Error("Camoucat sidecar is not running"));
@@ -590,14 +589,10 @@ export async function openCamoucat(
             const timeoutMs = waitOptions?.timeoutMs ?? 60000;
             const deadline = Date.now() + timeoutMs;
             let cursor = waitOptions?.since;
-            for (let first = true; ; first = false) {
+            for (let waitMs = 0; ; waitMs = 250) {
               const res = await rpc(
                 "ws_frames",
-                {
-                  since: cursor,
-                  checkChallenge: true,
-                  waitMs: first ? 0 : 250,
-                },
+                { since: cursor, waitMs },
                 30000,
               );
               for (const frame of (res.frames as WebSocketFrame[]) ?? []) {
