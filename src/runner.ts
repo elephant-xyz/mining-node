@@ -42,7 +42,12 @@ export type Source = {
 export type Gate = {
   blocked?: boolean;
   acquire(): Promise<string>;
-  release(id: string, status: number, retryAfter?: string): Promise<void>;
+  release(
+    id: string,
+    status: number,
+    retryAfter?: string,
+    profileRetry?: boolean,
+  ): Promise<void>;
   challenge(): Promise<void>;
 };
 type Window = { from: string; to: string };
@@ -80,14 +85,19 @@ function operatorHold(sample: string, status = 200) {
   );
 }
 
+class SwitchProfileError extends Error {}
+const CAMOUCAT_PROFILE_RETRIES = 3;
+
 async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
   denied?: (reply: Reply, sample: string) => boolean,
+  switchProfile = false,
 ) {
   const id = await gate.acquire();
   let status = 0;
   let retryAfter: string | undefined;
+  let profileRetry = false;
   try {
     const response = await send();
     status = response.status;
@@ -101,19 +111,29 @@ async function paced<T extends Reply>(
     )
       retryAfter = raw;
     const sample = response.body.toString("utf8", 0, 65536);
-    if (
+    const challenge =
       status === 403 ||
       denied?.(response, sample) ||
       response.headers["cf-mitigated"] === "challenge" ||
-      verification(sample)
+      verification(sample);
+    if (
+      challenge &&
+      switchProfile &&
+      status !== 429 &&
+      !restricted(status, sample)
     ) {
+      profileRetry = true;
+      throw new SwitchProfileError("Camoucat profile rejected");
+    }
+    if (challenge) {
       await gate.challenge();
       throw new Error("Human challenge requires operator review");
     }
     if (restricted(status, sample)) throw new Error("Restricted access");
     return response;
   } finally {
-    await gate.release(id, status, retryAfter);
+    if (profileRetry) await gate.release(id, status, retryAfter, true);
+    else await gate.release(id, status, retryAfter);
   }
 }
 
@@ -238,55 +258,56 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (!camoucat && (!source.browserPath || !source.profileDir))
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
-      if (state.browser && !state.browser.connected()) {
-        await state.browser.close().catch(() => {});
-        delete state.browser;
-      }
-      if (!state.browser) {
-        if (camoucat) {
-          state.browser = await openCamoucat(camoucat, {
-            profileDir: source.profileDir,
-            allowedHosts: source.hosts,
-          });
-        } else {
-          try {
-            state.browser = await openBrowser(
-              source.browserPath!,
-              source.profileDir!,
-              source.operatorBrowser,
-              source.interactiveBrowser
-                ? {
-                    policy: JSON.stringify([
-                      source.county,
-                      source.site,
-                      source.generation,
-                      source.hosts,
-                      source.browserSearchUrl,
-                    ]),
-                    clear: source.pacing?.clearChallenge ?? 0,
-                  }
-                : undefined,
-            );
-          } catch (e) {
-            if (!source.interactiveBrowser) throw e;
-            return paced(gate, async () => {
-              await gate.challenge();
-              throw Error("Browser unavailable, needs operator review");
-            });
-          }
-          state.awaitingOperator =
-            source.operatorBrowser && !state.browser.resumed;
+      const runAttempt = async (attempt: number): Promise<T> => {
+        if (state.browser && !state.browser.connected()) {
+          await state.browser.close().catch(() => {});
+          delete state.browser;
         }
-      }
-      if (state.awaitingOperator)
-        return paced(gate, async () => {
-          await gate.challenge();
-          await state.browser?.held?.();
-          state.awaitingOperator = false;
-          throw Error("Browser needs operator review");
-        });
-      return state.browser
-        .step(
+        if (!state.browser) {
+          if (camoucat) {
+            state.browser = await openCamoucat(camoucat, {
+              // A retry gets a new fingerprint and a clean, disposable profile.
+              profileDir: attempt ? undefined : source.profileDir,
+              allowedHosts: source.hosts,
+            });
+          } else {
+            try {
+              state.browser = await openBrowser(
+                source.browserPath!,
+                source.profileDir!,
+                source.operatorBrowser,
+                source.interactiveBrowser
+                  ? {
+                      policy: JSON.stringify([
+                        source.county,
+                        source.site,
+                        source.generation,
+                        source.hosts,
+                        source.browserSearchUrl,
+                      ]),
+                      clear: source.pacing?.clearChallenge ?? 0,
+                    }
+                  : undefined,
+              );
+            } catch (e) {
+              if (!source.interactiveBrowser) throw e;
+              return paced(gate, async () => {
+                await gate.challenge();
+                throw Error("Browser unavailable, needs operator review");
+              });
+            }
+            state.awaitingOperator =
+              source.operatorBrowser && !state.browser.resumed;
+          }
+        }
+        if (state.awaitingOperator)
+          return paced(gate, async () => {
+            await gate.challenge();
+            await state.browser?.held?.();
+            state.awaitingOperator = false;
+            throw Error("Browser needs operator review");
+          });
+        return state.browser.step(
           async (url, send) => {
             checkDestination(source, url);
             return paced(
@@ -300,13 +321,18 @@ function makeTools(source: Source, state: State, gate: Gate) {
                       (reply.status >= 300 && reply.status < 400) ||
                       operatorHold(sample, reply.status)
                   : undefined,
+              Boolean(camoucat) && attempt < CAMOUCAT_PROFILE_RETRIES,
             );
           },
           action,
           source.browserPdfRedirect,
           source.browserSearchUrl,
           camoucat
-            ? browser.hold
+            ? attempt < CAMOUCAT_PROFILE_RETRIES
+              ? async () => {
+                  throw new SwitchProfileError("Camoucat profile rejected");
+                }
+              : browser.hold
             : async (html) => {
                 if (verification(html) || operatorHold(html))
                   return paced(gate, async () => {
@@ -314,11 +340,23 @@ function makeTools(source: Source, state: State, gate: Gate) {
                     throw Error("Browser needs operator review");
                   });
               },
-        )
-        .catch((error) => {
+        );
+      };
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await runAttempt(attempt);
+        } catch (error) {
           if (error instanceof SilentSocketError) gate.blocked = true;
-          throw error;
-        });
+          if (
+            !camoucat ||
+            !(error instanceof SwitchProfileError) ||
+            attempt >= CAMOUCAT_PROFILE_RETRIES
+          )
+            throw error;
+          await state.browser?.close().catch(() => {});
+          delete state.browser;
+        }
+      }
     },
   };
   return {
@@ -387,8 +425,8 @@ export function createRunner() {
     gate: Gate,
     task: (handler: Handler, context: Context) => Promise<T>,
   ) {
-    // A county owns one cookie jar and browser profile. Serialize version changes
-    // with requests so a replacement cannot launch while the old profile is locked.
+    // A county owns one cookie jar and active browser session. Serialize version
+    // changes with requests so a replacement cannot launch while the old profile is locked.
     const slot: Slot = sessions.get(source.county) ?? {
       tail: Promise.resolve(),
     };

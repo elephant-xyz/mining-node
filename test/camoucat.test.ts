@@ -104,6 +104,8 @@ type MockPortalOptions = {
   challengeText?: string;
   challengeHtml?: string;
   redirectTarget?: string;
+  forbidden?: number;
+  captcha?: number;
 };
 
 async function startMockPortal(
@@ -165,6 +167,16 @@ async function startMockPortal(
         res.end("<!--STUB_DOCUMENT_SWAP-->");
       }, 300);
       return;
+    }
+    if (state.forbidden) {
+      state.forbidden--;
+      res.writeHead(403, { "content-type": "text/plain" });
+      return res.end("Forbidden");
+    }
+    if (state.captcha) {
+      state.captcha--;
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end('<script src="/recaptcha.js"></script>');
     }
     if (reqUrl === "/redirect-same") {
       res.writeHead(302, { location: "/login" });
@@ -311,6 +323,7 @@ async function createStubCamoucatPython(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const pkg = join(dir, "camoucat");
   const launchLog = join(dir, "launch.json");
+  const launchHistory = join(dir, "launches.jsonl");
   const pidFile = join(dir, "sidecar.pid");
   const stub = `
 import base64, http.cookiejar, json, os, re, time, urllib.error, urllib.parse, urllib.request
@@ -512,6 +525,8 @@ class Camoucat:
         safe = {k: ([a.value for a in v] if k == "exclude_addons" else v) for k, v in self._kwargs.items()}
         with open(${JSON.stringify(launchLog)}, "w", encoding="utf-8") as fh:
             json.dump(safe, fh)
+        with open(${JSON.stringify(launchHistory)}, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(safe) + "\\n")
         with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as fh:
             fh.write(str(os.getpid()))
         return _Browser(bool(self._kwargs.get("main_world_eval")))
@@ -528,7 +543,7 @@ class Camoucat:
     `#!/bin/sh\nPYTHONPATH=${JSON.stringify(dir)}\${PYTHONPATH:+:$PYTHONPATH} exec python3 "$@"\n`,
   );
   await chmod(wrapper, 0o755);
-  return { pythonPath: wrapper, launchLog, pidFile };
+  return { pythonPath: wrapper, launchLog, launchHistory, pidFile };
 }
 
 async function makePackage(
@@ -593,6 +608,18 @@ function makeGate(events: string[]): Gate {
       events.push("challenge");
     },
   };
+}
+
+function finalChallengeEvents(status = 403, retries = 3) {
+  return [
+    ...Array.from({ length: retries }, () => [
+      "acquire",
+      `permit ${status}`,
+    ]).flat(),
+    "acquire",
+    "challenge",
+    `permit ${status}`,
+  ];
 }
 
 const sampleRow = {
@@ -825,6 +852,92 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
+test("Camoucat switches to clean profiles for three 403 or CAPTCHA retries", async (t) => {
+  for (const [options, blockedStatus] of [
+    [{ forbidden: 3 }, 403],
+    [{ captcha: 3 }, 200],
+  ] as const) {
+    const portal = await startMockPortal(t, options);
+    const stub = await createStubCamoucatPython(t);
+    const { runner, source } = await makePackage(
+      t,
+      `
+      export function open() {}
+      export async function list({ tools, params }) {
+        return tools.browser.step("profile-retry", async (page) => {
+          const reply = await page.goto(params.url);
+          return { rows: [], truncated: false, portalTotal: reply.status };
+        });
+      }
+      `,
+      { url: portal.url, pythonPath: stub.pythonPath },
+    );
+    const configuredProfile = join(stub.pidFile, "..", "persistent-profile");
+    source.profileDir = configuredProfile;
+    const events: string[] = [];
+    const result = await runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    );
+    assert.equal(result.portalTotal, 200);
+    assert.deepEqual(portal.hits, Array(4).fill("GET /"));
+    assert.deepEqual(events, [
+      ...Array.from({ length: 3 }, () => [
+        "acquire",
+        `permit ${blockedStatus}`,
+      ]).flat(),
+      "acquire",
+      "permit 200",
+    ]);
+    const launches = (await readFile(stub.launchHistory, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(launches.length, 4);
+    assert.equal(launches[0].persistent_context, true);
+    assert.equal(launches[0].user_data_dir, configuredProfile);
+    for (const launch of launches.slice(1)) {
+      assert.equal("persistent_context" in launch, false);
+      assert.equal("user_data_dir" in launch, false);
+    }
+  }
+});
+
+test("Camoucat holds for operator review after three rejected profile retries", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("profile-retry-limit", async (page) => {
+        await page.goto(params.url + "forbidden");
+        return { rows: [], truncated: false, portalTotal: null };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  source.profileDir = join(stub.pidFile, "..", "persistent-profile");
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    ),
+    /operator review/,
+  );
+  assert.deepEqual(events, finalChallengeEvents());
+  assert.deepEqual(portal.hits, Array(4).fill("GET /forbidden"));
+  assert.equal(
+    (await readFile(stub.launchHistory, "utf8")).trim().split("\n").length,
+    4,
+  );
+});
+
 test("Camoucat waits for a blank 403 with or without a header, or a 503 verification page", async (t) => {
   const stub = await createStubCamoucatPython(t);
   for (const path of ["blank", "blank-header", "unavailable"]) {
@@ -901,8 +1014,8 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
       runner.fetch(source, sampleRow, makeGate(events)),
       /challenge|operator review/i,
     );
-    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
-    assert.deepEqual(portal.hits, ["GET /"]);
+    assert.deepEqual(events, finalChallengeEvents());
+    assert.deepEqual(portal.hits, Array(4).fill("GET /"));
   }
 
   // Plain HTTP counties keep their original verification regex (not paused by Camoucat-only markers).
@@ -946,13 +1059,13 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
     }`,
     { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
   );
-  const failure = async (path: string, status = 403) => {
+  const failure = async (path: string, status = 403, retries = 3) => {
     const events: string[] = [];
     await assert.rejects(
       runner.fetch(source, { ...sampleRow, path }, makeGate(events)),
       /operator review/,
     );
-    assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
+    assert.deepEqual(events, finalChallengeEvents(status, retries));
     return JSON.parse(
       await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
     );
@@ -975,7 +1088,7 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
     ["Purchase document", "restricted"],
   ]) {
     portal.state.challengeHtml = html;
-    const actual = await failure("", 200);
+    const actual = await failure("", 200, reason === "restricted" ? 0 : 3);
     assert.equal(actual.reason, reason);
     assert.equal(actual.httpStatus, 200);
   }
@@ -1235,18 +1348,16 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
         {
           ...makeGate(midEvents),
           async challenge() {
-            assert.equal(
-              existsSync(evidence),
-              false,
-              "hold must precede diagnostics",
-            );
             midEvents.push("challenge");
           },
         },
       ),
       /challenge|operator review/i,
     );
-    assert.deepEqual(midEvents, ["acquire", "permit 200", "challenge"]);
+    assert.deepEqual(midEvents, [
+      ...Array.from({ length: 4 }, () => ["acquire", "permit 200"]).flat(),
+      "challenge",
+    ]);
     const report = JSON.parse(
       await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
     );
@@ -1309,8 +1420,8 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
       navigate(events, row.path, row.wait),
       /challenge|operator review/i,
     );
-    assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
-    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+    assert.ok(Date.now() - t0 < 4000, "deadline should include goto time");
+    assert.deepEqual(events, finalChallengeEvents());
   }
 });
 
@@ -1603,7 +1714,7 @@ test(
       assert.deepEqual(
         failures,
         status === 403
-          ? ["acquire", "challenge", "permit 403"]
+          ? finalChallengeEvents()
           : ["acquire", "permit " + status],
       );
       const evidence = JSON.parse(
@@ -1622,7 +1733,7 @@ test(
       runner.fetch(source, sampleRow, makeGate(challengeEvents)),
       /challenge|operator review/i,
     );
-    assert.deepEqual(challengeEvents, ["acquire", "challenge", "permit 403"]);
+    assert.deepEqual(challengeEvents, finalChallengeEvents());
     assert.ok(!existsSync(join(diagnosticsDir, "latest.png")));
     portal.state.challengeHtml = "Access denied";
     await assert.rejects(

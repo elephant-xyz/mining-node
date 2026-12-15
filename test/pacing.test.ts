@@ -26,6 +26,19 @@ test("a longer Retry-After survives later requests, malformed values cannot shor
   }
 });
 
+test("a profile retry bypasses only the automatic 403 cooldown", () => {
+  const now = Date.parse("2026-12-15T14:00:00Z");
+  for (const [status, header, seconds] of [
+    [403, undefined, 0],
+    [403, "3600", 3600],
+    [429, undefined, 900],
+  ] as const) {
+    const { state } = permit(undefined, policy, now - 1000, "a");
+    report(state, "a", status, now, header, true);
+    assert.equal(permit(state, policy, now, "b").wait ?? 0, 1000 * seconds);
+  }
+});
+
 const county = {
   owner: "studio",
   enabled: true,
