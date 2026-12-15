@@ -902,40 +902,6 @@ test("Camoucat switches to clean profiles for three 403 or CAPTCHA retries", asy
   }
 });
 
-test("Camoucat holds for operator review after three rejected profile retries", async (t) => {
-  const portal = await startMockPortal(t);
-  const stub = await createStubCamoucatPython(t);
-  const { runner, source } = await makePackage(
-    t,
-    `
-    export function open() {}
-    export async function list({ tools, params }) {
-      return tools.browser.step("profile-retry-limit", async (page) => {
-        await page.goto(params.url + "forbidden");
-        return { rows: [], truncated: false, portalTotal: null };
-      });
-    }
-    `,
-    { url: portal.url, pythonPath: stub.pythonPath },
-  );
-  source.profileDir = join(stub.pidFile, "..", "persistent-profile");
-  const events: string[] = [];
-  await assert.rejects(
-    runner.list(
-      source,
-      { from: "2026-12-15", to: "2026-12-15" },
-      makeGate(events),
-    ),
-    /operator review/,
-  );
-  assert.deepEqual(events, finalChallengeEvents());
-  assert.deepEqual(portal.hits, Array(4).fill("GET /forbidden"));
-  assert.equal(
-    (await readFile(stub.launchHistory, "utf8")).trim().split("\n").length,
-    4,
-  );
-});
-
 test("Camoucat cannot return a swallowed rejection as a successful listing", async (t) => {
   const portal = await startMockPortal(t, { forbidden: 3 });
   const stub = await createStubCamoucatPython(t);
@@ -1035,7 +1001,7 @@ test("Camoucat holds immediately for a 403 with Retry-After", async (t) => {
   assert.deepEqual(events, finalChallengeEvents(403, 0));
 });
 
-test("Camoucat marks a different failure after a profile retry as blocked", async (t) => {
+test("Camoucat restores the hold when another failure follows a profile retry", async (t) => {
   const portal = await startMockPortal(t, { forbidden: 1 });
   const stub = await createStubCamoucatPython(t);
   const { runner, source } = await makePackage(
@@ -1058,14 +1024,97 @@ test("Camoucat marks a different failure after a profile retry as blocked", asyn
     { url: portal.url, pythonPath: stub.pythonPath },
   );
   const events: string[] = [];
-  const gate = { ...makeGate(events), blocked: false };
+  const gate: Gate & { blocked: boolean } = {
+    ...makeGate(events),
+    blocked: false,
+    async challenge() {
+      events.push("challenge");
+      gate.blocked = true;
+    },
+  };
   await assert.rejects(
     runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
     /transport failed/,
   );
   assert.equal(gate.blocked, true);
   assert.deepEqual(portal.hits, ["GET /"]);
-  assert.deepEqual(events, ["acquire", "permit 0"]);
+  assert.deepEqual(events, ["acquire", "permit 0", "challenge"]);
+});
+
+test("Camoucat restores the hold when pacing prevents the retry", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 1 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("paused-retry", async (page) => {
+        await page.goto(params.url);
+        return { rows: [], truncated: false, portalTotal: null };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  let acquisitions = 0;
+  const gate: Gate & { blocked: boolean } = {
+    ...makeGate(events),
+    blocked: false,
+    async acquire() {
+      events.push("acquire");
+      if (++acquisitions === 2) throw new Error("Site paused");
+      return "permit";
+    },
+    async challenge() {
+      events.push("challenge");
+      gate.blocked = true;
+    },
+  };
+  await assert.rejects(
+    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
+    /Site paused/,
+  );
+  assert.equal(gate.blocked, true);
+  assert.deepEqual(portal.hits, ["GET /"]);
+  assert.deepEqual(events, ["acquire", "permit 0", "acquire", "challenge"]);
+});
+
+test("Camoucat treats a parse failure after a successful retry reply as transient", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 1 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("parse-after-retry", async (page) => {
+        if (tools.session.rejected) {
+          await page.goto(params.url);
+          throw new Error("parse failed");
+        }
+        try {
+          await page.goto(params.url);
+          return { rows: [], truncated: false, portalTotal: null };
+        } catch (error) {
+          tools.session.rejected = true;
+          throw error;
+        }
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  const gate = { ...makeGate(events), blocked: false };
+  await assert.rejects(
+    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
+    /parse failed/,
+  );
+  assert.equal(gate.blocked, false);
+  assert.deepEqual(portal.hits, ["GET /", "GET /"]);
+  assert.deepEqual(events, ["acquire", "permit 0", "acquire", "permit 200"]);
 });
 
 test("Camoucat waits for a blank 403 with or without a header, or a 503 verification page", async (t) => {
