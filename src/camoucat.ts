@@ -156,16 +156,12 @@ class Session:
         return {}
 
     def _challenge(self) -> str | None:
-        try:
-            state = self.page.evaluate(
-                "() => ({ text: document.body ? document.body.innerText : '', "
-                "title: document.title || '', "
-                "turnstile: Boolean(document.querySelector('.cf-turnstile')) })"
-            )
-            text, title, turnstile = state["text"], state["title"], state["turnstile"]
-        except Exception:
-            # The document can be replaced while the browser reads its title.
-            return "checking"
+        state = self.page.evaluate(
+            "() => ({ text: document.body ? document.body.innerText : '', "
+            "title: document.title || '', "
+            "turnstile: Boolean(document.querySelector('.cf-turnstile')) })"
+        )
+        text, title, turnstile = state["text"], state["title"], state["turnstile"]
         sample = f"{title}\\n{text}"
         if turnstile or INTERACTIVE_CHALLENGE.search(sample):
             return "blocked"
@@ -211,16 +207,24 @@ class Session:
         while True:
             if self._redirect_status is not None:
                 return self._redirected()
-            challenge = self._challenge()
+            try:
+                challenge = self._challenge()
+            except Exception:
+                # Navigation may replace the document during the read.
+                if self.page.is_closed() or not wait_ws or time.monotonic() >= deadline:
+                    raise
+                self.page.wait_for_timeout(250)
+                continue
             if challenge == "blocked":
                 return self._blocked()
             status = self._last_doc_status
-            if not wait_ws or (status >= 400 and status != 403):
+            checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
+            if not wait_ws or status in (401, 402, 407, 429):
                 break
-            if not challenge and (self._ws_urls or status == 403):
+            if not checking and (self._ws_urls or status >= 400):
                 break
             if time.monotonic() >= deadline:
-                if challenge or self._last_doc_headers.get("cf-mitigated") == "challenge":
+                if checking:
                     return self._blocked()
                 raise TimeoutError("WebSocket readiness timed out")
             self.page.wait_for_timeout(250)

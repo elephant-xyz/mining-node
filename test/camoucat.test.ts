@@ -178,12 +178,12 @@ async function startMockPortal(
       );
     }
     if (state.jsCheck && !cookie.includes("cf_local=cleared")) {
-      res.writeHead(403, {
+      if (reqUrl === "/blank") res.setHeader("cf-mitigated", "challenge");
+      res.writeHead(reqUrl === "/unavailable" ? 503 : 403, {
         "content-type": "text/html; charset=utf-8",
-        "cf-mitigated": "challenge",
       });
       return res.end(
-        `<!doctype html><html><head><title>Just a moment...</title></head><body>Performing security verification<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
+        `<!doctype html><html><body>${reqUrl === "/blank" ? "" : "Performing security verification"}<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
       );
     }
 
@@ -434,7 +434,7 @@ class _Page:
             return True
         if "STUB_CRASH_PAGE" in body:
             self._closed = True
-            raise RuntimeError("Target page, context or browser has been closed")
+            return True
         if "STUB_NAN" in body:
             return float("nan")
         if "STUB_EXIT_EARLY" in body:
@@ -775,6 +775,35 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
+test("Camoucat waits for a blank 403 or a 503 verification page to finish loading", async (t) => {
+  const stub = await createStubCamoucatPython(t);
+  for (const path of ["blank", "unavailable"]) {
+    const portal = await startMockPortal(t, { jsCheck: true });
+    const { runner, source } = await makePackage(
+      t,
+      `
+      export function open() {}
+      export async function list({ tools, params }) {
+        return tools.browser.step("landing", async (page) => {
+          const reply = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 2000 });
+          return { rows: [], truncated: false, portalTotal: reply.status };
+        });
+      }
+    `,
+      { url: new URL(path, portal.url), pythonPath: stub.pythonPath },
+    );
+    const events: string[] = [];
+    const result = await runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    );
+    assert.equal(result.portalTotal, 200);
+    assert.deepEqual(events, ["acquire", "permit 200"]);
+    assert.deepEqual(portal.hits, ["GET /" + path, "GET /" + path]);
+  }
+});
+
 test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only blocks while leaving HTTP counties untouched", async (t) => {
   const stub = await createStubCamoucatPython(t);
   const cases: MockPortalOptions[] = [
@@ -1039,6 +1068,7 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
         if (row.crashPage) {
           await page.evaluate("STUB_CRASH_PAGE");
+          await page.websocketFrames();
         }
         if (row.exitEarly) {
           const p = page.evaluate("STUB_EXIT_EARLY");
@@ -1105,14 +1135,16 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
   assert.notEqual(thirdPid, secondPid);
 
   // 3. Firefox page crash (Python still alive) exits sidecar so next step spawns a fresh one.
+  const crashEvents: string[] = [];
   await assert.rejects(
     runner.fetch(
       source,
-      { ...sampleRow, crashPage: true } as typeof sampleRow,
-      makeGate([]),
+      { ...sampleRow, crashPage: true },
+      makeGate(crashEvents),
     ),
     /closed/i,
   );
+  assert.deepEqual(crashEvents, ["acquire", "permit 200"]);
   for (let i = 0; i < 40; i++) {
     try {
       process.kill(thirdPid, 0);
