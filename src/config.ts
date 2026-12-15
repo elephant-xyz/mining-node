@@ -23,6 +23,18 @@ const login = z.strictObject({
   username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
   password: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
 });
+const browser = z.discriminatedUnion("engine", [
+  z.strictObject({
+    engine: z.literal("chrome"),
+  }),
+  z.strictObject({
+    engine: z.literal("camoucat"),
+    pythonPath: absolute,
+    headless: z.union([z.boolean(), z.literal("virtual")]).default(true),
+    os: z.enum(["macos", "linux", "windows"]).optional(),
+    geoip: z.boolean().default(true),
+  }),
+]);
 const source = z
   .strictObject({
     login: login.optional(),
@@ -30,10 +42,12 @@ const source = z
     enabled: z.boolean().default(false),
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
+    // Five-digit county FIPS code. Leave it out to look it up from `state` and
+    // the county's config name; a county with no code sends no heartbeat.
     fips: z
       .string()
       .regex(/^[0-9]{5}$/)
-      .optional(), // county FIPS code, for lexicon loan identifiers
+      .optional(),
     site: slug,
     packagePath: absolute,
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
@@ -43,6 +57,7 @@ const source = z
     // Read old configs without carrying obsolete network settings into sessions.
     exitIp: z.unknown().optional(),
     requiresDisclaimer: z.boolean().default(false),
+    browser: browser.optional(),
     browserPath: absolute.optional(),
     operatorBrowser: z.boolean().optional(),
     interactiveBrowser: z.boolean().optional(),
@@ -110,6 +125,16 @@ const schema = z.strictObject({
   extraction: extraction.optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
+  // Send a status heartbeat per county. The API key comes from the
+  // HEARTBEAT_API_KEY environment variable, never from this file.
+  heartbeat: z
+    .strictObject({
+      url: z.url({ protocol: /^https$/ }),
+      // The miner's public IPv4. Leave it out to have the node detect it.
+      ipAddress: z.ipv4().optional(),
+      intervalMs: z.int().min(10000).max(600000).default(60000),
+    })
+    .optional(),
   storage: z.discriminatedUnion("provider", [
     z.strictObject({ provider: z.literal("filesystem"), root: absolute }),
     z.strictObject({
@@ -136,6 +161,18 @@ export function readConfig(yaml: string): Config {
   }
   const sites = new Map<string, string>();
   for (const [name, c] of Object.entries(cfg.counties)) {
+    const camoucat = c.browser?.engine === "camoucat";
+    if (
+      camoucat &&
+      (c.browserPath ||
+        c.operatorBrowser ||
+        c.interactiveBrowser ||
+        c.browserSearchUrl ||
+        c.browserPdfRedirect)
+    )
+      throw Error(
+        name + " cannot combine camoucat with Chrome-only browser settings",
+      );
     if (
       c.operatorBrowser &&
       (!c.browserPath || !c.profileDir || c.browserPdfRedirect)
@@ -182,6 +219,7 @@ export function readConfig(yaml: string): Config {
         !c.hosts.includes(url.host) ||
         c.login.username === c.login.password ||
         c.browserPath ||
+        camoucat ||
         c.pacing.concurrency !== 1
       )
         throw Error(
@@ -202,7 +240,7 @@ export function readConfig(yaml: string): Config {
         ))
     )
       throw Error(name + " invalid backfill");
-    if (Boolean(c.browserPath) !== Boolean(c.profileDir))
+    if (!camoucat && Boolean(c.browserPath) !== Boolean(c.profileDir))
       throw Error(name + " needs browserPath and profileDir together");
     const settings = JSON.stringify(c.pacing);
     if (sites.has(c.site) && sites.get(c.site) !== settings)

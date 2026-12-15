@@ -1,6 +1,12 @@
 import { GetParametersCommand, SSMClient } from "@aws-sdk/client-ssm";
 import type { County } from "./config.ts";
-import { openBrowser, type PageTools, type Reply } from "./browser.ts";
+import {
+  openBrowser,
+  type BrowserSession,
+  type PageTools,
+  type Reply,
+} from "./browser.ts";
+import { INTERACTIVE_CHALLENGE, openCamoucat } from "./camoucat.ts";
 import type { Row, Part } from "./archive.ts";
 import { load } from "cheerio";
 import { CookieJar } from "tough-cookie";
@@ -17,6 +23,7 @@ export type Source = {
   hosts: string[];
   params: Record<string, unknown>;
   docTypes: string[];
+  browser?: County["browser"];
   browserPath?: string;
   operatorBrowser?: boolean;
   interactiveBrowser?: boolean;
@@ -53,7 +60,7 @@ type State = {
   session: Record<string, unknown>;
   jar: CookieJar;
   awaitingOperator?: boolean;
-  browser?: Awaited<ReturnType<typeof openBrowser>>;
+  browser?: BrowserSession;
 };
 
 function restricted(status: number, sample: string) {
@@ -218,7 +225,9 @@ function makeTools(source: Source, state: State, gate: Gate) {
   }
   const browser = {
     async step<T>(name: string, action: (page: PageTools) => Promise<T>) {
-      if (!source.browserPath || !source.profileDir)
+      const camoucat =
+        source.browser?.engine === "camoucat" ? source.browser : undefined;
+      if (!camoucat && (!source.browserPath || !source.profileDir))
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
       if (state.browser && !state.browser.connected()) {
@@ -226,33 +235,40 @@ function makeTools(source: Source, state: State, gate: Gate) {
         delete state.browser;
       }
       if (!state.browser) {
-        try {
-          state.browser = await openBrowser(
-            source.browserPath,
-            source.profileDir,
-            source.operatorBrowser,
-            source.interactiveBrowser
-              ? {
-                  policy: JSON.stringify([
-                    source.county,
-                    source.site,
-                    source.generation,
-                    source.hosts,
-                    source.browserSearchUrl,
-                  ]),
-                  clear: source.pacing?.clearChallenge ?? 0,
-                }
-              : undefined,
-          );
-        } catch (e) {
-          if (!source.interactiveBrowser) throw e;
-          return paced(gate, async () => {
-            await gate.challenge();
-            throw Error("Browser unavailable, needs operator review");
+        if (camoucat) {
+          state.browser = await openCamoucat(camoucat, {
+            profileDir: source.profileDir,
+            allowedHosts: source.hosts,
           });
+        } else {
+          try {
+            state.browser = await openBrowser(
+              source.browserPath!,
+              source.profileDir!,
+              source.operatorBrowser,
+              source.interactiveBrowser
+                ? {
+                    policy: JSON.stringify([
+                      source.county,
+                      source.site,
+                      source.generation,
+                      source.hosts,
+                      source.browserSearchUrl,
+                    ]),
+                    clear: source.pacing?.clearChallenge ?? 0,
+                  }
+                : undefined,
+            );
+          } catch (e) {
+            if (!source.interactiveBrowser) throw e;
+            return paced(gate, async () => {
+              await gate.challenge();
+              throw Error("Browser unavailable, needs operator review");
+            });
+          }
+          state.awaitingOperator =
+            source.operatorBrowser && !state.browser.resumed;
         }
-        state.awaitingOperator =
-          source.operatorBrowser && !state.browser.resumed;
       }
       if (state.awaitingOperator)
         return paced(gate, async () => {
@@ -267,11 +283,13 @@ function makeTools(source: Source, state: State, gate: Gate) {
           return paced(
             gate,
             send,
-            source.operatorBrowser
-              ? (reply, sample) =>
-                  (reply.status >= 300 && reply.status < 400) ||
-                  operatorHold(sample, reply.status)
-              : undefined,
+            camoucat
+              ? (_reply, sample) => INTERACTIVE_CHALLENGE.test(sample)
+              : source.operatorBrowser
+                ? (reply, sample) =>
+                    (reply.status >= 300 && reply.status < 400) ||
+                    operatorHold(sample, reply.status)
+                : undefined,
           );
         },
         action,

@@ -80,7 +80,11 @@ export function services(
   // Browser profiles and disclaimer sessions stay exclusive. Bound each turn
   // to two waves so a drain or a recent search need not wait for 64 PDFs.
   function width(c: County) {
-    return c.browserPath || c.requiresDisclaimer ? 1 : c.pacing.concurrency;
+    return c.browserPath ||
+      c.browser?.engine === "camoucat" ||
+      c.requiresDisclaimer
+      ? 1
+      : c.pacing.concurrency;
   }
   const windowSize = (c: County) => (width(c) === 1 ? 1 : 2 * width(c));
   const worker = r.service({

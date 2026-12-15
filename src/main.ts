@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { readConfig } from "./config.ts";
 import { services } from "./services.ts";
+import { heartbeats } from "./heartbeat.ts";
 
 export async function start({
   config,
@@ -32,10 +33,12 @@ export async function start({
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
   let timer: NodeJS.Timeout | undefined;
+  let beatTimer: NodeJS.Timeout | undefined;
   let stopped = false;
   const close = async () => {
     stopped = true;
     clearTimeout(timer);
+    clearTimeout(beatTimer);
     const closed = once(server, "close");
     server.close();
     for (const s of sessions) s.close();
@@ -141,5 +144,18 @@ export async function start({
     }
   }
   void poll();
+  const beat = heartbeats(ingress, load);
+  async function pulse() {
+    let interval = 60000;
+    try {
+      interval = (await load()).heartbeat?.intervalMs ?? interval;
+      await beat();
+    } catch (e) {
+      if (!stopped) console.warn("Heartbeat skipped", String(e));
+    } finally {
+      if (!stopped) beatTimer = setTimeout(pulse, interval);
+    }
+  }
+  beatTimer = setTimeout(pulse, 5000);
   return { close };
 }
