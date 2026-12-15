@@ -80,11 +80,7 @@ export function services(
         doc.expectedParts,
         c.generation,
       );
-      await checkpoint
-        ?.complete()
-        .catch(() =>
-          console.warn("Could not remove completed pages", c.county),
-        );
+      await checkpoint?.complete();
       return "stored";
     } catch {
       return access.blocked ? "blocked" : "transient";
@@ -116,11 +112,7 @@ export function services(
           const hit = await archive.present(row, c.generation);
           // Publication can succeed just before the worker exits.
           if (hit && c.browser?.engine === "camoucat")
-            await pageCheckpoint(pageRoot, row, c.generation)
-              .complete()
-              .catch(() =>
-                console.warn("Could not remove completed pages", c.county),
-              );
+            await pageCheckpoint(pageRoot, row, c.generation).complete();
           return hit;
         };
         const plan = await ctx.run("inventory", () =>

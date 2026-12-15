@@ -492,6 +492,9 @@ export function pageCheckpoint(root: string, row: Row, generation: number) {
       await rename(tmp, file);
       return data;
     },
-    complete: () => rm(dir, { recursive: true, force: true }),
+    complete: () =>
+      rm(dir, { recursive: true, force: true }).catch(() =>
+        console.warn("Could not remove completed pages", row.county),
+      ),
   };
 }

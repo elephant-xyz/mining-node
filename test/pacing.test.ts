@@ -171,7 +171,7 @@ test("a rolled-back county policy cannot lower an existing hold", async () => {
   });
 });
 
-test("a challenge after release records the hold with no new permit", async (t) => {
+test("a challenge during release records the hold without relying on the retiring permit", async (t) => {
   const calls: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     calls.push([url.split("/").at(-1), JSON.parse(String(init.body))]);
@@ -184,8 +184,7 @@ test("a challenge after release records the hold with no new permit", async (t) 
     new Map(),
   );
   const id = await gate.acquire();
-  await gate.release(id, 200);
-  await gate.challenge();
+  await Promise.all([gate.release(id, 200), gate.challenge()]);
   assert.deepEqual(calls.at(-1), ["challenge", { county: "a", clear: 0 }]);
   assert.equal(calls.length, 3);
   assert.equal(gate.blocked, true);

@@ -230,8 +230,8 @@ export function requestGate(
     },
     async release(id, status, retryAfter) {
       if (status === 429 || (status === 503 && retryAfter)) this.blocked = true;
-      await post("release", { id, status, retryAfter });
       if (current === id) current = undefined;
+      await post("release", { id, status, retryAfter });
     },
     async challenge() {
       this.blocked = true;
