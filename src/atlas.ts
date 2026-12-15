@@ -160,17 +160,67 @@ export type FoundParcel = {
   property_cid: string; // the property's Seed root
 };
 
-// The published parcels for the given printed parcel numbers, by parcelKey. A key that two
-// published parcels share is ambiguous and left out.
+// A printed parcel number in the form the county's Atlas group publishes, where the county
+// prints another form of the same number. Checked against the published tables:
+//   FL/hillsborough: "U-35-31-19-B82-000037-00012.0" -> "193135B82000037000120U" (section,
+//     township and range reversed, the municipality letter last)
+//   NC/wake: "1749.02-66-0219000" -> "1749660219" (the 10-digit PIN without the map sheet)
+export function countyParcelForm(
+  printed: string,
+  state: string,
+  county: string,
+): string | null {
+  const p = printed.toUpperCase().replace(/\s+/g, "");
+  if (state === "FL" && county === "hillsborough") {
+    const m =
+      /^([A-Z0-9])-?(\d{2})-?(\d{2})-?(\d{2})-?([A-Z0-9]{3})-?(\d{6})-?(\d{5})\.?(\d)$/.exec(
+        p,
+      );
+    if (m) return m[4] + m[3] + m[2] + m[5] + m[6] + m[7] + m[8] + m[1];
+  }
+  if (state === "NC" && county === "wake") {
+    const m = /^(\d{4})\.\d{2}-(\d{2})-(\d{4})/.exec(p);
+    if (m) return m[1] + m[2] + m[3];
+  }
+  return null;
+}
+
+// The published parcels for the given printed parcel numbers, keyed by parcelKey(printed).
+// An exact match (after the county's own form, if any) wins; otherwise a number that differs
+// only by leading zeros ("2899876" / "02899876") or one trailing letter ("0437130000" /
+// "0437130000R") is accepted when exactly one published parcel fits. Anything ambiguous is
+// left out, never guessed.
 export async function findParcels(
   group: GroupEntry,
   ids: string[],
-  options: AtlasOptions = {},
+  options: AtlasOptions & { state?: string; county?: string } = {},
 ): Promise<Map<string, FoundParcel>> {
-  const wanted = new Set(ids.map(parcelKey).filter(Boolean));
   const found = new Map<string, FoundParcel>();
-  const twice = new Set<string>();
-  if (!wanted.size) return found;
+  const printed = [...new Set(ids.map(parcelKey).filter(Boolean))];
+  if (!printed.length) return found;
+  const forms = new Map(
+    ids.map((id) => [
+      parcelKey(id),
+      parcelKey(
+        countyParcelForm(id, options.state ?? "", options.county ?? "") ?? id,
+      ),
+    ]),
+  );
+  const noZeros = (k: string) => k.replace(/^0+/, "");
+  const noLetter = (k: string) => k.replace(/^(\d+)[A-Z]$/, "$1");
+  const index = {
+    exact: new Map<string, FoundParcel[]>(),
+    zeros: new Map<string, FoundParcel[]>(),
+    letter: new Map<string, FoundParcel[]>(),
+  };
+  const add = (m: Map<string, FoundParcel[]>, k: string, f: FoundParcel) =>
+    m.set(k, [...(m.get(k) ?? []), f]);
+  const wanted = new Set<string>();
+  for (const k of forms.values()) {
+    wanted.add(k);
+    wanted.add(noZeros(k));
+    wanted.add(noLetter(k));
+  }
   for (const row of await tableRows(
     group,
     "parcel",
@@ -178,15 +228,28 @@ export async function findParcels(
     options,
   )) {
     const key = parcelKey(String(row.parcel_identifier ?? ""));
-    if (!wanted.has(key)) continue;
-    if (found.has(key)) twice.add(key);
-    found.set(key, {
+    const f = {
       parcel_identifier: String(row.parcel_identifier),
       cid: String(row.cid),
       property_cid: String(row.property_cid),
-    });
+    };
+    if (wanted.has(key)) add(index.exact, key, f);
+    if (wanted.has(noZeros(key))) add(index.zeros, noZeros(key), f);
+    if (wanted.has(noLetter(key))) add(index.letter, noLetter(key), f);
   }
-  for (const key of twice) found.delete(key);
+  for (const [key, form] of forms) {
+    const one = (list?: FoundParcel[]) =>
+      list?.length === 1 ? list[0] : undefined;
+    const exact = index.exact.get(form);
+    const match =
+      exact?.length === 1
+        ? exact[0]
+        : exact?.length
+          ? undefined // two published parcels share the number
+          : (one(index.zeros.get(noZeros(form))) ??
+            one(index.letter.get(noLetter(form))));
+    if (match) found.set(key, match);
+  }
   return found;
 }
 

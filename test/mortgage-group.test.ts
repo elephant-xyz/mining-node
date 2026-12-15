@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { parcelKey } from "../src/atlas.ts";
+import { countyParcelForm, findParcels, parcelKey } from "../src/atlas.ts";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
 import {
   buildMortgageGroup,
@@ -379,4 +379,57 @@ test("refuse to replace a county's published mortgage group unless told to", asy
     }),
     /already publishes a mortgage group/,
   );
+});
+
+test("match a printed parcel number to the form the county publishes, never two parcels", async () => {
+  assert.equal(
+    countyParcelForm("U-35-31-19-B82-000037-00012.0", "FL", "hillsborough"),
+    "193135B82000037000120U",
+  );
+  assert.equal(
+    countyParcelForm("1749.02-66-0219000", "NC", "wake"),
+    "1749660219",
+  );
+  assert.equal(countyParcelForm("080993-1140", "FL", "hillsborough"), null); // a folio
+  const published = [
+    "0437130000R", // Duval: a trailing letter
+    "02899876", // Tarrant: zero-padded
+    "21174139A",
+    "21174139B", // Maricopa: lettered splits of one number
+    "193135B82000037000120U",
+    "1749660219",
+  ].map((id, i) => ({
+    parcel_identifier: id,
+    cid: "c" + i,
+    property_cid: "p" + i,
+  }));
+  const rows = async () => published;
+  const group = { cid: "x", schema: "s", tables: "t" };
+  const found = await findParcels(
+    group,
+    [
+      "043713-0000",
+      "2899876",
+      "21174139",
+      "211-74-139B",
+      "U-35-31-19-B82-000037-00012.0",
+      "999",
+    ],
+    { rows, state: "FL", county: "hillsborough" },
+  );
+  assert.equal(
+    found.get(parcelKey("043713-0000"))?.parcel_identifier,
+    "0437130000R",
+  );
+  assert.equal(found.get(parcelKey("2899876"))?.parcel_identifier, "02899876");
+  assert.equal(found.get(parcelKey("21174139")), undefined); // A or B: ambiguous, held back
+  assert.equal(
+    found.get(parcelKey("211-74-139B"))?.parcel_identifier,
+    "21174139B",
+  );
+  assert.equal(
+    found.get(parcelKey("U-35-31-19-B82-000037-00012.0"))?.parcel_identifier,
+    "193135B82000037000120U",
+  );
+  assert.equal(found.get(parcelKey("999")), undefined);
 });

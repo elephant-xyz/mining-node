@@ -274,7 +274,7 @@ export async function buildMortgageGroup(o: BuildOptions) {
   const found = await findParcels(
     group,
     withParcel.map((r) => r.parcel_id!),
-    o.atlas,
+    { ...o.atlas, state: o.state, county: o.county },
   );
   const byParcel = new Map<
     string,
