@@ -411,6 +411,9 @@ type RpcResponse =
 function toReply(res: Record<string, unknown>): Reply {
   return {
     status: Number(res.status),
+    ...(typeof res.renderedStatus === "number"
+      ? { renderedStatus: res.renderedStatus }
+      : {}),
     headers: (res.headers as Record<string, string>) ?? {},
     body: Buffer.from(String(res.body ?? ""), "base64"),
   };

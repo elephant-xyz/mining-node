@@ -42,17 +42,12 @@ export function permit(
   state.leases[id] = now + 300_000;
   return { state, id };
 }
-function cooldown(
-  status: number,
-  now: number,
-  retryAfter?: string,
-  profileRetry = false,
-) {
+function cooldown(status: number, now: number, retryAfter?: string) {
   if (![403, 429, 503].includes(status)) return 0;
   const raw = retryAfter?.trim() ?? "";
   const until = /^\d+$/.test(raw) ? now + Number(raw) * 1000 : Date.parse(raw);
   return Math.max(
-    status === 503 || (status === 403 && profileRetry) ? 0 : now + 900000,
+    status === 503 ? 0 : now + 900000,
     Number.isSafeInteger(until) ? until : 0,
   );
 }
@@ -62,10 +57,9 @@ export function report(
   status: number,
   now: number,
   retryAfter?: string,
-  profileRetry = false,
 ) {
   if (s.leases[id])
-    s.next = Math.max(s.next, cooldown(status, now, retryAfter, profileRetry));
+    s.next = Math.max(s.next, cooldown(status, now, retryAfter));
   delete s.leases[id];
   delete s.groups?.[id];
   return s;
@@ -130,25 +124,16 @@ export function sitePacer(load: () => Promise<Config>) {
           id,
           status,
           retryAfter,
-          profileRetry,
-        }: {
-          id: string;
-          status: number;
-          retryAfter?: string;
-          profileRetry?: boolean;
-        },
+        }: { id: string; status: number; retryAfter?: string },
       ) => {
         const state = await ctx.get<State>("site");
         const group = state?.groups?.[id];
         if (state?.leases[id]) {
           const now = await ctx.date.now();
-          const until = cooldown(status, now, retryAfter, profileRetry);
+          const until = cooldown(status, now, retryAfter);
           if (group && until > now)
             await ctx.objectClient(providerPacer, group).extend(until);
-          ctx.set(
-            "site",
-            report(state, id, status, now, retryAfter, profileRetry),
-          );
+          ctx.set("site", report(state, id, status, now, retryAfter));
         }
         return true;
       },
@@ -243,15 +228,10 @@ export function requestGate(
         turn.resolve(next);
       }
     },
-    async release(id, status, retryAfter, profileRetry = false) {
+    async release(id, status, retryAfter) {
       if (status === 429 || (status === 503 && retryAfter)) this.blocked = true;
       if (current === id) current = undefined;
-      await post("release", {
-        id,
-        status,
-        retryAfter,
-        ...(profileRetry ? { profileRetry: true } : {}),
-      });
+      await post("release", { id, status, retryAfter });
     },
     async challenge() {
       this.blocked = true;

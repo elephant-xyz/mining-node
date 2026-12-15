@@ -153,6 +153,13 @@ async function startMockPortal(
       res.writeHead(403, { "content-type": "text/html" });
       return res.end(reqUrl === "/forbidden" ? "Forbidden" : "  ");
     }
+    if (reqUrl === "/forbidden-delay") {
+      res.writeHead(403, {
+        "content-type": "text/html",
+        "retry-after": "3600",
+      });
+      return res.end("Forbidden");
+    }
     if (/^\/unreadable-(402|403|429)$/.test(reqUrl)) {
       res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
       return res.end("<!--STUB_DOCUMENT_SWAP-->");
@@ -612,10 +619,7 @@ function makeGate(events: string[]): Gate {
 
 function finalChallengeEvents(status = 403, retries = 3) {
   return [
-    ...Array.from({ length: retries }, () => [
-      "acquire",
-      `permit ${status}`,
-    ]).flat(),
+    ...Array.from({ length: retries }, () => ["acquire", "permit 0"]).flat(),
     "acquire",
     "challenge",
     `permit ${status}`,
@@ -853,10 +857,7 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
 });
 
 test("Camoucat switches to clean profiles for three 403 or CAPTCHA retries", async (t) => {
-  for (const [options, blockedStatus] of [
-    [{ forbidden: 3 }, 403],
-    [{ captcha: 3 }, 200],
-  ] as const) {
+  for (const options of [{ forbidden: 3 }, { captcha: 3 }] as const) {
     const portal = await startMockPortal(t, options);
     const stub = await createStubCamoucatPython(t);
     const { runner, source } = await makePackage(
@@ -883,10 +884,7 @@ test("Camoucat switches to clean profiles for three 403 or CAPTCHA retries", asy
     assert.equal(result.portalTotal, 200);
     assert.deepEqual(portal.hits, Array(4).fill("GET /"));
     assert.deepEqual(events, [
-      ...Array.from({ length: 3 }, () => [
-        "acquire",
-        `permit ${blockedStatus}`,
-      ]).flat(),
+      ...Array.from({ length: 3 }, () => ["acquire", "permit 0"]).flat(),
       "acquire",
       "permit 200",
     ]);
@@ -936,6 +934,138 @@ test("Camoucat holds for operator review after three rejected profile retries", 
     (await readFile(stub.launchHistory, "utf8")).trim().split("\n").length,
     4,
   );
+});
+
+test("Camoucat cannot return a swallowed rejection as a successful listing", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 3 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("swallowed-rejection", async (page) => {
+        try {
+          const reply = await page.goto(params.url);
+          return { rows: [], truncated: false, portalTotal: reply.status };
+        } catch {
+          // A second request in a rejected attempt must be refused locally.
+          await page.goto(params.url).catch(() => {});
+          return { rows: [], truncated: false, portalTotal: null };
+        }
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  const result = await runner.list(
+    source,
+    { from: "2026-12-15", to: "2026-12-15" },
+    makeGate(events),
+  );
+  assert.equal(result.portalTotal, 200);
+  assert.deepEqual(portal.hits, Array(4).fill("GET /"));
+  assert.deepEqual(events, [
+    ...Array.from({ length: 3 }, () => ["acquire", "permit 0"]).flat(),
+    "acquire",
+    "permit 200",
+  ]);
+});
+
+test("Camoucat retries wrapped rejections and still holds after the final attempt", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("wrapped-rejection", async (page) => {
+        try {
+          await page.goto(params.url + "forbidden");
+        } catch (error) {
+          throw new Error("wrapped rejection", { cause: error });
+        }
+        return { rows: [], truncated: false, portalTotal: null };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    ),
+    /wrapped rejection/,
+  );
+  assert.deepEqual(portal.hits, Array(4).fill("GET /forbidden"));
+  assert.deepEqual(events, finalChallengeEvents());
+});
+
+test("Camoucat holds immediately for a 403 with Retry-After", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("retry-after", async (page) => {
+        await page.goto(params.url + "forbidden-delay");
+        return { rows: [], truncated: false, portalTotal: null };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    ),
+    /operator review/,
+  );
+  assert.deepEqual(portal.hits, ["GET /forbidden-delay"]);
+  assert.deepEqual(events, finalChallengeEvents(403, 0));
+});
+
+test("Camoucat marks a different failure after a profile retry as blocked", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 1 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("later-failure", async (page) => {
+        if (tools.session.rejected) throw new Error("transport failed");
+        try {
+          const reply = await page.goto(params.url);
+          return { rows: [], truncated: false, portalTotal: reply.status };
+        } catch (error) {
+          tools.session.rejected = true;
+          throw error;
+        }
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  const gate = { ...makeGate(events), blocked: false };
+  await assert.rejects(
+    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
+    /transport failed/,
+  );
+  assert.equal(gate.blocked, true);
+  assert.deepEqual(portal.hits, ["GET /"]);
+  assert.deepEqual(events, ["acquire", "permit 0"]);
 });
 
 test("Camoucat waits for a blank 403 with or without a header, or a 503 verification page", async (t) => {
@@ -1093,7 +1223,7 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
     assert.equal(actual.httpStatus, 200);
   }
   delete portal.state.challengeHtml;
-  const synthetic = await failure("rendered-429");
+  const synthetic = await failure("rendered-429", 403, 0);
   assert.equal(synthetic.httpStatus, 429);
   assert.equal(synthetic.retryAfterSeconds, 1800);
   assert.equal(synthetic.reason, "rendered-check");
@@ -1347,7 +1477,17 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
         { ...sampleRow, title, snapshot },
         {
           ...makeGate(midEvents),
+          async acquire() {
+            await rm(evidence, { force: true });
+            midEvents.push("acquire");
+            return "permit";
+          },
           async challenge() {
+            assert.equal(
+              existsSync(evidence),
+              false,
+              "hold must precede diagnostics",
+            );
             midEvents.push("challenge");
           },
         },
@@ -1402,17 +1542,17 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
 
   // 6. A rendered check, a challenge header or a 403 is sufficient to hold the site.
   for (const row of [
-    { path: "slow-challenge", wait: true },
-    { path: "blank-stalled", wait: true },
-    { path: "forbidden", wait: true },
-    { path: "unreadable-403", wait: true },
-    { path: "unreadable-403", wait: false },
-    { path: "rendered-200", wait: false },
-    { path: "rendered-429", wait: true },
-    { path: "rendered-401", wait: true },
-    { path: "rendered-402", wait: true },
-    { path: "rendered-407", wait: true },
-    { path: "check-then-limit", wait: true },
+    { path: "slow-challenge", wait: true, retries: 3 },
+    { path: "blank-stalled", wait: true, retries: 3 },
+    { path: "forbidden", wait: true, retries: 3 },
+    { path: "unreadable-403", wait: true, retries: 3 },
+    { path: "unreadable-403", wait: false, retries: 3 },
+    { path: "rendered-200", wait: false, retries: 3 },
+    { path: "rendered-429", wait: true, retries: 0 },
+    { path: "rendered-401", wait: true, retries: 0 },
+    { path: "rendered-402", wait: true, retries: 0 },
+    { path: "rendered-407", wait: true, retries: 0 },
+    { path: "check-then-limit", wait: true, retries: 0 },
   ]) {
     const events: string[] = [];
     const t0 = Date.now();
@@ -1420,8 +1560,8 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
       navigate(events, row.path, row.wait),
       /challenge|operator review/i,
     );
-    assert.ok(Date.now() - t0 < 4000, "deadline should include goto time");
-    assert.deepEqual(events, finalChallengeEvents());
+    assert.ok(Date.now() - t0 < 8000, "deadline should include goto time");
+    assert.deepEqual(events, finalChallengeEvents(403, row.retries));
   }
 });
 

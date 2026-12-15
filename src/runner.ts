@@ -42,12 +42,7 @@ export type Source = {
 export type Gate = {
   blocked?: boolean;
   acquire(): Promise<string>;
-  release(
-    id: string,
-    status: number,
-    retryAfter?: string,
-    profileRetry?: boolean,
-  ): Promise<void>;
+  release(id: string, status: number, retryAfter?: string): Promise<void>;
   challenge(): Promise<void>;
 };
 type Window = { from: string; to: string };
@@ -75,6 +70,7 @@ type State = {
   awaitingOperator?: boolean;
   browser?: BrowserSession;
 };
+type RetryState = { rejected: boolean };
 
 function operatorHold(sample: string, status = 200) {
   return (
@@ -85,19 +81,17 @@ function operatorHold(sample: string, status = 200) {
   );
 }
 
-class SwitchProfileError extends Error {}
 const CAMOUCAT_PROFILE_RETRIES = 3;
 
 async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
   denied?: (reply: Reply, sample: string) => boolean,
-  switchProfile = false,
+  switchProfile?: () => void,
 ) {
   const id = await gate.acquire();
   let status = 0;
   let retryAfter: string | undefined;
-  let profileRetry = false;
   try {
     const response = await send();
     status = response.status;
@@ -116,14 +110,17 @@ async function paced<T extends Reply>(
       denied?.(response, sample) ||
       response.headers["cf-mitigated"] === "challenge" ||
       verification(sample);
+    const renderedStatus = response.renderedStatus ?? status;
     if (
       challenge &&
       switchProfile &&
-      status !== 429 &&
-      !restricted(status, sample)
+      !retryAfter &&
+      renderedStatus !== 429 &&
+      !restricted(renderedStatus, sample)
     ) {
-      profileRetry = true;
-      throw new SwitchProfileError("Camoucat profile rejected");
+      switchProfile();
+      status = 0;
+      throw new Error("Camoucat profile rejected");
     }
     if (challenge) {
       await gate.challenge();
@@ -132,8 +129,7 @@ async function paced<T extends Reply>(
     if (restricted(status, sample)) throw new Error("Restricted access");
     return response;
   } finally {
-    if (profileRetry) await gate.release(id, status, retryAfter, true);
-    else await gate.release(id, status, retryAfter);
+    await gate.release(id, status, retryAfter);
   }
 }
 
@@ -258,7 +254,10 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (!camoucat && (!source.browserPath || !source.profileDir))
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
-      const runAttempt = async (attempt: number): Promise<T> => {
+      const runAttempt = async (
+        attempt: number,
+        retry: RetryState,
+      ): Promise<T> => {
         if (state.browser && !state.browser.connected()) {
           await state.browser.close().catch(() => {});
           delete state.browser;
@@ -309,6 +308,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
           });
         return state.browser.step(
           async (url, send) => {
+            if (retry.rejected) throw new Error("Camoucat profile rejected");
             checkDestination(source, url);
             return paced(
               gate,
@@ -321,7 +321,11 @@ function makeTools(source: Source, state: State, gate: Gate) {
                       (reply.status >= 300 && reply.status < 400) ||
                       operatorHold(sample, reply.status)
                   : undefined,
-              Boolean(camoucat) && attempt < CAMOUCAT_PROFILE_RETRIES,
+              camoucat && attempt < CAMOUCAT_PROFILE_RETRIES
+                ? () => {
+                    retry.rejected = true;
+                  }
+                : undefined,
             );
           },
           action,
@@ -330,7 +334,8 @@ function makeTools(source: Source, state: State, gate: Gate) {
           camoucat
             ? attempt < CAMOUCAT_PROFILE_RETRIES
               ? async () => {
-                  throw new SwitchProfileError("Camoucat profile rejected");
+                  retry.rejected = true;
+                  throw new Error("Camoucat profile rejected");
                 }
               : browser.hold
             : async (html) => {
@@ -343,16 +348,15 @@ function makeTools(source: Source, state: State, gate: Gate) {
         );
       };
       for (let attempt = 0; ; attempt++) {
+        const retry: RetryState = { rejected: false };
         try {
-          return await runAttempt(attempt);
+          const result = await runAttempt(attempt, retry);
+          if (retry.rejected) throw new Error("Camoucat profile rejected");
+          return result;
         } catch (error) {
-          if (error instanceof SilentSocketError) gate.blocked = true;
-          if (
-            !camoucat ||
-            !(error instanceof SwitchProfileError) ||
-            attempt >= CAMOUCAT_PROFILE_RETRIES
-          )
-            throw error;
+          if (attempt || error instanceof SilentSocketError)
+            gate.blocked = true;
+          if (!retry.rejected) throw error;
           await state.browser?.close().catch(() => {});
           delete state.browser;
         }
