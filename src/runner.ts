@@ -73,11 +73,8 @@ function restricted(status: number, sample: string) {
 }
 
 function verification(sample: string) {
-  return (
-    INTERACTIVE_CHALLENGE.test(sample) ||
-    /captcha|cf-chl-|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
-      sample,
-    )
+  return /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
+    sample,
   );
 }
 function operatorHold(sample: string, status = 200) {
@@ -286,18 +283,24 @@ function makeTools(source: Source, state: State, gate: Gate) {
           return paced(
             gate,
             send,
-            source.operatorBrowser
-              ? (reply, sample) =>
-                  (reply.status >= 300 && reply.status < 400) ||
-                  operatorHold(sample, reply.status)
-              : undefined,
+            camoucat
+              ? (_reply, sample) => INTERACTIVE_CHALLENGE.test(sample)
+              : source.operatorBrowser
+                ? (reply, sample) =>
+                    (reply.status >= 300 && reply.status < 400) ||
+                    operatorHold(sample, reply.status)
+                : undefined,
           );
         },
         action,
         source.browserPdfRedirect,
         source.browserSearchUrl,
         async (html) => {
-          if (verification(html) || operatorHold(html))
+          if (
+            verification(html) ||
+            operatorHold(html) ||
+            (camoucat && INTERACTIVE_CHALLENGE.test(html))
+          )
             return paced(gate, async () => {
               await gate.challenge();
               throw Error(

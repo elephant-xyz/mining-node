@@ -89,9 +89,9 @@ A missing browser, replacement worker tab, new Chrome process, changed assignmen
 
 ## Camoucat browser backend
 
-Chrome remains the default browser engine everywhere when `browser` is omitted (or set to `browser: { engine: chrome }`). A county may opt into Camoucat at runtime through `config.yaml` (no build-time or deploy-time flags) for portals that require a full JavaScript and WebSocket browser session.
+Chrome remains the default browser engine everywhere when `browser` is omitted (or set to `browser: { engine: chrome }`). A county may opt into Camoucat at runtime through `config.yaml` (no build-time or deploy-time flags) for portals that require a full JavaScript and WebSocket browser session. Older node releases enforce a strict YAML schema and reject unknown keys, so upgrade the node runtime before adding `browser` to `config.yaml`.
 
-When a county selects `browser.engine: camoucat`, the node spawns and supervises a small Python stdio JSON-RPC sidecar embedded in `src/camoucat.ts`. Keeping the sidecar embedded inside `src/*.ts` preserves signed `mining-node.zip` self-updates, opens no loopback or network ports, and gives the node direct ownership of the sidecar and Firefox process group so clean shutdowns, config/handler reloads, and unexpected exits leave no orphan browsers.
+When a county selects `browser.engine: camoucat`, the node spawns and supervises a small Python stdio JSON-RPC sidecar embedded in `src/camoucat.ts`. Keeping the sidecar embedded inside `src/*.ts` preserves signed `mining-node.zip` self-updates and opens no loopback or network ports. Normal shutdowns, config/handler reloads, and parent exit close Camoucat through its context manager; on an RPC timeout or forced kill, the sidecar is terminated and Firefox exits when its driver pipe closes.
 
 ### Install Camoucat
 
@@ -108,7 +108,7 @@ On macOS, `headless: true` runs headless. On Linux, set `headless: "virtual"` (r
 
 ### Configure a Camoucat county
 
-This example stays disabled (`enabled: false`). Reviewed handlers, operator consent, unique ownership, and `SitePacer` holds apply identically, and Camoucat sessions stay serial (concurrency 1 per county).
+This example stays disabled (`enabled: false`). Reviewed handlers, operator consent, unique ownership, and `SitePacer` challenge holds apply, and Camoucat sessions stay serial (concurrency 1 per county). Each `page.goto()` and `page.fetch()` acquires a `SitePacer` permit (`minGapMs`, `dailyCap`, 429 cooldowns); in-page WebSocket requests driven via `page.evaluate()` do not automatically consume a permit.
 
 ```yaml
 counties:
@@ -136,10 +136,10 @@ Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=Tr
 
 ### Operational notes
 
-- **Readiness signal**: Target portals such as Texas PublicSearch no longer set `globalThis.socket`. Pass `{ waitForWebSocket: true }` to `page.goto(url, options)` so readiness keys off real WebSocket activity (`websocket` open or frame events) rather than `globalThis.socket`.
-- **Main-world evaluation (`mw:`)**: Firefox blocks isolated-world scripts from accessing page objects. `page.fetch(url)` runs inside the page's main world using Camoucat's `mw:` prefix (blocking 3xx redirects via `redirect: "manual"` and preserving exact binary bytes), and `page.evaluate(expression, arg)` defaults to main-world (`mw:`) unless `{ mainWorld: false }` is passed.
+- **Readiness signal**: Target portals such as Texas PublicSearch no longer set `globalThis.socket`. Pass `{ waitForWebSocket: true }` to `page.goto(url, options)` so readiness keys off a new WebSocket connection opened by that navigation rather than `globalThis.socket`. Each `page.goto()` clears buffered WebSocket frames; when requesting multiple documents on one page, pass `{ since: lastSeq }` (from `websocketFrames()` or a prior `frame.seq`) to `waitForWebSocketFrame()`.
+- **Main-world evaluation (`mw:`)**: Firefox blocks isolated-world scripts from accessing page objects. `page.fetch(url)` runs inside the page's main world using Camoucat's `mw:` prefix (blocking 3xx redirects before contacting the target via `redirect: "manual"` and preserving exact binary bytes), and `page.evaluate(expression, arg)` defaults to main-world (`mw:`) unless `{ mainWorld: false }` is passed. `page.goto()` rejects any 3xx navigation redirect (same-host or off-host) and blanks the page; because Camoucat avoids Playwright catch-all request interception to preserve browser fingerprint checks, only pass approved `hosts` URLs to `goto()`.
 - **No `cf_clearance` handoff**: Raw non-browser WebSocket and HTTP clients are refused (HTTP 403 or managed challenges) and signed page images also return 403 outside the browser. Keep the admitted Camoucat browser session as the active channel for WebSocket frame capture (`page.websocketFrames`, `page.waitForWebSocketFrame`), in-session protocol calls (`page.evaluate`), signed page downloads (`page.fetch`), and diagnostic PNGs (`page.screenshot`).
-- **Fail-closed challenge handling**: Non-interactive JS checks may auto-clear passively during landing readiness wait, but any interactive human check (`Verify you are human`, `Performing security verification`, `needs to review the security of your connection`, `Press & Hold`, `Unusual activity`, `Attention Required`, or `cf-turnstile`) immediately records a `SitePacer` challenge and pauses the site for operator review. Challenges are never clicked, solved, or retried through; never use CAPTCHA solvers or proxy rotation.
+- **Fail-closed challenge handling**: Non-interactive JS checks may auto-clear passively during landing readiness wait, but any interactive human check (`Verify you are human`, `Performing security verification`, `needs to review the security of your connection`, `Press & Hold`, `Unusual activity`, `Attention Required`, or `.cf-turnstile`) immediately records a `SitePacer` challenge and pauses the site for operator review. Challenges are never clicked, solved, or retried through; never use CAPTCHA solvers or proxy rotation.
 
 ## Status heartbeats
 

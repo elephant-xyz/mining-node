@@ -19,14 +19,8 @@ export type GotoOptions = {
 export type EvaluateOptions = {
   mainWorld?: boolean;
 };
-export type WebSocketQueryOptions = {
+export type WebSocketOptions = {
   since?: number;
-  direction?: "sent" | "received";
-  clear?: boolean;
-};
-export type WaitForWebSocketFrameOptions = {
-  since?: number;
-  direction?: "sent" | "received";
   timeoutMs?: number;
 };
 const redirects = new Set([301, 302, 303, 307, 308]);
@@ -41,14 +35,16 @@ export type PageTools = {
     arg?: unknown,
     options?: EvaluateOptions,
   ): Promise<T>;
-  websocketFrames?(
-    options?: WebSocketQueryOptions,
-  ): Promise<{ urls: string[]; frames: WebSocketFrame[] }>;
+  websocketFrames?(options?: Pick<WebSocketOptions, "since">): Promise<{
+    urls: string[];
+    frames: WebSocketFrame[];
+    lastSeq: number;
+  }>;
   waitForWebSocketFrame?(
     predicate: (frame: WebSocketFrame) => boolean,
-    options?: WaitForWebSocketFrameOptions,
+    options?: WebSocketOptions,
   ): Promise<WebSocketFrame>;
-  screenshot?(options?: { fullPage?: boolean }): Promise<Buffer>;
+  screenshot?(): Promise<Buffer>;
 };
 
 export type BrowserSession = {
