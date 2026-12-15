@@ -11,7 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { countyParcelForm, findParcels, parcelKey } from "../src/atlas.ts";
+import {
+  countyParcelForm,
+  findParcels,
+  findParcelsByLegal,
+  legalLotBlock,
+  parcelKey,
+} from "../src/atlas.ts";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
 import {
   buildMortgageGroup,
@@ -303,8 +309,11 @@ test("build one property directory per linked parcel, with every edge and the pi
   assert.equal(result.properties, 1);
   assert.equal(result.loans, 2);
   assert.deepEqual(result.held.map((h) => [h.instrument, h.reason]).sort(), [
-    ["D3", "parcel 999-99-999 not one published parcel of the county group"],
-    ["D4", "no parcel number on the document"],
+    [
+      "D3",
+      "parcel 999-99-999 not one published parcel of the county group, and no single lot/block match",
+    ],
+    ["D4", "no parcel number on the document, and no single lot/block match"],
   ]);
   assert.deepEqual(pins, [
     "D1-page-0001.png",
@@ -463,4 +472,70 @@ test("refuse a county whose Atlas archive predates the current Seed schema", asy
     }),
     /republish the county group/,
   );
+});
+
+test("link by lot, block and subdivision when the printed number does not match", async () => {
+  assert.deepEqual(
+    legalLotBlock(
+      "Lot 9, Block F, of SAMPLE POINTE PHASE 9, an addition to Sample County, Texas",
+    ),
+    { lot: "9", block: "F", name: "SAMPLE POINTE PH 9" },
+  );
+  assert.deepEqual(
+    legalLotBlock(
+      "BEING LOT 6, IN BLOCK 17/5244 OF SAMPLE TERRACE ADDITION, AN ADDITION TO THE CITY",
+    ),
+    { lot: "6", block: "17/5244", name: "SAMPLE TERRACE" },
+  );
+  assert.deepEqual(
+    legalLotBlock(
+      "LOT 36, BLOCK 4, SAMPLE GREEN, SEC 2, A SUBDIVISION IN SAMPLE COUNTY",
+    ),
+    { lot: "36", block: "4", name: "SAMPLE GREEN SEC 2" },
+  );
+  assert.equal(legalLotBlock("SEE EXHIBIT A"), null);
+  const property = [
+    ["11111111", "SAMPLE POINTE ADDITION - PH 9 Block F Lot 9"], // Tarrant layout
+    ["22222222", "SAMPLE POINTE - PH 11 Block F Lot 9"],
+    ["33333333", "SAMPLE AVE; BLK D/1846 LT 17"], // Dallas layout
+    ["44444444", "LT 36 BLK 4 SAMPLE GREEN SEC 2"], // Harris layout
+    ["55555555", "SAMPLE POINTE Block A Lot 10"],
+    ["66666666", "SAMPLE POINTE Block A Lot 10 PLAT D2230"], // same lot twice: ambiguous
+  ].map(([parcel_identifier, property_legal_description_text]) => ({
+    parcel_identifier,
+    property_legal_description_text,
+  }));
+  const rows = async (_g: unknown, name: string) =>
+    name === "property"
+      ? property
+      : property.map((p) => ({
+          parcel_identifier: p.parcel_identifier,
+          cid: "c" + p.parcel_identifier,
+          property_cid: "p" + p.parcel_identifier,
+        }));
+  const found = await findParcelsByLegal(
+    { cid: "x", schema: "s", tables: "t" },
+    new Map([
+      [
+        "D1",
+        "Lot 9, Block F, of SAMPLE POINTE PHASE 9, an addition to Sample County",
+      ],
+      [
+        "D2",
+        "Lot 17 in Block D/ 1846 of Sample Avenue Addition to the City of Dallas",
+      ],
+      [
+        "D3",
+        "LOT 36, BLOCK 4, SAMPLE GREEN, SEC 2, A SUBDIVISION IN HARRIS COUNTY",
+      ],
+      ["D4", "Lot 10, Block A, of SAMPLE POINTE situated in Sample County"],
+      ["D5", "Lot 9, Block F, of SAMPLE POINTE PHASE 10, an addition"],
+    ]),
+    { rows },
+  );
+  assert.equal(found.get("D1")?.parcel_identifier, "11111111");
+  assert.equal(found.get("D2")?.parcel_identifier, "33333333");
+  assert.equal(found.get("D3")?.parcel_identifier, "44444444");
+  assert.equal(found.get("D4"), undefined); // two parcels fit: held back
+  assert.equal(found.get("D5"), undefined); // no such phase: held back
 });

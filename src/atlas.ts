@@ -253,6 +253,140 @@ export async function findParcels(
   return found;
 }
 
+// Lot, block and subdivision from a legal description, normalised so the instrument's wording
+// ("Lot 9, Block F, of NORTHPOINTE PHASE 9, an addition to ...") and the appraisal roll's
+// ("NORTHPOINTE ADDITION - PH 9 Block F Lot 9") compare equal.
+export function subdivisionKey(name: string) {
+  return name
+    .toUpperCase()
+    .replace(/\bPHASE\b/g, "PH")
+    .replace(/\bSECTION\b/g, "SEC")
+    .replace(/\bAVENUE\b/g, "AVE")
+    .replace(/\bSTREET\b/g, "ST")
+    .replace(/\bNO\.?\s*(?=\d)/g, "")
+    .replace(
+      /\b(?:THE|ADDITION|ADDN|ADD|SUBDIVISION|SUBD|SUB|AN|TO|OF|REVISED|REPLAT)\b/g,
+      " ",
+    )
+    .replace(/[^A-Z0-9]+/g, " ")
+    .trim();
+}
+
+// A block number, with a Dallas-style city block after a slash ("D/1846", "17 / 5244").
+const BLOCK = String.raw`([A-Z0-9]+(?:\s*\/\s*[0-9]+)?)`;
+const blockKey = (b: string) => b.toUpperCase().replace(/\s+/g, "");
+// The subdivision name runs to the first comma, unless what follows the comma still names it
+// ("CYPRESS GREEN, SEC 2").
+const NAME_END = String.raw`(?=,(?!\s*(?:SEC|SECTION|PH|PHASE|UNIT)\b)|\s+an?\s+(?:addition|subdivision)|\s+according|\s+as\s+(?:shown|recorded)|\s+situated|\s+to\s+the\s+city|\s+in\s+the\s+city|\.|;|$)`;
+
+// From the instrument: "Lot 9, Block F, of NORTHPOINTE PHASE 9, an addition to ...",
+// "BEING LOT 6, IN BLOCK 17/5244 OF LAKELAND TERRACE ADDITION". Null when lot, block or
+// name is missing.
+export function legalLotBlock(text: string) {
+  const m = new RegExp(
+    String.raw`\bLot\s+([A-Z0-9]+)\s*,?\s*(?:in\s+|of\s+)?Block\s+` +
+      BLOCK +
+      String.raw`\s*[,;]?\s*(?:of\s+|in\s+)?(?:the\s+)?(.+?)` +
+      NAME_END,
+    "i",
+  ).exec(text);
+  if (!m) return null;
+  const name = subdivisionKey(m[3]);
+  return name.length >= 3
+    ? { lot: m[1].toUpperCase(), block: blockKey(m[2]), name }
+    : null;
+}
+
+// From the county roll as Atlas publishes it: "NORTHPOINTE Block F Lot 9" (Tarrant),
+// "LAKELAND TERRACE; BLK 17/5244 LOT 6" (Dallas), "LT 36 BLK 4 CYPRESS GREEN SEC 2" (Harris).
+function rollLotBlock(text: string) {
+  const nameFirst = new RegExp(
+    String.raw`^(.+?)[\s,;]+(?:Block|BLK)\s*` +
+      BLOCK +
+      String.raw`[\s,;]+(?:Lot|LT)\s*([A-Z0-9]+)\b`,
+    "i",
+  ).exec(text);
+  if (nameFirst)
+    return {
+      name: subdivisionKey(nameFirst[1]),
+      block: blockKey(nameFirst[2]),
+      lot: nameFirst[3].toUpperCase(),
+    };
+  const lotFirst = new RegExp(
+    String.raw`^(?:LT|LOT)S?\s*([A-Z0-9]+)\s+(?:BLK|BLOCK)\s*` +
+      BLOCK +
+      String.raw`\s+(.+)$`,
+    "i",
+  ).exec(
+    text
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+  if (lotFirst)
+    return {
+      name: subdivisionKey(lotFirst[3]),
+      block: blockKey(lotFirst[2]),
+      lot: lotFirst[1].toUpperCase(),
+    };
+  return null;
+}
+
+// Published parcels for instruments whose legal description names lot, block and
+// subdivision, keyed by the caller's key. A match needs the same subdivision (normalised),
+// block and lot, and exactly one published parcel; anything else is left out.
+export async function findParcelsByLegal(
+  group: GroupEntry,
+  legals: Map<string, string>, // caller's key -> the instrument's legal description
+  options: AtlasOptions = {},
+): Promise<Map<string, FoundParcel>> {
+  const found = new Map<string, FoundParcel>();
+  const wanted = new Map<string, string[]>(); // "name|block|lot" -> caller keys
+  for (const [key, text] of legals) {
+    const l = legalLotBlock(text);
+    if (l) {
+      const k = `${l.name}|${l.block}|${l.lot}`;
+      wanted.set(k, [...(wanted.get(k) ?? []), key]);
+    }
+  }
+  if (!wanted.size) return found;
+  const hits = new Map<string, Set<string>>(); // key -> parcel identifiers
+  for (const row of await tableRows(
+    group,
+    "property",
+    ["parcel_identifier", "property_legal_description_text"],
+    options,
+  )) {
+    const r = rollLotBlock(String(row.property_legal_description_text ?? ""));
+    if (!r) continue;
+    const k = `${r.name}|${r.block}|${r.lot}`;
+    if (wanted.has(k))
+      hits.set(
+        k,
+        (hits.get(k) ?? new Set()).add(String(row.parcel_identifier)),
+      );
+  }
+  const ids = new Map<string, string>(); // parcel identifier -> wanted key
+  for (const [k, set] of hits) if (set.size === 1) ids.set([...set][0], k);
+  if (!ids.size) return found;
+  for (const row of await tableRows(
+    group,
+    "parcel",
+    ["parcel_identifier", "cid", "property_cid"],
+    options,
+  )) {
+    const k = ids.get(String(row.parcel_identifier));
+    if (!k) continue;
+    for (const key of wanted.get(k)!)
+      found.set(key, {
+        parcel_identifier: String(row.parcel_identifier),
+        cid: String(row.cid),
+        property_cid: String(row.property_cid),
+      });
+  }
+  return found;
+}
+
 // The county's `parcel` record exactly as published. A packed archive keeps entities inside
 // the property's data-group root; a linked one stores the record as its own block.
 export async function publishedRecord(

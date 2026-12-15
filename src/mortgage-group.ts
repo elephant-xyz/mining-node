@@ -18,6 +18,7 @@ import { gzipSync } from "node:zlib";
 import {
   countyPage,
   findParcels,
+  findParcelsByLegal,
   parcelKey,
   publishedRecord,
   seedFiles,
@@ -254,14 +255,8 @@ export async function buildMortgageGroup(o: BuildOptions) {
       ).map(([k, v]) => [k, v.ipfsCid]),
     );
 
-  const withParcel = o.records.filter((r) => {
-    if (!r.parcel_id)
-      held.push({
-        instrument: r.instrumentNumber,
-        reason: "no parcel number on the document",
-      });
-    return !!r.parcel_id;
-  });
+  const withParcel = o.records.filter((r) => !!r.parcel_id);
+
   // The property's Seed keeps the schema the county archive used, so its CID is the county's.
   const seedSchema = await seedSchemaOf(group, o.atlas);
   // Lexicon #234 (2026-12-14) requires source evidence in every data group, Seed included. A
@@ -276,16 +271,34 @@ export async function buildMortgageGroup(o: BuildOptions) {
     withParcel.map((r) => r.parcel_id!),
     { ...o.atlas, state: o.state, county: o.county },
   );
+  // A printed number that matched no parcel, or no number at all: try the instrument's own
+  // legal description (lot, block, subdivision) against the county's published legals.
+  const unmatched = o.records.filter(
+    (r) =>
+      !(r.parcel_id && found.has(parcelKey(r.parcel_id))) &&
+      typeof r.legal_description === "string",
+  );
+  const byLegal = await findParcelsByLegal(
+    group,
+    new Map(
+      unmatched.map((r) => [r.instrumentNumber, r.legal_description as string]),
+    ),
+    o.atlas,
+  );
   const byParcel = new Map<
     string,
     { parcel: FoundParcel; records: ExtractionRecord[] }
   >();
-  for (const r of withParcel) {
-    const parcel = found.get(parcelKey(r.parcel_id!));
+  for (const r of o.records) {
+    const parcel =
+      (r.parcel_id ? found.get(parcelKey(r.parcel_id)) : undefined) ??
+      byLegal.get(r.instrumentNumber);
     if (!parcel) {
       held.push({
         instrument: r.instrumentNumber,
-        reason: `parcel ${r.parcel_id} not one published parcel of the county group`,
+        reason: r.parcel_id
+          ? `parcel ${r.parcel_id} not one published parcel of the county group, and no single lot/block match`
+          : "no parcel number on the document, and no single lot/block match",
       });
       continue;
     }

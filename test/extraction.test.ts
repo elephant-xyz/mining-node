@@ -901,3 +901,14 @@ test("end the property address at its ZIP code or its defined term", () => {
     null,
   );
 });
+
+test("read an LLC the OCR printed as ILC", () => {
+  assert.equal(
+    extract('(B) "Lender" is Example Mortgage, ILC. Lender is a').lender,
+    "Example Mortgage, LLC",
+  );
+  assert.equal(
+    extract('(B) "Lender" is EXAMPLE FUNDING ILC Lender is a').lender,
+    "EXAMPLE FUNDING, LLC",
+  );
+});

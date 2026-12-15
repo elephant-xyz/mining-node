@@ -324,7 +324,7 @@ function tidyLender(value: string): string | null {
     .replace(/^[ .,;:]+|[ .,;:]+$/g, "")
     .replace(/,\s*In$/, ", Inc") // OCR dropped the c of "Inc."
     .replace(
-      /,?\s+(?:L\.?\s?L\.?\s?C|I\.\s?I\.\s?C|L[IU1]C|LL[CO(]?)\.?$/i,
+      /,?\s+(?:L\.?\s?L\.?\s?C|I\.\s?I\.\s?C|L[IU1]C|I[LI1]C|LL[CO(]?)\.?$/i, // OCR reads L as I
       ", LLC",
     ); // LIC / LL / LL( misreads
   if (!v || /^an?\s+(?!&)|organized and existing/i.test(v)) return null; // "A & D MORTGAGE" is a name
