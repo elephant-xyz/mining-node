@@ -1,4 +1,3 @@
-import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
@@ -113,24 +112,15 @@ export function services(
           archiveOnly,
         }: { c: County; rows: Row[]; archiveOnly: boolean },
       ) => {
-        // A crash after publication can leave pages behind. List once per
-        // batch so a run of archive hits needs no per-document disk checks.
-        let pending: Set<string> | undefined;
         const has = async (row: Row) => {
           const hit = await archive.present(row, c.generation);
-          if (hit && c.browser?.engine === "camoucat") {
-            try {
-              pending ??= new Set(await readdir(pageRoot));
-              if (pending.size) {
-                const checkpoint = pageCheckpoint(pageRoot, row, c.generation);
-                if (pending.has(checkpoint.id)) await checkpoint.complete();
-              }
-            } catch (error) {
-              pending ??= new Set();
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-                console.warn("Could not remove completed pages", c.county);
-            }
-          }
+          // Publication can succeed just before the worker exits.
+          if (hit && c.browser?.engine === "camoucat")
+            await pageCheckpoint(pageRoot, row, c.generation)
+              .complete()
+              .catch(() =>
+                console.warn("Could not remove completed pages", c.county),
+              );
           return hit;
         };
         const plan = await ctx.run("inventory", () =>

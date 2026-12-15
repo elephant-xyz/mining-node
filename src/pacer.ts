@@ -7,20 +7,14 @@ type State = {
   day: number;
   count: number;
 };
-function utcDay(now: number) {
-  return Math.floor(now / 86400000);
-}
-function emptySite(day: number): State {
-  return { leases: {}, next: 0, day, count: 0 };
-}
 export function permit(
   s: State | undefined,
   p: County["pacing"],
   now: number,
   id: string,
 ): { state: State; id?: string; wait?: number; blocked?: boolean } {
-  const day = utcDay(now);
-  const state = s ?? emptySite(day);
+  const day = Math.floor(now / 86400000);
+  const state = s ?? { leases: {}, next: 0, day, count: 0 };
   if (state.challengedAt !== undefined) {
     if (p.clearChallenge <= state.challengedAt) return { state, blocked: true };
     delete state.challengedAt;
@@ -162,15 +156,13 @@ export function sitePacer(load: () => Promise<Config>) {
             async () => (await load()).counties[request.county] ?? null,
           );
           if (
-            !c?.enabled ||
-            c.site !== ctx.key ||
+            c?.site !== ctx.key ||
             request.clear !== c.pacing.clearChallenge ||
             request.clear < clear
           )
             return false;
-          state ??= emptySite(utcDay(await ctx.date.now()));
+          state ??= { leases: {}, next: 0, day: 0, count: 0 };
           state.challengedAt = request.clear;
-          ctx.set("clear", request.clear);
         }
         ctx.set("site", state);
         ctx.console.warn("Human review required for site", ctx.key);

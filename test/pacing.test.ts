@@ -117,7 +117,7 @@ test("a hold after clearance requires the current policy and preserves cooldown"
   assert.equal((await object.status(ctx))?.count, 1);
 });
 
-test("unknown, moved or disabled counties cannot put the site on hold", async () => {
+test("unknown or moved counties cannot put the site on hold", async () => {
   const { ctx, object, source } = pacerFixture();
   assert.equal(
     await object.challenge(ctx, { county: "unknown", clear: 0 }),
@@ -125,10 +125,21 @@ test("unknown, moved or disabled counties cannot put the site on hold", async ()
   );
   source.site = "other";
   assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), false);
-  source.site = "x";
-  source.enabled = false;
-  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), false);
   assert.equal(await object.status(ctx), null);
+});
+
+test("a late hold survives disabling and re-enabling the county after release", async () => {
+  const { ctx, object, source } = pacerFixture();
+  const { id } = await object.acquire(ctx, { county: "a" });
+  assert.ok(id);
+  await object.release(ctx, { id, status: 200 });
+  source.enabled = false;
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), true);
+  assert.equal((await object.status(ctx))?.challengedAt, 0);
+  source.enabled = true;
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
 });
 
 test("an outstanding lease cannot lower a newer county hold", async () => {

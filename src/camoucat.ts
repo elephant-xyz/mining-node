@@ -271,7 +271,7 @@ class Session:
             checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
             if settled:
                 break
-            ready = self._ws_frames if wait_frame else self._ws_urls
+            ready = any(f["direction"] == "received" for f in self._ws_frames) if wait_frame else self._ws_urls
             if not checking and (ready or (wait_frame and self._socket_status) or status >= 400):
                 break
             if time.monotonic() >= deadline:
@@ -287,7 +287,7 @@ class Session:
         return {
             "status": self._last_doc_status,
             "socketStatus": self._socket_status if wait_frame and status < 400 else None,
-            "socketTimeout": bool(wait_ws and status < 400 and not ready),
+            "socketTimeout": wait_ws if wait_ws and status < 400 and not ready else False,
             "socketAttempts": len(self._ws_urls),
             "headers": self._last_doc_headers,
             "body": base64.b64encode(raw).decode("ascii"),
@@ -701,7 +701,9 @@ export async function openCamoucat(
               raw.socketAttempts,
             );
           else await capture(phase, reply.status, "socket-timeout", reply);
-          throw new SilentSocketError("WebSocket readiness timed out");
+          const Timeout =
+            raw.socketTimeout === "frame" ? SilentSocketError : Error;
+          throw new Timeout("WebSocket readiness timed out");
         }
         if (reply.status >= 400)
           await capture(phase, reply.status, failureReason(reply), reply);

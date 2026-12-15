@@ -386,6 +386,7 @@ class _Page:
         self._ws = ws
         self._emit("websocket", ws)
         if parsed.query == "silent":
+            ws.emit("framesent", '{"type":"hello"}')
             self._emit("websocket", _WS(ws.url))
             return
         ws.emit("framereceived", json.dumps({"type": "session-ready", "authToken": "tok-local-123"}))
@@ -1023,10 +1024,12 @@ test("Camoucat records a page without a socket and a missing result separately f
     ["?silent", "frame-timeout"],
   ]) {
     const events: string[] = [];
+    const gate = { ...makeGate(events), blocked: false };
     await assert.rejects(
-      runner.fetch(source, { ...sampleRow, path }, makeGate(events)),
+      runner.fetch(source, { ...sampleRow, path }, gate),
       /timed out/i,
     );
+    assert.equal(gate.blocked, false);
     const report = JSON.parse(
       await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
     );
@@ -1036,7 +1039,7 @@ test("Camoucat records a page without a socket and a missing result separately f
   }
 });
 
-test("waiting for a frame parks a silent connection and stops page-driven reconnects", async (t) => {
+test("an outgoing hello without a server reply parks the connection and stops reconnects", async (t) => {
   const portal = await startMockPortal(t);
   const stub = await createStubCamoucatPython(t);
   const diagnosticsDir = join(stub.pidFile, "..", "silent");
