@@ -1,3 +1,4 @@
+import { countyFips } from "./fips.ts";
 import type { Config } from "./config.ts";
 
 // Heartbeats run on their own timer, outside Restate, so the API key never
@@ -131,7 +132,8 @@ export function heartbeats(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     ).catch(() => null);
     const results: { county: string; status: Status; http: number }[] = [];
-    for (const [name, c] of Object.entries(cfg.counties)) {
+    for (const [name, configured] of Object.entries(cfg.counties)) {
+      const c = { ...configured, fips: countyFips(name, configured) };
       if (c.owner !== cfg.nodeId || !c.fips) continue;
       if (!c.enabled && stopped.has(name)) continue;
       const [progress, counts] = c.enabled
