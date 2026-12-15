@@ -1024,19 +1024,11 @@ test("Camoucat restores the hold when another failure follows a profile retry", 
     { url: portal.url, pythonPath: stub.pythonPath },
   );
   const events: string[] = [];
-  const gate: Gate & { blocked: boolean } = {
-    ...makeGate(events),
-    blocked: false,
-    async challenge() {
-      events.push("challenge");
-      gate.blocked = true;
-    },
-  };
+  const gate = makeGate(events);
   await assert.rejects(
     runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
     /transport failed/,
   );
-  assert.equal(gate.blocked, true);
   assert.deepEqual(portal.hits, ["GET /"]);
   assert.deepEqual(events, ["acquire", "permit 0", "challenge"]);
 });
@@ -1059,26 +1051,107 @@ test("Camoucat restores the hold when pacing prevents the retry", async (t) => {
   );
   const events: string[] = [];
   let acquisitions = 0;
-  const gate: Gate & { blocked: boolean } = {
+  const gate: Gate = {
     ...makeGate(events),
-    blocked: false,
     async acquire() {
       events.push("acquire");
       if (++acquisitions === 2) throw new Error("Site paused");
       return "permit";
-    },
-    async challenge() {
-      events.push("challenge");
-      gate.blocked = true;
     },
   };
   await assert.rejects(
     runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
     /Site paused/,
   );
-  assert.equal(gate.blocked, true);
   assert.deepEqual(portal.hits, ["GET /"]);
   assert.deepEqual(events, ["acquire", "permit 0", "acquire", "challenge"]);
+});
+
+test("Camoucat holds when a retry transport failure is swallowed", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 1 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("swallowed-retry-failure", async (page) => {
+        if (tools.session.rejected) {
+          await page.goto(params.url + "hang", { timeoutMs: 200 }).catch(() => {});
+          return { rows: [], truncated: false, portalTotal: null };
+        }
+        try {
+          await page.goto(params.url);
+        } catch (error) {
+          tools.session.rejected = true;
+          throw error;
+        }
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    ),
+    /operator review/,
+  );
+  assert.deepEqual(portal.hits, ["GET /", "GET /hang"]);
+  assert.deepEqual(events, [
+    "acquire",
+    "permit 0",
+    "acquire",
+    "permit 0",
+    "challenge",
+  ]);
+});
+
+test("Camoucat does not clear a rejection with a late reply from the old profile", async (t) => {
+  const portal = await startMockPortal(t, { forbidden: 1 });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      return tools.browser.step("late-old-profile-reply", async (page) => {
+        const results = await Promise.allSettled([
+          page.goto(params.url + "first"),
+          page.goto(params.url + "second"),
+        ]);
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
+        return { rows: [], truncated: false, portalTotal: null };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const events: string[] = [];
+  let acquisitions = 0;
+  const gate: Gate = {
+    ...makeGate(events),
+    async acquire() {
+      events.push("acquire");
+      if (++acquisitions > 2) throw new Error("Site paused");
+      return "permit";
+    },
+  };
+  await assert.rejects(
+    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
+    /Site paused/,
+  );
+  assert.deepEqual(portal.hits, ["GET /first", "GET /second"]);
+  assert.equal(events.filter((event) => event === "acquire").length, 4);
+  assert.deepEqual(
+    new Set(events.filter((event) => event.startsWith("permit "))),
+    new Set(["permit 0", "permit 200"]),
+  );
+  assert.equal(events.at(-1), "challenge");
 });
 
 test("Camoucat treats a parse failure after a successful retry reply as transient", async (t) => {
@@ -1107,12 +1180,11 @@ test("Camoucat treats a parse failure after a successful retry reply as transien
     { url: portal.url, pythonPath: stub.pythonPath },
   );
   const events: string[] = [];
-  const gate = { ...makeGate(events), blocked: false };
+  const gate = makeGate(events);
   await assert.rejects(
     runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
     /parse failed/,
   );
-  assert.equal(gate.blocked, false);
   assert.deepEqual(portal.hits, ["GET /", "GET /"]);
   assert.deepEqual(events, ["acquire", "permit 0", "acquire", "permit 200"]);
 });
@@ -1609,7 +1681,10 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
       navigate(events, row.path, row.wait),
       /challenge|operator review/i,
     );
-    assert.ok(Date.now() - t0 < 8000, "deadline should include goto time");
+    assert.ok(
+      Date.now() - t0 < 2000 * (row.retries + 1),
+      "deadline should include goto time",
+    );
     assert.deepEqual(events, finalChallengeEvents(403, row.retries));
   }
 });

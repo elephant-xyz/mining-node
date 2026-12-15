@@ -320,7 +320,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
                 gate,
                 async () => {
                   const reply = await send();
-                  unresolved = false;
+                  unresolved = rejected;
                   return reply;
                 },
                 camoucat
@@ -347,7 +347,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
                     });
                 },
           );
-          if (rejected) reject?.();
+          if (unresolved) throw new Error("Browser needs operator review");
           return result;
         } catch (error) {
           if (error instanceof SilentSocketError) gate.blocked = true;
