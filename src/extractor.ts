@@ -103,6 +103,8 @@ export function extractor(
                       pages: ex.pages,
                       engines: ex.engines,
                       outputPrefix: ex.outputPrefix,
+                      // The OCR text is the loan's source_document when it is published.
+                      keepText: true,
                     },
                   );
                 } catch (e) {

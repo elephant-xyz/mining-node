@@ -1,0 +1,382 @@
+// Mortgage group transform and IPFS pinning, with invented values and fake services only.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { parcelKey } from "../src/atlas.ts";
+import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
+import {
+  buildMortgageGroup,
+  personName,
+  sourceRequest,
+} from "../src/mortgage-group.ts";
+
+test("split a source URL the way the lexicon wants it", () => {
+  assert.deepEqual(
+    sourceRequest(
+      "https://recorder.example.gov/recdocdata/docs.aspx?rec=20250328201&suf=&pg=1",
+    ),
+    {
+      method: "GET",
+      url: "https://recorder.example.gov/recdocdata/docs.aspx",
+      multiValueQueryString: { rec: ["20250328201"], suf: [""], pg: ["1"] },
+    },
+  );
+  assert.deepEqual(sourceRequest("https://rod.example.gov/web/"), {
+    method: "GET",
+    url: "https://rod.example.gov/web",
+  });
+  // Path characters the pattern does not allow are percent-encoded.
+  assert.equal(
+    sourceRequest("https://clerk.example.gov/api/Watermark/A+b=").url,
+    "https://clerk.example.gov/api/Watermark/A%2Bb%3D",
+  );
+});
+
+test("split a borrower's printed name, or leave it out", () => {
+  assert.deepEqual(personName("JOHN R SAMPLE JR"), {
+    first_name: "John",
+    middle_name: "R",
+    last_name: "Sample",
+    suffix_name: "Jr.",
+  });
+  assert.deepEqual(personName("MARY-ANN O'SAMPLE"), {
+    first_name: "Mary-Ann",
+    middle_name: null,
+    last_name: "O'Sample",
+    suffix_name: null,
+  });
+  assert.equal(personName("SAMPLE"), null);
+  assert.equal(parcelKey("102-78-396"), parcelKey("10278396"));
+});
+
+test("pin a document and accept it only when the gateway serves the same bytes", async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const seen: string[] = [];
+  const fake = (serve: Uint8Array<ArrayBuffer>) =>
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push(String(url));
+      if (String(url).includes("/api/v0/add")) {
+        assert.match(
+          String((init!.headers as Record<string, string>).authorization),
+          /^Bearer /,
+        );
+        return new Response(
+          '{"Name":"x","Hash":"bafkreiexample","Size":"4"}\n',
+        );
+      }
+      return new Response(new Uint8Array(serve));
+    }) as typeof fetch;
+  const config = {
+    api: "https://rpc.example",
+    gateway: "https://gw.example",
+    token: "t",
+  };
+  const pinned = await ipfsPinner(config, { fetchImpl: fake(bytes) })(
+    bytes,
+    "D1.pdf",
+    "application/pdf",
+  );
+  assert.deepEqual(pinned, {
+    cid: "bafkreiexample",
+    ipfsUrl: "ipfs://bafkreiexample",
+    gatewayUrl: "https://gw.example/ipfs/bafkreiexample",
+    bytes: 4,
+    sha256: sha256Hex(bytes),
+  });
+  assert.equal(
+    seen[0],
+    "https://rpc.example/api/v0/add?cid-version=1&pin=true",
+  );
+  await assert.rejects(
+    ipfsPinner(config, {
+      fetchImpl: fake(new Uint8Array([9])),
+      readbackTries: 1,
+    })(bytes, "D1.pdf", "application/pdf"),
+    /did not match/,
+  );
+  assert.throws(() => pinConfigFromEnv({}), /FILEBASE_ACCESS_KEY/);
+  assert.equal(
+    pinConfigFromEnv({
+      FILEBASE_ACCESS_KEY: "a",
+      FILEBASE_SECRET_KEY: "b",
+      FILEBASE_BUCKET: "c",
+    }).token,
+    Buffer.from("a:b:c").toString("base64"),
+  );
+});
+
+// ---------- one county, end to end with fakes ----------
+
+const SEED = "bafkreiseedschema";
+const MORTGAGE = "bafkreimortgageschema";
+const blocks: Record<string, unknown> = {
+  baguqeeraseedroot: {
+    label: "Seed",
+    relationships: { property_has_address: { "/": "baguqeerarel" } },
+  },
+  baguqeerarel: {
+    from: { "/": "baguqeeraprop" },
+    to: { "/": "baguqeeraaddr" },
+  },
+  baguqeeraprop: { request_identifier: "P1" },
+  baguqeeraaddr: { unnormalized_address: "1 OAK ST" },
+  baguqeeracountyroot: {
+    label: "County",
+    entities: {
+      baguqeeraparcel: {
+        parcel_identifier: "10278396",
+        request_identifier: "10278396",
+      },
+    },
+    relationships: {},
+  },
+};
+
+function county(mortgageGroup = false) {
+  const dir = mkdtempSync(join(tmpdir(), "mortgage-group-"));
+  mkdirSync(join(dir, "atlas", "counties", "AZ"), { recursive: true });
+  writeFileSync(
+    join(dir, "atlas", "counties", "AZ", "sample.json"),
+    JSON.stringify({
+      county: "sample",
+      state: "AZ",
+      fips: "04013",
+      groups: {
+        county: {
+          cid: "x",
+          schema: "bafkreicountyschema",
+          tables: "baguqeeratables",
+        },
+        ...(mortgageGroup
+          ? { mortgage: { cid: "y", schema: "s", tables: "t" } }
+          : {}),
+      },
+    }),
+  );
+  const data = new Map<string, Buffer>();
+  const doc = (inst: string, parcel: string | null, names: string[]) => {
+    const base = `documents/AZ/sample/2026/${inst}/`;
+    data.set(
+      base + "index.json",
+      Buffer.from(
+        JSON.stringify({
+          requestIdentifier: "sample-or:" + inst,
+          instrumentNumber: inst,
+          sourceUrl: `https://recorder.example.gov/docs.aspx?rec=${inst}`,
+          contentType: "image/png",
+          files: [
+            { key: base + "page-0001.png" },
+            { key: base + "page-0002.png" },
+          ],
+        }),
+      ),
+    );
+    data.set(base + "page-0001.png", Buffer.from("png-1-" + inst));
+    data.set(base + "page-0002.png", Buffer.from("png-2-" + inst));
+    data.set(
+      `extracted/AZ/sample/2026/${inst}.txt`,
+      Buffer.from("OCR TEXT OF " + inst),
+    );
+    return {
+      instrumentNumber: inst,
+      requestIdentifier: "sample-or:" + inst,
+      recordDate: "2026-09-24",
+      state: "AZ",
+      county: "sample",
+      parcel_id: parcel,
+      borrower_names: names,
+      loan_amount: 82770,
+      note_amount: 82770,
+      note_date: "2026-09-18",
+      end_date: "2046-10-01",
+      term_months: 240,
+      mers_min: null,
+      lender_name: "EXAMPLE EQ, LLC",
+    };
+  };
+  const records = [
+    doc("D1", "102-78-396", ["JOHN R SAMPLE", "EXAMPLE HOLDINGS LLC"]),
+    doc("D2", "102-78-396", ["ANN SAMPLE"]), // a second loan on the same parcel
+    doc("D3", "999-99-999", ["JO SAMPLE"]), // not a published parcel
+    doc("D4", null, ["AL SAMPLE"]), // no parcel number on the document
+  ];
+  const store = {
+    async get(k: string) {
+      return data.get(k) ?? null;
+    },
+    async put() {},
+  };
+  const fetchImpl = (async (url: string | URL | Request) => {
+    const cid = /\/ipfs\/([^?]+)/.exec(String(url))?.[1] ?? "";
+    return cid in blocks
+      ? new Response(JSON.stringify(blocks[cid]))
+      : new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const rows = async (_g: unknown, name: string) =>
+    name === "parcel"
+      ? [
+          {
+            parcel_identifier: "10278396",
+            cid: "baguqeeraparcel",
+            property_cid: "baguqeeraseedroot",
+          },
+          {
+            parcel_identifier: "55500001",
+            cid: "baguqeeraother",
+            property_cid: "baguqeeraother",
+          },
+        ]
+      : [
+          {
+            property_cid: "baguqeeraseedroot",
+            bafkreicountyschema: "baguqeeracountyroot",
+          },
+        ];
+  return {
+    dir,
+    store,
+    records,
+    atlas: {
+      atlasDir: join(dir, "atlas"),
+      fetchImpl,
+      rows,
+      gateways: ["https://gw.example"],
+      schemas: { Seed: SEED, Mortgage: MORTGAGE },
+    },
+  };
+}
+
+test("build one property directory per linked parcel, with every edge and the pinned pages", async () => {
+  const { dir, store, records, atlas } = county();
+  const pins: string[] = [];
+  const pin = async (bytes: Uint8Array, fileName: string) => {
+    pins.push(fileName);
+    const cid =
+      "bafkrei" +
+      sha256Hex(bytes)
+        .slice(0, 20)
+        .replace(/[0189]/g, "a");
+    return {
+      cid,
+      ipfsUrl: "ipfs://" + cid,
+      gatewayUrl: "",
+      bytes: bytes.length,
+      sha256: sha256Hex(bytes),
+    };
+  };
+  const out = join(dir, "groups", "sample");
+  const result = await buildMortgageGroup({
+    store,
+    records: records as never,
+    state: "AZ",
+    county: "sample",
+    fips: "04013",
+    out,
+    pin,
+    atlas,
+  });
+  assert.equal(result.properties, 1);
+  assert.equal(result.loans, 2);
+  assert.deepEqual(result.held.map((h) => [h.instrument, h.reason]).sort(), [
+    ["D3", "parcel 999-99-999 not one published parcel of the county group"],
+    ["D4", "no parcel number on the document"],
+  ]);
+  assert.deepEqual(pins, [
+    "D1-page-0001.png",
+    "D1-page-0002.png",
+    "D2-page-0001.png",
+    "D2-page-0002.png",
+  ]);
+
+  const p = join(out, "10278396");
+  const read = (f: string) => JSON.parse(readFileSync(join(p, f), "utf8"));
+  // The Seed group, relinked to local files; the county's parcel record as published.
+  assert.deepEqual(read(SEED + ".json"), {
+    label: "Seed",
+    relationships: { property_has_address: { "/": "./baguqeerarel.json" } },
+  });
+  assert.deepEqual(read("baguqeerarel.json"), {
+    from: { "/": "./baguqeeraprop.json" },
+    to: { "/": "./baguqeeraaddr.json" },
+  });
+  assert.deepEqual(read("parcel.json"), {
+    parcel_identifier: "10278396",
+    request_identifier: "10278396",
+  });
+
+  const root = read(MORTGAGE + ".json");
+  assert.equal(root.label, "Mortgage");
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(root.relationships as Record<string, unknown[]>).map(
+        ([k, v]) => [k, v.length],
+      ),
+    ),
+    {
+      parcel_has_loan: 2,
+      loan_has_file: 4,
+      person_has_loan: 2,
+      company_has_loan: 1,
+      source_http_request_has_source_document: 2,
+    },
+  );
+  const loan = read("loan_1.json");
+  assert.equal(loan.loan_identifier, "04013:D1");
+  assert.equal(loan.request_identifier, "sample-or:D1");
+  assert.deepEqual(loan.source_http_request, {
+    method: "GET",
+    url: "https://recorder.example.gov/docs.aspx",
+    multiValueQueryString: { rec: ["D1"] },
+  });
+  const file = read("file_1_1.json");
+  assert.match(file.ipfs_url, /^ipfs:\/\/bafkrei/);
+  assert.equal(file.file_format, "png");
+  assert.equal(
+    file.original_url,
+    "https://recorder.example.gov/docs.aspx?rec=D1",
+  );
+  assert.deepEqual(read("person_1_1.json").first_name, "John");
+  assert.equal(read("company_1_2.json").name, "EXAMPLE HOLDINGS LLC");
+  const source = read("source_document_1.json");
+  assert.equal(
+    gunzipSync(Buffer.from(source.content, "base64")).toString(),
+    "OCR TEXT OF D1",
+  );
+  assert.deepEqual(read("parcel_has_loan_2_2.json"), {
+    from: { "/": "./parcel.json" },
+    to: { "/": "./loan_2.json" },
+  });
+  // Held-back list beside the group directory.
+  assert.equal(
+    JSON.parse(readFileSync(join(dir, "groups", "sample.held.json"), "utf8"))
+      .length,
+    2,
+  );
+  assert.ok(readdirSync(p).length > 10);
+});
+
+test("refuse to replace a county's published mortgage group unless told to", async () => {
+  const { dir, store, records, atlas } = county(true);
+  await assert.rejects(
+    buildMortgageGroup({
+      store,
+      records: records as never,
+      state: "AZ",
+      county: "sample",
+      fips: "04013",
+      out: join(dir, "groups", "sample"),
+      pin: null,
+      atlas,
+    }),
+    /already publishes a mortgage group/,
+  );
+});

@@ -226,6 +226,32 @@ curl -X POST 127.0.0.1:18080/ExtractionGate/duval-1/status
 - After a parser change, gate the county on a new sample (a new key), then replay every enabled county's saved sample with `bases` from its report and `baseline` set to its gate prefix. Any field that was filled before and now differs or is blank fails the gate.
 - Gate samples hold real documents' fields. Keep them in the archive, not in the repository.
 
+### Build the Mortgage group for Atlas
+
+```bash
+FILEBASE_ACCESS_KEY=... FILEBASE_SECRET_KEY=... FILEBASE_BUCKET=... \
+  node src/mortgage-group-cli.ts --state AZ --county maricopa --pin
+```
+
+This turns a county's extraction records into `data/groups/<county>/`, one directory per
+property in the shape Atlas publishes:
+
+- `parcel` (the county group's own published record) `parcel_has_loan` `loan`
+- `loan` `loan_has_file` `file`: every stored page pinned to IPFS (`ipfs_url`), read back
+  through the gateway and checked by sha256 before its CID is used; `original_url` is the
+  county's document URL
+- `person` / `company` `*_has_loan` `loan`: the borrowers as printed
+- `source_http_request` `source_http_request_has_source_document` `source_document`: the OCR
+  text the loan was read from, inline (gzip)
+- the property's published Seed group, so the property CID is the county's
+
+A loan is linked only when its printed parcel number matches exactly one parcel of the
+county's Atlas `county` group (letters and digits compared). Everything else goes to
+`data/groups/<county>.held.json` with its reason. Without `--pin` the files keep
+`ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage`
+group is refused unless `--allow-replace`, because a new archive replaces the old one.
+Then validate and publish the directory with the Oracle's `elephant-cli` sequence.
+
 ## Verification
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary, `CHROME_PATH` to a Chrome executable, and `CAMOUCAT_PYTHON` to a Python interpreter with `camoucat==0.5.12` installed to include all local integration suites. The tests use temporary storage, synthetic responses, local HTTP and WebSocket servers and mocked AWS and GitHub calls. No live county or production storage is required.
