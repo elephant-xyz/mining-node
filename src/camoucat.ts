@@ -19,7 +19,7 @@ type CamoucatConfig = Extract<
 >;
 
 export const INTERACTIVE_CHALLENGE =
-  /verify (?:that )?you are (?:a )?human|performing security verification|needs to review the security of your connection|press\s+(?:&\s*|and\s+)?hold|unusual activity|attention required|cf-turnstile/i;
+  /verify (?:that )?you are (?:a )?human|needs to review the security of your connection|press\s+(?:&\s*|and\s+)?hold|unusual activity|attention required|access (?:is )?denied|cf-turnstile/i;
 
 // Embedded Python sidecar so the backend ships inside src/*.ts (matching the
 // signed mining-node.zip updater allowlist) with zero network ports opened.
@@ -44,7 +44,7 @@ _rpc_out = os.fdopen(_rpc_fd, "w", buffering=1, encoding="utf-8")
 
 INTERACTIVE_CHALLENGE = re.compile(${JSON.stringify(INTERACTIVE_CHALLENGE.source)}, re.IGNORECASE)
 NON_INTERACTIVE_CHALLENGE = re.compile(
-    r"just a moment|checking your browser|cf-chl-|challenges\\.cloudflare\\.com",
+    r"just a moment|checking your browser|performing security verification|cf-chl-|challenges\\.cloudflare\\.com",
     re.IGNORECASE,
 )
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -155,7 +155,7 @@ class Session:
         self.page.on("response", on_response)
         return {}
 
-    def _read_page_state(self) -> tuple[str, str, bool]:
+    def _challenge(self) -> str | None:
         try:
             state = self.page.evaluate(
                 "() => ({ text: document.body ? document.body.innerText : '', "
@@ -164,13 +164,14 @@ class Session:
             )
             text, title, turnstile = state["text"], state["title"], state["turnstile"]
         except Exception:
-            text, title, turnstile = "", "", False
-        challenged = bool(
-            turnstile
-            or INTERACTIVE_CHALLENGE.search(text)
-            or INTERACTIVE_CHALLENGE.search(title)
-        )
-        return text, title, challenged
+            # The document can be replaced while the browser reads its title.
+            return "checking"
+        sample = f"{title}\\n{text}"
+        if turnstile or INTERACTIVE_CHALLENGE.search(sample):
+            return "blocked"
+        if NON_INTERACTIVE_CHALLENGE.search(sample):
+            return "checking"
+        return None
 
     def _blocked(self) -> dict:
         return {"status": 403, "headers": {}, "body": ""}
@@ -210,20 +211,16 @@ class Session:
         while True:
             if self._redirect_status is not None:
                 return self._redirected()
-            text, title, challenged = self._read_page_state()
-            if challenged:
+            challenge = self._challenge()
+            if challenge == "blocked":
                 return self._blocked()
-            if not wait_ws or self._ws_urls:
+            status = self._last_doc_status
+            if not wait_ws or (status >= 400 and status != 403):
                 break
-            checking = (
-                self._last_doc_status == 403
-                or self._last_doc_headers.get("cf-mitigated") == "challenge"
-                or NON_INTERACTIVE_CHALLENGE.search(f"{title}\\n{text}")
-            )
-            if self._last_doc_status >= 400 and not checking:
+            if not challenge and (self._ws_urls or status == 403):
                 break
             if time.monotonic() >= deadline:
-                if checking:
+                if challenge or self._last_doc_headers.get("cf-mitigated") == "challenge":
                     return self._blocked()
                 raise TimeoutError("WebSocket readiness timed out")
             self.page.wait_for_timeout(250)
@@ -264,7 +261,7 @@ class Session:
         )
 
     def evaluate(self, params: dict) -> dict:
-        if self._read_page_state()[2]:
+        if self._challenge():
             return {"challenge": True}
         expr = str(params["expression"])
         if params["mainWorld"] and not expr.startswith("mw:"):
@@ -284,7 +281,7 @@ class Session:
             "urls": list(self._ws_urls),
             "frames": matched,
             "lastSeq": self._next_seq,
-            "challenge": self._read_page_state()[2],
+            "challenge": self._challenge(),
         }
 
     def screenshot(self, _params: dict) -> dict:
@@ -576,6 +573,7 @@ export async function openCamoucat(
           },
           async websocketFrames(query?: Pick<WebSocketOptions, "since">) {
             const res = await rpc("ws_frames", { since: query?.since }, 30000);
+            if (res.challenge) await pauseChallenge();
             return {
               urls: (res.urls as string[]) ?? [],
               frames: (res.frames as WebSocketFrame[]) ?? [],
@@ -595,11 +593,11 @@ export async function openCamoucat(
                 { since: cursor, waitMs },
                 30000,
               );
+              if (res.challenge) await pauseChallenge();
               for (const frame of (res.frames as WebSocketFrame[]) ?? []) {
                 cursor = frame.seq;
                 if (predicate(frame)) return frame;
               }
-              if (res.challenge) await pauseChallenge();
               if (Date.now() >= deadline)
                 throw new Error("Timed out waiting for WebSocket frame");
             }

@@ -183,7 +183,7 @@ async function startMockPortal(
         "cf-mitigated": "challenge",
       });
       return res.end(
-        `<!doctype html><html><head><title>Just a moment...</title></head><body>Checking your browser...<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),80);</script></body></html>`,
+        `<!doctype html><html><head><title>Just a moment...</title></head><body>Performing security verification<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
       );
     }
 
@@ -779,7 +779,12 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
   const stub = await createStubCamoucatPython(t);
   const cases: MockPortalOptions[] = [
     { challengeText: "Verify you are human" },
+    { challengeText: "Access denied" },
     { challengeText: "Performing security verification" },
+    {
+      challengeHtml:
+        '<html><body>Performing security verification<script>new WebSocket("ws://" + location.host + "/ws")</script></body></html>',
+    },
     {
       challengeText:
         "example.com needs to review the security of your connection",
@@ -803,7 +808,7 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
       export function open() {}
       export async function fetch({ tools, params }) {
         return tools.browser.step("landing", async (page) => {
-          await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+          await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 500 });
           await page.fetch(params.url + "files/page-1.png?sig=sig1");
           return { sourceUrl: params.url };
         });
@@ -928,35 +933,40 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     /timed out|timeout|navigation/i,
   );
 
-  // 4. Mid-session title-only challenge ("Attention Required!" over generic body) MUST pause the site.
+  // 4. A mid-session check takes precedence over a buffered frame.
   const midChallenge = await makePackage(
     t,
     `
     export function open() {}
-    export async function fetch({ tools, params }) {
+    export async function fetch({ tools, params, row }) {
       return tools.browser.step("mid-challenge", async (page) => {
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
         await page.evaluate("STUB_SET_STATE", {
-          title: "Attention Required!",
-          text: "Sorry, you have been blocked",
+          title: row.title, text: "",
         });
-        await page.waitForWebSocketFrame(() => false, { timeoutMs: 5000 });
+        if (row.snapshot) await page.websocketFrames();
+        else await page.waitForWebSocketFrame(() => true, { timeoutMs: 500 });
         return { sourceUrl: params.url };
       });
     }
     `,
     { url: portal.url, pythonPath: stub.pythonPath },
   );
-  const midEvents: string[] = [];
-  await assert.rejects(
-    midChallenge.runner.fetch(
-      midChallenge.source,
-      sampleRow,
-      makeGate(midEvents),
-    ),
-    /challenge|operator review/i,
-  );
-  assert.ok(midEvents.includes("challenge"));
+  for (const [title, snapshot] of [
+    ["Attention Required!", true],
+    ["Performing security verification", false],
+  ]) {
+    const midEvents: string[] = [];
+    await assert.rejects(
+      midChallenge.runner.fetch(
+        midChallenge.source,
+        { ...sampleRow, title, snapshot },
+        makeGate(midEvents),
+      ),
+      /challenge|operator review/i,
+    );
+    assert.ok(midEvents.includes("challenge"));
+  }
 
   // 5. waitForWebSocket preserves 429 (cooldown) and 402 (restricted access) instead of timing out with status 0.
   const statusPkg = await makePackage(
