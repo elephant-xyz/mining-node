@@ -183,14 +183,42 @@ for url in files {
   }
 }
 
-var liveOK = engines.contains("livetext")
-var result: [[String: Any]] = []
-for image in images {
-  var page: [String: Any] = [:]
-  if engines.contains("vision") { page["vision"] = vision(image) }
-  if liveOK {
-    if let boxes = livetext(image) { page["livetext"] = boxes } else { liveOK = false }
+// Vision runs on background threads, every page at once, while LiveText (which needs the main
+// run loop) reads the pages in turn on the main thread: a document costs about the slower
+// engine, not the sum. The output is the same as reading each page with both in turn: a page's
+// LiveText is present up to the first page where LiveText fails, then livetext:false.
+final class Slots<T> {
+  private var items: [T?]
+  private let lock = NSLock()
+  init(_ count: Int) { items = Array(repeating: nil, count: count) }
+  subscript(i: Int) -> T? {
+    get { lock.lock(); defer { lock.unlock() }; return items[i] }
+    set { lock.lock(); items[i] = newValue; lock.unlock() }
   }
+}
+let visionPages = Slots<[Box]>(images.count)
+let visionDone = DispatchGroup()
+if engines.contains("vision") {
+  for (i, image) in images.enumerated() {
+    DispatchQueue.global(qos: .userInitiated).async(group: visionDone) {
+      visionPages[i] = vision(image)
+    }
+  }
+}
+var liveOK = engines.contains("livetext")
+var livePages: [[Box]?] = Array(repeating: nil, count: images.count)
+if liveOK {
+  for (i, image) in images.enumerated() {
+    guard let boxes = livetext(image) else { liveOK = false; break }
+    livePages[i] = boxes
+  }
+}
+visionDone.wait()
+var result: [[String: Any]] = []
+for i in images.indices {
+  var page: [String: Any] = [:]
+  if engines.contains("vision") { page["vision"] = visionPages[i] ?? [] }
+  if let boxes = livePages[i] { page["livetext"] = boxes }
   result.append(page)
 }
 let json = try JSONSerialization.data(withJSONObject: ["pages": result, "livetext": liveOK])
