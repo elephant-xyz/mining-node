@@ -169,18 +169,13 @@ test(
       assert.ok(res.ok, path);
       return res.json();
     };
-    // Disabling a county prevents new work. Drain the current turn too, so a
-    // restart's single poll can check ownership instead of seeing a busy county.
-    const drain = async () => {
-      await rpc("HarvestFleet/test/reconcile");
-      assert.equal(
-        (await rpc("HarvestFleet/test/status")).counties.demo,
-        "disabled",
-      );
-      const query =
-        "SELECT key FROM state WHERE service_name = 'HarvestFleet' AND key = 'busy:demo'";
-      await eventually(
+    // A ledger commit can precede the end of the county's turn. A one-shot
+    // reconcile while it is still busy would not dispatch the next turn.
+    const idle = () =>
+      eventually(
         async () => {
+          const query =
+            "SELECT key FROM state WHERE service_name = 'HarvestFleet' AND key = 'busy:demo'";
           const res = await fetch(admin + "/query", {
             method: "POST",
             headers: {
@@ -194,6 +189,14 @@ test(
         },
         (rows) => rows.length === 0,
       );
+    const drain = async () => {
+      await rpc("HarvestFleet/test/reconcile");
+      assert.equal(
+        (await rpc("HarvestFleet/test/status")).counties.demo,
+        "disabled",
+      );
+      await idle();
+      await app!.close();
     };
     const ledger = await eventually(
       () => rpc("DocumentLedger/demo/status"),
@@ -239,7 +242,6 @@ test(
     const assignment = await readFile(owner, "utf8");
     assert.equal(JSON.parse(assignment).nodeId, "test");
     await drain();
-    await app.close();
     await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
     const imported = join(root, "indexes/demo/legacy");
     await mkdir(imported, { recursive: true });
@@ -327,10 +329,15 @@ test(
     const pending = await rpc("DocumentLedger/demo/lookup", "demo-or:106");
     assert.equal(pending.reason, "missing");
     assert.ok(pending.due > Date.now() + 80000000);
+    const finished = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => s.cursor === "2026-10-30",
+    );
     assert.equal(
-      (await rpc("HarvestCounty/demo/status")).lastIndex,
+      finished.lastIndex,
       "indexes/demo/legacy/20261031-20261031.jsonl",
     );
+    await idle();
     // Once the queue and backfill are empty, one reconcile must repair both
     // overdue gaps, even when neither repaired index adds a document.
     const gaps = await rpc("HarvestCounty/demo/gaps");
@@ -345,7 +352,6 @@ test(
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));
     await drain();
-    await app.close();
     app = await start({
       config,
       admin,
