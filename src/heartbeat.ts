@@ -4,28 +4,37 @@ import type { Config } from "./config.ts";
 // Heartbeats run on their own timer, outside Restate, so the API key never
 // enters a journal and a failed heartbeat never affects mining.
 export type Status = "RUNNING" | "BLOCKED" | "STOPPED" | "COMPLETED";
-export type Heartbeat = {
-  ip_address: string;
-  data_group: "mortgage";
-  source: string;
-  county: string;
-  status: Status;
-  stages?: {
-    prepare: {
+type Stage =
+  | {
       status: Status;
       progress_type: "DATE";
       target_date: string;
       done_date?: string;
+    }
+  | {
+      status: Status;
+      progress_type: "COUNT";
+      done_count: number;
+      expected_count: number;
     };
-  };
+export type Heartbeat = {
+  ip_address: string;
+  data_group: "mortgage" | "county";
+  source: string;
+  county: string;
+  status: Status;
+  stages?: { prepare: Stage };
 };
 type County = Config["counties"][string];
 type Progress = {
   blockedUntil?: number;
   cursor?: string;
   recent?: unknown;
+  seedRows?: number;
+  seedDone?: boolean;
 } | null;
 type Counts = {
+  stored?: number;
   delayed: number;
   recent: number;
   history: number;
@@ -34,8 +43,9 @@ type Counts = {
 
 const midnight = (date: string) => date + "T00:00:00Z";
 
-// One heartbeat for one county. Discovery of the index (the backfill cursor
-// walking back to `through`) is reported as the `prepare` stage.
+// One heartbeat for one county. For mortgage, discovery of the index (the
+// backfill cursor walking back to `through`) is the `prepare` stage, by date.
+// For the county data group, prepare counts the seed's parcels stored.
 export function heartbeatFor(
   ipAddress: string,
   c: County,
@@ -48,8 +58,11 @@ export function heartbeatFor(
   const queued = counts
     ? counts.recent + counts.history + counts.recovery + counts.delayed
     : 0;
-  const backfillDone =
-    !c.backfill || (!!progress?.cursor && progress.cursor < c.backfill.through);
+  const county = c.dataGroup === "county";
+  const backfillDone = county
+    ? !!progress?.seedDone
+    : !c.backfill ||
+      (!!progress?.cursor && progress.cursor < c.backfill.through);
   let status: Status;
   if (!c.enabled) status = "STOPPED";
   else if (
@@ -63,13 +76,24 @@ export function heartbeatFor(
   else status = "RUNNING";
   const beat: Heartbeat = {
     ip_address: ipAddress,
-    data_group: "mortgage",
-    source: "https://" + c.hosts[0] + "/",
+    data_group: county ? "county" : "mortgage",
+    source: c.sourceUrl ?? "https://" + c.hosts[0] + "/",
     county: c.fips,
     status,
   };
-  if (c.backfill) {
-    const prepare: NonNullable<Heartbeat["stages"]>["prepare"] = {
+  if (county) {
+    // Unknown until the seed is split; then stored of the seed's parcels.
+    if (progress?.seedRows)
+      beat.stages = {
+        prepare: {
+          status: backfillDone && !queued ? "COMPLETED" : status,
+          progress_type: "COUNT",
+          done_count: Math.min(counts?.stored ?? 0, progress.seedRows),
+          expected_count: progress.seedRows,
+        },
+      };
+  } else if (c.backfill) {
+    const prepare: Extract<Stage, { progress_type: "DATE" }> = {
       status: backfillDone ? "COMPLETED" : status,
       progress_type: "DATE",
       target_date: midnight(c.backfill.through),

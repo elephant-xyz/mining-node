@@ -10,6 +10,13 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
+import {
+  inputZip,
+  isSeedRow,
+  readChunk,
+  splitSeed,
+  type SeedPlan,
+} from "./seed.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -23,7 +30,13 @@ type Progress = {
   lastIndex?: string;
   preferHistory?: boolean;
   unverified: number;
+  // County data group: parcels in the seed, chunks queued so far, all queued.
+  seedRows?: number;
+  seedChunks?: number;
+  seedQueued?: number;
+  seedDone?: boolean;
 };
+type SeedState = SeedPlan & { next: number };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
 export function services(
   initial: Config,
@@ -72,12 +85,14 @@ export function services(
       if (access.blocked) return "blocked";
       if (doc.kind !== "ok") return doc.kind;
       await verify(c);
+      // A county parcel is stored as the input.zip `elephant-cli transform` reads.
+      const parts = isSeedRow(row) ? [inputZip(row, doc.parts)] : doc.parts;
       await archive.save(
         row,
-        doc.parts,
+        parts,
         doc.sourceUrl,
         (Date.now() - t) / 1000,
-        doc.expectedParts,
+        isSeedRow(row) ? 1 : doc.expectedParts,
         c.generation,
       );
       await checkpoint?.complete();
@@ -220,7 +235,7 @@ export function services(
                 progress.blockedUntil = cooldown;
                 return true;
               }
-              year = rows[0].recordDate.slice(0, 4);
+              year = rows[0].recordDate.slice(0, 4) || "seed";
               await queue.finish({ lane, head, outcomes, retryMs: c.retryMs });
               if (outcomes.includes("blocked"))
                 progress.blockedUntil = (await ctx.date.now()) + c.retryMs;
@@ -326,7 +341,51 @@ export function services(
               ctx.set(pass, progress.cursor);
               return true;
             }
-            if (!(await recent())) {
+            // A county reads its parcels from the seed, chunk by chunk, into the
+            // history lane; failed parcels come back through recovery.
+            async function seed() {
+              if (await attempt("history")) return true;
+              const key = "seed:" + c.generation;
+              let state = await ctx.get<SeedState>(key);
+              if (!state) {
+                // A missing or malformed seed will not fix itself on retry: end
+                // the turn so the fleet tries again on a later reconcile.
+                const plan = await ctx.run("seed-split", () =>
+                  splitSeed(archive, c).catch((e: Error) => {
+                    throw new r.TerminalError("Seed: " + e.message);
+                  }),
+                );
+                state = { ...plan, next: 0 };
+              }
+              progress.seedRows = state.rows;
+              progress.seedChunks = state.chunks;
+              if (state.next >= state.chunks) {
+                progress.seedDone = true;
+                progress.seedQueued = state.chunks;
+                ctx.set(key, state);
+                return false;
+              }
+              const { prefix, next } = state;
+              const rows = await ctx.run("seed-chunk:" + next, () =>
+                readChunk(archive, prefix, next),
+              );
+              await queue.enqueue({ rows, lane: "history" });
+              state.next++;
+              progress.seedQueued = state.next;
+              ctx.set(key, state);
+              year = "seed";
+              return true;
+            }
+            if (c.dataGroup === "county") {
+              const order = progress.preferHistory
+                ? [seed, recovery]
+                : [recovery, seed];
+              if (!(await order[0]()) && !(await order[1]())) {
+                ctx.set("progress", progress);
+                return;
+              }
+              progress.preferHistory = !progress.preferHistory;
+            } else if (!(await recent())) {
               const order = progress.preferHistory
                 ? [history, recovery]
                 : [recovery, history];

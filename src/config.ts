@@ -44,6 +44,9 @@ const source = z
     login: login.optional(),
     generation: z.int().positive().default(1),
     enabled: z.boolean().default(false),
+    // What the county mines: mortgage documents found by date (the default),
+    // or county parcels read from a seed.
+    dataGroup: z.enum(["mortgage", "county"]).default("mortgage"),
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
     // Five-digit county FIPS code. Leave it out to look it up from `state` and
@@ -57,7 +60,19 @@ const source = z
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
     hosts: z.array(z.hostname()).min(1),
     params: z.record(z.string(), z.unknown()).default({}),
-    docTypes: z.array(z.string().min(1)).min(1),
+    // Mortgage only; a county seed lists its parcels itself.
+    docTypes: z.array(z.string().min(1)).default([]),
+    // The heartbeat's source URL. Leave it out to use https://<first host>/.
+    sourceUrl: z.url({ protocol: /^https?$/ }).optional(),
+    // County data group: the CLI seed.csv in the archive, queued in chunks.
+    seed: z
+      .strictObject({
+        key: z
+          .string()
+          .regex(/^seeds\/[a-z0-9-]+\/[A-Za-z0-9_-][A-Za-z0-9._-]*\.csv$/),
+        chunkRows: z.int().min(1).max(5000).default(500),
+      })
+      .optional(),
     // Read old configs without carrying obsolete network settings into sessions.
     exitIp: z.unknown().optional(),
     requiresDisclaimer: z.boolean().default(false),
@@ -199,11 +214,26 @@ export function readConfig(yaml: string): Config {
           name + " needs one session and a dedicated HTTPS login form",
         );
     }
+    if (c.dataGroup === "mortgage" && !c.docTypes.length)
+      throw Error(name + " needs docTypes");
+    if (
+      c.dataGroup === "county" &&
+      (c.backfill ||
+        c.recent ||
+        c.docTypes.length ||
+        (c.seed && !c.seed.key.startsWith("seeds/" + name + "/")))
+    )
+      throw Error(
+        name + " reads its parcels from a seed under seeds/" + name + "/",
+      );
+    if (c.dataGroup === "mortgage" && c.seed)
+      throw Error(name + " seed is for the county data group");
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
       throw Error(name + " requires disclaimer approval");
-    if (!c.backfill && !c.recent) throw Error(name + " missing schedule");
+    if (c.dataGroup === "county" ? !c.seed : !c.backfill && !c.recent)
+      throw Error(name + " missing schedule");
     if (
       c.backfill &&
       (c.backfill.startFrom < c.backfill.through ||

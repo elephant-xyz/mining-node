@@ -1,4 +1,5 @@
 import { inventory } from "./inventory.ts";
+import { checkInputZip } from "./seed.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
@@ -30,11 +31,27 @@ export type Row = {
   instrumentNumber: string;
   requestIdentifier: string;
   docType?: string | null;
+  // "county" for a seed parcel (src/seed.ts); mortgage documents leave it out.
+  dataGroup?: string;
   [key: string]: unknown;
 };
 export type Part = { name: string; bytes: Uint8Array };
 
 export function prefix(row: Row) {
+  if (row.dataGroup === "county") {
+    if (
+      ![
+        row.state,
+        row.county,
+        row.requestIdentifier,
+        row.instrumentNumber,
+      ].every((v) => typeof v === "string" && v.trim()) ||
+      /[/\\]/.test(row.state + row.county)
+    )
+      throw new Error("Invalid parcel identity");
+    const parcel = row.instrumentNumber.replace(/[^A-Za-z0-9._-]/g, "_");
+    return `property/${row.state}/${row.county}/${parcel}/`;
+  }
   if (
     ![row.state, row.county, row.requestIdentifier, row.instrumentNumber].every(
       (v) => typeof v === "string" && v.trim(),
@@ -100,8 +117,23 @@ function validPng(bytes: Buffer) {
   return false;
 }
 
-function checkBytes(bytes: Buffer, pdf: boolean) {
-  if (pdf) {
+// What a stored item is: one PDF, PNG pages, or a county parcel's input.zip.
+type Kind = "pdf" | "png" | "zip";
+const contentTypes = {
+  pdf: "application/pdf",
+  png: "image/png",
+  zip: "application/zip",
+} as const;
+const kindOf = (contentType: unknown): Kind =>
+  contentType === "application/pdf"
+    ? "pdf"
+    : contentType === "application/zip"
+      ? "zip"
+      : "png";
+
+function checkBytes(bytes: Buffer, kind: Kind) {
+  if (kind === "zip") checkInputZip(bytes);
+  else if (kind === "pdf") {
     if (
       !/^%PDF-\d\.\d/.test(bytes.toString("latin1", 0, 8)) ||
       !/%%EOF\s*$/.test(bytes.subarray(-1024).toString("latin1"))
@@ -111,8 +143,12 @@ function checkBytes(bytes: Buffer, pdf: boolean) {
   } else if (!validPng(bytes)) throw new Error("Invalid PNG");
 }
 
-function partName(pdf: boolean, i: number) {
-  return pdf ? "document.pdf" : `page-${String(i + 1).padStart(4, "0")}.png`;
+function partName(kind: Kind, i: number) {
+  return kind === "pdf"
+    ? "document.pdf"
+    : kind === "zip"
+      ? "input.zip"
+      : `page-${String(i + 1).padStart(4, "0")}.png`;
 }
 
 function digest(data: Uint8Array | string) {
@@ -120,10 +156,10 @@ function digest(data: Uint8Array | string) {
 }
 
 type Entry = { key: string; bytes: number; sha256: string };
-function summary(files: Entry[], pdf: boolean) {
+function summary(files: Entry[], kind: Kind) {
   return {
     objectKey: files[0].key,
-    contentType: pdf ? "application/pdf" : "image/png",
+    contentType: contentTypes[kind],
     bytes: files.reduce((sum, file) => sum + file.bytes, 0),
     pages: files.length > 1 ? files.length : undefined,
     files,
@@ -147,7 +183,8 @@ function parseManifest(raw: Buffer, row: Row) {
     if (manifest?.[field] !== value)
       throw new Error("Document identity conflict in manifest");
   }
-  const pdf = manifest.contentType === "application/pdf";
+  const kind = kindOf(manifest.contentType);
+  const pdf = kind === "pdf";
   // Older EC2 receipts describe the PDF at the top level.
   if (pdf && manifest.files === undefined) {
     const { objectKey: key, bytes, sha256 } = manifest;
@@ -158,10 +195,10 @@ function parseManifest(raw: Buffer, row: Row) {
   if (
     !Array.isArray(files) ||
     !files.length ||
-    (pdf && files.length !== 1) ||
+    (kind !== "png" && files.length !== 1) ||
     files.some(
       (file, i) =>
-        file?.key !== base + partName(pdf, i) ||
+        file?.key !== base + partName(kind, i) ||
         !Number.isSafeInteger(file.bytes) ||
         file.bytes <= 0 ||
         typeof file.sha256 !== "string" ||
@@ -175,7 +212,7 @@ function parseManifest(raw: Buffer, row: Row) {
     !/^https?:$/.test(URL.parse(manifest.sourceUrl)?.protocol ?? "")
   )
     throw invalid;
-  const expected = summary(files, pdf);
+  const expected = summary(files, kind);
   for (const [field, value] of Object.entries(expected)) {
     if (manifest[field] !== value) throw invalid;
   }
@@ -224,7 +261,9 @@ function s3(Bucket: string, region: string) {
                 ? "image/png"
                 : Key.endsWith(".json")
                   ? "application/json"
-                  : "application/octet-stream",
+                  : Key.endsWith(".zip")
+                    ? "application/zip"
+                    : "application/octet-stream",
           }),
         );
         return true;
@@ -356,7 +395,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
       if (!bytes) throw new Error(`Missing archived file ${file.key}`);
       if (bytes.length !== file.bytes || digest(bytes) !== file.sha256)
         throw new Error(`Corrupt archived file ${file.key}`);
-      checkBytes(bytes, manifest.contentType === "application/pdf");
+      checkBytes(bytes, kindOf(manifest.contentType));
     }
     if (expectedHash && manifest.sha256 !== expectedHash)
       throw new Error("Document content conflict");
@@ -378,14 +417,24 @@ export function createArchive(config: Config, directory = "data/inventory") {
       throw new Error("Invalid fetch duration");
     if (!parts.length || expectedParts !== parts.length)
       throw new Error("Missing parts or incorrect page count");
-    const pdf = parts.length === 1 && parts[0]?.name === "document.pdf";
+    const kind: Kind =
+      parts.length === 1 && parts[0]?.name === "document.pdf"
+        ? "pdf"
+        : parts.length === 1 && parts[0]?.name === "input.zip"
+          ? "zip"
+          : "png";
+    // A county parcel stores only its input.zip; a document never does.
+    if ((kind === "zip") !== (row.dataGroup === "county"))
+      throw new Error("Invalid document part or page order");
+    // A single file (a PDF or an input.zip) is recorded as it is written.
+    const single = kind !== "png";
     const buffers = Array.from(parts, (part, i) => {
-      if (part?.name !== partName(pdf, i))
+      if (part?.name !== partName(kind, i))
         throw new Error("Invalid document part or page order");
       if (!types.isUint8Array(part.bytes))
         throw new Error("Invalid document bytes");
       const buffer = Buffer.from(part.bytes);
-      checkBytes(buffer, pdf);
+      checkBytes(buffer, kind);
       return buffer;
     });
     const base = prefix(row);
@@ -398,7 +447,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
       ...identity(row),
       docType: row.docType ?? null,
       sourceUrl: safeUrl(sourceUrl),
-      ...summary(files, pdf),
+      ...summary(files, kind),
       fetchSeconds: Math.round(fetchSeconds * 10) / 10,
       storedAt: new Date().toISOString(),
     };
@@ -412,9 +461,11 @@ export function createArchive(config: Config, directory = "data/inventory") {
     for (const [i, file] of files.entries()) {
       // An S3 object can appear between the listing and the write.
       const write = () => store.write(file.key, buffers[i], false);
-      const written = pdf && entry ? await entry.record(write) : await write();
+      const written =
+        single && entry ? await entry.record(write) : await write();
       if (written) continue;
-      if (config.provider === "s3" && pdf) throw new Error("S3 PDF conflict");
+      if (config.provider === "s3" && single)
+        throw new Error("S3 single-file conflict");
       if ((await get(file.key))?.equals(buffers[i])) continue;
       if (await existing(row, true, receipt.sha256)) return;
       await put(file.key, buffers[i], true);
@@ -426,7 +477,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
         false,
       );
     const created =
-      !pdf && entry ? await entry.record(publish) : await publish();
+      !single && entry ? await entry.record(publish) : await publish();
     if (entry) {
       if (!created) throw new Error("S3 receipt conflict");
       return;
@@ -485,7 +536,7 @@ export function pageCheckpoint(root: string, row: Row, generation: number) {
       );
       if (cached && validPng(cached)) return cached;
       const data = await download();
-      checkBytes(data, false);
+      checkBytes(data, "png");
       await mkdir(dir, { mode: 0o700, recursive: true });
       const tmp = join(dir, randomUUID());
       await writeFile(tmp, data, { mode: 0o600, flag: "wx", flush: true });

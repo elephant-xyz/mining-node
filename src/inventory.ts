@@ -23,9 +23,10 @@ export function inventory(
     }
     const ids = new Set<string>();
     for await (const key of list(year)) {
-      const match = /^([A-Za-z0-9._-]+)\/(?:index\.json|document\.pdf)$/.exec(
-        key.slice(year.length),
-      );
+      const match =
+        /^([A-Za-z0-9._-]+)\/(?:index\.json|document\.pdf|input\.zip)$/.exec(
+          key.slice(year.length),
+        );
       if (match) ids.add(match[1]);
     }
     await mkdir(directory, { recursive: true, mode: 0o700 });

@@ -70,7 +70,12 @@ test("a finished backfill with an empty queue and no recent schedule reports COM
   );
   assert.equal(beat?.status, "COMPLETED");
   assert.equal(beat?.stages?.prepare.status, "COMPLETED");
-  assert.equal(beat?.stages?.prepare.done_date, "2026-01-01T00:00:00Z");
+  assert.deepEqual(beat?.stages?.prepare, {
+    status: "COMPLETED",
+    progress_type: "DATE",
+    target_date: "2026-01-01T00:00:00Z",
+    done_date: "2026-01-01T00:00:00Z",
+  });
 });
 
 test("a disabled county reports STOPPED and a county without FIPS sends nothing", () => {

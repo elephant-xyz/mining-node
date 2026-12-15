@@ -649,3 +649,133 @@ test(
     await idle();
   },
 );
+
+test(
+  "a county seed is queued in chunks and stored as input.zip files through real Restate",
+  { skip: !binary, timeout: 90000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "miner-seed-"));
+    const port = randomInt(22000, 45000);
+    const config = join(root, "config.yaml");
+    const ingress = "http://127.0.0.1:" + port;
+    const admin = "http://127.0.0.1:" + (port + 1);
+    const toml = (await readFile("deploy/restate.toml", "utf8"))
+      .replace("15122", String(port + 2))
+      .replace("18080", String(port))
+      .replace("19070", String(port + 1));
+    await writeFile(join(root, "server.toml"), toml);
+    const server = spawn(
+      binary!,
+      ["-c", "server.toml", "--no-logo", "--log-filter", "error"],
+      { cwd: root, stdio: "inherit" },
+    );
+    let app: Awaited<ReturnType<typeof start>> | undefined;
+    t.after(async () => {
+      await app?.close();
+      if (server.exitCode === null) {
+        const exit = once(server, "exit");
+        server.kill();
+        await exit;
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    await eventually(
+      () =>
+        fetch(admin + "/health")
+          .then((r) => r.ok)
+          .catch(() => false),
+      Boolean,
+    );
+    const handler = new AdmZip();
+    handler.addFile(
+      "handler.js",
+      Buffer.from(`
+ export async function open(){}
+ export async function fetch({row,tools}){
+   if(row.parcelId==="P2" && !tools.session.failed){tools.session.failed=true;return {kind:"transient",reason:"temporary"}}
+   const page="<html>"+row.parcelId+" "+row.request.multiValueQueryString.id[0]+"</html>"
+   await tools.store.saveDocument(row,[{name:"input.html",bytes:Buffer.from(page)}])
+   return {sourceUrl:row.request.url}
+ }`),
+    );
+    const bytes = handler.toBuffer();
+    const packagePath = join(root, "seedy.zip");
+    await writeFile(packagePath, bytes);
+    await mkdir(join(root, "seeds/seedy"), { recursive: true });
+    await writeFile(
+      join(root, "seeds/seedy/seed.csv"),
+      [
+        "parcel_id,address,method,url,multiValueQueryString,source_identifier,county",
+        ...["P1", "P2", "P3"].map(
+          (p) =>
+            `${p},"1 MAIN ST, TOWN, FL 33000",GET,https://example.invalid/parcel,"{'id': ['${p}']}",seedy:${p},Seedy`,
+        ),
+      ].join("\n"),
+    );
+    const cfg = {
+      nodeId: "test",
+      storage: { provider: "filesystem", root },
+      counties: {
+        seedy: {
+          owner: "test",
+          state: "FL",
+          enabled: true,
+          dataGroup: "county",
+          site: "seedy",
+          retryMs: 2000,
+          hosts: ["example.invalid"],
+          packagePath,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          seed: { key: "seeds/seedy/seed.csv", chunkRows: 2 },
+        },
+      },
+    };
+    await writeFile(config, JSON.stringify(cfg));
+    app = await start({
+      config,
+      admin,
+      ingress,
+      port: port + 3,
+      interval: 150,
+    });
+    const rpc = async (path: string, body?: unknown) => {
+      const res = await fetch(ingress + "/" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(res.ok, path);
+      return res.json();
+    };
+    const ledger = await eventually(
+      () => rpc("DocumentLedger/seedy/status"),
+      (s) => s.stored === 3,
+    );
+    assert.equal(ledger.review, 0);
+    const progress = await eventually(
+      () => rpc("HarvestCounty/seedy/status"),
+      (s) => s?.seedDone === true,
+    );
+    assert.equal(progress.seedRows, 3);
+    assert.equal(progress.seedChunks, 2);
+    for (const p of ["P1", "P2", "P3"]) {
+      const dir = join(root, "property/FL/seedy", p);
+      const receipt = JSON.parse(
+        await readFile(join(dir, "index.json"), "utf8"),
+      );
+      assert.equal(receipt.requestIdentifier, "seedy:" + p);
+      assert.equal(receipt.contentType, "application/zip");
+      const zip = new AdmZip(await readFile(join(dir, "input.zip")));
+      assert.equal(zip.readAsText("input.html"), `<html>${p} ${p}</html>`);
+      assert.equal(
+        JSON.parse(zip.readAsText("property_seed.json")).parcel_id,
+        p,
+      );
+    }
+    // The earlier mortgage layout is untouched.
+    assert.deepEqual(
+      await readFile(join(root, "documents"), "utf8").catch((e) => e.code),
+      "ENOENT",
+    );
+  },
+);
