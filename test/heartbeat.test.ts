@@ -1,0 +1,184 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
+import { readConfig, type Config } from "../src/config.ts";
+
+const county = {
+  enabled: true,
+  owner: "studio",
+  generation: 1,
+  state: "TX",
+  fips: "48113",
+  site: "dallas",
+  hosts: ["dallas.tx.publicsearch.us"],
+  docTypes: ["MTG"],
+  packagePath: "/tmp/dallas.zip",
+  sha256: "a".repeat(64),
+  backfill: { startFrom: "2026-12-01", through: "2026-01-01", pass: "initial" },
+} as unknown as Config["counties"][string];
+const counts = { delayed: 0, recent: 0, history: 3, recovery: 0 };
+const now = Date.parse("2026-12-15T00:00:00Z");
+
+test("a mining county reports RUNNING with the backfill cursor as prepare progress", () => {
+  assert.deepEqual(
+    heartbeatFor(
+      "203.0.113.7",
+      county,
+      "running",
+      { cursor: "2026-06-30" },
+      counts,
+      now,
+    ),
+    {
+      ip_address: "203.0.113.7",
+      data_group: "mortgage",
+      source: "https://dallas.tx.publicsearch.us/",
+      county: "48113",
+      status: "RUNNING",
+      stages: {
+        prepare: {
+          status: "RUNNING",
+          progress_type: "DATE",
+          target_date: "2026-01-01T00:00:00Z",
+          done_date: "2026-06-30T00:00:00Z",
+        },
+      },
+    },
+  );
+});
+
+test("challenges, cooldowns and holds report BLOCKED", () => {
+  for (const [state, progress] of [
+    ["challenge", {}],
+    ["cooldown", {}],
+    ["assigned", { blockedUntil: now + 60000 }],
+  ] as const)
+    assert.equal(
+      heartbeatFor("203.0.113.7", county, state, progress, counts, now)?.status,
+      "BLOCKED",
+    );
+});
+
+test("a finished backfill with an empty queue and no recent schedule reports COMPLETED", () => {
+  const beat = heartbeatFor(
+    "203.0.113.7",
+    county,
+    "running",
+    { cursor: "2025-12-31" },
+    { ...counts, history: 0 },
+    now,
+  );
+  assert.equal(beat?.status, "COMPLETED");
+  assert.equal(beat?.stages?.prepare.status, "COMPLETED");
+  assert.equal(beat?.stages?.prepare.done_date, "2026-01-01T00:00:00Z");
+});
+
+test("a disabled county reports STOPPED and a county without FIPS sends nothing", () => {
+  assert.equal(
+    heartbeatFor(
+      "203.0.113.7",
+      { ...county, enabled: false },
+      undefined,
+      null,
+      null,
+      now,
+    )?.status,
+    "STOPPED",
+  );
+  assert.equal(
+    heartbeatFor(
+      "203.0.113.7",
+      { ...county, fips: undefined },
+      "running",
+      null,
+      null,
+      now,
+    ),
+    null,
+  );
+});
+
+test("config accepts heartbeat settings and FIPS, and rejects bad values", () => {
+  const base = {
+    nodeId: "studio",
+    storage: { provider: "filesystem", root: "/tmp/test" },
+    counties: { dallas: { ...county, enabled: false } },
+  };
+  const cfg = readConfig(
+    JSON.stringify({
+      ...base,
+      heartbeat: { url: "https://x.example.org/hb", ipAddress: "203.0.113.7" },
+    }),
+  );
+  assert.equal(cfg.heartbeat?.intervalMs, 60000);
+  assert.throws(() =>
+    readConfig(
+      JSON.stringify({
+        ...base,
+        heartbeat: { url: "http://x.example.org/", ipAddress: "203.0.113.7" },
+      }),
+    ),
+  );
+  assert.throws(() =>
+    readConfig(
+      JSON.stringify({
+        ...base,
+        heartbeat: { url: "https://x.example.org/", ipAddress: "nope" },
+      }),
+    ),
+  );
+  assert.throws(() =>
+    readConfig(
+      JSON.stringify({
+        ...base,
+        counties: { dallas: { ...county, enabled: false, fips: "4811" } },
+      }),
+    ),
+  );
+});
+
+test("send with the key header, skip without a key, and stop after one STOPPED", async () => {
+  const cfg = {
+    nodeId: "studio",
+    heartbeat: {
+      url: "https://hb.example.org/invocations",
+      ipAddress: "203.0.113.7",
+      intervalMs: 60000,
+    },
+    counties: { dallas: county },
+  } as unknown as Config;
+  const sent: { url: string; headers: Record<string, string>; body: string }[] =
+    [];
+  const fake = (async (url: string, init: RequestInit) => {
+    if (url.startsWith("http://ingress")) {
+      const json = url.includes("/HarvestFleet/")
+        ? { counties: { dallas: "running" } }
+        : url.includes("/HarvestCounty/")
+          ? { cursor: "2026-06-30" }
+          : counts;
+      return new Response(JSON.stringify(json));
+    }
+    sent.push({
+      url,
+      headers: init.headers as Record<string, string>,
+      body: String(init.body),
+    });
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+  assert.deepEqual(
+    await heartbeats("http://ingress", async () => cfg, undefined, fake)(),
+    [],
+  );
+  const beat = heartbeats("http://ingress", async () => cfg, "k", fake);
+  assert.deepEqual(await beat(), [
+    { county: "dallas", status: "RUNNING", http: 200 },
+  ]);
+  assert.equal(sent[0].headers["x-api-key"], "k");
+  assert.equal(
+    JSON.parse(sent[0].body).input.source,
+    "https://dallas.tx.publicsearch.us/",
+  );
+  cfg.counties.dallas = { ...county, enabled: false };
+  assert.equal((await beat())[0].status, "STOPPED");
+  assert.deepEqual(await beat(), []);
+});
