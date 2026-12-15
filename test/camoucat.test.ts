@@ -482,6 +482,8 @@ class _Page:
             raise RuntimeError("Target page, context or browser has been closed")
         if "STUB_NAN" in body:
             return float("nan")
+        if "STUB_EXIT_EARLY" in body:
+            os._exit(0)
         if "STUB_HANG" in body:
             time.sleep(60)
             return True
@@ -756,14 +758,15 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
         if (!history.urls.length || history.frames.length < 3 || history.lastSeq < docFrame.seq)
           throw new Error("missing websocket history");
 
-        // Second goto blanks first and clears buffered frames while keeping sequence numbers monotonic.
+        // Second goto blanks first and clears buffered URLs/frames while keeping sequence numbers monotonic.
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 10000 });
         const after = await page.websocketFrames();
         if (
+          after.urls.length !== 1 ||
           after.frames.some((f) => f.seq <= docFrame.seq || f.payload.includes("stale-before-nav")) ||
           after.lastSeq <= history.lastSeq
         )
-          throw new Error("stale frames leaked across goto");
+          throw new Error("stale frames or URLs leaked across goto");
 
         await tools.store.saveDocument(row, parts);
         return { sourceUrl: params.url + "doc/330554124", expectedParts: parts.length };
@@ -1072,6 +1075,12 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
         if (row.crashPage) {
           await page.evaluate("STUB_CRASH_PAGE");
         }
+        if (row.exitEarly) {
+          const p = page.evaluate("STUB_EXIT_EARLY");
+          const until = Date.now() + 180;
+          while (Date.now() < until) {}
+          await p;
+        }
         if (row.hangRpc) {
           await page.evaluate("STUB_HANG");
         }
@@ -1154,10 +1163,34 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
   );
   const fourthPid = Number((await readFile(stub.pidFile, "utf8")).trim());
   assert.notEqual(fourthPid, thirdPid);
-  await runner.close();
-  assert.throws(() => process.kill(fourthPid, 0), { code: "ESRCH" });
 
-  // 4. Missing pythonPath fails cleanly without unhandled rejections.
+  // 4. Sidecar exiting while the event loop is blocked past the RPC timer
+  //    (macOS zombie EPERM window) rejects cleanly without an uncaught error.
+  const mockZombieTimer = t.mock.method(
+    globalThis,
+    "setTimeout",
+    (fn: () => void, ms?: number, ...rest: unknown[]) =>
+      realSetTimeout(fn, ms === 90000 ? 50 : ms, ...rest),
+  );
+  await assert.rejects(
+    runner.fetch(
+      source,
+      { ...sampleRow, exitEarly: true } as typeof sampleRow,
+      makeGate([]),
+    ),
+    /timed out|exited/i,
+  );
+  mockZombieTimer.mock.restore();
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const fifthPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(fifthPid, fourthPid);
+  await runner.close();
+  assert.throws(() => process.kill(fifthPid, 0), { code: "ESRCH" });
+
+  // 5. Missing pythonPath fails cleanly without unhandled rejections.
   await assert.rejects(
     runner.fetch(
       {

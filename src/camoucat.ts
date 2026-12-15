@@ -71,10 +71,7 @@ def _watch_parent() -> None:
     while True:
         time.sleep(1.0)
         if os.getppid() != _initial_ppid:
-            try:
-                os.kill(os.getpid(), signal.SIGTERM)
-            except OSError:
-                pass
+            os.kill(os.getpid(), signal.SIGTERM)
             return
 
 
@@ -84,7 +81,6 @@ threading.Thread(target=_watch_parent, daemon=True).start()
 class Session:
     def __init__(self) -> None:
         self.ctx = None
-        self.browser = None
         self.page = None
         self._ws_urls: list[str] = []
         self._ws_frames: list[dict] = []
@@ -98,27 +94,25 @@ class Session:
         from camoucat.sync_api import Camoucat
 
         kwargs: dict = {
-            "headless": params.get("headless", True),
+            "headless": params["headless"],
             "exclude_addons": [DefaultAddons.UBO],
-            "geoip": bool(params.get("geoip", True)),
+            "geoip": params["geoip"],
+            "os": params["os"],
             "main_world_eval": True,
             "telemetry": False,
         }
-        os_name = params.get("os")
-        if os_name:
-            kwargs["os"] = os_name
         profile_dir = params.get("profileDir")
         if profile_dir:
             kwargs["persistent_context"] = True
             kwargs["user_data_dir"] = profile_dir
 
         self.ctx = Camoucat(**kwargs)
-        self.browser = self.ctx.__enter__()
-        pages = getattr(self.browser, "pages", None)
-        self.page = pages[0] if pages else self.browser.new_page()
+        browser = self.ctx.__enter__()
+        pages = getattr(browser, "pages", None)
+        self.page = pages[0] if pages else browser.new_page()
 
         def on_websocket(ws) -> None:
-            ws_url = getattr(ws, "url", "")
+            ws_url = ws.url
             self._ws_urls.append(ws_url)
 
             def record(direction: str):
@@ -188,16 +182,16 @@ class Session:
 
     def goto(self, params: dict) -> dict:
         url = params["url"]
-        wait_ws = bool(params.get("waitForWebSocket", False))
-        timeout_ms = int(params.get("timeoutMs", 120000 if wait_ws else 60000))
+        wait_ws = params["waitForWebSocket"]
+        timeout_ms = params["timeoutMs"]
         # Close any prior page's WebSocket before clearing buffered frames so
         # stale frames or reconnects cannot satisfy the next navigation.
         self.blank({})
         self._last_doc_status = None
         self._last_doc_headers = {}
         self._redirect_status = None
+        self._ws_urls.clear()
         self._ws_frames.clear()
-        ws_urls_before = len(self._ws_urls)
         deadline = time.monotonic() + timeout_ms / 1000.0
 
         resp = None
@@ -218,7 +212,7 @@ class Session:
             text, title, challenged = self._read_page_state()
             if challenged:
                 return self._blocked()
-            if not wait_ws or len(self._ws_urls) > ws_urls_before:
+            if not wait_ws or self._ws_urls:
                 break
             checking = (
                 self._last_doc_status == 403
@@ -265,14 +259,14 @@ class Session:
                     body: btoa(text),
                 };
             }""",
-            {"target": params["url"], "timeoutMs": int(params.get("timeoutMs", 60000))},
+            {"target": params["url"], "timeoutMs": params["timeoutMs"]},
         )
 
     def evaluate(self, params: dict) -> dict:
         if self._read_page_state()[2]:
             return {"challenge": True}
         expr = str(params["expression"])
-        if params.get("mainWorld", True) and not expr.startswith("mw:"):
+        if params["mainWorld"] and not expr.startswith("mw:"):
             expr = "mw:" + expr
         return {
             "challenge": False,
@@ -281,7 +275,7 @@ class Session:
         }
 
     def ws_frames(self, params: dict) -> dict:
-        wait_ms = int(params.get("waitMs", 0))
+        wait_ms = params.get("waitMs", 0)
         if wait_ms > 0:
             self.page.wait_for_timeout(wait_ms)
         challenged = self._read_page_state()[2] if params.get("checkChallenge") else False
@@ -306,12 +300,8 @@ class Session:
 
     def close(self) -> None:
         if self.ctx is not None:
-            ctx = self.ctx
-            self.ctx = None
-            self.browser = None
-            self.page = None
             try:
-                ctx.__exit__(None, None, None)
+                self.ctx.__exit__(None, None, None)
             except Exception:
                 pass
 
@@ -347,18 +337,26 @@ if __name__ == "__main__":
 function killGroup(pid: number, signal: NodeJS.Signals) {
   try {
     process.kill(-pid, signal);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  } catch {
+    // Ignore ESRCH (exited) and macOS EPERM (unreaped zombie process group).
   }
 }
 
 type RpcResponse =
   | { id: number; ok: true; result: Record<string, unknown> }
-  | { id: number | null; ok: false; error: string };
+  | { id: number; ok: false; error: string };
+
+function toReply(res: Record<string, unknown>): Reply {
+  return {
+    status: Number(res.status),
+    headers: (res.headers as Record<string, string>) ?? {},
+    body: Buffer.from(String(res.body ?? ""), "base64"),
+  };
+}
 
 export async function openCamoucat(
   config: CamoucatConfig,
-  options?: { profileDir?: string; allowedHosts?: string[] },
+  options: { profileDir?: string; allowedHosts: string[] },
 ): Promise<BrowserSession> {
   const child = spawn(config.pythonPath, ["-u", "-c", SIDECAR_SCRIPT], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -403,8 +401,8 @@ export async function openCamoucat(
     } catch {
       return;
     }
-    if (parsed.id === null || !pending.has(parsed.id)) return;
-    const waiter = pending.get(parsed.id)!;
+    const waiter = pending.get(parsed.id);
+    if (!waiter) return;
     pending.delete(parsed.id);
     if (parsed.ok) waiter.resolve(parsed.result);
     else waiter.reject(new Error(parsed.error));
@@ -480,7 +478,7 @@ export async function openCamoucat(
         headless: config.headless,
         os: config.os ?? (process.platform === "darwin" ? "macos" : "linux"),
         geoip: config.geoip,
-        ...(options?.profileDir ? { profileDir: options.profileDir } : {}),
+        profileDir: options.profileDir,
       },
       120000,
     );
@@ -489,20 +487,14 @@ export async function openCamoucat(
     throw error;
   }
 
-  const allowedHosts = options?.allowedHosts;
   const checkLandedUrl = async (rawUrl: unknown) => {
-    if (
-      !allowedHosts?.length ||
-      typeof rawUrl !== "string" ||
-      !rawUrl ||
-      rawUrl === "about:blank"
-    )
+    if (typeof rawUrl !== "string" || !rawUrl || rawUrl === "about:blank")
       return;
     const landed = URL.parse(rawUrl);
     if (
       !landed ||
       !["http:", "https:"].includes(landed.protocol) ||
-      !allowedHosts.includes(landed.host)
+      !options.allowedHosts.includes(landed.host)
     ) {
       await rpc("blank", {}, 10000).catch(() => {});
       throw new Error("Browser redirect blocked");
@@ -543,11 +535,7 @@ export async function openCamoucat(
                 timeoutMs + 30000,
               );
               landedUrl = res.url;
-              return {
-                status: Number(res.status),
-                headers: (res.headers as Record<string, string>) ?? {},
-                body: Buffer.from(String(res.body ?? ""), "base64"),
-              };
+              return toReply(res);
             });
             if (redirects.has(reply.status))
               throw new Error("Browser redirect blocked");
@@ -556,18 +544,15 @@ export async function openCamoucat(
           },
           async fetch(url: string) {
             const target = new URL(url);
-            const reply = await call(target, async () => {
-              const res = await rpc(
-                "fetch",
-                { url: target.href, timeoutMs: 60000 },
-                90000,
-              );
-              return {
-                status: Number(res.status),
-                headers: (res.headers as Record<string, string>) ?? {},
-                body: Buffer.from(String(res.body ?? ""), "base64"),
-              };
-            });
+            const reply = await call(target, async () =>
+              toReply(
+                await rpc(
+                  "fetch",
+                  { url: target.href, timeoutMs: 60000 },
+                  90000,
+                ),
+              ),
+            );
             if (redirects.has(reply.status))
               throw new Error("Browser redirect blocked");
             return reply;
@@ -591,11 +576,7 @@ export async function openCamoucat(
             return res.value as R;
           },
           async websocketFrames(query?: Pick<WebSocketOptions, "since">) {
-            const res = await rpc(
-              "ws_frames",
-              query?.since !== undefined ? { since: query.since } : {},
-              30000,
-            );
+            const res = await rpc("ws_frames", { since: query?.since }, 30000);
             return {
               urls: (res.urls as string[]) ?? [],
               frames: (res.frames as WebSocketFrame[]) ?? [],
@@ -613,7 +594,7 @@ export async function openCamoucat(
               const res = await rpc(
                 "ws_frames",
                 {
-                  ...(cursor !== undefined ? { since: cursor } : {}),
+                  since: cursor,
                   checkChallenge: true,
                   waitMs: first ? 0 : 250,
                 },

@@ -104,7 +104,7 @@ python3.12 -m venv "$HOME/.local/share/elephant-miner/camoucat-venv"
 "$HOME/.local/share/elephant-miner/camoucat-venv/bin/python" -m camoucat fetch
 ```
 
-On macOS, `headless: true` runs headless. On Linux, set `headless: "virtual"` (requires Xvfb) or `headless: false` (headed).
+Camoucat 0.5.12 recommends `headless: true` on macOS and Linux (`headless: false` runs headed; `headless: "virtual"` is also accepted for Xvfb on Linux, though Camoucat 0.5.12 marks it deprecated).
 
 ### Configure a Camoucat county
 
@@ -125,7 +125,7 @@ counties:
     browser:
       engine: camoucat
       pythonPath: /absolute/path/to/camoucat-venv/bin/python3
-      headless: true # true | false | "virtual" (Linux Xvfb)
+      headless: true # true (recommended) | false | "virtual" (deprecated Xvfb)
       geoip: true
       # os: macos # optional: macos | linux | windows (defaults from host OS)
     pacing:
