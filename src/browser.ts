@@ -30,6 +30,8 @@ export type PageTools = {
   fetch(url: string): Promise<Reply>;
   searchForm?(url: string): Promise<Reply>;
   submitSearch?(body: string): Promise<Reply>;
+  /** Operator Chrome with a pinned browserSearchUrl: one paced form POST to that origin from the worker tab. Redirects are returned, never followed. */
+  post?(url: string, body: string): Promise<Reply>;
   evaluate?<T = unknown>(
     expression: string,
     arg?: unknown,
@@ -238,6 +240,17 @@ export async function openBrowser(
                     )
                       throw Error("Search requires a same-origin form");
                     return checked("fetch", search, body);
+                  },
+                  async post(url: string, body: string) {
+                    const origin = new URL(search).origin;
+                    if (
+                      typeof body !== "string" ||
+                      new URL(url).origin !== origin ||
+                      page.url() === "about:blank" ||
+                      new URL(page.url()).origin !== origin
+                    )
+                      throw Error("Post requires the worker tab's origin");
+                    return send("fetch", url, body);
                   },
                 }
               : {}),

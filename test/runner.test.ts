@@ -924,6 +924,80 @@ test(
 );
 
 test(
+  "operator post with a pinned search sends paced same-origin form POSTs and refuses other origins",
+  offlineChrome,
+  async (t) => {
+    headless(t);
+    const hits: string[] = [];
+    const url = await portal(t, (req, res) => {
+      hits.push(req.method + " " + req.url);
+      if (req.method === "GET") {
+        res.writeHead(200, { "set-cookie": "fixture=valid; HttpOnly" });
+        return res.end("grid");
+      }
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () =>
+        res.end(
+          JSON.stringify([
+            req.headers.cookie,
+            req.headers["x-requested-with"],
+            body,
+          ]),
+        ),
+      );
+    });
+    const { runner, source } = await browserFixture(
+      t,
+      url,
+      `
+    export function open(){}
+    export function list({tools,params}){
+      return tools.browser.step("grid",async page=>{
+        if(!page.post) throw Error("post unavailable");
+        await page.post(params.url+"early","a=0").then(()=>{throw Error("posted before goto")},()=>{});
+        await page.goto(params.url);
+        const first=await page.post(params.url+"grid","page=1");
+        const second=await page.post(params.url+"grid","page=2");
+        const foreign=await page.post(params.url.replace("127.0.0.1","localhost")+"grid","x=1")
+          .then(()=>"sent",e=>e.message);
+        return {rows:[],truncated:false,portalTotal:0,
+          gaps:[...JSON.parse(first.body),...JSON.parse(second.body),foreign]};
+      });
+    }
+  `,
+    );
+    await assert.rejects(runner.list(source, dates, gate), /post unavailable/);
+    const use = (clearChallenge: number, g: Gate) =>
+      runner.list(
+        {
+          ...source,
+          operatorBrowser: true,
+          browserSearchUrl: url.href + "search",
+          pacing: { clearChallenge },
+        },
+        dates,
+        g,
+      );
+    await assert.rejects(use(0, gate), /operator review/);
+    hits.length = 0;
+    const events: string[] = [];
+    const result = await use(1, pacing(events));
+    assert.deepEqual(result.gaps, [
+      "fixture=valid",
+      "XMLHttpRequest",
+      "page=1",
+      "fixture=valid",
+      "XMLHttpRequest",
+      "page=2",
+      "Post requires the worker tab's origin",
+    ]);
+    assert.deepEqual(hits, ["GET /", "POST /grid", "POST /grid"]);
+    assert.deepEqual(events, Array(3).fill(["acquire", "permit 200"]).flat());
+  },
+);
+
+test(
   "a managed Chrome session outlives the runner and package, but a replacement browser needs fresh clearance",
   offlineChrome,
   async (t) => {
