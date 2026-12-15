@@ -4,6 +4,7 @@ import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { Context, Service } from "@restatedev/restate-sdk";
 import {
   S3Client,
   PutObjectCommand,
@@ -11,6 +12,8 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { createArchive, pageCheckpoint } from "../src/archive.ts";
+import type { Config, County } from "../src/config.ts";
+import { services } from "../src/services.ts";
 
 async function collect(keys: AsyncIterable<string>) {
   const result = [];
@@ -422,6 +425,50 @@ test("restart reuses complete PNGs of a partial document and clears the checkpoi
   await retry.complete();
   await checkpoint().page(pages[0].name, "/images/page-a.png", fetchPage);
   assert.equal(calls, 2);
+});
+
+test("a worker retry skips the published document and clears only its generation's leftover pages", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "published-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cfg: Config = {
+    nodeId: "test",
+    storage: { provider: "filesystem", root },
+    counties: {},
+  };
+  const c = {
+    county: row.county,
+    generation: 1,
+    browser: { engine: "camoucat" },
+  } as County;
+  const png = pages[0];
+  const page = (generation: number, download: () => Promise<Buffer>) =>
+    pageCheckpoint(join(root, ".pages"), row, generation).page(
+      png.name,
+      "/images/1.png",
+      download,
+    );
+  await page(1, async () => png.bytes);
+  await page(2, async () => png.bytes);
+  // Simulate a crash after publication but before completing the checkpoint.
+  await createArchive(cfg.storage).save(row, [png], url, 1, 1, c.generation);
+  const app = services(cfg, "http://localhost", async () => cfg);
+  t.after(async () => {
+    await app.close();
+  });
+  const worker = app.definitions.find((d) => d.name === "DocumentWorker")!;
+  const { service } = worker as unknown as { service: Service<typeof worker> };
+  const ctx = {
+    run: async (_: string, fn: () => unknown) => fn(),
+  } as unknown as Context;
+  assert.deepEqual(
+    await service.fetch(ctx, { c, rows: [row], archiveOnly: true }),
+    ["skipped"],
+  );
+  const uncached = async () => {
+    throw Error("uncached");
+  };
+  await assert.rejects(page(1, uncached), /uncached/);
+  assert.deepEqual(await page(2, uncached), png.bytes);
 });
 
 test("partial pages are private and isolated by generation, row and remote image path", async (t) => {

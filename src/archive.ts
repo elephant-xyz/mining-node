@@ -472,8 +472,10 @@ export function createArchive(config: Config, directory = "data/inventory") {
 
 // Partial pages stay private to the assigned node. Only archive.save publishes them.
 export function pageCheckpoint(root: string, row: Row, generation: number) {
-  const dir = join(root, digest(JSON.stringify([generation, identity(row)])));
+  const id = digest(JSON.stringify([generation, identity(row)]));
+  const dir = join(root, id);
   return {
+    id,
     async page(name: string, path: string, download: () => Promise<Buffer>) {
       if (!/^page-\d{4,}\.png$/.test(name) || !/^\/[^?#]+$/.test(path))
         throw Error("Invalid page identity");
