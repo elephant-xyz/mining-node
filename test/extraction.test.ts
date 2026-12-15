@@ -860,3 +860,44 @@ test("never read boilerplate or a watermark as a name or an address", () => {
     "4805 Sample Rose Ct, Lutz Florida 33558",
   );
 });
+
+test("end the property address at its ZIP code or its defined term", () => {
+  const address = (t: string) => instrumentFacts(t).property_address;
+  assert.equal(
+    address(
+      'which currently has the address of 1 N 77TH DR, PHOENIX, AZ 85033-1153 (herein "Property\nAddress")',
+    ),
+    "1 N 77TH DR, PHOENIX, AZ 85033-1153",
+  );
+  assert.equal(
+    address(
+      "which currently has the address of 1 Sample Dr RIVERVIEW Florida 33579 _ Pg 2 of 7",
+    ),
+    "1 Sample Dr RIVERVIEW Florida 33579",
+  );
+  assert.equal(
+    address(
+      "which has the address of 2 Sample Way, Unit 4 This Property includes Borrower's unit",
+    ),
+    "2 Sample Way, Unit 4",
+  );
+  assert.equal(
+    address(
+      'which currently has the address of 22203 Sample Drive, Hockley [Street] [city] Texas 77447 ("Property Address")',
+    ),
+    "22203 Sample Drive, Hockley Texas 77447",
+  );
+  assert.equal(
+    address(
+      'Mortgage Electronic Registration Systems, Inc. ("MERS"), which has the address of P.O. Box 2026, Flint, MI 48501-2026. Property which currently has the address of 5 Oak Ln, Testville, TX 75001 ("Property Address")',
+    ),
+    "5 Oak Ln, Testville, TX 75001",
+  );
+  // The lender's own address is not the property's.
+  assert.equal(
+    address(
+      "as nominee for EXAMPLE EQ, LLC hereinafter called Grantee (and Grantee's successors and assigns) which has the address of 1 SUITE 700, PHILADELPHIA, PA 19104 as party of the second part",
+    ),
+    null,
+  );
+});

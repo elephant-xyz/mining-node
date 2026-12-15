@@ -647,12 +647,23 @@ export function riderTicked(flat: string, name: string): boolean | null {
   return mark === "absent" ? null : mark;
 }
 
+// An address ends at its ZIP code; without one, at the defined term or the next clause that
+// OCR ran into it ('(herein "Property', 'Address")', 'This Property includes').
+function trimAddress(v: string): string {
+  // The ZIP comes after the street and city: a 5-digit house number ("22203 Main") is not it.
+  const zip = /^(.*?[A-Za-z].*?\b\d{5}(?:-\d{4})?)(?!\d)/.exec(v);
+  if (zip) return zip[1];
+  return v.split(
+    /\s*\(\s*(?:herein\s*)?["“”']{0,2}\s*Property\b|["“”']{1,2}\s*Property Address|\bAddress["”']*\)|\bThis Property includes|\bTOGETHER\b/i,
+  )[0];
+}
+
 // Street and city labels printed under the blanks: "[Street]", "(City]", "[Zip Codel".
 function tidyPhrase(v: string, max: number): string | null {
   // Watermark pieces ("UNCERTIFIED COPY" read as "NCERT", "UNC") are not part of the text.
   const t = stripWatermark(v, 3)
     .replace(
-      /[[(|]\s*(?:Str\w*|City\w*|Zip\s*Cod\w*|State|County)\s*[\])|]?|\b(?:city|street)l\b/gi,
+      /[[(|]\s*(?:Str\w*|Ci[lt]\w*|Zip\s*Cod\w*|State|County)\s*[\])|]?|\b(?:city|street)l\b|\bIStre\w*/gi,
       " ",
     )
     .replace(/[[(]\s*(?:Type|Name) of Recording Jurisd\w*\s*[\])|]/gi, " ")
@@ -691,11 +702,29 @@ export function instrumentFacts(text: string) {
   // "which currently has the address of 1 Main St [Street] City [City], Texas 75001 [Zip Code]
   // ("Property Address")", "which has the address of ... (herein "Property Address")".
   let property_address: string | null = null;
-  const a =
-    /\bhas the address of\s+(.+?)(?:\(\s*(?:herein\s+)?["“]{0,2}Property Address|TO HAVE AND TO HOLD|TOGETHER WITH|Borrower covenants|$)/i.exec(
-      flat,
-    );
-  if (a) property_address = tidyPhrase(a[1].slice(0, 200), 200);
+  // A party's own mailing address ("MERS ... which has the address of P.O. Box 2026") is not
+  // the property's; nor is any P.O. Box.
+  for (const a of flat.matchAll(
+    /\bhas the address of\s+(.+?)(?=\(\s*(?:herein\s+)?["“]{0,2}Property Address|TO HAVE AND TO HOLD|TOGETHER WITH|Borrower covenants|\bhas the address of|$)/gi,
+  )) {
+    const before = flat
+      .slice(Math.max(0, a.index - 160), a.index)
+      .split(/[.;]\s/)
+      .at(-1)!; // the same sentence only
+    // '... ("MERS"), which has the address of', '..., Inc., which has the address of'
+    if (
+      /(?:\([^()]{0,80}\)|\b(?:Inc|LLC|Corporation|Company|MERS|Bank|N\.A)\.?)\s*,?\s*(?:which|who|that)?\s*$/i.test(
+        before,
+      )
+    )
+      continue;
+    const v = tidyPhrase(trimAddress(a[1].slice(0, 200)), 200);
+    // A street, not only "Texas 77070"; never a P.O. Box.
+    if (v && v.split(/\s+/).length >= 3 && !/^P\.?\s?O\.?\s*Box\b/i.test(v)) {
+      property_address = v;
+      break;
+    }
+  }
   if (!property_address) {
     // A "Property Address: 1 Main St, City, ST 12345" line in the header or beside the parcel.
     const line = /^.*?\bProperty Address\s*[:#]\s*(\d[^\n]{8,150})$/im.exec(
