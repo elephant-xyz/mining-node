@@ -246,7 +246,7 @@ class Session:
             if time.monotonic() >= deadline:
                 if checking:
                     return self._blocked()
-                raise TimeoutError("WebSocket readiness timed out")
+                break  # Check the response for restrictions before reporting a socket timeout.
             self.page.wait_for_timeout(250)
 
         try:
@@ -255,6 +255,7 @@ class Session:
             raw = self.page.content().encode("utf-8")
         return {
             "status": self._last_doc_status,
+            "socketTimeout": wait_ws and not self._ws_urls and status < 400,
             "headers": self._last_doc_headers,
             "body": base64.b64encode(raw).decode("ascii"),
             "url": self.page.url,
@@ -622,18 +623,21 @@ export async function openCamoucat(
         let response: Reply | undefined;
         let renderedStatus: number | undefined;
         let challenge: unknown;
+        let socketTimeout = false;
+        let reply: Reply;
         try {
-          const reply = await call(target, async () => {
-            const res = await send();
+          reply = await call(target, async () => {
+            const res = await send().catch(async (error) => {
+              await capture(phase, null, "transport-error");
+              throw error;
+            });
+            socketTimeout = res.socketTimeout === true;
             if (typeof res.renderedStatus === "number")
               renderedStatus = res.renderedStatus;
             challenge = res.challenge;
             response = toReply(res);
             return response;
           });
-          if (reply.status >= 400)
-            await capture(phase, reply.status, failureReason(reply), reply);
-          return reply;
         } catch (error) {
           if (response)
             await capture(
@@ -644,6 +648,13 @@ export async function openCamoucat(
             );
           throw error;
         }
+        if (socketTimeout) {
+          await capture(phase, reply.status, "socket-timeout", reply);
+          throw Error("WebSocket readiness timed out");
+        }
+        if (reply.status >= 400)
+          await capture(phase, reply.status, failureReason(reply), reply);
+        return reply;
       };
       const pauseChallenge = async (
         phase: "evaluate" | "websocket",
@@ -734,8 +745,10 @@ export async function openCamoucat(
                 cursor = frame.seq;
                 if (predicate(frame)) return frame;
               }
-              if (Date.now() >= deadline)
+              if (Date.now() >= deadline) {
+                await capture("websocket", null, "frame-timeout");
                 throw new Error("Timed out waiting for WebSocket frame");
+              }
             }
           },
           async screenshot() {

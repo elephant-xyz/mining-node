@@ -978,6 +978,40 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
   assert.ok(!existsSync(png));
 });
 
+test("Camoucat records a page without a socket and a missing result separately from verification", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const diagnosticsDir = join(stub.pidFile, "..", "timeouts");
+  const { runner, source } = await makePackage(
+    t,
+    `
+ export function open(){}
+ export async function fetch({row,tools,params}){
+  return tools.browser.step("probe",async page=>{
+    await page.goto(params.url+row.path,{waitForWebSocket:true,timeoutMs:500})
+    await page.waitForWebSocketFrame(()=>false,{timeoutMs:300})
+  })
+ }`,
+    { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
+  );
+  for (const [path, reason] of [
+    ["login", "socket-timeout"],
+    ["", "frame-timeout"],
+  ]) {
+    const events: string[] = [];
+    await assert.rejects(
+      runner.fetch(source, { ...sampleRow, path }, makeGate(events)),
+      /timed out/i,
+    );
+    const report = JSON.parse(
+      await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+    );
+    assert.equal(report.reason, reason);
+    if (path) assert.equal(report.httpStatus, 200);
+    assert.ok(!events.includes("challenge"));
+  }
+});
+
 test("Camoucat diagnostics for image throttling contain no signed URLs, response text or cookies", async (t) => {
   const portal = await startMockPortal(t);
   const stub = await createStubCamoucatPython(t);
