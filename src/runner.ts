@@ -284,7 +284,9 @@ function makeTools(source: Source, state: State, gate: Gate) {
             gate,
             send,
             camoucat
-              ? (_reply, sample) => INTERACTIVE_CHALLENGE.test(sample)
+              ? (_reply, sample) =>
+                  INTERACTIVE_CHALLENGE.test(sample) ||
+                  /performing security verification/i.test(sample)
               : source.operatorBrowser
                 ? (reply, sample) =>
                     (reply.status >= 300 && reply.status < 400) ||

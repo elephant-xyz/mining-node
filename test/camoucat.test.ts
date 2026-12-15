@@ -126,16 +126,29 @@ async function startMockPortal(
       res.writeHead(402, { "content-type": "text/html" });
       return res.end("<html><body>Payment required</body></html>");
     }
+    if (/^\/rendered-(200|401|402|407|429)$/.test(reqUrl)) {
+      res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
+      return res.end("Performing <b>security</b> verification");
+    }
+    if (reqUrl === "/check-then-limit") {
+      return res.end("Performing security verification<!--STUB_RELOAD-->");
+    }
+    if (reqUrl === "/blank-stalled" || reqUrl === "/forbidden") {
+      res.writeHead(403, { "content-type": "text/html" });
+      return res.end(reqUrl === "/forbidden" ? "Forbidden" : "  ");
+    }
+    if (/^\/unreadable-(402|403|429)$/.test(reqUrl)) {
+      res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
+      return res.end("<!--STUB_DOCUMENT_SWAP-->");
+    }
     if (reqUrl === "/slow-challenge") {
       setTimeout(() => {
         if (res.writableEnded) return;
-        res.writeHead(403, {
+        res.writeHead(503, {
           "content-type": "text/html; charset=utf-8",
           "cf-mitigated": "challenge",
         });
-        res.end(
-          "<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
-        );
+        res.end("<!--STUB_DOCUMENT_SWAP-->");
       }, 300);
       return;
     }
@@ -178,12 +191,13 @@ async function startMockPortal(
       );
     }
     if (state.jsCheck && !cookie.includes("cf_local=cleared")) {
-      res.writeHead(403, {
+      if (reqUrl === "/blank-header")
+        res.setHeader("cf-mitigated", "challenge");
+      res.writeHead(reqUrl === "/unavailable" ? 503 : 403, {
         "content-type": "text/html; charset=utf-8",
-        "cf-mitigated": "challenge",
       });
       return res.end(
-        `<!doctype html><html><head><title>Just a moment...</title></head><body>Checking your browser...<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),80);</script></body></html>`,
+        `<!doctype html><html><body>${reqUrl.startsWith("/blank") ? "" : "Performing security verification"}<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
       );
     }
 
@@ -379,6 +393,8 @@ class _Page:
         return _Resp(url, status, headers, body, is_nav=True)
 
     def wait_for_timeout(self, ms):
+        if self.url.endswith("/forbidden"):
+            raise AssertionError("An explicit denial must not wait for readiness")
         if self._pending_js_reload:
             url, self._pending_js_reload = self._pending_js_reload, None
             parsed = urllib.parse.urlparse(url)
@@ -402,6 +418,12 @@ class _Page:
         is_mw = expr.startswith("mw:")
         body = expr[3:] if is_mw else expr
         if "document.body.innerText" in body and "document.title" in body:
+            if "STUB_DOCUMENT_SWAP" in self._html:
+                if self.url.endswith("/check-then-limit"):
+                    self._emit("response", _Resp(self.url, 429, {}, b""))
+                raise RuntimeError("Execution context was destroyed")
+            if "STUB_RELOAD" in self._html:
+                self._html = "<!--STUB_DOCUMENT_SWAP-->"
             return {"text": self._text, "title": self._title, "turnstile": self._turnstile}
         if "opaqueredirect" in body and isinstance(arg, dict) and "target" in arg:
             if not (self.main_world_eval and is_mw):
@@ -434,7 +456,7 @@ class _Page:
             return True
         if "STUB_CRASH_PAGE" in body:
             self._closed = True
-            raise RuntimeError("Target page, context or browser has been closed")
+            return True
         if "STUB_NAN" in body:
             return float("nan")
         if "STUB_EXIT_EARLY" in body:
@@ -775,11 +797,46 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
+test("Camoucat waits for a blank 403 with or without a header, or a 503 verification page", async (t) => {
+  const stub = await createStubCamoucatPython(t);
+  for (const path of ["blank", "blank-header", "unavailable"]) {
+    const portal = await startMockPortal(t, { jsCheck: true });
+    const { runner, source } = await makePackage(
+      t,
+      `
+      export function open() {}
+      export async function list({ tools, params }) {
+        return tools.browser.step("landing", async (page) => {
+          const reply = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 2000 });
+          return { rows: [], truncated: false, portalTotal: reply.status };
+        });
+      }
+    `,
+      { url: new URL(path, portal.url), pythonPath: stub.pythonPath },
+    );
+    const events: string[] = [];
+    const result = await runner.list(
+      source,
+      { from: "2026-12-15", to: "2026-12-15" },
+      makeGate(events),
+    );
+    assert.equal(result.portalTotal, 200);
+    assert.deepEqual(events, ["acquire", "permit 200"]);
+    assert.deepEqual(portal.hits, ["GET /" + path, "GET /" + path]);
+  }
+});
+
 test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only blocks while leaving HTTP counties untouched", async (t) => {
   const stub = await createStubCamoucatPython(t);
   const cases: MockPortalOptions[] = [
     { challengeText: "Verify you are human" },
+    { challengeText: "Access denied" },
     { challengeText: "Performing security verification" },
+    { challengeHtml: "Performing security verification<!--STUB_RELOAD-->" },
+    {
+      challengeHtml:
+        '<html><body>Performing security verification<script>new WebSocket("ws://" + location.host + "/ws")</script></body></html>',
+    },
     {
       challengeText:
         "example.com needs to review the security of your connection",
@@ -803,7 +860,7 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
       export function open() {}
       export async function fetch({ tools, params }) {
         return tools.browser.step("landing", async (page) => {
-          await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+          await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 500 });
           await page.fetch(params.url + "files/page-1.png?sig=sig1");
           return { sourceUrl: params.url };
         });
@@ -928,35 +985,40 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     /timed out|timeout|navigation/i,
   );
 
-  // 4. Mid-session title-only challenge ("Attention Required!" over generic body) MUST pause the site.
+  // 4. A mid-session check takes precedence over a buffered frame.
   const midChallenge = await makePackage(
     t,
     `
     export function open() {}
-    export async function fetch({ tools, params }) {
+    export async function fetch({ tools, params, row }) {
       return tools.browser.step("mid-challenge", async (page) => {
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
         await page.evaluate("STUB_SET_STATE", {
-          title: "Attention Required!",
-          text: "Sorry, you have been blocked",
+          title: row.title, text: "",
         });
-        await page.waitForWebSocketFrame(() => false, { timeoutMs: 5000 });
+        if (row.snapshot) await page.websocketFrames();
+        else await page.waitForWebSocketFrame(() => true, { timeoutMs: 500 });
         return { sourceUrl: params.url };
       });
     }
     `,
     { url: portal.url, pythonPath: stub.pythonPath },
   );
-  const midEvents: string[] = [];
-  await assert.rejects(
-    midChallenge.runner.fetch(
-      midChallenge.source,
-      sampleRow,
-      makeGate(midEvents),
-    ),
-    /challenge|operator review/i,
-  );
-  assert.ok(midEvents.includes("challenge"));
+  for (const [title, snapshot] of [
+    ["Attention Required!", true],
+    ["Performing security verification", false],
+  ]) {
+    const midEvents: string[] = [];
+    await assert.rejects(
+      midChallenge.runner.fetch(
+        midChallenge.source,
+        { ...sampleRow, title, snapshot },
+        makeGate(midEvents),
+      ),
+      /challenge|operator review/i,
+    );
+    assert.ok(midEvents.includes("challenge"));
+  }
 
   // 5. waitForWebSocket preserves 429 (cooldown) and 402 (restricted access) instead of timing out with status 0.
   const statusPkg = await makePackage(
@@ -965,7 +1027,7 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     export function open() {}
     export async function fetch({ row, tools, params }) {
       return tools.browser.step("status-check", async (page) => {
-        const reply = await page.goto(params.url + row.path, { waitForWebSocket: true, timeoutMs: 5000 });
+        const reply = await page.goto(params.url + row.path, { waitForWebSocket: row.wait, timeoutMs: 600 });
         if (reply.status === 429) return { kind: "transient", reason: "rate-limited" };
         return { sourceUrl: params.url };
       });
@@ -973,48 +1035,48 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     `,
     { url: portal.url, pythonPath: stub.pythonPath },
   );
-  const limitedEvents: string[] = [];
-  const limited = await statusPkg.runner.fetch(
-    statusPkg.source,
-    { ...sampleRow, path: "429" } as typeof sampleRow,
-    makeGate(limitedEvents),
-  );
-  assert.equal(limited.kind, "transient");
-  assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
-
-  const paidEvents: string[] = [];
-  await assert.rejects(
+  const navigate = (events: string[], path: string, wait = true) =>
     statusPkg.runner.fetch(
       statusPkg.source,
-      { ...sampleRow, path: "402" } as typeof sampleRow,
-      makeGate(paidEvents),
-    ),
-    /restricted access/i,
-  );
-  assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+      { ...sampleRow, path, wait },
+      makeGate(events),
+    );
+  for (const prefix of ["", "unreadable-"]) {
+    const limitedEvents: string[] = [];
+    const limited = await navigate(limitedEvents, prefix + "429");
+    assert.equal(limited.kind, "transient");
+    assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
+    const paidEvents: string[] = [];
+    await assert.rejects(
+      navigate(paidEvents, prefix + "402"),
+      /restricted access/i,
+    );
+    assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+  }
 
-  // 6. Slow 403 challenge honors overall deadline starting before goto and pauses the site.
-  const slowPkg = await makePackage(
-    t,
-    `
-    export function open() {}
-    export async function fetch({ tools, params }) {
-      return tools.browser.step("slow-challenge", async (page) => {
-        await page.goto(params.url + "slow-challenge", { waitForWebSocket: true, timeoutMs: 600 });
-        return { sourceUrl: params.url };
-      });
-    }
-    `,
-    { url: portal.url, pythonPath: stub.pythonPath },
-  );
-  const slowEvents: string[] = [];
-  const t0 = Date.now();
-  await assert.rejects(
-    slowPkg.runner.fetch(slowPkg.source, sampleRow, makeGate(slowEvents)),
-    /challenge|operator review/i,
-  );
-  assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
-  assert.deepEqual(slowEvents, ["acquire", "challenge", "permit 403"]);
+  // 6. A rendered check, a challenge header or a 403 is sufficient to hold the site.
+  for (const row of [
+    { path: "slow-challenge", wait: true },
+    { path: "blank-stalled", wait: true },
+    { path: "forbidden", wait: true },
+    { path: "unreadable-403", wait: true },
+    { path: "unreadable-403", wait: false },
+    { path: "rendered-200", wait: false },
+    { path: "rendered-429", wait: true },
+    { path: "rendered-401", wait: true },
+    { path: "rendered-402", wait: true },
+    { path: "rendered-407", wait: true },
+    { path: "check-then-limit", wait: true },
+  ]) {
+    const events: string[] = [];
+    const t0 = Date.now();
+    await assert.rejects(
+      navigate(events, row.path, row.wait),
+      /challenge|operator review/i,
+    );
+    assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
+    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+  }
 });
 
 test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath without orphans", async (t) => {
@@ -1029,6 +1091,7 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
         if (row.crashPage) {
           await page.evaluate("STUB_CRASH_PAGE");
+          await page.websocketFrames();
         }
         if (row.exitEarly) {
           const p = page.evaluate("STUB_EXIT_EARLY");
@@ -1095,14 +1158,16 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
   assert.notEqual(thirdPid, secondPid);
 
   // 3. Firefox page crash (Python still alive) exits sidecar so next step spawns a fresh one.
+  const crashEvents: string[] = [];
   await assert.rejects(
     runner.fetch(
       source,
-      { ...sampleRow, crashPage: true } as typeof sampleRow,
-      makeGate([]),
+      { ...sampleRow, crashPage: true },
+      makeGate(crashEvents),
     ),
     /closed/i,
   );
+  assert.deepEqual(crashEvents, ["acquire", "permit 200"]);
   for (let i = 0; i < 40; i++) {
     try {
       process.kill(thirdPid, 0);
@@ -1189,7 +1254,7 @@ test(
       export function open() {}
       export async function fetch({ row, tools, params }) {
         return tools.browser.step("real-publicsearch-mock", async (page) => {
-          const landing = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 30000 });
+          const landing = await page.goto(params.url + "blank", { waitForWebSocket: true, timeoutMs: 30000 });
           if (landing.status !== 200) throw new Error("unexpected landing status " + landing.status);
 
           const hasGlobalSocket = await page.evaluate("() => Boolean(globalThis.socket)");
@@ -1276,6 +1341,7 @@ test(
     const events: string[] = [];
     const result = await runner.fetch(source, sampleRow, makeGate(events));
     assert.equal(result.kind, "ok");
+    assert.equal(portal.hits.filter((hit) => hit === "GET /blank").length, 2);
     assert.equal(result.expectedParts, 2);
     assert.deepEqual(result.parts[0].bytes, PNG_PAGE_1);
     assert.deepEqual(result.parts[1].bytes, PNG_PAGE_2);

@@ -169,6 +169,35 @@ test(
       assert.ok(res.ok, path);
       return res.json();
     };
+    // A ledger commit can precede the end of the county's turn. A one-shot
+    // reconcile while it is still busy would not dispatch the next turn.
+    const idle = () =>
+      eventually(
+        async () => {
+          const query =
+            "SELECT key FROM state WHERE service_name = 'HarvestFleet' AND key = 'busy:demo'";
+          const res = await fetch(admin + "/query", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+            },
+            body: JSON.stringify({ query }),
+          });
+          assert.ok(res.ok);
+          return (await res.json()).rows;
+        },
+        (rows) => rows.length === 0,
+      );
+    const drain = async () => {
+      await rpc("HarvestFleet/test/reconcile");
+      assert.equal(
+        (await rpc("HarvestFleet/test/status")).counties.demo,
+        "disabled",
+      );
+      await idle();
+      await app!.close();
+    };
     const ledger = await eventually(
       () => rpc("DocumentLedger/demo/status"),
       (s) => s.stored === 3,
@@ -212,11 +241,7 @@ test(
     const owner = join(root, "progress/owners/demo.json");
     const assignment = await readFile(owner, "utf8");
     assert.equal(JSON.parse(assignment).nodeId, "test");
-    await eventually(
-      () => rpc("HarvestFleet/test/status"),
-      (s) => s.counties.demo === "disabled",
-    );
-    await app.close();
+    await drain();
     await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
     const imported = join(root, "indexes/demo/legacy");
     await mkdir(imported, { recursive: true });
@@ -304,10 +329,15 @@ test(
     const pending = await rpc("DocumentLedger/demo/lookup", "demo-or:106");
     assert.equal(pending.reason, "missing");
     assert.ok(pending.due > Date.now() + 80000000);
+    const finished = await eventually(
+      () => rpc("HarvestCounty/demo/status"),
+      (s) => s.cursor === "2026-10-30",
+    );
     assert.equal(
-      (await rpc("HarvestCounty/demo/status")).lastIndex,
+      finished.lastIndex,
       "indexes/demo/legacy/20261031-20261031.jsonl",
     );
+    await idle();
     // Once the queue and backfill are empty, one reconcile must repair both
     // overdue gaps, even when neither repaired index adds a document.
     const gaps = await rpc("HarvestCounty/demo/gaps");
@@ -321,8 +351,7 @@ test(
     );
     cfg.counties.demo.enabled = false;
     await writeFile(config, JSON.stringify(cfg));
-    await rpc("HarvestFleet/test/reconcile");
-    await app.close();
+    await drain();
     app = await start({
       config,
       admin,
@@ -339,16 +368,22 @@ test(
     const limitedRequests: string[] = [];
     const fetchLocal = globalThis.fetch;
     let permits = 0;
+    let delayNextGrant = false;
     let requests = 0;
     t.mock.method(
       globalThis,
       "fetch",
       async (url: string, init?: RequestInit) => {
-        if (
-          String(url) === ingress + "/SitePacer/demo/acquire" &&
-          ++permits === 1
-        )
-          return Response.json({ blocked: true });
+        if (String(url) === ingress + "/SitePacer/demo/acquire") {
+          if (++permits === 1) return Response.json({ blocked: true });
+          const response = await fetchLocal(url, init);
+          // Restate can grant a permit well before its caller receives it.
+          if (delayNextGrant && (await response.clone().json()).id) {
+            delayNextGrant = false;
+            await wait(120);
+          }
+          return response;
+        }
         if (String(url) === "https://example.invalid/list") {
           requests++;
           return new Response("ok");
@@ -420,6 +455,7 @@ test(
 
     // Either slot can get the first permit. Hold it until the other slot
     // has been refilled and saved the third row.
+    delayNextGrant = true;
     const parallelRows = (ids: (number | string)[], county = "demo") =>
       ids.map((i) =>
         JSON.stringify({
@@ -463,8 +499,12 @@ test(
     for (const i of [1, 2, 3, 4, 5, 6])
       assert.ok(await receipt("parallel-" + i));
     assert.equal(starts.length, 7);
+    assert.equal(delayNextGrant, false);
     for (let i = 1; i < starts.length; i++)
-      assert.ok(starts[i] - starts[i - 1] >= 100);
+      assert.ok(
+        starts[i] - starts[i - 1] >= 100,
+        `Gap at ${i}: ${starts[i] - starts[i - 1]} ms`,
+      );
 
     // A rate-limited county may reuse its cached job and acknowledge archive
     // hits, but the first missing PDF stays at the head until the hold ends.

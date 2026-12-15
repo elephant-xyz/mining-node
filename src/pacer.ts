@@ -97,6 +97,7 @@ export function requestGate(
   ingress: string,
   c: County,
   verify: () => Promise<void>,
+  starts: Map<string, Promise<number>>,
 ): Gate & { blocked: boolean } {
   async function post<T>(method: string, body: object): Promise<T> {
     const res = await fetch(ingress + "/SitePacer/" + c.site + "/" + method, {
@@ -113,18 +114,32 @@ export function requestGate(
     blocked: false,
     async acquire() {
       this.blocked = true;
-      for (;;) {
-        await verify();
-        const decision = await post<{ id?: string; wait?: number }>("acquire", {
-          county: c.county,
-        });
-        if (decision.id) {
-          current = decision.id;
-          this.blocked = false;
-          return current;
+      // A late permit response can compress the gap between actual starts.
+      // Queue only admission for this site. Downloads still run in parallel.
+      const previous = starts.get(c.site);
+      const turn = Promise.withResolvers<number>();
+      starts.set(c.site, turn.promise);
+      let next = (await previous) ?? 0;
+      try {
+        let delay = next - performance.now();
+        for (;;) {
+          if (delay > 15000) throw Error("Site paused");
+          if (delay > 0) await wait(Math.ceil(delay));
+          await verify();
+          const decision = await post<{ id?: string; wait?: number }>(
+            "acquire",
+            { county: c.county },
+          );
+          if (decision.id) {
+            next = performance.now() + c.pacing.minGapMs;
+            current = decision.id;
+            this.blocked = false;
+            return current;
+          }
+          delay = decision.wait || Infinity;
         }
-        if (!decision.wait || decision.wait > 15000) throw Error("Site paused");
-        await wait(decision.wait);
+      } finally {
+        turn.resolve(next);
       }
     },
     async release(id, status) {

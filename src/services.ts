@@ -52,7 +52,8 @@ export function services(
     )
       throw Error("Assignment changed");
   }
-  const gate = (c: County) => requestGate(ingress, c, () => verify(c));
+  const starts = new Map<string, Promise<number>>();
+  const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
     const access = gate(c);
     try {
