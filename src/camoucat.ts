@@ -156,7 +156,7 @@ class Session:
         self.page.on("response", on_response)
         return {}
 
-    def _challenge(self) -> str | None:
+    def _challenge(self, *, landing: bool = False) -> str | None:
         state = self.page.evaluate(
             "() => ({ text: document.body ? document.body.innerText : '', "
             "title: document.title || '', "
@@ -166,6 +166,8 @@ class Session:
         sample = f"{title}\\n{text}"
         if turnstile or INTERACTIVE_CHALLENGE.search(sample):
             return "blocked"
+        if landing and self._last_doc_status == 403 and not sample.strip():
+            return "checking"
         if NON_INTERACTIVE_CHALLENGE.search(sample):
             return "checking"
         return None
@@ -210,7 +212,7 @@ class Session:
             if self._redirect_status is not None:
                 return self._redirected()
             try:
-                challenge = self._challenge()
+                challenge = self._challenge(landing=wait_ws)
             except Exception:
                 # A document swap cannot clear a previously observed check.
                 if self.page.is_closed():

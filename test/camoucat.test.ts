@@ -133,6 +133,10 @@ async function startMockPortal(
     if (reqUrl === "/check-then-limit") {
       return res.end("Performing security verification<!--STUB_RELOAD-->");
     }
+    if (reqUrl === "/blank-stalled" || reqUrl === "/forbidden") {
+      res.writeHead(403, { "content-type": "text/html" });
+      return res.end(reqUrl === "/forbidden" ? "Forbidden" : "  ");
+    }
     if (/^\/unreadable-(402|403|429)$/.test(reqUrl)) {
       res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
       return res.end("<!--STUB_DOCUMENT_SWAP-->");
@@ -187,12 +191,13 @@ async function startMockPortal(
       );
     }
     if (state.jsCheck && !cookie.includes("cf_local=cleared")) {
-      if (reqUrl === "/blank") res.setHeader("cf-mitigated", "challenge");
+      if (reqUrl === "/blank-header")
+        res.setHeader("cf-mitigated", "challenge");
       res.writeHead(reqUrl === "/unavailable" ? 503 : 403, {
         "content-type": "text/html; charset=utf-8",
       });
       return res.end(
-        `<!doctype html><html><body>${reqUrl === "/blank" ? "" : "Performing security verification"}<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
+        `<!doctype html><html><body>${reqUrl.startsWith("/blank") ? "" : "Performing security verification"}<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),400);</script></body></html>`,
       );
     }
 
@@ -388,6 +393,8 @@ class _Page:
         return _Resp(url, status, headers, body, is_nav=True)
 
     def wait_for_timeout(self, ms):
+        if self.url.endswith("/forbidden"):
+            raise AssertionError("An explicit denial must not wait for readiness")
         if self._pending_js_reload:
             url, self._pending_js_reload = self._pending_js_reload, None
             parsed = urllib.parse.urlparse(url)
@@ -790,9 +797,9 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
-test("Camoucat waits for a blank 403 or a 503 verification page to finish loading", async (t) => {
+test("Camoucat waits for a blank 403 with or without a header, or a 503 verification page", async (t) => {
   const stub = await createStubCamoucatPython(t);
-  for (const path of ["blank", "unavailable"]) {
+  for (const path of ["blank", "blank-header", "unavailable"]) {
     const portal = await startMockPortal(t, { jsCheck: true });
     const { runner, source } = await makePackage(
       t,
@@ -1050,6 +1057,8 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
   // 6. A rendered check, a challenge header or a 403 is sufficient to hold the site.
   for (const row of [
     { path: "slow-challenge", wait: true },
+    { path: "blank-stalled", wait: true },
+    { path: "forbidden", wait: true },
     { path: "unreadable-403", wait: true },
     { path: "unreadable-403", wait: false },
     { path: "rendered-200", wait: false },
@@ -1245,7 +1254,7 @@ test(
       export function open() {}
       export async function fetch({ row, tools, params }) {
         return tools.browser.step("real-publicsearch-mock", async (page) => {
-          const landing = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 30000 });
+          const landing = await page.goto(params.url + "blank", { waitForWebSocket: true, timeoutMs: 30000 });
           if (landing.status !== 200) throw new Error("unexpected landing status " + landing.status);
 
           const hasGlobalSocket = await page.evaluate("() => Boolean(globalThis.socket)");
@@ -1332,6 +1341,7 @@ test(
     const events: string[] = [];
     const result = await runner.fetch(source, sampleRow, makeGate(events));
     assert.equal(result.kind, "ok");
+    assert.equal(portal.hits.filter((hit) => hit === "GET /blank").length, 2);
     assert.equal(result.expectedParts, 2);
     assert.deepEqual(result.parts[0].bytes, PNG_PAGE_1);
     assert.deepEqual(result.parts[1].bytes, PNG_PAGE_2);
