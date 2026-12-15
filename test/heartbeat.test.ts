@@ -214,3 +214,18 @@ test("heartbeats use the detected address when none is configured", async () => 
   );
   assert.deepEqual(await none(), []);
 });
+
+test("countyFips looks a county up by state and config name", async () => {
+  const { countyFips } = await import("../src/fips.ts");
+  assert.equal(countyFips("hillsborough", { state: "FL" }), "12057");
+  assert.equal(countyFips("hillsborough", { state: "NH" }), "33011");
+  assert.equal(countyFips("miami-dade", { state: "FL" }), "12086");
+  assert.equal(countyFips("St Johns County", { state: "FL" }), "12109");
+  assert.equal(countyFips("maricopa", { state: "AZ" }), "04013");
+  assert.equal(countyFips("bexar", { state: "TX" }), "48029");
+  assert.equal(
+    countyFips("dallas-or", { state: "TX", fips: "48113" }),
+    "48113",
+  );
+  assert.equal(countyFips("nowhere", { state: "TX" }), undefined);
+});

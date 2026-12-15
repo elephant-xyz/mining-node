@@ -42,7 +42,8 @@ const source = z
     enabled: z.boolean().default(false),
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
-    // Five-digit county FIPS code; a county without one sends no heartbeat.
+    // Five-digit county FIPS code. Leave it out to look it up from `state` and
+    // the county's config name; a county with no code sends no heartbeat.
     fips: z
       .string()
       .regex(/^[0-9]{5}$/)

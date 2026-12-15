@@ -143,18 +143,19 @@ Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=Tr
 
 ## Status heartbeats
 
-To report each county's mining status, add a `heartbeat` block and a five-digit `fips` code to each county that should report:
+To report each county's mining status, add a `heartbeat` block. The node finds each county's five-digit FIPS code from its `state` and config name (`hillsborough` in `FL` is 12057), using the US county list in `src/fips.ts`. Set `fips` on a county only when its config name is not the county's name:
 
 ```yaml
 heartbeat:
   url: https://<account-domain>/system/flows/heartbeat-ingest/invocations
   intervalMs: 60000
 counties:
-  dallas:
+  dallas-or:
+    state: TX
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. Backfill discovery is reported as the `prepare` stage, with `target_date` at `backfill.through` and `done_date` at the current cursor. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. Backfill discovery is reported as the `prepare` stage, with `target_date` at `backfill.through` and `done_date` at the current cursor. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
