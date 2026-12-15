@@ -216,6 +216,8 @@ class Session:
                 if self.page.is_closed():
                     raise
                 if self._last_doc_status in RESTRICTED_OR_LIMITED:
+                    if checking:
+                        return self._blocked()
                     return {"status": self._last_doc_status, "headers": self._last_doc_headers, "url": self.page.url}
                 checking = (checking or self._last_doc_status == 403
                             or self._last_doc_headers.get("cf-mitigated") == "challenge")
@@ -225,11 +227,12 @@ class Session:
                     raise
                 self.page.wait_for_timeout(250)
                 continue
-            if challenge == "blocked" or (challenge and not wait_ws):
-                return self._blocked()
             status = self._last_doc_status
+            settled = not wait_ws or status in RESTRICTED_OR_LIMITED
+            if challenge == "blocked" or (challenge and settled):
+                return self._blocked()
             checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
-            if not wait_ws or status in RESTRICTED_OR_LIMITED:
+            if settled:
                 break
             if not checking and (self._ws_urls or status >= 400):
                 break

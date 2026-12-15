@@ -126,9 +126,12 @@ async function startMockPortal(
       res.writeHead(402, { "content-type": "text/html" });
       return res.end("<html><body>Payment required</body></html>");
     }
-    if (reqUrl === "/rendered-check") {
-      res.writeHead(200, { "content-type": "text/html" });
+    if (/^\/rendered-(200|401|402|407|429)$/.test(reqUrl)) {
+      res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
       return res.end("Performing <b>security</b> verification");
+    }
+    if (reqUrl === "/check-then-limit") {
+      return res.end("Performing security verification<!--STUB_RELOAD-->");
     }
     if (/^\/unreadable-(402|403|429)$/.test(reqUrl)) {
       res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
@@ -409,6 +412,8 @@ class _Page:
         body = expr[3:] if is_mw else expr
         if "document.body.innerText" in body and "document.title" in body:
             if "STUB_DOCUMENT_SWAP" in self._html:
+                if self.url.endswith("/check-then-limit"):
+                    self._emit("response", _Resp(self.url, 429, {}, b""))
                 raise RuntimeError("Execution context was destroyed")
             if "STUB_RELOAD" in self._html:
                 self._html = "<!--STUB_DOCUMENT_SWAP-->"
@@ -1047,7 +1052,12 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     { path: "slow-challenge", wait: true },
     { path: "unreadable-403", wait: true },
     { path: "unreadable-403", wait: false },
-    { path: "rendered-check", wait: false },
+    { path: "rendered-200", wait: false },
+    { path: "rendered-429", wait: true },
+    { path: "rendered-401", wait: true },
+    { path: "rendered-402", wait: true },
+    { path: "rendered-407", wait: true },
+    { path: "check-then-limit", wait: true },
   ]) {
     const events: string[] = [];
     const t0 = Date.now();
