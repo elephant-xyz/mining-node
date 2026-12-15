@@ -1,15 +1,17 @@
-// Build a county's Mortgage group for Atlas from its extraction records, with the Elephant CLI
+// Build a county's Mortgage archive for Atlas from its extraction records, with the Elephant CLI
 // running the shared mortgage package (see mortgage-group.ts).
 //
-//   node src/mortgage-group-cli.ts --state AZ --county maricopa [--years 2026,2025]
-//     [--out data/groups/maricopa] [--pin] [--allow-replace] [--limit N]
+//   node src/mortgage-group-cli.ts --state FL --county duval [--years 2026,2025]
+//     [--out data/groups/duval] [--pin] [--upload] [--allow-replace] [--limit N]
 //
 // Reads the node's config (MINING_CONFIG or config.yaml) for the archive, the records under
 // extracted/<ST>/<county>/<year>/, and the county's Atlas page. With --pin each document is
 // pinned to IPFS (FILEBASE_ACCESS_KEY, FILEBASE_SECRET_KEY and FILEBASE_BUCKET, or IPFS_API
-// and IPFS_API_TOKEN, in the environment); without it file.ipfs_url stays null, for a dry
-// run only. Writes inputs/, transformed/, the county CAR (validated) and held.json under --out;
-// then upload the CAR and open the Atlas pull request with the Oracle's sequence.
+// and IPFS_API_TOKEN, in the environment); without it file.ipfs_url stays null, for a dry run
+// only. Writes the county directory, <county>-mortgage.car (validated), tables/, the Atlas page
+// (atlas/counties/<ST>/<county>.json) and held.json under --out. --upload (needs --pin) then
+// uploads the CAR and the tables to Filebase with the CLI and sets the page's `car`; the Atlas
+// pull request with that page is opened and reviewed by people.
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { createArchive } from "./archive.ts";
@@ -20,6 +22,7 @@ import { loadHandler } from "./runner.ts";
 import {
   buildMortgageGroup,
   elephantCli,
+  publishMortgageGroup,
   type ExtractionRecord,
 } from "./mortgage-group.ts";
 import { loadMortgagePackage } from "./mortgage-package.ts";
@@ -31,6 +34,7 @@ const { values } = parseArgs({
     years: { type: "string" },
     out: { type: "string" },
     pin: { type: "boolean", default: false },
+    upload: { type: "boolean", default: false },
     "allow-replace": { type: "boolean", default: false },
     limit: { type: "string" },
   },
@@ -39,6 +43,8 @@ if (!values.state || !values.county)
   throw Error(
     "Usage: --state <ST> --county <name> [--years Y,Y] [--out dir] [--pin]",
   );
+if (values.upload && !values.pin)
+  throw Error("--upload needs --pin: never publish documents without ipfs_url");
 const state = values.state.toUpperCase();
 const county = values.county;
 const cfg = readConfig(
@@ -73,25 +79,41 @@ if (!handler?.parcelIdentifier)
     `${state}/${county}: no parcelIdentifier in the county's handler; its loans are held back`,
   );
 
+const out = values.out ?? `data/groups/${county}`;
+const cli = elephantCli(cfg.extraction?.elephantCli ?? "elephant-cli");
+const pin = values.pin ? ipfsPinner(pinConfigFromEnv()) : null;
 const result = await buildMortgageGroup({
   store: archive,
   records,
   state,
   county,
   fips,
-  out: values.out ?? `data/groups/${county}`,
-  pin: values.pin ? ipfsPinner(pinConfigFromEnv()) : null,
+  out,
+  pin,
   recordsPrefix: prefix,
   allowReplace: values["allow-replace"],
   parcelIdentifier: handler?.parcelIdentifier?.bind(handler),
   mortgage: await loadMortgagePackage(cfg),
-  cli: elephantCli(cfg.extraction?.elephantCli ?? "elephant-cli"),
+  cli,
   log: (line) => console.log(line),
 });
 console.log(
   `${state}/${county}: ${records.length} records -> ${result.properties} properties, ${result.loans} loans, ${result.held.length} held back` +
-    (result.built.length
-      ? `; each property packaged and validated by the CLI under ${values.out ?? `data/groups/${county}`}/properties`
-      : "") +
-    (values.pin ? "" : " (dry run: documents not pinned, do not publish)"),
+    (result.car
+      ? `; ${result.car} validated, tables and Atlas page under ${out}`
+      : "; nothing to archive") +
+    (pin ? "" : " (dry run: documents not pinned, do not publish)"),
 );
+if (values.upload && pin && result.car) {
+  const published = await publishMortgageGroup({
+    out,
+    state,
+    county,
+    cli,
+    pin,
+    log: (line) => console.log(line),
+  });
+  console.log(
+    `uploaded: groups.mortgage = ${JSON.stringify(published.group)}; open the Atlas pull request with ${published.atlasPage}`,
+  );
+}

@@ -8,7 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import AdmZip from "adm-zip";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
-import { buildMortgageGroup, type Cli } from "../src/mortgage-group.ts";
+import {
+  buildMortgageGroup,
+  publishMortgageGroup,
+  SEED_SCHEMA,
+  type Cli,
+} from "../src/mortgage-group.ts";
 import { fakeLoaded } from "./fake-mortgage.ts";
 
 test("pin a document and accept it only when the gateway serves the same bytes", async () => {
@@ -142,29 +147,72 @@ const duvalRule = (printed: string) => {
   return /^\d{10}$/.test(id) ? id + "R" : null;
 };
 
-test("prepare one CLI input per property and package it with the package's handler", async () => {
-  const { dir, store, records, mortgage, atlas } = county();
+// A stand-in for the Elephant CLI: records each command and writes what the real one would.
+function fakeCli(o: { failValidation?: string } = {}) {
   const calls: string[][] = [];
   const inputs: AdmZip[] = [];
+  const arg = (args: string[], name: string) => args[args.indexOf(name) + 1];
   const cli: Cli = async (args) => {
     calls.push(args);
-    inputs.push(new AdmZip(args[args.indexOf("--input-zip") + 1]));
-    return {
-      ok: true,
-      report: { ok: true, property_cid: "bafyprop" + calls.length },
-    };
+    if (args[0] === "transform") {
+      inputs.push(new AdmZip(arg(args, "--input-zip")));
+      const out = new AdmZip();
+      out.addFile("data/mortgage-root.json", Buffer.from("{}"));
+      out.addFile("data/parcel.json", Buffer.from('{"parcel_identifier":"x"}'));
+      out.addFile("data/loan_1.json", Buffer.from("{}"));
+      out.writeZip(arg(args, "--output-zip"));
+    }
+    if (
+      args[0] === "validate" &&
+      o.failValidation &&
+      args.includes("--output-csv") &&
+      args[1].endsWith("county")
+    ) {
+      writeFileSync(
+        arg(args, "--output-csv"),
+        "property_cid,data_group_cid,file_path,error_path,error_message,currentValue,timestamp\n" +
+          `${o.failValidation},s,f,/loan_amount,must be number,SECRET NAME,t\n`,
+      );
+      return {
+        ok: false,
+        report: { valid: false, failed: [o.failValidation] },
+      };
+    }
+    if (args[0] === "hash") writeFileSync(arg(args, "--output-car"), "CAR");
+    if (args[0] === "export-tables") {
+      const pagePath = arg(args, "--atlas-page");
+      const page = JSON.parse(readFileSync(pagePath, "utf8"));
+      page.groups.mortgage = {
+        cid: "bafyroot",
+        schema: "s",
+        tables: "bafytables",
+      };
+      writeFileSync(pagePath, JSON.stringify(page));
+      mkdirSync(arg(args, "--output"), { recursive: true });
+    }
+    return { ok: true, report: { ok: true } };
   };
+  return { cli, calls, inputs, arg };
+}
+function fakePin() {
   const pins: string[] = [];
   const pin = async (bytes: Uint8Array, fileName: string) => {
     pins.push(fileName);
     return {
-      cid: "bafkreix",
+      cid: "bafkreix" + pins.length,
       ipfsUrl: "ipfs://bafkreix" + pins.length,
       gatewayUrl: "",
       bytes: bytes.length,
       sha256: sha256Hex(bytes),
     };
   };
+  return { pin, pins };
+}
+
+test("build one county archive with the CLI: transform per parcel, validate, hash, validate, export-tables", async () => {
+  const { dir, store, records, mortgage, atlas } = county();
+  const { cli, calls, inputs, arg } = fakeCli();
+  const { pin, pins } = fakePin();
   const out = join(dir, "out");
   const result = await buildMortgageGroup({
     store,
@@ -185,27 +233,41 @@ test("prepare one CLI input per property and package it with the package's handl
     { instrument: "D3", reason: "no parcel number on the document" },
   ]);
   assert.deepEqual(pins, ["D1-document.pdf", "D2-document.pdf"]);
-  // One `package` per property, run with the handler.js taken from the signed package zip.
   assert.deepEqual(
     calls.map((c) => c[0]),
-    ["package"],
+    ["transform", "validate", "hash", "validate", "export-tables"],
   );
+  // The package's own zip is the transform; the captures are embedded.
   const t = calls[0];
-  assert.equal(
-    readFileSync(t[t.indexOf("--handler") + 1], "utf8"),
-    "export const version = 'test-1';",
-  );
-  assert.equal(t[t.indexOf("--data-group") + 1], "Mortgage");
-  const dirOut = join(out, "properties", "0129160305R");
-  assert.equal(t[t.indexOf("--output-dir") + 1], dirOut);
-  assert.deepEqual(result.built, [
+  assert.equal(arg(t, "--transform-zip"), mortgage.packagePath);
+  assert.equal(arg(t, "--data-group"), "Mortgage");
+  assert.ok(t.includes("--embed-captures"));
+  // The county directory: the transform's records plus the Seed, one folder per parcel.
+  const parcelDir = join(out, "county", "0129160305R");
+  assert.equal(readFileSync(join(parcelDir, "loan_1.json"), "utf8"), "{}");
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(parcelDir, SEED_SCHEMA + ".json"), "utf8")),
     {
-      parcel: "0129160305R",
-      loans: 2,
-      propertyCid: "bafyprop1",
-      car: join(dirOut, "property.car"),
+      label: "Seed",
+      relationships: {
+        address_has_parcel: { "/": "./address_has_parcel.json" },
+      },
     },
-  ]);
+  );
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(parcelDir, "address.json"), "utf8")),
+    { unnormalized_address: "1 OAK RD, TESTVILLE, FL 32210" },
+  );
+  assert.equal(calls[1][1], join(out, "county"));
+  assert.equal(calls[2][1], join(out, "county"));
+  assert.equal(result.car, join(out, "duval-mortgage.car"));
+  assert.equal(calls[3][1], result.car);
+  assert.equal(arg(calls[4], "--fips"), "12031");
+  assert.equal(result.root, "bafyroot");
+  // The Atlas page starts as the county's own and gets only its mortgage entry.
+  const page = JSON.parse(readFileSync(result.atlasPage!, "utf8"));
+  assert.deepEqual(Object.keys(page.groups), ["county", "mortgage"]);
+  assert.equal(page.groups.county.cid, "x");
   // The prepared input: the seed, the captures and the receipt.
   const zip = inputs[0];
   const json = (name: string) => JSON.parse(zip.readAsText(name));
@@ -284,4 +346,88 @@ test("hold every loan back without the county's parcel rule, and never replace a
     }),
     /already publishes a mortgage group/,
   );
+});
+
+test("set aside a parcel that fails validation, keeping the CLI's findings but never the value", async () => {
+  const { dir, store, records, mortgage, atlas } = county();
+  const { cli, calls } = fakeCli({ failValidation: "0129160305R" });
+  const out = join(dir, "out");
+  const result = await buildMortgageGroup({
+    store,
+    records: records as never,
+    state: "FL",
+    county: "duval",
+    fips: "12031",
+    out,
+    mortgage,
+    cli,
+    pin: fakePin().pin,
+    atlas,
+    parcelIdentifier: duvalRule,
+  });
+  assert.equal(result.properties, 0);
+  assert.equal(result.car, null);
+  const failed = result.held.filter((h) =>
+    h.reason.startsWith("failed validation"),
+  );
+  assert.deepEqual(
+    failed.map((h) => h.instrument),
+    ["D1", "D2"],
+  );
+  assert.equal(
+    failed[0].reason,
+    "failed validation: /loan_amount must be number",
+  );
+  assert.ok(!JSON.stringify(result.held).includes("SECRET"));
+  assert.ok(readFileSync(join(out, "invalid", "0129160305R", "loan_1.json")));
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ["transform", "validate"],
+  );
+});
+
+test("upload the county CAR and tables with the CLI, pin the CAR file and set the page's car", async () => {
+  const { dir, store, records, mortgage, atlas } = county();
+  const { cli, calls, arg } = fakeCli();
+  const { pin, pins } = fakePin();
+  const out = join(dir, "out");
+  await buildMortgageGroup({
+    store,
+    records: records as never,
+    state: "FL",
+    county: "duval",
+    fips: "12031",
+    out,
+    mortgage,
+    cli,
+    pin,
+    atlas,
+    parcelIdentifier: duvalRule,
+  });
+  calls.length = 0;
+  const published = await publishMortgageGroup({
+    out,
+    state: "FL",
+    county: "duval",
+    cli,
+    pin,
+  });
+  assert.deepEqual(
+    calls.map((c) => [c[0], c[1]]),
+    [
+      ["upload", join(out, "duval-mortgage.car")],
+      ["upload", join(out, "tables")],
+    ],
+  );
+  assert.equal(arg(calls[0], "--api"), "https://rpc.filebase.io");
+  assert.equal(pins.at(-1), "duval-mortgage.car");
+  assert.deepEqual(published.group, {
+    cid: "bafyroot",
+    schema: "s",
+    tables: "bafytables",
+    car: "bafkreix3",
+  });
+  const page = JSON.parse(readFileSync(published.atlasPage, "utf8"));
+  assert.equal(page.groups.mortgage.car, "bafkreix3");
+  assert.equal(page.groups.county.cid, "x");
 });

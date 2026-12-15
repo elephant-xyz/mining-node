@@ -223,21 +223,25 @@ curl -X POST 127.0.0.1:18080/ExtractionGate/duval-1/status
 - After a package change, gate the county on a new sample (a new key), then replay every enabled county's saved sample with `bases` from its report and `baseline` set to its gate prefix.
 - Gate samples hold real documents' fields. Keep them in the archive, not in the repository.
 
-### Package each property for Atlas
+### Build and upload the county's Mortgage archive
 
 ```bash
 set -a; . ~/.config/oracle/filebase-mortgage.env; set +a   # FILEBASE_ACCESS_KEY, _SECRET_KEY, _BUCKET
-node src/mortgage-group-cli.ts --state FL --county duval --pin
+node src/mortgage-group-cli.ts --state FL --county duval --pin            # build and check
+node src/mortgage-group-cli.ts --state FL --county duval --pin --upload   # then upload
 ```
 
-The node writes no lexicon records. For each county it:
+The node writes no lexicon records; the Elephant CLI does every step from the transform on, the way the Oracle publishes a county group:
 
-1. Asks the package's `seed(record, parcelIdentifier)` for each loan's parcel and address. The parcel rule is the county's county-scripts handler (`parcelIdentifier(printed)`). A loan without a parcel number in the county's form, without a printed address, or in a county without a rule is held back in `held.json` with its reason.
-2. Pins every stored file of each loan to IPFS (Filebase), reads it back through the gateway and checks its sha256 before using the CID.
-3. Prepares one Elephant CLI input per parcel: `parcel.json` `{"parcel_identifier"}`, `address.json`, `captures.json` and `captures/` (a receipt with each loan's instrument, dates, document URL and pinned files, and each page's OCR text per engine).
-4. Runs `elephant-cli package --handler <the package's handler.js> --data-group Mortgage` on it. The CLI runs the package's transform (loan, file with `ipfs_url`, person/company, and their relationships to the parcel), builds the Seed from the parcel and address, embeds the captures as `source_document`, validates against the lexicon, hashes and self-checks the archive: `properties/<parcel>/property.car`, `hashed.zip`, `hash-results.csv`.
+1. The package's `seed(record, parcelIdentifier)` gives each loan's parcel and address. The parcel rule is the county's county-scripts handler (`parcelIdentifier(printed)`). A loan without a parcel number in the county's form, without a printed address, or in a county without a rule is held back in `held.json` with its reason.
+2. Every stored file of each loan is pinned to IPFS (Filebase), read back through the gateway and checked by sha256 before its CID is used.
+3. Per parcel the node prepares a CLI input (`parcel.json` `{"parcel_identifier"}`, `address.json`, `captures.json` and `captures/`: a receipt with each loan's instrument, dates, document URL and pinned files, and each page's OCR text per engine) and runs `elephant-cli transform --transform-zip <the package> --data-group Mortgage --embed-captures`. The package's handler writes loan, file (`ipfs_url`), person/company and their relationships; the captures become `source_document`. The output goes to `county/<parcel>/`, with the Seed (parcel and address) beside it. Handler-mode `transform` does not write the Seed yet, so the node adds it exactly as `elephant-cli package` writes it (same property CIDs).
+4. `elephant-cli validate county/`. A parcel that fails is moved to `invalid/` and its loans held back with the CLI's findings (the path and message, never the value).
+5. `elephant-cli hash county/ --output-car <county>-mortgage.car`, then `elephant-cli validate` on the CAR.
+6. `elephant-cli export-tables` writes `tables/` and the county's Atlas page (`atlas/counties/<ST>/<county>.json`, starting from the published page) with `groups.mortgage` `cid`, `schema` and `tables`; the other groups are untouched.
+7. With `--upload` (needs `--pin`): `elephant-cli upload` sends the CAR and the tables to Filebase and reads each back through the gateway; the CAR file itself is pinned as one file and set as `groups.mortgage.car`. The page is then ready for the Atlas pull request, which people review and merge.
 
-Identical parcel content gives the identical CID, so a loan joins the county's published parcel by design (checked on Duval). Without `--pin` the files keep `ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage` group is refused unless `--allow-replace`, because a new archive replaces the old one. Combining the per-property archives into the county's Mortgage archive for Atlas is the publication step's.
+Identical parcel content gives the identical CID, so a loan joins the county's published parcel by design (checked on Duval). A county that already publishes a `mortgage` group is refused unless `--allow-replace`: the new archive replaces the old one, so decide first how its loans carry over.
 
 ## Verification
 
