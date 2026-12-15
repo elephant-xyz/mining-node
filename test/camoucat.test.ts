@@ -1,0 +1,1383 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer, type IncomingMessage } from "node:http";
+import type { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import AdmZip from "adm-zip";
+import { readConfig } from "../src/config.ts";
+import { createRunner, type Gate, type Source } from "../src/runner.ts";
+
+// Minimal valid 1x1 PNG fixtures for signed page images.
+const PNG_PAGE_1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+const PNG_PAGE_2 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function encodeWsText(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const len = payload.length;
+  if (len < 126) return Buffer.concat([Buffer.of(0x81, len), payload]);
+  const header = Buffer.alloc(4);
+  header[0] = 0x81;
+  header[1] = 126;
+  header.writeUInt16BE(len, 2);
+  return Buffer.concat([header, payload]);
+}
+
+function attachMockWebSocket(
+  socket: Socket,
+  onMessage: (text: string, send: (msg: string) => void) => void,
+) {
+  const send = (text: string) => {
+    if (!socket.destroyed) socket.write(encodeWsText(text));
+  };
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let length = buf[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buf.length < 4) return;
+        length = buf.readUInt16BE(2);
+        offset = 4;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + length) return;
+      const mask = masked ? buf.subarray(offset, offset + 4) : undefined;
+      const raw = Buffer.from(
+        buf.subarray(offset + maskLen, offset + maskLen + length),
+      );
+      buf = buf.subarray(offset + maskLen + length);
+      if (mask) for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3];
+      if (opcode === 0x8) return socket.end();
+      if (opcode === 0x1) onMessage(raw.toString("utf8"), send);
+    }
+  });
+  return send;
+}
+
+async function startForeignServer(t: TestContext) {
+  let hits = 0;
+  const server = createServer((_, res) => {
+    hits++;
+    res.end("secret");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  return {
+    url: `http://127.0.0.1:${addr.port}/secret`,
+    hits: () => hits,
+  };
+}
+
+type MockPortalOptions = {
+  jsCheck?: boolean;
+  challengeText?: string;
+  challengeHtml?: string;
+  redirectTarget?: string;
+};
+
+async function startMockPortal(
+  t: TestContext,
+  options: MockPortalOptions = {},
+) {
+  const hits: string[] = [];
+  const sockets = new Set<Socket>();
+  const state = { ...options };
+
+  const server = createServer((req, res) => {
+    const reqUrl = req.url ?? "/";
+    const cookie = req.headers.cookie ?? "";
+    hits.push(`${req.method} ${reqUrl}`);
+
+    if (reqUrl === "/hang") return;
+    if (reqUrl === "/429") {
+      res.writeHead(429, { "content-type": "text/plain" });
+      return res.end("Too Many Requests");
+    }
+    if (reqUrl === "/402") {
+      res.writeHead(402, { "content-type": "text/html" });
+      return res.end("<html><body>Payment required</body></html>");
+    }
+    if (reqUrl === "/slow-challenge") {
+      setTimeout(() => {
+        if (res.writableEnded) return;
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cf-mitigated": "challenge",
+        });
+        res.end(
+          "<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
+        );
+      }, 300);
+      return;
+    }
+    if (reqUrl === "/redirect-same") {
+      res.writeHead(302, { location: "/login" });
+      return res.end();
+    }
+    if (reqUrl === "/login") {
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end("<html><body>Login</body></html>");
+    }
+    if (reqUrl === "/redirect-out") {
+      res.writeHead(302, { location: state.redirectTarget! });
+      return res.end();
+    }
+    if (reqUrl.startsWith("/files/")) {
+      if (!cookie.includes("portal_session=valid")) {
+        res.writeHead(403, { "content-type": "text/plain" });
+        return res.end("Forbidden: browser session required");
+      }
+      if (reqUrl === "/files/page-1.png?sig=sig1") {
+        res.writeHead(200, { "content-type": "image/png" });
+        return res.end(PNG_PAGE_1);
+      }
+      if (reqUrl === "/files/page-2.png?sig=sig2") {
+        res.writeHead(200, { "content-type": "image/png" });
+        return res.end(PNG_PAGE_2);
+      }
+      res.writeHead(404);
+      return res.end("not found");
+    }
+    if (state.challengeHtml) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      return res.end(state.challengeHtml);
+    }
+    if (state.challengeText) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      return res.end(
+        `<!doctype html><html><head><title>Security Check</title></head><body><h1>${state.challengeText}</h1></body></html>`,
+      );
+    }
+    if (state.jsCheck && !cookie.includes("cf_local=cleared")) {
+      res.writeHead(403, {
+        "content-type": "text/html; charset=utf-8",
+        "cf-mitigated": "challenge",
+      });
+      return res.end(
+        `<!doctype html><html><head><title>Just a moment...</title></head><body>Checking your browser...<script>document.cookie="cf_local=cleared; Path=/";setTimeout(()=>location.reload(),80);</script></body></html>`,
+      );
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "set-cookie": "portal_session=valid; HttpOnly; Path=/",
+    });
+    // Intentionally does NOT set globalThis.socket: readiness keys off real WS activity.
+    res.end(`<!doctype html>
+<html>
+<head><title>Mock County Portal</title></head>
+<body>
+  <div id="app">Portal Ready</div>
+  <script>new WebSocket("ws://" + location.host + "/ws");</script>
+</body>
+</html>`);
+  });
+
+  server.on("upgrade", (req: IncomingMessage, socket: Socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (req.url !== "/ws" || typeof key !== "string") return socket.destroy();
+    const accept = createHash("sha1")
+      .update(key + WS_GUID)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+
+    const send = attachMockWebSocket(socket, (text, reply) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const correlationId = msg.correlationId;
+      if (msg.type === "fetch-a-document") {
+        if (msg.authToken !== "tok-local-123")
+          return reply(
+            JSON.stringify({
+              type: "document",
+              status: "unauthorized",
+              correlationId,
+            }),
+          );
+        const payload = (msg.payload as { id?: number }) ?? {};
+        reply(
+          JSON.stringify({
+            type: "document",
+            status: "ok",
+            correlationId,
+            payload: {
+              id: payload.id,
+              urls: [
+                "/files/page-1.png?sig=sig1",
+                "/files/page-2.png?sig=sig2",
+              ],
+            },
+          }),
+        );
+      }
+    });
+
+    send(JSON.stringify({ type: "session-ready", authToken: "tok-local-123" }));
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    server.closeAllConnections();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  return {
+    url: new URL(`http://127.0.0.1:${address.port}/`),
+    hits,
+    state,
+  };
+}
+
+// Lightweight Python stub for camoucat.sync_api.Camoucat so CI runs the real
+// embedded SIDECAR_SCRIPT over stdio JSON-RPC (the real-browser test covers the
+// full Firefox + RFC 6455 WebSocket wire protocol).
+async function createStubCamoucatPython(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "camoucat-stub-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pkg = join(dir, "camoucat");
+  const launchLog = join(dir, "launch.json");
+  const pidFile = join(dir, "sidecar.pid");
+  const stub = `
+import base64, http.cookiejar, json, os, re, time, urllib.error, urllib.parse, urllib.request
+from enum import Enum
+
+class DefaultAddons(Enum):
+    UBO = "UBO"
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+class _Resp:
+    def __init__(self, url, status, headers, body, is_nav=True):
+        self.url, self.status, self.headers, self._body, self.frame = url, status, headers, body, "main"
+        self.request = type("Req", (), {"is_navigation_request": lambda _s: is_nav})()
+    def body(self):
+        return self._body
+
+class _WS:
+    def __init__(self, url):
+        self.url, self._handlers = url, {"framesent": [], "framereceived": []}
+    def on(self, event, fn):
+        self._handlers.setdefault(event, []).append(fn)
+    def emit(self, event, payload):
+        for fn in list(self._handlers.get(event, [])):
+            fn(payload)
+
+class _Page:
+    def __init__(self, main_world_eval):
+        self.main_world_eval, self.main_frame, self.url = main_world_eval, "main", "about:blank"
+        self._html = self._title = self._text = ""
+        self._turnstile = False
+        self._closed = False
+        self._handlers = {"websocket": [], "response": []}
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._jar), _NoRedirect()
+        )
+        self._ws = None
+        self._pending_js_reload = None
+
+    def is_closed(self):
+        return self._closed
+
+    def on(self, event, fn):
+        self._handlers.setdefault(event, []).append(fn)
+
+    def _emit(self, event, value):
+        for fn in list(self._handlers.get(event, [])):
+            fn(value)
+
+    def _http_get(self, url, timeout=10):
+        try:
+            with self._opener.open(url, timeout=timeout) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+    def _apply_html(self, url, status, headers, body):
+        self.url = url
+        self._html = body.decode("utf-8", errors="replace")
+        m = re.search(r"<title>(.*?)</title>", self._html, re.IGNORECASE | re.DOTALL)
+        self._title = m.group(1).strip() if m else ""
+        stripped = re.sub(r"<script.*?</script>", "", self._html, flags=re.IGNORECASE | re.DOTALL)
+        self._text = " ".join(re.sub(r"<[^>]+>", " ", stripped).split())
+        self._turnstile = "cf-turnstile" in self._html
+        self._emit("response", _Resp(url, status, headers, body, is_nav=True))
+
+    def _open_ws(self, page_url):
+        parsed = urllib.parse.urlparse(page_url)
+        ws = _WS(f"ws://{parsed.netloc}/ws")
+        self._ws = ws
+        self._emit("websocket", ws)
+        ws.emit("framereceived", json.dumps({"type": "session-ready", "authToken": "tok-local-123"}))
+
+    def goto(self, url, wait_until="domcontentloaded", timeout=60000):
+        if self._closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        if url == "about:blank":
+            self.url, self._html, self._title, self._text, self._turnstile = url, "", "", "", False
+            self._ws = None
+            return None
+        # If an old socket was still attached before navigation, emit a stale frame
+        # to catch missing pre-navigation blank() calls.
+        if self._ws is not None:
+            self._ws.emit("framereceived", '{"type":"stale-before-nav"}')
+        status, headers, body = self._http_get(url, timeout=max(0.1, timeout / 1000.0))
+        if status in (301, 302, 303, 307, 308) and headers.get("location"):
+            self._emit("response", _Resp(url, status, headers, body, is_nav=True))
+            target = urllib.parse.urljoin(url, headers["location"])
+            s2, h2, b2 = self._http_get(target, timeout=max(0.1, timeout / 1000.0))
+            self._apply_html(target, s2, h2, b2)
+            return _Resp(target, s2, h2, b2, is_nav=True)
+        self._apply_html(url, status, headers, body)
+        if "cf_local=cleared" in self._html:
+            self._pending_js_reload = url
+        elif "new WebSocket(" in self._html:
+            self._open_ws(url)
+        return _Resp(url, status, headers, body, is_nav=True)
+
+    def wait_for_timeout(self, ms):
+        if self._pending_js_reload:
+            url, self._pending_js_reload = self._pending_js_reload, None
+            parsed = urllib.parse.urlparse(url)
+            self._jar.set_cookie(http.cookiejar.Cookie(
+                0, "cf_local", "cleared", None, False, parsed.hostname, False, False,
+                "/", True, False, None, False, None, None, {}
+            ))
+            status, headers, body = self._http_get(url)
+            self._apply_html(url, status, headers, body)
+            if "new WebSocket(" in self._html:
+                self._open_ws(url)
+            return
+        time.sleep(min(ms, 50) / 1000.0)
+
+    def content(self):
+        return self._html
+
+    def evaluate(self, expr, arg=None):
+        if self._closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        is_mw = expr.startswith("mw:")
+        body = expr[3:] if is_mw else expr
+        if "document.body.innerText" in body and "document.title" in body:
+            return {"text": self._text, "title": self._title, "turnstile": self._turnstile}
+        if "opaqueredirect" in body and isinstance(arg, dict) and "target" in arg:
+            if not (self.main_world_eval and is_mw):
+                raise RuntimeError("in-page fetch requires mw: main-world eval")
+            status, headers, raw = self._http_get(arg["target"])
+            if status in (301, 302, 303, 307, 308):
+                return {"status": 302, "headers": {}, "body": ""}
+            return {
+                "status": status,
+                "headers": headers,
+                "body": base64.b64encode(raw).decode("ascii"),
+            }
+        if "STUB_IN_SESSION_WS" in body and isinstance(arg, dict):
+            if not is_mw:
+                raise RuntimeError("in-session WS requires mw: main-world eval")
+            req = json.dumps({"type": "fetch-a-document", "payload": {"id": arg["docId"]}, "authToken": arg["token"]})
+            self._ws.emit("framesent", req)
+            self._ws.emit("framereceived", json.dumps({
+                "type": "document",
+                "status": "ok",
+                "payload": {"id": arg["docId"], "urls": ["/files/page-1.png?sig=sig1", "/files/page-2.png?sig=sig2"]},
+            }, separators=(",", ":")))
+            return {"sent": True, "mainWorld": is_mw}
+        if "STUB_CHECK_WORLD" in body:
+            return {"mainWorld": is_mw, "arg": arg}
+        if "STUB_SET_STATE" in body and isinstance(arg, dict):
+            self._title = arg.get("title", self._title)
+            self._text = arg.get("text", self._text)
+            self._turnstile = bool(arg.get("turnstile", self._turnstile))
+            return True
+        if "STUB_CRASH_PAGE" in body:
+            self._closed = True
+            raise RuntimeError("Target page, context or browser has been closed")
+        if "STUB_NAN" in body:
+            return float("nan")
+        if "STUB_EXIT_EARLY" in body:
+            os._exit(0)
+        if "STUB_HANG" in body:
+            time.sleep(60)
+            return True
+        return {"expr": body, "mainWorld": is_mw, "arg": arg}
+
+    def screenshot(self, type="png"):
+        return base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+
+class _Browser:
+    def __init__(self, main_world_eval):
+        self._main_world_eval = main_world_eval
+    def new_page(self):
+        return _Page(self._main_world_eval)
+
+class Camoucat:
+    def __init__(self, **kwargs):
+        self._kwargs = kwargs
+    def __enter__(self):
+        # Noisy stdout banner proves sidecar redirects fd 1 -> stderr safely.
+        print("NOISY CAMOUCAT BANNER ON STDOUT", flush=True)
+        safe = {k: ([a.value for a in v] if k == "exclude_addons" else v) for k, v in self._kwargs.items()}
+        with open(${JSON.stringify(launchLog)}, "w", encoding="utf-8") as fh:
+            json.dump(safe, fh)
+        with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        return _Browser(bool(self._kwargs.get("main_world_eval")))
+    def __exit__(self, *_exc):
+        return False
+`;
+  await mkdir(pkg, { recursive: true });
+  await writeFile(join(pkg, "__init__.py"), stub);
+  await writeFile(join(pkg, "sync_api.py"), "from camoucat import Camoucat\n");
+
+  const wrapper = join(dir, "python3-stub");
+  await writeFile(
+    wrapper,
+    `#!/bin/sh\nPYTHONPATH=${JSON.stringify(dir)}\${PYTHONPATH:+:$PYTHONPATH} exec python3 "$@"\n`,
+  );
+  await chmod(wrapper, 0o755);
+  return { pythonPath: wrapper, launchLog, pidFile };
+}
+
+async function makePackage(
+  t: TestContext,
+  code: string,
+  opts?: {
+    url?: URL;
+    pythonPath?: string;
+    browser?: Source["browser"];
+  },
+) {
+  const dir = await mkdtemp(join(tmpdir(), "camoucat-pkg-"));
+  const runner = createRunner();
+  t.after(async () => {
+    try {
+      await runner.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const zip = new AdmZip();
+  zip.addFile("handler.js", Buffer.from(code));
+  const bytes = zip.toBuffer();
+  const packagePath = join(dir, "county.zip");
+  await writeFile(packagePath, bytes);
+  const source: Source = {
+    county: "dallas",
+    site: "tx-publicsearch",
+    packagePath,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    hosts: opts?.url ? [opts.url.host] : [],
+    params: opts?.url ? { url: opts.url.href } : {},
+    docTypes: ["DT"],
+    ...(opts?.browser
+      ? { browser: opts.browser }
+      : opts?.pythonPath
+        ? {
+            browser: {
+              engine: "camoucat",
+              pythonPath: opts.pythonPath,
+              headless: true,
+              geoip: false,
+            },
+          }
+        : {}),
+  };
+  return { runner, source };
+}
+
+function makeGate(events: string[]): Gate {
+  return {
+    async acquire() {
+      events.push("acquire");
+      return "permit";
+    },
+    async release(id, status) {
+      events.push(`${id} ${status}`);
+    },
+    async challenge() {
+      events.push("challenge");
+    },
+  };
+}
+
+const sampleRow = {
+  state: "TX",
+  county: "dallas",
+  recordDate: "2026-12-15",
+  instrumentNumber: "202600185091",
+  requestIdentifier: "dallas-ps:202600185091",
+};
+
+test("config accepts runtime browser.engine chrome/camoucat and rejects invalid combinations", () => {
+  const base = {
+    nodeId: "mac-studio",
+    storage: { provider: "filesystem", root: "/tmp/archive" },
+    counties: {
+      dallas: {
+        enabled: false,
+        owner: "mac-studio",
+        state: "TX",
+        site: "dallas-ps",
+        hosts: ["dallas.tx.publicsearch.us"],
+        docTypes: ["DT"],
+        packagePath: "/tmp/dallas.zip",
+        sha256: "a".repeat(64),
+        backfill: { startFrom: "2026-12-15", through: "2026-01-01" },
+      },
+    },
+  };
+  const load = (extra: Record<string, unknown>) =>
+    readConfig(
+      JSON.stringify({
+        ...base,
+        counties: { dallas: { ...base.counties.dallas, ...extra } },
+      }),
+    );
+
+  assert.equal(load({}).counties.dallas.browser, undefined);
+  assert.deepEqual(
+    load({ browser: { engine: "chrome" } }).counties.dallas.browser,
+    { engine: "chrome" },
+  );
+  assert.deepEqual(
+    load({
+      enabled: true,
+      browser: { engine: "camoucat", pythonPath: "/opt/venv/bin/python3" },
+    }).counties.dallas.browser,
+    {
+      engine: "camoucat",
+      pythonPath: "/opt/venv/bin/python3",
+      headless: true,
+      geoip: true,
+    },
+  );
+  assert.deepEqual(
+    load({
+      browser: {
+        engine: "camoucat",
+        pythonPath: "/opt/venv/bin/python3",
+        headless: "virtual",
+        os: "linux",
+        geoip: false,
+      },
+    }).counties.dallas.browser,
+    {
+      engine: "camoucat",
+      pythonPath: "/opt/venv/bin/python3",
+      headless: "virtual",
+      os: "linux",
+      geoip: false,
+    },
+  );
+
+  assert.throws(() =>
+    load({ browser: { engine: "camoucat", pythonPath: "relative/python3" } }),
+  );
+  assert.throws(() => load({ browser: { engine: "camoucat" } }));
+  assert.throws(() =>
+    load({
+      browser: { engine: "chrome", pythonPath: "/opt/venv/bin/python3" },
+    }),
+  );
+  assert.throws(
+    () =>
+      load({
+        browser: { engine: "camoucat", pythonPath: "/opt/venv/bin/python3" },
+        browserPath:
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      }),
+    /camoucat/i,
+  );
+  assert.throws(
+    () =>
+      load({
+        browser: { engine: "camoucat", pythonPath: "/opt/venv/bin/python3" },
+        operatorBrowser: true,
+      }),
+    /camoucat/i,
+  );
+  assert.throws(
+    () =>
+      load({
+        browser: { engine: "camoucat", pythonPath: "/opt/venv/bin/python3" },
+        login: {
+          url: "https://dallas.tx.publicsearch.us/login",
+          deniedPath: "/denied",
+          region: "us-east-2",
+          username: "/user",
+          password: "/pass",
+        },
+      }),
+    /one session/i,
+  );
+});
+
+test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, mw: eval, screenshots and clean teardown", async (t) => {
+  const portal = await startMockPortal(t, { jsCheck: true });
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ row, tools, params }) {
+      return tools.browser.step("publicsearch-doc", async (page) => {
+        const landing = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 10000 });
+        if (landing.status !== 200) throw new Error("unexpected landing status " + landing.status);
+
+        const ready = await page.waitForWebSocketFrame(
+          (f) => f.direction === "received" && f.payload.includes('"authToken"'),
+          { timeoutMs: 5000 },
+        );
+        const token = JSON.parse(ready.payload).authToken;
+
+        const mwCheck = await page.evaluate("() => STUB_CHECK_WORLD", { x: 1 });
+        const isoCheck = await page.evaluate("() => STUB_CHECK_WORLD", { x: 2 }, { mainWorld: false });
+        if (!mwCheck.mainWorld || isoCheck.mainWorld) throw new Error("world mismatch");
+
+        let nanFailed = false;
+        try {
+          await page.evaluate("() => STUB_NAN");
+        } catch (err) {
+          nanFailed = /json|nan/i.test(String(err));
+        }
+        if (!nanFailed) throw new Error("NaN result should fail fast");
+
+        const sent = await page.evaluate(
+          "async (args) => STUB_IN_SESSION_WS(args)",
+          { token, docId: 330554124 },
+        );
+        if (!sent.sent) throw new Error("document request not sent");
+        const docFrame = await page.waitForWebSocketFrame(
+          (f) => f.direction === "received" && f.payload.includes('"type":"document"'),
+          { since: ready.seq, timeoutMs: 5000 },
+        );
+        const urls = JSON.parse(docFrame.payload).payload.urls;
+
+        const parts = [];
+        for (let i = 0; i < urls.length; i++) {
+          const reply = await page.fetch(new URL(urls[i], params.url).href);
+          if (reply.status !== 200) throw new Error("page fetch failed " + reply.status);
+          parts.push({ name: "page-" + String(i + 1).padStart(4, "0") + ".png", bytes: reply.body });
+        }
+
+        const shot = await page.screenshot();
+        if (!Buffer.isBuffer(shot) || !shot.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])))
+          throw new Error("invalid screenshot");
+
+        const history = await page.websocketFrames();
+        if (!history.urls.length || history.frames.length < 3 || history.lastSeq < docFrame.seq)
+          throw new Error("missing websocket history");
+
+        // Second goto blanks first and clears buffered URLs/frames while keeping sequence numbers monotonic.
+        await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 10000 });
+        const after = await page.websocketFrames();
+        if (
+          after.urls.length !== 1 ||
+          after.frames.some((f) => f.seq <= docFrame.seq || f.payload.includes("stale-before-nav")) ||
+          after.lastSeq <= history.lastSeq
+        )
+          throw new Error("stale frames or URLs leaked across goto");
+
+        await tools.store.saveDocument(row, parts);
+        return { sourceUrl: params.url + "doc/330554124", expectedParts: parts.length };
+      });
+    }
+    `,
+    {
+      url: portal.url,
+      browser: {
+        engine: "camoucat",
+        pythonPath: stub.pythonPath,
+        headless: true,
+        os: "macos",
+        geoip: true,
+      },
+    },
+  );
+
+  const events: string[] = [];
+  const result = await runner.fetch(source, sampleRow, makeGate(events));
+  assert.equal(result.kind, "ok");
+  assert.equal(result.expectedParts, 2);
+  assert.deepEqual(
+    result.parts.map((p) => p.name),
+    ["page-0001.png", "page-0002.png"],
+  );
+  assert.deepEqual(result.parts[0].bytes, PNG_PAGE_1);
+  assert.deepEqual(result.parts[1].bytes, PNG_PAGE_2);
+  assert.deepEqual(events, [
+    "acquire",
+    "permit 200",
+    "acquire",
+    "permit 200",
+    "acquire",
+    "permit 200",
+    "acquire",
+    "permit 200",
+  ]);
+  assert.deepEqual(JSON.parse(await readFile(stub.launchLog, "utf8")), {
+    headless: true,
+    exclude_addons: ["UBO"],
+    geoip: true,
+    main_world_eval: true,
+    telemetry: false,
+    os: "macos",
+  });
+
+  const pid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.ok(pid > 0);
+  await runner.close();
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only blocks while leaving HTTP counties untouched", async (t) => {
+  const stub = await createStubCamoucatPython(t);
+  const cases: MockPortalOptions[] = [
+    { challengeText: "Verify you are human" },
+    { challengeText: "Performing security verification" },
+    {
+      challengeText:
+        "example.com needs to review the security of your connection",
+    },
+    { challengeText: "Press & Hold to confirm you are human" },
+    {
+      challengeHtml:
+        '<!doctype html><html><head><title>Check</title></head><body><div class="cf-turnstile"></div></body></html>',
+    },
+    {
+      challengeHtml:
+        "<!doctype html><html><head><title>Attention Required!</title></head><body>Sorry, you have been blocked</body></html>",
+    },
+  ];
+
+  for (const opts of cases) {
+    const portal = await startMockPortal(t, opts);
+    const { runner, source } = await makePackage(
+      t,
+      `
+      export function open() {}
+      export async function fetch({ tools, params }) {
+        return tools.browser.step("landing", async (page) => {
+          await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+          await page.fetch(params.url + "files/page-1.png?sig=sig1");
+          return { sourceUrl: params.url };
+        });
+      }
+      `,
+      { url: portal.url, pythonPath: stub.pythonPath },
+    );
+    const events: string[] = [];
+    await assert.rejects(
+      runner.fetch(source, sampleRow, makeGate(events)),
+      /challenge|operator review/i,
+    );
+    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+    assert.deepEqual(portal.hits, ["GET /"]);
+  }
+
+  // Plain HTTP counties keep their original verification regex (not paused by Camoucat-only markers).
+  const httpPortal = await startMockPortal(t, {
+    challengeHtml:
+      '<html><body>Unusual activity notice <div class="cf-turnstile"></div></body></html>',
+  });
+  const httpPkg = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({ tools, params }) {
+      const r = await tools.http.request({ url: params.url });
+      return { rows: [], truncated: false, portalTotal: r.status };
+    }
+    `,
+    { url: httpPortal.url },
+  );
+  const httpEvents: string[] = [];
+  const listed = await httpPkg.runner.list(
+    httpPkg.source,
+    { from: "2026-12-15", to: "2026-12-15" },
+    makeGate(httpEvents),
+  );
+  assert.equal(listed.portalTotal, 200);
+  assert.deepEqual(httpEvents, ["acquire", "permit 200"]);
+});
+
+test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch redirects, and fails on hung goto", async (t) => {
+  const foreign = await startForeignServer(t);
+  const portal = await startMockPortal(t, { redirectTarget: foreign.url });
+  const stub = await createStubCamoucatPython(t);
+
+  // 1. fetch redirect blocked without contacting foreign host.
+  const fetchRedirect = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("redirect", async (page) => {
+        await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+        await page.fetch(params.url + "redirect-out");
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const redirectEvents: string[] = [];
+  await assert.rejects(
+    fetchRedirect.runner.fetch(
+      fetchRedirect.source,
+      sampleRow,
+      makeGate(redirectEvents),
+    ),
+    /redirect/i,
+  );
+  assert.equal(foreign.hits(), 0);
+  assert.deepEqual(redirectEvents, [
+    "acquire",
+    "permit 200",
+    "acquire",
+    "permit 302",
+  ]);
+
+  // 2. goto same-host redirect to /login is blocked and logged as 302.
+  const gotoRedirect = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("goto-redirect", async (page) => {
+        await page.goto(params.url + "redirect-same", { waitForWebSocket: true, timeoutMs: 5000 });
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const gotoRedirectEvents: string[] = [];
+  await assert.rejects(
+    gotoRedirect.runner.fetch(
+      gotoRedirect.source,
+      sampleRow,
+      makeGate(gotoRedirectEvents),
+    ),
+    /redirect/i,
+  );
+  assert.deepEqual(gotoRedirectEvents, ["acquire", "permit 302"]);
+
+  // 3. Failed/hung goto after an admitted page must NOT return the old page as 200.
+  const hungGoto = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("hung-goto", async (page) => {
+        await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+        await page.goto(params.url + "hang", { waitForWebSocket: true, timeoutMs: 300 });
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  await assert.rejects(
+    hungGoto.runner.fetch(hungGoto.source, sampleRow, makeGate([])),
+    /timed out|timeout|navigation/i,
+  );
+
+  // 4. Mid-session title-only challenge ("Attention Required!" over generic body) MUST pause the site.
+  const midChallenge = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("mid-challenge", async (page) => {
+        await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+        await page.evaluate("STUB_SET_STATE", {
+          title: "Attention Required!",
+          text: "Sorry, you have been blocked",
+        });
+        await page.waitForWebSocketFrame(() => false, { timeoutMs: 5000 });
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const midEvents: string[] = [];
+  await assert.rejects(
+    midChallenge.runner.fetch(
+      midChallenge.source,
+      sampleRow,
+      makeGate(midEvents),
+    ),
+    /challenge|operator review/i,
+  );
+  assert.ok(midEvents.includes("challenge"));
+
+  // 5. waitForWebSocket preserves 429 (cooldown) and 402 (restricted access) instead of timing out with status 0.
+  const statusPkg = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ row, tools, params }) {
+      return tools.browser.step("status-check", async (page) => {
+        const reply = await page.goto(params.url + row.path, { waitForWebSocket: true, timeoutMs: 5000 });
+        if (reply.status === 429) return { kind: "transient", reason: "rate-limited" };
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const limitedEvents: string[] = [];
+  const limited = await statusPkg.runner.fetch(
+    statusPkg.source,
+    { ...sampleRow, path: "429" } as typeof sampleRow,
+    makeGate(limitedEvents),
+  );
+  assert.equal(limited.kind, "transient");
+  assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
+
+  const paidEvents: string[] = [];
+  await assert.rejects(
+    statusPkg.runner.fetch(
+      statusPkg.source,
+      { ...sampleRow, path: "402" } as typeof sampleRow,
+      makeGate(paidEvents),
+    ),
+    /restricted access/i,
+  );
+  assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+
+  // 6. Slow 403 challenge honors overall deadline starting before goto and pauses the site.
+  const slowPkg = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("slow-challenge", async (page) => {
+        await page.goto(params.url + "slow-challenge", { waitForWebSocket: true, timeoutMs: 600 });
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const slowEvents: string[] = [];
+  const t0 = Date.now();
+  await assert.rejects(
+    slowPkg.runner.fetch(slowPkg.source, sampleRow, makeGate(slowEvents)),
+    /challenge|operator review/i,
+  );
+  assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
+  assert.deepEqual(slowEvents, ["acquire", "challenge", "permit 403"]);
+});
+
+test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath without orphans", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ row, tools, params }) {
+      return tools.browser.step("recover", async (page) => {
+        await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+        if (row.crashPage) {
+          await page.evaluate("STUB_CRASH_PAGE");
+        }
+        if (row.exitEarly) {
+          const p = page.evaluate("STUB_EXIT_EARLY");
+          const until = Date.now() + 180;
+          while (Date.now() < until) {}
+          await p;
+        }
+        if (row.hangRpc) {
+          await page.evaluate("STUB_HANG");
+        }
+        const img = await page.fetch(params.url + "files/page-1.png?sig=sig1");
+        await tools.store.saveDocument(row, [{ name: "page-0001.png", bytes: img.body }]);
+        return { sourceUrl: params.url, expectedParts: 1 };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+
+  // 1. Crash recovery.
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const firstPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  process.kill(firstPid, "SIGKILL");
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(firstPid, 0);
+      await new Promise((r) => setTimeout(r, 50));
+    } catch {
+      break;
+    }
+  }
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const secondPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(secondPid, firstPid);
+
+  // 2. RPC timeout kills wedged sidecar so the next step gets a fresh session.
+  const realSetTimeout = globalThis.setTimeout;
+  const mockTimer = t.mock.method(
+    globalThis,
+    "setTimeout",
+    (fn: () => void, ms?: number, ...rest: unknown[]) =>
+      realSetTimeout(fn, ms === 90000 ? 100 : ms, ...rest),
+  );
+  await assert.rejects(
+    runner.fetch(
+      source,
+      { ...sampleRow, hangRpc: true } as typeof sampleRow,
+      makeGate([]),
+    ),
+    /timed out/i,
+  );
+  mockTimer.mock.restore();
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const thirdPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(thirdPid, secondPid);
+
+  // 3. Firefox page crash (Python still alive) exits sidecar so next step spawns a fresh one.
+  await assert.rejects(
+    runner.fetch(
+      source,
+      { ...sampleRow, crashPage: true } as typeof sampleRow,
+      makeGate([]),
+    ),
+    /closed/i,
+  );
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(thirdPid, 0);
+      await new Promise((r) => setTimeout(r, 50));
+    } catch {
+      break;
+    }
+  }
+  assert.throws(() => process.kill(thirdPid, 0), { code: "ESRCH" });
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const fourthPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(fourthPid, thirdPid);
+
+  // 4. Sidecar exiting while the event loop is blocked past the RPC timer
+  //    (macOS zombie EPERM window) rejects cleanly without an uncaught error.
+  const mockZombieTimer = t.mock.method(
+    globalThis,
+    "setTimeout",
+    (fn: () => void, ms?: number, ...rest: unknown[]) =>
+      realSetTimeout(fn, ms === 90000 ? 50 : ms, ...rest),
+  );
+  await assert.rejects(
+    runner.fetch(
+      source,
+      { ...sampleRow, exitEarly: true } as typeof sampleRow,
+      makeGate([]),
+    ),
+    /timed out|exited/i,
+  );
+  mockZombieTimer.mock.restore();
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const fifthPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(fifthPid, fourthPid);
+  await runner.close();
+  assert.throws(() => process.kill(fifthPid, 0), { code: "ESRCH" });
+
+  // 5. Missing pythonPath fails cleanly without unhandled rejections.
+  await assert.rejects(
+    runner.fetch(
+      {
+        ...source,
+        browser: {
+          engine: "camoucat",
+          pythonPath: "/nonexistent/camoucat-python3",
+          headless: true,
+          geoip: false,
+        },
+      },
+      sampleRow,
+      makeGate([]),
+    ),
+    /failed to start|ENOENT/i,
+  );
+});
+
+// Real Camoucat browser integration test against the local mock portal.
+// Opt-in via CAMOUCAT_PYTHON=/path/to/venv/bin/python3 (mirrors CHROME_PATH).
+const camoucatPython = process.env.CAMOUCAT_PYTHON ?? "";
+const realCamoucat = {
+  skip:
+    (!camoucatPython || !existsSync(camoucatPython)) &&
+    "Set CAMOUCAT_PYTHON to a Python with camoucat==0.5.12 installed",
+  timeout: 120000,
+};
+
+test(
+  "real Camoucat browser completes local mock PublicSearch WS + signed PNG flow and fails closed on challenges",
+  realCamoucat,
+  async (t) => {
+    const foreign = await startForeignServer(t);
+    const portal = await startMockPortal(t, {
+      jsCheck: true,
+      redirectTarget: foreign.url,
+    });
+    const { runner, source } = await makePackage(
+      t,
+      `
+      export function open() {}
+      export async function fetch({ row, tools, params }) {
+        return tools.browser.step("real-publicsearch-mock", async (page) => {
+          const landing = await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 30000 });
+          if (landing.status !== 200) throw new Error("unexpected landing status " + landing.status);
+
+          const hasGlobalSocket = await page.evaluate("() => Boolean(globalThis.socket)");
+          if (hasGlobalSocket) throw new Error("unexpected globalThis.socket");
+
+          let nanFailed = false;
+          try {
+            await page.evaluate("() => NaN");
+          } catch (err) {
+            nanFailed = /json|nan/i.test(String(err));
+          }
+          if (!nanFailed) throw new Error("NaN result should fail fast");
+
+          const ready = await page.waitForWebSocketFrame(
+            (f) => f.direction === "received" && f.payload.includes('"authToken"'),
+            { timeoutMs: 15000 },
+          );
+          const token = JSON.parse(ready.payload).authToken;
+
+          const doc = await page.evaluate(
+            \`async ({ token, docId }) => {
+              return await new Promise((resolve, reject) => {
+                const ws = new WebSocket("ws://" + location.host + "/ws");
+                const timer = setTimeout(() => { ws.close(); reject(new Error("ws timeout")); }, 10000);
+                ws.onerror = () => { clearTimeout(timer); reject(new Error("ws error")); };
+                ws.onopen = () => {
+                  ws.send(JSON.stringify({
+                    type: "fetch-a-document",
+                    payload: { id: docId },
+                    authToken: token,
+                    correlationId: crypto.randomUUID(),
+                    sync: true,
+                  }));
+                };
+                ws.onmessage = (ev) => {
+                  const msg = JSON.parse(ev.data);
+                  if (msg.type === "document") {
+                    clearTimeout(timer);
+                    ws.close();
+                    resolve(msg.payload);
+                  }
+                };
+              });
+            }\`,
+            { token, docId: 330554124 },
+          );
+
+          const parts = [];
+          for (let i = 0; i < doc.urls.length; i++) {
+            const reply = await page.fetch(new URL(doc.urls[i], params.url).href);
+            if (reply.status !== 200) throw new Error("signed page failed " + reply.status);
+            parts.push({ name: "page-" + String(i + 1).padStart(4, "0") + ".png", bytes: reply.body });
+          }
+
+          const shot = await page.screenshot();
+          if (!shot.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])))
+            throw new Error("expected PNG diagnostic screenshot");
+
+          let redirectBlocked = false;
+          try {
+            await page.fetch(params.url + "redirect-out");
+          } catch (error) {
+            redirectBlocked = /redirect/i.test(String(error));
+          }
+          if (!redirectBlocked) throw new Error("redirect was not blocked");
+
+          // Verify hung goto after live WS rejects instead of returning stale 200.
+          let hangRejected = false;
+          try {
+            await page.goto(params.url + "hang", { waitForWebSocket: true, timeoutMs: 800 });
+          } catch {
+            hangRejected = true;
+          }
+          if (!hangRejected) throw new Error("hung goto returned stale page");
+
+          await tools.store.saveDocument(row, parts);
+          return { sourceUrl: params.url + "doc/330554124", expectedParts: parts.length };
+        });
+      }
+      `,
+      { url: portal.url, pythonPath: camoucatPython },
+    );
+
+    const events: string[] = [];
+    const result = await runner.fetch(source, sampleRow, makeGate(events));
+    assert.equal(result.kind, "ok");
+    assert.equal(result.expectedParts, 2);
+    assert.deepEqual(result.parts[0].bytes, PNG_PAGE_1);
+    assert.deepEqual(result.parts[1].bytes, PNG_PAGE_2);
+    assert.equal(foreign.hits(), 0);
+    assert.deepEqual(events, [
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 200",
+      "acquire",
+      "permit 302",
+      "acquire",
+      "permit 0",
+    ]);
+
+    // Turnstile DOM challenge pauses the site immediately.
+    portal.state.challengeHtml =
+      '<!doctype html><html><head><title>Check</title></head><body><div class="cf-turnstile"></div></body></html>';
+    const challengeEvents: string[] = [];
+    await assert.rejects(
+      runner.fetch(source, sampleRow, makeGate(challengeEvents)),
+      /challenge|operator review/i,
+    );
+    assert.deepEqual(challengeEvents, ["acquire", "challenge", "permit 403"]);
+  },
+);
+
+test(
+  "SIGKILLing the Node parent mid-evaluate escalates and leaves no orphan Camoucat processes",
+  realCamoucat,
+  async (t) => {
+    const portal = await startMockPortal(t);
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import { openCamoucat } from "./src/camoucat.ts";
+        const session = await openCamoucat(
+          { engine: "camoucat", pythonPath: ${JSON.stringify(camoucatPython)}, headless: true, geoip: false },
+          { allowedHosts: [${JSON.stringify(portal.url.host)}] },
+        );
+        await session.step(
+          async (_url, send) => send(),
+          async (page) => {
+            await page.goto(${JSON.stringify(portal.url.href)}, { waitForWebSocket: true, timeoutMs: 30000 });
+            console.log("READY");
+            await page.evaluate("() => new Promise(() => {})");
+          },
+        );
+        `,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    t.after(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        out += chunk;
+        if (out.includes("READY")) resolve();
+      });
+      child.once("exit", (code) =>
+        reject(new Error(`child exited before READY (${code})`)),
+      );
+    });
+    // Let the evaluate RPC enter Playwright before SIGKILLing the parent.
+    await new Promise((r) => setTimeout(r, 400));
+    const sidecarPid = Number(
+      execFileSync("pgrep", ["-P", String(child.pid)], {
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\s+/)[0],
+    );
+    assert.ok(sidecarPid > 0, "expected running sidecar child PID");
+
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+
+    let gone = false;
+    for (let i = 0; i < 120; i++) {
+      try {
+        process.kill(sidecarPid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch {
+        gone = true;
+        break;
+      }
+    }
+    assert.ok(
+      gone,
+      "sidecar and browser should terminate after parent SIGKILL",
+    );
+  },
+);
