@@ -86,7 +86,7 @@ async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
   denied?: (reply: Reply, sample: string) => boolean,
-  switchProfile?: () => never,
+  switchProfile?: () => void,
 ) {
   const id = await gate.acquire();
   let status = 0;
@@ -119,6 +119,7 @@ async function paced<T extends Reply>(
     ) {
       status = 0;
       switchProfile();
+      status = response.status;
     }
     if (challenge) {
       await gate.challenge();
@@ -256,9 +257,12 @@ function makeTools(source: Source, state: State, gate: Gate) {
       let unresolved = false;
       for (let attempt = 0; ; attempt++) {
         let rejected = false;
+        let ended = false;
         const reject =
           camoucat && attempt < CAMOUCAT_PROFILE_RETRIES
-            ? (): never => {
+            ? () => {
+                // Too late to retry: let the caller record the hold.
+                if (ended) return;
                 rejected = unresolved = true;
                 throw new Error("Camoucat profile rejected");
               }
@@ -314,7 +318,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
             });
           const result = await state.browser.step(
             async (url, send) => {
-              if (rejected) reject?.();
+              if (rejected) throw new Error("Camoucat profile rejected");
               checkDestination(source, url);
               return paced(
                 gate,
@@ -338,7 +342,10 @@ function makeTools(source: Source, state: State, gate: Gate) {
             source.browserPdfRedirect,
             source.browserSearchUrl,
             camoucat
-              ? async () => (reject ?? browser.hold)()
+              ? async () => {
+                  reject?.();
+                  await browser.hold();
+                }
               : async (html) => {
                   if (verification(html) || operatorHold(html))
                     return paced(gate, async () => {
@@ -348,10 +355,12 @@ function makeTools(source: Source, state: State, gate: Gate) {
                 },
           );
           if (unresolved) throw new Error("Browser needs operator review");
+          ended = true;
           return result;
         } catch (error) {
           if (error instanceof SilentSocketError) gate.blocked = true;
           if (!rejected) {
+            ended = true;
             if (unresolved) await gate.challenge();
             throw error;
           }

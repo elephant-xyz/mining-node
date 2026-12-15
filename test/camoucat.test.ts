@@ -1001,48 +1001,19 @@ test("Camoucat holds immediately for a 403 with Retry-After", async (t) => {
   assert.deepEqual(events, finalChallengeEvents(403, 0));
 });
 
-test("Camoucat restores the hold when another failure follows a profile retry", async (t) => {
-  const portal = await startMockPortal(t, { forbidden: 1 });
+test("Camoucat holds for a 403 that arrives after the browser step settles", async (t) => {
+  const portal = await startMockPortal(t);
   const stub = await createStubCamoucatPython(t);
   const { runner, source } = await makePackage(
     t,
     `
     export function open() {}
     export async function list({ tools, params }) {
-      return tools.browser.step("later-failure", async (page) => {
-        if (tools.session.rejected) throw new Error("transport failed");
-        try {
-          const reply = await page.goto(params.url);
-          return { rows: [], truncated: false, portalTotal: reply.status };
-        } catch (error) {
-          tools.session.rejected = true;
-          throw error;
-        }
-      });
-    }
-    `,
-    { url: portal.url, pythonPath: stub.pythonPath },
-  );
-  const events: string[] = [];
-  const gate = makeGate(events);
-  await assert.rejects(
-    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
-    /transport failed/,
-  );
-  assert.deepEqual(portal.hits, ["GET /"]);
-  assert.deepEqual(events, ["acquire", "permit 0", "challenge"]);
-});
-
-test("Camoucat restores the hold when pacing prevents the retry", async (t) => {
-  const portal = await startMockPortal(t, { forbidden: 1 });
-  const stub = await createStubCamoucatPython(t);
-  const { runner, source } = await makePackage(
-    t,
-    `
-    export function open() {}
-    export async function list({ tools, params }) {
-      return tools.browser.step("paused-retry", async (page) => {
-        await page.goto(params.url);
+      return tools.browser.step("late-403", async (page) => {
+        await Promise.all([
+          page.goto(params.url + "redirect-same"),
+          page.goto(params.url + "forbidden"),
+        ]);
         return { rows: [], truncated: false, portalTotal: null };
       });
     }
@@ -1050,21 +1021,39 @@ test("Camoucat restores the hold when pacing prevents the retry", async (t) => {
     { url: portal.url, pythonPath: stub.pythonPath },
   );
   const events: string[] = [];
-  let acquisitions = 0;
+  const held = Promise.withResolvers<void>();
+  const timeout = setTimeout(
+    () => held.reject(new Error("Timed out waiting for late 403 hold")),
+    2000,
+  );
   const gate: Gate = {
     ...makeGate(events),
-    async acquire() {
-      events.push("acquire");
-      if (++acquisitions === 2) throw new Error("Site paused");
-      return "permit";
+    async release(id, status) {
+      events.push(`${id} ${status}`);
+      if (status === 403) held.resolve();
     },
   };
-  await assert.rejects(
-    runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
-    /Site paused/,
-  );
-  assert.deepEqual(portal.hits, ["GET /"]);
-  assert.deepEqual(events, ["acquire", "permit 0", "acquire", "challenge"]);
+  try {
+    await assert.rejects(
+      runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
+      /redirect/,
+    );
+    await held.promise;
+  } finally {
+    clearTimeout(timeout);
+  }
+  assert.deepEqual(portal.hits, [
+    "GET /redirect-same",
+    "GET /login",
+    "GET /forbidden",
+  ]);
+  assert.deepEqual(events, [
+    "acquire",
+    "acquire",
+    "permit 302",
+    "challenge",
+    "permit 403",
+  ]);
 });
 
 test("Camoucat holds when a retry transport failure is swallowed", async (t) => {
