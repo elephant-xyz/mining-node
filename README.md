@@ -191,70 +191,53 @@ The fleet schedules ready work immediately through the same ownership, configura
 
 ## Extract loan fields (macOS)
 
-The node can read loan fields from archived documents with the free macOS OCR engines, Apple Vision and LiveText, and a rule-based parser (`src/parser.ts`). No document leaves the machine. Install the Xcode command-line tools (`xcode-select --install`) so `swiftc` is on the service `PATH`. On first use the node compiles `src/mac-ocr.swift` into `data/bin/` in the service working directory. LiveText is reached through a private Apple class, as the `ocrmac` package does. If a macOS update removes it, extraction continues with Vision alone and each record lists the engines it used.
+The node reads archived documents with the free macOS OCR engines, Apple Vision and LiveText. What the text means is not the node's: the rules live in county-scripts' signed `mortgage` package (`mortgage/` there), which the node installs like a county handler and verifies by sha256. No model is used and no document leaves the machine. Install the Xcode command-line tools (`xcode-select --install`) so `swiftc` is on the service `PATH`. On first use the node compiles `src/mac-ocr.swift` into `data/bin/` in the service working directory. LiveText is reached through a private Apple class, as the `ocrmac` package does. If a macOS update removes it, extraction continues with Vision alone and each record lists the engines it used.
 
 ```yaml
 extraction:
   enabled: true
   counties: [duval, tarrant]
   years: { from: 2026, through: 2019 }
-  pages: 2
   concurrency: 2
+  # optional: the package to use instead of the signed release named "mortgage"
+  # package: { packagePath: /abs/path/mortgage.zip, sha256: <hex> }
+  # elephantCli: /abs/path/elephant-cli
 ```
 
 - Each listed county needs an entry under `counties` for its state. Downloads for that county may stay disabled.
 - `DocumentExtractor/<county>` walks `documents/<ST>/<county>/<year>/` newest year first, in batches of `batch` (32). It processes documents without a record, then waits `idleMs` (one hour) before the next pass. The node starts each county's loop from its poll on macOS.
-- It reads the first `pages` pages. A short first page without any instrument wording counts as a county cover sheet and is skipped.
-- `parcel_id` is the parcel or tax account number as the instrument prints it ("APN #", "Parcel ID Number", "Tax Parcel Number", "Assessor's Parcel No.", or "PIN" in the header). If the first pages do not show it, the node also checks a skipped cover sheet and the next page. `method.parcelPage` records where it was found. About half of recorded mortgages print one; the format follows the county's own numbering, so normalize it before joining to parcels.
-- It writes `extracted/<ST>/<county>/<year>/<instrument>.json` and never overwrites one. Fields: `loan_amount`, `note_amount`, `note_date`, `end_date`, `term_months`, `mortgage_type`, `prepayment_penalty_indicator`, `mers_min`, `parcel_id`, plus `lender_name` and `borrower_names` as read from the document. The county index stays the source for parties.
-- Each field comes from Vision, or from LiveText when Vision left it blank. `sources` names the engine per field. A missing loan amount, note date or maturity date, or a disagreement between the engines on one of them, sets `needs_review` and lists the reasons. Values are never guessed.
-- A document that fails three times gets a record with `needs_review` and the reason. To redo one, delete its record.
+- Per document the node OCRs the first `pagesToRead` stored pages (the package's number) in one call, has the package order each page's text, and hands the page texts and the recording date to the package's `record()`. A stored page that is not an image (a county error text) is skipped and noted for review.
+- It writes `extracted/<ST>/<county>/<year>/<instrument>.json` (the package's fields, `sources`, `checks` and `review`, plus `needs_review`, and `method` with the package name, version and sha256, the engines, pages and OCR time) and `<instrument>.pages.json` (each page's text per engine, kept for the CLI's captures). It never overwrites a record. A document that fails three times gets a record with `needs_review` and the reason. To redo one, delete its record.
 - `/DocumentExtractor/<county>/status` reports the current year, passes and counts.
 
 ### County readiness gate
 
-Before enabling extraction for a county, check that the parser reads it without changes. The gate uses no model: it extracts a reproducible random sample and reports how often each field was filled and how often a record contradicts itself or the county index.
+Before enabling extraction for a county, check that the package reads it. The gate extracts a reproducible random sample and asks the package for its verdict (`gateReport`, with the package's `gateThresholds`; `thresholds` overrides them).
 
 ```sh
 curl 127.0.0.1:18080/ExtractionGate/duval-1/run/send --json '{"county":"duval","size":50}'
 curl -X POST 127.0.0.1:18080/ExtractionGate/duval-1/status
 ```
 
-- The sample comes from the last three years by default (`years` overrides it) and depends only on the gate key or `seed`. Its records go to `gates/<county>/<parserVersion>/<gate>/records/`, never to the extraction output, and the report to `report.json` beside them.
-- Every extracted record carries `checks`: the loan amount in figures against the amount written in words, the note date against the recording date and the maturity, a whole-year term, and agreement between Vision and LiveText.
-- The verdict is PASS when at most 1 amount disagrees with its words, at most 1 document has impossible dates, at most 3 have engine disagreements, at most 2 cannot be read, and loan amount, note date and maturity are each filled on at least 60% of documents. Override any limit with `thresholds`.
-- After a parser change, gate the county on a new sample (a new key), then replay every enabled county's saved sample with `bases` from its report and `baseline` set to its gate prefix. Any field that was filled before and now differs or is blank fails the gate.
+- The sample comes from the last three years by default (`years` overrides it) and depends only on the gate key or `seed`. Its records go to `gates/<county>/<packageVersion>/<gate>/records/`, never to the extraction output, and the report to `report.json` beside them.
+- After a package change, gate the county on a new sample (a new key), then replay every enabled county's saved sample with `bases` from its report and `baseline` set to its gate prefix.
 - Gate samples hold real documents' fields. Keep them in the archive, not in the repository.
 
-### Build the Mortgage group for Atlas
+### Package each property for Atlas
 
 ```bash
 set -a; . ~/.config/oracle/filebase-mortgage.env; set +a   # FILEBASE_ACCESS_KEY, _SECRET_KEY, _BUCKET
 node src/mortgage-group-cli.ts --state FL --county duval --pin
 ```
 
-This turns a county's extraction records into `data/groups/<county>/`, one directory per
-parcel, written entirely from the documents (no lookups):
+The node writes no lexicon records. For each county it:
 
-- `parcel` `{"parcel_identifier"}` in the county's published form, from the county's
-  county-scripts handler (`parcelIdentifier(printed)`; Duval adds an `R`, Hillsborough and
-  Wake rearrange their PINs). A county whose handler has no rule has its loans held back →
-  `parcel_has_loan` → `loan`. Identical content gives the identical CID, so the loan joins the
-  county's parcel by design (checked on Duval: same CID as the published parcel).
-- `loan` → `loan_has_file` → `file`: every stored page pinned to IPFS (`ipfs_url`), read back
-  through the gateway and checked by sha256 before its CID is used; `original_url` is the
-  county's document URL
-- `person` / `company` → `*_has_loan` → `loan`: the borrowers as printed, with the lexicon's
-  fields, so a borrower written as the county writes the owner is the same CID
-- `source_http_request` → `source_http_request_has_source_document` → `source_document`: the
-  OCR text the loan was read from, inline (gzip)
-- Seed: the printed address → `address_has_parcel` → the same parcel
+1. Asks the package's `seed(record, parcelIdentifier)` for each loan's parcel and address. The parcel rule is the county's county-scripts handler (`parcelIdentifier(printed)`). A loan without a parcel number in the county's form, without a printed address, or in a county without a rule is held back in `held.json` with its reason.
+2. Pins every stored file of each loan to IPFS (Filebase), reads it back through the gateway and checks its sha256 before using the CID.
+3. Prepares one Elephant CLI input per parcel: `parcel.json` `{"parcel_identifier"}`, `address.json`, `captures.json` and `captures/` (a receipt with each loan's instrument, dates, document URL and pinned files, and each page's OCR text per engine).
+4. Runs `elephant-cli package --handler <the package's handler.js> --data-group Mortgage` on it. The CLI runs the package's transform (loan, file with `ipfs_url`, person/company, and their relationships to the parcel), builds the Seed from the parcel and address, embeds the captures as `source_document`, validates against the lexicon, hashes and self-checks the archive: `properties/<parcel>/property.car`, `hashed.zip`, `hash-results.csv`.
 
-A loan without a parcel number in the county's form, or without a printed address, goes to
-`data/groups/<county>.held.json` with its reason. Without `--pin` the files keep
-`ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage`
-group is refused unless `--allow-replace`, because a new archive replaces the old one. Then
-validate and publish the directory with the Oracle's `elephant-cli` sequence.
+Identical parcel content gives the identical CID, so a loan joins the county's published parcel by design (checked on Duval). Without `--pin` the files keep `ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage` group is refused unless `--allow-replace`, because a new archive replaces the old one. Combining the per-property archives into the county's Mortgage archive for Atlas is the publication step's.
 
 ## Verification
 

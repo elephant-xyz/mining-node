@@ -1,29 +1,29 @@
-// Loan-field extraction from stored mortgage documents with the free macOS OCR engines
-// (Apple Vision and LiveText) and the rule-based parser. macOS only.
+// Loan-field extraction from stored mortgage documents with the free macOS OCR engines (Apple
+// Vision and LiveText). macOS only.
 //
-// For each archived document: read its first pages, OCR them with both engines, parse each
-// engine's text, keep Vision's value for each field and fall back to LiveText's when Vision's
-// is blank, then write extracted/<ST>/<county>/<year>/<instrument>.json next to the archive.
-// Blank key fields or engine disagreements set needs_review; nothing is guessed.
+// The node runs the engine: it reads a document's first pages from the archive, OCRs them with
+// both engines, and stores what the shared mortgage package (county-scripts, see
+// mortgage-package.ts) makes of them:
+//   extracted/<ST>/<county>/<year>/<instrument>.json        the extraction record
+//   extracted/<ST>/<county>/<year>/<instrument>.pages.json  each page's text per engine
+// Every rule that decides a value is in the package; each record names the package that made
+// it (method.package). The page texts are what the Elephant CLI transform reads later.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { checkRecord } from "./checks.ts";
 import {
-  extract,
-  fieldNames,
-  parcelId,
-  termFromDates,
-  type Fields,
+  packageStamp,
+  type Engine,
+  type LoadedPackage,
   type OcrItem,
-} from "./parser.ts";
+  type PageText,
+} from "./mortgage-package.ts";
 
 const run = promisify(execFile);
-export const parserVersion = "mac-ocr-regex-3";
-export type Engine = "vision" | "livetext";
+export type { Engine };
 export type OcrPage = Partial<Record<Engine, OcrItem[]>>;
 export type Ocr = (
   files: string[],
@@ -78,15 +78,6 @@ export async function macOcr(binDirectory = "data/bin"): Promise<Ocr> {
   };
 }
 
-// ---------- combining the engines ----------
-
-const keyFields = ["loan_amount", "note_date", "maturity_date"] as const;
-const mortgageType = {
-  FHA: "Fha",
-  VA: "Va",
-  USDA: "UsdaRuralDevelopment",
-  GSE: "Conventional",
-};
 // A stored page must be a real image or PDF: some county sites answer a page request with an
 // error text that the archive saved under the page's name.
 export function isPageFile(bytes: Buffer) {
@@ -100,74 +91,10 @@ export function isPageFile(bytes: Buffer) {
   );
 }
 
-// Fields read again from the following page when the first pages left them blank: the
-// property clause, parcel number and riders often continue there. Party names and the
-// MERS MIN are defined on the first pages only.
-const laterPage = [
-  "loan_amount",
-  "note_date",
-  "maturity_date",
-  "term_months",
-  "program",
-  "prepayment_penalty",
-  "parcel_id",
-  "trustee_name",
-  "property_address",
-  "legal_description",
-  "condominium_rider",
-  "pud_rider",
-  "interest_rate_type",
-  "loan_purpose",
-  "lien_priority",
-  "occupancy",
-] as const;
-
-const blank = (v: unknown) => v === null || (Array.isArray(v) && !v.length);
-const same = (a: unknown, b: unknown) =>
-  JSON.stringify(a) === JSON.stringify(b);
-
-export function textOf(
-  pages: OcrPage[],
-  engine: Engine,
-  orderPage: (i: OcrItem[]) => string,
-) {
-  return pages
-    .map((p, i) => `=== PAGE ${i + 1} ===\n` + orderPage(p[engine] ?? []))
-    .join("\n");
-}
-
-// Vision first; LiveText fills a field only when Vision left it blank.
-export function combine(results: Partial<Record<Engine, Fields>>) {
-  const order = (["vision", "livetext"] as const).filter((e) => results[e]);
-  const fields = {} as Record<(typeof fieldNames)[number], unknown>;
-  const sources: Record<string, Engine> = {};
-  const review: string[] = [];
-  for (const name of fieldNames) {
-    const engine = order.find((e) => !blank(results[e]![name]));
-    fields[name] = engine ? results[engine]![name] : null;
-    if (engine) sources[name] = engine;
-  }
-  for (const name of keyFields) {
-    if (blank(fields[name])) review.push("missing " + name);
-    const [a, b] = order.map((e) => results[e]![name]);
-    if (order.length === 2 && !blank(a) && !blank(b) && !same(a, b))
-      review.push("engines disagree on " + name);
-  }
-  return { fields: fields as Fields, sources, review };
-}
-
-// A county cover sheet (e-recording receipt, return-to page) carries none of the instrument's
-// own wording; the mortgage itself then starts on the next page.
-// It is short; a full page of an instrument is not, whatever its wording.
-export function isCoverSheet(text: string) {
-  const lines = text.split("\n").filter((l) => l.trim()).length;
-  return (
-    lines < 40 &&
-    !/Borrower\W{0,3}\s*(is|a|i)\b|DEFINITIONS|Security Instrument|promissory note|trustor|mortgagor|grantor|"Owner"|"Lender"/i.test(
-      text,
-    )
-  );
-}
+export const recordKey = (outputPrefix: string, manifest: Manifest) =>
+  `${outputPrefix}/${manifest.state}/${manifest.county}/${/^\d{4}/.exec(manifest.recordDate)?.[0] ?? "unknown-year"}/${manifest.instrumentNumber}.json`;
+export const pagesKey = (recordKey: string) =>
+  recordKey.replace(/\.json$/, ".pages.json");
 
 // ---------- one document ----------
 
@@ -175,37 +102,34 @@ export async function extractDocument(
   store: Store,
   base: string, // documents/<ST>/<county>/<year>/<instrument>/
   ocr: Ocr,
-  orderPage: (i: OcrItem[]) => string,
+  mortgage: LoadedPackage,
   {
-    pages = 2,
     engines = ["vision", "livetext"] as Engine[],
     outputPrefix = "extracted",
-    keepText = false, // also store the OCR text beside the record (gate review only)
   } = {},
 ): Promise<"extracted" | "review" | "exists" | "missing"> {
+  const { pkg } = mortgage;
   const raw = await store.get(base + "index.json");
   if (!raw) return "missing";
   const manifest = JSON.parse(raw.toString()) as Manifest;
-  const year = /^\d{4}/.exec(manifest.recordDate)?.[0] ?? "unknown-year";
-  const instrument = base.split("/").at(-2)!;
-  const key = `${outputPrefix}/${manifest.state}/${manifest.county}/${year}/${instrument}.json`;
+  manifest.instrumentNumber ??= base.split("/").at(-2)!;
+  const key = recordKey(outputPrefix, manifest);
   if (await store.get(key)) return "exists";
 
   const dir = join(tmpdir(), "mining-ocr-" + randomUUID());
   await mkdir(dir, { recursive: true, mode: 0o700 });
   try {
     const pdf = manifest.contentType === "application/pdf";
-    // Fetch one page more than needed so a cover sheet can be skipped without a second fetch.
-    const want = Array.from({ length: pages + 1 }, (_, i) => i + 1);
+    const want = pkg.pagesToRead;
     const stored =
       manifest.files ??
       (manifest.objectKey ? [{ key: manifest.objectKey }] : []);
     if (!stored.length) return "missing";
     const files: string[] = [];
     const notPages: string[] = [];
-    // Read past stored pages that are not images (see isPageFile), up to pages + 2 real ones.
+    // Read past stored pages that are not images (see isPageFile).
     for (const file of pdf ? stored.slice(0, 1) : stored) {
-      if (files.length === pages + 2) break;
+      if (files.length === want) break;
       const bytes = await store.get(file.key);
       if (!bytes) return "missing";
       if (!isPageFile(bytes)) {
@@ -217,80 +141,17 @@ export async function extractDocument(
       files.push(path);
     }
     if (!files.length) return "missing";
-    let out = await ocr(
-      pdf ? files : files.slice(0, pages),
-      pdf ? want.slice(0, pages) : [],
+    const out = await ocr(
+      files,
+      pdf ? Array.from({ length: want }, (_, i) => i + 1) : [],
       engines,
     );
-    let used = want.slice(0, out.pages.length);
-    let cover: OcrPage | undefined;
-    if (
-      out.pages.length &&
-      isCoverSheet(textOf(out.pages.slice(0, 1), "vision", orderPage))
-    ) {
-      const next = await ocr(
-        pdf ? files : files.slice(1, pages + 1),
-        pdf ? want.slice(1) : [],
-        engines,
-      );
-      if (next.pages.length) {
-        cover = out.pages[0];
-        out = { ...next, seconds: out.seconds + next.seconds };
-        used = want.slice(1, 1 + next.pages.length);
-      }
-    }
-    const parsed: Partial<Record<Engine, Fields>> = {};
-    for (const engine of engines) {
-      if (engine === "livetext" && !out.livetext) continue;
-      parsed[engine] = extract(textOf(out.pages, engine, orderPage));
-    }
-    const { fields, sources, review } = combine(parsed);
-    // The property clause, parcel number and riders often continue on the next page; a
-    // parcel number may also sit on a county cover sheet. Read the next page with both
-    // engines and fill only what is still blank, Vision first, then LiveText.
-    let extraPage: number | undefined;
-    let extraPages: OcrPage[] = [];
-    const next = used.at(-1)! + 1;
-    const input = pdf ? files : files.slice(next - 1, next);
-    if (laterPage.some((f) => blank(fields[f])) && input.length) {
-      const more = await ocr(input, pdf ? [next] : [], engines);
-      out.seconds += more.seconds;
-      if (more.pages[0]) {
-        extraPages = [more.pages[0]];
-        extraPage = next;
-      }
-    }
-    const allPages = [...out.pages, ...extraPages];
-    const parcelBefore = fields.parcel_id;
-    if (extraPages.length)
-      for (const engine of Object.keys(parsed) as Engine[]) {
-        const again = extract(textOf(allPages, engine, orderPage));
-        for (const f of laterPage)
-          if (blank(fields[f]) && !blank(again[f])) {
-            (fields as Record<string, unknown>)[f] = again[f];
-            sources[f] = engine;
-          }
-      }
-    let parcelPage: number | undefined =
-      !parcelBefore && fields.parcel_id ? extraPage : undefined;
-    if (!fields.parcel_id && cover)
-      for (const engine of ["vision", "livetext"] as const) {
-        const id = cover[engine] ? parcelId(orderPage(cover[engine])) : null;
-        if (id) {
-          fields.parcel_id = id;
-          sources.parcel_id = engine;
-          parcelPage = 1;
-          break;
-        }
-      }
-    fields.term_months =
-      termFromDates(fields.note_date, fields.maturity_date) ??
-      fields.term_months;
-    for (const f of ["loan_amount", "note_date", "maturity_date"] as const)
-      if (!blank(fields[f])) {
-        const i = review.indexOf("missing " + f);
-        if (i >= 0) review.splice(i, 1);
-      }
+    const used = engines.filter((e) => e !== "livetext" || out.livetext);
+    const pages: PageText[] = out.pages.map((page) =>
+      Object.fromEntries(used.map((e) => [e, pkg.orderPage(page[e] ?? [])])),
+    );
+    const read = pkg.record(pages, manifest.recordDate);
+    const review = [...read.review];
     if (notPages.length)
       review.push("stored pages are not images: " + notPages.join(", "));
     const record = {
@@ -300,67 +161,22 @@ export async function extractDocument(
       state: manifest.state,
       recordDate: manifest.recordDate,
       docType: manifest.docType ?? null,
-      loan_amount: fields.loan_amount,
-      note_amount: fields.loan_amount,
-      note_date: fields.note_date,
-      end_date: fields.maturity_date,
-      term_months: fields.term_months,
-      mortgage_type: fields.program ? mortgageType[fields.program] : null,
-      prepayment_penalty_indicator: fields.prepayment_penalty,
-      mers_min: fields.mers_min,
-      parcel_id: fields.parcel_id,
-      trustee_name: fields.trustee_name,
-      property_address: fields.property_address,
-      legal_description: fields.legal_description,
-      condominium_rider: fields.condominium_rider,
-      pud_rider: fields.pud_rider,
-      interest_rate_type: fields.interest_rate_type,
-      loan_purpose: fields.loan_purpose,
-      lien_priority: fields.lien_priority,
-      occupancy: fields.occupancy,
-      // Names read from the document. The county index stays the source of truth for parties.
-      lender_name: fields.lender,
-      borrower_names: fields.borrowers,
-      sources,
+      ...read.fields,
+      sources: read.sources,
       needs_review: review.length > 0,
       review,
-      checks: checkRecord(
-        {
-          loan_amount: fields.loan_amount,
-          note_date: fields.note_date,
-          end_date: fields.maturity_date,
-          term_months: fields.term_months,
-          review,
-        },
-        Object.keys(parsed).map((e) =>
-          textOf(allPages, e as Engine, orderPage),
-        ),
-        manifest.recordDate,
-      ),
+      checks: read.checks,
       method: {
-        parser: parserVersion,
-        engines: Object.keys(parsed),
-        pages: extraPage ? [...used, extraPage] : used,
-        parcelPage,
+        package: packageStamp(mortgage),
+        engines: used,
+        pages: read.pages,
         ocrSeconds: Math.round(out.seconds * 10) / 10,
       },
       extractedAt: new Date().toISOString(),
     };
     try {
+      await store.put(pagesKey(key), Buffer.from(JSON.stringify(pages)), true);
       await store.put(key, Buffer.from(JSON.stringify(record, null, 2)), false);
-      if (keepText)
-        await store.put(
-          key.replace(/\.json$/, ".txt"),
-          Buffer.from(
-            Object.keys(parsed)
-              .map(
-                (e) =>
-                  `##### ${e}\n` + textOf(allPages, e as Engine, orderPage),
-              )
-              .join("\n"),
-          ),
-          true,
-        );
     } catch (error) {
       // A replayed attempt may already have written this record with another timestamp.
       if (!(await store.get(key))) throw error;
@@ -384,7 +200,8 @@ export async function pending(
 ) {
   const done = new Set<string>();
   for await (const key of list(`${outputPrefix}/${state}/${county}/${year}/`))
-    if (key.endsWith(".json")) done.add(key.split("/").at(-1)!.slice(0, -5));
+    if (key.endsWith(".json") && !key.endsWith(".pages.json"))
+      done.add(key.split("/").at(-1)!.slice(0, -5));
   const bases: string[] = [];
   for await (const key of list(`documents/${state}/${county}/${year}/`)) {
     const m = /^(documents\/[^/]+\/[^/]+\/\d{4}\/([^/]+)\/)index\.json$/.exec(

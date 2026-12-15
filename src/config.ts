@@ -107,7 +107,16 @@ const extraction = z.strictObject({
     from: z.int().min(1800).max(2100),
     through: z.int().min(1800).max(2100),
   }),
-  pages: z.int().min(1).max(4).default(2),
+  // The shared mortgage package (county-scripts dist/mortgage.zip). Leave it out to use the
+  // one the signed county-scripts release installed; set it to pin a build.
+  package: z
+    .strictObject({
+      packagePath: absolute,
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    })
+    .optional(),
+  // The Elephant CLI 2 binary that runs the package's transform, hash and validate.
+  elephantCli: z.string().min(1).default("elephant-cli"),
   engines: z
     .array(z.enum(["vision", "livetext"]))
     .min(1)

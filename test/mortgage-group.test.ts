@@ -1,60 +1,15 @@
-// Mortgage group transform and IPFS pinning, with invented values and fake services only.
+// The node's part of publishing: pin the documents, hand the Elephant CLI its prepared input and
+// run transform, hash and validate. The mortgage package decides the seed and writes the records
+// (tested in county-scripts); a fake package and a fake CLI stand in. Invented values only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  mkdtempSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import AdmZip from "adm-zip";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
-import {
-  buildMortgageGroup,
-  personName,
-  sourceRequest,
-} from "../src/mortgage-group.ts";
-
-test("split a source URL the way the lexicon wants it", () => {
-  assert.deepEqual(
-    sourceRequest(
-      "https://recorder.example.gov/recdocdata/docs.aspx?rec=20250328201&suf=&pg=1",
-    ),
-    {
-      method: "GET",
-      url: "https://recorder.example.gov/recdocdata/docs.aspx",
-      multiValueQueryString: { rec: ["20250328201"], suf: [""], pg: ["1"] },
-    },
-  );
-  assert.deepEqual(sourceRequest("https://rod.example.gov/web/"), {
-    method: "GET",
-    url: "https://rod.example.gov/web",
-  });
-  // Path characters the pattern does not allow are percent-encoded.
-  assert.equal(
-    sourceRequest("https://clerk.example.gov/api/Watermark/A+b=").url,
-    "https://clerk.example.gov/api/Watermark/A%2Bb%3D",
-  );
-});
-
-test("split a borrower's printed name, or leave it out", () => {
-  assert.deepEqual(personName("JOHN R SAMPLE JR"), {
-    first_name: "John",
-    middle_name: "R",
-    last_name: "Sample",
-    suffix_name: "Jr.",
-  });
-  assert.deepEqual(personName("MARY-ANN O'SAMPLE"), {
-    first_name: "Mary-Ann",
-    middle_name: null,
-    last_name: "O'Sample",
-    suffix_name: null,
-  });
-  assert.equal(personName("SAMPLE"), null);
-});
+import { buildMortgageGroup, type Cli } from "../src/mortgage-group.ts";
+import { fakeLoaded } from "./fake-mortgage.ts";
 
 test("pin a document and accept it only when the gateway serves the same bytes", async () => {
   const bytes = new Uint8Array([1, 2, 3, 4]);
@@ -112,19 +67,12 @@ test("pin a document and accept it only when the gateway serves the same bytes",
   );
 });
 
-// ---------- one county, end to end with fakes ----------
-
-// The county's rule comes from its county-scripts handler; this is Duval's.
-const duvalRule = (printed: string) => {
-  const id = printed.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return /^\d{10}[A-Z]$/.test(id) ? id : /^\d{10}$/.test(id) ? id + "R" : null;
-};
-
-const SEED = "bafkreiseedschema";
-const MORTGAGE = "bafkreimortgageschema";
-
 function county(mortgageGroup = false) {
   const dir = mkdtempSync(join(tmpdir(), "mortgage-group-"));
+  const pkgZip = new AdmZip();
+  pkgZip.addFile("handler.js", Buffer.from("export const version = 'test-1';"));
+  pkgZip.writeZip(join(dir, "mortgage.zip"));
+  const mortgage = { ...fakeLoaded, packagePath: join(dir, "mortgage.zip") };
   mkdirSync(join(dir, "atlas", "counties", "FL"), { recursive: true });
   writeFileSync(
     join(dir, "atlas", "counties", "FL", "duval.json"),
@@ -141,12 +89,7 @@ function county(mortgageGroup = false) {
     }),
   );
   const data = new Map<string, Buffer>();
-  const doc = (
-    inst: string,
-    parcel: string | null,
-    address: string | null,
-    names: string[],
-  ) => {
+  const doc = (inst: string, parcel: string | null, address: string | null) => {
     const base = `documents/FL/duval/2026/${inst}/`;
     data.set(
       base + "index.json",
@@ -154,20 +97,21 @@ function county(mortgageGroup = false) {
         JSON.stringify({
           requestIdentifier: "duval-or:" + inst,
           instrumentNumber: inst,
-          sourceUrl: `https://clerk.example.gov/docs.aspx?rec=${inst}`,
-          contentType: "image/png",
-          files: [
-            { key: base + "page-0001.png" },
-            { key: base + "page-0002.png" },
-          ],
+          sourceUrl: `https://clerk.example.gov/doc/${inst}`,
+          contentType: "application/pdf",
+          files: [{ key: base + "document.pdf" }],
         }),
       ),
     );
-    data.set(base + "page-0001.png", Buffer.from("png-1-" + inst));
-    data.set(base + "page-0002.png", Buffer.from("png-2-" + inst));
+    data.set(base + "document.pdf", Buffer.from("%PDF-1.7 " + inst));
     data.set(
-      `extracted/FL/duval/2026/${inst}.txt`,
-      Buffer.from("OCR TEXT OF " + inst),
+      `extracted/FL/duval/2026/${inst}.pages.json`,
+      Buffer.from(
+        JSON.stringify([
+          { vision: "page one of " + inst, livetext: "page one" },
+          { vision: "page two" },
+        ]),
+      ),
     );
     return {
       instrumentNumber: inst,
@@ -177,64 +121,51 @@ function county(mortgageGroup = false) {
       county: "duval",
       parcel_id: parcel,
       property_address: address,
-      borrower_names: names,
-      loan_amount: 82770,
-      note_amount: 82770,
-      note_date: "2026-09-18",
-      end_date: "2046-10-01",
-      term_months: 240,
-      mers_min: null,
-      lender_name: "EXAMPLE EQ, LLC",
     };
   };
   const records = [
-    doc("D1", "012916-0305", "1 OAK RD, TESTVILLE, FL 32210", [
-      "JOHN R SAMPLE",
-      "EXAMPLE HOLDINGS LLC",
-    ]),
-    doc("D2", "0129160305", "1 Oak Road, Testville, Florida 32210", [
-      "ANN SAMPLE",
-    ]), // same parcel
-    doc("D3", "30293K-F-9", "2 ELM ST, TESTVILLE, FL 32210", ["JO SAMPLE"]), // not a Duval RE number
-    doc("D4", null, "3 PINE ST", ["AL SAMPLE"]), // no parcel number
-    doc("D5", "0574310000", null, ["BO SAMPLE"]), // no printed address
+    doc("D1", "012916-0305", "1 OAK RD, TESTVILLE, FL 32210"),
+    doc("D2", "0129160305", "1 Oak Road"), // a second loan on the same parcel
+    doc("D3", null, "2 ELM ST"), // the package holds it back
   ];
-  const store = {
-    async get(k: string) {
-      return data.get(k) ?? null;
-    },
-    async put() {},
-  };
+  const store = { get: async (k: string) => data.get(k) ?? null };
   return {
     dir,
     store,
     records,
-    atlas: {
-      atlasDir: join(dir, "atlas"),
-      schemas: { Seed: SEED, Mortgage: MORTGAGE },
-    },
+    mortgage,
+    atlas: { atlasDir: join(dir, "atlas") },
   };
 }
+const duvalRule = (printed: string) => {
+  const id = printed.replace(/[^0-9A-Z]/g, "");
+  return /^\d{10}$/.test(id) ? id + "R" : null;
+};
 
-test("write one property directory per parcel from the document, linked by content", async () => {
-  const { dir, store, records, atlas } = county();
+test("prepare one CLI input per property and package it with the package's handler", async () => {
+  const { dir, store, records, mortgage, atlas } = county();
+  const calls: string[][] = [];
+  const inputs: AdmZip[] = [];
+  const cli: Cli = async (args) => {
+    calls.push(args);
+    inputs.push(new AdmZip(args[args.indexOf("--input-zip") + 1]));
+    return {
+      ok: true,
+      report: { ok: true, property_cid: "bafyprop" + calls.length },
+    };
+  };
   const pins: string[] = [];
   const pin = async (bytes: Uint8Array, fileName: string) => {
     pins.push(fileName);
-    const cid =
-      "bafkrei" +
-      sha256Hex(bytes)
-        .slice(0, 20)
-        .replace(/[0189]/g, "a");
     return {
-      cid,
-      ipfsUrl: "ipfs://" + cid,
+      cid: "bafkreix",
+      ipfsUrl: "ipfs://bafkreix" + pins.length,
       gatewayUrl: "",
       bytes: bytes.length,
       sha256: sha256Hex(bytes),
     };
   };
-  const out = join(dir, "groups", "duval");
+  const out = join(dir, "out");
   const result = await buildMortgageGroup({
     store,
     records: records as never,
@@ -242,117 +173,115 @@ test("write one property directory per parcel from the document, linked by conte
     county: "duval",
     fips: "12031",
     out,
+    mortgage,
+    cli,
     pin,
     atlas,
     parcelIdentifier: duvalRule,
   });
   assert.equal(result.properties, 1);
   assert.equal(result.loans, 2);
-  assert.deepEqual(result.held.map((h) => [h.instrument, h.reason]).sort(), [
-    ["D3", "parcel 30293K-F-9 is not in duval's parcel number form"],
-    ["D4", "no parcel number on the document"],
-    [
-      "D5",
-      "no property address on the document (the property's Seed is its address and parcel)",
-    ],
+  assert.deepEqual(result.held, [
+    { instrument: "D3", reason: "no parcel number on the document" },
   ]);
-  assert.deepEqual(pins, [
-    "D1-page-0001.png",
-    "D1-page-0002.png",
-    "D2-page-0001.png",
-    "D2-page-0002.png",
+  assert.deepEqual(pins, ["D1-document.pdf", "D2-document.pdf"]);
+  // One `package` per property, run with the handler.js taken from the signed package zip.
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ["package"],
+  );
+  const t = calls[0];
+  assert.equal(
+    readFileSync(t[t.indexOf("--handler") + 1], "utf8"),
+    "export const version = 'test-1';",
+  );
+  assert.equal(t[t.indexOf("--data-group") + 1], "Mortgage");
+  const dirOut = join(out, "properties", "0129160305R");
+  assert.equal(t[t.indexOf("--output-dir") + 1], dirOut);
+  assert.deepEqual(result.built, [
+    {
+      parcel: "0129160305R",
+      loans: 2,
+      propertyCid: "bafyprop1",
+      car: join(dirOut, "property.car"),
+    },
   ]);
-
-  const p = join(out, "0129160305R");
-  const read = (f: string) => JSON.parse(readFileSync(join(p, f), "utf8"));
-  // The parcel exactly as the county publishes it: same content, same CID.
-  assert.deepEqual(read("parcel.json"), { parcel_identifier: "0129160305R" });
-  // The Seed: the printed address of the first loan, linked to that parcel.
-  assert.deepEqual(read(SEED + ".json"), {
-    label: "Seed",
-    relationships: { address_has_parcel: { "/": "./address_has_parcel.json" } },
-  });
-  assert.deepEqual(read("address.json"), {
+  // The prepared input: the seed, the captures and the receipt.
+  const zip = inputs[0];
+  const json = (name: string) => JSON.parse(zip.readAsText(name));
+  assert.deepEqual(json("parcel.json"), { parcel_identifier: "0129160305R" });
+  assert.deepEqual(json("address.json"), {
     unnormalized_address: "1 OAK RD, TESTVILLE, FL 32210",
   });
-  assert.deepEqual(read("address_has_parcel.json"), {
-    from: { "/": "./address.json" },
-    to: { "/": "./parcel.json" },
-  });
-  const root = read(MORTGAGE + ".json");
-  assert.equal(root.label, "Mortgage");
+  const captures = json("captures.json");
+  assert.equal(captures.sourceUrl, "https://clerk.example.gov/doc/D1");
   assert.deepEqual(
-    Object.fromEntries(
-      Object.entries(root.relationships as Record<string, unknown[]>).map(
-        ([k, v]) => [k, v.length],
-      ),
-    ),
+    captures.captures.map((c: { name: string }) => c.name),
+    [
+      "receipt",
+      "l1-vision-p1",
+      "l1-livetext-p1",
+      "l1-vision-p2",
+      "l2-vision-p1",
+      "l2-livetext-p1",
+      "l2-vision-p2",
+    ],
+  );
+  assert.equal(zip.readAsText("captures/l2-vision-p1.txt"), "page one of D2");
+  const receipt = json("captures/receipt.json");
+  assert.equal(receipt.fips, "12031");
+  assert.deepEqual(receipt.loans[0].files, [
     {
-      parcel_has_loan: 2,
-      loan_has_file: 4,
-      person_has_loan: 2,
-      company_has_loan: 1,
-      source_http_request_has_source_document: 2,
+      key: "documents/FL/duval/2026/D1/document.pdf",
+      ipfsUrl: "ipfs://bafkreix1",
     },
-  );
-  const loan = read("loan_1.json");
-  assert.equal(loan.loan_identifier, "12031:D1");
-  assert.equal(loan.source_http_request, undefined); // not part of the loan class
-  const file = read("file_1_1.json");
-  assert.match(file.ipfs_url, /^ipfs:\/\/bafkrei/);
-  assert.equal(file.original_url, "https://clerk.example.gov/docs.aspx?rec=D1");
-  assert.deepEqual(read("person_1_1.json").first_name, "John");
-  assert.equal(read("company_1_2.json").name, "EXAMPLE HOLDINGS LLC");
-  const source = read("source_document_1.json");
-  assert.equal(
-    gunzipSync(Buffer.from(source.content, "base64")).toString(),
-    "OCR TEXT OF D1",
-  );
-  assert.deepEqual(read("parcel_has_loan_2_2.json"), {
-    from: { "/": "./parcel.json" },
-    to: { "/": "./loan_2.json" },
+  ]);
+  assert.deepEqual(receipt.loans[1].pages[0], {
+    vision: "l2-vision-p1",
+    livetext: "l2-livetext-p1",
   });
   assert.equal(
-    JSON.parse(readFileSync(join(dir, "groups", "duval.held.json"), "utf8"))
-      .length,
-    3,
-  );
-  assert.ok(readdirSync(p).length > 10);
-});
-
-test("refuse to replace a county's published mortgage group unless told to", async () => {
-  const { dir, store, records, atlas } = county(true);
-  await assert.rejects(
-    buildMortgageGroup({
-      store,
-      records: records as never,
-      state: "FL",
-      county: "duval",
-      fips: "12031",
-      out: join(dir, "groups", "duval"),
-      pin: null,
-      atlas,
-    }),
-    /already publishes a mortgage group/,
+    JSON.parse(readFileSync(join(out, "held.json"), "utf8")).length,
+    1,
   );
 });
 
-test("hold every loan of a county whose handler has no parcel rule", async () => {
-  const { dir, store, records, atlas } = county();
-  const result = await buildMortgageGroup({
+test("hold every loan back without the county's parcel rule, and never replace a group by accident", async () => {
+  const { dir, store, records, mortgage, atlas } = county();
+  const cli: Cli = async () => ({ ok: true, report: {} });
+  const none = await buildMortgageGroup({
     store,
     records: records as never,
     state: "FL",
     county: "duval",
     fips: "12031",
-    out: join(dir, "groups", "duval"),
+    out: join(dir, "out"),
+    mortgage,
+    cli,
     pin: null,
     atlas,
   });
-  assert.equal(result.properties, 0);
+  assert.equal(none.properties, 0);
   assert.equal(
-    result.held.filter((h) => /no parcel rule for this county/.test(h.reason))
+    none.held.filter((h) => h.reason === "no parcel rule for this county")
       .length,
-    4, // every loan with a parcel number
+    2,
+  );
+  const published = county(true);
+  await assert.rejects(
+    buildMortgageGroup({
+      store: published.store,
+      records: published.records as never,
+      state: "FL",
+      county: "duval",
+      fips: "12031",
+      out: join(published.dir, "out"),
+      mortgage: published.mortgage,
+      cli,
+      pin: null,
+      atlas: published.atlas,
+      parcelIdentifier: duvalRule,
+    }),
+    /already publishes a mortgage group/,
   );
 });

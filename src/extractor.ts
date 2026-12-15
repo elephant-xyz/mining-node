@@ -5,7 +5,7 @@
 import * as r from "@restatedev/restate-sdk";
 import type { Config } from "./config.ts";
 import { extractDocument, macOcr, pending, type Ocr } from "./extraction.ts";
-import { orderPage } from "./parser.ts";
+import { loadMortgagePackage, type LoadedPackage } from "./mortgage-package.ts";
 
 type Archive = {
   get(key: string): Promise<Buffer | null>;
@@ -31,11 +31,20 @@ export function extractor(
   archive: Archive,
   load: () => Promise<Config>,
   ocrFactory: () => Promise<Ocr> = () => macOcr(),
+  // The shared mortgage package (county-scripts) whose rules read each document.
+  packageFactory: () => Promise<LoadedPackage> = async () =>
+    loadMortgagePackage(await load()),
 ) {
   let ocr: Promise<Ocr> | undefined;
   const engine = () =>
     (ocr ??= ocrFactory().catch((e) => {
       ocr = undefined;
+      throw e;
+    }));
+  let mortgage: Promise<LoadedPackage> | undefined;
+  const rules = () =>
+    (mortgage ??= packageFactory().catch((e) => {
+      mortgage = undefined;
       throw e;
     }));
 
@@ -98,14 +107,8 @@ export function extractor(
                     archive,
                     base,
                     await engine(),
-                    orderPage,
-                    {
-                      pages: ex.pages,
-                      engines: ex.engines,
-                      outputPrefix: ex.outputPrefix,
-                      // The OCR text is the loan's source_document when it is published.
-                      keepText: true,
-                    },
+                    await rules(),
+                    { engines: ex.engines, outputPrefix: ex.outputPrefix },
                   );
                 } catch (e) {
                   console.warn(

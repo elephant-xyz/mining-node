@@ -1,30 +1,22 @@
-// Extraction records -> one Mortgage property directory per parcel, ready for
-// `elephant-cli validate` / `hash`, with each source document pinned to IPFS.
-//
-// Everything is written from the document; nothing is looked up. Records join the county's
-// records by content (identical content, identical CID):
-//   parcel {"parcel_identifier"} in the county's published form -parcel_has_loan-> loan
-//   loan -loan_has_file-> file (ipfs_url = the pinned document, original_url = the county URL)
-//   person|company -person_has_loan|company_has_loan-> loan (the borrowers as printed)
-//   source_http_request -source_http_request_has_source_document-> source_document
-//     (the OCR text the loan was read from, gzip + base64, inline)
-//   Seed: the printed address -address_has_parcel-> the same parcel
-// A loan without a parcel number in the county's form, or without a printed address, is held
-// back with its reason. Nothing is written to Atlas or Persist here; publication is the
-// Oracle's CAR / Atlas pull request sequence.
+// A county's Mortgage group for Atlas, made by the Elephant CLI running the shared mortgage
+// package (county-scripts). The node only prepares and runs: for each property it pins the
+// documents to IPFS, writes the CLI's prepared input from the stored extraction (the page texts
+// as captures, a receipt, the seed from the package's `seed`), and runs
+// `elephant-cli transform --transform-zip <mortgage.zip> --data-group Mortgage`. Then it packs
+// the county with `elephant-cli hash` and checks the archive with `elephant-cli validate`.
+// Which values are read, which loans are held back and how they map to the lexicon are all the
+// package's (see county-scripts README "Mortgage package").
+import { execFile } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import AdmZip from "adm-zip";
 import { countyPage } from "./atlas.ts";
-import type { Pin, Pinned } from "./ipfs.ts";
-import { toLoan } from "./lexicon.ts";
+import { pagesKey } from "./extraction.ts";
+import type { Pin } from "./ipfs.ts";
+import type { LoadedPackage, PageText } from "./mortgage-package.ts";
 
-const MANIFEST = "https://lexicon.elephant.xyz/api/manifest";
-
-type Store = {
-  get(key: string): Promise<Buffer | null>;
-  put(key: string, data: Buffer, replace?: boolean): Promise<void>;
-};
+type Store = { get(key: string): Promise<Buffer | null> };
 type Manifest = {
   requestIdentifier: string;
   instrumentNumber: string;
@@ -39,316 +31,213 @@ export type ExtractionRecord = Record<string, unknown> & {
   recordDate: string;
   state: string;
   county: string;
-  parcel_id?: string | null;
-  borrower_names?: string[] | null;
 };
 export type Held = { instrument: string; reason: string };
 
-// ---------- entities ----------
-
-// A source URL as the lexicon wants it: the path in `url`, any query in multiValueQueryString,
-// and path characters outside [A-Za-z0-9._%-] percent-encoded.
-export function sourceRequest(raw: string) {
-  const u = new URL(raw);
-  const path = u.pathname
-    .split("/")
-    .map((seg) =>
-      seg.replace(/[^A-Za-z0-9._%-]/g, (c) =>
-        [...Buffer.from(c)]
-          .map((b) => "%" + b.toString(16).toUpperCase())
-          .join(""),
-      ),
-    )
-    .join("/")
-    .replace(/\/+$/, "");
-  const request: {
-    method: "GET";
-    url: string;
-    multiValueQueryString?: Record<string, string[]>;
-  } = { method: "GET", url: `${u.protocol}//${u.host}${path}` };
-  const query: Record<string, string[]> = {};
-  for (const [k, v] of u.searchParams) (query[k] ??= []).push(v);
-  if (Object.keys(query).length) request.multiValueQueryString = query;
-  return request;
-}
-
-const ORG =
-  /\b(?:LLC|L\.L\.C|INC|TRUST|CORP|CORPORATION|COMPANY|LP|LLP|LTD|BANK|ASSOCIATION|HOLDINGS|PROPERTIES|INVESTMENTS?|PARTNERS|FUND|CHURCH|MINISTRIES)\b/i;
-const ROLE = /\b(?:TRUSTEE|TR|ET UX|ET VIR)\b\.?/gi;
-const SUFFIXES: Record<string, string> = {
-  JR: "Jr.",
-  SR: "Sr.",
-  II: "II",
-  III: "III",
-  IV: "IV",
-};
-// The person name patterns allow a capital only at the start of each word part
-// ("Mcconnell", not "McConnell"; "Smith-Jones", "O'Sample").
-const cap = (w: string) =>
-  w
-    .toLowerCase()
-    .replace(
-      /(^|[-' ])([a-z])/g,
-      (_, sep: string, c: string) => sep + c.toUpperCase(),
-    );
-const NAME = /^[A-Z][a-z]*(?:[ \-',.][A-Za-z][a-z]*)*$/;
-
-// A borrower name as printed -> a person's name parts, or null when it is not clearly one.
-export function personName(name: string) {
-  const words = name
-    .replace(ROLE, " ")
-    .replace(/[^A-Za-z\-' ]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-  const last = words.at(-1)?.toUpperCase();
-  const suffix = last && SUFFIXES[last] ? SUFFIXES[last] : null;
-  if (suffix) words.pop();
-  if (words.length < 2) return null;
-  const first = cap(words[0]);
-  const lastName = cap(words.at(-1)!);
-  const middle = words.length > 2 ? cap(words.slice(1, -1).join(" ")) : null;
-  if (!NAME.test(first) || !NAME.test(lastName)) return null;
-  if (middle && !/^[A-Z][a-zA-Z\s\-',.]*$/.test(middle)) return null;
-  return {
-    first_name: first,
-    middle_name: middle,
-    last_name: lastName,
-    suffix_name: suffix,
-  };
-}
-
-const formatOf = (contentType: string, key: string) =>
-  contentType === "application/pdf" || key.endsWith(".pdf")
-    ? "pdf"
-    : /jpe?g$/i.test(key)
-      ? "jpeg"
-      : "png";
-
-type Files = Map<string, unknown>;
-type Relationships = Record<string, { "/": string }[]>;
-
-// The Mortgage entities and edges of one loan, added to a property directory's files.
-export function addLoan(
-  files: Files,
-  relationships: Relationships,
-  k: number, // the loan's number within the property
-  record: ExtractionRecord,
-  manifest: Manifest,
-  fips: string,
-  pinned: { fileName: string; format: string; pin: Pinned | null }[],
-  ocrText: string,
-) {
-  const req = sourceRequest(
-    manifest.sourceUrl ?? `https://elephant.xyz/${record.requestIdentifier}`,
-  );
-  const rel = (name: string, from: string, to: string) => {
-    const file = `${name}_${k}_${(relationships[name]?.length ?? 0) + 1}.json`;
-    files.set(file, { from: { "/": "./" + from }, to: { "/": "./" + to } });
-    (relationships[name] ??= []).push({ "/": "./" + file });
-  };
-  const loanFile = `loan_${k}.json`;
-  // The loan class carries its own identifier (loan_identifier) and no request fields.
-  files.set(loanFile, toLoan(record, fips));
-  rel("parcel_has_loan", "parcel.json", loanFile);
-  pinned.forEach((p, i) => {
-    const name = `file_${k}_${i + 1}.json`;
-    files.set(name, {
-      document_type: null,
-      file_format: p.format,
-      ipfs_url: p.pin?.ipfsUrl ?? null,
-      name: p.fileName,
-      original_url: manifest.sourceUrl ?? null,
-    });
-    rel("loan_has_file", loanFile, name);
-  });
-  (record.borrower_names ?? []).forEach((raw, i) => {
-    const person = ORG.test(raw) ? null : personName(raw);
-    if (ORG.test(raw)) {
-      const name = `company_${k}_${i + 1}.json`;
-      files.set(name, {
-        name: raw.trim(),
-        sunbiz_document_number: null,
+// One Elephant CLI command with --json: its parsed report, and whether it succeeded (exit 0).
+export type Cli = (args: string[]) => Promise<{ ok: boolean; report: unknown }>;
+export function elephantCli(binary: string): Cli {
+  const run = promisify(execFile);
+  return async (args) => {
+    try {
+      const { stdout } = await run(binary, [...args, "--json"], {
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: 3600000,
       });
-      rel("company_has_loan", name, loanFile);
-    } else if (person) {
-      const name = `person_${k}_${i + 1}.json`;
-      files.set(name, {
-        ...person,
-        prefix_name: null,
-        birth_date: null,
-        us_citizenship_status: null,
-        veteran_status: null,
-      });
-      rel("person_has_loan", name, loanFile);
+      return { ok: true, report: JSON.parse(stdout) };
+    } catch (e) {
+      const error = e as { code?: number; stdout?: string; stderr?: string };
+      // Exit 1: the input failed its checks, with a report. Exit 2 or no report: it could not run.
+      if (error.code === 1 && error.stdout) {
+        try {
+          return { ok: false, report: JSON.parse(error.stdout) };
+        } catch {}
+      }
+      throw Error(
+        `elephant-cli ${args[0]} could not run: ${String(error.stderr ?? e).slice(0, 300)}`,
+      );
     }
-  });
-  // Provenance: the OCR text the loan's values were read from.
-  const requestFile = `source_http_request_${k}.json`;
-  const documentFile = `source_document_${k}.json`;
-  files.set(requestFile, req);
-  files.set(documentFile, {
-    name: `${record.instrumentNumber}-ocr.txt`,
-    scope: "individual",
-    content_type: "text/plain",
-    content_encoding: "gzip",
-    content: gzipSync(Buffer.from(ocrText, "utf8")).toString("base64"),
-  });
-  rel("source_http_request_has_source_document", requestFile, documentFile);
+  };
 }
-
-// ---------- one county ----------
 
 export type BuildOptions = {
-  store: Store; // the document archive (records, manifests, pages, OCR text)
+  store: Store; // the document archive (records, page texts, manifests, pages)
   records: ExtractionRecord[];
   state: string;
   county: string;
   fips: string;
-  out: string; // groups/<county>/
+  out: string; // working directory: inputs/, transformed/, the county CAR
+  mortgage: LoadedPackage;
+  cli: Cli;
   pin: Pin | null; // null: dry run, file.ipfs_url stays null (never publish that)
-  recordsPrefix?: string; // where the .txt beside each record lives
+  recordsPrefix?: string; // where each record's .pages.json lives
+  parcelIdentifier?: (printed: string) => string | null; // the county handler's rule
   allowReplace?: boolean; // the county already publishes a mortgage group
-  // The county's parcel rule, from its county-scripts handler (parcelIdentifier). The node
-  // has no county rules of its own: without one, the county's loans are held back.
-  parcelIdentifier?: (printed: string) => string | null;
-  atlas?: {
-    fetchImpl?: typeof fetch;
-    atlasDir?: string;
-    schemas?: Record<string, string>;
-  };
+  atlas?: { fetchImpl?: typeof fetch; atlasDir?: string };
   log?: (line: string) => void;
 };
 
-// Records are linked by content, not looked up: each property directory holds the `parcel`
-// record the county publishes ({"parcel_identifier": ...}, so the same CID) and a Seed made
-// from the document (its printed address -> address_has_parcel -> that parcel). Borrowers are
-// `person` / `company` records with the lexicon's fields, so a borrower who is also the
-// county's recorded owner, written the same way, is the same CID too.
 export async function buildMortgageGroup(o: BuildOptions) {
   const log = o.log ?? (() => {});
-  const held: Held[] = [];
+  const { pkg } = o.mortgage;
   const page = await countyPage(o.state, o.county, o.atlas);
   if (page?.groups.mortgage && !o.allowReplace)
     throw Error(
       `${o.state}/${o.county} already publishes a mortgage group (${page.groups.mortgage.cid}); a new archive replaces it. Pass allowReplace after deciding how its loans carry over.`,
     );
-  const schemas =
-    o.atlas?.schemas ??
-    Object.fromEntries(
-      Object.entries(
-        (await (
-          await (o.atlas?.fetchImpl ?? fetch)(MANIFEST)
-        ).json()) as Record<string, { ipfsCid: string }>,
-      ).map(([k, v]) => [k, v.ipfsCid]),
-    );
 
-  const byParcel = new Map<string, ExtractionRecord[]>();
+  const held: Held[] = [];
+  const properties = new Map<
+    string,
+    { address: string; records: ExtractionRecord[] }
+  >();
   for (const r of o.records) {
-    const reason = !r.parcel_id
-      ? "no parcel number on the document"
-      : !o.parcelIdentifier
-        ? "no parcel rule for this county (its county-scripts handler has no parcelIdentifier)"
-        : !o.parcelIdentifier(r.parcel_id)
-          ? `parcel ${r.parcel_id} is not in ${o.county}'s parcel number form`
-          : typeof r.property_address !== "string"
-            ? "no property address on the document (the property's Seed is its address and parcel)"
-            : null;
-    if (reason) {
-      held.push({ instrument: r.instrumentNumber, reason });
+    const s = pkg.seed(r, o.parcelIdentifier);
+    if ("held" in s) {
+      held.push({ instrument: r.instrumentNumber, reason: s.held });
       continue;
     }
-    const id = o.parcelIdentifier!(r.parcel_id!)!;
-    byParcel.set(id, [...(byParcel.get(id) ?? []), r]);
+    const entry = properties.get(s.parcel) ?? {
+      address: s.address,
+      records: [],
+    };
+    entry.records.push(r);
+    properties.set(s.parcel, entry);
   }
 
   await rm(o.out, { recursive: true, force: true });
-  await mkdir(o.out, { recursive: true });
-  let properties = 0;
+  await mkdir(join(o.out, "inputs"), { recursive: true });
+  // `package` takes the handler as a file: the package's own handler.js, as signed.
+  const handlerPath = join(o.out, "mortgage-handler.js");
+  await writeFile(
+    handlerPath,
+    new AdmZip(o.mortgage.packagePath).readFile("handler.js")!,
+  );
+  const built: {
+    parcel: string;
+    loans: number;
+    propertyCid: string;
+    car: string;
+  }[] = [];
   let loans = 0;
-  for (const [parcel, records] of byParcel) {
-    const files: Files = new Map();
-    const relationships: Relationships = {};
+  for (const [parcel, { address, records }] of properties) {
     try {
-      // Seed: the property as the document identifies it.
-      files.set("parcel.json", { parcel_identifier: parcel });
-      files.set("address.json", {
-        unnormalized_address: records[0].property_address,
-      });
-      files.set("address_has_parcel.json", {
-        from: { "/": "./address.json" },
-        to: { "/": "./parcel.json" },
-      });
-      files.set(`${schemas.Seed}.json`, {
-        label: "Seed",
-        relationships: {
-          address_has_parcel: { "/": "./address_has_parcel.json" },
-        },
-      });
-      let k = 0;
-      for (const r of records) {
-        const raw = await o.store.get(
-          `documents/${r.state}/${r.county}/${/^\d{4}/.exec(r.recordDate)?.[0]}/${r.instrumentNumber}/index.json`,
+      const zip = new AdmZip();
+      const captures: { name: string; path: string }[] = [];
+      const receiptLoans = [];
+      let sourceUrl: string | undefined;
+      for (const [index, r] of records.entries()) {
+        const k = index + 1;
+        const year = /^\d{4}/.exec(r.recordDate)?.[0];
+        const base = `documents/${r.state}/${r.county}/${year}/${r.instrumentNumber}/`;
+        const manifest = JSON.parse(
+          (await o.store.get(base + "index.json"))!.toString(),
+        ) as Manifest;
+        const recordKey = `${o.recordsPrefix ?? "extracted"}/${r.state}/${r.county}/${year}/${r.instrumentNumber}.json`;
+        const texts = await o.store.get(pagesKey(recordKey));
+        if (!texts) throw Error("page texts missing for " + r.instrumentNumber);
+        const pageNames = (JSON.parse(texts.toString()) as PageText[]).map(
+          (p, i) =>
+            Object.fromEntries(
+              Object.entries(p).map(([engine, text]) => {
+                const name = `l${k}-${engine}-p${i + 1}`;
+                const path = `captures/${name}.txt`;
+                zip.addFile(path, Buffer.from(text ?? ""));
+                captures.push({ name, path });
+                return [engine, name];
+              }),
+            ),
         );
-        if (!raw) {
-          held.push({
-            instrument: r.instrumentNumber,
-            reason: "archived manifest missing",
-          });
-          continue;
-        }
-        const manifest = JSON.parse(raw.toString()) as Manifest;
         const stored =
           manifest.files ??
           (manifest.objectKey ? [{ key: manifest.objectKey }] : []);
-        const pinned = [];
+        const files = [];
         for (const f of stored) {
           const bytes = await o.store.get(f.key);
           if (!bytes) throw Error("stored page missing: " + f.key);
-          const fileName = `${r.instrumentNumber}-${f.key.split("/").at(-1)}`;
-          const format = formatOf(manifest.contentType, f.key);
-          pinned.push({
-            fileName,
-            format,
-            pin: o.pin
-              ? await o.pin(
-                  bytes,
-                  fileName,
-                  format === "pdf" ? "application/pdf" : `image/${format}`,
-                )
-              : null,
-          });
+          const pinned = o.pin
+            ? await o.pin(
+                bytes,
+                `${r.instrumentNumber}-${f.key.split("/").at(-1)}`,
+                manifest.contentType === "application/pdf"
+                  ? "application/pdf"
+                  : "image/png",
+              )
+            : null;
+          files.push({ key: f.key, ipfsUrl: pinned?.ipfsUrl ?? null });
         }
-        const text =
-          (
-            await o.store.get(
-              `${o.recordsPrefix ?? "extracted"}/${r.state}/${r.county}/${/^\d{4}/.exec(r.recordDate)?.[0]}/${r.instrumentNumber}.txt`,
-            )
-          )?.toString() ?? "";
-        addLoan(files, relationships, ++k, r, manifest, o.fips, pinned, text);
-        loans++;
+        sourceUrl ??= manifest.sourceUrl;
+        receiptLoans.push({
+          instrumentNumber: r.instrumentNumber,
+          requestIdentifier: r.requestIdentifier,
+          recordDate: r.recordDate,
+          state: r.state,
+          county: r.county,
+          sourceUrl: manifest.sourceUrl,
+          contentType: manifest.contentType,
+          files,
+          pages: pageNames,
+        });
       }
-      if (!k) continue;
-      files.set(`${schemas.Mortgage}.json`, {
-        label: "Mortgage",
-        relationships,
+      zip.addFile(
+        "captures/receipt.json",
+        Buffer.from(JSON.stringify({ fips: o.fips, loans: receiptLoans })),
+      );
+      captures.unshift({ name: "receipt", path: "captures/receipt.json" });
+      // The seed: the county's own parcel record (same content, same CID) and the printed address.
+      zip.addFile(
+        "parcel.json",
+        Buffer.from(JSON.stringify({ parcel_identifier: parcel })),
+      );
+      zip.addFile(
+        "address.json",
+        Buffer.from(JSON.stringify({ unnormalized_address: address })),
+      );
+      zip.addFile(
+        "captures.json",
+        Buffer.from(JSON.stringify({ sourceUrl, captures })),
+      );
+      const input = join(o.out, "inputs", parcel + ".zip");
+      await writeFile(input, zip.toBuffer());
+      // One property, end to end in the CLI: transform with the package's handler, build the
+      // Seed from the seed files, embed the captures as source_document, validate against the
+      // lexicon, hash (packed) and self-verify its CAR.
+      const dir = join(o.out, "properties", parcel);
+      const result = await o.cli([
+        "package",
+        "--input-zip",
+        input,
+        "--handler",
+        handlerPath,
+        "--data-group",
+        "Mortgage",
+        "--output-dir",
+        dir,
+      ]);
+      const report = result.report as { property_cid?: string };
+      if (!result.ok || !report.property_cid)
+        throw Error(
+          "package failed: " + JSON.stringify(result.report).slice(0, 300),
+        );
+      built.push({
+        parcel,
+        loans: records.length,
+        propertyCid: report.property_cid,
+        car: join(dir, "property.car"),
       });
-      const dir = join(o.out, parcel);
-      await mkdir(dir, { recursive: true });
-      for (const [name, value] of files)
-        await writeFile(join(dir, name), JSON.stringify(value, null, 2));
-      properties++;
-      log(`${parcel}: ${k} loan(s)`);
+      loans += records.length;
+      log(`${parcel}: ${records.length} loan(s)`);
     } catch (e) {
       for (const r of records)
         held.push({
           instrument: r.instrumentNumber,
-          reason: "build failed: " + String(e).slice(0, 200),
+          reason: "build failed: " + String(e).slice(0, 300),
         });
     }
   }
-  await writeFile(
-    join(o.out, "..", `${o.county}.held.json`),
-    JSON.stringify(held, null, 1),
-  );
-  return { properties, loans, held };
+  await writeFile(join(o.out, "held.json"), JSON.stringify(held, null, 1));
+  // Each property is a validated, self-verified archive (properties/<parcel>/property.car,
+  // hashed.zip, hash-results.csv). Combining them into the county's one Mortgage archive for
+  // Atlas is the publication step's.
+  return { properties: built.length, loans, held, built };
 }
