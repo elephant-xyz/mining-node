@@ -94,7 +94,8 @@ const schema = z.strictObject({
   heartbeat: z
     .strictObject({
       url: z.url({ protocol: /^https$/ }),
-      ipAddress: z.ipv4(),
+      // The miner's public IPv4. Leave it out to have the node detect it.
+      ipAddress: z.ipv4().optional(),
       intervalMs: z.int().min(10000).max(600000).default(60000),
     })
     .optional(),
