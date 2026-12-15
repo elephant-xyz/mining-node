@@ -204,14 +204,20 @@ class Session:
         if self._last_doc_status is None:
             raise RuntimeError("Browser navigation failed")
 
+        checking = False
         while True:
             if self._redirect_status is not None:
                 return self._redirected()
             try:
                 challenge = self._challenge()
             except Exception:
-                # Navigation may replace the document during the read.
-                if self.page.is_closed() or not wait_ws or time.monotonic() >= deadline:
+                # A document swap cannot clear a previously observed check.
+                if self.page.is_closed() or not wait_ws:
+                    raise
+                checking = checking or self._last_doc_headers.get("cf-mitigated") == "challenge"
+                if time.monotonic() >= deadline:
+                    if checking:
+                        return self._blocked()
                     raise
                 self.page.wait_for_timeout(250)
                 continue

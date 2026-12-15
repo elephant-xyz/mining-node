@@ -133,9 +133,7 @@ async function startMockPortal(
           "content-type": "text/html; charset=utf-8",
           "cf-mitigated": "challenge",
         });
-        res.end(
-          "<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
-        );
+        res.end("<!--STUB_DOCUMENT_SWAP-->");
       }, 300);
       return;
     }
@@ -402,6 +400,10 @@ class _Page:
         is_mw = expr.startswith("mw:")
         body = expr[3:] if is_mw else expr
         if "document.body.innerText" in body and "document.title" in body:
+            if "STUB_DOCUMENT_SWAP" in self._html:
+                raise RuntimeError("Execution context was destroyed")
+            if "STUB_RELOAD" in self._html:
+                self._html = "<!--STUB_DOCUMENT_SWAP-->"
             return {"text": self._text, "title": self._title, "turnstile": self._turnstile}
         if "opaqueredirect" in body and isinstance(arg, dict) and "target" in arg:
             if not (self.main_world_eval and is_mw):
@@ -810,6 +812,7 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
     { challengeText: "Verify you are human" },
     { challengeText: "Access denied" },
     { challengeText: "Performing security verification" },
+    { challengeHtml: "Performing security verification<!--STUB_RELOAD-->" },
     {
       challengeHtml:
         '<html><body>Performing security verification<script>new WebSocket("ws://" + location.host + "/ws")</script></body></html>',
@@ -1032,7 +1035,7 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
   );
   assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
 
-  // 6. Slow 403 challenge honors overall deadline starting before goto and pauses the site.
+  // 6. A header-only check holds at the original deadline even if the DOM never becomes readable.
   const slowPkg = await makePackage(
     t,
     `
