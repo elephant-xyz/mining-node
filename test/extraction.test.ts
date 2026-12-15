@@ -832,3 +832,31 @@ test("drop a page footer read into the legal description", () => {
     "SEE LEGAL DESCRIPTION ATTACHED HERETO AS EXHIBIT",
   );
 });
+
+test("take the amount in words when its figures were lost, never another note's amount", () => {
+  assert.equal(
+    extract(
+      "the refinancing of the note in the original principal amount of $ 265,109.00 executed by Borrower. Lender made a loan to Borrower in the principal amount of TEN THOUSAND SIX HUNDRED FOUR DOLLARS AND 00/100 - Dollars (U.S. $ debt is evidenced by",
+    ).loan_amount,
+    10604,
+  );
+});
+
+test("never read boilerplate or a watermark as a name or an address", () => {
+  assert.equal(
+    extract(
+      'WHEREAS, the Mortgagor is justly indebted to Mortgagee and this Mortgage is given to secure (hereinafter "Indebtedness")',
+    ).borrowers,
+    null,
+  );
+  assert.deepEqual(
+    splitNames("SAMPLE ESTATES LLC, AN ARIZONA LIMITED LIABILITY COMPANY"),
+    ["SAMPLE ESTATES LLC"],
+  );
+  assert.equal(
+    instrumentFacts(
+      'which currently has the address of 4805 Sample Rose Ct, Lutz UNCERTIFIED COPY Florida 33558 ("Property Address")',
+    ).property_address,
+    "4805 Sample Rose Ct, Lutz Florida 33558",
+  );
+});

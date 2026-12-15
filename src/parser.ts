@@ -180,14 +180,15 @@ export function termFromDates(
 
 const deaccent = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "");
 
-function stripWatermark(s: string): string {
+// minLength 3 keeps two-letter state codes ("NC" is inside "UNCERTIFIED").
+function stripWatermark(s: string, minLength = 2): string {
   return s
     .split(/\s+/)
     .filter(Boolean)
     .filter((tok) => {
       const t = tok.toUpperCase().replace(/[^A-Z]/g, "");
       const frag =
-        t.length >= 2 &&
+        t.length >= minLength &&
         WATERMARKS.some((w) => w.includes(t) || similarity(t, w) >= 0.75);
       return !(frag && !KEEP.has(t));
     })
@@ -219,13 +220,16 @@ const VESTING = [
   String.raw`\bSINGLE (MAN|WOMAN|PERSON)\b`,
   String.raw`\b(WIFE AND HUSBAND|HUSBAND AND WIFE)\b`,
   String.raw`\b(HUSBAND|WIFE|SPOUSES?)\b`,
-  String.raw`,?\s*\bA ?N? (?:[A-Z]{2,} ){0,3}(LIMITED LIABILITY COMPANY|CORPORATION|LIMITED PARTNERSHIP|BANKING ASSOCIATION)\b.*?(?=\bAND\b|$)`,
+  String.raw`,?\s*\bA\s?N? (?:[A-Z]{2,} ){0,3}(LIMITED LIABILITY COMPANY|CORPORATION|LIMITED PARTNERSHIP|BANKING ASSOCIATION)\b.*?(?=\bAND\b|$)`,
   String.raw`\bWHO ACQUIRED TITLE AS\b.*?(?=\bAND\b|$)`,
 ].map((v) => new RegExp(v.replaceAll(" ", "[ \\t]+"), "g"));
 
 export function splitNames(raw: string, onePerLine = false): string[] | null {
   let s = deaccent(
-    raw.split("\n").map(stripWatermark).join("\n"),
+    raw
+      .split("\n")
+      .map((line) => stripWatermark(line))
+      .join("\n"),
   ).toUpperCase();
   if (!onePerLine) s = s.replaceAll("\n", " "); // a name wrapped onto the next line stays one name
   s = s.replace(/^\W*(\(A\)\s*)?\W*BORROWER\W{0,3}\s*(IS|A|I|1S|LS)?\s+/, ""); // garbled label left over
@@ -363,6 +367,15 @@ export function extract(input: string): Fields {
   ).exec(flat);
   if (us) loan_amount = amountOf(us[1], us[2]);
   if (loan_amount === null) {
+    // Figures lost after "Dollars (U.S. $": the amount written in words just before them is
+    // the instrument's own amount. Never fall through to another note it mentions.
+    const lost = /Dollars\s*\(?\s*U\.?\s?S\.?\s*\$\s*(?!\s*\d)/i.exec(flat);
+    if (lost)
+      loan_amount = amountInWords(
+        flat.slice(Math.max(0, lost.index - 260), lost.index + 7),
+      );
+  }
+  if (loan_amount === null) {
     // Label lost: the first $NNN,NNN inside the "Note" definition only.
     const n = /promissory note|"Note" means/i.exec(flat);
     if (n) {
@@ -453,7 +466,8 @@ export function extract(input: string): Fields {
       /\bThe\s+(?:mortgagor|grantor|trustor)s?\s+(?:is|are)\s+(.+?)(?:\.\s|,?\s+whose (?:mailing )?address|\s*\()/i.exec(
         flat,
       );
-    if (m && m[1].length < 300) raw = m[1];
+    // A name starts with a capital: "the Mortgagor is justly indebted" is not one.
+    if (m && m[1].length < 300 && /^[A-Z]/.test(m[1])) raw = m[1];
   }
   if (raw === null) {
     m =
@@ -635,7 +649,8 @@ export function riderTicked(flat: string, name: string): boolean | null {
 
 // Street and city labels printed under the blanks: "[Street]", "(City]", "[Zip Codel".
 function tidyPhrase(v: string, max: number): string | null {
-  const t = v
+  // Watermark pieces ("UNCERTIFIED COPY" read as "NCERT", "UNC") are not part of the text.
+  const t = stripWatermark(v, 3)
     .replace(
       /[[(|]\s*(?:Str\w*|City\w*|Zip\s*Cod\w*|State|County)\s*[\])|]?|\b(?:city|street)l\b/gi,
       " ",

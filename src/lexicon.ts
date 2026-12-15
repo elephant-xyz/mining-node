@@ -39,12 +39,32 @@ type Extracted = Record<string, unknown> & {
 
 const list = (v: unknown) => (Array.isArray(v) && v.length ? v : null);
 
+// Dates that cannot be true are left out rather than published: a note dated after its own
+// recording, a maturity on or before the note date, or a term over 50 years (an OCR misread
+// such as 2086 for 2056). The extraction record keeps them, flagged by its checks.
+function possibleDates(record: Extracted) {
+  let note = (record.note_date as string | null) ?? null;
+  let end = (record.end_date as string | null) ?? null;
+  let term = (record.term_months as number | null) ?? null;
+  const recorded = /^\d{4}-\d{2}-\d{2}/.exec(record.recordDate)?.[0];
+  if (note && recorded && Date.parse(note) - Date.parse(recorded) > 86400000) {
+    note = null;
+    term = null;
+  }
+  if ((note && end && end <= note) || (term !== null && term > 600)) {
+    end = null;
+    term = null;
+  }
+  return { note, end, term };
+}
+
 export function toLoan(record: Extracted, fips: string): Loan {
   const names = list(record.borrower_names);
+  const dates = possibleDates(record);
   return {
     borrower_count: names ? names.length : null,
     condominium_rider_indicator: record.condominium_rider ?? null,
-    end_date: record.end_date ?? null,
+    end_date: dates.end,
     interest_rate_type: record.interest_rate_type ?? null,
     legal_description_as_written: record.legal_description ?? null,
     lender_name: record.lender_name ?? null,
@@ -53,11 +73,11 @@ export function toLoan(record: Extracted, fips: string): Loan {
     loan_closing_date: null, // not stated separately on a recorded instrument
     loan_identifier: `${fips}:${record.instrumentNumber}`,
     loan_purpose_type: record.loan_purpose ?? null,
-    loan_term_months: record.term_months ?? null,
+    loan_term_months: dates.term,
     mers_mortgage_identification_number: record.mers_min ?? null,
     mortgage_type: record.mortgage_type ?? null,
     note_amount: record.note_amount ?? null,
-    note_date: record.note_date ?? null,
+    note_date: dates.note,
     note_rate_percent: null, // a recorded instrument does not state the note rate
     occupancy: record.occupancy ?? null,
     planned_unit_development_rider_indicator: record.pud_rider ?? null,
@@ -139,7 +159,7 @@ export function validateLoan(loan: Loan): string[] {
         typeof v === "number" &&
         isFinite(v) &&
         v >= 0 &&
-        Math.round(v * 100) === v * 100
+        Math.abs(Math.round(v * 100) - v * 100) < 1e-6 // whole cents, despite float error
       )
     )
       errors.push(`${k}: not a currency amount`);

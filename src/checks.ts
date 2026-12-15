@@ -54,6 +54,8 @@ function numberWord(token: string): string | null {
   if (t.length < 3) return t === "AND" ? "AND" : null;
   if (t === "AND") return "AND";
   if (WORDS.includes(t)) return t;
+  // OCR reads a capital T as I: "IWO", "Iwo", "IHIRTY".
+  if (t[0] === "I" && WORDS.includes("T" + t.slice(1))) return "T" + t.slice(1);
   let best: string | null = null;
   let score = 0.85;
   for (const w of WORDS) {
@@ -68,9 +70,18 @@ function numberWord(token: string): string | null {
 export function amountInWords(text: string): number | null {
   const flat = text.replace(/\s+/g, " ");
   for (const m of flat.matchAll(/Dollars/gi)) {
+    // "... DOLLARS AND 85 CENTS": the cents follow; read at the next "Dollars".
+    if (
+      /^\s*AND\s+(?:\d{2}|NO)\s+CENTS/i.test(
+        flat.slice(m.index + 7, m.index + 30),
+      )
+    )
+      continue;
     const before = flat.slice(Math.max(0, m.index - 260), m.index);
     // Cents: "AND 00/100", "AND NO/100", "and 95/100ths"; asterisks and dashes are filler.
-    const cents = /(\d{2}|NO)\s*\/\s*100(?:THS)?[\s*.-]*$/i.exec(before);
+    const cents =
+      /(\d{2}|NO)\s*\/\s*100(?:THS)?[\s*.-]*$/i.exec(before) ??
+      /DOLLARS\s+AND\s+(\d{2}|NO)\s+CENTS[\s*.-]*$/i.exec(before); // "... DOLLARS AND 85 CENTS Dollars"
     const head = cents ? before.slice(0, cents.index) : before;
     const tokens = head
       .replace(/[*_.,]/g, " ")

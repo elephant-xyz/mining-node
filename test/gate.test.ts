@@ -49,6 +49,17 @@ test("read the loan amount written in words", () => {
     602300,
   );
   assert.equal(amountInWords("Dollars (U.S. $325,000.00)"), null);
+  // OCR slips: "IWO" for TWO; cents written as "AND 85 CENTS".
+  assert.equal(
+    amountInWords("pay Lender IWO HUNDRED FOUR THOUSAND AND 00/100 Dollars"),
+    204000,
+  );
+  assert.equal(
+    amountInWords(
+      "TWENTY-SEVEN THOUSAND, THREE HUNDRED SIXTY-FIVE DOLLARS AND 85 CENTS Dollars (U.S. $27,365.85)",
+    ),
+    27365.85,
+  );
   assert.equal(amountInWords("no amount here"), null);
 });
 
