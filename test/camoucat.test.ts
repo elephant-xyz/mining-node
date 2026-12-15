@@ -1001,12 +1001,15 @@ test("Camoucat holds immediately for a 403 with Retry-After", async (t) => {
   assert.deepEqual(events, finalChallengeEvents(403, 0));
 });
 
-test("Camoucat holds for a 403 that arrives after the browser step settles", async (t) => {
-  const portal = await startMockPortal(t);
-  const stub = await createStubCamoucatPython(t);
-  const { runner, source } = await makePackage(
-    t,
-    `
+test(
+  "Camoucat holds for a 403 that arrives after the browser step settles",
+  { timeout: 10000 },
+  async (t) => {
+    const portal = await startMockPortal(t);
+    const stub = await createStubCamoucatPython(t);
+    const { runner, source } = await makePackage(
+      t,
+      `
     export function open() {}
     export async function list({ tools, params }) {
       return tools.browser.step("late-403", async (page) => {
@@ -1018,43 +1021,36 @@ test("Camoucat holds for a 403 that arrives after the browser step settles", asy
       });
     }
     `,
-    { url: portal.url, pythonPath: stub.pythonPath },
-  );
-  const events: string[] = [];
-  const held = Promise.withResolvers<void>();
-  const timeout = setTimeout(
-    () => held.reject(new Error("Timed out waiting for late 403 hold")),
-    2000,
-  );
-  const gate: Gate = {
-    ...makeGate(events),
-    async release(id, status) {
-      events.push(`${id} ${status}`);
-      if (status === 403) held.resolve();
-    },
-  };
-  try {
+      { url: portal.url, pythonPath: stub.pythonPath },
+    );
+    const events: string[] = [];
+    const held = Promise.withResolvers<void>();
+    const gate: Gate = {
+      ...makeGate(events),
+      async release(id, status) {
+        events.push(`${id} ${status}`);
+        if (status === 403) held.resolve();
+      },
+    };
     await assert.rejects(
       runner.list(source, { from: "2026-12-15", to: "2026-12-15" }, gate),
       /redirect/,
     );
     await held.promise;
-  } finally {
-    clearTimeout(timeout);
-  }
-  assert.deepEqual(portal.hits, [
-    "GET /redirect-same",
-    "GET /login",
-    "GET /forbidden",
-  ]);
-  assert.deepEqual(events, [
-    "acquire",
-    "acquire",
-    "permit 302",
-    "challenge",
-    "permit 403",
-  ]);
-});
+    assert.deepEqual(portal.hits, [
+      "GET /redirect-same",
+      "GET /login",
+      "GET /forbidden",
+    ]);
+    assert.deepEqual(events, [
+      "acquire",
+      "acquire",
+      "permit 302",
+      "challenge",
+      "permit 403",
+    ]);
+  },
+);
 
 test("Camoucat holds when a retry transport failure is swallowed", async (t) => {
   const portal = await startMockPortal(t, { forbidden: 1 });

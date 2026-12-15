@@ -676,9 +676,7 @@ export async function openCamoucat(
             const response = toReply(raw);
             await capture(
               phase,
-              typeof raw.renderedStatus === "number"
-                ? raw.renderedStatus
-                : response.status,
+              response.renderedStatus ?? response.status,
               raw.challenge
                 ? renderedReason(raw.challenge)
                 : failureReason(response),
