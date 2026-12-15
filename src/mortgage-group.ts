@@ -1,32 +1,22 @@
-// Extraction records -> one Mortgage property directory per linked parcel, ready for
+// Extraction records -> one Mortgage property directory per parcel, ready for
 // `elephant-cli validate` / `hash`, with each source document pinned to IPFS.
 //
-// The shape follows the published Duval `mortgage` group and the current lexicon:
-//   parcel (the county's own published record) -parcel_has_loan-> loan
+// Everything is written from the document; nothing is looked up. Records join the county's
+// records by content (identical content, identical CID):
+//   parcel {"parcel_identifier"} in the county's published form -parcel_has_loan-> loan
 //   loan -loan_has_file-> file (ipfs_url = the pinned document, original_url = the county URL)
 //   person|company -person_has_loan|company_has_loan-> loan (the borrowers as printed)
 //   source_http_request -source_http_request_has_source_document-> source_document
 //     (the OCR text the loan was read from, gzip + base64, inline)
-// plus the property's published Seed group, so the property CID is the county's.
-//
-// A Mortgage archive is keyed by property: a loan whose parcel number did not match exactly
-// one published parcel is held back with its reason, never guessed. Nothing is written to
-// Atlas or Persist here; publication is the Oracle's CAR / Atlas pull request sequence.
+//   Seed: the printed address -address_has_parcel-> the same parcel
+// A loan without a parcel number in the county's form, or without a printed address, is held
+// back with its reason. Nothing is written to Atlas or Persist here; publication is the
+// Oracle's CAR / Atlas pull request sequence.
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import {
-  countyPage,
-  findParcels,
-  findParcelsByLegal,
-  parcelKey,
-  publishedRecord,
-  seedFiles,
-  seedSchemaOf,
-  type AtlasOptions,
-  type FoundParcel,
-  type GroupEntry,
-} from "./atlas.ts";
+import { countyPage } from "./atlas.ts";
+import { countyParcelIdentifier } from "./parcel.ts";
 import type { Pin, Pinned } from "./ipfs.ts";
 import { toLoan } from "./lexicon.ts";
 
@@ -219,30 +209,26 @@ export type BuildOptions = {
   pin: Pin | null; // null: dry run, file.ipfs_url stays null (never publish that)
   recordsPrefix?: string; // where the .txt beside each record lives
   allowReplace?: boolean; // the county already publishes a mortgage group
-  atlas?: AtlasOptions & {
-    schemas?: Record<string, string>;
+  atlas?: {
+    fetchImpl?: typeof fetch;
     atlasDir?: string;
+    schemas?: Record<string, string>;
   };
   log?: (line: string) => void;
 };
 
+// Records are linked by content, not looked up: each property directory holds the `parcel`
+// record the county publishes ({"parcel_identifier": ...}, so the same CID) and a Seed made
+// from the document (its printed address -> address_has_parcel -> that parcel). Borrowers are
+// `person` / `company` records with the lexicon's fields, so a borrower who is also the
+// county's recorded owner, written the same way, is the same CID too.
 export async function buildMortgageGroup(o: BuildOptions) {
   const log = o.log ?? (() => {});
   const held: Held[] = [];
   const page = await countyPage(o.state, o.county, o.atlas);
-  const group: GroupEntry | undefined = page?.groups.county;
-  if (!group)
-    return {
-      properties: 0,
-      loans: 0,
-      held: o.records.map((r) => ({
-        instrument: r.instrumentNumber,
-        reason: "county has no county group in Atlas",
-      })),
-    };
   if (page?.groups.mortgage && !o.allowReplace)
     throw Error(
-      `${o.state}/${o.county} already publishes a mortgage group (${page?.groups.mortgage.cid}); a new archive replaces it. Pass allowReplace after deciding how its loans carry over.`,
+      `${o.state}/${o.county} already publishes a mortgage group (${page.groups.mortgage.cid}); a new archive replaces it. Pass allowReplace after deciding how its loans carry over.`,
     );
   const schemas =
     o.atlas?.schemas ??
@@ -254,66 +240,46 @@ export async function buildMortgageGroup(o: BuildOptions) {
       ).map(([k, v]) => [k, v.ipfsCid]),
     );
 
-  const withParcel = o.records.filter((r) => !!r.parcel_id);
-
-  // The property's Seed keeps the schema the county archive used, so its CID is the county's.
-  const seedSchema = await seedSchemaOf(group, o.atlas);
-  const found = await findParcels(
-    group,
-    withParcel.map((r) => r.parcel_id!),
-    { ...o.atlas, state: o.state, county: o.county },
-  );
-  // A printed number that matched no parcel, or no number at all: try the instrument's own
-  // legal description (lot, block, subdivision) against the county's published legals.
-  const unmatched = o.records.filter(
-    (r) =>
-      !(r.parcel_id && found.has(parcelKey(r.parcel_id))) &&
-      typeof r.legal_description === "string",
-  );
-  const byLegal = await findParcelsByLegal(
-    group,
-    new Map(
-      unmatched.map((r) => [r.instrumentNumber, r.legal_description as string]),
-    ),
-    o.atlas,
-  );
-  const byParcel = new Map<
-    string,
-    { parcel: FoundParcel; records: ExtractionRecord[] }
-  >();
+  const byParcel = new Map<string, ExtractionRecord[]>();
   for (const r of o.records) {
-    const parcel =
-      (r.parcel_id ? found.get(parcelKey(r.parcel_id)) : undefined) ??
-      byLegal.get(r.instrumentNumber);
-    if (!parcel) {
-      held.push({
-        instrument: r.instrumentNumber,
-        reason: r.parcel_id
-          ? `parcel ${r.parcel_id} not one published parcel of the county group, and no single lot/block match`
-          : "no parcel number on the document, and no single lot/block match",
-      });
+    const reason = !r.parcel_id
+      ? "no parcel number on the document"
+      : !countyParcelIdentifier(r.parcel_id, o.state, o.county)
+        ? `parcel ${r.parcel_id} is not in ${o.county}'s parcel number form`
+        : typeof r.property_address !== "string"
+          ? "no property address on the document (the property's Seed is its address and parcel)"
+          : null;
+    if (reason) {
+      held.push({ instrument: r.instrumentNumber, reason });
       continue;
     }
-    const entry = byParcel.get(parcel.cid) ?? { parcel, records: [] };
-    entry.records.push(r);
-    byParcel.set(parcel.cid, entry);
+    const id = countyParcelIdentifier(r.parcel_id!, o.state, o.county)!;
+    byParcel.set(id, [...(byParcel.get(id) ?? []), r]);
   }
 
   await rm(o.out, { recursive: true, force: true });
   await mkdir(o.out, { recursive: true });
   let properties = 0;
   let loans = 0;
-  for (const { parcel, records } of byParcel.values()) {
+  for (const [parcel, records] of byParcel) {
     const files: Files = new Map();
     const relationships: Relationships = {};
     try {
-      for (const [name, value] of await seedFiles(
-        parcel.property_cid,
-        seedSchema,
-        o.atlas,
-      ))
-        files.set(name, value);
-      files.set("parcel.json", await publishedRecord(group, parcel, o.atlas));
+      // Seed: the property as the document identifies it.
+      files.set("parcel.json", { parcel_identifier: parcel });
+      files.set("address.json", {
+        unnormalized_address: records[0].property_address,
+      });
+      files.set("address_has_parcel.json", {
+        from: { "/": "./address.json" },
+        to: { "/": "./parcel.json" },
+      });
+      files.set(`${schemas.Seed}.json`, {
+        label: "Seed",
+        relationships: {
+          address_has_parcel: { "/": "./address_has_parcel.json" },
+        },
+      });
       let k = 0;
       for (const r of records) {
         const raw = await o.store.get(
@@ -362,12 +328,12 @@ export async function buildMortgageGroup(o: BuildOptions) {
         label: "Mortgage",
         relationships,
       });
-      const dir = join(o.out, parcelKey(parcel.parcel_identifier));
+      const dir = join(o.out, parcel);
       await mkdir(dir, { recursive: true });
       for (const [name, value] of files)
         await writeFile(join(dir, name), JSON.stringify(value, null, 2));
       properties++;
-      log(`${parcel.parcel_identifier}: ${k} loan(s)`);
+      log(`${parcel}: ${k} loan(s)`);
     } catch (e) {
       for (const r of records)
         held.push({

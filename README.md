@@ -229,31 +229,31 @@ curl -X POST 127.0.0.1:18080/ExtractionGate/duval-1/status
 ### Build the Mortgage group for Atlas
 
 ```bash
-FILEBASE_ACCESS_KEY=... FILEBASE_SECRET_KEY=... FILEBASE_BUCKET=... \
-  node src/mortgage-group-cli.ts --state AZ --county maricopa --pin
+set -a; . ~/.config/oracle/filebase-mortgage.env; set +a   # FILEBASE_ACCESS_KEY, _SECRET_KEY, _BUCKET
+node src/mortgage-group-cli.ts --state FL --county duval --pin
 ```
 
 This turns a county's extraction records into `data/groups/<county>/`, one directory per
-property in the shape Atlas publishes:
+parcel, written entirely from the documents (no lookups):
 
-- `parcel` (the county group's own published record) `parcel_has_loan` `loan`
-- `loan` `loan_has_file` `file`: every stored page pinned to IPFS (`ipfs_url`), read back
+- `parcel` `{"parcel_identifier"}` in the county's published form (Duval adds an `R`,
+  Tarrant zero-pads, Hillsborough and Wake rearrange their PINs; see `src/parcel.ts`) →
+  `parcel_has_loan` → `loan`. Identical content gives the identical CID, so the loan joins the
+  county's parcel by design (checked on Duval: same CID as the published parcel).
+- `loan` → `loan_has_file` → `file`: every stored page pinned to IPFS (`ipfs_url`), read back
   through the gateway and checked by sha256 before its CID is used; `original_url` is the
   county's document URL
-- `person` / `company` `*_has_loan` `loan`: the borrowers as printed
-- `source_http_request` `source_http_request_has_source_document` `source_document`: the OCR
-  text the loan was read from, inline (gzip)
-- the property's published Seed group, so the property CID is the county's
+- `person` / `company` → `*_has_loan` → `loan`: the borrowers as printed, with the lexicon's
+  fields, so a borrower written as the county writes the owner is the same CID
+- `source_http_request` → `source_http_request_has_source_document` → `source_document`: the
+  OCR text the loan was read from, inline (gzip)
+- Seed: the printed address → `address_has_parcel` → the same parcel
 
-A loan is linked only when its printed parcel number matches exactly one parcel of the
-county's Atlas `county` group (letters and digits compared). Everything else goes to
+A loan without a parcel number in the county's form, or without a printed address, goes to
 `data/groups/<county>.held.json` with its reason. Without `--pin` the files keep
 `ipfs_url: null`: a dry run, never publish it. A county that already publishes a `mortgage`
-group is refused unless `--allow-replace`, because a new archive replaces the old one.
-The property directories copy the county's published Seed byte for byte, so every property
-CID is the county's. Then validate and publish the directory with the Oracle's `elephant-cli`
-sequence (checked on Wake: 9 of 9 properties valid, the CAR passes every check, and every
-property CID equals the county group's).
+group is refused unless `--allow-replace`, because a new archive replaces the old one. Then
+validate and publish the directory with the Oracle's `elephant-cli` sequence.
 
 ## Verification
 

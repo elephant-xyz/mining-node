@@ -13,11 +13,9 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
   countyParcelForm,
-  findParcels,
-  findParcelsByLegal,
-  legalLotBlock,
+  countyParcelIdentifier,
   parcelKey,
-} from "../src/atlas.ts";
+} from "../src/parcel.ts";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
 import {
   buildMortgageGroup,
@@ -124,78 +122,18 @@ test("pin a document and accept it only when the gateway serves the same bytes",
 
 const SEED = "bafkreiseedschema";
 const MORTGAGE = "bafkreimortgageschema";
-const blocks: Record<string, unknown> = {
-  baguqeeraseedroot: {
-    label: "Seed",
-    relationships: {
-      property_has_address: { "/": "baguqeerarel" },
-      // Lexicon #234: the county's Seed carries its source evidence.
-      source_http_request_has_source_document: [{ "/": "baguqeerasrc" }],
-    },
-  },
-  baguqeerasrc: { from: { "/": "baguqeerareq" }, to: { "/": "baguqeeradoc" } },
-  baguqeerareq: { method: "GET", url: "https://county.example.gov/parcel" },
-  baguqeeradoc: {
-    name: "parcel",
-    scope: "individual",
-    content_type: "text/html",
-    content_encoding: "identity",
-    content: "<html/>",
-  },
-  // A Seed published before lexicon #234: no source evidence.
-  baguqeeraoldseed: {
-    label: "Seed",
-    relationships: { property_has_address: { "/": "baguqeerarel" } },
-  },
-  baguqeerarel: {
-    from: { "/": "baguqeeraprop" },
-    to: { "/": "baguqeeraaddr" },
-  },
-  baguqeeraprop: { request_identifier: "P1" },
-  baguqeeraaddr: { unnormalized_address: "1 OAK ST" },
-  // The county archive's index: its first property names the Seed schema the county used.
-  baguqeeracountyarchive: {
-    label: "CountyIndex",
-    shards: [{ "/": "baguqeerashard" }],
-  },
-  baguqeerashard: {
-    properties: [
-      {
-        property_cid: { "/": "baguqeeraseedroot" },
-        data_groups: {
-          [SEED]: { "/": "baguqeeraseedroot" },
-          bafkreicountyschema: { "/": "baguqeeracountyroot" },
-        },
-      },
-    ],
-  },
-  baguqeeracountyroot: {
-    label: "County",
-    entities: {
-      baguqeeraparcel: {
-        parcel_identifier: "10278396",
-        request_identifier: "10278396",
-      },
-    },
-    relationships: {},
-  },
-};
 
-function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
+function county(mortgageGroup = false) {
   const dir = mkdtempSync(join(tmpdir(), "mortgage-group-"));
-  mkdirSync(join(dir, "atlas", "counties", "AZ"), { recursive: true });
+  mkdirSync(join(dir, "atlas", "counties", "FL"), { recursive: true });
   writeFileSync(
-    join(dir, "atlas", "counties", "AZ", "sample.json"),
+    join(dir, "atlas", "counties", "FL", "duval.json"),
     JSON.stringify({
-      county: "sample",
-      state: "AZ",
-      fips: "04013",
+      county: "duval",
+      state: "FL",
+      fips: "12031",
       groups: {
-        county: {
-          cid: "baguqeeracountyarchive",
-          schema: "bafkreicountyschema",
-          tables: "baguqeeratables",
-        },
+        county: { cid: "x", schema: "s", tables: "t" },
         ...(mortgageGroup
           ? { mortgage: { cid: "y", schema: "s", tables: "t" } }
           : {}),
@@ -203,15 +141,20 @@ function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
     }),
   );
   const data = new Map<string, Buffer>();
-  const doc = (inst: string, parcel: string | null, names: string[]) => {
-    const base = `documents/AZ/sample/2026/${inst}/`;
+  const doc = (
+    inst: string,
+    parcel: string | null,
+    address: string | null,
+    names: string[],
+  ) => {
+    const base = `documents/FL/duval/2026/${inst}/`;
     data.set(
       base + "index.json",
       Buffer.from(
         JSON.stringify({
-          requestIdentifier: "sample-or:" + inst,
+          requestIdentifier: "duval-or:" + inst,
           instrumentNumber: inst,
-          sourceUrl: `https://recorder.example.gov/docs.aspx?rec=${inst}`,
+          sourceUrl: `https://clerk.example.gov/docs.aspx?rec=${inst}`,
           contentType: "image/png",
           files: [
             { key: base + "page-0001.png" },
@@ -223,16 +166,17 @@ function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
     data.set(base + "page-0001.png", Buffer.from("png-1-" + inst));
     data.set(base + "page-0002.png", Buffer.from("png-2-" + inst));
     data.set(
-      `extracted/AZ/sample/2026/${inst}.txt`,
+      `extracted/FL/duval/2026/${inst}.txt`,
       Buffer.from("OCR TEXT OF " + inst),
     );
     return {
       instrumentNumber: inst,
-      requestIdentifier: "sample-or:" + inst,
+      requestIdentifier: "duval-or:" + inst,
       recordDate: "2026-09-24",
-      state: "AZ",
-      county: "sample",
+      state: "FL",
+      county: "duval",
       parcel_id: parcel,
+      property_address: address,
       borrower_names: names,
       loan_amount: 82770,
       note_amount: 82770,
@@ -244,10 +188,16 @@ function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
     };
   };
   const records = [
-    doc("D1", "102-78-396", ["JOHN R SAMPLE", "EXAMPLE HOLDINGS LLC"]),
-    doc("D2", "102-78-396", ["ANN SAMPLE"]), // a second loan on the same parcel
-    doc("D3", "999-99-999", ["JO SAMPLE"]), // not a published parcel
-    doc("D4", null, ["AL SAMPLE"]), // no parcel number on the document
+    doc("D1", "012916-0305", "1 OAK RD, TESTVILLE, FL 32210", [
+      "JOHN R SAMPLE",
+      "EXAMPLE HOLDINGS LLC",
+    ]),
+    doc("D2", "0129160305", "1 Oak Road, Testville, Florida 32210", [
+      "ANN SAMPLE",
+    ]), // same parcel
+    doc("D3", "30293K-F-9", "2 ELM ST, TESTVILLE, FL 32210", ["JO SAMPLE"]), // not a Duval RE number
+    doc("D4", null, "3 PINE ST", ["AL SAMPLE"]), // no parcel number
+    doc("D5", "0574310000", null, ["BO SAMPLE"]), // no printed address
   ];
   const store = {
     async get(k: string) {
@@ -255,47 +205,18 @@ function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
     },
     async put() {},
   };
-  const fetchImpl = (async (url: string | URL | Request) => {
-    const cid = /\/ipfs\/([^?]+)/.exec(String(url))?.[1] ?? "";
-    return cid in blocks
-      ? new Response(JSON.stringify(blocks[cid]))
-      : new Response("not found", { status: 404 });
-  }) as typeof fetch;
-  const rows = async (_g: unknown, name: string) =>
-    name === "parcel"
-      ? [
-          {
-            parcel_identifier: "10278396",
-            cid: "baguqeeraparcel",
-            property_cid: seedRoot,
-          },
-          {
-            parcel_identifier: "55500001",
-            cid: "baguqeeraother",
-            property_cid: "baguqeeraother",
-          },
-        ]
-      : [
-          {
-            property_cid: seedRoot,
-            bafkreicountyschema: "baguqeeracountyroot",
-          },
-        ];
   return {
     dir,
     store,
     records,
     atlas: {
       atlasDir: join(dir, "atlas"),
-      fetchImpl,
-      rows,
-      gateways: ["https://gw.example"],
       schemas: { Seed: SEED, Mortgage: MORTGAGE },
     },
   };
 }
 
-test("build one property directory per linked parcel, with every edge and the pinned pages", async () => {
+test("write one property directory per parcel from the document, linked by content", async () => {
   const { dir, store, records, atlas } = county();
   const pins: string[] = [];
   const pin = async (bytes: Uint8Array, fileName: string) => {
@@ -313,13 +234,13 @@ test("build one property directory per linked parcel, with every edge and the pi
       sha256: sha256Hex(bytes),
     };
   };
-  const out = join(dir, "groups", "sample");
+  const out = join(dir, "groups", "duval");
   const result = await buildMortgageGroup({
     store,
     records: records as never,
-    state: "AZ",
-    county: "sample",
-    fips: "04013",
+    state: "FL",
+    county: "duval",
+    fips: "12031",
     out,
     pin,
     atlas,
@@ -327,11 +248,12 @@ test("build one property directory per linked parcel, with every edge and the pi
   assert.equal(result.properties, 1);
   assert.equal(result.loans, 2);
   assert.deepEqual(result.held.map((h) => [h.instrument, h.reason]).sort(), [
+    ["D3", "parcel 30293K-F-9 is not in duval's parcel number form"],
+    ["D4", "no parcel number on the document"],
     [
-      "D3",
-      "parcel 999-99-999 not one published parcel of the county group, and no single lot/block match",
+      "D5",
+      "no property address on the document (the property's Seed is its address and parcel)",
     ],
-    ["D4", "no parcel number on the document, and no single lot/block match"],
   ]);
   assert.deepEqual(pins, [
     "D1-page-0001.png",
@@ -340,25 +262,22 @@ test("build one property directory per linked parcel, with every edge and the pi
     "D2-page-0002.png",
   ]);
 
-  const p = join(out, "10278396");
+  const p = join(out, "0129160305R");
   const read = (f: string) => JSON.parse(readFileSync(join(p, f), "utf8"));
-  // The Seed group, relinked to local files; the county's parcel record as published.
+  // The parcel exactly as the county publishes it: same content, same CID.
+  assert.deepEqual(read("parcel.json"), { parcel_identifier: "0129160305R" });
+  // The Seed: the printed address of the first loan, linked to that parcel.
   assert.deepEqual(read(SEED + ".json"), {
     label: "Seed",
-    relationships: {
-      property_has_address: { "/": "./baguqeerarel.json" },
-      source_http_request_has_source_document: [{ "/": "./baguqeerasrc.json" }],
-    },
+    relationships: { address_has_parcel: { "/": "./address_has_parcel.json" } },
   });
-  assert.deepEqual(read("baguqeerarel.json"), {
-    from: { "/": "./baguqeeraprop.json" },
-    to: { "/": "./baguqeeraaddr.json" },
+  assert.deepEqual(read("address.json"), {
+    unnormalized_address: "1 OAK RD, TESTVILLE, FL 32210",
   });
-  assert.deepEqual(read("parcel.json"), {
-    parcel_identifier: "10278396",
-    request_identifier: "10278396",
+  assert.deepEqual(read("address_has_parcel.json"), {
+    from: { "/": "./address.json" },
+    to: { "/": "./parcel.json" },
   });
-
   const root = read(MORTGAGE + ".json");
   assert.equal(root.label, "Mortgage");
   assert.deepEqual(
@@ -376,15 +295,11 @@ test("build one property directory per linked parcel, with every edge and the pi
     },
   );
   const loan = read("loan_1.json");
-  assert.equal(loan.loan_identifier, "04013:D1");
+  assert.equal(loan.loan_identifier, "12031:D1");
   assert.equal(loan.source_http_request, undefined); // not part of the loan class
   const file = read("file_1_1.json");
   assert.match(file.ipfs_url, /^ipfs:\/\/bafkrei/);
-  assert.equal(file.file_format, "png");
-  assert.equal(
-    file.original_url,
-    "https://recorder.example.gov/docs.aspx?rec=D1",
-  );
+  assert.equal(file.original_url, "https://clerk.example.gov/docs.aspx?rec=D1");
   assert.deepEqual(read("person_1_1.json").first_name, "John");
   assert.equal(read("company_1_2.json").name, "EXAMPLE HOLDINGS LLC");
   const source = read("source_document_1.json");
@@ -396,11 +311,10 @@ test("build one property directory per linked parcel, with every edge and the pi
     from: { "/": "./parcel.json" },
     to: { "/": "./loan_2.json" },
   });
-  // Held-back list beside the group directory.
   assert.equal(
-    JSON.parse(readFileSync(join(dir, "groups", "sample.held.json"), "utf8"))
+    JSON.parse(readFileSync(join(dir, "groups", "duval.held.json"), "utf8"))
       .length,
-    2,
+    3,
   );
   assert.ok(readdirSync(p).length > 10);
 });
@@ -411,10 +325,10 @@ test("refuse to replace a county's published mortgage group unless told to", asy
     buildMortgageGroup({
       store,
       records: records as never,
-      state: "AZ",
-      county: "sample",
-      fips: "04013",
-      out: join(dir, "groups", "sample"),
+      state: "FL",
+      county: "duval",
+      fips: "12031",
+      out: join(dir, "groups", "duval"),
       pin: null,
       atlas,
     }),
@@ -422,121 +336,27 @@ test("refuse to replace a county's published mortgage group unless told to", asy
   );
 });
 
-test("match a printed parcel number to the form the county publishes, never two parcels", async () => {
+test("put a printed parcel number in the form the county publishes, or none", () => {
+  const id = (p: string, st: string, c: string) =>
+    countyParcelIdentifier(p, st, c);
+  assert.equal(id("012916-0305", "FL", "duval"), "0129160305R"); // the roll adds R
+  assert.equal(id("0129160305R", "FL", "duval"), "0129160305R");
+  assert.equal(id("30293K-F-9", "TX", "tarrant"), null); // a lot/block code, not an account
+  assert.equal(id("2899876", "TX", "tarrant"), "02899876"); // zero-padded account
+  assert.equal(id("102-78-396", "AZ", "maricopa"), "10278396");
+  assert.equal(id("211-74-139C", "AZ", "maricopa"), "21174139C");
+  assert.equal(
+    id("U-35-31-19-B82-000037-00012.0", "FL", "hillsborough"),
+    "193135B82000037000120U",
+  );
+  assert.equal(id("080993-1140", "FL", "hillsborough"), null); // a folio, not the PIN
+  assert.equal(id("1749.02-66-0219000", "NC", "wake"), "1749660219");
+  assert.equal(id("0532699", "NC", "wake"), null); // a REID, not a PIN
+  assert.equal(id("051-206-05", "NC", "mecklenburg"), "05120605");
+  assert.equal(id("12-34-56", "TX", "somewhere"), "123456"); // a county not checked: as printed
   assert.equal(
     countyParcelForm("U-35-31-19-B82-000037-00012.0", "FL", "hillsborough"),
     "193135B82000037000120U",
   );
-  assert.equal(
-    countyParcelForm("1749.02-66-0219000", "NC", "wake"),
-    "1749660219",
-  );
-  assert.equal(countyParcelForm("080993-1140", "FL", "hillsborough"), null); // a folio
-  const published = [
-    "0437130000R", // Duval: a trailing letter
-    "02899876", // Tarrant: zero-padded
-    "21174139A",
-    "21174139B", // Maricopa: lettered splits of one number
-    "193135B82000037000120U",
-    "1749660219",
-  ].map((id, i) => ({
-    parcel_identifier: id,
-    cid: "c" + i,
-    property_cid: "p" + i,
-  }));
-  const rows = async () => published;
-  const group = { cid: "x", schema: "s", tables: "t" };
-  const found = await findParcels(
-    group,
-    [
-      "043713-0000",
-      "2899876",
-      "21174139",
-      "211-74-139B",
-      "U-35-31-19-B82-000037-00012.0",
-      "999",
-    ],
-    { rows, state: "FL", county: "hillsborough" },
-  );
-  assert.equal(
-    found.get(parcelKey("043713-0000"))?.parcel_identifier,
-    "0437130000R",
-  );
-  assert.equal(found.get(parcelKey("2899876"))?.parcel_identifier, "02899876");
-  assert.equal(found.get(parcelKey("21174139")), undefined); // A or B: ambiguous, held back
-  assert.equal(
-    found.get(parcelKey("211-74-139B"))?.parcel_identifier,
-    "21174139B",
-  );
-  assert.equal(
-    found.get(parcelKey("U-35-31-19-B82-000037-00012.0"))?.parcel_identifier,
-    "193135B82000037000120U",
-  );
-  assert.equal(found.get(parcelKey("999")), undefined);
-});
-
-test("link by lot, block and subdivision when the printed number does not match", async () => {
-  assert.deepEqual(
-    legalLotBlock(
-      "Lot 9, Block F, of SAMPLE POINTE PHASE 9, an addition to Sample County, Texas",
-    ),
-    { lot: "9", block: "F", name: "SAMPLE POINTE PH 9" },
-  );
-  assert.deepEqual(
-    legalLotBlock(
-      "BEING LOT 6, IN BLOCK 17/5244 OF SAMPLE TERRACE ADDITION, AN ADDITION TO THE CITY",
-    ),
-    { lot: "6", block: "17/5244", name: "SAMPLE TERRACE" },
-  );
-  assert.deepEqual(
-    legalLotBlock(
-      "LOT 36, BLOCK 4, SAMPLE GREEN, SEC 2, A SUBDIVISION IN SAMPLE COUNTY",
-    ),
-    { lot: "36", block: "4", name: "SAMPLE GREEN SEC 2" },
-  );
-  assert.equal(legalLotBlock("SEE EXHIBIT A"), null);
-  const property = [
-    ["11111111", "SAMPLE POINTE ADDITION - PH 9 Block F Lot 9"], // Tarrant layout
-    ["22222222", "SAMPLE POINTE - PH 11 Block F Lot 9"],
-    ["33333333", "SAMPLE AVE; BLK D/1846 LT 17"], // Dallas layout
-    ["44444444", "LT 36 BLK 4 SAMPLE GREEN SEC 2"], // Harris layout
-    ["55555555", "SAMPLE POINTE Block A Lot 10"],
-    ["66666666", "SAMPLE POINTE Block A Lot 10 PLAT D2230"], // same lot twice: ambiguous
-  ].map(([parcel_identifier, property_legal_description_text]) => ({
-    parcel_identifier,
-    property_legal_description_text,
-  }));
-  const rows = async (_g: unknown, name: string) =>
-    name === "property"
-      ? property
-      : property.map((p) => ({
-          parcel_identifier: p.parcel_identifier,
-          cid: "c" + p.parcel_identifier,
-          property_cid: "p" + p.parcel_identifier,
-        }));
-  const found = await findParcelsByLegal(
-    { cid: "x", schema: "s", tables: "t" },
-    new Map([
-      [
-        "D1",
-        "Lot 9, Block F, of SAMPLE POINTE PHASE 9, an addition to Sample County",
-      ],
-      [
-        "D2",
-        "Lot 17 in Block D/ 1846 of Sample Avenue Addition to the City of Dallas",
-      ],
-      [
-        "D3",
-        "LOT 36, BLOCK 4, SAMPLE GREEN, SEC 2, A SUBDIVISION IN HARRIS COUNTY",
-      ],
-      ["D4", "Lot 10, Block A, of SAMPLE POINTE situated in Sample County"],
-      ["D5", "Lot 9, Block F, of SAMPLE POINTE PHASE 10, an addition"],
-    ]),
-    { rows },
-  );
-  assert.equal(found.get("D1")?.parcel_identifier, "11111111");
-  assert.equal(found.get("D2")?.parcel_identifier, "33333333");
-  assert.equal(found.get("D3")?.parcel_identifier, "44444444");
-  assert.equal(found.get("D4"), undefined); // two parcels fit: held back
-  assert.equal(found.get("D5"), undefined); // no such phase: held back
+  assert.equal(parcelKey("102-78-396"), "10278396");
 });
