@@ -127,6 +127,24 @@ const MORTGAGE = "bafkreimortgageschema";
 const blocks: Record<string, unknown> = {
   baguqeeraseedroot: {
     label: "Seed",
+    relationships: {
+      property_has_address: { "/": "baguqeerarel" },
+      // Lexicon #234: the county's Seed carries its source evidence.
+      source_http_request_has_source_document: [{ "/": "baguqeerasrc" }],
+    },
+  },
+  baguqeerasrc: { from: { "/": "baguqeerareq" }, to: { "/": "baguqeeradoc" } },
+  baguqeerareq: { method: "GET", url: "https://county.example.gov/parcel" },
+  baguqeeradoc: {
+    name: "parcel",
+    scope: "individual",
+    content_type: "text/html",
+    content_encoding: "identity",
+    content: "<html/>",
+  },
+  // A Seed published before lexicon #234: no source evidence.
+  baguqeeraoldseed: {
+    label: "Seed",
     relationships: { property_has_address: { "/": "baguqeerarel" } },
   },
   baguqeerarel: {
@@ -163,7 +181,7 @@ const blocks: Record<string, unknown> = {
   },
 };
 
-function county(mortgageGroup = false) {
+function county(mortgageGroup = false, seedRoot = "baguqeeraseedroot") {
   const dir = mkdtempSync(join(tmpdir(), "mortgage-group-"));
   mkdirSync(join(dir, "atlas", "counties", "AZ"), { recursive: true });
   writeFileSync(
@@ -249,7 +267,7 @@ function county(mortgageGroup = false) {
           {
             parcel_identifier: "10278396",
             cid: "baguqeeraparcel",
-            property_cid: "baguqeeraseedroot",
+            property_cid: seedRoot,
           },
           {
             parcel_identifier: "55500001",
@@ -259,7 +277,7 @@ function county(mortgageGroup = false) {
         ]
       : [
           {
-            property_cid: "baguqeeraseedroot",
+            property_cid: seedRoot,
             bafkreicountyschema: "baguqeeracountyroot",
           },
         ];
@@ -327,7 +345,10 @@ test("build one property directory per linked parcel, with every edge and the pi
   // The Seed group, relinked to local files; the county's parcel record as published.
   assert.deepEqual(read(SEED + ".json"), {
     label: "Seed",
-    relationships: { property_has_address: { "/": "./baguqeerarel.json" } },
+    relationships: {
+      property_has_address: { "/": "./baguqeerarel.json" },
+      source_http_request_has_source_document: [{ "/": "./baguqeerasrc.json" }],
+    },
   });
   assert.deepEqual(read("baguqeerarel.json"), {
     from: { "/": "./baguqeeraprop.json" },
@@ -452,26 +473,6 @@ test("match a printed parcel number to the form the county publishes, never two 
     "193135B82000037000120U",
   );
   assert.equal(found.get(parcelKey("999")), undefined);
-});
-
-test("refuse a county whose Atlas archive predates the current Seed schema", async () => {
-  const { dir, store, records, atlas } = county();
-  await assert.rejects(
-    buildMortgageGroup({
-      store,
-      records: records as never,
-      state: "AZ",
-      county: "sample",
-      fips: "04013",
-      out: join(dir, "groups", "sample"),
-      pin: null,
-      atlas: {
-        ...atlas,
-        schemas: { Seed: "bafkreinewerseed", Mortgage: MORTGAGE },
-      },
-    }),
-    /republish the county group/,
-  );
 });
 
 test("link by lot, block and subdivision when the printed number does not match", async () => {

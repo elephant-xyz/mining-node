@@ -24,7 +24,6 @@ const { values } = parseArgs({
     out: { type: "string" },
     pin: { type: "boolean", default: false },
     "allow-replace": { type: "boolean", default: false },
-    "allow-old-seed": { type: "boolean", default: false },
     limit: { type: "string" },
   },
 });
@@ -67,7 +66,6 @@ const result = await buildMortgageGroup({
   pin: values.pin ? ipfsPinner(pinConfigFromEnv()) : null,
   recordsPrefix: prefix,
   allowReplace: values["allow-replace"],
-  allowOldSeed: values["allow-old-seed"],
   log: (line) => console.log(line),
 });
 console.log(

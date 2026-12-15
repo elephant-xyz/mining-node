@@ -912,3 +912,18 @@ test("read an LLC the OCR printed as ILC", () => {
     "EXAMPLE FUNDING, LLC",
   );
 });
+
+test("read an amount whose dollar sign OCR lost, and a lender 'hereinafter called the Lender'", () => {
+  const fields = extract(
+    "to SAMPLE FUNDING LLC, a Florida Limited Liability Company, whose address is: 1 Sample Road, Testville, FL 32226, hereinafter called the Lender. Borrower owes Lender the principal sum of One Hundred Forty Six Thousand dollars & no cents (U.S. ) 146,000.00).",
+  );
+  assert.equal(fields.loan_amount, 146000);
+  assert.equal(fields.lender, "SAMPLE FUNDING, LLC");
+  // Words that disagree with the figures: no amount.
+  assert.equal(
+    extract(
+      "the principal sum of One Hundred Forty Thousand dollars & no cents (U.S. ) 146,000.00).",
+    ).loan_amount,
+    null,
+  );
+});

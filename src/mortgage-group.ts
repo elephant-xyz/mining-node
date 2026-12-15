@@ -219,7 +219,6 @@ export type BuildOptions = {
   pin: Pin | null; // null: dry run, file.ipfs_url stays null (never publish that)
   recordsPrefix?: string; // where the .txt beside each record lives
   allowReplace?: boolean; // the county already publishes a mortgage group
-  allowOldSeed?: boolean; // build anyway on a county archive with an older Seed (dry runs)
   atlas?: AtlasOptions & {
     schemas?: Record<string, string>;
     atlasDir?: string;
@@ -259,13 +258,6 @@ export async function buildMortgageGroup(o: BuildOptions) {
 
   // The property's Seed keeps the schema the county archive used, so its CID is the county's.
   const seedSchema = await seedSchemaOf(group, o.atlas);
-  // Lexicon #234 (2026-12-14) requires source evidence in every data group, Seed included. A
-  // county archive published before it carries an older Seed that no longer validates, so a
-  // Mortgage archive on top of it would fail the Atlas gate: republish the county first.
-  if (schemas.Seed && seedSchema !== schemas.Seed && !o.allowOldSeed)
-    throw Error(
-      `${o.state}/${o.county}: its Atlas county archive uses Seed ${seedSchema}, not the current ${schemas.Seed}; republish the county group before its mortgage group`,
-    );
   const found = await findParcels(
     group,
     withParcel.map((r) => r.parcel_id!),

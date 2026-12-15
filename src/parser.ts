@@ -259,22 +259,26 @@ export function splitNames(raw: string, onePerLine = false): string[] | null {
 // trustee ("Trustee")'. The name runs from the nearest opening word or sentence break up to
 // its description (", a ...", ", whose address ...", ", as trustee"). Null when unclear.
 export function namedBefore(flat: string, role: string): string | null {
+  // '... (herein "Lender")' or '..., hereinafter called the Lender.'
   const term = new RegExp(
     String.raw`\(([^()]{0,80}?)["“”']{1,2}` +
       role +
-      String.raw`["“”']{0,2}\s*\)`,
+      String.raw`["“”']{0,2}\s*\)|,?\s*(?:herein(?:after)?\s+)?called\s+(?:the\s+)?["“”']?` +
+      role +
+      String.raw`\b`,
     "g",
   );
   for (const t of flat.matchAll(term)) {
     // Several parties under one term ("collectively ... as the "Lender"") have no one name.
-    if (/\b(?:Bond|Owner|Borrower|collectively)\b/i.test(t[1])) continue;
+    if (/\b(?:Bond|Owner|Borrower|collectively)\b/i.test(t[1] ?? "")) continue;
     const window = flat.slice(Math.max(0, t.index - 320), t.index);
     const before = window.split(")").at(-1)!;
     // The window's first character opens a name only at the start of the text or after a ")".
     const whole = t.index <= 320 || before.length < window.length;
     const starts = [
       ...before.matchAll(
-        /(?:^|(?<!\b[A-Z]|\b(?:Co|Inc|Corp|Ltd|St|Jr|Sr|Mr|Mrs|Ms|Dr|N\.A))\.\s+|[;:]\s+|\b(?:between|among|to|in favor of|for the benefit of|nominee for|by|and)\s+|(?<=\d)and\s+)(?=\S)/g,
+        // Word openers before "^", so a name at the very start is not read as "to NAME".
+        /(?:\b(?:between|among|to|in favor of|for the benefit of|nominee for|by|and)\s+|(?<=\d)and\s+|(?<!\b[A-Z]|\b(?:Co|Inc|Corp|Ltd|St|Jr|Sr|Mr|Mrs|Ms|Dr|N\.A))\.\s+|[;:]\s+|^)(?=\S)/g,
       ),
     ]
       .filter((s) => s.index > 0 || s[0] !== "" || whole)
@@ -400,7 +404,10 @@ export function extract(input: string): Fields {
     // Any "... Dollars ($NNN,NNN.NN)" whose figures equal the words written before them.
     for (const m of flat.matchAll(
       new RegExp(
-        String.raw`Dollars\W{0,8}(?:U\.?\s?S\.?\s*)?\$\s?` + MONEY,
+        // "Dollars (U.S. $1,000.00)", "dollars & no cents (U.S. ) 146,000.00)" (the $ read as a
+        // bracket): safe only because the words must equal the figures.
+        String.raw`Dollars(?:\s*(?:&|and)\s*no\s*cents)?\W{0,8}(?:U\.?\s?S\.?\s*)?[$)(]?\s?` +
+          MONEY,
         "gi",
       ),
     )) {
