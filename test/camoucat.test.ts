@@ -933,13 +933,13 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
     }`,
     { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
   );
-  const failure = async (path: string) => {
+  const failure = async (path: string, status = 403) => {
     const events: string[] = [];
     await assert.rejects(
       runner.fetch(source, { ...sampleRow, path }, makeGate(events)),
       /operator review/,
     );
-    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+    assert.deepEqual(events, ["acquire", "challenge", "permit " + status]);
     return JSON.parse(
       await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
     );
@@ -956,6 +956,17 @@ test("Camoucat diagnostics capture a plain denial privately and distinguish rend
   for (const path of [diagnosticsDir, png, join(diagnosticsDir, "latest.json")])
     assert.equal((await stat(path)).mode & 0o077, 0);
 
+  for (const [html, reason] of [
+    ['<script src="/recaptcha.js"></script>', "verification"],
+    ["Payment required", "restricted"],
+    ["Purchase document", "restricted"],
+  ]) {
+    portal.state.challengeHtml = html;
+    const actual = await failure("", 200);
+    assert.equal(actual.reason, reason);
+    assert.equal(actual.httpStatus, 200);
+  }
+  delete portal.state.challengeHtml;
   const synthetic = await failure("rendered-429");
   assert.equal(synthetic.httpStatus, 429);
   assert.equal(synthetic.retryAfterSeconds, 1800);
@@ -1166,11 +1177,23 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     ["Performing security verification", false],
   ]) {
     const midEvents: string[] = [];
+    const evidence = join(diagnosticsDir, "latest.json");
+    await rm(evidence, { force: true });
     await assert.rejects(
       midChallenge.runner.fetch(
         midChallenge.source,
         { ...sampleRow, title, snapshot },
-        makeGate(midEvents),
+        {
+          ...makeGate(midEvents),
+          async challenge() {
+            assert.equal(
+              existsSync(evidence),
+              false,
+              "hold must precede diagnostics",
+            );
+            midEvents.push("challenge");
+          },
+        },
       ),
       /challenge|operator review/i,
     );

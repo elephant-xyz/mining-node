@@ -20,8 +20,30 @@ type CamoucatConfig = Extract<
   { engine: "camoucat" }
 >;
 
-export const INTERACTIVE_CHALLENGE =
+const INTERACTIVE_CHALLENGE =
   /verify (?:that )?you are (?:a )?human|needs to review the security of your connection|press\s+(?:&\s*|and\s+)?hold|unusual activity|attention required|access (?:is )?denied|cf-turnstile/i;
+
+export function restricted(status: number, sample: string) {
+  return (
+    [401, 402, 407].includes(status) ||
+    /(?:payment|subscription|purchase) required|purchase (?:this |the )?document|pay to (?:view|download)/i.test(
+      sample,
+    )
+  );
+}
+
+export function verification(sample: string) {
+  return /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
+    sample,
+  );
+}
+
+export function browserCheck(sample: string) {
+  return (
+    INTERACTIVE_CHALLENGE.test(sample) ||
+    /performing security verification/i.test(sample)
+  );
+}
 
 // Embedded Python sidecar so the backend ships inside src/*.ts (matching the
 // signed mining-node.zip updater allowlist) with zero network ports opened.
@@ -394,10 +416,11 @@ function failureReason(response: Reply) {
   if (/access (?:is )?denied/i.test(sample)) return "access-denied";
   if (
     response.headers["cf-mitigated"] === "challenge" ||
-    INTERACTIVE_CHALLENGE.test(sample)
+    verification(sample) ||
+    browserCheck(sample)
   )
     return "verification";
-  if ([401, 402, 407].includes(response.status)) return "restricted";
+  if (restricted(response.status, sample)) return "restricted";
   if (response.status === 429) return "rate-limited";
   if (response.status === 403) return "forbidden";
   return "rejected-response";
@@ -620,35 +643,33 @@ export async function openCamoucat(
         phase: "landing" | "fetch",
         send: () => Promise<Record<string, unknown>>,
       ) => {
-        let response: Reply | undefined;
-        let renderedStatus: number | undefined;
-        let challenge: unknown;
-        let socketTimeout = false;
+        let raw: Record<string, unknown> | undefined;
         let reply: Reply;
         try {
           reply = await call(target, async () => {
-            const res = await send().catch(async (error) => {
+            raw = await send().catch(async (error) => {
               await capture(phase, null, "transport-error");
               throw error;
             });
-            socketTimeout = res.socketTimeout === true;
-            if (typeof res.renderedStatus === "number")
-              renderedStatus = res.renderedStatus;
-            challenge = res.challenge;
-            response = toReply(res);
-            return response;
+            return toReply(raw);
           });
         } catch (error) {
-          if (response)
+          if (raw) {
+            const response = toReply(raw);
             await capture(
               phase,
-              renderedStatus ?? response.status,
-              challenge ? renderedReason(challenge) : failureReason(response),
+              typeof raw.renderedStatus === "number"
+                ? raw.renderedStatus
+                : response.status,
+              raw.challenge
+                ? renderedReason(raw.challenge)
+                : failureReason(response),
               response,
             );
+          }
           throw error;
         }
-        if (socketTimeout) {
+        if (raw?.socketTimeout) {
           await capture(phase, reply.status, "socket-timeout", reply);
           throw Error("WebSocket readiness timed out");
         }
@@ -660,8 +681,11 @@ export async function openCamoucat(
         phase: "evaluate" | "websocket",
         check: unknown,
       ): Promise<never> => {
-        await capture(phase, null, renderedReason(check));
-        if (inspect) await inspect("Verify you are human");
+        try {
+          await inspect?.("Verify you are human");
+        } finally {
+          await capture(phase, null, renderedReason(check));
+        }
         throw new Error("Human challenge requires operator review");
       };
       try {

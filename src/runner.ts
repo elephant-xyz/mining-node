@@ -6,7 +6,12 @@ import {
   type PageTools,
   type Reply,
 } from "./browser.ts";
-import { INTERACTIVE_CHALLENGE, openCamoucat } from "./camoucat.ts";
+import {
+  browserCheck,
+  restricted,
+  verification,
+  openCamoucat,
+} from "./camoucat.ts";
 import type { Row, Part, pageCheckpoint } from "./archive.ts";
 import { load } from "cheerio";
 import { CookieJar } from "tough-cookie";
@@ -64,20 +69,6 @@ type State = {
   browser?: BrowserSession;
 };
 
-function restricted(status: number, sample: string) {
-  return (
-    [401, 402, 407].includes(status) ||
-    /(?:payment|subscription|purchase) required|purchase (?:this |the )?document|pay to (?:view|download)/i.test(
-      sample,
-    )
-  );
-}
-
-function verification(sample: string) {
-  return /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
-    sample,
-  );
-}
 function operatorHold(sample: string, status = 200) {
   return (
     restricted(status, sample) ||
@@ -300,9 +291,7 @@ function makeTools(source: Source, state: State, gate: Gate) {
             send,
             camoucat
               ? (reply, sample) =>
-                  restricted(reply.status, sample) ||
-                  INTERACTIVE_CHALLENGE.test(sample) ||
-                  /performing security verification/i.test(sample)
+                  restricted(reply.status, sample) || browserCheck(sample)
               : source.operatorBrowser
                 ? (reply, sample) =>
                     (reply.status >= 300 && reply.status < 400) ||
