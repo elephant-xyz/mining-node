@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { permit, report } from "../src/pacer.ts";
+import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
+import { readConfig, type County } from "../src/config.ts";
+import { permit, report, requestGate, sitePacer } from "../src/pacer.ts";
 
 const policy = {
   minGapMs: 100,
@@ -23,19 +25,19 @@ test("a longer Retry-After survives later requests, malformed values cannot shor
     assert.equal(permit(state, policy, now, "b").wait ?? 0, 1000 * seconds);
   }
 });
-import { readConfig } from "../src/config.ts";
+
+const county = {
+  owner: "studio",
+  enabled: true,
+  state: "TX",
+  hosts: ["example.org"],
+  packagePath: "/tmp/example.zip",
+  sha256: "b".repeat(64),
+  docTypes: ["DT"],
+  recent: { timeZone: "UTC" },
+  pacing: policy,
+};
 test("two distinct sites may share a group gap while keeping independent challenge approvals", () => {
-  const county = {
-    owner: "studio",
-    enabled: true,
-    state: "TX",
-    hosts: ["example.org"],
-    packagePath: "/tmp/example.zip",
-    sha256: "b".repeat(64),
-    docTypes: ["DT"],
-    recent: { timeZone: "UTC" },
-    pacing: policy,
-  };
   const group = { name: "shared", minGapMs: 500 };
   const cfg = (gap: number) =>
     readConfig(
@@ -60,8 +62,104 @@ test("two distinct sites may share a group gap while keeping independent challen
   assert.throws(() => cfg(200), /group gap/);
 });
 
-import { requestGate } from "../src/pacer.ts";
-import type { County } from "../src/config.ts";
+function pacerFixture() {
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/data" },
+      counties: { a: { ...county, site: "x" } },
+    }),
+  );
+  const pacer = sitePacer(async () => cfg);
+  const { object } = pacer as unknown as {
+    object: VirtualObject<typeof pacer>;
+  };
+  const state = new Map<string, unknown>();
+  const ctx = {
+    key: "x",
+    date: { now: async () => 100000000 },
+    rand: { uuidv4: () => "permit" },
+    get: async (key: string) => structuredClone(state.get(key) ?? null),
+    set: (key: string, value: unknown) =>
+      state.set(key, structuredClone(value)),
+    run: async (_: string, fn: () => unknown) => fn(),
+    console: { warn() {} },
+  } as unknown as ObjectContext;
+  return { ctx, object, source: cfg.counties.a };
+}
+
+test("a hold before the first permit blocks the site without consuming quota", async () => {
+  const { ctx, object, source } = pacerFixture();
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), true);
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
+  assert.equal((await object.status(ctx))?.count, 0);
+  source.pacing.clearChallenge++;
+  assert.ok((await object.acquire(ctx, { county: "a" })).id);
+});
+
+test("a hold after clearance requires the current policy and preserves cooldown", async () => {
+  const { ctx, object, source } = pacerFixture();
+  const { id } = await object.acquire(ctx, { county: "a" });
+  assert.ok(id);
+  await object.release(ctx, { id, status: 429 });
+  source.pacing.clearChallenge++;
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), false);
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 1 }), true);
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
+  source.pacing.clearChallenge++;
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    wait: 900000,
+  });
+  assert.equal((await object.status(ctx))?.count, 1);
+});
+
+test("unknown, moved or disabled counties cannot put the site on hold", async () => {
+  const { ctx, object, source } = pacerFixture();
+  assert.equal(
+    await object.challenge(ctx, { county: "unknown", clear: 0 }),
+    false,
+  );
+  source.site = "other";
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), false);
+  source.site = "x";
+  source.enabled = false;
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 0 }), false);
+  assert.equal(await object.status(ctx), null);
+});
+
+test("an outstanding lease cannot lower a newer county hold", async () => {
+  const { ctx, object, source } = pacerFixture();
+  const { id } = await object.acquire(ctx, { county: "a" });
+  assert.ok(id);
+  source.pacing.clearChallenge++;
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 1 }), true);
+  assert.equal(await object.challenge(ctx, { id }), true);
+  await object.release(ctx, { id, status: 200 });
+  assert.equal(await object.challenge(ctx, { id }), false);
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
+});
+
+test("a rolled-back county policy cannot lower an existing hold", async () => {
+  const { ctx, object, source } = pacerFixture();
+  source.pacing.clearChallenge = 2;
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 2 }), true);
+  source.pacing.clearChallenge = 1;
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
+  assert.equal(await object.challenge(ctx, { county: "a", clear: 1 }), false);
+  source.pacing.clearChallenge = 2;
+  assert.deepEqual(await object.acquire(ctx, { county: "a" }), {
+    blocked: true,
+  });
+});
+
 test("a challenge after release records the hold with no new permit", async (t) => {
   const calls: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {

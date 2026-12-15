@@ -7,14 +7,20 @@ type State = {
   day: number;
   count: number;
 };
+function utcDay(now: number) {
+  return Math.floor(now / 86400000);
+}
+function emptySite(day: number): State {
+  return { leases: {}, next: 0, day, count: 0 };
+}
 export function permit(
   s: State | undefined,
   p: County["pacing"],
   now: number,
   id: string,
 ): { state: State; id?: string; wait?: number; blocked?: boolean } {
-  const day = Math.floor(now / 86400000);
-  const state = s ?? { leases: {}, next: 0, day, count: 0 };
+  const day = utcDay(now);
+  const state = s ?? emptySite(day);
   if (state.challengedAt !== undefined) {
     if (p.clearChallenge <= state.challengedAt) return { state, blocked: true };
     delete state.challengedAt;
@@ -141,19 +147,31 @@ export function sitePacer(load: () => Promise<Config>) {
         ctx: r.ObjectContext,
         request: { id: string } | { county: string; clear: number },
       ) => {
-        const state = await ctx.get<State>("site");
-        if (!state) return false;
-        const clear = (await ctx.get<number>("clear")) ?? 0;
+        let state = await ctx.get<State>("site");
+        // A late challenge must never lower a newer hold.
+        const clear = Math.max(
+          (await ctx.get<number>("clear")) ?? 0,
+          state?.challengedAt ?? 0,
+        );
         if ("id" in request) {
-          if (!state.leases[request.id]) return false;
+          if (!state?.leases[request.id]) return false;
+          state.challengedAt = clear;
         } else {
           const c = await ctx.run(
             "policy",
-            async () => (await load()).counties[request.county],
+            async () => (await load()).counties[request.county] ?? null,
           );
-          if (c?.site !== ctx.key || request.clear !== clear) return false;
+          if (
+            !c?.enabled ||
+            c.site !== ctx.key ||
+            request.clear !== c.pacing.clearChallenge ||
+            request.clear < clear
+          )
+            return false;
+          state ??= emptySite(utcDay(await ctx.date.now()));
+          state.challengedAt = request.clear;
+          ctx.set("clear", request.clear);
         }
-        state.challengedAt = clear;
         ctx.set("site", state);
         ctx.console.warn("Human review required for site", ctx.key);
         return true;
