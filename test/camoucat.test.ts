@@ -9,6 +9,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
@@ -118,6 +119,17 @@ async function startMockPortal(
     hits.push(`${req.method} ${reqUrl}`);
 
     if (reqUrl === "/hang") return;
+    if (reqUrl.startsWith("/limit.png?") || reqUrl.startsWith("/denied.png?")) {
+      const limited = reqUrl.startsWith("/limit.png?");
+      res.writeHead(limited ? 429 : 200, {
+        "retry-after": "3600",
+        "set-cookie": "session=secret",
+        "content-type": "text/html; private=secret",
+      });
+      return res.end(
+        limited ? "Too Many Requests secret" : "Access denied secret",
+      );
+    }
     if (reqUrl === "/429") {
       res.writeHead(429, { "content-type": "text/plain" });
       return res.end("Too Many Requests");
@@ -127,6 +139,7 @@ async function startMockPortal(
       return res.end("<html><body>Payment required</body></html>");
     }
     if (/^\/rendered-(200|401|402|407|429)$/.test(reqUrl)) {
+      if (reqUrl === "/rendered-429") res.setHeader("retry-after", "1800");
       res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
       return res.end("Performing <b>security</b> verification");
     }
@@ -466,7 +479,7 @@ class _Page:
             return True
         return {"expr": body, "mainWorld": is_mw, "arg": arg}
 
-    def screenshot(self, type="png"):
+    def screenshot(self, type="png", timeout=0):
         return base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
@@ -512,6 +525,7 @@ async function makePackage(
     url?: URL;
     pythonPath?: string;
     browser?: Source["browser"];
+    diagnosticsDir?: string;
   },
 ) {
   const dir = await mkdtemp(join(tmpdir(), "camoucat-pkg-"));
@@ -543,6 +557,7 @@ async function makePackage(
             browser: {
               engine: "camoucat",
               pythonPath: opts.pythonPath,
+              diagnosticsDir: opts.diagnosticsDir,
               headless: true,
               geoip: false,
             },
@@ -903,6 +918,113 @@ test("Camoucat fails closed on interactive text, Turnstile DOM, and title-only b
   assert.deepEqual(httpEvents, ["acquire", "permit 200"]);
 });
 
+test("Camoucat diagnostics capture a plain denial privately and distinguish rendered checks", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const diagnosticsDir = join(stub.pidFile, "..", "evidence");
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ row, tools, params }) {
+      return tools.browser.step("test", async (page) => {
+        await page.goto(params.url + row.path);
+      });
+    }`,
+    { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
+  );
+  const failure = async (path: string) => {
+    const events: string[] = [];
+    await assert.rejects(
+      runner.fetch(source, { ...sampleRow, path }, makeGate(events)),
+      /operator review/,
+    );
+    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+    return JSON.parse(
+      await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+    );
+  };
+  const denied = await failure("forbidden");
+  assert.equal(denied.phase, "landing");
+  assert.equal(denied.httpStatus, 403);
+  assert.equal(denied.reason, "forbidden");
+  assert.equal(denied.message, "Forbidden");
+  assert.equal(denied.responseBytes, 9);
+  assert.ok(Number.isFinite(Date.parse(denied.time)));
+  const png = join(diagnosticsDir, "latest.png");
+  assert.deepEqual(await readFile(png), PNG_PAGE_1);
+  for (const path of [diagnosticsDir, png, join(diagnosticsDir, "latest.json")])
+    assert.equal((await stat(path)).mode & 0o077, 0);
+
+  const synthetic = await failure("rendered-429");
+  assert.equal(synthetic.httpStatus, 429);
+  assert.equal(synthetic.retryAfterSeconds, 1800);
+  assert.equal(synthetic.reason, "rendered-check");
+
+  portal.state.challengeText = "Verify you are human private-example";
+  const rendered = await failure("?token=private-example");
+  assert.equal(rendered.reason, "rendered-check");
+  assert.equal(rendered.httpStatus, 200);
+  assert.doesNotMatch(JSON.stringify(rendered), /private-example|127\.0\.0\.1/);
+  assert.ok(!existsSync(png));
+  portal.state.challengeText = "Access denied private-example";
+  const rejected = await failure("");
+  assert.equal(rejected.reason, "rendered-denial");
+  assert.equal(rejected.httpStatus, 200);
+
+  // A misconfigured path must leave other files and the site hold intact.
+  await chmod(diagnosticsDir, 0o755);
+  assert.deepEqual(await failure("forbidden"), rejected);
+  assert.ok(!existsSync(png));
+});
+
+test("Camoucat diagnostics for image throttling contain no signed URLs, response text or cookies", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const diagnosticsDir = join(stub.pidFile, "..", "evidence");
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({tools,params,row}) {
+      return tools.browser.step("viewer",async page=>{
+        await page.goto(params.url);
+        const reply = await page.fetch(params.url+row.path+".png?sig=secret");
+        if(reply.status===429)return {kind:"transient",reason:"wait"};
+      });
+    }`,
+    { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
+  );
+  const events: string[] = [];
+  await runner.fetch(source, { ...sampleRow, path: "limit" }, makeGate(events));
+  assert.deepEqual(events, ["acquire", "permit 200", "acquire", "permit 429"]);
+  const report = await readFile(join(diagnosticsDir, "latest.json"), "utf8");
+  const data = JSON.parse(report);
+  assert.equal(data.phase, "fetch");
+  assert.equal(data.reason, "rate-limited");
+  assert.equal(data.message, "Too Many Requests");
+  assert.equal(data.httpStatus, 429);
+  assert.equal(
+    data.responseBytes,
+    Buffer.byteLength("Too Many Requests secret"),
+  );
+  assert.equal(data.retryAfterSeconds, 3600);
+  assert.doesNotMatch(report, /secret|sig=|portal_session|127\.0\.0\.1/i);
+  assert.ok(!existsSync(join(diagnosticsDir, "latest.png")));
+  await assert.rejects(
+    runner.fetch(source, { ...sampleRow, path: "denied" }, makeGate([])),
+    /operator review/,
+  );
+  const denied = JSON.parse(
+    await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+  );
+  assert.equal(denied.reason, "access-denied");
+  assert.equal(denied.httpStatus, 200);
+  assert.equal(denied.phase, "fetch");
+  assert.doesNotMatch(JSON.stringify(denied), /secret|sig=|127\.0\.0\.1/);
+  assert.ok(!existsSync(join(diagnosticsDir, "latest.png")));
+});
+
 test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch redirects, and fails on hung goto", async (t) => {
   const foreign = await startForeignServer(t);
   const portal = await startMockPortal(t, { redirectTarget: foreign.url });
@@ -986,6 +1108,7 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
   );
 
   // 4. A mid-session check takes precedence over a buffered frame.
+  const diagnosticsDir = join(stub.pidFile, "..", "mid-check");
   const midChallenge = await makePackage(
     t,
     `
@@ -1002,7 +1125,7 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
       });
     }
     `,
-    { url: portal.url, pythonPath: stub.pythonPath },
+    { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
   );
   for (const [title, snapshot] of [
     ["Attention Required!", true],
@@ -1017,10 +1140,16 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
       ),
       /challenge|operator review/i,
     );
-    assert.ok(midEvents.includes("challenge"));
+    assert.deepEqual(midEvents, ["acquire", "permit 200", "challenge"]);
+    const report = JSON.parse(
+      await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+    );
+    assert.equal(report.phase, "websocket");
+    assert.equal(report.httpStatus, null);
+    assert.equal(report.reason, "rendered-check");
   }
 
-  // 5. waitForWebSocket preserves 429 (cooldown) and 402 (restricted access) instead of timing out with status 0.
+  // 5. A 429 triggers cooldown and a payment prompt pauses the site.
   const statusPkg = await makePackage(
     t,
     `
@@ -1049,9 +1178,9 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     const paidEvents: string[] = [];
     await assert.rejects(
       navigate(paidEvents, prefix + "402"),
-      /restricted access/i,
+      /operator review/i,
     );
-    assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+    assert.deepEqual(paidEvents, ["acquire", "challenge", "permit 402"]);
   }
 
   // 6. A rendered check, a challenge header or a 403 is sufficient to hold the site.
@@ -1248,6 +1377,8 @@ test(
       jsCheck: true,
       redirectTarget: foreign.url,
     });
+    const diagnosticsDir = await mkdtemp(join(tmpdir(), "camoucat-evidence-"));
+    t.after(() => rm(diagnosticsDir, { recursive: true, force: true }));
     const { runner, source } = await makePackage(
       t,
       `
@@ -1335,7 +1466,7 @@ test(
         });
       }
       `,
-      { url: portal.url, pythonPath: camoucatPython },
+      { url: portal.url, pythonPath: camoucatPython, diagnosticsDir },
     );
 
     const events: string[] = [];
@@ -1368,6 +1499,14 @@ test(
       /challenge|operator review/i,
     );
     assert.deepEqual(challengeEvents, ["acquire", "challenge", "permit 403"]);
+    assert.ok(!existsSync(join(diagnosticsDir, "latest.png")));
+    portal.state.challengeHtml = "Access denied";
+    await assert.rejects(
+      runner.fetch(source, sampleRow, makeGate([])),
+      /operator review/i,
+    );
+    const shot = await readFile(join(diagnosticsDir, "latest.png"));
+    assert.deepEqual(shot.subarray(0, 8), PNG_PAGE_1.subarray(0, 8));
   },
 );
 

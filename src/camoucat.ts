@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import {
@@ -164,6 +166,8 @@ class Session:
         )
         text, title, turnstile = state["text"], state["title"], state["turnstile"]
         sample = f"{title}\\n{text}"
+        if re.search(r"access (?:is )?denied", sample, re.I):
+            return "denied"
         if turnstile or INTERACTIVE_CHALLENGE.search(sample):
             return "blocked"
         if landing and self._last_doc_status == 403 and not sample.strip():
@@ -172,8 +176,9 @@ class Session:
             return "checking"
         return None
 
-    def _blocked(self) -> dict:
-        return {"status": 403, "headers": {}, "body": ""}
+    def _blocked(self, reason: str = "checking") -> dict:
+        headers = {k: v for k, v in self._last_doc_headers.items() if k in ("retry-after", "cf-mitigated")}
+        return {"status": 403, "headers": headers, "body": "", "renderedStatus": self._last_doc_status, "challenge": reason}
 
     def _redirected(self) -> dict:
         status = self._redirect_status
@@ -231,8 +236,8 @@ class Session:
                 continue
             status = self._last_doc_status
             settled = not wait_ws or status in RESTRICTED_OR_LIMITED
-            if challenge == "blocked" or (challenge and settled):
-                return self._blocked()
+            if challenge in ("blocked", "denied") or (challenge and settled):
+                return self._blocked(challenge)
             checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
             if settled:
                 break
@@ -280,8 +285,8 @@ class Session:
         )
 
     def evaluate(self, params: dict) -> dict:
-        if self._challenge():
-            return {"challenge": True}
+        if challenge := self._challenge():
+            return {"challenge": challenge}
         expr = str(params["expression"])
         if params["mainWorld"] and not expr.startswith("mw:"):
             expr = "mw:" + expr
@@ -305,6 +310,17 @@ class Session:
 
     def screenshot(self, _params: dict) -> dict:
         return {"body": base64.b64encode(self.page.screenshot(type="png")).decode("ascii")}
+
+    def failure_snapshot(self, _params: dict) -> dict:
+        # Only a static error page with no attributes, scripts, styles or personal text.
+        html = self.page.content()
+        text = re.sub(r"<!doctype html>|</?(?:html|head|body|p|h1|pre)>", "", html, flags=re.I)
+        if not re.fullmatch(r"Forbidden|Access denied|Too many requests|Verify you are human|Performing security verification", text.strip(), re.I):
+            return {}
+        image = self.page.screenshot(type="png", timeout=2000)
+        if len(image) > 1024 * 1024 or self.page.content() != html:
+            return {}
+        return {"body": base64.b64encode(image).decode("ascii")}
 
     def blank(self, _params: dict) -> dict:
         try:
@@ -367,6 +383,23 @@ function toReply(res: Record<string, unknown>): Reply {
     headers: (res.headers as Record<string, string>) ?? {},
     body: Buffer.from(String(res.body ?? ""), "base64"),
   };
+}
+
+const renderedReason = (check: unknown) =>
+  check === "denied" ? "rendered-denial" : "rendered-check";
+
+function failureReason(response: Reply) {
+  const sample = response.body.toString("utf8", 0, 65536);
+  if (/access (?:is )?denied/i.test(sample)) return "access-denied";
+  if (
+    response.headers["cf-mitigated"] === "challenge" ||
+    INTERACTIVE_CHALLENGE.test(sample)
+  )
+    return "verification";
+  if ([401, 402, 407].includes(response.status)) return "restricted";
+  if (response.status === 429) return "rate-limited";
+  if (response.status === 403) return "forbidden";
+  return "rejected-response";
 }
 
 export async function openCamoucat(
@@ -468,6 +501,60 @@ export async function openCamoucat(
     });
   }
 
+  async function capture(
+    phase: string,
+    httpStatus: number | null,
+    reason: string,
+    reply?: Reply,
+  ) {
+    const dir = config.diagnosticsDir;
+    if (!dir) return;
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const info = await lstat(dir);
+      if (
+        !info.isDirectory() ||
+        info.mode & 0o077 ||
+        info.uid !== process.getuid?.()
+      )
+        return;
+      const report = join(dir, "latest.json"),
+        png = join(dir, "latest.png");
+      const options = { mode: 0o600, flag: "wx" };
+      await rm(png, { force: true });
+      await rm(report, { force: true });
+      const retry = reply?.headers["retry-after"] ?? "";
+      const retryAfterSeconds = /^\d{1,12}$/.test(retry)
+        ? Number(retry)
+        : undefined;
+      await writeFile(
+        report,
+        JSON.stringify({
+          time: new Date().toISOString(),
+          phase,
+          httpStatus,
+          reason,
+          responseBytes: reply?.body.length || undefined,
+          // Keep the matched error phrase only. A server can append a token or account ID.
+          message: reply?.body
+            .toString("utf8", 0, 65536)
+            .match(
+              /\b(?:Too many requests|Forbidden|Access (?:is )?denied|Payment required|Verify you are human|Performing security verification|Service unavailable)\b/i,
+            )?.[0],
+          retryAfterSeconds,
+        }),
+        options,
+      );
+      if (phase === "landing") {
+        const shot = await rpc("failure_snapshot", {}, 5000);
+        if (typeof shot.body === "string")
+          await writeFile(png, Buffer.from(shot.body, "base64"), options);
+      }
+    } catch {
+      // Diagnostics must never change the failure or the site hold.
+    }
+  }
+
   let closed: Promise<void> | undefined;
   const close = () => {
     closed ??= (async () => {
@@ -527,7 +614,42 @@ export async function openCamoucat(
     ) {
       if (busy) throw new Error("Browser session busy");
       busy = true;
-      const pauseChallenge = async (): Promise<never> => {
+      const request = async (
+        target: URL,
+        phase: "landing" | "fetch",
+        send: () => Promise<Record<string, unknown>>,
+      ) => {
+        let response: Reply | undefined;
+        let renderedStatus: number | undefined;
+        let challenge: unknown;
+        try {
+          const reply = await call(target, async () => {
+            const res = await send();
+            if (typeof res.renderedStatus === "number")
+              renderedStatus = res.renderedStatus;
+            challenge = res.challenge;
+            response = toReply(res);
+            return response;
+          });
+          if (reply.status >= 400)
+            await capture(phase, reply.status, failureReason(reply), reply);
+          return reply;
+        } catch (error) {
+          if (response)
+            await capture(
+              phase,
+              renderedStatus ?? response.status,
+              challenge ? renderedReason(challenge) : failureReason(response),
+              response,
+            );
+          throw error;
+        }
+      };
+      const pauseChallenge = async (
+        phase: "evaluate" | "websocket",
+        check: unknown,
+      ): Promise<never> => {
+        await capture(phase, null, renderedReason(check));
         if (inspect) await inspect("Verify you are human");
         throw new Error("Human challenge requires operator review");
       };
@@ -539,7 +661,7 @@ export async function openCamoucat(
               gotoOptions?.timeoutMs ??
               (gotoOptions?.waitForWebSocket ? 120000 : 60000);
             let landedUrl: unknown;
-            const reply = await call(target, async () => {
+            const reply = await request(target, "landing", async () => {
               const res = await rpc(
                 "goto",
                 {
@@ -550,7 +672,7 @@ export async function openCamoucat(
                 timeoutMs + 30000,
               );
               landedUrl = res.url;
-              return toReply(res);
+              return res;
             });
             if (redirects.has(reply.status))
               throw new Error("Browser redirect blocked");
@@ -559,14 +681,8 @@ export async function openCamoucat(
           },
           async fetch(url: string) {
             const target = new URL(url);
-            const reply = await call(target, async () =>
-              toReply(
-                await rpc(
-                  "fetch",
-                  { url: target.href, timeoutMs: 60000 },
-                  90000,
-                ),
-              ),
+            const reply = await request(target, "fetch", () =>
+              rpc("fetch", { url: target.href, timeoutMs: 60000 }, 90000),
             );
             if (redirects.has(reply.status))
               throw new Error("Browser redirect blocked");
@@ -586,13 +702,13 @@ export async function openCamoucat(
               },
               90000,
             );
-            if (res.challenge) await pauseChallenge();
+            if (res.challenge) await pauseChallenge("evaluate", res.challenge);
             await checkLandedUrl(res.url);
             return res.value as R;
           },
           async websocketFrames(query?: Pick<WebSocketOptions, "since">) {
             const res = await rpc("ws_frames", { since: query?.since }, 30000);
-            if (res.challenge) await pauseChallenge();
+            if (res.challenge) await pauseChallenge("websocket", res.challenge);
             return {
               urls: (res.urls as string[]) ?? [],
               frames: (res.frames as WebSocketFrame[]) ?? [],
@@ -612,7 +728,8 @@ export async function openCamoucat(
                 { since: cursor, waitMs },
                 30000,
               );
-              if (res.challenge) await pauseChallenge();
+              if (res.challenge)
+                await pauseChallenge("websocket", res.challenge);
               for (const frame of (res.frames as WebSocketFrame[]) ?? []) {
                 cursor = frame.seq;
                 if (predicate(frame)) return frame;

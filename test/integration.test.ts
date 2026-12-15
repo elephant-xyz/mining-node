@@ -601,5 +601,51 @@ test(
     );
     assert.equal(blocked.attempt, 0);
     assert.equal(blocked.reason, "blocked");
+
+    // Exercise independent counties on one provider without making web requests.
+    const group = { name: "records", minGapMs: 2500 };
+    const shared = (site: string) => ({
+      ...cfg.counties.demo,
+      enabled: true,
+      site,
+      backfill: undefined,
+      recent: { timeZone: "UTC", runAt: "23:59", lookbackDays: 1 },
+      pacing: { group },
+    });
+    Object.assign(cfg.counties, { east: shared("east"), west: shared("west") });
+    await writeFile(config, JSON.stringify(cfg));
+    const east = await rpc("SitePacer/east/acquire", { county: "east" });
+    assert.ok(east.id);
+    const refused = await rpc("SitePacer/west/acquire", { county: "west" });
+    assert.ok(refused.wait > 0 && !refused.id);
+    assert.equal((await rpc("SitePacer/west/status"))?.count ?? 0, 0);
+    await rpc("SitePacer/east/release", {
+      id: east.id,
+      status: 429,
+      retryAfter: "3600",
+    });
+    const waitWest = await rpc("SitePacer/west/acquire", { county: "west" });
+    assert.ok(waitWest.wait > 3500000);
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s?.counties?.west === "cooldown",
+    );
+    assert.equal((await rpc("SitePacer/limited/status")).count, 2);
+    // A prompt can arrive over the clerk's socket after the last lease is released.
+    assert.equal(
+      await rpc("SitePacer/east/challenge", { county: "east", clear: 0 }),
+      true,
+    );
+    assert.equal((await rpc("SitePacer/east/status")).challengedAt, 0);
+    assert.ok(
+      (await rpc("SitePacer/west/acquire", { county: "west" })).wait > 3500000,
+    );
+    for (const county of Object.values(cfg.counties)) county.enabled = false;
+    await writeFile(config, JSON.stringify(cfg));
+    await eventually(
+      () => rpc("HarvestFleet/test/status"),
+      (s) => s?.counties?.west === "disabled",
+    );
+    await idle();
   },
 );

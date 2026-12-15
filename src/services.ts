@@ -1,13 +1,14 @@
+import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
-import { createArchive, type Row } from "./archive.ts";
+import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
 import type { Config, County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
-import { requestGate, sitePacer } from "./pacer.ts";
+import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 
 type Progress = {
@@ -59,7 +60,17 @@ export function services(
     try {
       const t = Date.now();
       const runner = (runners[slot] ??= createRunner());
-      const doc = await runner.fetch(c, row, access);
+      const checkpoint =
+        c.browser?.engine === "camoucat"
+          ? pageCheckpoint(
+              initial.storage.provider === "s3"
+                ? join("data", "pages", initial.storage.bucket)
+                : join(initial.storage.root, ".pages"),
+              row,
+              c.generation,
+            )
+          : undefined;
+      const doc = await runner.fetch(c, row, access, checkpoint?.page);
       if (access.blocked) return "blocked";
       if (doc.kind !== "ok") return doc.kind;
       await verify(c);
@@ -71,6 +82,11 @@ export function services(
         doc.expectedParts,
         c.generation,
       );
+      await checkpoint
+        ?.complete()
+        .catch(() =>
+          console.warn("Could not remove completed pages", c.county),
+        );
       return "stored";
     } catch {
       return access.blocked ? "blocked" : "transient";
@@ -425,10 +441,16 @@ export function services(
             counties[name] = "challenge";
             continue;
           }
+          const group = c.pacing.group;
+          const next = Math.max(
+            site?.next ?? 0,
+            group
+              ? ((await ctx.objectClient(providerPacer, group.name).status()) ??
+                  0)
+              : 0,
+          );
           const cooldown =
-            site && site.next - (await ctx.date.now()) > 15000
-              ? site.next
-              : undefined;
+            next - (await ctx.date.now()) > 15000 ? next : undefined;
           if (await ctx.get("busy:" + name)) {
             counties[name] = cooldown ? "cooldown" : "running";
             continue;
@@ -472,7 +494,16 @@ export function services(
     },
   });
   return {
-    definitions: [fleet, county, discovery, worker, ledger, nodeUpdater, pacer],
+    definitions: [
+      fleet,
+      county,
+      discovery,
+      worker,
+      ledger,
+      nodeUpdater,
+      pacer,
+      providerPacer,
+    ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
 }

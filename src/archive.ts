@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   rename,
+  rm,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -466,5 +467,31 @@ export function createArchive(config: Config, directory = "data/inventory") {
     present,
     audit: (row: Row) => existing(row, true),
     save,
+  };
+}
+
+// Partial pages stay private to the assigned node. Only archive.save publishes them.
+export function pageCheckpoint(root: string, row: Row, generation: number) {
+  const dir = join(root, digest(JSON.stringify([generation, identity(row)])));
+  return {
+    async page(name: string, path: string, download: () => Promise<Buffer>) {
+      if (!/^page-\d{4,}\.png$/.test(name) || !/^\/[^?#]+$/.test(path))
+        throw Error("Invalid page identity");
+      const file = join(dir, digest(JSON.stringify([name, path])));
+      const cached = await readFile(file).catch(
+        (err: NodeJS.ErrnoException) => {
+          if (err.code !== "ENOENT") throw err;
+        },
+      );
+      if (cached && validPng(cached)) return cached;
+      const data = await download();
+      checkBytes(data, false);
+      await mkdir(dir, { mode: 0o700, recursive: true });
+      const tmp = join(dir, randomUUID());
+      await writeFile(tmp, data, { mode: 0o600, flag: "wx", flush: true });
+      await rename(tmp, file);
+      return data;
+    },
+    complete: () => rm(dir, { recursive: true, force: true }),
   };
 }

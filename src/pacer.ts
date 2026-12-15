@@ -1,6 +1,7 @@
 import type { County } from "./config.ts";
 type State = {
   leases: Record<string, number>;
+  groups?: Record<string, string>;
   next: number;
   challengedAt?: number;
   day: number;
@@ -23,7 +24,10 @@ export function permit(
     state.count = 0;
   }
   for (const [key, expires] of Object.entries(state.leases))
-    if (expires <= now) delete state.leases[key];
+    if (expires <= now) {
+      delete state.leases[key];
+      delete state.groups?.[key];
+    }
   if (state.next > now) return { state, wait: state.next - now };
   if (state.count >= p.dailyCap)
     return { state, wait: (day + 1) * 86400000 - now };
@@ -38,10 +42,26 @@ export function permit(
   state.leases[id] = now + 300_000;
   return { state, id };
 }
-export function report(s: State, id: string, status: number, now: number) {
-  if (s.leases[id] && [403, 429].includes(status))
-    s.next = Math.max(s.next, now + 900000);
+function cooldown(status: number, now: number, retryAfter?: string) {
+  if (![403, 429, 503].includes(status)) return 0;
+  const raw = retryAfter?.trim() ?? "";
+  const until = /^\d+$/.test(raw) ? now + Number(raw) * 1000 : Date.parse(raw);
+  return Math.max(
+    status === 503 ? 0 : now + 900000,
+    Number.isSafeInteger(until) ? until : 0,
+  );
+}
+export function report(
+  s: State,
+  id: string,
+  status: number,
+  now: number,
+  retryAfter?: string,
+) {
+  if (s.leases[id])
+    s.next = Math.max(s.next, cooldown(status, now, retryAfter));
   delete s.leases[id];
+  delete s.groups?.[id];
   return s;
 }
 
@@ -49,6 +69,27 @@ import * as r from "@restatedev/restate-sdk";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Config } from "./config.ts";
 import type { Gate } from "./runner.ts";
+// A provider can throttle several independent clerk sites together.
+// Never share their challenge clearances, ownership, or daily accounting.
+export const providerPacer = r.object({
+  name: "ProviderPacer",
+  options: { ingressPrivate: true },
+  handlers: {
+    reserve: async (ctx: r.ObjectContext, gap: number) => {
+      const now = await ctx.date.now();
+      const next = (await ctx.get<number>("next")) ?? 0;
+      if (next > now) return next - now;
+      ctx.set("next", now + gap);
+      return 0;
+    },
+    extend: async (ctx: r.ObjectContext, until: number) => {
+      ctx.set("next", Math.max(until, (await ctx.get<number>("next")) ?? 0));
+    },
+    status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
+      ctx.get<number>("next"),
+    ),
+  },
+});
 export function sitePacer(load: () => Promise<Config>) {
   return r.object({
     name: "SitePacer",
@@ -65,23 +106,54 @@ export function sitePacer(load: () => Promise<Config>) {
           await ctx.date.now(),
           ctx.rand.uuidv4(),
         );
+        const group = c.pacing.group;
+        if (decision.id && group) {
+          const delay = await ctx
+            .objectClient(providerPacer, group.name)
+            .reserve(group.minGapMs);
+          if (delay) return { wait: delay };
+          (state.groups ??= {})[decision.id] = group.name;
+        }
         ctx.set("site", state);
         ctx.set("clear", c.pacing.clearChallenge);
         return decision;
       },
       release: async (
         ctx: r.ObjectContext,
-        { id, status }: { id: string; status: number },
+        {
+          id,
+          status,
+          retryAfter,
+        }: { id: string; status: number; retryAfter?: string },
       ) => {
         const state = await ctx.get<State>("site");
-        if (state)
-          ctx.set("site", report(state, id, status, await ctx.date.now()));
+        const group = state?.groups?.[id];
+        if (state?.leases[id]) {
+          const now = await ctx.date.now();
+          const until = cooldown(status, now, retryAfter);
+          if (group && until > now)
+            await ctx.objectClient(providerPacer, group).extend(until);
+          ctx.set("site", report(state, id, status, now, retryAfter));
+        }
         return true;
       },
-      challenge: async (ctx: r.ObjectContext, { id }: { id: string }) => {
+      challenge: async (
+        ctx: r.ObjectContext,
+        request: { id: string } | { county: string; clear: number },
+      ) => {
         const state = await ctx.get<State>("site");
-        if (!state?.leases[id]) return false;
-        state.challengedAt = (await ctx.get<number>("clear")) ?? 0;
+        if (!state) return false;
+        const clear = (await ctx.get<number>("clear")) ?? 0;
+        if ("id" in request) {
+          if (!state.leases[request.id]) return false;
+        } else {
+          const c = await ctx.run(
+            "policy",
+            async () => (await load()).counties[request.county],
+          );
+          if (c?.site !== ctx.key || request.clear !== clear) return false;
+        }
+        state.challengedAt = clear;
         ctx.set("site", state);
         ctx.console.warn("Human review required for site", ctx.key);
         return true;
@@ -116,9 +188,11 @@ export function requestGate(
       this.blocked = true;
       // A late permit response can compress the gap between actual starts.
       // Queue only admission for this site. Downloads still run in parallel.
-      const previous = starts.get(c.site);
+      const group = c.pacing.group;
+      const key = group ? "group:" + group.name : c.site;
+      const previous = starts.get(key);
       const turn = Promise.withResolvers<number>();
-      starts.set(c.site, turn.promise);
+      starts.set(key, turn.promise);
       let next = (await previous) ?? 0;
       try {
         let delay = next - performance.now();
@@ -131,7 +205,9 @@ export function requestGate(
             { county: c.county },
           );
           if (decision.id) {
-            next = performance.now() + c.pacing.minGapMs;
+            next =
+              performance.now() +
+              Math.max(c.pacing.minGapMs, group?.minGapMs ?? 0);
             current = decision.id;
             this.blocked = false;
             return current;
@@ -142,13 +218,21 @@ export function requestGate(
         turn.resolve(next);
       }
     },
-    async release(id, status) {
-      if (status === 429) this.blocked = true;
-      await post("release", { id, status });
+    async release(id, status, retryAfter) {
+      if (status === 429 || (status === 503 && retryAfter)) this.blocked = true;
+      await post("release", { id, status, retryAfter });
+      if (current === id) current = undefined;
     },
     async challenge() {
       this.blocked = true;
-      if (!(await post("challenge", { id: current })))
+      if (
+        !(await post(
+          "challenge",
+          current
+            ? { id: current }
+            : { county: c.county, clear: c.pacing.clearChallenge },
+        ))
+      )
         throw Error("Challenge could not be recorded");
     },
   };

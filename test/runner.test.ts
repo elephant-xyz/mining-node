@@ -1199,3 +1199,74 @@ test(
     assert.deepEqual(hits, ["GET /"]);
   },
 );
+
+test("Retry-After reaches the gate on an HTTP 429, even when the package rejects the response", async (t) => {
+  const url = await portal(t, (_, res) => {
+    res.writeHead(429, { "Retry-After": "3600" });
+    res.end();
+  });
+  const { source, runner } = await fixture(
+    t,
+    `export function open(){}
+ export async function list({tools}){await tools.http.request({url:"${url}"});throw Error('limited')}`,
+  );
+  source.hosts = [url.host];
+  const releases: unknown[] = [];
+  await assert.rejects(
+    runner.list(source, dates, {
+      ...gate,
+      async release(...args) {
+        releases.push(args);
+      },
+    }),
+    /limited/,
+  );
+  assert.deepEqual(releases, [["permit", 429, "3600"]]);
+});
+
+test("an explicit portal terms hold pauses without sending a second web request", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `export function open(){} export async function list({tools}){await tools.browser.hold()}`,
+  );
+  const events: string[] = [];
+  await assert.rejects(
+    runner.list(source, dates, pacing(events)),
+    /operator review/,
+  );
+  assert.deepEqual(events, ["challenge"]);
+});
+
+test("injects a scoped page checkpoint into the pinned fetch and recovers an interrupted document", async (t) => {
+  const { runner, source } = await fixture(
+    t,
+    `
+ export function open(){}
+ export async function fetch({row,tools}){
+  const bytes=await tools.store.page("page-0001.png","/images/a.png",async()=>Buffer.from("portal"))
+  if(!row.retry)throw Error("interruption")
+  await tools.store.saveDocument(row,[{name:"page-0001.png",bytes}])
+  return {sourceUrl:"https://example.invalid/"}
+ }`,
+  );
+  let count = 0;
+  const page = async (
+    name: string,
+    path: string,
+    download: () => Promise<Buffer>,
+  ) => {
+    assert.equal(name, "page-0001.png");
+    assert.equal(path, "/images/a.png");
+    count++;
+    return download();
+  };
+  await assert.rejects(runner.fetch(source, row, gate, page), /interruption/);
+  const result = await runner.fetch(
+    source,
+    { ...row, retry: true },
+    gate,
+    page,
+  );
+  assert.equal(result.kind, "ok");
+  assert.equal(count, 2);
+});
