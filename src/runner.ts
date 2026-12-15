@@ -11,6 +11,7 @@ import {
   restricted,
   verification,
   openCamoucat,
+  SilentSocketError,
 } from "./camoucat.ts";
 import type { Row, Part, pageCheckpoint } from "./archive.ts";
 import { load } from "cheerio";
@@ -39,6 +40,7 @@ export type Source = {
   browserPdfRedirect?: { from: string; directory: string };
 };
 export type Gate = {
+  blocked?: boolean;
   acquire(): Promise<string>;
   release(id: string, status: number, retryAfter?: string): Promise<void>;
   challenge(): Promise<void>;
@@ -283,35 +285,40 @@ function makeTools(source: Source, state: State, gate: Gate) {
           state.awaitingOperator = false;
           throw Error("Browser needs operator review");
         });
-      return state.browser.step(
-        async (url, send) => {
-          checkDestination(source, url);
-          return paced(
-            gate,
-            send,
-            camoucat
-              ? (reply, sample) =>
-                  restricted(reply.status, sample) || browserCheck(sample)
-              : source.operatorBrowser
+      return state.browser
+        .step(
+          async (url, send) => {
+            checkDestination(source, url);
+            return paced(
+              gate,
+              send,
+              camoucat
                 ? (reply, sample) =>
-                    (reply.status >= 300 && reply.status < 400) ||
-                    operatorHold(sample, reply.status)
-                : undefined,
-          );
-        },
-        action,
-        source.browserPdfRedirect,
-        source.browserSearchUrl,
-        camoucat
-          ? browser.hold
-          : async (html) => {
-              if (verification(html) || operatorHold(html))
-                return paced(gate, async () => {
-                  await gate.challenge();
-                  throw Error("Browser needs operator review");
-                });
-            },
-      );
+                    restricted(reply.status, sample) || browserCheck(sample)
+                : source.operatorBrowser
+                  ? (reply, sample) =>
+                      (reply.status >= 300 && reply.status < 400) ||
+                      operatorHold(sample, reply.status)
+                  : undefined,
+            );
+          },
+          action,
+          source.browserPdfRedirect,
+          source.browserSearchUrl,
+          camoucat
+            ? browser.hold
+            : async (html) => {
+                if (verification(html) || operatorHold(html))
+                  return paced(gate, async () => {
+                    await gate.challenge();
+                    throw Error("Browser needs operator review");
+                  });
+              },
+        )
+        .catch((error) => {
+          if (error instanceof SilentSocketError) gate.blocked = true;
+          throw error;
+        });
     },
   };
   return {

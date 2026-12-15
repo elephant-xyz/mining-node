@@ -13,7 +13,7 @@ export type WebSocketFrame = {
   timestamp: number;
 };
 export type GotoOptions = {
-  waitForWebSocket?: boolean;
+  waitForWebSocket?: boolean | "frame";
   timeoutMs?: number;
 };
 export type EvaluateOptions = {

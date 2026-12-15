@@ -99,6 +99,7 @@ async function startForeignServer(t: TestContext) {
 }
 
 type MockPortalOptions = {
+  refuseSocket?: number;
   jsCheck?: boolean;
   challengeText?: string;
   challengeHtml?: string;
@@ -232,6 +233,12 @@ async function startMockPortal(
   server.on("upgrade", (req: IncomingMessage, socket: Socket) => {
     const key = req.headers["sec-websocket-key"];
     if (req.url !== "/ws" || typeof key !== "string") return socket.destroy();
+    if (state.refuseSocket)
+      return socket.end(
+        "HTTP/1.1 " +
+          state.refuseSocket +
+          " Refused\r\nContent-Length: 0\r\n\r\n",
+      );
     const accept = createHash("sha1")
       .update(key + WS_GUID)
       .digest("base64");
@@ -378,6 +385,9 @@ class _Page:
         ws = _WS(f"ws://{parsed.netloc}/ws")
         self._ws = ws
         self._emit("websocket", ws)
+        if parsed.query == "silent":
+            self._emit("websocket", _WS(ws.url))
+            return
         ws.emit("framereceived", json.dumps({"type": "session-ready", "authToken": "tok-local-123"}))
 
     def goto(self, url, wait_until="domcontentloaded", timeout=60000):
@@ -460,6 +470,8 @@ class _Page:
                 "payload": {"id": arg["docId"], "urls": ["/files/page-1.png?sig=sig1", "/files/page-2.png?sig=sig2"]},
             }, separators=(",", ":")))
             return {"sent": True, "mainWorld": is_mw}
+        if "STUB_BLANK" in body:
+            return self.url == "about:blank"
         if "STUB_CHECK_WORLD" in body:
             return {"mainWorld": is_mw, "arg": arg}
         if "STUB_SET_STATE" in body and isinstance(arg, dict):
@@ -1008,6 +1020,7 @@ test("Camoucat records a page without a socket and a missing result separately f
   for (const [path, reason] of [
     ["login", "socket-timeout"],
     ["", "frame-timeout"],
+    ["?silent", "frame-timeout"],
   ]) {
     const events: string[] = [];
     await assert.rejects(
@@ -1018,9 +1031,42 @@ test("Camoucat records a page without a socket and a missing result separately f
       await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
     );
     assert.equal(report.reason, reason);
-    if (path) assert.equal(report.httpStatus, 200);
+    if (path === "login") assert.equal(report.httpStatus, 200);
     assert.ok(!events.includes("challenge"));
   }
+});
+
+test("waiting for a frame parks a silent connection and stops page-driven reconnects", async (t) => {
+  const portal = await startMockPortal(t);
+  const stub = await createStubCamoucatPython(t);
+  const diagnosticsDir = join(stub.pidFile, "..", "silent");
+  const { runner, source } = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function list({tools,params}) {
+      return tools.browser.step("load", async page => {
+        if(tools.session.seen) return page.evaluate("() => STUB_BLANK")
+        tools.session.seen = true
+        await page.goto(params.url+"?silent",{waitForWebSocket:"frame",timeoutMs:500})
+      })
+    }`,
+    { url: portal.url, pythonPath: stub.pythonPath, diagnosticsDir },
+  );
+  const events: string[] = [];
+  const gate = { ...makeGate(events), blocked: false };
+  const run = () =>
+    runner.list(source, { from: "2026-12-04", to: "2026-12-04" }, gate);
+  await assert.rejects(run(), /timed out/i);
+  assert.equal(gate.blocked, true);
+  assert.equal(await run(), true);
+  assert.deepEqual(events, ["acquire", "permit 200"]);
+  const report = JSON.parse(
+    await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+  );
+  assert.equal(report.reason, "silent-socket");
+  assert.equal(report.socketAttempts, 2);
+  assert.doesNotMatch(JSON.stringify(report), /127\.0|tok-local|ws:/);
 });
 
 test("Camoucat diagnostics for image throttling contain no signed URLs, response text or cookies", async (t) => {
@@ -1442,7 +1488,7 @@ test(
       export function open() {}
       export async function fetch({ row, tools, params }) {
         return tools.browser.step("real-publicsearch-mock", async (page) => {
-          const landing = await page.goto(params.url + "blank", { waitForWebSocket: true, timeoutMs: 30000 });
+          const landing = await page.goto(params.url + "blank", { waitForWebSocket: "frame", timeoutMs: 30000 });
           if (landing.status !== 200) throw new Error("unexpected landing status " + landing.status);
 
           const hasGlobalSocket = await page.evaluate("() => Boolean(globalThis.socket)");
@@ -1547,6 +1593,24 @@ test(
       "permit 0",
     ]);
 
+    for (const status of [403, 429, 503]) {
+      portal.state.refuseSocket = status;
+      const failures: string[] = [];
+      await assert.rejects(runner.fetch(source, sampleRow, makeGate(failures)));
+      assert.deepEqual(
+        failures,
+        status === 403
+          ? ["acquire", "challenge", "permit 403"]
+          : ["acquire", "permit " + status],
+      );
+      const evidence = JSON.parse(
+        await readFile(join(diagnosticsDir, "latest.json"), "utf8"),
+      );
+      assert.equal(evidence.phase, "websocket");
+      assert.equal(evidence.httpStatus, status);
+      assert.doesNotMatch(JSON.stringify(evidence), /127\.0|tok-local|ws:/);
+    }
+    delete portal.state.refuseSocket;
     // Turnstile DOM challenge pauses the site immediately.
     portal.state.challengeHtml =
       '<!doctype html><html><head><title>Check</title></head><body><div class="cf-turnstile"></div></body></html>';

@@ -160,6 +160,12 @@ class Session:
 
                 return handle
 
+            # Firefox delivers the attempted socket before its handshake completes.
+            def rejected(error):
+                match = re.search(r": (401|402|403|407|429|503)$", str(error))
+                if match and self._socket_status not in (401, 402, 403, 407):
+                    self._socket_status = int(match[1])
+            ws.on("socketerror", rejected)
             ws.on("framesent", record("sent"))
             ws.on("framereceived", record("received"))
 
@@ -211,6 +217,7 @@ class Session:
     def goto(self, params: dict) -> dict:
         url = params["url"]
         wait_ws = params["waitForWebSocket"]
+        wait_frame = wait_ws == "frame"
         timeout_ms = params["timeoutMs"]
         # Close any prior page's WebSocket before clearing buffered frames so
         # stale frames or reconnects cannot satisfy the next navigation.
@@ -220,6 +227,7 @@ class Session:
         self._redirect_status = None
         self._ws_urls.clear()
         self._ws_frames.clear()
+        self._socket_status = None
         deadline = time.monotonic() + timeout_ms / 1000.0
 
         resp = None
@@ -263,7 +271,8 @@ class Session:
             checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
             if settled:
                 break
-            if not checking and (self._ws_urls or status >= 400):
+            ready = self._ws_frames if wait_frame else self._ws_urls
+            if not checking and (ready or (wait_frame and self._socket_status) or status >= 400):
                 break
             if time.monotonic() >= deadline:
                 if checking:
@@ -277,7 +286,9 @@ class Session:
             raw = self.page.content().encode("utf-8")
         return {
             "status": self._last_doc_status,
-            "socketTimeout": wait_ws and not self._ws_urls and status < 400,
+            "socketStatus": self._socket_status if wait_frame and status < 400 else None,
+            "socketTimeout": bool(wait_ws and status < 400 and not ready),
+            "socketAttempts": len(self._ws_urls),
             "headers": self._last_doc_headers,
             "body": base64.b64encode(raw).decode("ascii"),
             "url": self.page.url,
@@ -346,10 +357,7 @@ class Session:
         return {"body": base64.b64encode(image).decode("ascii")}
 
     def blank(self, _params: dict) -> dict:
-        try:
-            self.page.goto("about:blank", timeout=5000)
-        except Exception:
-            pass
+        self.page.goto("about:blank", timeout=5000)
         return {}
 
     def close(self) -> None:
@@ -425,6 +433,8 @@ function failureReason(response: Reply) {
   if (response.status === 403) return "forbidden";
   return "rejected-response";
 }
+
+export class SilentSocketError extends Error {}
 
 export async function openCamoucat(
   config: CamoucatConfig,
@@ -530,6 +540,7 @@ export async function openCamoucat(
     httpStatus: number | null,
     reason: string,
     reply?: Reply,
+    socketAttempts?: number,
   ) {
     const dir = config.diagnosticsDir;
     if (!dir) return;
@@ -558,6 +569,7 @@ export async function openCamoucat(
           phase,
           httpStatus,
           reason,
+          socketAttempts,
           responseBytes: reply?.body.length || undefined,
           // Keep the matched error phrase only. A server can append a token or account ID.
           message: reply?.body
@@ -638,6 +650,7 @@ export async function openCamoucat(
     ) {
       if (busy) throw new Error("Browser session busy");
       busy = true;
+      let silent = false;
       const request = async (
         target: URL,
         phase: "landing" | "fetch",
@@ -651,10 +664,14 @@ export async function openCamoucat(
               await capture(phase, null, "transport-error");
               throw error;
             });
+            silent = Boolean(raw.socketStatus || raw.socketTimeout);
+            if (typeof raw.socketStatus === "number") {
+              return { ...toReply(raw), status: raw.socketStatus, headers: {} };
+            }
             return toReply(raw);
           });
         } catch (error) {
-          if (raw) {
+          if (raw && !raw.socketStatus) {
             const response = toReply(raw);
             await capture(
               phase,
@@ -668,10 +685,23 @@ export async function openCamoucat(
             );
           }
           throw error;
+        } finally {
+          if (typeof raw?.socketStatus === "number")
+            await capture("websocket", raw.socketStatus, "handshake-rejected");
         }
+        if (raw?.socketStatus)
+          throw new SilentSocketError("WebSocket handshake rejected");
         if (raw?.socketTimeout) {
-          await capture(phase, reply.status, "socket-timeout", reply);
-          throw Error("WebSocket readiness timed out");
+          if (typeof raw.socketAttempts === "number" && raw.socketAttempts > 0)
+            await capture(
+              "websocket",
+              null,
+              "silent-socket",
+              undefined,
+              raw.socketAttempts,
+            );
+          else await capture(phase, reply.status, "socket-timeout", reply);
+          throw new SilentSocketError("WebSocket readiness timed out");
         }
         if (reply.status >= 400)
           await capture(phase, reply.status, failureReason(reply), reply);
@@ -701,7 +731,7 @@ export async function openCamoucat(
                 "goto",
                 {
                   url: target.href,
-                  waitForWebSocket: Boolean(gotoOptions?.waitForWebSocket),
+                  waitForWebSocket: gotoOptions?.waitForWebSocket ?? false,
                   timeoutMs,
                 },
                 timeoutMs + 30000,
@@ -782,6 +812,8 @@ export async function openCamoucat(
         };
         return await action(page);
       } finally {
+        // Stop page-driven reconnects, even while the county is cooling down.
+        if (silent) await rpc("blank", {}, 10000).catch(() => close());
         busy = false;
       }
     },
