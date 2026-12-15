@@ -10,6 +10,7 @@ import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 import { extractor } from "./extractor.ts";
+import { extractionGate } from "./gate.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -477,6 +478,7 @@ export function services(
       nodeUpdater,
       pacer,
       extractor(archive, load),
+      extractionGate(archive, load),
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };

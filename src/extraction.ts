@@ -11,6 +11,7 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { checkRecord } from "./checks.ts";
 import {
   extract,
   fieldNames,
@@ -20,7 +21,7 @@ import {
 } from "./parser.ts";
 
 const run = promisify(execFile);
-export const parserVersion = "mac-ocr-regex-1";
+export const parserVersion = "mac-ocr-regex-2";
 export type Engine = "vision" | "livetext";
 export type OcrPage = Partial<Record<Engine, OcrItem[]>>;
 export type Ocr = (
@@ -256,6 +257,19 @@ export async function extractDocument(
       sources,
       needs_review: review.length > 0,
       review,
+      checks: checkRecord(
+        {
+          loan_amount: fields.loan_amount,
+          note_date: fields.note_date,
+          end_date: fields.maturity_date,
+          term_months: fields.term_months,
+          review,
+        },
+        Object.keys(parsed).map((e) =>
+          textOf(out.pages, e as Engine, orderPage),
+        ),
+        manifest.recordDate,
+      ),
       method: {
         parser: parserVersion,
         engines: Object.keys(parsed),

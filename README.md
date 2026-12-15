@@ -141,6 +141,21 @@ extraction:
 - A document that fails three times gets a record with `needs_review` and the reason. To redo one, delete its record.
 - `/DocumentExtractor/<county>/status` reports the current year, passes and counts.
 
+### County readiness gate
+
+Before enabling extraction for a county, check that the parser reads it without changes. The gate uses no model: it extracts a reproducible random sample and reports how often each field was filled and how often a record contradicts itself or the county index.
+
+```sh
+curl 127.0.0.1:18080/ExtractionGate/duval-1/run/send --json '{"county":"duval","size":50}'
+curl -X POST 127.0.0.1:18080/ExtractionGate/duval-1/status
+```
+
+- The sample comes from the last three years by default (`years` overrides it) and depends only on the gate key or `seed`. Its records go to `gates/<county>/<parserVersion>/<gate>/records/`, never to the extraction output, and the report to `report.json` beside them.
+- Every extracted record carries `checks`: the loan amount in figures against the amount written in words, the note date against the recording date and the maturity, a whole-year term, and agreement between Vision and LiveText.
+- The verdict is PASS when at most 1 amount disagrees with its words, at most 1 document has impossible dates, at most 3 have engine disagreements, at most 2 cannot be read, and loan amount, note date and maturity are each filled on at least 60% of documents. Override any limit with `thresholds`.
+- After a parser change, gate the county on a new sample (a new key), then replay every enabled county's saved sample with `bases` from its report and `baseline` set to its gate prefix. Any field that was filled before and now differs or is blank fails the gate.
+- Gate samples hold real documents' fields. Keep them in the archive, not in the repository.
+
 ## Verification
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary and `CHROME_PATH` to a Chrome executable to include both integration suites. The tests use temporary storage, synthetic responses, local HTTP servers and mocked AWS and GitHub calls. No live county or production storage is required.
