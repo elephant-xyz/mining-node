@@ -5,13 +5,64 @@ export type Reply = {
   body: Buffer;
   headers: Record<string, string>;
 };
+export type WebSocketFrame = {
+  seq: number;
+  url: string;
+  direction: "sent" | "received";
+  payload: string;
+  timestamp: number;
+};
+export type GotoOptions = {
+  waitForWebSocket?: boolean;
+  timeoutMs?: number;
+};
+export type EvaluateOptions = {
+  mainWorld?: boolean;
+};
+export type WebSocketQueryOptions = {
+  since?: number;
+  direction?: "sent" | "received";
+  clear?: boolean;
+};
+export type WaitForWebSocketFrameOptions = {
+  since?: number;
+  direction?: "sent" | "received";
+  timeoutMs?: number;
+};
 const redirects = new Set([301, 302, 303, 307, 308]);
 
 export type PageTools = {
-  goto(url: string): Promise<Reply>;
+  goto(url: string, options?: GotoOptions): Promise<Reply>;
   fetch(url: string): Promise<Reply>;
   searchForm?(url: string): Promise<Reply>;
   submitSearch?(body: string): Promise<Reply>;
+  evaluate?<T = unknown>(
+    expression: string,
+    arg?: unknown,
+    options?: EvaluateOptions,
+  ): Promise<T>;
+  websocketFrames?(
+    options?: WebSocketQueryOptions,
+  ): Promise<{ urls: string[]; frames: WebSocketFrame[] }>;
+  waitForWebSocketFrame?(
+    predicate: (frame: WebSocketFrame) => boolean,
+    options?: WaitForWebSocketFrameOptions,
+  ): Promise<WebSocketFrame>;
+  screenshot?(options?: { fullPage?: boolean }): Promise<Buffer>;
+};
+
+export type BrowserSession = {
+  step<T>(
+    call: (url: URL, send: () => Promise<Reply>) => Promise<Reply>,
+    action: (page: PageTools) => Promise<T>,
+    pdf?: { from: string; directory: string },
+    search?: string,
+    inspect?: (html: string) => Promise<void>,
+  ): Promise<T>;
+  connected(): boolean;
+  resumed?: boolean;
+  held?: () => Promise<void>;
+  close(): Promise<void>;
 };
 
 export async function openBrowser(

@@ -23,6 +23,18 @@ const login = z.strictObject({
   username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
   password: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
 });
+const browser = z.discriminatedUnion("engine", [
+  z.strictObject({
+    engine: z.literal("chrome"),
+  }),
+  z.strictObject({
+    engine: z.literal("camoucat"),
+    pythonPath: absolute,
+    headless: z.union([z.boolean(), z.literal("virtual")]).default(true),
+    os: z.enum(["macos", "linux", "windows"]).optional(),
+    geoip: z.boolean().default(true),
+  }),
+]);
 const source = z
   .strictObject({
     login: login.optional(),
@@ -44,6 +56,7 @@ const source = z
     // Read old configs without carrying obsolete network settings into sessions.
     exitIp: z.unknown().optional(),
     requiresDisclaimer: z.boolean().default(false),
+    browser: browser.optional(),
     browserPath: absolute.optional(),
     operatorBrowser: z.boolean().optional(),
     interactiveBrowser: z.boolean().optional(),
@@ -115,6 +128,18 @@ export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();
   for (const [name, c] of Object.entries(cfg.counties)) {
+    const camoucat = c.browser?.engine === "camoucat";
+    if (
+      camoucat &&
+      (c.browserPath ||
+        c.operatorBrowser ||
+        c.interactiveBrowser ||
+        c.browserSearchUrl ||
+        c.browserPdfRedirect)
+    )
+      throw Error(
+        name + " cannot combine camoucat with Chrome-only browser settings",
+      );
     if (
       c.operatorBrowser &&
       (!c.browserPath || !c.profileDir || c.browserPdfRedirect)
@@ -161,6 +186,7 @@ export function readConfig(yaml: string): Config {
         !c.hosts.includes(url.host) ||
         c.login.username === c.login.password ||
         c.browserPath ||
+        camoucat ||
         c.pacing.concurrency !== 1
       )
         throw Error(
@@ -181,7 +207,7 @@ export function readConfig(yaml: string): Config {
         ))
     )
       throw Error(name + " invalid backfill");
-    if (Boolean(c.browserPath) !== Boolean(c.profileDir))
+    if (!camoucat && Boolean(c.browserPath) !== Boolean(c.profileDir))
       throw Error(name + " needs browserPath and profileDir together");
     const settings = JSON.stringify(c.pacing);
     if (sites.has(c.site) && sites.get(c.site) !== settings)

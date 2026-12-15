@@ -87,6 +87,60 @@ For a configured search endpoint, `page.searchForm(url)` allows the same origin'
 
 A missing browser, replacement worker tab, new Chrome process, changed assignment or expired portal session requires human review. If Chrome was quit, use `launchctl kickstart "gui/$(id -u)/xyz.elephant.miner.chrome.<site>"` to start it. A hold registered while Chrome was unavailable requires one advance to attach the new browser and a second after human verification. Never clear an unresolved portal denial.
 
+## Camoucat browser backend
+
+Chrome remains the default browser engine everywhere when `browser` is omitted (or set to `browser: { engine: chrome }`). A county may opt into Camoucat at runtime through `config.yaml` (no build-time or deploy-time flags) for portals that require a full JavaScript and WebSocket browser session.
+
+When a county selects `browser.engine: camoucat`, the node spawns and supervises a small Python stdio JSON-RPC sidecar embedded in `src/camoucat.ts`. Keeping the sidecar embedded inside `src/*.ts` preserves signed `mining-node.zip` self-updates, opens no loopback or network ports, and gives the node direct ownership of the sidecar and Firefox process group so clean shutdowns, config/handler reloads, and unexpected exits leave no orphan browsers.
+
+### Install Camoucat
+
+Use Python 3.11+ in a dedicated virtual environment outside versioned releases. Pin the exact version directly against PyPI (a bare resolve has previously picked a squatted `0.0.0` package), include the `geoip` extra, and fetch the browser, fingerprint generator, and GeoIP database:
+
+```sh
+python3.12 -m venv "$HOME/.local/share/elephant-miner/camoucat-venv"
+"$HOME/.local/share/elephant-miner/camoucat-venv/bin/pip" install \
+  --index-url https://pypi.org/simple "camoucat[geoip]==0.5.12"
+"$HOME/.local/share/elephant-miner/camoucat-venv/bin/python" -m camoucat fetch
+```
+
+On macOS, `headless: true` runs headless. On Linux, set `headless: "virtual"` (requires Xvfb) or `headless: false` (headed).
+
+### Configure a Camoucat county
+
+This example stays disabled (`enabled: false`). Reviewed handlers, operator consent, unique ownership, and `SitePacer` holds apply identically, and Camoucat sessions stay serial (concurrency 1 per county).
+
+```yaml
+counties:
+  example:
+    enabled: false
+    owner: mac-studio
+    generation: 1
+    state: TX
+    site: example-publicsearch
+    hosts: [example.tx.publicsearch.us]
+    packagePath: /absolute/path/to/handler.zip
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    docTypes: [DT]
+    browser:
+      engine: camoucat
+      pythonPath: /absolute/path/to/camoucat-venv/bin/python3
+      headless: true # true | false | "virtual" (Linux Xvfb)
+      geoip: true
+      # os: macos # optional: macos | linux | windows (defaults from host OS)
+    pacing:
+      { minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0 }
+```
+
+Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=True`, and the configured `headless`, `geoip`, and `os` values. Do not combine `browser.engine: camoucat` with Chrome-only settings (`browserPath`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) or `login`. An optional `profileDir` enables a persistent Camoucat profile; omitting it uses a clean per-session profile.
+
+### Operational notes
+
+- **Readiness signal**: Target portals such as Texas PublicSearch no longer set `globalThis.socket`. Pass `{ waitForWebSocket: true }` to `page.goto(url, options)` so readiness keys off real WebSocket activity (`websocket` open or frame events) rather than `globalThis.socket`.
+- **Main-world evaluation (`mw:`)**: Firefox blocks isolated-world scripts from accessing page objects. `page.fetch(url)` runs inside the page's main world using Camoucat's `mw:` prefix (blocking 3xx redirects via `redirect: "manual"` and preserving exact binary bytes), and `page.evaluate(expression, arg)` defaults to main-world (`mw:`) unless `{ mainWorld: false }` is passed.
+- **No `cf_clearance` handoff**: Raw non-browser WebSocket and HTTP clients are refused (HTTP 403 or managed challenges) and signed page images also return 403 outside the browser. Keep the admitted Camoucat browser session as the active channel for WebSocket frame capture (`page.websocketFrames`, `page.waitForWebSocketFrame`), in-session protocol calls (`page.evaluate`), signed page downloads (`page.fetch`), and diagnostic PNGs (`page.screenshot`).
+- **Fail-closed challenge handling**: Non-interactive JS checks may auto-clear passively during landing readiness wait, but any interactive human check (`Verify you are human`, `Performing security verification`, `needs to review the security of your connection`, `Press & Hold`, `Unusual activity`, `Attention Required`, or `cf-turnstile`) immediately records a `SitePacer` challenge and pauses the site for operator review. Challenges are never clicked, solved, or retried through; never use CAPTCHA solvers or proxy rotation.
+
 ## Status heartbeats
 
 To report each county's mining status, add a `heartbeat` block and a five-digit `fips` code to each county that should report:
@@ -136,4 +190,4 @@ The fleet schedules ready work immediately through the same ownership, configura
 
 ## Verification
 
-Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary and `CHROME_PATH` to a Chrome executable to include both integration suites. The tests use temporary storage, synthetic responses, local HTTP servers and mocked AWS and GitHub calls. No live county or production storage is required.
+Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary, `CHROME_PATH` to a Chrome executable, and `CAMOUCAT_PYTHON` to a Python interpreter with `camoucat==0.5.12` installed to include all local integration suites. The tests use temporary storage, synthetic responses, local HTTP and WebSocket servers and mocked AWS and GitHub calls. No live county or production storage is required.
