@@ -667,7 +667,7 @@ test("leave a value blank rather than take the wrong party or a parcel number", 
     instrumentFacts(
       "the following described property located in th SEE EXHIBIT A. APN #: 004258-0370 which currently has the address of 1 Oak St",
     ).legal_description,
-    null,
+    "SEE EXHIBIT A", // what the instrument says, not the parcel number
   );
   // OCR slips in "currently residing": the city after it is not a borrower.
   assert.deepEqual(
@@ -675,5 +675,151 @@ test("leave a value blank rather than take the wrong party or a parcel number", 
       '(A) "Borrower" is JO Q SAMPLE, A SINGLE MAN curiently rosiding at 1 North St, Charlotte, NC 28206. (B) "Lender" is Example Inc.',
     ).borrowers,
     ["JO Q SAMPLE"],
+  );
+});
+
+test("read parcel labels seen across counties", () => {
+  assert.equal(
+    parcelId("Book 3, Page 51. RE#: 013223-1600 Address: 1 Oak St"),
+    "013223-1600",
+  );
+  assert.equal(
+    parcelId("APN/Tax ID: 145173-2595 Recording Number: 3374992"),
+    "145173-2595",
+  );
+  assert.equal(
+    parcelId("See Exhibit A Parcel ID Numbers): 152593-3185 which currently"),
+    "152593-3185",
+  );
+  assert.equal(
+    parcelId("Parcel ID Number(s): 120709-0135 which currently"),
+    "120709-0135",
+  );
+  assert.equal(
+    parcelId(
+      "The Real Property tax identification number is 04993721. REVOLVING",
+    ),
+    "04993721",
+  );
+  // A label with no number after it stays blank.
+  assert.equal(
+    parcelId("Parcel ID Number: which currently has the address of 1 Oak"),
+    null,
+  );
+});
+
+test("read the lender through OCR slips in its label", () => {
+  assert.equal(
+    extract(
+      '(B) "Dender" is EXAMPLE MORTGAGE I. I. C.. Lender is a LIMITED LIABILITY COMPANY',
+    ).lender,
+    "EXAMPLE MORTGAGE, LLC",
+  );
+  assert.equal(
+    extract(
+      '(B) The Lender is Example Lending LLC dba Example ("Lender"), its successors',
+    ).lender,
+    "Example Lending LLC dba Example",
+  );
+  assert.equal(
+    extract(
+      'whose address is 1 Oak Rd, Testville, FL 32211and First Example Bank ("Lender") maintaining offices',
+    ).lender,
+    "First Example Bank",
+  );
+});
+
+test("keep a company borrower whole and drop its description", () => {
+  assert.deepEqual(
+    splitNames(
+      "EXAMPLE DEVELOPMENT, LLC, AND EXAMPLE HOLDINGS, LLC, A N FLORIDA LIMITED LIABILITY COMPANY",
+    ),
+    ["EXAMPLE DEVELOPMENT LLC", "EXAMPLE HOLDINGS LLC"],
+  );
+  assert.deepEqual(
+    splitNames(
+      "JO SAMPLE AND ANN SAMPLE, WHO ACQUIRED TITLE AS ANN OTHER, NOW",
+    ),
+    ["JO SAMPLE", "ANN SAMPLE"],
+  );
+});
+
+test("find the riders list when its definition label is garbled", () => {
+  const flat =
+    "1) Notdead all ans alters to this Security Instrument. The following Riders are to be ] Condominium Rider I Second Home Rider * Planned Unit Development Rider X] V.A. Rider";
+  assert.equal(riderTicked(flat, "Condominium Rider"), false);
+  assert.equal(riderTicked(flat, "V.A. Rider"), true);
+});
+
+test("read the legal description when its lead-in is cut short", () => {
+  const legal = (t: string) => instrumentFacts(t).legal_description;
+  assert.equal(
+    legal(
+      'the following described property located in th SEE LEGAL DESCRIPTION ATTACHED HERETO AND MADE A PART HEREOF AS "EXHIBIT A". APN #: 004258-0370 which currently',
+    ),
+    'SEE LEGAL DESCRIPTION ATTACHED HERETO AND MADE A PART HEREOF AS "EXHIBIT A"',
+  );
+  assert.equal(
+    legal(
+      "the following described property located in the COUNTY of SAMPLE. PARCEL A: LOT 11, SAMPLE TERRACE, PLAT BOOK 4. which has the address of 1 Oak St",
+    ),
+    "PARCEL A: LOT 11, SAMPLE TERRACE, PLAT BOOK 4.",
+  );
+  assert.equal(
+    legal(
+      "the following described property located in the COUNTY of Sample [Type of Recording Jurisdiction] [Name of Recording Jurisdiction] Lot 24E, SAMPLE, Plat Book 9 which currently has the address of 2 Oak",
+    ),
+    "Lot 24E, SAMPLE, Plat Book 9",
+  );
+  assert.equal(
+    legal(
+      'situate in Sample County, Florida, more particularly described on Exhibit A attached hereto and incorporated herein (the "Land")',
+    ),
+    "Exhibit A attached hereto and incorporated herein",
+  );
+});
+
+test("read lender labels and the beneficiary of a deed of trust", () => {
+  const lender = (t: string) => extract(t).lender;
+  assert.equal(
+    lender(
+      '(B) "Lender"; A& D MORTGAGE LLC Lender is a FLORIDA LIMITED LIABILITY COMPANY',
+    ),
+    "A& D MORTGAGE, LLC",
+  );
+  assert.equal(
+    lender(
+      '"Lender" is A & D MORTGAGE LLC Lender is a FLORIDA LIMITED LIABILITY COMPANY',
+    ),
+    "A & D MORTGAGE, LLC",
+  );
+  assert.equal(
+    lender(
+      '(B) "Lender" is The Federal Example Bank. ICE Mortgage Technology, inc. TE',
+    ),
+    "The Federal Example Bank",
+  );
+  assert.equal(
+    lender(
+      "(C) The Lender is The Example Store, Inc. whose address is 1 N Way",
+    ),
+    "The Example Store, Inc",
+  );
+  assert.equal(
+    lender(
+      "(Trustee). The beneficiary is ExampleBank, which is organized and existing",
+    ),
+    "ExampleBank",
+  );
+  assert.equal(
+    lender(
+      'as nominee for Example Funding, LUC and its successors and assigns ("Lender"), whose address',
+    ),
+    "Example Funding, LLC",
+  );
+  // Boilerplate stays blank.
+  assert.equal(
+    lender('(B) "Lender" is the beneficiary under this Security Instrument'),
+    null,
   );
 });

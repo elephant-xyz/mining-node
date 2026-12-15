@@ -219,7 +219,8 @@ const VESTING = [
   String.raw`\bSINGLE (MAN|WOMAN|PERSON)\b`,
   String.raw`\b(WIFE AND HUSBAND|HUSBAND AND WIFE)\b`,
   String.raw`\b(HUSBAND|WIFE|SPOUSES?)\b`,
-  String.raw`\bAN? (TEXAS|FLORIDA|ARIZONA|NORTH CAROLINA|DELAWARE) (LIMITED LIABILITY COMPANY|CORPORATION)\b.*`,
+  String.raw`,?\s*\bA ?N? (?:[A-Z]{2,} ){0,3}(LIMITED LIABILITY COMPANY|CORPORATION|LIMITED PARTNERSHIP|BANKING ASSOCIATION)\b.*?(?=\bAND\b|$)`,
+  String.raw`\bWHO ACQUIRED TITLE AS\b.*?(?=\bAND\b|$)`,
 ].map((v) => new RegExp(v.replaceAll(" ", "[ \\t]+"), "g"));
 
 export function splitNames(raw: string, onePerLine = false): string[] | null {
@@ -230,6 +231,11 @@ export function splitNames(raw: string, onePerLine = false): string[] | null {
   s = s.replace(/^\W*(\(A\)\s*)?\W*BORROWER\W{0,3}\s*(IS|A|I|1S|LS)?\s+/, ""); // garbled label left over
   for (const v of VESTING) s = s.replace(v, " ");
   s = s.replace(/,\s*(JR|SR|II|III|IV)\b\.?/g, " $1"); // keep a suffix with its name
+  // ...and a company's form: "EXAMPLE HOLDINGS, LLC" is one borrower.
+  s = s.replace(
+    /,\s*(L\.?\s?L\.?\s?C|INC|L\.?\s?P|LTD|CORP|CO|N\.?\s?A|PLLC|LLLP)\b\.?/g,
+    " $1",
+  );
   const parts = s
     .split(/\s+AND\s+|,|;|\n/)
     .map((p) => cleanName(p).replace(/^AND\s+/, ""))
@@ -264,7 +270,7 @@ export function namedBefore(flat: string, role: string): string | null {
     const whole = t.index <= 320 || before.length < window.length;
     const starts = [
       ...before.matchAll(
-        /(?:^|(?<!\b[A-Z]|\b(?:Co|Inc|Corp|Ltd|St|Jr|Sr|Mr|Mrs|Ms|Dr|N\.A))\.\s+|[;:]\s+|\b(?:between|among|to|in favor of|for the benefit of|by|and)\s+)(?=\S)/g,
+        /(?:^|(?<!\b[A-Z]|\b(?:Co|Inc|Corp|Ltd|St|Jr|Sr|Mr|Mrs|Ms|Dr|N\.A))\.\s+|[;:]\s+|\b(?:between|among|to|in favor of|for the benefit of|nominee for|by|and)\s+|(?<=\d)and\s+)(?=\S)/g,
       ),
     ]
       .filter((s) => s.index > 0 || s[0] !== "" || whole)
@@ -273,7 +279,7 @@ export function namedBefore(flat: string, role: string): string | null {
       // "and" opens a name only after the other party ('JANE DOE ("Borrower"), and ...').
       if (
         /\band\s+$/.test(s[0]) &&
-        !/(?:^|,|Borrower|Mortgagor|Grantor|Trustor|[;"”/])\s*$/.test(
+        !/(?:^|,|\d{5}|Borrower|Mortgagor|Grantor|Trustor|[;"”/])\s*$/.test(
           before.slice(0, s.index),
         )
       )
@@ -283,7 +289,7 @@ export function namedBefore(flat: string, role: string): string | null {
       if (/["“”'](?:Owner|Borrower|Grantor|Mortgagor|Trustor)s?\b/i.test(rest))
         break;
       const described =
-        /,?\s+(?:an?|whose|its|which|organized|having|with|as|being)\s/i.exec(
+        /,?\s+(?:an?|whose|its|which|organized|having|with|as|being|and its successors)\s/i.exec(
           rest,
         );
       const name = (described ? rest.slice(0, described.index) : rest)
@@ -308,13 +314,16 @@ export function namedBefore(flat: string, role: string): string | null {
 
 function tidyLender(value: string): string | null {
   let v = stripWatermark(value).split(
-    /(?:^|[\s.]+)Lender\s*is\s*an?\b|\s+Lender'?s address|\.\s+Lender\b|,\s+an?\s+(?=[A-Za-z])|\s+as\s+(?:beneficiary|lender|mortgagee)\b/i,
+    /(?:^|[\s.]+)Lender\s*is\s*an?\b|\s+Lender'?s address|\.\s+Lender\b|,\s+an?\s+(?=[A-Za-z])|\s+as\s+(?:beneficiary|lender|mortgagee)\b|\s*\((?:herein\w*|the)?\s*["“”]|\.?\s+(?:ICE Mortgage Technology|Wolters Kluwer|DocMagic|Ellie Mae)\b|\s+whose address\b/i,
   )[0];
   v = v
     .replace(/^[ .,;:]+|[ .,;:]+$/g, "")
     .replace(/,\s*In$/, ", Inc") // OCR dropped the c of "Inc."
-    .replace(/,?\s+(?:L\.?\s?L\.?\s?C|LIC|L1C|LL[C(]?)\.?$/i, ", LLC"); // LIC / LL / LL( misreads
-  if (!v || /^an?\s|organized and existing/i.test(v)) return null;
+    .replace(
+      /,?\s+(?:L\.?\s?L\.?\s?C|I\.\s?I\.\s?C|L[IU1]C|LL[CO(]?)\.?$/i,
+      ", LLC",
+    ); // LIC / LL / LL( misreads
+  if (!v || /^an?\s+(?!&)|organized and existing/i.test(v)) return null; // "A & D MORTGAGE" is a name
   return v.replace(/[^A-Za-z]/g, "").length >= 5 ? v : null; // a few stray letters are not a lender
 }
 
@@ -481,11 +490,20 @@ export function extract(input: string): Fields {
   // Lender
   let lender: string | null = null;
   for (const l of text.matchAll(
-    /(?:\(B\)\s*\W{0,2}Lender\W{0,3}\w?|Lender[»"”'’]\w?)\s*is\s+([^\n]+)/gi,
+    /(?:\([A-Z]\)\s*\W{0,2}(?:The\s+)?[LDBbl]?[eE]nder\W{0,3}\w?|Lender[»"”'’]\w?)\s*(?:is\b|Ys\b|1s\b|ls\b|[;:])\s*([^\n]+)/gi,
   )) {
     lender = tidyLender(l[1]);
-    if (lender && !/^the\s/i.test(lender)) break;
+    // "the beneficiary ..." is wording; "The Federal Savings Bank" is a name.
+    if (lender && !/^[Tt]he\s+[a-z]/.test(lender)) break;
     lender = null;
+  }
+  if (lender === null) {
+    // Deeds of trust: "The beneficiary is TowneBank, which is organized ..."
+    const b =
+      /\bThe beneficiary (?:is|under this \w+ \w+ is)\s+([A-Z][^,;]{2,80}?)(?:,|\s+which\b|\s+whose\b|\s*\()/.exec(
+        flat,
+      );
+    if (b) lender = tidyLender(b[1]);
   }
   if (lender === null) {
     const named = namedBefore(flat, "Lender");
@@ -605,7 +623,10 @@ function riderMark(window: string, name: string): boolean | "absent" | null {
 }
 
 export function riderTicked(flat: string, name: string): boolean | null {
-  const list = /"?Riders"?\s*means/i.exec(flat);
+  // The definition's label may be garbled; the list's own lead-in then finds it.
+  const list =
+    /"?Riders"?\s*means/i.exec(flat) ??
+    /following Riders are to be|check box(?:es)? as applicable/i.exec(flat);
   if (!list) return null;
   const window = flat.slice(list.index, list.index + 900);
   const mark = riderMark(window, name);
@@ -619,7 +640,7 @@ function tidyPhrase(v: string, max: number): string | null {
       /[[(|]\s*(?:Str\w*|City\w*|Zip\s*Cod\w*|State|County)\s*[\])|]?|\b(?:city|street)l\b/gi,
       " ",
     )
-    .replace(/\[(?:Type|Name) of Recording Jurisdiction\]/gi, " ")
+    .replace(/[[(]\s*(?:Type|Name) of Recording Jurisd\w*\s*[\])|]/gi, " ")
     .replace(/\s[|!]+(?=\s)/g, " ")
     .replace(/\s+/g, " ")
     .replace(/^[\s:,.]+|[\s:,(]+$/g, "")
@@ -670,10 +691,23 @@ export function instrumentFacts(text: string) {
   // Legal description as written (often "See Exhibit A") before the address clause.
   let legal_description: string | null = null;
   const l =
-    /(?:described property located in the|following described (?:real )?property)(?:(?!APN|A\.P\.N|Parcel|Tax\b)[^:]){0,160}?(?::|County of [A-Z][a-z]+\.)\s*(.{6,1500}?)(?=\s+(?:APN|A\.P\.N|Parcel ID|Tax\s*\/?\s*Parcel|(?:which\s+)?(?:currently\s+)?has the address|Property Address|TOGETHER WITH|TO HAVE AND TO HOLD))/i.exec(
+    /(?:described property located in the|following described (?:real )?property)(?:(?!APN|A\.P\.N|Parcel|Tax\b)[^:]){0,160}?(?::|County of [A-Za-z]+\s*\.|(?:[[(]\s*(?:Type|Name) of Recording Jurisd\w*\s*[\])|]\s*){2})\s*(.{6,1500}?)(?=\s+(?:APN|A\.P\.N|Parcel ID|Tax\s*\/?\s*Parcel|(?:which\s+)?(?:currently\s+)?has the address|Property Address|TOGETHER WITH|TO HAVE AND TO HOLD))/i.exec(
       flat,
     );
   if (l) legal_description = tidyPhrase(l[1], 600);
+  if (!legal_description) {
+    // The lead-in was lost but the instrument points to its exhibit: 'SEE LEGAL DESCRIPTION
+    // ATTACHED HERETO AND MADE A PART HEREOF AS "EXHIBIT A".', 'more particularly described
+    // on Exhibit A attached hereto and incorporated herein'.
+    const see =
+      /\b(SEE\s+(?:ATTACHED\s+)?(?:LEGAL DESCRIPTION|EXHIBIT|SCHEDULE)\b.{0,120}?)(?:\.(?=\s)|(?=\s+(?:APN|A\.P\.N|Parcel|which|BORROWER|TOGETHER|TO HAVE)))/i.exec(
+        flat,
+      ) ??
+      /more particularly described (?:on|in)\s+((?:the\s+)?Exhibit\s*"?A"?.{0,80}?)(?=\s*\(|\.\s)/i.exec(
+        flat,
+      );
+    if (see) legal_description = tidyPhrase(see[1], 600);
+  }
   const condominium_rider = riderTicked(flat, "Condominium Rider");
   const pud_rider = riderTicked(flat, "Planned Unit Development Rider");
   const arm = riderTicked(flat, "Adjustable Rate Rider");
@@ -704,13 +738,16 @@ export function instrumentFacts(text: string) {
 }
 
 const PARCEL_LABELS = [
+  String.raw`A\.?\s?P\.?\s?N\.?\s*\/\s*Tax\s*I\.?D\.?`,
   String.raw`A\.?\s?P\.?\s?N\.?`,
   String.raw`Assessor'?s?\s+Parcel\s*(?:No\.?|Number|#|I\.?D\.?)`,
   String.raw`Tax\s*\/?\s*Parcel\s*(?:I\.?D\.?)?\s*(?:No\.?|Number\(?s?\)?|#)?`,
-  String.raw`Parcel\s*(?:I\.?D\.?|Identification)\s*(?:No\.?|Number|#)?`,
+  String.raw`Parcel\s*(?:I\.?D\.?|Identification)\s*(?:No\.?|Number\s*\(?s?\)?|#)?`,
   String.raw`Tax\s+Account\s+Number\(?s?\)?(?:\s+of\s+Real\s+Property)?`,
   String.raw`Tax\s+I\.?D\.?\s+or\s+PIN\s*#?`,
   String.raw`(?:Property|Folio)\s*(?:I\.?D\.?|No\.?|Number)`,
+  String.raw`(?:Real Property\s+)?tax identification number is`,
+  String.raw`\bRE\s?#`, // Duval County real estate number
   String.raw`\bPIN\b`,
 ].map(
   (label) =>
