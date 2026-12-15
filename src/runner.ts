@@ -316,7 +316,7 @@ type DocumentInfo = { sourceUrl: string; expectedParts?: number };
 type Failure = { kind: "missing" | "transient"; reason: string };
 type Result = ({ kind: "ok"; parts: Part[] } & DocumentInfo) | Failure;
 type Store = { saveDocument(row: Row, parts: Part[]): Promise<void> };
-type Handler = {
+export type Handler = {
   fetch(
     input: Context & { row: Row; tools: { store: Store } },
   ): Promise<DocumentInfo | Failure>;
@@ -324,9 +324,14 @@ type Handler = {
   list(
     input: Context & { window: Window; docTypes: string[] },
   ): Promise<Listing>;
+  // Optional (county-scripts): the county's published parcel_identifier for a parcel number
+  // printed on an instrument, or null when it is not one. See mortgage-group.ts.
+  parcelIdentifier?(printed: string): string | null;
 };
 
-async function loadHandler(source: Source): Promise<Handler> {
+export async function loadHandler(
+  source: Pick<Source, "packagePath" | "sha256">,
+): Promise<Handler> {
   const bytes = await readFile(source.packagePath);
   if (createHash("sha256").update(bytes).digest("hex") !== source.sha256)
     throw new Error("Package SHA256 mismatch");

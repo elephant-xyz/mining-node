@@ -11,11 +11,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import {
-  countyParcelForm,
-  countyParcelIdentifier,
-  parcelKey,
-} from "../src/parcel.ts";
 import { ipfsPinner, pinConfigFromEnv, sha256Hex } from "../src/ipfs.ts";
 import {
   buildMortgageGroup,
@@ -59,7 +54,6 @@ test("split a borrower's printed name, or leave it out", () => {
     suffix_name: null,
   });
   assert.equal(personName("SAMPLE"), null);
-  assert.equal(parcelKey("102-78-396"), parcelKey("10278396"));
 });
 
 test("pin a document and accept it only when the gateway serves the same bytes", async () => {
@@ -119,6 +113,12 @@ test("pin a document and accept it only when the gateway serves the same bytes",
 });
 
 // ---------- one county, end to end with fakes ----------
+
+// The county's rule comes from its county-scripts handler; this is Duval's.
+const duvalRule = (printed: string) => {
+  const id = printed.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return /^\d{10}[A-Z]$/.test(id) ? id : /^\d{10}$/.test(id) ? id + "R" : null;
+};
 
 const SEED = "bafkreiseedschema";
 const MORTGAGE = "bafkreimortgageschema";
@@ -244,6 +244,7 @@ test("write one property directory per parcel from the document, linked by conte
     out,
     pin,
     atlas,
+    parcelIdentifier: duvalRule,
   });
   assert.equal(result.properties, 1);
   assert.equal(result.loans, 2);
@@ -336,27 +337,22 @@ test("refuse to replace a county's published mortgage group unless told to", asy
   );
 });
 
-test("put a printed parcel number in the form the county publishes, or none", () => {
-  const id = (p: string, st: string, c: string) =>
-    countyParcelIdentifier(p, st, c);
-  assert.equal(id("012916-0305", "FL", "duval"), "0129160305R"); // the roll adds R
-  assert.equal(id("0129160305R", "FL", "duval"), "0129160305R");
-  assert.equal(id("30293K-F-9", "TX", "tarrant"), null); // a lot/block code, not an account
-  assert.equal(id("2899876", "TX", "tarrant"), "02899876"); // zero-padded account
-  assert.equal(id("102-78-396", "AZ", "maricopa"), "10278396");
-  assert.equal(id("211-74-139C", "AZ", "maricopa"), "21174139C");
+test("hold every loan of a county whose handler has no parcel rule", async () => {
+  const { dir, store, records, atlas } = county();
+  const result = await buildMortgageGroup({
+    store,
+    records: records as never,
+    state: "FL",
+    county: "duval",
+    fips: "12031",
+    out: join(dir, "groups", "duval"),
+    pin: null,
+    atlas,
+  });
+  assert.equal(result.properties, 0);
   assert.equal(
-    id("U-35-31-19-B82-000037-00012.0", "FL", "hillsborough"),
-    "193135B82000037000120U",
+    result.held.filter((h) => /no parcel rule for this county/.test(h.reason))
+      .length,
+    4, // every loan with a parcel number
   );
-  assert.equal(id("080993-1140", "FL", "hillsborough"), null); // a folio, not the PIN
-  assert.equal(id("1749.02-66-0219000", "NC", "wake"), "1749660219");
-  assert.equal(id("0532699", "NC", "wake"), null); // a REID, not a PIN
-  assert.equal(id("051-206-05", "NC", "mecklenburg"), "05120605");
-  assert.equal(id("12-34-56", "TX", "somewhere"), "123456"); // a county not checked: as printed
-  assert.equal(
-    countyParcelForm("U-35-31-19-B82-000037-00012.0", "FL", "hillsborough"),
-    "193135B82000037000120U",
-  );
-  assert.equal(parcelKey("102-78-396"), "10278396");
 });

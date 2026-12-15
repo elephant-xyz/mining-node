@@ -236,8 +236,9 @@ node src/mortgage-group-cli.ts --state FL --county duval --pin
 This turns a county's extraction records into `data/groups/<county>/`, one directory per
 parcel, written entirely from the documents (no lookups):
 
-- `parcel` `{"parcel_identifier"}` in the county's published form (Duval adds an `R`,
-  Tarrant zero-pads, Hillsborough and Wake rearrange their PINs; see `src/parcel.ts`) →
+- `parcel` `{"parcel_identifier"}` in the county's published form, from the county's
+  county-scripts handler (`parcelIdentifier(printed)`; Duval adds an `R`, Hillsborough and
+  Wake rearrange their PINs). A county whose handler has no rule has its loans held back →
   `parcel_has_loan` → `loan`. Identical content gives the identical CID, so the loan joins the
   county's parcel by design (checked on Duval: same CID as the published parcel).
 - `loan` → `loan_has_file` → `file`: every stored page pinned to IPFS (`ipfs_url`), read back

@@ -14,6 +14,7 @@ import { createArchive } from "./archive.ts";
 import { readConfig } from "./config.ts";
 import { countyFips } from "./fips.ts";
 import { ipfsPinner, pinConfigFromEnv } from "./ipfs.ts";
+import { loadHandler } from "./runner.ts";
 import { buildMortgageGroup, type ExtractionRecord } from "./mortgage-group.ts";
 
 const { values } = parseArgs({
@@ -56,6 +57,14 @@ for (const year of years)
     if (record.instrumentNumber) records.push(record); // skip give-up records
   }
 
+// The county's parcel rule comes from its signed county-scripts handler, as for harvesting.
+const county_ = cfg.counties[county];
+const handler = county_ ? await loadHandler(county_) : null;
+if (!handler?.parcelIdentifier)
+  console.warn(
+    `${state}/${county}: no parcelIdentifier in the county's handler; its loans are held back`,
+  );
+
 const result = await buildMortgageGroup({
   store: archive,
   records,
@@ -66,6 +75,7 @@ const result = await buildMortgageGroup({
   pin: values.pin ? ipfsPinner(pinConfigFromEnv()) : null,
   recordsPrefix: prefix,
   allowReplace: values["allow-replace"],
+  parcelIdentifier: handler?.parcelIdentifier?.bind(handler),
   log: (line) => console.log(line),
 });
 console.log(

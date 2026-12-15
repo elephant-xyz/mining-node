@@ -16,7 +16,6 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { countyPage } from "./atlas.ts";
-import { countyParcelIdentifier } from "./parcel.ts";
 import type { Pin, Pinned } from "./ipfs.ts";
 import { toLoan } from "./lexicon.ts";
 
@@ -209,6 +208,9 @@ export type BuildOptions = {
   pin: Pin | null; // null: dry run, file.ipfs_url stays null (never publish that)
   recordsPrefix?: string; // where the .txt beside each record lives
   allowReplace?: boolean; // the county already publishes a mortgage group
+  // The county's parcel rule, from its county-scripts handler (parcelIdentifier). The node
+  // has no county rules of its own: without one, the county's loans are held back.
+  parcelIdentifier?: (printed: string) => string | null;
   atlas?: {
     fetchImpl?: typeof fetch;
     atlasDir?: string;
@@ -244,16 +246,18 @@ export async function buildMortgageGroup(o: BuildOptions) {
   for (const r of o.records) {
     const reason = !r.parcel_id
       ? "no parcel number on the document"
-      : !countyParcelIdentifier(r.parcel_id, o.state, o.county)
-        ? `parcel ${r.parcel_id} is not in ${o.county}'s parcel number form`
-        : typeof r.property_address !== "string"
-          ? "no property address on the document (the property's Seed is its address and parcel)"
-          : null;
+      : !o.parcelIdentifier
+        ? "no parcel rule for this county (its county-scripts handler has no parcelIdentifier)"
+        : !o.parcelIdentifier(r.parcel_id)
+          ? `parcel ${r.parcel_id} is not in ${o.county}'s parcel number form`
+          : typeof r.property_address !== "string"
+            ? "no property address on the document (the property's Seed is its address and parcel)"
+            : null;
     if (reason) {
       held.push({ instrument: r.instrumentNumber, reason });
       continue;
     }
-    const id = countyParcelIdentifier(r.parcel_id!, o.state, o.county)!;
+    const id = o.parcelIdentifier!(r.parcel_id!)!;
     byParcel.set(id, [...(byParcel.get(id) ?? []), r]);
   }
 
