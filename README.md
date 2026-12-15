@@ -132,7 +132,7 @@ counties:
       { minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0 }
 ```
 
-Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=True`, and the configured `headless`, `geoip`, and `os` values. Do not combine `browser.engine: camoucat` with Chrome-only settings (`browserPath`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) or `login`. An optional `profileDir` enables a persistent Camoucat profile; omitting it uses a clean per-session profile.
+Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=True`, `telemetry=False`, and the configured `headless`, `geoip`, and `os` values. Do not combine `browser.engine: camoucat` with Chrome-only settings (`browserPath`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) or `login`. An optional `profileDir` enables a persistent Camoucat profile; omitting it uses a clean per-session profile.
 
 ### Operational notes
 

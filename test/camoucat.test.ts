@@ -480,6 +480,8 @@ class _Page:
         if "STUB_CRASH_PAGE" in body:
             self._closed = True
             raise RuntimeError("Target page, context or browser has been closed")
+        if "STUB_NAN" in body:
+            return float("nan")
         if "STUB_HANG" in body:
             time.sleep(60)
             return True
@@ -720,6 +722,14 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
         const isoCheck = await page.evaluate("() => STUB_CHECK_WORLD", { x: 2 }, { mainWorld: false });
         if (!mwCheck.mainWorld || isoCheck.mainWorld) throw new Error("world mismatch");
 
+        let nanFailed = false;
+        try {
+          await page.evaluate("() => STUB_NAN");
+        } catch (err) {
+          nanFailed = /json|nan/i.test(String(err));
+        }
+        if (!nanFailed) throw new Error("NaN result should fail fast");
+
         const sent = await page.evaluate(
           "async (args) => STUB_IN_SESSION_WS(args)",
           { token, docId: 330554124 },
@@ -797,6 +807,7 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
     exclude_addons: ["UBO"],
     geoip: true,
     main_world_eval: true,
+    telemetry: false,
     os: "macos",
   });
 
@@ -1195,6 +1206,14 @@ test(
 
           const hasGlobalSocket = await page.evaluate("() => Boolean(globalThis.socket)");
           if (hasGlobalSocket) throw new Error("unexpected globalThis.socket");
+
+          let nanFailed = false;
+          try {
+            await page.evaluate("() => NaN");
+          } catch (err) {
+            nanFailed = /json|nan/i.test(String(err));
+          }
+          if (!nanFailed) throw new Error("NaN result should fail fast");
 
           const ready = await page.waitForWebSocketFrame(
             (f) => f.direction === "received" && f.payload.includes('"authToken"'),

@@ -53,7 +53,7 @@ MAX_FRAME_CHARS = 4 * 1024 * 1024
 
 
 def _send(obj: dict) -> None:
-    _rpc_out.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+    _rpc_out.write(json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\\n")
     _rpc_out.flush()
 
 
@@ -102,6 +102,7 @@ class Session:
             "exclude_addons": [DefaultAddons.UBO],
             "geoip": bool(params.get("geoip", True)),
             "main_world_eval": True,
+            "telemetry": False,
         }
         os_name = params.get("os")
         if os_name:
@@ -166,9 +167,7 @@ class Session:
                 "title: document.title || '', "
                 "turnstile: Boolean(document.querySelector('.cf-turnstile')) })"
             )
-            text = state.get("text") or "" if isinstance(state, dict) else ""
-            title = state.get("title") or "" if isinstance(state, dict) else ""
-            turnstile = bool(state.get("turnstile")) if isinstance(state, dict) else False
+            text, title, turnstile = state["text"], state["title"], state["turnstile"]
         except Exception:
             text, title, turnstile = "", "", False
         challenged = bool(
@@ -178,21 +177,14 @@ class Session:
         )
         return text, title, challenged
 
-    def _blocked(self, sample: str) -> dict:
-        body = sample or "Verify you are human"
-        return {
-            "status": 403,
-            "headers": self._last_doc_headers,
-            "body": base64.b64encode(body.encode("utf-8")).decode("ascii"),
-            "url": self.page.url,
-        }
+    def _blocked(self) -> dict:
+        return {"status": 403, "headers": {}, "body": ""}
 
     def _redirected(self) -> dict:
-        status = self._redirect_status or 302
+        status = self._redirect_status
         headers = self._last_doc_headers
-        url = self.page.url
         self.blank({})
-        return {"status": status, "headers": headers, "body": "", "url": url}
+        return {"status": status, "headers": headers, "body": ""}
 
     def goto(self, params: dict) -> dict:
         url = params["url"]
@@ -217,59 +209,33 @@ class Session:
             if not (wait_ws and self._last_doc_status is not None):
                 raise
 
-        if self._redirect_status is not None:
-            return self._redirected()
         if self._last_doc_status is None:
             raise RuntimeError("Browser navigation failed")
 
-        if wait_ws:
-            while True:
-                if self._redirect_status is not None:
-                    return self._redirected()
-                text, title, challenged = self._read_page_state()
-                if challenged:
-                    return self._blocked(text or title)
-                if len(self._ws_urls) > ws_urls_before:
-                    html = self.page.content()
-                    return {
-                        "status": self._last_doc_status,
-                        "headers": self._last_doc_headers,
-                        "body": base64.b64encode(html.encode("utf-8")).decode("ascii"),
-                        "url": self.page.url,
-                    }
-                sample = f"{title}\\n{text}"
-                if (
-                    self._last_doc_status >= 400
-                    and self._last_doc_status != 403
-                    and self._last_doc_headers.get("cf-mitigated") != "challenge"
-                    and not NON_INTERACTIVE_CHALLENGE.search(sample)
-                ):
-                    break
-                if time.monotonic() >= deadline:
-                    break
-                self.page.wait_for_timeout(250)
-
+        while True:
+            if self._redirect_status is not None:
+                return self._redirected()
             text, title, challenged = self._read_page_state()
-            sample = f"{title}\\n{text}"
-            if (
-                challenged
-                or self._last_doc_status == 403
+            if challenged:
+                return self._blocked()
+            if not wait_ws or len(self._ws_urls) > ws_urls_before:
+                break
+            checking = (
+                self._last_doc_status == 403
                 or self._last_doc_headers.get("cf-mitigated") == "challenge"
-                or NON_INTERACTIVE_CHALLENGE.search(sample)
-            ):
-                return self._blocked(sample)
-            if self._last_doc_status < 400:
+                or NON_INTERACTIVE_CHALLENGE.search(f"{title}\\n{text}")
+            )
+            if self._last_doc_status >= 400 and not checking:
+                break
+            if time.monotonic() >= deadline:
+                if checking:
+                    return self._blocked()
                 raise TimeoutError("WebSocket readiness timed out")
+            self.page.wait_for_timeout(250)
 
-        text, title, challenged = self._read_page_state()
-        if challenged:
-            return self._blocked(text or title)
-        if resp is not None:
-            try:
-                raw = resp.body()
-            except Exception:
-                raw = self.page.content().encode("utf-8")
-        else:
+        try:
+            raw = self.page.content().encode("utf-8") if wait_ws else resp.body()
+        except Exception:
             raw = self.page.content().encode("utf-8")
         return {
             "status": self._last_doc_status,
@@ -353,18 +319,12 @@ class Session:
 def main() -> int:
     session = Session()
     try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            req_id = None
+        for line in sys.stdin:
+            msg = json.loads(line)
+            req_id = msg["id"]
             try:
-                msg = json.loads(line)
-                req_id = msg.get("id")
                 result = getattr(session, msg["method"])(msg.get("params") or {})
                 _send({"id": req_id, "ok": True, "result": result})
-            except SystemExit:
-                raise
             except Exception as exc:
                 _send(
                     {
@@ -375,8 +335,6 @@ def main() -> int:
                 )
                 if session.page is not None and session.page.is_closed():
                     return 1
-    except SystemExit:
-        pass
     finally:
         session.close()
     return 0
@@ -439,7 +397,6 @@ export async function openCamoucat(
 
   const rl = createInterface({ input: child.stdout });
   rl.on("line", (line) => {
-    if (!line.trim()) return;
     let parsed: RpcResponse;
     try {
       parsed = JSON.parse(line) as RpcResponse;
