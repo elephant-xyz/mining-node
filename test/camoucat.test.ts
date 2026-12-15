@@ -126,10 +126,18 @@ async function startMockPortal(
       res.writeHead(402, { "content-type": "text/html" });
       return res.end("<html><body>Payment required</body></html>");
     }
+    if (reqUrl === "/rendered-check") {
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end("Performing <b>security</b> verification");
+    }
+    if (/^\/unreadable-(402|403|429)$/.test(reqUrl)) {
+      res.writeHead(Number(reqUrl.slice(-3)), { "content-type": "text/html" });
+      return res.end("<!--STUB_DOCUMENT_SWAP-->");
+    }
     if (reqUrl === "/slow-challenge") {
       setTimeout(() => {
         if (res.writableEnded) return;
-        res.writeHead(403, {
+        res.writeHead(503, {
           "content-type": "text/html; charset=utf-8",
           "cf-mitigated": "challenge",
         });
@@ -1007,7 +1015,7 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     export function open() {}
     export async function fetch({ row, tools, params }) {
       return tools.browser.step("status-check", async (page) => {
-        const reply = await page.goto(params.url + row.path, { waitForWebSocket: true, timeoutMs: 5000 });
+        const reply = await page.goto(params.url + row.path, { waitForWebSocket: row.wait, timeoutMs: 600 });
         if (reply.status === 429) return { kind: "transient", reason: "rate-limited" };
         return { sourceUrl: params.url };
       });
@@ -1015,48 +1023,41 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     `,
     { url: portal.url, pythonPath: stub.pythonPath },
   );
-  const limitedEvents: string[] = [];
-  const limited = await statusPkg.runner.fetch(
-    statusPkg.source,
-    { ...sampleRow, path: "429" } as typeof sampleRow,
-    makeGate(limitedEvents),
-  );
-  assert.equal(limited.kind, "transient");
-  assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
-
-  const paidEvents: string[] = [];
-  await assert.rejects(
+  const navigate = (events: string[], path: string, wait = true) =>
     statusPkg.runner.fetch(
       statusPkg.source,
-      { ...sampleRow, path: "402" } as typeof sampleRow,
-      makeGate(paidEvents),
-    ),
-    /restricted access/i,
-  );
-  assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+      { ...sampleRow, path, wait },
+      makeGate(events),
+    );
+  for (const prefix of ["", "unreadable-"]) {
+    const limitedEvents: string[] = [];
+    const limited = await navigate(limitedEvents, prefix + "429");
+    assert.equal(limited.kind, "transient");
+    assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
+    const paidEvents: string[] = [];
+    await assert.rejects(
+      navigate(paidEvents, prefix + "402"),
+      /restricted access/i,
+    );
+    assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+  }
 
-  // 6. A header-only check holds at the original deadline even if the DOM never becomes readable.
-  const slowPkg = await makePackage(
-    t,
-    `
-    export function open() {}
-    export async function fetch({ tools, params }) {
-      return tools.browser.step("slow-challenge", async (page) => {
-        await page.goto(params.url + "slow-challenge", { waitForWebSocket: true, timeoutMs: 600 });
-        return { sourceUrl: params.url };
-      });
-    }
-    `,
-    { url: portal.url, pythonPath: stub.pythonPath },
-  );
-  const slowEvents: string[] = [];
-  const t0 = Date.now();
-  await assert.rejects(
-    slowPkg.runner.fetch(slowPkg.source, sampleRow, makeGate(slowEvents)),
-    /challenge|operator review/i,
-  );
-  assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
-  assert.deepEqual(slowEvents, ["acquire", "challenge", "permit 403"]);
+  // 6. A rendered check, a challenge header or a 403 is sufficient to hold the site.
+  for (const row of [
+    { path: "slow-challenge", wait: true },
+    { path: "unreadable-403", wait: true },
+    { path: "unreadable-403", wait: false },
+    { path: "rendered-check", wait: false },
+  ]) {
+    const events: string[] = [];
+    const t0 = Date.now();
+    await assert.rejects(
+      navigate(events, row.path, row.wait),
+      /challenge|operator review/i,
+    );
+    assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
+    assert.deepEqual(events, ["acquire", "challenge", "permit 403"]);
+  }
 });
 
 test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath without orphans", async (t) => {

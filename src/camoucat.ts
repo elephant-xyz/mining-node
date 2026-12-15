@@ -48,6 +48,7 @@ NON_INTERACTIVE_CHALLENGE = re.compile(
     re.IGNORECASE,
 )
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+RESTRICTED_OR_LIMITED = {401, 402, 407, 429}
 MAX_FRAMES = 2000
 MAX_FRAME_CHARS = 4 * 1024 * 1024
 
@@ -212,20 +213,23 @@ class Session:
                 challenge = self._challenge()
             except Exception:
                 # A document swap cannot clear a previously observed check.
-                if self.page.is_closed() or not wait_ws:
+                if self.page.is_closed():
                     raise
-                checking = checking or self._last_doc_headers.get("cf-mitigated") == "challenge"
-                if time.monotonic() >= deadline:
+                if self._last_doc_status in RESTRICTED_OR_LIMITED:
+                    return {"status": self._last_doc_status, "headers": self._last_doc_headers, "url": self.page.url}
+                checking = (checking or self._last_doc_status == 403
+                            or self._last_doc_headers.get("cf-mitigated") == "challenge")
+                if not wait_ws or time.monotonic() >= deadline:
                     if checking:
                         return self._blocked()
                     raise
                 self.page.wait_for_timeout(250)
                 continue
-            if challenge == "blocked":
+            if challenge == "blocked" or (challenge and not wait_ws):
                 return self._blocked()
             status = self._last_doc_status
             checking = challenge or self._last_doc_headers.get("cf-mitigated") == "challenge"
-            if not wait_ws or status in (401, 402, 407, 429):
+            if not wait_ws or status in RESTRICTED_OR_LIMITED:
                 break
             if not checking and (self._ws_urls or status >= 400):
                 break
