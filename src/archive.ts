@@ -188,6 +188,18 @@ type Config =
 function s3(Bucket: string, region: string) {
   const client = new S3Client({ region });
   return {
+    // Immediate sub-folders of a prefix, one entry each: far fewer keys than a full listing.
+    async *dirs(Prefix: string) {
+      for await (const page of paginateListObjectsV2(
+        { client },
+        { Bucket, Prefix, Delimiter: "/" },
+      )) {
+        if (page.IsTruncated && !page.NextContinuationToken)
+          throw new Error("Incomplete S3 listing");
+        for (const item of page.CommonPrefixes ?? [])
+          if (item.Prefix) yield item.Prefix;
+      }
+    },
     async *list(Prefix: string) {
       for await (const page of paginateListObjectsV2(
         { client },
@@ -265,6 +277,18 @@ function filesystem(root: string) {
     }
     return join(root, key);
   }
+  async function* dirs(prefix: string): AsyncIterable<string> {
+    let entries;
+    try {
+      entries = await readdir(join(root, prefix), { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries)
+      if (entry.isDirectory() && !entry.name.startsWith(".archive-"))
+        yield prefix + entry.name + "/";
+  }
   async function* list(prefix: string, dir = ""): AsyncIterable<string> {
     let entries;
     try {
@@ -286,6 +310,7 @@ function filesystem(root: string) {
   }
   return {
     list,
+    dirs,
     async get(key: string) {
       try {
         return await readFile(await pathFor(key));
@@ -332,6 +357,10 @@ export function createArchive(config: Config, directory = "data/inventory") {
   async function* list(prefix: string) {
     if (prefix) checkKey(prefix.replace(/\/$/, ""));
     yield* store.list(prefix);
+  }
+  async function* dirs(prefix: string) {
+    if (prefix) checkKey(prefix.replace(/\/$/, ""));
+    yield* store.dirs(prefix);
   }
   async function put(key: string, data: Buffer, replace = false) {
     checkKey(key);
@@ -463,6 +492,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
     get,
     put,
     list,
+    dirs,
     present,
     audit: (row: Row) => existing(row, true),
     save,

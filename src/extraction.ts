@@ -144,6 +144,7 @@ export async function extractDocument(
     pages = 2,
     engines = ["vision", "livetext"] as Engine[],
     outputPrefix = "extracted",
+    keepText = false, // also store the OCR text beside the record (gate review only)
   } = {},
 ): Promise<"extracted" | "review" | "exists" | "missing"> {
   const raw = await store.get(base + "index.json");
@@ -251,6 +252,15 @@ export async function extractDocument(
       prepayment_penalty_indicator: fields.prepayment_penalty,
       mers_min: fields.mers_min,
       parcel_id: fields.parcel_id,
+      trustee_name: fields.trustee_name,
+      property_address: fields.property_address,
+      legal_description: fields.legal_description,
+      condominium_rider: fields.condominium_rider,
+      pud_rider: fields.pud_rider,
+      interest_rate_type: fields.interest_rate_type,
+      loan_purpose: fields.loan_purpose,
+      lien_priority: fields.lien_priority,
+      occupancy: fields.occupancy,
       // Names read from the document. The county index stays the source of truth for parties.
       lender_name: fields.lender,
       borrower_names: fields.borrowers,
@@ -281,6 +291,19 @@ export async function extractDocument(
     };
     try {
       await store.put(key, Buffer.from(JSON.stringify(record, null, 2)), false);
+      if (keepText)
+        await store.put(
+          key.replace(/\.json$/, ".txt"),
+          Buffer.from(
+            Object.keys(parsed)
+              .map(
+                (e) =>
+                  `##### ${e}\n` + textOf(out.pages, e as Engine, orderPage),
+              )
+              .join("\n"),
+          ),
+          true,
+        );
     } catch (error) {
       // A replayed attempt may already have written this record with another timestamp.
       if (!(await store.get(key))) throw error;

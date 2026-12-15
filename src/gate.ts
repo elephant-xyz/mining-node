@@ -20,6 +20,7 @@ type Store = {
   get(key: string): Promise<Buffer | null>;
   put(key: string, data: Buffer, replace?: boolean): Promise<void>;
   list(prefix: string): AsyncIterable<string>;
+  dirs?(prefix: string): AsyncIterable<string>;
 };
 type Record_ = Record<string, unknown> & {
   checks?: Record<string, string>;
@@ -59,7 +60,7 @@ const reported = [
 const keyFields = ["loan_amount", "note_date", "end_date", "mers_min"] as const;
 
 // Reproducible sample: order every archived document of the given years by a hash of the
-// seed and its key, then take the first `size`.
+// seed and its folder, then take the first `size`.
 export async function sampleDocuments(
   list: (prefix: string) => AsyncIterable<string>,
   state: string,
@@ -68,11 +69,18 @@ export async function sampleDocuments(
   size: number,
   seed: string,
 ) {
-  const bases: string[] = [];
-  for (const year of years)
-    for await (const key of list(`documents/${state}/${county}/${year}/`))
-      if (key.endsWith("/index.json"))
-        bases.push(key.slice(0, -"index.json".length));
+  // `list` may yield document folders (fast on S3) or every file; either way one entry per
+  // document. A folder without a receipt is skipped when the gate reads it.
+  const found = new Set<string>();
+  for (const year of years) {
+    const prefix = `documents/${state}/${county}/${year}/`;
+    for await (const key of list(prefix)) {
+      const rest = key.slice(prefix.length);
+      const cut = rest.indexOf("/");
+      if (cut > 0) found.add(prefix + rest.slice(0, cut + 1));
+    }
+  }
+  const bases = [...found];
   const rank = (b: string) =>
     createHash("sha256")
       .update(seed + "\n" + b)
@@ -99,6 +107,7 @@ export async function gateDocument(
   try {
     status = await extractDocument(store, base, ocr, orderPage, {
       outputPrefix: prefix + "/records",
+      keepText: true,
     });
   } catch {
     status = "failed";
@@ -250,7 +259,7 @@ export function extractionGate(
           input.bases ??
           (await ctx.run("sample", () =>
             sampleDocuments(
-              archive.list,
+              archive.dirs ?? archive.list,
               state,
               input.county,
               years,

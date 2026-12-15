@@ -9,8 +9,10 @@ import { join } from "node:path";
 import {
   extract,
   luhn,
+  instrumentFacts,
   orderPage,
   parcelId,
+  riderTicked,
   parseDate,
   similarity,
   splitNames,
@@ -64,6 +66,15 @@ test("parse a standard uniform instrument", () => {
     program: "GSE",
     prepayment_penalty: false,
     parcel_id: null,
+    trustee_name: null,
+    property_address: null,
+    legal_description: null,
+    condominium_rider: null,
+    pud_rider: null,
+    interest_rate_type: null,
+    loan_purpose: null,
+    lien_priority: null,
+    occupancy: null,
   });
 });
 
@@ -161,6 +172,41 @@ test("read parcel numbers under their different labels", () => {
   assert.equal(parcelId(`PIN: ${goodMin}`), null);
   assert.equal(parcelId("PIN: 12"), null);
   assert.equal(parcelId("No parcel here, PINE STREET 1234"), null);
+});
+
+test("read what the instrument states about itself", () => {
+  const facts = instrumentFacts(
+    [
+      "PURCHASE MONEY DEED OF TRUST",
+      '(C) "Trustee" is A SAMPLE TRUSTEE. Trustee\'s address is 1 Test St.',
+      '(F) "Riders" means all Riders signed by Borrower [check box as applicable]:',
+      "[ ] Adjustable Rate Rider [X] Condominium Rider [J Planned Unit Development Rider",
+      "• Second Home Rider",
+      "the following described property located in the County of Sample: LOT 1, BLOCK 2, SAMPLE ADDITION",
+      "which currently has the address of 1 Test Road [Street] Sampleton [City], Texas 75001 [Zip Code]",
+      '("Property Address"):',
+    ].join("\n"),
+  );
+  assert.deepEqual(facts, {
+    trustee_name: "A SAMPLE TRUSTEE",
+    property_address: "1 Test Road Sampleton , Texas 75001",
+    legal_description: "LOT 1, BLOCK 2, SAMPLE ADDITION",
+    condominium_rider: true,
+    pud_rider: false,
+    interest_rate_type: "Fixed",
+    loan_purpose: "Purchase",
+    lien_priority: null,
+    occupancy: null,
+  });
+  // Unknown marks stay unknown; explicit wording sets purpose and lien priority.
+  const other = instrumentFacts(
+    'Subordinate Lien Deed of Trust given to SAMPLE TRUST CO, as trustee, a renewal and extension of the note. "Riders" means: Adjustable Rate Rider',
+  );
+  assert.equal(other.trustee_name, "SAMPLE TRUST CO");
+  assert.equal(other.loan_purpose, "Refinance");
+  assert.equal(other.lien_priority, "SecondLien");
+  assert.equal(other.interest_rate_type, null);
+  assert.equal(riderTicked("no riders section", "Condominium Rider"), null);
 });
 
 test("dates, terms and fuzzy month names", () => {

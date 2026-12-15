@@ -30,6 +30,10 @@ const source = z
     enabled: z.boolean().default(false),
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
+    fips: z
+      .string()
+      .regex(/^[0-9]{5}$/)
+      .optional(), // county FIPS code, for lexicon loan identifiers
     site: slug,
     packagePath: absolute,
     sha256: z.string().regex(/^[0-9a-f]{64}$/),

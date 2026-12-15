@@ -18,6 +18,15 @@ export type Fields = {
   program: Program | null;
   prepayment_penalty: boolean | null;
   parcel_id: string | null;
+  trustee_name: string | null;
+  property_address: string | null;
+  legal_description: string | null;
+  condominium_rider: boolean | null;
+  pud_rider: boolean | null;
+  interest_rate_type: "Fixed" | "Adjustable" | null;
+  loan_purpose: "Purchase" | "Refinance" | null;
+  lien_priority: "FirstLien" | "SecondLien" | null;
+  occupancy: "SecondHome" | null;
 };
 export const fieldNames = [
   "borrowers",
@@ -30,6 +39,15 @@ export const fieldNames = [
   "program",
   "prepayment_penalty",
   "parcel_id",
+  "trustee_name",
+  "property_address",
+  "legal_description",
+  "condominium_rider",
+  "pud_rider",
+  "interest_rate_type",
+  "loan_purpose",
+  "lien_priority",
+  "occupancy",
 ] as const;
 
 const MONTHS = [
@@ -439,12 +457,96 @@ export function extract(input: string): Fields {
     program,
     prepayment_penalty,
     parcel_id: parcelId(text),
+    ...instrumentFacts(text),
   };
 }
 
 // Parcel (tax account) number as printed on the instrument: next to the property address
 // ("APN #:", "Parcel ID Number:", "Tax/Parcel ID Number:") or in the header ("PIN:", which on
 // these forms is the Parcel Identification Number). Specific labels win over "PIN".
+// ---------- facts the instrument states about itself ----------
+
+// A rider is ticked only when a tick mark directly precedes its name in the riders list;
+// an empty box means not ticked; anything else is unknown.
+export function riderTicked(flat: string, name: string): boolean | null {
+  const list = /"?Riders"?\s*means/i.exec(flat);
+  if (!list) return null;
+  const window = flat.slice(list.index, list.index + 900);
+  // The mark is a whole bracketed box ("[ ]", "[X]") or up to 4 characters ("☒", "X").
+  const m = new RegExp(
+    String.raw`(\[\s*[^\]\s]?\s*\]|\S{0,4})\s*` + name,
+    "i",
+  ).exec(window);
+  if (!m) return null;
+  const mark = m[1];
+  if (/^\[?[xX×☒✓✔]\]?$/.test(mark)) return true;
+  if (/^(?:\[\s*[\]J]?|☐|□|口|•|_|O|0|\(\)|\[\])$/.test(mark) || mark === "")
+    return mark === "" ? null : false;
+  return null;
+}
+
+function tidyPhrase(v: string, max: number): string | null {
+  const t = v
+    .replace(/\[(?:Street|City|Zip Code|State|County)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:,.]+|[\s:,(]+$/g, "")
+    .trim();
+  return t.length >= 6 ? t.slice(0, max) : null;
+}
+
+export function instrumentFacts(text: string) {
+  const flat = text.replace(/\s+/g, " ");
+  // Trustee of a deed of trust: '(C) "Trustee" is NAME.' or '... to NAME, as trustee'.
+  let trustee_name: string | null = null;
+  const t =
+    /"?Trustee"?\s+is\s+(.+?)(?:\.\s+Trustee'?s address|,?\s+whose address|\.\s+The term|\s+Trustee'?s address|\.\s*\(D\))/i.exec(
+      flat,
+    ) ??
+    /\bto\s+([A-Z][A-Za-z0-9 .,&'-]{3,80}?),\s+(?:as\s+)?trustee\b/.exec(flat);
+  if (t) trustee_name = tidyPhrase(t[1], 120);
+  // "which currently has the address of 1 Main St [Street] City [City], Texas 75001 [Zip Code]"
+  let property_address: string | null = null;
+  const a =
+    /which currently has the address of\s+(.+?)(?:\(\s*"?Property Address"?\s*\)|TO HAVE AND TO HOLD|Borrower covenants|$)/i.exec(
+      flat,
+    );
+  if (a) property_address = tidyPhrase(a[1].slice(0, 200), 200);
+  // Legal description as written (often "See Exhibit A") before the address clause.
+  let legal_description: string | null = null;
+  const l =
+    /(?:described property located in the|following described (?:real )?property)[^:]{0,120}:\s*(.+?)(?=\s+(?:APN|A\.P\.N|Parcel ID|Tax\s*\/?\s*Parcel|which currently has the address))/i.exec(
+      flat,
+    );
+  if (l) legal_description = tidyPhrase(l[1], 600);
+  const condominium_rider = riderTicked(flat, "Condominium Rider");
+  const pud_rider = riderTicked(flat, "Planned Unit Development Rider");
+  const arm = riderTicked(flat, "Adjustable Rate Rider");
+  const interest_rate_type =
+    arm === true ? "Adjustable" : arm === false ? "Fixed" : null;
+  const second = riderTicked(flat, "Second Home Rider");
+  const loan_purpose = /PURCHASE MONEY/i.test(flat)
+    ? "Purchase"
+    : /renewal and extension|\brefinanc/i.test(flat)
+      ? "Refinance"
+      : null;
+  const lien_priority = /\b(?:subordinate|second|junior)\s+lien\b/i.test(flat)
+    ? "SecondLien"
+    : /\bfirst lien\b/i.test(flat)
+      ? "FirstLien"
+      : null;
+  return {
+    trustee_name,
+    property_address,
+    legal_description,
+    condominium_rider,
+    pud_rider,
+    interest_rate_type: interest_rate_type as "Fixed" | "Adjustable" | null,
+    loan_purpose: loan_purpose as "Purchase" | "Refinance" | null,
+    lien_priority: lien_priority as "FirstLien" | "SecondLien" | null,
+    occupancy: second === true ? ("SecondHome" as const) : null,
+  };
+}
+
 const PARCEL_LABELS = [
   String.raw`A\.?\s?P\.?\s?N\.?`,
   String.raw`Assessor'?s?\s+Parcel\s*(?:No\.?|Number|#|I\.?D\.?)`,
