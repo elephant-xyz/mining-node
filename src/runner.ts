@@ -6,8 +6,14 @@ import {
   type PageTools,
   type Reply,
 } from "./browser.ts";
-import { INTERACTIVE_CHALLENGE, openCamoucat } from "./camoucat.ts";
-import type { Row, Part } from "./archive.ts";
+import {
+  browserCheck,
+  restricted,
+  verification,
+  openCamoucat,
+  SilentSocketError,
+} from "./camoucat.ts";
+import type { Row, Part, pageCheckpoint } from "./archive.ts";
 import { load } from "cheerio";
 import { CookieJar } from "tough-cookie";
 import AdmZip from "adm-zip";
@@ -34,8 +40,9 @@ export type Source = {
   browserPdfRedirect?: { from: string; directory: string };
 };
 export type Gate = {
+  blocked?: boolean;
   acquire(): Promise<string>;
-  release(id: string, status: number): Promise<void>;
+  release(id: string, status: number, retryAfter?: string): Promise<void>;
   challenge(): Promise<void>;
 };
 type Window = { from: string; to: string };
@@ -44,6 +51,7 @@ type Listing = {
   rows: Row[];
   truncated: boolean;
   portalTotal: number | null;
+  listedCount?: number;
   gaps?: string[];
 };
 type Context = {
@@ -63,20 +71,6 @@ type State = {
   browser?: BrowserSession;
 };
 
-function restricted(status: number, sample: string) {
-  return (
-    [401, 402, 407].includes(status) ||
-    /(?:payment|subscription|purchase) required|purchase (?:this |the )?document|pay to (?:view|download)/i.test(
-      sample,
-    )
-  );
-}
-
-function verification(sample: string) {
-  return /captcha|cf-chl-|verify (?:that )?you are (?:a )?human|<title>Just a moment|checking your browser|challenges\.cloudflare\.com/i.test(
-    sample,
-  );
-}
 function operatorHold(sample: string, status = 200) {
   return (
     restricted(status, sample) ||
@@ -93,9 +87,19 @@ async function paced<T extends Reply>(
 ) {
   const id = await gate.acquire();
   let status = 0;
+  let retryAfter: string | undefined;
   try {
     const response = await send();
     status = response.status;
+    const raw = response.headers["retry-after"]?.trim();
+    if (
+      raw &&
+      (/^\d{1,12}$/.test(raw) ||
+        /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+          raw,
+        ))
+    )
+      retryAfter = raw;
     const sample = response.body.toString("utf8", 0, 65536);
     if (
       status === 403 ||
@@ -109,7 +113,7 @@ async function paced<T extends Reply>(
     if (restricted(status, sample)) throw new Error("Restricted access");
     return response;
   } finally {
-    await gate.release(id, status);
+    await gate.release(id, status, retryAfter);
   }
 }
 
@@ -224,6 +228,10 @@ function makeTools(source: Source, state: State, gate: Gate) {
     }
   }
   const browser = {
+    async hold(): Promise<never> {
+      await gate.challenge();
+      throw Error("Browser needs operator review");
+    },
     async step<T>(name: string, action: (page: PageTools) => Promise<T>) {
       const camoucat =
         source.browser?.engine === "camoucat" ? source.browser : undefined;
@@ -277,34 +285,40 @@ function makeTools(source: Source, state: State, gate: Gate) {
           state.awaitingOperator = false;
           throw Error("Browser needs operator review");
         });
-      return state.browser.step(
-        async (url, send) => {
-          checkDestination(source, url);
-          return paced(
-            gate,
-            send,
-            camoucat
-              ? (_reply, sample) =>
-                  INTERACTIVE_CHALLENGE.test(sample) ||
-                  /performing security verification/i.test(sample)
-              : source.operatorBrowser
+      return state.browser
+        .step(
+          async (url, send) => {
+            checkDestination(source, url);
+            return paced(
+              gate,
+              send,
+              camoucat
                 ? (reply, sample) =>
-                    (reply.status >= 300 && reply.status < 400) ||
-                    operatorHold(sample, reply.status)
-                : undefined,
-          );
-        },
-        action,
-        source.browserPdfRedirect,
-        source.browserSearchUrl,
-        async (html) => {
-          if (verification(html) || operatorHold(html))
-            return paced(gate, async () => {
-              await gate.challenge();
-              throw Error("Browser needs operator review");
-            });
-        },
-      );
+                    restricted(reply.status, sample) || browserCheck(sample)
+                : source.operatorBrowser
+                  ? (reply, sample) =>
+                      (reply.status >= 300 && reply.status < 400) ||
+                      operatorHold(sample, reply.status)
+                  : undefined,
+            );
+          },
+          action,
+          source.browserPdfRedirect,
+          source.browserSearchUrl,
+          camoucat
+            ? browser.hold
+            : async (html) => {
+                if (verification(html) || operatorHold(html))
+                  return paced(gate, async () => {
+                    await gate.challenge();
+                    throw Error("Browser needs operator review");
+                  });
+              },
+        )
+        .catch((error) => {
+          if (error instanceof SilentSocketError) gate.blocked = true;
+          throw error;
+        });
     },
   };
   return {
@@ -317,7 +331,10 @@ function makeTools(source: Source, state: State, gate: Gate) {
 type DocumentInfo = { sourceUrl: string; expectedParts?: number };
 type Failure = { kind: "missing" | "transient"; reason: string };
 type Result = ({ kind: "ok"; parts: Part[] } & DocumentInfo) | Failure;
-type Store = { saveDocument(row: Row, parts: Part[]): Promise<void> };
+type Store = {
+  page?: ReturnType<typeof pageCheckpoint>["page"];
+  saveDocument(row: Row, parts: Part[]): Promise<void>;
+};
 type Handler = {
   fetch(
     input: Context & { row: Row; tools: { store: Store } },
@@ -414,12 +431,18 @@ export function createRunner() {
         handler.list({ ...context, window, docTypes: source.docTypes }),
       );
     },
-    async fetch(source: Source, row: Row, gate: Gate): Promise<Result> {
+    async fetch(
+      source: Source,
+      row: Row,
+      gate: Gate,
+      page?: Store["page"],
+    ): Promise<Result> {
       if (row.county !== source.county) throw new Error("Row county mismatch");
       return run<Result>(source, gate, async (handler, { tools, params }) => {
         const parts: Part[] = [];
         const claimed = { ...row };
         const store: Store = {
+          page,
           async saveDocument(saved, files) {
             if (
               parts.length ||

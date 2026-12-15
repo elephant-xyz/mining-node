@@ -11,6 +11,9 @@ const indexPrefix = z
   .regex(/^indexes\/[a-z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/$/)
   .optional();
 const policy = z.strictObject({
+  group: z
+    .strictObject({ name: slug, minGapMs: z.int().min(100).max(15000) })
+    .optional(),
   minGapMs: z.int().min(100).default(1500),
   dailyCap: z.int().positive().default(10000),
   concurrency: z.int().min(1).max(8).default(1),
@@ -30,6 +33,7 @@ const browser = z.discriminatedUnion("engine", [
   z.strictObject({
     engine: z.literal("camoucat"),
     pythonPath: absolute,
+    diagnosticsDir: absolute.optional(),
     headless: z.union([z.boolean(), z.literal("virtual")]).default(true),
     os: z.enum(["macos", "linux", "windows"]).optional(),
     geoip: z.boolean().default(true),
@@ -128,6 +132,7 @@ export type County = Config["counties"][string] & { county: string };
 export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();
+  const groups = new Map<string, number>();
   for (const [name, c] of Object.entries(cfg.counties)) {
     const camoucat = c.browser?.engine === "camoucat";
     if (
@@ -210,6 +215,12 @@ export function readConfig(yaml: string): Config {
       throw Error(name + " invalid backfill");
     if (!camoucat && Boolean(c.browserPath) !== Boolean(c.profileDir))
       throw Error(name + " needs browserPath and profileDir together");
+    const group = c.pacing.group;
+    if (group) {
+      if (groups.has(group.name) && groups.get(group.name) !== group.minGapMs)
+        throw Error("Inconsistent group gap for " + group.name);
+      groups.set(group.name, group.minGapMs);
+    }
     const settings = JSON.stringify(c.pacing);
     if (sites.has(c.site) && sites.get(c.site) !== settings)
       throw Error("Inconsistent site policy for " + c.site);

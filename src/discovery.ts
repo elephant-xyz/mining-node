@@ -78,7 +78,21 @@ export function discover(
             );
             await verify(c);
             await archive.put(key, data);
-            return { count: result.portalTotal, gaps };
+            // Some handlers select linked deeds from a larger result set.
+            // Validate the raw window separately from its saved selection.
+            const listed = result.listedCount;
+            if (
+              listed !== undefined &&
+              (!Number.isSafeInteger(listed) ||
+                listed < result.rows.length ||
+                listed !== result.portalTotal)
+            )
+              gaps.push("count mismatch");
+            return {
+              count:
+                listed === undefined ? result.portalTotal : result.rows.length,
+              gaps,
+            };
           } catch {
             return access.blocked ? "blocked" : null;
           }

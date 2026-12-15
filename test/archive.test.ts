@@ -4,13 +4,16 @@ import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { Context, Service } from "@restatedev/restate-sdk";
 import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
-import { createArchive } from "../src/archive.ts";
+import { createArchive, pageCheckpoint } from "../src/archive.ts";
+import type { Config, County } from "../src/config.ts";
+import { services } from "../src/services.ts";
 
 async function collect(keys: AsyncIterable<string>) {
   const result = [];
@@ -401,4 +404,95 @@ test("a changed watermark can replace an interrupted PDF before the receipt comm
     /conflict/i,
   );
   assert.equal(await archive.present(row, 1), true);
+});
+
+test("restart reuses complete PNGs of a partial document and clears the checkpoint only after publication", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pages-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkpoint = () => pageCheckpoint(root, row, 1);
+  let calls = 0;
+  const fetchPage = async () => {
+    calls++;
+    return pages[0].bytes;
+  };
+  await checkpoint().page(pages[0].name, "/images/page-a.png", fetchPage);
+  const retry = checkpoint();
+  assert.deepEqual(
+    await retry.page(pages[0].name, "/images/page-a.png", fetchPage),
+    pages[0].bytes,
+  );
+  assert.equal(calls, 1);
+  await retry.complete();
+  await checkpoint().page(pages[0].name, "/images/page-a.png", fetchPage);
+  assert.equal(calls, 2);
+});
+
+test("a worker retry skips the published document and clears only its generation's leftover pages", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "published-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cfg: Config = {
+    nodeId: "test",
+    storage: { provider: "filesystem", root },
+    counties: {},
+  };
+  const c = {
+    county: row.county,
+    generation: 1,
+    browser: { engine: "camoucat" },
+  } as County;
+  const png = pages[0];
+  const page = (generation: number, download: () => Promise<Buffer>) =>
+    pageCheckpoint(join(root, ".pages"), row, generation).page(
+      png.name,
+      "/images/1.png",
+      download,
+    );
+  await page(1, async () => png.bytes);
+  await page(2, async () => png.bytes);
+  // Simulate a crash after publication but before completing the checkpoint.
+  await createArchive(cfg.storage).save(row, [png], url, 1, 1, c.generation);
+  const app = services(cfg, "http://localhost", async () => cfg);
+  t.after(async () => {
+    await app.close();
+  });
+  const worker = app.definitions.find((d) => d.name === "DocumentWorker")!;
+  const { service } = worker as unknown as { service: Service<typeof worker> };
+  const ctx = {
+    run: async (_: string, fn: () => unknown) => fn(),
+  } as unknown as Context;
+  assert.deepEqual(
+    await service.fetch(ctx, { c, rows: [row], archiveOnly: true }),
+    ["skipped"],
+  );
+  const uncached = async () => {
+    throw Error("uncached");
+  };
+  await assert.rejects(page(1, uncached), /uncached/);
+  assert.deepEqual(await page(2, uncached), png.bytes);
+});
+
+test("partial pages are private and isolated by generation, row and remote image path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pages-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = pageCheckpoint(root, row, 1);
+  const png = pages[0];
+  const file = "/images/1.png";
+  const wrong = () => Promise.resolve(Buffer.from("forbidden"));
+  await assert.rejects(first.page(png.name, file, wrong), /Invalid PNG/);
+  await first.page(png.name, file, async () => png.bytes);
+  await assert.rejects(
+    pageCheckpoint(root, row, 2).page(png.name, file, wrong),
+  );
+  await assert.rejects(
+    pageCheckpoint(root, { ...row, requestIdentifier: "new" }, 1).page(
+      png.name,
+      file,
+      wrong,
+    ),
+  );
+  await assert.rejects(first.page(png.name, "/images/different.png", wrong));
+  await assert.rejects(
+    first.page(png.name, file + "?token=x", async () => png.bytes),
+    /identity/,
+  );
 });

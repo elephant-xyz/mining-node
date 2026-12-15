@@ -68,3 +68,67 @@ test("batch a saved index once per run and preserve the original dates on recove
   assert.deepEqual(replay.gaps, []);
   assert.deepEqual(sizes, [99, 100]);
 });
+
+test("count all portal results before a package selects closing deeds, then verify the selected index", async (t) => {
+  const archive = createArchive({ provider: "filesystem", root: "/unused" });
+  let written: Buffer = Buffer.alloc(0);
+  t.mock.method(archive, "put", async (_: string, data: Buffer) => {
+    written = data;
+    return true;
+  });
+  t.mock.method(archive, "get", async () => written);
+  const c = { county: "demo", state: "TX", docTypes: ["DT"] } as County;
+  const date = "2026-12-01";
+  const rows = [
+    {
+      state: "TX",
+      county: "demo",
+      instrumentNumber: "1",
+      requestIdentifier: "demo:1",
+      recordDate: date,
+    },
+  ];
+  const runner = createRunner();
+  let listedCount = 3;
+  let portalTotal: number | null = 3;
+  t.mock.method(runner, "list", async () => ({
+    rows,
+    portalTotal,
+    listedCount,
+    truncated: false,
+  }));
+  const service = discover(
+    archive,
+    runner,
+    () => ({
+      blocked: false,
+      async acquire() {
+        return "";
+      },
+      async challenge() {},
+      async release() {},
+    }),
+    async () => {},
+  );
+  const ctx = {
+    key: "demo",
+    run: async (_: string, fn: () => unknown) => fn(),
+    objectClient: () => ({ enqueue: async () => {} }),
+  } as unknown as WorkflowContext;
+  const { workflow } = service as unknown as {
+    workflow: Workflow<typeof service>;
+  };
+  const run = () => workflow.run(ctx, { c, slice: { date }, lane: "recent" });
+  assert.equal((await run()).verified, true);
+  assert.deepEqual(JSON.parse(written.toString()), rows[0]);
+  for (const [count, total] of [
+    [1, 3],
+    [0, 0],
+    [2.5, 2.5],
+    [3, null],
+  ] as const) {
+    listedCount = count;
+    portalTotal = total;
+    assert.deepEqual((await run()).gaps, ["count mismatch"]);
+  }
+});
