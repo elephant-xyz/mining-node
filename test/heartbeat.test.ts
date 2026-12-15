@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
+import { heartbeatFor, heartbeats, publicIp } from "../src/heartbeat.ts";
 import { readConfig, type Config } from "../src/config.ts";
 
 const county = {
@@ -181,4 +181,36 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
   cfg.counties.dallas = { ...county, enabled: false };
   assert.equal((await beat())[0].status, "STOPPED");
   assert.deepEqual(await beat(), []);
+});
+
+test("publicIp keeps the last valid address and ignores bad answers", async () => {
+  const answers = ["198.51.100.9\n", "not an ip", "203.0.113.4"];
+  let calls = 0;
+  const fake = (async () =>
+    new Response(answers[calls++] ?? "")) as unknown as typeof fetch;
+  const ip = publicIp(fake, "http://check", 0);
+  assert.equal(await ip(), "198.51.100.9");
+  assert.equal(await ip(), "198.51.100.9");
+  assert.equal(await ip(), "203.0.113.4");
+  const cached = publicIp(fake, "http://check", 3600000);
+  calls = 0;
+  assert.equal(await cached(), "198.51.100.9");
+  assert.equal(await cached(), "198.51.100.9");
+  assert.equal(calls, 1);
+});
+
+test("heartbeats use the detected address when none is configured", async () => {
+  const cfg = {
+    nodeId: "n",
+    heartbeat: { url: "https://hb.example/x", intervalMs: 60000 },
+    counties: {},
+  } as unknown as Config;
+  const none = heartbeats(
+    "http://ingress",
+    async () => cfg,
+    "k",
+    (async () => new Response("{}")) as unknown as typeof fetch,
+    async () => undefined,
+  );
+  assert.deepEqual(await none(), []);
 });

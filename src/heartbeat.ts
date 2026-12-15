@@ -81,11 +81,36 @@ export function heartbeatFor(
   return beat;
 }
 
+const ipv4 =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+// The node's public IPv4 as an outside service sees it, rechecked hourly.
+export function publicIp(
+  send: typeof fetch = fetch,
+  url = "https://checkip.amazonaws.com/",
+  ttlMs = 3600000,
+) {
+  let ip: string | undefined;
+  let at = 0;
+  return async () => {
+    if (ip && Date.now() - at < ttlMs) return ip;
+    try {
+      const res = await send(url, { signal: AbortSignal.timeout(10000) });
+      const text = res.ok ? (await res.text()).trim() : "";
+      if (ipv4.test(text)) [ip, at] = [text, Date.now()];
+    } catch (e) {
+      console.warn("Public IP lookup failed:", e);
+    }
+    return ip;
+  };
+}
+
 export function heartbeats(
   ingress: string,
   load: () => Promise<Config>,
   key = process.env.HEARTBEAT_API_KEY,
   send: typeof fetch = fetch,
+  detect = publicIp(send),
 ) {
   // A county disabled since the last beat gets one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -100,6 +125,8 @@ export function heartbeats(
     const cfg = await load();
     const hb = cfg.heartbeat;
     if (!hb || !key) return [];
+    const ip = hb.ipAddress ?? (await detect());
+    if (!ip) return [];
     const fleet = await read<{ counties?: Record<string, string> }>(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     ).catch(() => null);
@@ -118,7 +145,7 @@ export function heartbeats(
           ])
         : [null, null];
       const body = heartbeatFor(
-        hb.ipAddress,
+        ip,
         c,
         fleet?.counties?.[name],
         progress,
