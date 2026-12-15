@@ -1,13 +1,15 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import type {
-  BrowserSession,
-  EvaluateOptions,
-  GotoOptions,
-  PageTools,
-  Reply,
-  WebSocketFrame,
-  WebSocketOptions,
+import { setTimeout as wait } from "node:timers/promises";
+import {
+  redirects,
+  type BrowserSession,
+  type EvaluateOptions,
+  type GotoOptions,
+  type PageTools,
+  type Reply,
+  type WebSocketFrame,
+  type WebSocketOptions,
 } from "./browser.ts";
 import type { County } from "./config.ts";
 
@@ -18,8 +20,6 @@ export type CamoucatConfig = Extract<
 
 export const INTERACTIVE_CHALLENGE =
   /verify (?:that )?you are (?:a )?human|performing security verification|needs to review the security of your connection|press\s+(?:&\s*|and\s+)?hold|unusual activity|attention required|cf-turnstile/i;
-
-const redirects = new Set([301, 302, 303, 307, 308]);
 
 // Embedded Python sidecar so the backend ships inside src/*.ts (matching the
 // signed mining-node.zip updater allowlist) with zero network ports opened.
@@ -42,16 +42,7 @@ os.dup2(2, 1)
 sys.stdout = sys.stderr
 _rpc_out = os.fdopen(_rpc_fd, "w", buffering=1, encoding="utf-8")
 
-INTERACTIVE_CHALLENGE = re.compile(
-    r"verify (?:that )?you are (?:a )?human"
-    r"|performing security verification"
-    r"|needs to review the security of your connection"
-    r"|press\\s+(?:&\\s*|and\\s+)?hold"
-    r"|unusual activity"
-    r"|attention required"
-    r"|cf-turnstile",
-    re.IGNORECASE,
-)
+INTERACTIVE_CHALLENGE = re.compile(${JSON.stringify(INTERACTIVE_CHALLENGE.source)}, re.IGNORECASE)
 NON_INTERACTIVE_CHALLENGE = re.compile(
     r"just a moment|checking your browser|cf-chl-|challenges\\.cloudflare\\.com",
     re.IGNORECASE,
@@ -207,11 +198,15 @@ class Session:
         url = params["url"]
         wait_ws = bool(params.get("waitForWebSocket", False))
         timeout_ms = int(params.get("timeoutMs", 120000 if wait_ws else 60000))
+        # Close any prior page's WebSocket before clearing buffered frames so
+        # stale frames or reconnects cannot satisfy the next navigation.
+        self.blank({})
         self._last_doc_status = None
         self._last_doc_headers = {}
         self._redirect_status = None
         self._ws_frames.clear()
         ws_urls_before = len(self._ws_urls)
+        deadline = time.monotonic() + timeout_ms / 1000.0
 
         resp = None
         try:
@@ -221,11 +216,6 @@ class Session:
         except Exception:
             if not (wait_ws and self._last_doc_status is not None):
                 raise
-        if resp is not None and self._last_doc_status is None:
-            self._last_doc_status = resp.status
-            self._last_doc_headers = {k.lower(): v for k, v in resp.headers.items()}
-            if resp.status in REDIRECT_STATUSES and self._redirect_status is None:
-                self._redirect_status = resp.status
 
         if self._redirect_status is not None:
             return self._redirected()
@@ -233,7 +223,6 @@ class Session:
             raise RuntimeError("Browser navigation failed")
 
         if wait_ws:
-            deadline = time.monotonic() + timeout_ms / 1000.0
             while True:
                 if self._redirect_status is not None:
                     return self._redirected()
@@ -248,6 +237,14 @@ class Session:
                         "body": base64.b64encode(html.encode("utf-8")).decode("ascii"),
                         "url": self.page.url,
                     }
+                sample = f"{title}\\n{text}"
+                if (
+                    self._last_doc_status >= 400
+                    and self._last_doc_status != 403
+                    and self._last_doc_headers.get("cf-mitigated") != "challenge"
+                    and not NON_INTERACTIVE_CHALLENGE.search(sample)
+                ):
+                    break
                 if time.monotonic() >= deadline:
                     break
                 self.page.wait_for_timeout(250)
@@ -261,7 +258,8 @@ class Session:
                 or NON_INTERACTIVE_CHALLENGE.search(sample)
             ):
                 return self._blocked(sample)
-            raise TimeoutError("WebSocket readiness timed out")
+            if self._last_doc_status < 400:
+                raise TimeoutError("WebSocket readiness timed out")
 
         text, title, challenged = self._read_page_state()
         if challenged:
@@ -281,14 +279,14 @@ class Session:
         }
 
     def fetch(self, params: dict) -> dict:
-        result = self.page.evaluate(
+        return self.page.evaluate(
             """mw:async ({ target, timeoutMs }) => {
                 const response = await fetch(target, {
                     redirect: "manual",
                     signal: AbortSignal.timeout(timeoutMs),
                 });
                 if (response.type === "opaqueredirect") {
-                    return { opaqueredirect: true };
+                    return { status: 302, headers: {}, body: "" };
                 }
                 const data = new Uint8Array(await response.arrayBuffer());
                 let text = "";
@@ -296,7 +294,6 @@ class Session:
                     text += String.fromCharCode(...data.subarray(offset, offset + 0x8000));
                 }
                 return {
-                    opaqueredirect: false,
                     status: response.status,
                     headers: Object.fromEntries(response.headers),
                     body: btoa(text),
@@ -304,24 +301,18 @@ class Session:
             }""",
             {"target": params["url"], "timeoutMs": int(params.get("timeoutMs", 60000))},
         )
-        if result.get("opaqueredirect"):
-            return {"status": 302, "headers": {}, "body": ""}
-        headers = {str(k).lower(): str(v) for k, v in (result.get("headers") or {}).items()}
-        return {
-            "status": int(result.get("status", 0)),
-            "headers": headers,
-            "body": str(result.get("body", "")),
-        }
 
     def evaluate(self, params: dict) -> dict:
-        _text, _title, challenged = self._read_page_state()
-        if challenged:
+        if self._read_page_state()[2]:
             return {"challenge": True}
         expr = str(params["expression"])
         if params.get("mainWorld", True) and not expr.startswith("mw:"):
             expr = "mw:" + expr
-        value = self.page.evaluate(expr, params.get("arg"))
-        return {"challenge": False, "value": value, "url": self.page.url}
+        return {
+            "challenge": False,
+            "value": self.page.evaluate(expr, params.get("arg")),
+            "url": self.page.url,
+        }
 
     def ws_frames(self, params: dict) -> dict:
         wait_ms = int(params.get("waitMs", 0))
@@ -329,9 +320,7 @@ class Session:
             self.page.wait_for_timeout(wait_ms)
         challenged = self._read_page_state()[2] if params.get("checkChallenge") else False
         since = params.get("since")
-        matched = [
-            f for f in self._ws_frames if since is None or f["seq"] > since
-        ]
+        matched = [f for f in self._ws_frames if since is None or f["seq"] > since]
         return {
             "urls": list(self._ws_urls),
             "frames": matched,
@@ -340,8 +329,7 @@ class Session:
         }
 
     def screenshot(self, _params: dict) -> dict:
-        raw = self.page.screenshot(type="png")
-        return {"body": base64.b64encode(raw).decode("ascii")}
+        return {"body": base64.b64encode(self.page.screenshot(type="png")).decode("ascii")}
 
     def blank(self, _params: dict) -> dict:
         try:
@@ -373,16 +361,8 @@ def main() -> int:
             try:
                 msg = json.loads(line)
                 req_id = msg.get("id")
-                method = msg.get("method")
-                params = msg.get("params") or {}
-                if method == "close":
-                    session.close()
-                    _send({"id": req_id, "ok": True, "result": {}})
-                    return 0
-                handler = getattr(session, method, None)
-                if handler is None or method.startswith("_"):
-                    raise ValueError(f"Unknown method: {method}")
-                _send({"id": req_id, "ok": True, "result": handler(params)})
+                result = getattr(session, msg["method"])(msg.get("params") or {})
+                _send({"id": req_id, "ok": True, "result": result})
             except SystemExit:
                 raise
             except Exception as exc:
@@ -393,6 +373,8 @@ def main() -> int:
                         "error": str(exc) or exc.__class__.__name__,
                     }
                 )
+                if session.page is not None and session.page.is_closed():
+                    return 1
     except SystemExit:
         pass
     finally:
@@ -426,7 +408,6 @@ export async function openCamoucat(
   });
   let alive = true;
   let settled = false;
-  let closing = false;
   let nextId = 1;
   let stderr = "";
   const pending = new Map<
@@ -519,39 +500,18 @@ export async function openCamoucat(
 
   let closed: Promise<void> | undefined;
   const close = () => {
-    if (closed) return closed;
-    closing = true;
-    closed = (async () => {
-      if (!settled) {
-        if (alive) await rpc("close", {}, 5000).catch(() => {});
-        child.stdin.end();
-        const waitForExit = async (ms: number) => {
-          let timer: NodeJS.Timeout | undefined;
-          try {
-            await Promise.race([
-              exited,
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, ms);
-                timer.unref();
-              }),
-            ]);
-          } finally {
-            clearTimeout(timer);
-          }
-        };
-        await waitForExit(3000);
-        if (!settled && child.pid) {
-          killGroup(child.pid, "SIGTERM");
-          await waitForExit(2000);
-        }
-        if (!settled && child.pid) {
-          killGroup(child.pid, "SIGKILL");
-          await waitForExit(1000);
-        }
+    closed ??= (async () => {
+      if (settled) return;
+      child.stdin.end();
+      await Promise.race([exited, wait(5000, undefined, { ref: false })]);
+      for (const [signal, ms] of [
+        ["SIGTERM", 2000],
+        ["SIGKILL", 1000],
+      ] as const) {
+        if (settled || !child.pid) break;
+        killGroup(child.pid, signal);
+        await Promise.race([exited, wait(ms, undefined, { ref: false })]);
       }
-      alive = false;
-      rl.close();
-      process.off("exit", forceKill);
     })();
     return closed;
   };
@@ -721,7 +681,7 @@ export async function openCamoucat(
         busy = false;
       }
     },
-    connected: () => alive && !closing,
+    connected: () => alive && !closed,
     close,
   };
 }

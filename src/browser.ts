@@ -23,7 +23,7 @@ export type WebSocketOptions = {
   since?: number;
   timeoutMs?: number;
 };
-const redirects = new Set([301, 302, 303, 307, 308]);
+export const redirects = new Set([301, 302, 303, 307, 308]);
 
 export type PageTools = {
   goto(url: string, options?: GotoOptions): Promise<Reply>;

@@ -126,6 +126,27 @@ async function startMockPortal(
     hits.push(`${req.method} ${reqUrl}`);
 
     if (reqUrl === "/hang") return;
+    if (reqUrl === "/429") {
+      res.writeHead(429, { "content-type": "text/plain" });
+      return res.end("Too Many Requests");
+    }
+    if (reqUrl === "/402") {
+      res.writeHead(402, { "content-type": "text/html" });
+      return res.end("<html><body>Payment required</body></html>");
+    }
+    if (reqUrl === "/slow-challenge") {
+      setTimeout(() => {
+        if (res.writableEnded) return;
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cf-mitigated": "challenge",
+        });
+        res.end(
+          "<html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>",
+        );
+      }, 300);
+      return;
+    }
     if (reqUrl === "/redirect-same") {
       res.writeHead(302, { location: "/login" });
       return res.end();
@@ -334,6 +355,7 @@ class _Page:
         self.main_world_eval, self.main_frame, self.url = main_world_eval, "main", "about:blank"
         self._html = self._title = self._text = ""
         self._turnstile = False
+        self._closed = False
         self._handlers = {"websocket": [], "response": []}
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
@@ -341,6 +363,9 @@ class _Page:
         )
         self._ws = None
         self._pending_js_reload = None
+
+    def is_closed(self):
+        return self._closed
 
     def on(self, event, fn):
         self._handlers.setdefault(event, []).append(fn)
@@ -374,9 +399,16 @@ class _Page:
         ws.emit("framereceived", json.dumps({"type": "session-ready", "authToken": "tok-local-123"}))
 
     def goto(self, url, wait_until="domcontentloaded", timeout=60000):
+        if self._closed:
+            raise RuntimeError("Target page, context or browser has been closed")
         if url == "about:blank":
             self.url, self._html, self._title, self._text, self._turnstile = url, "", "", "", False
+            self._ws = None
             return None
+        # If an old socket was still attached before navigation, emit a stale frame
+        # to catch missing pre-navigation blank() calls.
+        if self._ws is not None:
+            self._ws.emit("framereceived", '{"type":"stale-before-nav"}')
         status, headers, body = self._http_get(url, timeout=max(0.1, timeout / 1000.0))
         if status in (301, 302, 303, 307, 308) and headers.get("location"):
             self._emit("response", _Resp(url, status, headers, body, is_nav=True))
@@ -410,6 +442,8 @@ class _Page:
         return self._html
 
     def evaluate(self, expr, arg=None):
+        if self._closed:
+            raise RuntimeError("Target page, context or browser has been closed")
         is_mw = expr.startswith("mw:")
         body = expr[3:] if is_mw else expr
         if "document.body.innerText" in body and "document.title" in body:
@@ -419,9 +453,8 @@ class _Page:
                 raise RuntimeError("in-page fetch requires mw: main-world eval")
             status, headers, raw = self._http_get(arg["target"])
             if status in (301, 302, 303, 307, 308):
-                return {"opaqueredirect": True}
+                return {"status": 302, "headers": {}, "body": ""}
             return {
-                "opaqueredirect": False,
                 "status": status,
                 "headers": headers,
                 "body": base64.b64encode(raw).decode("ascii"),
@@ -444,6 +477,9 @@ class _Page:
             self._text = arg.get("text", self._text)
             self._turnstile = bool(arg.get("turnstile", self._turnstile))
             return True
+        if "STUB_CRASH_PAGE" in body:
+            self._closed = True
+            raise RuntimeError("Target page, context or browser has been closed")
         if "STUB_HANG" in body:
             time.sleep(60)
             return True
@@ -710,11 +746,14 @@ test("Camoucat sidecar runs end-to-end against a local portal with signed PNGs, 
         if (!history.urls.length || history.frames.length < 3 || history.lastSeq < docFrame.seq)
           throw new Error("missing websocket history");
 
-        // Second goto clears buffered frames while keeping sequence numbers monotonic.
+        // Second goto blanks first and clears buffered frames while keeping sequence numbers monotonic.
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 10000 });
         const after = await page.websocketFrames();
-        if (after.frames.some((f) => f.seq <= docFrame.seq) || after.lastSeq <= history.lastSeq)
-          throw new Error("stale frames not cleared");
+        if (
+          after.frames.some((f) => f.seq <= docFrame.seq || f.payload.includes("stale-before-nav")) ||
+          after.lastSeq <= history.lastSeq
+        )
+          throw new Error("stale frames leaked across goto");
 
         await tools.store.saveDocument(row, parts);
         return { sourceUrl: params.url + "doc/330554124", expectedParts: parts.length };
@@ -949,6 +988,64 @@ test("Camoucat pauses on mid-session title-only challenges, rejects goto/fetch r
     /challenge|operator review/i,
   );
   assert.ok(midEvents.includes("challenge"));
+
+  // 5. waitForWebSocket preserves 429 (cooldown) and 402 (restricted access) instead of timing out with status 0.
+  const statusPkg = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ row, tools, params }) {
+      return tools.browser.step("status-check", async (page) => {
+        const reply = await page.goto(params.url + row.path, { waitForWebSocket: true, timeoutMs: 5000 });
+        if (reply.status === 429) return { kind: "transient", reason: "rate-limited" };
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const limitedEvents: string[] = [];
+  const limited = await statusPkg.runner.fetch(
+    statusPkg.source,
+    { ...sampleRow, path: "429" } as typeof sampleRow,
+    makeGate(limitedEvents),
+  );
+  assert.equal(limited.kind, "transient");
+  assert.deepEqual(limitedEvents, ["acquire", "permit 429"]);
+
+  const paidEvents: string[] = [];
+  await assert.rejects(
+    statusPkg.runner.fetch(
+      statusPkg.source,
+      { ...sampleRow, path: "402" } as typeof sampleRow,
+      makeGate(paidEvents),
+    ),
+    /restricted access/i,
+  );
+  assert.deepEqual(paidEvents, ["acquire", "permit 402"]);
+
+  // 6. Slow 403 challenge honors overall deadline starting before goto and pauses the site.
+  const slowPkg = await makePackage(
+    t,
+    `
+    export function open() {}
+    export async function fetch({ tools, params }) {
+      return tools.browser.step("slow-challenge", async (page) => {
+        await page.goto(params.url + "slow-challenge", { waitForWebSocket: true, timeoutMs: 600 });
+        return { sourceUrl: params.url };
+      });
+    }
+    `,
+    { url: portal.url, pythonPath: stub.pythonPath },
+  );
+  const slowEvents: string[] = [];
+  const t0 = Date.now();
+  await assert.rejects(
+    slowPkg.runner.fetch(slowPkg.source, sampleRow, makeGate(slowEvents)),
+    /challenge|operator review/i,
+  );
+  assert.ok(Date.now() - t0 < 2000, "deadline should include goto time");
+  assert.deepEqual(slowEvents, ["acquire", "challenge", "permit 403"]);
 });
 
 test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath without orphans", async (t) => {
@@ -961,6 +1058,9 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
     export async function fetch({ row, tools, params }) {
       return tools.browser.step("recover", async (page) => {
         await page.goto(params.url, { waitForWebSocket: true, timeoutMs: 5000 });
+        if (row.crashPage) {
+          await page.evaluate("STUB_CRASH_PAGE");
+        }
         if (row.hangRpc) {
           await page.evaluate("STUB_HANG");
         }
@@ -1018,10 +1118,35 @@ test("Camoucat recovers from sidecar crash, RPC timeout, and missing pythonPath 
   );
   const thirdPid = Number((await readFile(stub.pidFile, "utf8")).trim());
   assert.notEqual(thirdPid, secondPid);
-  await runner.close();
-  assert.throws(() => process.kill(thirdPid, 0), { code: "ESRCH" });
 
-  // 3. Missing pythonPath fails cleanly without unhandled rejections.
+  // 3. Firefox page crash (Python still alive) exits sidecar so next step spawns a fresh one.
+  await assert.rejects(
+    runner.fetch(
+      source,
+      { ...sampleRow, crashPage: true } as typeof sampleRow,
+      makeGate([]),
+    ),
+    /closed/i,
+  );
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(thirdPid, 0);
+      await new Promise((r) => setTimeout(r, 50));
+    } catch {
+      break;
+    }
+  }
+  assert.throws(() => process.kill(thirdPid, 0), { code: "ESRCH" });
+  assert.equal(
+    (await runner.fetch(source, sampleRow, makeGate([]))).kind,
+    "ok",
+  );
+  const fourthPid = Number((await readFile(stub.pidFile, "utf8")).trim());
+  assert.notEqual(fourthPid, thirdPid);
+  await runner.close();
+  assert.throws(() => process.kill(fourthPid, 0), { code: "ESRCH" });
+
+  // 4. Missing pythonPath fails cleanly without unhandled rejections.
   await assert.rejects(
     runner.fetch(
       {

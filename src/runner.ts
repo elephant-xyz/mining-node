@@ -296,18 +296,10 @@ function makeTools(source: Source, state: State, gate: Gate) {
         source.browserPdfRedirect,
         source.browserSearchUrl,
         async (html) => {
-          if (
-            verification(html) ||
-            operatorHold(html) ||
-            (camoucat && INTERACTIVE_CHALLENGE.test(html))
-          )
+          if (verification(html) || operatorHold(html))
             return paced(gate, async () => {
               await gate.challenge();
-              throw Error(
-                camoucat
-                  ? "Human challenge requires operator review"
-                  : "Browser needs operator review",
-              );
+              throw Error("Browser needs operator review");
             });
         },
       );
