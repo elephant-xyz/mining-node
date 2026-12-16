@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { heartbeatFor, heartbeats, publicIp } from "../src/heartbeat.ts";
 import { readConfig, type Config } from "../src/config.ts";
+import { mergeLog } from "../src/merge-log.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const county = {
   enabled: true,
@@ -70,7 +74,43 @@ test("a finished backfill with an empty queue and no recent schedule reports COM
   );
   assert.equal(beat?.status, "COMPLETED");
   assert.equal(beat?.stages?.prepare.status, "COMPLETED");
-  assert.equal(beat?.stages?.prepare.done_date, "2026-01-01T00:00:00Z");
+  assert.deepEqual(beat?.stages?.prepare, {
+    status: "COMPLETED",
+    progress_type: "DATE",
+    target_date: "2026-01-01T00:00:00Z",
+    done_date: "2026-01-01T00:00:00Z",
+  });
+});
+
+test("a county that saves page images reports merged PDFs as a prepare count", () => {
+  const beat = (merge: { pages: number; merged: number }, state = "running") =>
+    heartbeatFor(
+      "203.0.113.7",
+      county,
+      state,
+      { cursor: "2026-06-30" },
+      counts,
+      now,
+      merge,
+    );
+  assert.deepEqual(beat({ pages: 10, merged: 7 })?.stages, {
+    prepare: {
+      status: "RUNNING",
+      progress_type: "COUNT",
+      expected_count: 10,
+      done_count: 7,
+    },
+  });
+  assert.equal(
+    beat({ pages: 10, merged: 10 })?.stages?.prepare.status,
+    "COMPLETED",
+  );
+  assert.equal(
+    beat({ pages: 10, merged: 7 }, "challenge")?.stages?.prepare.status,
+    "BLOCKED",
+  );
+  // The county's own status still follows mining, not the merge.
+  assert.equal(beat({ pages: 10, merged: 10 })?.status, "RUNNING");
 });
 
 test("a disabled county reports STOPPED and a county without FIPS sends nothing", () => {
@@ -137,7 +177,7 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
   );
 });
 
-test("send with the key header, skip without a key, and stop after one STOPPED", async () => {
+test("send with the key header, skip without a key, and stop after one STOPPED", async (t) => {
   const cfg = {
     nodeId: "studio",
     heartbeat: {
@@ -169,10 +209,33 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
     await heartbeats("http://ingress", async () => cfg, undefined, fake)(),
     [],
   );
-  const beat = heartbeats("http://ingress", async () => cfg, "k", fake);
+  const dir = await mkdtemp(join(tmpdir(), "merge-log-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const merges = mergeLog(dir);
+  const beat = heartbeats(
+    "http://ingress",
+    async () => cfg,
+    "k",
+    fake,
+    undefined,
+    merges,
+  );
   assert.deepEqual(await beat(), [
     { county: "dallas", status: "RUNNING", http: 200 },
   ]);
+  assert.equal(
+    JSON.parse(sent[0].body).input.stages.prepare.progress_type,
+    "DATE",
+  );
+  await merges.record("dallas", "documents/TX/dallas/2024/1/", true);
+  await merges.record("dallas", "documents/TX/dallas/2024/2/", false);
+  await beat();
+  assert.deepEqual(JSON.parse(sent.at(-1)!.body).input.stages.prepare, {
+    status: "RUNNING",
+    progress_type: "COUNT",
+    expected_count: 2,
+    done_count: 1,
+  });
   assert.equal(sent[0].headers["x-api-key"], "k");
   assert.equal(
     JSON.parse(sent[0].body).input.source,

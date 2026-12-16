@@ -1,4 +1,6 @@
 import { inventory } from "./inventory.ts";
+import { mergeLog } from "./merge-log.ts";
+import { pdfFromPngs } from "./pdf.ts";
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
@@ -179,8 +181,25 @@ function parseManifest(raw: Buffer, row: Row) {
   for (const [field, value] of Object.entries(expected)) {
     if (manifest[field] !== value) throw invalid;
   }
-  return expected;
+  const merged: Merged | undefined = manifest.merged;
+  if (
+    merged !== undefined &&
+    (pdf ||
+      merged?.key !== base + "document.pdf" ||
+      merged.contentType !== "application/pdf" ||
+      merged.pages !== files.length ||
+      !Number.isSafeInteger(merged.bytes) ||
+      merged.bytes <= 0 ||
+      typeof merged.sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(merged.sha256))
+  )
+    throw invalid;
+  return { ...expected, merged, receipt: manifest as Record<string, unknown> };
 }
+
+// A page set's pages merged, in order, into one PDF next to them.
+type Merged = Entry & { contentType: "application/pdf"; pages: number };
+export type MergeResult = "merged" | "already" | "pdf" | "missing";
 
 type Config =
   | { provider: "filesystem"; root: string }
@@ -321,7 +340,12 @@ function filesystem(root: string) {
   };
 }
 
-export function createArchive(config: Config, directory = "data/inventory") {
+export function createArchive(
+  config: Config,
+  directory = "data/inventory",
+  mergeDirectory = "data/merge",
+) {
+  const log = mergeLog(mergeDirectory);
   const store =
     config.provider === "filesystem"
       ? filesystem(config.root)
@@ -358,9 +382,72 @@ export function createArchive(config: Config, directory = "data/inventory") {
         throw new Error(`Corrupt archived file ${file.key}`);
       checkBytes(bytes, manifest.contentType === "application/pdf");
     }
+    if (manifest.merged && audit) {
+      const bytes = await get(manifest.merged.key);
+      if (
+        !bytes ||
+        bytes.length !== manifest.merged.bytes ||
+        digest(bytes) !== manifest.merged.sha256
+      )
+        throw new Error(`Corrupt merged file ${manifest.merged.key}`);
+      checkBytes(bytes, true);
+    }
     if (expectedHash && manifest.sha256 !== expectedHash)
       throw new Error("Document content conflict");
     return true;
+  }
+  // Builds document.pdf from a committed page set and records it in the
+  // receipt. The PDF is a pure function of the pages, so a rerun after a crash
+  // between the two writes rewrites the same bytes.
+  async function merge(row: Row, known?: Buffer[]): Promise<MergeResult> {
+    const base = prefix(row);
+    const raw = await get(base + "index.json");
+    if (!raw) return "missing";
+    const manifest = parseManifest(raw, row);
+    if (manifest.contentType === "application/pdf") return "pdf";
+    if (manifest.merged) {
+      await log.record(row.county, base, true);
+      return "already";
+    }
+    await log.record(row.county, base, false);
+    const pages = [];
+    for (const [i, file] of manifest.files.entries()) {
+      // Just-committed pages are still in memory; check them like stored ones.
+      const bytes = known?.[i] ?? (await get(file.key));
+      if (
+        !bytes ||
+        bytes.length !== file.bytes ||
+        digest(bytes) !== file.sha256
+      )
+        throw new Error(`Missing or corrupt page ${file.key}`);
+      pages.push(bytes);
+    }
+    const pdf = pdfFromPngs(pages);
+    checkBytes(pdf, true);
+    const merged: Merged = {
+      key: base + "document.pdf",
+      bytes: pdf.length,
+      sha256: digest(pdf),
+      contentType: "application/pdf",
+      pages: pages.length,
+    };
+    // Nothing references an unrecorded PDF, so replacing a stale one is safe.
+    await put(merged.key, pdf, true);
+    await put(
+      base + "index.json",
+      Buffer.from(JSON.stringify({ ...manifest.receipt, merged }, null, 2)),
+      true,
+    );
+    await log.record(row.county, base, true);
+    return "merged";
+  }
+  async function mergeAfterCommit(row: Row, pages: Buffer[]) {
+    try {
+      await merge(row, pages);
+    } catch (error) {
+      // The page set is stored; `npm run merge` retries it later.
+      console.warn("PDF merge failed", prefix(row), String(error));
+    }
   }
   async function commit(
     row: Row,
@@ -429,10 +516,9 @@ export function createArchive(config: Config, directory = "data/inventory") {
       !pdf && entry ? await entry.record(publish) : await publish();
     if (entry) {
       if (!created) throw new Error("S3 receipt conflict");
-      return;
-    }
-    if (!created && !(await existing(row, true, receipt.sha256)))
+    } else if (!created && !(await existing(row, true, receipt.sha256)))
       throw new Error("Missing receipt after concurrent write");
+    if (!pdf) await mergeAfterCommit(row, buffers);
   }
   const writes = new Map<string, Promise<void>>();
   async function save(...args: Parameters<typeof commit>) {
@@ -466,6 +552,7 @@ export function createArchive(config: Config, directory = "data/inventory") {
     list,
     present,
     audit: (row: Row) => existing(row, true),
+    merge: (row: Row) => merge(row),
     save,
   };
 }
