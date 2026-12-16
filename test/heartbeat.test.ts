@@ -111,6 +111,18 @@ test("a county that saves page images reports merged PDFs as a prepare count", (
   );
   // The county's own status still follows mining, not the merge.
   assert.equal(beat({ pages: 10, merged: 10 })?.status, "RUNNING");
+  // Mining finished but a page set is still unmerged: prepare is not done.
+  const finished = heartbeatFor(
+    "203.0.113.7",
+    county,
+    "running",
+    { cursor: "2025-12-31" },
+    { ...counts, history: 0 },
+    now,
+    { pages: 10, merged: 9 },
+  );
+  assert.equal(finished?.status, "COMPLETED");
+  assert.equal(finished?.stages?.prepare.status, "RUNNING");
 });
 
 test("a disabled county reports STOPPED and a county without FIPS sends nothing", () => {

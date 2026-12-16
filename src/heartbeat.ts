@@ -83,7 +83,13 @@ export function heartbeatFor(
   if (merge) {
     beat.stages = {
       prepare: {
-        status: merge.merged >= merge.pages ? "COMPLETED" : status,
+        // Not finished while any page set lacks its PDF, even once mining is.
+        status:
+          merge.merged >= merge.pages
+            ? "COMPLETED"
+            : status === "COMPLETED"
+              ? "RUNNING"
+              : status,
         progress_type: "COUNT",
         expected_count: merge.pages,
         done_count: merge.merged,

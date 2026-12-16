@@ -17,6 +17,10 @@ type Image = {
 };
 
 const LETTER_WIDTH = 612;
+// Decoding limits, so an oversized page fails its merge instead of exhausting
+// the node's memory. A 600 dpi 11x17 inch scan is about 67 million pixels.
+const MAX_PIXELS = 80_000_000;
+const MAX_RAW_BYTES = 512 * 1024 * 1024;
 
 function chunks(png: Buffer) {
   if (png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
@@ -83,6 +87,14 @@ function sample(row: Buffer, start: number, n: number, bits: number) {
   return (byte >> shift) & ((1 << bits) - 1);
 }
 
+// Reads sample n of a row at its own bit depth (16-bit samples whole), for
+// comparing with a tRNS color key.
+function rawSample(row: Buffer, start: number, n: number, bits: number) {
+  return bits === 16
+    ? row.readUInt16BE(start + 2 * n)
+    : sample(row, start, n, bits);
+}
+
 const ADAM7 = [
   [0, 0, 8, 8],
   [4, 0, 8, 8],
@@ -107,7 +119,12 @@ function decode(
   const ch = channels[type];
   const bpp = Math.max(1, (ch * bits) >> 3);
   const color = type === 0 || type === 4 ? 1 : 3;
-  const hasAlpha = type === 4 || type === 6 || (type === 3 && !!trns);
+  const hasAlpha = type === 4 || type === 6 || !!trns;
+  // Gray and RGB tRNS name one color (16-bit per channel) that is transparent.
+  const key =
+    trns && (type === 0 || type === 2)
+      ? Array.from({ length: color }, (_, c) => trns.readUInt16BE(2 * c))
+      : undefined;
   const pixels = Buffer.alloc(width * height * color);
   const alpha = hasAlpha ? Buffer.alloc(width * height, 255) : undefined;
   const max = bits === 16 ? 255 : (1 << bits) - 1;
@@ -136,7 +153,14 @@ function decode(
             pixels[px * color + c] = scale(
               sample(rows, start, x * ch + c, bits),
             );
-          if (alpha)
+          if (key) {
+            if (
+              key.every(
+                (k, c) => rawSample(rows, start, x * ch + c, bits) === k,
+              )
+            )
+              alpha![px] = 0;
+          } else if (alpha)
             alpha[px] = scale(sample(rows, start, x * ch + color, bits));
         }
       }
@@ -174,6 +198,8 @@ export function readPng(png: Buffer): Image {
   const bits = header[8];
   const type = header[9];
   const interlaced = header[12] === 1;
+  // tRNS is meaningless with an alpha channel; ignore a stray one.
+  if (type === 4 || type === 6) trns = undefined;
   if (
     !width ||
     !height ||
@@ -183,14 +209,17 @@ export function readPng(png: Buffer): Image {
     header[11] !== 0 ||
     header[12] > 1 ||
     (type === 3 && (!palette || bits === 16)) ||
+    (!!trns && type === 0 && trns.length !== 2) ||
+    (!!trns && type === 2 && trns.length !== 6) ||
     ((type === 2 || type === 4 || type === 6) && bits < 8)
   )
     throw new Error("Unsupported PNG");
+  if (width * height > MAX_PIXELS) throw new Error("PNG too large");
   const compressed = Buffer.concat(idat);
   const base = { width, height, dpi };
   // Opaque, non-interlaced images embed their compressed data unchanged: PDF's
   // Flate filter with PNG predictors reads PNG scanlines directly.
-  if (!interlaced && (type === 0 || type === 2 || (type === 3 && !trns))) {
+  if (!interlaced && !trns && (type === 0 || type === 2 || type === 3)) {
     const colorSpace =
       type === 0
         ? "/DeviceGray"
@@ -206,13 +235,28 @@ export function readPng(png: Buffer): Image {
       predictor: true,
     };
   }
+  // The exact size of the filtered scanlines, so inflating cannot run past it.
+  let rawBytes = 0;
+  for (const [x0, y0, dx, dy] of interlaced ? ADAM7 : [[0, 0, 1, 1]]) {
+    const w = Math.ceil((width - x0) / dx);
+    const h = Math.ceil((height - y0) / dy);
+    if (w > 0 && h > 0)
+      rawBytes += h * (1 + Math.ceil((w * channels[type] * bits) / 8));
+  }
+  if (rawBytes > MAX_RAW_BYTES) throw new Error("PNG too large");
+  let raw: Buffer;
+  try {
+    raw = inflateSync(compressed, { maxOutputLength: rawBytes });
+  } catch {
+    throw new Error("Invalid PNG data length");
+  }
   const { pixels, color, alpha } = decode(
     width,
     height,
     bits,
     type,
     interlaced,
-    inflateSync(compressed),
+    raw,
     palette,
     trns,
   );

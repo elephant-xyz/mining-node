@@ -119,6 +119,206 @@ test("every PNG variant becomes a page whose decoded pixels match the source", (
   );
 });
 
+// A reference encoder: every row filter (0-4, cycling by row) and real Adam7
+// interlacing, so the decoder is checked against exact expected pixels.
+const ADAM7 = [
+  [0, 0, 8, 8],
+  [4, 0, 8, 8],
+  [0, 4, 4, 8],
+  [2, 0, 4, 4],
+  [0, 2, 2, 4],
+  [1, 0, 2, 2],
+  [0, 1, 1, 2],
+];
+function paethPredict(a: number, b: number, c: number) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+function encode(
+  width: number,
+  height: number,
+  type: number,
+  bits: number,
+  pixel: (x: number, y: number) => number[],
+  { interlace = false, extra = [] as Buffer[] } = {},
+) {
+  const ch = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[type]!;
+  const bpp = Math.max(1, (ch * bits) >> 3);
+  const out: Buffer[] = [];
+  let filterRow = 0;
+  for (const [x0, y0, dx, dy] of interlace ? ADAM7 : [[0, 0, 1, 1]]) {
+    const w = Math.ceil((width - x0) / dx);
+    const h = Math.ceil((height - y0) / dy);
+    if (w <= 0 || h <= 0) continue;
+    const rowBytes = Math.ceil((w * ch * bits) / 8);
+    let prev = Buffer.alloc(rowBytes);
+    for (let y = 0; y < h; y++) {
+      const row = Buffer.alloc(rowBytes);
+      let bit = 0;
+      for (let x = 0; x < w; x++)
+        for (const v of pixel(x0 + x * dx, y0 + y * dy)) {
+          if (bits === 16) row.writeUInt16BE(v, (bit += 16) / 8 - 2);
+          else if (bits === 8) row[(bit += 8) / 8 - 1] = v;
+          else {
+            row[bit >> 3] |= v << (8 - bits - (bit & 7));
+            bit += bits;
+          }
+        }
+      const filter = filterRow++ % 5;
+      const f = Buffer.alloc(rowBytes);
+      for (let i = 0; i < rowBytes; i++) {
+        const a = i >= bpp ? row[i - bpp] : 0;
+        const b = prev[i];
+        const c = i >= bpp ? prev[i - bpp] : 0;
+        const p = [0, a, b, (a + b) >> 1, paethPredict(a, b, c)][filter];
+        f[i] = (row[i] - p) & 255;
+      }
+      out.push(Buffer.from([filter]), f);
+      prev = row;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bits;
+  ihdr[9] = type;
+  ihdr[12] = interlace ? 1 : 0;
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", ihdr),
+    ...extra,
+    chunk("IDAT", deflateSync(Buffer.concat(out))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("decoded pixels and alpha match exactly for every filter, interlacing and tRNS", () => {
+  const w = 13;
+  const h = 11;
+  const f = (x: number, y: number) => (x * 37 + y * 101 + x * y) & 255;
+  const cases: {
+    name: string;
+    png: Buffer;
+    pixels: (x: number, y: number) => number[];
+    alpha?: (x: number, y: number) => number;
+  }[] = [];
+  for (const interlace of [false, true]) {
+    const tag = interlace ? " interlaced" : "";
+    // Gray 8-bit with a color key: value 7 is transparent.
+    const keyed = (x: number, y: number) => ((x + y) % 4 ? f(x, y) | 8 : 7);
+    cases.push({
+      name: "gray tRNS" + tag,
+      png: encode(w, h, 0, 8, (x, y) => [keyed(x, y)], {
+        interlace,
+        extra: [chunk("tRNS", Buffer.from([0, 7]))],
+      }),
+      pixels: (x, y) => [keyed(x, y)],
+      alpha: (x, y) => (keyed(x, y) === 7 ? 0 : 255),
+    });
+    // RGB 16-bit with a color key on one exact 16-bit color.
+    const rgb16 = (x: number, y: number) =>
+      (x * y) % 5 ? [f(x, y) * 257 + 1, 300, x * 1000] : [1234, 5678, 9];
+    cases.push({
+      name: "rgb16 tRNS" + tag,
+      png: encode(w, h, 2, 16, (x, y) => rgb16(x, y), {
+        interlace,
+        extra: [chunk("tRNS", Buffer.from([4, 210, 22, 46, 0, 9]))],
+      }),
+      pixels: (x, y) => rgb16(x, y).map((v) => v >> 8),
+      alpha: (x, y) => ((x * y) % 5 ? 255 : 0),
+    });
+    cases.push({
+      name: "rgba" + tag,
+      png: encode(
+        w,
+        h,
+        6,
+        8,
+        (x, y) => [f(x, y), y * 9, x * 7, (x * 20) & 255],
+        {
+          interlace,
+        },
+      ),
+      pixels: (x, y) => [f(x, y), y * 9, x * 7],
+      alpha: (x) => (x * 20) & 255,
+    });
+    cases.push({
+      name: "gray+alpha 16" + tag,
+      png: encode(w, h, 4, 16, (x, y) => [f(x, y) * 257, y ? 65535 : 0], {
+        interlace,
+      }),
+      pixels: (x, y) => [f(x, y)],
+      alpha: (_, y) => (y ? 255 : 0),
+    });
+    cases.push({
+      name: "gray 2-bit" + tag,
+      png: encode(w, h, 0, 2, (x, y) => [(x + y) % 4], { interlace }),
+      pixels: (x, y) => [((x + y) % 4) * 85],
+    });
+    cases.push({
+      name: "palette 4-bit tRNS" + tag,
+      png: encode(w, h, 3, 4, (x, y) => [(x + 2 * y) % 3], {
+        interlace,
+        extra: [plte, chunk("tRNS", Buffer.from([255, 128]))],
+      }),
+      pixels: (x, y) => [
+        ...plte.subarray(8 + 3 * ((x + 2 * y) % 3), 11 + 3 * ((x + 2 * y) % 3)),
+      ],
+      alpha: (x, y) => [255, 128, 255][(x + 2 * y) % 3],
+    });
+  }
+  // Opaque interlaced RGB must be decoded too (it cannot be passed through).
+  cases.push({
+    name: "rgb8 interlaced",
+    png: encode(w, h, 2, 8, (x, y) => [f(x, y), x, y], { interlace: true }),
+    pixels: (x, y) => [f(x, y), x, y],
+  });
+  for (const { name, png: bytes, pixels, alpha } of cases) {
+    const image = readPng(bytes);
+    // Opaque non-interlaced images pass through unchanged (checked by qpdf and
+    // rendering elsewhere); everything else is decoded here.
+    if (name === "gray 2-bit") {
+      assert.equal(image.predictor, true, name);
+      continue;
+    }
+    assert.equal(image.predictor, false, name);
+    const got = inflateSync(image.data);
+    const expected = [];
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) expected.push(...pixels(x, y));
+    assert.deepEqual([...got], expected, name);
+    if (alpha) {
+      const a = [];
+      for (let y = 0; y < h; y++)
+        for (let x = 0; x < w; x++) a.push(alpha(x, y));
+      assert.ok(image.alpha, name);
+      assert.deepEqual([...inflateSync(image.alpha)], a, name);
+    } else assert.equal(image.alpha, undefined, name);
+    assert.doesNotThrow(() => pdfFromPngs([bytes]), name);
+  }
+});
+
+test("oversized or overlong pages fail the merge instead of exhausting memory", () => {
+  const huge = Buffer.from(variants.gray8);
+  huge.writeUInt32BE(20000, 16);
+  huge.writeUInt32BE(20000, 20);
+  huge.writeUInt32BE(crc32(huge.subarray(12, 29)), 29);
+  assert.throws(() => readPng(huge), /too large/);
+  // Scanlines that inflate past the declared size are refused, not buffered.
+  const small = encode(4, 4, 6, 8, () => [1, 2, 3, 4]);
+  const ihdr = small.subarray(8, 33);
+  const bomb = Buffer.concat([
+    small.subarray(0, 8),
+    ihdr,
+    chunk("IDAT", deflateSync(Buffer.alloc(10_000_000))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  assert.throws(() => readPng(bomb), /length/);
+});
+
 test("page count and order match the page files, and output is deterministic", () => {
   const ordered = [
     variants.gray8,
