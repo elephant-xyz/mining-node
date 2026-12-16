@@ -1,4 +1,5 @@
 import { countyFips } from "./fips.ts";
+import { mergeLog } from "./merge-log.ts";
 import type { Config } from "./config.ts";
 
 // Heartbeats run on their own timer, outside Restate, so the API key never
@@ -11,14 +12,22 @@ export type Heartbeat = {
   county: string;
   status: Status;
   stages?: {
-    prepare: {
-      status: Status;
-      progress_type: "DATE";
-      target_date: string;
-      done_date?: string;
-    };
+    prepare:
+      | {
+          status: Status;
+          progress_type: "DATE";
+          target_date: string;
+          done_date?: string;
+        }
+      | {
+          status: Status;
+          progress_type: "COUNT";
+          expected_count: number;
+          done_count: number;
+        };
   };
 };
+type Merge = { pages: number; merged: number } | null;
 type County = Config["counties"][string];
 type Progress = {
   blockedUntil?: number;
@@ -34,8 +43,10 @@ type Counts = {
 
 const midnight = (date: string) => date + "T00:00:00Z";
 
-// One heartbeat for one county. Discovery of the index (the backfill cursor
-// walking back to `through`) is reported as the `prepare` stage.
+// One heartbeat for one county. The `prepare` stage reports how many saved page
+// sets are merged into a PDF for counties that save page images; for every
+// other county it reports discovery of the index (the backfill cursor walking
+// back to `through`).
 export function heartbeatFor(
   ipAddress: string,
   c: County,
@@ -43,6 +54,7 @@ export function heartbeatFor(
   progress: Progress,
   counts: Counts,
   now: number,
+  merge: Merge = null,
 ): Heartbeat | null {
   if (!c.fips) return null;
   const queued = counts
@@ -68,8 +80,26 @@ export function heartbeatFor(
     county: c.fips,
     status,
   };
-  if (c.backfill) {
-    const prepare: NonNullable<Heartbeat["stages"]>["prepare"] = {
+  if (merge) {
+    beat.stages = {
+      prepare: {
+        // Not finished while any page set lacks its PDF, even once mining is.
+        status:
+          merge.merged >= merge.pages
+            ? "COMPLETED"
+            : status === "COMPLETED"
+              ? "RUNNING"
+              : status,
+        progress_type: "COUNT",
+        expected_count: merge.pages,
+        done_count: merge.merged,
+      },
+    };
+  } else if (c.backfill) {
+    const prepare: Extract<
+      NonNullable<Heartbeat["stages"]>["prepare"],
+      { progress_type: "DATE" }
+    > = {
       status: backfillDone ? "COMPLETED" : status,
       progress_type: "DATE",
       target_date: midnight(c.backfill.through),
@@ -112,6 +142,7 @@ export function heartbeats(
   key = process.env.HEARTBEAT_API_KEY,
   send: typeof fetch = fetch,
   detect = publicIp(send),
+  merges = mergeLog("data/merge"),
 ) {
   // A county disabled since the last beat gets one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -146,6 +177,7 @@ export function heartbeats(
             ),
           ])
         : [null, null];
+      const merge = await merges.progress(name).catch(() => null);
       const body = heartbeatFor(
         ip,
         c,
@@ -153,6 +185,7 @@ export function heartbeats(
         progress,
         counts,
         Date.now(),
+        merge,
       );
       if (!body) continue;
       try {

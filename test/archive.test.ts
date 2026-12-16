@@ -24,7 +24,11 @@ async function collect(keys: AsyncIterable<string>) {
 async function local(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "archive-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return createArchive({ provider: "filesystem", root });
+  return createArchive(
+    { provider: "filesystem", root },
+    join(root, ".inventory"),
+    join(root, ".merge"),
+  );
 }
 
 test("filesystem supports absent, immutable, replayed and explicitly replaced objects", async (t) => {
@@ -204,8 +208,10 @@ test("resumes an interrupted upload, preserves original receipt on retries and r
   await archive.save(row, pages, url, 3);
   assert.deepEqual(await archive.get(index), original);
   await assert.rejects(archive.save(row, [pdf], url, 1), /conflict/i);
-  assert.equal(await archive.get(prefix + pdf.name), null);
-  assert.equal((await collect(archive.list(prefix))).length, 3);
+  // document.pdf is the page set's merge, never the conflicting download.
+  const merged = JSON.parse((await archive.get(index))!.toString()).merged;
+  assert.equal(digest((await archive.get(prefix + pdf.name))!), merged.sha256);
+  assert.equal((await collect(archive.list(prefix))).length, 4);
 });
 
 test("concurrent retries agree on a single immutable receipt", async (t) => {
@@ -450,7 +456,11 @@ test("a worker retry skips the published document and clears only its generation
   await page(1, async () => png.bytes);
   await page(2, async () => png.bytes);
   // Simulate a crash after publication but before completing the checkpoint.
-  await createArchive(cfg.storage).save(row, [png], url, 1, 1, c.generation);
+  await createArchive(
+    cfg.storage,
+    join(root, ".inventory"),
+    join(root, ".merge"),
+  ).save(row, [png], url, 1, 1, c.generation);
   const app = services(cfg, "http://localhost", async () => cfg);
   t.after(async () => {
     await app.close();

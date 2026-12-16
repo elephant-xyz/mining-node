@@ -153,6 +153,20 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 - **No `cf_clearance` handoff**: Raw non-browser WebSocket and HTTP clients are refused (HTTP 403 or managed challenges) and signed page images also return 403 outside the browser. Keep the admitted Camoucat browser session as the active channel for WebSocket frame capture (`page.websocketFrames`, `page.waitForWebSocketFrame`), in-session protocol calls (`page.evaluate`), signed page downloads (`page.fetch`), and diagnostic PNGs (`page.screenshot`).
 - **Verification during navigation**. With `waitForWebSocket`, the browser waits for automatic checks such as “Performing security verification” to clear within the navigation deadline. Opening a socket alone does not clear a check. A human prompt, a Turnstile widget, an access denial or an unresolved check pauses the site for operator review. Camoucat also pauses the site on HTTP 401, 402 or 407, payment prompts and checks encountered during document processing. Keep the hold until an operator confirms free access and advances `clearChallenge`. Never click, solve or retry through a challenge automatically. Never use CAPTCHA solvers or proxy rotation.
 
+## Merging page images into one PDF
+
+Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and adds a `merged` entry (`key`, `bytes`, `sha256`, `pages`) to `index.json`. The pages and the rest of the receipt stay as they were. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
+
+To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads that config (or `MINING_CONFIG`) and uses the same storage credentials as the node. On a macOS install:
+
+```bash
+cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
+```
+
+Pass `<year>/<instrument>` for one document, or only the county for every page set. In a development checkout, `npm run merge -- dallas` from the directory holding `config.yaml` does the same.
+
+It prints each PDF it writes and a summary. Documents whose receipt already records a merge are skipped, so reruns only do new work. The PDF is a pure function of the pages, so a rerun after a crash writes identical bytes. `audit(row)` also checks the merged PDF against its receipt entry. Progress per county is kept in `data/merge/` in the install directory and reported in the heartbeat's `prepare` stage.
+
 ## Status heartbeats
 
 To report each county's mining status, add a `heartbeat` block. The node finds each county's five-digit FIPS code from its `state` and config name (`hillsborough` in `FL` is 12057), using the US county list in `src/fips.ts`. Set `fips` on a county only when its config name is not the county's name:
@@ -167,7 +181,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. Backfill discovery is reported as the `prepare` stage, with `target_date` at `backfill.through` and `done_date` at the current cursor. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. The `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -198,7 +212,7 @@ The fleet schedules ready work immediately through the same ownership, configura
 `counts.stored` includes `counts.skipped` (archive hits since this upgrade). Already known ledger IDs do not increment either count. For a separate integrity check in Node, import `createArchive` from `src/archive.ts` and call `await createArchive(config.storage).audit(row)` with a saved index row. This reads and hashes every file. It returns false for a missing receipt and throws on a mismatch. PDF validation covers file boundaries and hashes.
 
 - `indexes/<county>/<pass-id>/<from>-<to>.jsonl` holds recording metadata.
-- `documents/<ST>/<county>/<year>/<instrument>/` holds `document.pdf` or numbered PNGs and the final `index.json`. Join by `requestIdentifier`.
+- `documents/<ST>/<county>/<year>/<instrument>/` holds `document.pdf` or numbered PNGs and the final `index.json`. A page set also gets a merged `document.pdf`, recorded under `merged` in `index.json`. Join by `requestIdentifier`.
 - `progress/<county>-<year>.json` mirrors the latest county-wide snapshot for work touching that year. Restate remains authoritative for scheduling.
 
 ## Verification
