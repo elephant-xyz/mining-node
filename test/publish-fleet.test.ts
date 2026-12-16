@@ -28,7 +28,8 @@ function fakeFleet(key: string, replies: Record<string, unknown>) {
           get: (_t, method: string) => async (input: unknown) => {
             if (record)
               sent.push({ to: definition.name, key: target, method, input });
-            return replies[definition.name + "/" + method] ?? null;
+            const reply = replies[definition.name + "/" + method];
+            return (typeof reply === "function" ? reply(input) : reply) ?? null;
           },
         },
       );
@@ -86,9 +87,10 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
     (d) => (d as { name: string }).name === "HarvestFleet",
   );
   const handlers = handlersOf(fleet);
-  const county: { cursor: string; pass?: string } = { cursor: "2024-12-31" };
+  // Each backfill pass keeps its own cursor in the county.
+  const cursors: Record<string, string> = { initial: "2024-12-31" };
   const ctx = fakeFleet("studio", {
-    "HarvestCounty/status": county,
+    "HarvestCounty/cursor": (pass: string) => cursors[pass],
     "DocumentLedger/status": {
       delayed: 0,
       recent: 0,
@@ -117,8 +119,10 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
   await handlers.publishDone(ctx, { name: "duval" });
   await handlers.reconcile(ctx);
   assert.equal(nudges().length, 2);
-  // A cursor left by another backfill pass is not this pass finishing.
-  county.pass = "older";
+  // Only the configured pass's own cursor counts: one not started yet is not
+  // finished, whatever another pass reached.
+  cursors.older = cursors.initial;
+  delete cursors.initial;
   ctx.tick(60000);
   await handlers.publishDone(ctx, { name: "duval" });
   await handlers.reconcile(ctx);

@@ -519,6 +519,38 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   assert.ok(status().failingSince);
 });
 
+test("a finished backfill stays due while every loan fails", async (t) => {
+  const { root, store, source } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { cli } = fakeCli(["2020000001", "2021000002", "2022000003"]);
+  const c = {
+    county: "duval",
+    state: "FL",
+    owner: "studio",
+    publish: {
+      enabled: true,
+      onBackfillEnd: true,
+      atlasRepo: "elephant-xyz/atlas",
+      dryRun: false,
+      concurrency: 1,
+      allowReplace: false,
+      timeoutMs: 300000,
+      package: source,
+    },
+  } as unknown as PublishCounty;
+  const publisher = mortgagePublisher({
+    store,
+    root,
+    load: async () => ({ counties: { duval: c } }) as never,
+    clients: () => ({ cli, atlas: noPage }),
+  });
+  const ctx = fakeContext("duval");
+  await handlersOf(publisher).nudge(ctx, { c, backfill: "initial" });
+  const status = ctx.state.get("status") as PublisherStatus;
+  assert.equal(status.stage, "empty");
+  assert.equal(status.backfillPublished, undefined);
+});
+
 // The real chain on real Duval PDFs. Needs elephant-cli 2.1+ with `package`
 // (and Seedless packaging, elephant-cli#303), the built county-scripts
 // mortgage package and a directory of archived Duval documents:

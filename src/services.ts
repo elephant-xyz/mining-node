@@ -16,7 +16,6 @@ type Progress = {
   blockedUntil?: number;
   gaps: number;
   cursor?: string;
-  pass?: string; // the backfill pass the cursor belongs to
   recent?: Window;
   lastRecent?: string;
   recentThrough?: string;
@@ -174,6 +173,11 @@ export function services(
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
         ctx.get<Progress>("progress"),
       ),
+      // Where a backfill pass has reached (its last day still to mine).
+      cursor: r.handlers.object.shared(
+        async (ctx: r.ObjectSharedContext, pass: string) =>
+          ctx.get<string>("history:" + pass),
+      ),
       gaps: r.handlers.object.shared(
         async (ctx: r.ObjectSharedContext) =>
           (await ctx.get<Gap[]>("gaps")) ?? [],
@@ -208,7 +212,6 @@ export function services(
             const pass = "history:" + c.backfill?.pass;
             progress.cursor =
               (await ctx.get<string>(pass)) ?? c.backfill?.startFrom;
-            progress.pass = c.backfill?.pass;
             if (c.recent && !progress.recent)
               progress.recent =
                 schedule(c.recent, now, progress.lastRecent) ?? undefined;
@@ -391,18 +394,14 @@ export function services(
         continue;
       let backfill: string | undefined;
       if (c.publish.onBackfillEnd && c.backfill) {
-        const progress = await ctx.objectClient(county, name).status();
+        const cursor = await ctx
+          .objectClient(county, name)
+          .cursor(c.backfill.pass);
         const counts = await ctx.objectClient(ledger, name).status();
         const queued = counts
           ? counts.recent + counts.history + counts.recovery + counts.delayed
           : 0;
-        if (
-          // A cursor saved before `pass` was recorded counts as this pass.
-          progress?.cursor &&
-          (progress.pass ?? c.backfill.pass) === c.backfill.pass &&
-          progress.cursor < c.backfill.through &&
-          !queued
-        )
+        if (cursor && cursor < c.backfill.through && !queued)
           backfill = c.backfill.pass;
       }
       ctx.set("publishNudge:" + name, now);

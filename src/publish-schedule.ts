@@ -150,14 +150,9 @@ export function previousRun(s: PublishSchedule, now: number): number | null {
     if (!cron.month.has(mo)) continue;
     const domHit = cron.dom.has(d);
     const dowHit = cron.dow.has(wd);
+    // A `*` day field matches every day, so the other decides.
     const dayHit =
-      cron.domAny && cron.dowAny
-        ? true
-        : cron.domAny
-          ? dowHit
-          : cron.dowAny
-            ? domHit
-            : domHit || dowHit;
+      cron.domAny || cron.dowAny ? domHit && dowHit : domHit || dowHit;
     if (!dayHit) continue;
     for (const h of hours)
       for (const m of minutes) {
