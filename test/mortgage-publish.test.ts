@@ -249,10 +249,22 @@ test("a mortgage group this node did not publish is never replaced unless allowe
   await plan(o);
   await buildLoans(o);
   await assert.rejects(
-    finish({ ...o, repo: "elephant-xyz/atlas", dryRun: true, atlas }),
+    finish({ ...o, repo: "elephant-xyz/atlas", dryRun: false, atlas }),
     (e) => e instanceof Blocked && /someone-else/.test(e.message),
   );
   assert.ok(!calls.some((c) => c.args[0] === "hash"));
+  // A dry run reports what it would replace.
+  const dry = await finish({
+    ...o,
+    repo: "elephant-xyz/atlas",
+    dryRun: true,
+    atlas,
+  });
+  assert.equal(dry.outcome, "dry-run");
+  assert.match(
+    await readFile(join(o.work, "out", "pr.md"), "utf8"),
+    /replaces \| `someone-else`/,
+  );
   const allowed = await finish({
     ...o,
     repo: "elephant-xyz/atlas",

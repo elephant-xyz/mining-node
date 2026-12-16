@@ -807,6 +807,7 @@ export function pullRequest(
   a: Assembled & { group: GroupEntry },
   pkg: { version: string; sha256: string },
   last?: Last,
+  replaces: string | null = null,
 ) {
   const d = delta(a.keys, last);
   const sign = (n: number | null) =>
@@ -832,6 +833,11 @@ export function pullRequest(
     `| loans | ${s.loans} (${s.seeded} with a parcel, ${s.seedless} Seedless) |`,
     `| delta vs last publish | ${sign(d.loans)} loans (${sign(d.added)} added, ${d.removed === null ? "n/a" : "-" + d.removed} removed) |`,
     `| previous cid | ${last ? "`" + last.cid + "`" : "none"} |`,
+    ...(replaces
+      ? [
+          `| replaces | \`${replaces}\`, a mortgage group this node did not publish |`,
+        ]
+      : []),
     `| archived documents | ${s.documents} (+${s.held} held without a PDF) |`,
     `| not published | ${s.failed} |`,
     `| mortgage package | ${pkg.version} (\`${pkg.sha256.slice(0, 12)}\`) |`,
@@ -905,7 +911,9 @@ export async function finish(
   const path = `counties/${o.state}/${o.county}.json`;
   const page = await o.atlas.page(o.repo, path);
   const published = page?.groups?.mortgage?.cid;
-  if (published && published !== o.last?.cid && !o.allowReplace)
+  const foreign = published && published !== o.last?.cid ? published : null;
+  // A dry run only reports it: nothing is replaced without a publish.
+  if (foreign && !o.allowReplace && !o.dryRun)
     throw new Blocked(
       `${o.state}/${o.county} already publishes a mortgage group (${published}) this node did not publish; set publish.allowReplace after deciding how its loans carry over`,
     );
@@ -917,6 +925,7 @@ export async function finish(
     { ...a, group: a.group },
     { version: o.mortgage.pkg.version, sha256: o.mortgage.sha256 },
     o.last,
+    foreign,
   );
   const out = join(o.work, "out");
   await writeFile(join(out, "pr.md"), `# ${pr.title}\n\n${pr.body}\n`);
