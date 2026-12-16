@@ -2,6 +2,7 @@ import puppeteer, { type HTTPRequest } from "puppeteer-core";
 import { attach, renderedForm } from "./interactive.ts";
 export type Reply = {
   status: number;
+  renderedStatus?: number;
   body: Buffer;
   headers: Record<string, string>;
 };

@@ -411,6 +411,7 @@ type RpcResponse =
 function toReply(res: Record<string, unknown>): Reply {
   return {
     status: Number(res.status),
+    renderedStatus: res.renderedStatus as number | undefined,
     headers: (res.headers as Record<string, string>) ?? {},
     body: Buffer.from(String(res.body ?? ""), "base64"),
   };
@@ -675,9 +676,7 @@ export async function openCamoucat(
             const response = toReply(raw);
             await capture(
               phase,
-              typeof raw.renderedStatus === "number"
-                ? raw.renderedStatus
-                : response.status,
+              response.renderedStatus ?? response.status,
               raw.challenge
                 ? renderedReason(raw.challenge)
                 : failureReason(response),

@@ -80,10 +80,13 @@ function operatorHold(sample: string, status = 200) {
   );
 }
 
+const CAMOUCAT_PROFILE_RETRIES = 3;
+
 async function paced<T extends Reply>(
   gate: Gate,
   send: () => Promise<T>,
   denied?: (reply: Reply, sample: string) => boolean,
+  switchProfile?: () => void,
 ) {
   const id = await gate.acquire();
   let status = 0;
@@ -101,12 +104,24 @@ async function paced<T extends Reply>(
     )
       retryAfter = raw;
     const sample = response.body.toString("utf8", 0, 65536);
-    if (
+    const challenge =
       status === 403 ||
       denied?.(response, sample) ||
       response.headers["cf-mitigated"] === "challenge" ||
-      verification(sample)
+      verification(sample);
+    const renderedStatus = response.renderedStatus ?? status;
+    if (
+      challenge &&
+      switchProfile &&
+      !retryAfter &&
+      renderedStatus !== 429 &&
+      !restricted(renderedStatus, sample)
     ) {
+      status = 0;
+      switchProfile();
+      status = response.status;
+    }
+    if (challenge) {
       await gate.challenge();
       throw new Error("Human challenge requires operator review");
     }
@@ -238,87 +253,121 @@ function makeTools(source: Source, state: State, gate: Gate) {
       if (!camoucat && (!source.browserPath || !source.profileDir))
         throw new Error("Browser not configured");
       if (!name) throw new Error("Browser step requires a name");
-      if (state.browser && !state.browser.connected()) {
-        await state.browser.close().catch(() => {});
-        delete state.browser;
-      }
-      if (!state.browser) {
-        if (camoucat) {
-          state.browser = await openCamoucat(camoucat, {
-            profileDir: source.profileDir,
-            allowedHosts: source.hosts,
-          });
-        } else {
-          try {
-            state.browser = await openBrowser(
-              source.browserPath!,
-              source.profileDir!,
-              source.operatorBrowser,
-              source.interactiveBrowser
-                ? {
-                    policy: JSON.stringify([
-                      source.county,
-                      source.site,
-                      source.generation,
-                      source.hosts,
-                      source.browserSearchUrl,
-                    ]),
-                    clear: source.pacing?.clearChallenge ?? 0,
-                  }
-                : undefined,
-            );
-          } catch (e) {
-            if (!source.interactiveBrowser) throw e;
+      // A rejected profile must end in a hold unless a later attempt gets a reply.
+      let unresolved = false;
+      for (let attempt = 0; ; attempt++) {
+        let rejected = false;
+        let ended = false;
+        const reject =
+          camoucat && attempt < CAMOUCAT_PROFILE_RETRIES
+            ? () => {
+                // Too late to retry: let the caller record the hold.
+                if (ended) return;
+                rejected = unresolved = true;
+                throw new Error("Camoucat profile rejected");
+              }
+            : undefined;
+        try {
+          if (state.browser && !state.browser.connected()) {
+            await state.browser.close().catch(() => {});
+            delete state.browser;
+          }
+          if (!state.browser) {
+            if (camoucat) {
+              state.browser = await openCamoucat(camoucat, {
+                // A retry gets a new fingerprint and a clean, disposable profile.
+                profileDir: attempt ? undefined : source.profileDir,
+                allowedHosts: source.hosts,
+              });
+            } else {
+              try {
+                state.browser = await openBrowser(
+                  source.browserPath!,
+                  source.profileDir!,
+                  source.operatorBrowser,
+                  source.interactiveBrowser
+                    ? {
+                        policy: JSON.stringify([
+                          source.county,
+                          source.site,
+                          source.generation,
+                          source.hosts,
+                          source.browserSearchUrl,
+                        ]),
+                        clear: source.pacing?.clearChallenge ?? 0,
+                      }
+                    : undefined,
+                );
+              } catch (e) {
+                if (!source.interactiveBrowser) throw e;
+                return paced(gate, async () => {
+                  await gate.challenge();
+                  throw Error("Browser unavailable, needs operator review");
+                });
+              }
+              state.awaitingOperator =
+                source.operatorBrowser && !state.browser.resumed;
+            }
+          }
+          if (state.awaitingOperator)
             return paced(gate, async () => {
               await gate.challenge();
-              throw Error("Browser unavailable, needs operator review");
+              await state.browser?.held?.();
+              state.awaitingOperator = false;
+              throw Error("Browser needs operator review");
             });
+          const result = await state.browser.step(
+            async (url, send) => {
+              if (rejected) throw new Error("Camoucat profile rejected");
+              checkDestination(source, url);
+              return paced(
+                gate,
+                async () => {
+                  const reply = await send();
+                  unresolved = rejected;
+                  return reply;
+                },
+                camoucat
+                  ? (reply, sample) =>
+                      restricted(reply.status, sample) || browserCheck(sample)
+                  : source.operatorBrowser
+                    ? (reply, sample) =>
+                        (reply.status >= 300 && reply.status < 400) ||
+                        operatorHold(sample, reply.status)
+                    : undefined,
+                reject,
+              );
+            },
+            action,
+            source.browserPdfRedirect,
+            source.browserSearchUrl,
+            camoucat
+              ? async () => {
+                  reject?.();
+                  await browser.hold();
+                }
+              : async (html) => {
+                  if (verification(html) || operatorHold(html))
+                    return paced(gate, async () => {
+                      await gate.challenge();
+                      throw Error("Browser needs operator review");
+                    });
+                },
+          );
+          if (unresolved) throw new Error("Browser needs operator review");
+          ended = true;
+          return result;
+        } catch (error) {
+          if (error instanceof SilentSocketError) gate.blocked = true;
+          if (!rejected) {
+            ended = true;
+            if (unresolved) await gate.challenge();
+            throw error;
           }
-          state.awaitingOperator =
-            source.operatorBrowser && !state.browser.resumed;
+          await state.browser?.close().catch(() => {});
+          delete state.browser;
         }
       }
-      if (state.awaitingOperator)
-        return paced(gate, async () => {
-          await gate.challenge();
-          await state.browser?.held?.();
-          state.awaitingOperator = false;
-          throw Error("Browser needs operator review");
-        });
-      return state.browser
-        .step(
-          async (url, send) => {
-            checkDestination(source, url);
-            return paced(
-              gate,
-              send,
-              camoucat
-                ? (reply, sample) =>
-                    restricted(reply.status, sample) || browserCheck(sample)
-                : source.operatorBrowser
-                  ? (reply, sample) =>
-                      (reply.status >= 300 && reply.status < 400) ||
-                      operatorHold(sample, reply.status)
-                  : undefined,
-            );
-          },
-          action,
-          source.browserPdfRedirect,
-          source.browserSearchUrl,
-          camoucat
-            ? browser.hold
-            : async (html) => {
-                if (verification(html) || operatorHold(html))
-                  return paced(gate, async () => {
-                    await gate.challenge();
-                    throw Error("Browser needs operator review");
-                  });
-              },
-        )
-        .catch((error) => {
-          if (error instanceof SilentSocketError) gate.blocked = true;
-          throw error;
-        });
     },
   };
   return {
@@ -387,8 +436,8 @@ export function createRunner() {
     gate: Gate,
     task: (handler: Handler, context: Context) => Promise<T>,
   ) {
-    // A county owns one cookie jar and browser profile. Serialize version changes
-    // with requests so a replacement cannot launch while the old profile is locked.
+    // A county owns one cookie jar and active browser session. Serialize version
+    // changes with requests so a replacement cannot launch while the old profile is locked.
     const slot: Slot = sessions.get(source.county) ?? {
       tail: Promise.resolve(),
     };
