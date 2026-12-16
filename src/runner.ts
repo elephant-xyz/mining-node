@@ -345,7 +345,7 @@ type Handler = {
   ): Promise<Listing>;
 };
 
-async function loadHandler(source: Source): Promise<Handler> {
+export async function loadHandler(source: Source): Promise<Handler> {
   const bytes = await readFile(source.packagePath);
   if (createHash("sha256").update(bytes).digest("hex") !== source.sha256)
     throw new Error("Package SHA256 mismatch");
