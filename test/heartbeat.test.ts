@@ -13,6 +13,7 @@ const county = {
   generation: 1,
   state: "TX",
   fips: "48113",
+  dataGroup: "Mortgage",
   site: "dallas",
   hosts: ["dallas.tx.publicsearch.us"],
   docTypes: ["MTG"],
@@ -426,4 +427,16 @@ test("a failed publish, or one blocked for over a day, reports BLOCKED", () => {
     built,
   );
   assert.equal(done?.status, "COMPLETED");
+});
+
+test("the heartbeat reports the county's own data group, not a fixed one", () => {
+  const permits = {
+    ...county,
+    dataGroup: "Permit",
+  } as Config["counties"][string];
+  assert.equal(
+    heartbeatFor("203.0.113.7", permits, "running", {}, counts, now)
+      ?.data_group,
+    "permit",
+  );
 });

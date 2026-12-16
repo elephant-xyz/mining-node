@@ -425,11 +425,15 @@ export async function lock(work: string) {
   throw Error("Cannot lock " + work);
 }
 
+// The key of a data group on an Atlas county page: Mortgage -> mortgage.
+export const groupKey = (dataGroup: string) => dataGroup.toLowerCase();
+
 // ---- The stage ---------------------------------------------------------------
 
 export type Options = {
   state: string;
   county: string;
+  dataGroup: string; // from the county input, e.g. Mortgage
   fips: string;
   work: string; // data/publish/<county>
   store: Store;
@@ -569,7 +573,7 @@ export async function buildLoans(o: Options, limit = Infinity) {
               "--transform-zip",
               o.mortgage.transformZip,
               "--data-group",
-              "Mortgage",
+              o.dataGroup,
               "--embed-captures",
               "--output-zip",
               zip,
@@ -707,7 +711,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   await mkdir(out, { recursive: true });
   if (!keys.length) return { summary, keys, car: null };
 
-  const car = join(out, `${o.county}-mortgage.car`);
+  const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
   const run = async (step: string, args: string[]) => {
     const r = await o.cli(args);
     if (!r.ok)
@@ -750,8 +754,9 @@ export async function assemble(o: Options, page: CountyPage | null) {
     o.fips,
   ]);
   const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
-  const group = updated.groups?.mortgage;
-  if (!group?.cid) throw Error("export-tables wrote no mortgage group");
+  const group = updated.groups?.[groupKey(o.dataGroup)];
+  if (!group?.cid)
+    throw Error(`export-tables wrote no ${groupKey(o.dataGroup)} group`);
   await writeJson(join(out, "summary.json"), summary);
   return {
     summary,
@@ -777,7 +782,13 @@ export function delta(keys: string[], last?: Last) {
 }
 
 export function pullRequest(
-  o: { state: string; county: string; fips: string; dryRun: boolean },
+  o: {
+    state: string;
+    county: string;
+    fips: string;
+    dataGroup: string;
+    dryRun: boolean;
+  },
   a: Assembled & { group: GroupEntry },
   pkg: { version: string; sha256: string },
   last?: Last,
@@ -795,13 +806,14 @@ export function pullRequest(
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5)
     .map(([r, n]) => `- ${n} × ${r}`);
-  const title = `${o.state}/${o.county}: mortgage group, ${s.loans} loans`;
+  const key = groupKey(o.dataGroup);
+  const title = `${o.state}/${o.county}: ${key} group, ${s.loans} loans`;
   const body = [
-    `Mortgage group for ${o.county}, ${o.state} (FIPS ${o.fips}), published by the mining node.`,
+    `${o.dataGroup} group for ${o.county}, ${o.state} (FIPS ${o.fips}), published by the mining node.`,
     "",
     "| | |",
     "| --- | --- |",
-    `| groups.mortgage cid | \`${a.group.cid}\` |`,
+    `| groups.${key} cid | \`${a.group.cid}\` |`,
     `| tables | \`${a.group.tables}\` |`,
     `| schema | \`${a.group.schema}\` |`,
     `| loans | ${s.loans} (${s.seeded} with a parcel, ${s.seedless} Seedless) |`,
@@ -809,12 +821,12 @@ export function pullRequest(
     `| previous cid | ${last ? "`" + last.cid + "`" : "none"} |`,
     ...(replaces
       ? [
-          `| replaces | \`${replaces}\`, a mortgage group this node did not publish |`,
+          `| replaces | \`${replaces}\`, a ${key} group this node did not publish |`,
         ]
       : []),
     `| archived documents | ${s.documents} (+${s.held} held without a PDF) |`,
     `| not published | ${s.failed} |`,
-    `| mortgage package | ${pkg.version} (\`${pkg.sha256.slice(0, 12)}\`) |`,
+    `| ${key} package | ${pkg.version} (\`${pkg.sha256.slice(0, 12)}\`) |`,
     "",
     "Accuracy summary: loan field completion (share of loans with a value; not checked against ground truth).",
     "",
@@ -854,7 +866,7 @@ export async function finish(
 ): Promise<Finished> {
   const path = `counties/${o.state}/${o.county}.json`;
   const page = await o.atlas.page(o.repo, path);
-  const published = page?.groups?.mortgage?.cid;
+  const published = page?.groups?.[groupKey(o.dataGroup)]?.cid;
   // Ours if this node proposed it, even when a later proposal is still open.
   const foreign =
     published && published !== o.last?.cid && !o.last?.cids?.includes(published)
@@ -863,7 +875,7 @@ export async function finish(
   // A dry run only reports it: nothing is replaced without a publish.
   if (foreign && !o.allowReplace && !o.dryRun)
     throw new Blocked(
-      `${o.state}/${o.county} already publishes a mortgage group (${published}) this node did not publish; set publish.allowReplace after deciding how its loans carry over`,
+      `${o.state}/${o.county} already publishes a ${groupKey(o.dataGroup)} group (${published}) this node did not publish; set publish.allowReplace after deciding how its loans carry over`,
     );
   const a = await assemble(o, page);
   if (!a.car || !a.group)
@@ -903,7 +915,7 @@ export async function finish(
   }
   const url = await o.atlas.propose({
     repo: o.repo,
-    branch: `mining-node/mortgage-${o.state.toLowerCase()}-${o.county}`,
+    branch: `mining-node/${groupKey(o.dataGroup)}-${o.state.toLowerCase()}-${o.county}`,
     path,
     content: JSON.stringify(a.page, null, 2) + "\n",
     title: pr.title,

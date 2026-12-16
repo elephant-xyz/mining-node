@@ -13,10 +13,12 @@ import {
   collectDocuments,
   elephantCli,
   finish,
+  groupKey,
   githubAtlas,
   loadMortgagePackage,
   lock,
   plan,
+  pullRequest,
   type CountyPage,
   type Options,
 } from "../src/mortgage-publish.ts";
@@ -37,6 +39,7 @@ async function setup(fail: string[] = []) {
   const o: Options = {
     state: "FL",
     county: "duval",
+    dataGroup: "Mortgage",
     fips: "12031",
     work,
     store,
@@ -558,6 +561,7 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
     county: "duval",
     state: "FL",
     owner: "studio",
+    dataGroup: "Mortgage",
     packagePath: "/nonexistent/duval.zip",
     sha256: "a".repeat(64),
     publish: {
@@ -643,6 +647,7 @@ test("a finished backfill is covered by a publish, not by an empty build", async
       county: "duval",
       state: "FL",
       owner: "studio",
+      dataGroup: "Mortgage",
       publish: {
         enabled: true,
         onBackfillEnd: true,
@@ -730,6 +735,7 @@ test(
     const result = await publishAll({
       state: "FL",
       county: "duval",
+      dataGroup: "Mortgage",
       fips: "12031",
       work: join(root, "duval"),
       store,
@@ -754,3 +760,36 @@ test(
     assert.ok(Object.keys(result.summary.completion).length > 0);
   },
 );
+
+test("the Atlas group key, PR text and branch follow the county's data group", () => {
+  assert.equal(groupKey("Mortgage"), "mortgage");
+  assert.equal(groupKey("Permit"), "permit");
+  const pr = pullRequest(
+    {
+      state: "FL",
+      county: "duval",
+      fips: "12031",
+      dataGroup: "Permit",
+      dryRun: true,
+    },
+    {
+      summary: {
+        loans: 1,
+        seeded: 0,
+        seedless: 1,
+        documents: 1,
+        held: 0,
+        failed: 0,
+        completion: {},
+        failures: {},
+      },
+      keys: ["a"],
+      group: { cid: "bafy", tables: "t", schema: "s" },
+    } as unknown as Parameters<typeof pullRequest>[1],
+    { version: "1.0.0", sha256: "b".repeat(64) },
+  );
+  assert.match(pr.title, /^FL\/duval: permit group/);
+  assert.match(pr.body, /^Permit group for duval/);
+  assert.match(pr.body, /\| groups\.permit cid \| `bafy` \|/);
+  assert.doesNotMatch(pr.title + pr.body, /mortgage/i);
+});

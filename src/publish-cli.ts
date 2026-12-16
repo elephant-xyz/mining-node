@@ -6,6 +6,7 @@ import { readConfig } from "./config.ts";
 import {
   buildLoans,
   finish,
+  groupKey,
   lock,
   plan,
   readLast,
@@ -72,7 +73,7 @@ export async function dryRunCounty(
     log(
       `${county}: ${result.outcome}` +
         (result.cid
-          ? `, groups.mortgage ${result.cid}, ${result.loans} loans`
+          ? `, groups.${groupKey(o.dataGroup)} ${result.cid}, ${result.loans} loans`
           : "") +
         `; see ${join(work, "out")}`,
     );

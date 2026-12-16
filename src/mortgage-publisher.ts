@@ -19,6 +19,7 @@ import {
   finish,
   githubAtlas,
   loadMortgagePackage,
+  groupKey,
   lock,
   plan,
   publicPage,
@@ -92,10 +93,12 @@ export async function setup(
   const work = join(root, c.county);
   const source =
     c.publish.package ??
-    (updates ? await resolvePackage(updates, "mortgage") : undefined);
+    (updates
+      ? await resolvePackage(updates, groupKey(c.dataGroup))
+      : undefined);
   if (!source)
     throw new Blocked(
-      "No mortgage package: set publish.package or install a county-scripts release with mortgage.zip",
+      `No ${groupKey(c.dataGroup)} package: set publish.package or install a county-scripts release with ${groupKey(c.dataGroup)}.zip`,
     );
   const mortgage = await loadMortgagePackage(source, work);
   // The county's parcel rule, from its own signed handler, when it has one.
@@ -112,6 +115,7 @@ export async function setup(
     state: c.state,
     county: c.county,
     fips,
+    dataGroup: c.dataGroup,
     work,
     store,
     mortgage,
