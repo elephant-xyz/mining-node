@@ -387,6 +387,7 @@ async function setup(t: TestContext) {
   return {
     root,
     logs,
+    store: join(root, "store"),
     archive: createArchive(
       { provider: "filesystem", root: join(root, "store") },
       join(root, "inv"),
@@ -395,20 +396,25 @@ async function setup(t: TestContext) {
   };
 }
 
-test("a committed page set gets document.pdf and a receipt that records it", async (t) => {
+test("a committed page set gets document.pdf and a create-only merge record, never a rewritten receipt", async (t) => {
   const { archive, logs } = await setup(t);
   await archive.save(row, parts, url, 1, 3);
   const receipt = JSON.parse(
     (await archive.get(base + "index.json"))!.toString(),
   );
   const pdf = (await archive.get(base + "document.pdf"))!;
-  assert.deepEqual(receipt.merged, {
-    key: base + "document.pdf",
-    bytes: pdf.length,
-    sha256: digest(pdf),
-    contentType: "application/pdf",
-    pages: 3,
-  });
+  assert.deepEqual(
+    JSON.parse((await archive.get(base + "merged.json"))!.toString()),
+    {
+      key: base + "document.pdf",
+      bytes: pdf.length,
+      sha256: digest(pdf),
+      contentType: "application/pdf",
+      pages: 3,
+      receiptSha256: receipt.sha256,
+    },
+  );
+  assert.equal(receipt.merged, undefined);
   assert.deepEqual(pdfImages(pdf), [5, 3, 9]);
   // Page receipts stay as they were; the merge is an addition.
   assert.equal(receipt.contentType, "image/png");
@@ -428,24 +434,22 @@ test("a committed page set gets document.pdf and a receipt that records it", asy
   await assert.rejects(archive.audit(row), /merged/);
 });
 
-test("a crash between the PDF and receipt writes is repaired on rerun", async (t) => {
-  const { archive } = await setup(t);
+test("a crash between the PDF and merge record writes is repaired on rerun", async (t) => {
+  const { archive, store } = await setup(t);
   await archive.save(row, parts, url, 1, 3);
-  const receipt = JSON.parse(
-    (await archive.get(base + "index.json"))!.toString(),
-  );
   const pdf = (await archive.get(base + "document.pdf"))!;
-  delete receipt.merged;
-  await archive.put(
-    base + "index.json",
-    Buffer.from(JSON.stringify(receipt)),
-    true,
-  );
-  // A stale PDF left by an older build is replaced, since nothing refers to it.
-  await archive.put(base + "document.pdf", Buffer.from("stale"), true);
+  await rm(join(store, base, "merged.json"));
   assert.equal(await archive.merge(row), "merged");
   assert.deepEqual(await archive.get(base + "document.pdf"), pdf);
   assert.equal(await archive.audit(row), true);
+  // A different PDF already at the key is never overwritten.
+  await rm(join(store, base, "merged.json"));
+  await archive.put(base + "document.pdf", Buffer.from("other"), true);
+  await assert.rejects(archive.merge(row), /conflict/i);
+  assert.deepEqual(
+    await archive.get(base + "document.pdf"),
+    Buffer.from("other"),
+  );
 });
 
 test("counties that save document.pdf are left unchanged", async (t) => {
@@ -519,13 +523,7 @@ test("the merge command merges older page sets once and skips them on rerun", as
   await old.save(second, parts.slice(0, 2), url, 1, 2);
   for (const r of [row, second]) {
     const key = `documents/TX/dallas/2024/${r.instrumentNumber}/`;
-    const receipt = JSON.parse((await old.get(key + "index.json"))!.toString());
-    delete receipt.merged;
-    await old.put(
-      key + "index.json",
-      Buffer.from(JSON.stringify(receipt, null, 2)),
-      true,
-    );
+    await rm(join(store, key, "merged.json"));
     await rm(join(store, key, "document.pdf"));
   }
   const lines: string[] = [];
