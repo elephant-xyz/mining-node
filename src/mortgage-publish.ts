@@ -450,7 +450,6 @@ export async function plan(o: Options) {
     loans: {},
   });
   progress.plan = { keys, inputs };
-  await mkdir(o.work, { recursive: true });
   await writeJson(join(o.work, "state.json"), progress);
   await writeJson(join(o.work, "docs.json"), docs);
   await writeJson(join(o.work, "held.json"), held);
@@ -766,7 +765,6 @@ export async function assemble(o: Options, page: CountyPage | null) {
     keys,
     car,
     tables: join(out, "tables"),
-    atlasPage,
     page: updated,
     group,
   };

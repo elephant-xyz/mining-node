@@ -273,14 +273,9 @@ export function mortgagePublisher(deps: {
   function succeed(s: PublisherStatus, stage: Stage, backfill?: string) {
     s.stage = stage;
     delete s.failingSince;
-    // Only a published build uses up the finished backfill; a dry run or an
-    // empty build leaves it due for the first real publish.
-    if (
-      s.reason === "backfill" &&
-      backfill &&
-      stage !== "empty" &&
-      s.last?.cid === s.lastBuild?.cid
-    )
+    // Any published build covers a finished backfill; a dry run or an empty
+    // build leaves it due for the first real publish.
+    if (backfill && stage !== "empty" && s.last?.cid === s.lastBuild?.cid)
       s.backfillPublished = backfill;
     return s;
   }
