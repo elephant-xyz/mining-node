@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ensureElephantCli } from "./elephant-cli.ts";
 import { createArchive } from "./archive.ts";
 import { readConfig } from "./config.ts";
 import {
@@ -12,7 +13,7 @@ import {
 import { setup, type PublishCounty } from "./mortgage-publisher.ts";
 
 // Runs one county's mortgage publish stage as a dry run: every loan is
-// packaged and validated, the county CAR is hashed, validated and exported,
+// transformed and validated, the county CAR is hashed, validated and exported,
 // and the Atlas page and pull request text are written under
 // data/publish/<county>/out. Nothing is uploaded and no pull request opens.
 //
@@ -39,7 +40,15 @@ export async function dryRunCounty(
   } as PublishCounty;
   const archive = createArchive(config.storage);
   const root = join("data", "publish");
-  const { o, clients, work } = await setup(c, archive, root, config.updates);
+  const pin = await ensureElephantCli(root);
+  log(`Using elephant-cli ${pin.version}`);
+  const { o, clients, work } = await setup(
+    c,
+    archive,
+    root,
+    pin,
+    config.updates,
+  );
   o.log = log;
   const release = await lock(work);
   try {

@@ -394,8 +394,8 @@ type Handler = {
   ): Promise<Listing>;
 };
 
-// The handler.js of a package ZIP checked against its pinned sha256.
-export async function verifiedHandler(source: {
+// Check the package ZIP against its pinned sha256 before using either form.
+export async function verifiedPackage(source: {
   packagePath: string;
   sha256: string;
 }) {
@@ -405,14 +405,14 @@ export async function verifiedHandler(source: {
   const entries = new AdmZip(bytes).getEntries();
   if (entries.length !== 1 || entries[0].entryName !== "handler.js")
     throw new Error("Package must contain only handler.js");
-  return entries[0].getData();
+  return { bytes, code: entries[0].getData() };
 }
 
 export async function loadHandler(source: Source): Promise<Handler> {
   // A pinned package is trusted Node code. Import the same bytes we verified.
   return import(
     "data:text/javascript;base64," +
-      (await verifiedHandler(source)).toString("base64")
+      (await verifiedPackage(source)).code.toString("base64")
   );
 }
 

@@ -6,6 +6,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import AdmZip from "adm-zip";
 import {
   Blocked,
   buildLoans,
@@ -24,7 +25,7 @@ import {
   type PublishCounty,
   type PublisherStatus,
 } from "../src/mortgage-publisher.ts";
-import { fakeArchive, fakeCli, fakePackage } from "./fake-publish.ts";
+import { fakeArchive, fakeCli, fakePackage, pdf } from "./fake-publish.ts";
 
 async function setup(fail: string[] = []) {
   const root = await mkdtemp(join(tmpdir(), "publish-"));
@@ -44,6 +45,11 @@ async function setup(fail: string[] = []) {
   };
   return { root, store, source, o, calls };
 }
+const testCli = async () => ({
+  version: "2.3.0",
+  binary: "/fake/elephant-cli",
+  sha256: "a".repeat(64),
+});
 const noPage = { page: async () => null };
 // Every step in one go, as the node runs them as separate durable steps.
 async function publishAll(o: Parameters<typeof finish>[0]) {
@@ -75,7 +81,7 @@ test("documents with a PDF are collected; a page set without its merged PDF is h
   await assert.rejects(collectDocuments(flaky, "FL", "duval"), /SlowDown/);
 });
 
-test("a dry run packages each loan, then hashes, validates and exports one county CAR", async (t) => {
+test("a dry run transforms and validates each loan, then hashes, validates and exports one county CAR", async (t) => {
   const { root, o, calls } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
   const result = await publishAll({
@@ -87,10 +93,22 @@ test("a dry run packages each loan, then hashes, validates and exports one count
   assert.equal(result.outcome, "dry-run");
   assert.deepEqual(
     calls.map((c) => c.args[0]),
-    ["package", "package", "package", "hash", "validate", "export-tables"],
+    [
+      "transform",
+      "validate",
+      "transform",
+      "validate",
+      "transform",
+      "validate",
+      "hash",
+      "validate",
+      "export-tables",
+    ],
   );
   // Only the document whose clerk index has a parcel and address gets a Seed.
-  const [first, second] = calls;
+  const [first, , second] = calls;
+  assert.equal(first.input!["captures/document.pdf"], pdf(1).toString());
+  assert.equal(first.timeoutMs, 300000);
   assert.equal(first.input!["parcel.json"], undefined);
   assert.deepEqual(JSON.parse(second.input!["parcel.json"]), {
     parcel_identifier: "1734090110R",
@@ -116,16 +134,49 @@ test("a dry run packages each loan, then hashes, validates and exports one count
     { name: "document", path: "captures/document.pdf" },
     { name: "receipt", path: "captures/receipt.json" },
   ]);
-  const pkgArgs = first.args;
-  for (const flag of ["--data-group", "--embed-captures", "--handler"])
-    assert.ok(pkgArgs.includes(flag), flag);
-  assert.equal(pkgArgs[pkgArgs.indexOf("--data-group") + 1], "Mortgage");
+  const transformArgs = first.args;
+  for (const flag of [
+    "--data-group",
+    "--embed-captures",
+    "--transform-zip",
+    "--input-zip",
+    "--output-zip",
+  ])
+    assert.ok(transformArgs.includes(flag), flag);
+  assert.equal(
+    transformArgs[transformArgs.indexOf("--data-group") + 1],
+    "Mortgage",
+  );
+  assert.equal(
+    transformArgs[transformArgs.indexOf("--transform-zip") + 1],
+    o.mortgage.transformZip,
+  );
+  assert.equal(
+    createHash("sha256")
+      .update(await readFile(o.mortgage.transformZip))
+      .digest("hex"),
+    o.mortgage.sha256,
+  );
   // Every loan goes into one county CAR.
   assert.deepEqual(await readdir(join(o.work, "county")), [
-    "2020-2020000001",
-    "2021-2021000002",
-    "2022-2022000003",
+    "2020-2020000001.zip",
+    "2021-2021000002.zip",
+    "2022-2022000003.zip",
   ]);
+  const seedless = new AdmZip(join(o.work, "county", "2020-2020000001.zip"));
+  assert.equal(seedless.getEntry("data/seed.json"), null);
+  const seeded = new AdmZip(join(o.work, "county", "2021-2021000002.zip"));
+  assert.deepEqual(JSON.parse(seeded.readAsText("data/seed.json")), {
+    label: "Seed",
+    relationships: { address_has_parcel: { "/": "./address_has_parcel.json" } },
+  });
+  assert.deepEqual(
+    JSON.parse(seeded.readAsText("data/address_has_parcel.json")),
+    {
+      from: { "/": "./address.json" },
+      to: { "/": "./parcel.json" },
+    },
+  );
   assert.ok("summary" in result && result.summary);
   assert.deepEqual(
     { ...result.summary, completion: undefined },
@@ -148,6 +199,58 @@ test("a dry run packages each loan, then hashes, validates and exports one count
   assert.match(pr, /Dry run/);
 });
 
+test("a loan that fails validation stays out of the county hash and is not retried", async (t) => {
+  const { root, o, calls } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const result = await publishAll({
+    ...o,
+    cli: async (args) => {
+      if (args[0] === "validate" && args[1].includes("2021-2021000002/"))
+        return { ok: false, report: { valid: false, error_count: 1 } };
+      return o.cli(args);
+    },
+    repo: "elephant-xyz/atlas",
+    dryRun: true,
+    atlas: noPage,
+  });
+  assert.equal(result.summary.failed, 1);
+  assert.deepEqual(result.keys, ["2020-2020000001", "2022-2022000003"]);
+  assert.deepEqual(
+    await readdir(join(o.work, "county")),
+    result.keys.map((key) => key + ".zip"),
+  );
+  const before = calls.length;
+  assert.deepEqual(await buildLoans(o), {
+    built: 0,
+    pending: 0,
+    ok: 2,
+    failed: 1,
+  });
+  assert.equal(calls.length, before);
+});
+
+test("a new CLI rebuilds unchanged documents and an older run cannot mix releases", async (t) => {
+  const { root, o } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = { ...o, cliSha256: "a".repeat(64) };
+  const next = { ...o, cliSha256: "b".repeat(64) };
+  const previous = await plan(first);
+  assert.equal((await buildLoans(first)).built, 3);
+  assert.equal((await buildLoans(first)).built, 0);
+  assert.notEqual((await plan(next)).docSetHash, previous.docSetHash);
+  await assert.rejects(buildLoans(first), /changed the elephant-cli version/);
+  assert.equal((await buildLoans(next)).built, 3);
+  await assert.rejects(
+    finish({
+      ...first,
+      repo: "elephant-xyz/atlas",
+      dryRun: true,
+      atlas: noPage,
+    }),
+    /changed the elephant-cli version/,
+  );
+});
+
 test("a restart resumes: built loans are kept, failed loans wait for a new input", async (t) => {
   const { root, o, calls, store } = await setup(["2021000002"]);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -157,7 +260,7 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
     buildLoans({
       ...o,
       cli: async () => {
-        throw Error("elephant-cli package could not run: ENOENT");
+        throw Error("elephant-cli transform could not run: ENOENT");
       },
     }),
     /could not run/,
@@ -174,7 +277,7 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
     ok: 2,
     failed: 1,
   });
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   await plan(o);
   assert.deepEqual(await buildLoans(o), {
     built: 0,
@@ -182,7 +285,7 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
     ok: 2,
     failed: 1,
   });
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   // A new PDF for the failed loan changes its input: it is built again.
   const base = "documents/FL/duval/2021/2021000002/";
   const bytes = Buffer.from("%PDF-1.4\n% fixed\n%%EOF\n");
@@ -192,7 +295,7 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
   store.put(base + "index.json", manifest);
   await plan(o);
   assert.equal((await buildLoans(o)).built, 1);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
   const result = await finish({
     ...o,
     repo: "elephant-xyz/atlas",
@@ -201,7 +304,7 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
   });
   assert.equal(result.summary.failed, 1);
   assert.deepEqual(result.summary.failures, {
-    'package failed: {"ok":false,"error":"ocr failed"}': 1,
+    'transform failed: {"ok":false,"error":"ocr failed"}': 1,
   });
 });
 
@@ -435,11 +538,19 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   t.after(() => rm(root, { recursive: true, force: true }));
   const { cli, calls } = fakeCli();
   const done: string[] = [];
+  let lookups = 0;
   const publisher = mortgagePublisher({
     store,
     root,
     load: async () => ({ counties: { duval: c } }) as never,
-    clients: () => ({ cli, atlas: noPage }),
+    resolveCli: async () => {
+      lookups++;
+      return testCli();
+    },
+    clients: (_county, pin) => {
+      assert.equal(pin.version, "2.3.0");
+      return { cli, atlas: noPage };
+    },
     done: (_ctx, county) => done.push(county),
   });
   const handlers = handlersOf(publisher);
@@ -465,11 +576,14 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   const status = () => ctx.state.get("status") as PublisherStatus;
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "idle");
+  assert.equal(lookups, 0);
   assert.equal(calls.length, 0);
   ctx.tick(3600000); // 05:00 passes
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "dry-run");
   assert.equal(status().reason, "schedule");
+  assert.equal(status().cliVersion, "2.3.0");
+  assert.equal(lookups, 1);
   assert.deepEqual(status().counts, {
     documents: 3,
     built: 3,
@@ -485,6 +599,7 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   ctx.tick(86400000);
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "unchanged");
+  assert.equal(lookups, 2);
   assert.equal(calls.length, before);
   // A dry run on a finished backfill leaves it due for the first real
   // publish, retried a day later rather than every minute.
@@ -543,6 +658,7 @@ test("a finished backfill is covered by a publish, not by an empty build", async
       store,
       root,
       load: async () => ({ counties: { duval: c } }) as never,
+      resolveCli: testCli,
       clients: () => ({
         cli,
         atlas: { ...noPage, propose: async () => "https://pr/1" },
@@ -557,14 +673,14 @@ test("a finished backfill is covered by a publish, not by an empty build", async
   }
 });
 
-// The real chain on real Duval PDFs. Needs elephant-cli 2.1+ with `package`
-// (and Seedless packaging, elephant-cli#303), the built county-scripts
+// The real chain on real Duval PDFs. Needs elephant-cli 2.2+ with OCR and Seedless
+// Mortgage hashing, the built county-scripts
 // mortgage package and a directory of archived Duval documents:
 //   ELEPHANT_CLI=... MORTGAGE_PACKAGE=.../dist/mortgage.zip MORTGAGE_PDFS=.../duval npm test
 const binary = process.env.ELEPHANT_CLI ?? "elephant-cli";
-const hasPackage = (() => {
+const hasTransform = (() => {
   try {
-    execFileSync(binary, ["package", "--help"], { stdio: "ignore" });
+    execFileSync(binary, ["transform", "--help"], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -573,11 +689,11 @@ const hasPackage = (() => {
 const pdfs = process.env.MORTGAGE_PDFS;
 const mortgageZip = process.env.MORTGAGE_PACKAGE;
 test(
-  "real elephant-cli packages archived Duval PDFs into a valid county CAR",
+  "real elephant-cli transforms archived Duval PDFs into a valid county CAR",
   {
     skip:
-      !(hasPackage && pdfs && mortgageZip) &&
-      "needs elephant-cli package, MORTGAGE_PDFS and MORTGAGE_PACKAGE",
+      !(hasTransform && pdfs && mortgageZip) &&
+      "needs elephant-cli transform, MORTGAGE_PDFS and MORTGAGE_PACKAGE",
     timeout: 600000,
   },
   async (t) => {

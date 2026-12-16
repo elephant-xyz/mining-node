@@ -112,62 +112,45 @@ export async function handler() {}
   return { packagePath, sha256: sha(bytes) };
 }
 
-type Call = { args: string[]; input?: Record<string, string> };
-// The CLI: `package` fails for instruments in `fail`, otherwise writes a
-// hashed ZIP with one loan; the county CID depends on the loans hashed.
+type Call = {
+  args: string[];
+  input?: Record<string, string>;
+  timeoutMs?: number;
+};
+// The CLI: `transform` fails for instruments in `fail`, otherwise writes a
+// transformed ZIP with one loan; the county CID depends on the loans hashed.
 export function fakeCli(fail: string[] = []) {
   const calls: Call[] = [];
-  const cli: Cli = async (args) => {
-    const call: Call = { args };
+  const cli: Cli = async (args, timeoutMs) => {
+    const call: Call = { args, timeoutMs };
     calls.push(call);
     const opt = (name: string) => args[args.indexOf(name) + 1];
     switch (args[0]) {
-      case "package": {
-        const input = opt("--input-dir");
-        call.input = {};
-        for (const name of [
-          "parcel.json",
-          "address.json",
-          "captures.json",
-          "captures/receipt.json",
-        ])
-          try {
-            call.input[name] = await readFile(join(input, name), "utf8");
-          } catch {}
+      case "transform": {
+        const input = new AdmZip(opt("--input-zip"));
+        call.input = Object.fromEntries(
+          input.getEntries().map((e) => [e.entryName, e.getData().toString()]),
+        );
         const receipt = JSON.parse(call.input["captures/receipt.json"]);
         const instrument = receipt.loans[0].instrumentNumber;
         if (fail.includes(instrument))
           return { ok: false, report: { ok: false, error: "ocr failed" } };
-        const out = opt("--output-dir");
-        await mkdir(out, { recursive: true });
         const zip = new AdmZip();
+        for (const name of ["address.json", "parcel.json"])
+          if (call.input[name])
+            zip.addFile("data/" + name, Buffer.from(call.input[name]));
         zip.addFile(
-          `root-${instrument}/root-${instrument}.json`,
+          "data/loan_1.json",
           Buffer.from(
             JSON.stringify({
-              label: "Mortgage",
-              entities: {
-                loan1: {
-                  lender_name: "BANK",
-                  loan_amount: null,
-                  request_identifier: "x",
-                },
-                addr1: { unnormalized_address: "1 MAIN" },
-              },
-              relationships: {
-                loan_has_address: [{ from: "loan1", to: "addr1" }],
-              },
+              lender_name: "BANK",
+              loan_amount: null,
+              request_identifier: "x",
             }),
           ),
         );
-        zip.writeZip(join(out, "hashed.zip"));
-        const seeded = !!call.input["parcel.json"];
-        return {
-          ok: true,
-          report: seeded
-            ? { property_cid: "prop-" + instrument }
-            : { group_cid: "group-" + instrument },
-        };
+        zip.writeZip(opt("--output-zip"));
+        return { ok: true, report: { command: "transform", mode: "handler" } };
       }
       case "hash": {
         const loans = (await readdir(args[1])).sort();
