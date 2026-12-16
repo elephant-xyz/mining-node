@@ -1,10 +1,23 @@
 import { countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import type { Config } from "./config.ts";
+import type { PublisherStatus } from "./mortgage-publisher.ts";
 
 // Heartbeats run on their own timer, outside Restate, so the API key never
 // enters a journal and a failed heartbeat never affects mining.
 export type Status = "RUNNING" | "BLOCKED" | "STOPPED" | "COMPLETED";
+type CountStage = {
+  status: Status;
+  progress_type: "COUNT";
+  expected_count: number;
+  done_count: number;
+};
+type DateStage = {
+  status: Status;
+  progress_type: "DATE";
+  target_date: string;
+  done_date?: string;
+};
 export type Heartbeat = {
   ip_address: string;
   data_group: "mortgage";
@@ -12,21 +25,13 @@ export type Heartbeat = {
   county: string;
   status: Status;
   stages?: {
-    prepare:
-      | {
-          status: Status;
-          progress_type: "DATE";
-          target_date: string;
-          done_date?: string;
-        }
-      | {
-          status: Status;
-          progress_type: "COUNT";
-          expected_count: number;
-          done_count: number;
-        };
+    prepare?: DateStage | CountStage;
+    transform?: CountStage;
+    upload?: CountStage;
+    publish?: CountStage;
   };
 };
+const DAY = 86400000;
 type Merge = { pages: number; merged: number } | null;
 type County = Config["counties"][string];
 type Progress = {
@@ -55,6 +60,7 @@ export function heartbeatFor(
   counts: Counts,
   now: number,
   merge: Merge = null,
+  publish: PublisherStatus | null = null,
 ): Heartbeat | null {
   if (!c.fips) return null;
   const queued = counts
@@ -73,6 +79,16 @@ export function heartbeatFor(
   else if (backfillDone && !queued && !progress?.recent && !c.recent)
     status = "COMPLETED";
   else status = "RUNNING";
+  // A failed publish, or one waiting on a person for over a day, needs
+  // attention whatever mining is doing.
+  const publishing = c.enabled && c.publish?.enabled ? publish : null;
+  if (
+    publishing &&
+    (publishing.stage === "failed" ||
+      (publishing.stage === "blocked" &&
+        now - (publishing.failingSince ?? now) > DAY))
+  )
+    status = "BLOCKED";
   const beat: Heartbeat = {
     ip_address: ipAddress,
     data_group: "mortgage",
@@ -96,10 +112,7 @@ export function heartbeatFor(
       },
     };
   } else if (c.backfill) {
-    const prepare: Extract<
-      NonNullable<Heartbeat["stages"]>["prepare"],
-      { progress_type: "DATE" }
-    > = {
+    const prepare: DateStage = {
       status: backfillDone ? "COMPLETED" : status,
       progress_type: "DATE",
       target_date: midnight(c.backfill.through),
@@ -108,6 +121,39 @@ export function heartbeatFor(
     if (reached && reached <= c.backfill.startFrom)
       prepare.done_date = midnight(reached);
     beat.stages = { prepare };
+  }
+  const progressed = publishing?.counts;
+  if (publishing && progressed) {
+    const stuck =
+      publishing.stage === "failed" || publishing.stage === "blocked";
+    const running = ["transform", "assemble"].includes(publishing.stage);
+    const stage = (
+      expected: number,
+      done: number,
+      off = false,
+    ): CountStage => ({
+      status: stuck
+        ? "BLOCKED"
+        : off
+          ? "STOPPED"
+          : done >= expected && !running
+            ? "COMPLETED"
+            : "RUNNING",
+      progress_type: "COUNT",
+      expected_count: expected,
+      done_count: Math.min(done, expected),
+    });
+    const loans = progressed.loans ?? 0;
+    const current =
+      !!publishing.last && publishing.last.cid === publishing.lastBuild?.cid;
+    // A dry run builds and checks but never uploads or opens a PR.
+    const dry = !!c.publish?.dryRun;
+    beat.stages = {
+      ...beat.stages,
+      transform: stage(progressed.documents, progressed.built),
+      upload: stage(loans, progressed.uploaded ?? 0, dry),
+      publish: stage(loans, current ? publishing.last!.loans : 0, dry),
+    };
   }
   return beat;
 }
@@ -178,6 +224,12 @@ export function heartbeats(
           ])
         : [null, null];
       const merge = await merges.progress(name).catch(() => null);
+      const publish =
+        c.enabled && c.publish?.enabled
+          ? await read<PublisherStatus>(
+              "/MortgagePublisher/" + name + "/status",
+            ).catch(() => null)
+          : null;
       const body = heartbeatFor(
         ip,
         c,
@@ -186,6 +238,7 @@ export function heartbeats(
         counts,
         Date.now(),
         merge,
+        publish,
       );
       if (!body) continue;
       try {

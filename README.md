@@ -168,6 +168,41 @@ Pass `<year>/<instrument>` for one document, or only the county for every page s
 
 It prints each PDF it writes and a summary. Documents whose receipt already records a merge are skipped, so reruns only do new work. The PDF is a pure function of the pages, so a rerun after a crash writes identical bytes. `audit(row)` also checks the merged PDF against its receipt entry. Progress per county is kept in `data/merge/` in the install directory and reported in the heartbeat's `prepare` stage.
 
+## Publishing mortgages to Atlas
+
+A county can publish its archived mortgages to Atlas as a Mortgage group. Publishing is off unless the county has a `publish` block with `enabled: true`, and it is a dry run unless `dryRun: false`. Upgrade the node before adding `publish`, since older releases reject unknown keys.
+
+```yaml
+counties:
+  duval:
+    publish:
+      enabled: false
+      schedule: { weekday: sun, runAt: "03:00", timeZone: America/New_York } # or { cron: "0 3 * * 0", timeZone: ... }
+      onBackfillEnd: true # also publish once when the backfill pass finishes and drains
+      atlasRepo: elephant-xyz/atlas
+      dryRun: true
+      concurrency: 1 # loans packaged at once
+      elephantCli: /absolute/path/to/elephant-cli # optional; PATH otherwise
+      package:
+        { packagePath: /absolute/path/to/mortgage.zip, sha256: "<sha256>" } # optional
+```
+
+The stage uses the `mortgage` package from the signed county-scripts release (`dist/mortgage.zip`), or `publish.package` when it is set. It needs elephant-cli 2.1 or later with `package`, `ocr()` and Seedless Mortgage groups. For every archived document with a PDF, either the stored PDF or the merged one, the node prepares `captures/document.pdf`, `captures/receipt.json` and `captures.json`. When the package's `seed()` finds a parcel and address in the clerk index, it also prepares `parcel.json` and `address.json`. Otherwise the loan is published as a Seedless group. `elephant-cli package --data-group Mortgage --embed-captures` OCRs, builds and validates each loan. All loans are then hashed into one county CAR, which is validated and exported to tables and the Atlas page entry. When not a dry run, the CAR and tables are uploaded with `elephant-cli upload`. The node then opens or updates one ready-for-review pull request per county, on branch `mining-node/mortgage-<st>-<county>` of `atlasRepo`, with the `groups.mortgage` CIDs, loan count, change since the last publish and a field-completion summary. People review and merge it.
+
+- Upload credentials come from the node's environment: `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`, or `IPFS_API` and `IPFS_API_TOKEN`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
+- The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Enabling a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
+- Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A loan that fails stays out until its PDF, clerk index or the package changes. Nothing is rebuilt while the document set is unchanged, and nothing is uploaded while the CID equals the last publish.
+- If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
+- `POST /MortgagePublisher/<county>/status` shows the stage, counts, last publish and last error. `POST /MortgagePublisher/<county>/run` publishes now. Send `{"dryRun": true}` to build without uploading.
+
+To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled:
+
+```bash
+cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
+```
+
+It packages up to `--limit` loans (all without it), builds and validates the county CAR and tables and writes `data/publish/duval/out/`: the CAR, `tables/`, the proposed Atlas page under `atlas/`, `pr.md` and `summary.json`. Nothing is uploaded and no pull request opens. A rerun continues where it stopped. OCR takes about 1.5 seconds a page. In a development checkout, `npm run publish-dry-run -- duval` from the directory holding `config.yaml` does the same.
+
 ## Status heartbeats
 
 To report each county's mining status, add a `heartbeat` block. The node finds each county's five-digit FIPS code from its `state` and config name (`hillsborough` in `FL` is 12057), using the US county list in `src/fips.ts`. Set `fips` on a county only when its config name is not the county's name:
@@ -182,7 +217,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. The `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. The `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans packaged), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -196,6 +231,7 @@ Use [Restate UI](http://127.0.0.1:19070/) or POST to these loopback ingress path
 | `/DocumentLedger/duval/lookup`                                | Pass the JSON string request identifier as the body                                                                                |
 | `/DocumentLedger/duval/retry`                                 | After fixing a failure, POST the JSON string request identifier to requeue one document in review. Returns false for other states. |
 | `/SitePacer/duval-acclaim/status`                             | Leases, challenge, spacing and daily use                                                                                           |
+| `/MortgagePublisher/duval/status`                             | Publish stage, counts, last publish and last build, last error                                                                     |
 
 A search is one calendar day. Truncated days, malformed rows and count mismatches leave a durable gap. Known rows proceed while the search retries. Review persistent gaps with the county operator. A missing PDF retries daily. A transient failure backs off from one minute up to an hour, then enters review on the eighth attempt. Check unresolved records before declaring coverage complete. The ledger ignores repeat identifiers.
 For S3, the node lists object keys once per bucket, county, year and ownership generation. It saves instrument IDs under `data/inventory` in the service working directory. Either `document.pdf` or `index.json` is enough to skip a document. This uses the normalized storage path as identity. Skips make no per-document S3 or portal requests. A PDF without a receipt also counts as present, even if a receipt upload failed. They do not certify a receipt, checksum or complete page set. Filesystem archives retain their metadata checks.

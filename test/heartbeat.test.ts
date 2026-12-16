@@ -73,7 +73,7 @@ test("a finished backfill with an empty queue and no recent schedule reports COM
     now,
   );
   assert.equal(beat?.status, "COMPLETED");
-  assert.equal(beat?.stages?.prepare.status, "COMPLETED");
+  assert.equal(beat?.stages?.prepare?.status, "COMPLETED");
   assert.deepEqual(beat?.stages?.prepare, {
     status: "COMPLETED",
     progress_type: "DATE",
@@ -102,11 +102,11 @@ test("a county that saves page images reports merged PDFs as a prepare count", (
     },
   });
   assert.equal(
-    beat({ pages: 10, merged: 10 })?.stages?.prepare.status,
+    beat({ pages: 10, merged: 10 })?.stages?.prepare?.status,
     "COMPLETED",
   );
   assert.equal(
-    beat({ pages: 10, merged: 7 }, "challenge")?.stages?.prepare.status,
+    beat({ pages: 10, merged: 7 }, "challenge")?.stages?.prepare?.status,
     "BLOCKED",
   );
   // The county's own status still follows mining, not the merge.
@@ -122,7 +122,7 @@ test("a county that saves page images reports merged PDFs as a prepare count", (
     { pages: 10, merged: 9 },
   );
   assert.equal(finished?.status, "COMPLETED");
-  assert.equal(finished?.stages?.prepare.status, "RUNNING");
+  assert.equal(finished?.stages?.prepare?.status, "RUNNING");
 });
 
 test("a disabled county reports STOPPED and a county without FIPS sends nothing", () => {
@@ -303,4 +303,127 @@ test("countyFips looks a county up by state and config name", async () => {
     "48113",
   );
   assert.equal(countyFips("nowhere", { state: "TX" }), undefined);
+});
+
+const publishing = {
+  ...county,
+  publish: { enabled: true, dryRun: false },
+} as unknown as Config["counties"][string];
+const built = {
+  stage: "published" as const,
+  counts: { documents: 12, built: 10, failed: 2, loans: 10, uploaded: 10 },
+  lastBuild: { docSetHash: "h", cid: "bafy-new", loans: 10, at: now },
+  last: { at: now, cid: "bafy-new", loans: 10, docSetHash: "h" },
+};
+
+test("a publishing county reports transform, upload and publish counts", () => {
+  const beat = heartbeatFor(
+    "203.0.113.7",
+    publishing,
+    "running",
+    { cursor: "2026-06-30" },
+    counts,
+    now,
+    null,
+    built,
+  );
+  assert.equal(beat?.status, "RUNNING");
+  assert.deepEqual(beat?.stages?.transform, {
+    status: "RUNNING",
+    progress_type: "COUNT",
+    expected_count: 12,
+    done_count: 10,
+  });
+  for (const stage of ["upload", "publish"] as const)
+    assert.deepEqual(beat?.stages?.[stage], {
+      status: "COMPLETED",
+      progress_type: "COUNT",
+      expected_count: 10,
+      done_count: 10,
+    });
+  assert.equal(beat?.stages?.prepare?.progress_type, "DATE");
+  // A new build not yet published: publish shows none of its loans.
+  const pending = heartbeatFor(
+    "203.0.113.7",
+    publishing,
+    "running",
+    { cursor: "2026-06-30" },
+    counts,
+    now,
+    null,
+    {
+      ...built,
+      stage: "dry-run",
+      lastBuild: { ...built.lastBuild, cid: "bafy-next" },
+    },
+  );
+  assert.equal(pending?.stages?.publish?.done_count, 0);
+  assert.equal(pending?.stages?.publish?.status, "RUNNING");
+  // A dry run never uploads: those stages are STOPPED.
+  const dry = heartbeatFor(
+    "203.0.113.7",
+    { ...publishing, publish: { enabled: true, dryRun: true } } as never,
+    "running",
+    { cursor: "2026-06-30" },
+    counts,
+    now,
+    null,
+    { ...built, stage: "dry-run", last: undefined },
+  );
+  assert.equal(dry?.stages?.upload?.status, "STOPPED");
+  assert.equal(dry?.stages?.publish?.status, "STOPPED");
+  // No publish stages until publishing is enabled and has run.
+  assert.equal(
+    heartbeatFor("203.0.113.7", county, "running", {}, counts, now, null, built)
+      ?.stages?.transform,
+    undefined,
+  );
+  assert.equal(
+    heartbeatFor("203.0.113.7", publishing, "running", {}, counts, now, null, {
+      stage: "idle",
+    })?.stages?.transform,
+    undefined,
+  );
+});
+
+test("a failed publish, or one blocked for over a day, reports BLOCKED", () => {
+  const beat = (s: object) =>
+    heartbeatFor(
+      "203.0.113.7",
+      publishing,
+      "running",
+      { cursor: "2026-06-30" },
+      counts,
+      now,
+      null,
+      { ...built, ...s },
+    );
+  const failed = beat({
+    stage: "failed",
+    error: "hash failed",
+    failingSince: now,
+  });
+  assert.equal(failed?.status, "BLOCKED");
+  assert.equal(failed?.stages?.transform?.status, "BLOCKED");
+  // Waiting on a person (a token, a replace decision): BLOCKED after a day.
+  assert.equal(
+    beat({ stage: "blocked", failingSince: now - 3600000 })?.status,
+    "RUNNING",
+  );
+  assert.equal(
+    beat({ stage: "blocked", failingSince: now - 86400001 })?.status,
+    "BLOCKED",
+  );
+  // A finished, published county stays COMPLETED.
+  const done = heartbeatFor(
+    "203.0.113.7",
+    publishing,
+    "running",
+    { cursor: "2025-12-31" },
+    { ...counts, history: 0 },
+    now,
+    null,
+    built,
+  );
+  assert.equal(done?.status, "COMPLETED");
 });

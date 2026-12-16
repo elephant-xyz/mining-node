@@ -1,0 +1,139 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readConfig } from "../src/config.ts";
+import { services } from "../src/services.ts";
+
+type Handlers = Record<
+  string,
+  (ctx: unknown, input?: unknown) => Promise<unknown>
+>;
+const handlersOf = (definition: unknown) =>
+  (definition as { object: Handlers }).object;
+
+// The fleet's reconcile with a fake Restate context: sends are recorded and
+// calls to other objects answer from `replies`.
+function fakeFleet(key: string, replies: Record<string, unknown>) {
+  const state = new Map<string, unknown>();
+  const sent: { to: string; key: string; method: string; input: unknown }[] =
+    [];
+  let now = Date.parse("2026-12-16T04:00:00Z");
+  const client =
+    (record: boolean) => (definition: { name: string }, target: string) =>
+      new Proxy(
+        {},
+        {
+          get: (_t, method: string) => async (input: unknown) => {
+            if (record)
+              sent.push({ to: definition.name, key: target, method, input });
+            const reply = replies[definition.name + "/" + method];
+            return (typeof reply === "function" ? reply(input) : reply) ?? null;
+          },
+        },
+      );
+  return {
+    key,
+    state,
+    sent,
+    tick: (ms: number) => (now += ms),
+    get: async (k: string) => state.get(k) ?? null,
+    set: (k: string, v: unknown) => state.set(k, v),
+    clear: (k: string) => state.delete(k),
+    stateKeys: async () => [...state.keys()],
+    date: { now: async () => now },
+    run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    objectClient: client(false),
+    objectSendClient: client(true),
+  };
+}
+
+test("the reconcile loop nudges an idle publisher once a minute and passes a finished backfill", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "fleet-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const yaml = JSON.stringify({
+    nodeId: "studio",
+    storage: { provider: "filesystem", root },
+    counties: {
+      duval: {
+        owner: "studio",
+        state: "FL",
+        site: "acclaim",
+        hosts: ["or.duvalclerk.com"],
+        docTypes: ["MTG"],
+        packagePath: "/tmp/duval.zip",
+        sha256: "a".repeat(64),
+        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+        publish: { enabled: true, onBackfillEnd: true },
+      },
+      // Publishing off: never nudged.
+      cobb: {
+        owner: "studio",
+        state: "GA",
+        site: "cobb",
+        hosts: ["cobb.example"],
+        docTypes: ["MTG"],
+        packagePath: "/tmp/cobb.zip",
+        sha256: "b".repeat(64),
+        publish: { enabled: false },
+      },
+    },
+  });
+  const cfg = readConfig(yaml);
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = runtime.definitions.find(
+    (d) => (d as { name: string }).name === "HarvestFleet",
+  );
+  const handlers = handlersOf(fleet);
+  // Each backfill pass keeps its own cursor in the county.
+  const cursors: Record<string, string> = { initial: "2024-12-31" };
+  const ctx = fakeFleet("studio", {
+    "HarvestCounty/cursor": (pass: string) => cursors[pass],
+    "DocumentLedger/status": {
+      delayed: 0,
+      recent: 0,
+      history: 0,
+      recovery: 0,
+    },
+  });
+  const nudges = () =>
+    ctx.sent.filter(
+      (s) => s.to === "MortgagePublisher" && s.method === "nudge",
+    );
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 1);
+  const [first] = nudges();
+  assert.equal(first.key, "duval");
+  assert.deepEqual((first.input as { backfill?: string }).backfill, "initial");
+  // Busy until the publisher reports back.
+  ctx.tick(120000);
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 1);
+  await handlers.publishDone(ctx, { name: "duval" });
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 2);
+  // Not again within the minute.
+  ctx.tick(30000);
+  await handlers.publishDone(ctx, { name: "duval" });
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 2);
+  // Only the configured pass's own cursor counts: one not started yet is not
+  // finished, whatever another pass reached.
+  cursors.older = cursors.initial;
+  delete cursors.initial;
+  ctx.tick(60000);
+  await handlers.publishDone(ctx, { name: "duval" });
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 3);
+  assert.equal(
+    (nudges()[2].input as { backfill?: string }).backfill,
+    undefined,
+  );
+  assert.ok(
+    runtime.definitions.some(
+      (d) => (d as { name: string }).name === "MortgagePublisher",
+    ),
+  );
+});
