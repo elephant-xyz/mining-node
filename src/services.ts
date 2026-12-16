@@ -10,6 +10,11 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
+import {
+  mortgagePublisher,
+  type Clients,
+  type PublishCounty,
+} from "./mortgage-publisher.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -29,6 +34,7 @@ export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
+  publishClients?: (c: PublishCounty, work: string) => Clients,
 ) {
   const archive = createArchive(initial.storage);
   const pageRoot =
@@ -368,9 +374,55 @@ export function services(
       ),
     },
   });
+  const publisher = mortgagePublisher({
+    store: archive,
+    root: join("data", "publish"),
+    load,
+    clients: publishClients,
+    done: (ctx, name) =>
+      ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
+  });
+  // Nudge each county's publisher at most once a minute while it is idle.
+  // It decides whether its schedule or a finished backfill makes it due.
+  async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
+    const now = await ctx.date.now();
+    for (const [name, c] of Object.entries(cfg.counties)) {
+      if (!c.publish?.enabled || c.owner !== cfg.nodeId) continue;
+      const busy = await ctx.get<number>("publishing:" + name);
+      // A run can take hours; a lost completion frees the county after a day.
+      if (busy && now - busy < 86400000) continue;
+      if (now - ((await ctx.get<number>("publishNudge:" + name)) ?? 0) < 60000)
+        continue;
+      let backfill: string | undefined;
+      if (c.publish.onBackfillEnd && c.backfill) {
+        const progress = await ctx.objectClient(county, name).status();
+        const counts = await ctx.objectClient(ledger, name).status();
+        const queued = counts
+          ? counts.recent + counts.history + counts.recovery + counts.delayed
+          : 0;
+        if (progress?.cursor && progress.cursor < c.backfill.through && !queued)
+          backfill = c.backfill.pass;
+      }
+      ctx.set("publishNudge:" + name, now);
+      ctx.set("publishing:" + name, now);
+      ctx.objectSendClient(publisher, name).nudge({
+        c: { ...c, county: name } as PublishCounty,
+        backfill,
+      });
+    }
+  }
   const fleet = r.object({
     name: "HarvestFleet",
     handlers: {
+      publishDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { name }: { name: string },
+        ): Promise<void> => {
+          ctx.clear("publishing:" + name);
+        },
+      ),
       done: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -428,6 +480,7 @@ export function services(
         }
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
+        await nudgePublishers(ctx, cfg);
         for (const [name, c] of Object.entries(cfg.counties)) {
           if (!c.enabled) {
             counties[name] = "disabled";
@@ -503,6 +556,7 @@ export function services(
       nodeUpdater,
       pacer,
       providerPacer,
+      publisher,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
