@@ -75,7 +75,7 @@ export async function resolvePackage(
   return { packagePath: join(cfg.directory, sha256 + ".zip"), sha256 };
 }
 
-async function stage(path: string, bytes: Buffer) {
+export async function stage(path: string, bytes: Buffer) {
   const tmp = path + "." + randomUUID();
   try {
     await writeFile(tmp, bytes, { flag: "wx", mode: 0o600 });
@@ -95,8 +95,8 @@ async function read(response: Response, limit: number) {
   }
   return Buffer.concat(chunks);
 }
-export async function latestRelease(cfg: Updates) {
-  const api = "https://api.github.com/repos/" + cfg.repository + "/releases";
+export async function githubRelease(repository: string) {
+  const api = "https://api.github.com/repos/" + repository + "/releases";
   const signal = AbortSignal.timeout(60_000);
   const headers = new Headers({ Accept: "application/vnd.github+json" });
   const token = process.env.GITHUB_TOKEN;
@@ -108,10 +108,19 @@ export async function latestRelease(cfg: Updates) {
   });
   const release = z
     .object({
-      assets: z.array(z.object({ name: z.string(), id: z.int().positive() })),
+      tag_name: z.string().optional(),
+      prerelease: z.boolean().optional(),
+      draft: z.boolean().optional(),
+      assets: z.array(
+        z.object({
+          name: z.string(),
+          id: z.int().positive(),
+          digest: z.string().nullish(),
+        }),
+      ),
     })
     .parse(JSON.parse((await read(latest, 4 * MiB)).toString()));
-  return async function asset(name: string, limit: number) {
+  async function asset(name: string, limit: number) {
     const entry = release.assets.find((a) => a.name === name);
     if (!entry) throw Error("Missing asset");
     const downloadHeaders = new Headers(headers);
@@ -136,7 +145,11 @@ export async function latestRelease(cfg: Updates) {
       response = await fetch(target, { redirect: "error", signal });
     }
     return read(response, limit);
-  };
+  }
+  return { ...release, asset };
+}
+async function latestRelease(cfg: Updates) {
+  return (await githubRelease(cfg.repository)).asset;
 }
 async function install(cfg: Updates, previous: Status | null) {
   const asset = await latestRelease(cfg);

@@ -45,6 +45,11 @@ async function setup(fail: string[] = []) {
   };
   return { root, store, source, o, calls };
 }
+const testCli = async () => ({
+  version: "2.3.0",
+  binary: "/fake/elephant-cli",
+  sha256: "a".repeat(64),
+});
 const noPage = { page: async () => null };
 // Every step in one go, as the node runs them as separate durable steps.
 async function publishAll(o: Parameters<typeof finish>[0]) {
@@ -222,6 +227,28 @@ test("a loan that fails validation stays out of the county hash and is not retri
     failed: 1,
   });
   assert.equal(calls.length, before);
+});
+
+test("a new CLI rebuilds unchanged documents and an older run cannot mix releases", async (t) => {
+  const { root, o } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = { ...o, cliSha256: "a".repeat(64) };
+  const next = { ...o, cliSha256: "b".repeat(64) };
+  const previous = await plan(first);
+  assert.equal((await buildLoans(first)).built, 3);
+  assert.equal((await buildLoans(first)).built, 0);
+  assert.notEqual((await plan(next)).docSetHash, previous.docSetHash);
+  await assert.rejects(buildLoans(first), /changed the elephant-cli version/);
+  assert.equal((await buildLoans(next)).built, 3);
+  await assert.rejects(
+    finish({
+      ...first,
+      repo: "elephant-xyz/atlas",
+      dryRun: true,
+      atlas: noPage,
+    }),
+    /changed the elephant-cli version/,
+  );
 });
 
 test("a restart resumes: built loans are kept, failed loans wait for a new input", async (t) => {
@@ -511,11 +538,19 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   t.after(() => rm(root, { recursive: true, force: true }));
   const { cli, calls } = fakeCli();
   const done: string[] = [];
+  let lookups = 0;
   const publisher = mortgagePublisher({
     store,
     root,
     load: async () => ({ counties: { duval: c } }) as never,
-    clients: () => ({ cli, atlas: noPage }),
+    resolveCli: async () => {
+      lookups++;
+      return testCli();
+    },
+    clients: (_county, pin) => {
+      assert.equal(pin.version, "2.3.0");
+      return { cli, atlas: noPage };
+    },
     done: (_ctx, county) => done.push(county),
   });
   const handlers = handlersOf(publisher);
@@ -541,11 +576,14 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   const status = () => ctx.state.get("status") as PublisherStatus;
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "idle");
+  assert.equal(lookups, 0);
   assert.equal(calls.length, 0);
   ctx.tick(3600000); // 05:00 passes
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "dry-run");
   assert.equal(status().reason, "schedule");
+  assert.equal(status().cliVersion, "2.3.0");
+  assert.equal(lookups, 1);
   assert.deepEqual(status().counts, {
     documents: 3,
     built: 3,
@@ -561,6 +599,7 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   ctx.tick(86400000);
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "unchanged");
+  assert.equal(lookups, 2);
   assert.equal(calls.length, before);
   // A dry run on a finished backfill leaves it due for the first real
   // publish, retried a day later rather than every minute.
@@ -619,6 +658,7 @@ test("a finished backfill is covered by a publish, not by an empty build", async
       store,
       root,
       load: async () => ({ counties: { duval: c } }) as never,
+      resolveCli: testCli,
       clients: () => ({
         cli,
         atlas: { ...noPage, propose: async () => "https://pr/1" },

@@ -182,20 +182,23 @@ counties:
       atlasRepo: elephant-xyz/atlas
       dryRun: true
       concurrency: 1 # loans transformed at once
-      elephantCli: /absolute/path/to/elephant-cli # optional; PATH otherwise
       package:
         { packagePath: /absolute/path/to/mortgage.zip, sha256: "<sha256>" } # optional
 ```
 
-The stage uses the `mortgage` package from the signed county-scripts release (`dist/mortgage.zip`), or `publish.package` when it is set. It needs elephant-cli 2.2 or later with OCR and Seedless Mortgage hashing. For each stored or merged PDF, the node builds an input ZIP containing `captures/document.pdf`, `captures/receipt.json` and `captures.json`. When the package's `seed()` finds a parcel and address in the clerk index, the ZIP also includes `parcel.json` and `address.json`.
+Before each scheduled, backfill, manual or dry run, the node checks the [latest stable elephant-cli release](https://github.com/elephant-xyz/elephant-cli/releases/latest). It automatically installs the macOS or Linux build for arm64 or x64 under `data/publish/.elephant-cli/`, verifies the archive against GitHub's SHA-256 digest and checks `--version`. The whole run, including retries and uploads, uses that release. Previous versions stay available for runs in progress. The legacy `publish.elephantCli` setting is accepted but ignored. No system installation is required.
+
+If GitHub is unreachable, the release cannot be verified or the tag moves backwards, the publish fails. Document collection continues. Set `GITHUB_TOKEN` in the node environment for authenticated release checks if needed.
+
+The stage uses the `mortgage` package from the signed county-scripts release (`dist/mortgage.zip`), or `publish.package` when it is set. For each stored or merged PDF, the node builds an input ZIP containing `captures/document.pdf`, `captures/receipt.json` and `captures.json`. When the package's `seed()` finds a parcel and address in the clerk index, the ZIP also includes `parcel.json` and `address.json`.
 
 `elephant-cli transform --input-zip <input.zip> --transform-zip <mortgage.zip> --data-group Mortgage --embed-captures --output-zip <output.zip>` runs OCR and writes the Mortgage group. The node adds a Seed group for loans with a known parcel and address. Other loans stay Seedless. The node runs `elephant-cli validate` on each ZIP, hashes the validated ZIPs into one county CAR, validates the CAR and exports the tables and Atlas page entry. When not a dry run, the CAR and tables are uploaded with `elephant-cli upload`. The node then opens or updates one ready-for-review pull request per county, on branch `mining-node/mortgage-<st>-<county>` of `atlasRepo`, with the `groups.mortgage` CIDs, loan count, change since the last publish and a field-completion summary. People review and merge it.
 
 - Upload credentials come from the node's environment: `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`, or `IPFS_API` and `IPFS_API_TOKEN`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
 - The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Enabling a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
-- Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A loan that fails stays out until its PDF, clerk index or the package changes. Nothing is rebuilt while the document set is unchanged, and nothing is uploaded while the CID equals the last publish.
+- Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A change to the CLI release or mortgage package triggers a fresh transform of all loans, including earlier failures. Otherwise only changed inputs are rebuilt. Nothing is uploaded while the CID equals the last publish.
 - If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
-- `POST /MortgagePublisher/<county>/status` shows the stage, counts, last publish and last error. `POST /MortgagePublisher/<county>/run` publishes now. Send `{"dryRun": true}` to build without uploading.
+- `POST /MortgagePublisher/<county>/status` shows the stage, `cliVersion`, counts, last publish and last error. `POST /MortgagePublisher/<county>/run` publishes now. Send `{"dryRun": true}` to build without uploading.
 
 To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled:
 

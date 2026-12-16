@@ -47,7 +47,7 @@ export type Cli = (
   args: string[],
   timeoutMs?: number,
 ) => Promise<{ ok: boolean; report: unknown }>;
-export function elephantCli(binary = "elephant-cli"): Cli {
+export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
   return async (args, timeoutMs = 3600000) => {
     try {
@@ -365,7 +365,7 @@ type LoanState = {
   error?: string;
 };
 export type Progress = {
-  plan?: { keys: string[]; inputs: Record<string, string> };
+  plan?: { keys: string[]; inputs: Record<string, string>; cliSha256?: string };
   loans: Record<string, LoanState>;
 };
 export type Last = {
@@ -435,6 +435,7 @@ export type Options = {
   store: Store;
   mortgage: LoadedPackage;
   cli: Cli;
+  cliSha256?: string;
   parcelRule?: (printed: string) => string | null;
   concurrency?: number;
   timeoutMs?: number;
@@ -453,6 +454,7 @@ export async function plan(o: Options) {
     inputs[doc.key] = sha(
       JSON.stringify({
         command: "transform",
+        cli: o.cliSha256,
         pdf: doc.pdf.sha256,
         loan: doc.loan,
         seed,
@@ -465,7 +467,7 @@ export async function plan(o: Options) {
   const progress = await readJson<Progress>(join(o.work, "state.json"), {
     loans: {},
   });
-  progress.plan = { keys, inputs };
+  progress.plan = { keys, inputs, cliSha256: o.cliSha256 };
   await writeJson(join(o.work, "state.json"), progress);
   await writeJson(join(o.work, "docs.json"), docs);
   await writeJson(join(o.work, "held.json"), held);
@@ -524,6 +526,8 @@ export async function buildLoans(o: Options, limit = Infinity) {
   const path = join(o.work, "state.json");
   const progress = await readJson<Progress>(path, { loans: {} });
   if (!progress.plan) throw Error("No plan: run plan() first");
+  if (progress.plan.cliSha256 !== o.cliSha256)
+    throw Error("Another run changed the elephant-cli version of this plan");
   const { keys, inputs } = progress.plan;
   const todo: string[] = [];
   for (const key of keys) {
@@ -652,6 +656,8 @@ export async function assemble(o: Options, page: CountyPage | null) {
     loans: {},
   });
   if (!progress.plan) throw Error("No plan: run plan() first");
+  if (progress.plan.cliSha256 !== o.cliSha256)
+    throw Error("Another run changed the elephant-cli version of this plan");
   const out = join(o.work, "out");
   const county = join(o.work, "county");
   await rm(out, { recursive: true, force: true });

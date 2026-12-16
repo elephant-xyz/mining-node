@@ -8,6 +8,7 @@
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
 import type { Config, County } from "./config.ts";
+import { ensureElephantCli, type CliRelease } from "./elephant-cli.ts";
 import { countyFips } from "./fips.ts";
 import { due } from "./publish-schedule.ts";
 import { resolvePackage } from "./updates.ts";
@@ -46,6 +47,7 @@ export type PublisherStatus = {
   backfillPublished?: string;
   reason?: "schedule" | "backfill" | "manual";
   stage: Stage;
+  cliVersion?: string;
   error?: string;
   // When the county first stopped publishing (failed or blocked), until a
   // run succeeds again.
@@ -67,8 +69,8 @@ export type Clients = { cli: Cli; atlas: AtlasClient };
 
 // Real clients: elephant-cli and GitHub. A dry run opens no pull requests;
 // publishing without a GitHub token (ATLAS_GITHUB_TOKEN) is refused.
-export function defaultClients(c: PublishCounty): Clients {
-  const cli = elephantCli(c.publish.elephantCli);
+function defaultClients(c: PublishCounty, release: CliRelease): Clients {
+  const cli = elephantCli(release.binary);
   if (c.publish.dryRun)
     return { cli, atlas: { page: (repo, path) => publicPage(repo, path) } };
   const token = process.env.ATLAS_GITHUB_TOKEN;
@@ -81,8 +83,9 @@ export async function setup(
   c: PublishCounty,
   store: Options["store"],
   root: string,
+  release: CliRelease,
   updates?: Config["updates"],
-  clients: (c: PublishCounty) => Clients = defaultClients,
+  clients: typeof defaultClients = defaultClients,
 ) {
   const fips = countyFips(c.county, c);
   if (!fips) throw new Blocked("No FIPS code for " + c.county);
@@ -104,7 +107,7 @@ export async function setup(
     parcelIdentifier?: (printed: string) => string | null;
   } | null;
   const parcelRule = handler?.parcelIdentifier?.bind(handler);
-  const made = clients(c);
+  const made = clients(c, release);
   const o: Options = {
     state: c.state,
     county: c.county,
@@ -113,6 +116,7 @@ export async function setup(
     store,
     mortgage,
     cli: made.cli,
+    cliSha256: release.sha256,
     parcelRule,
     concurrency: c.publish.concurrency,
     timeoutMs: c.publish.timeoutMs,
@@ -126,7 +130,8 @@ export function mortgagePublisher(deps: {
   store: Options["store"];
   root: string; // data/publish
   load: () => Promise<Config>;
-  clients?: (c: PublishCounty) => Clients;
+  clients?: typeof defaultClients;
+  resolveCli?: typeof ensureElephantCli;
   done?: (ctx: r.ObjectContext, county: string) => void;
 }) {
   async function stage(
@@ -139,6 +144,7 @@ export function mortgagePublisher(deps: {
     const now = await ctx.date.now();
     Object.assign(s, { lastAttempt: now, reason, stage: "transform" });
     delete s.error;
+    delete s.cliVersion;
     ctx.set("status", s);
     const updates = await ctx.run("updates", async () => {
       try {
@@ -147,6 +153,9 @@ export function mortgagePublisher(deps: {
         return null;
       }
     });
+    // Journal the verified version and immutable path once. A retry or a
+    // concurrent upgrade must not switch CLI versions between steps.
+    let pin: CliRelease;
     // Each step sets the stage up again (closures cannot cross a journal) and
     // holds the county's work directory.
     const step = <T>(
@@ -161,6 +170,7 @@ export function mortgagePublisher(deps: {
               c,
               deps.store,
               deps.root,
+              pin,
               updates ?? undefined,
               deps.clients,
             );
@@ -179,6 +189,21 @@ export function mortgagePublisher(deps: {
         retry,
       );
     try {
+      pin = await ctx.run(
+        "elephant-cli",
+        async () => {
+          if (
+            !deps.clients &&
+            !c.publish.dryRun &&
+            !process.env.ATLAS_GITHUB_TOKEN
+          )
+            throw new r.TerminalError("blocked: ATLAS_GITHUB_TOKEN is not set");
+          return (deps.resolveCli ?? ensureElephantCli)(deps.root);
+        },
+        retry,
+      );
+      s.cliVersion = pin.version;
+      ctx.set("status", s);
       const planned = await step("plan", ({ o }) => plan(o));
       s.counts = {
         documents: planned.documents,

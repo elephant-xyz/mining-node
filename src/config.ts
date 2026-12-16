@@ -61,7 +61,7 @@ const publish = z.strictObject({
   dryRun: z.boolean().default(true),
   // Loans transformed at once; each runs OCR in elephant-cli.
   concurrency: z.int().min(1).max(4).default(1),
-  // elephant-cli 2.2+ with OCR and Seedless Mortgage hashing. Defaults to PATH.
+  // Accept legacy configs. Publishers always use the managed release.
   elephantCli: absolute.optional(),
   // A pinned mortgage package; otherwise the signed county-scripts release's.
   package: z

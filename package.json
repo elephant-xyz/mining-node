@@ -20,6 +20,7 @@
     "@restatedev/restate-sdk": "1.18.4",
     "adm-zip": "0.6.1",
     "cheerio": "1.2.0",
+    "modern-tar": "0.8.7",
     "puppeteer-core": "26.1.0",
     "tough-cookie": "6.1.1",
     "yaml": "2.9.1",
