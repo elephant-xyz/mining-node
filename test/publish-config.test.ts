@@ -1,0 +1,153 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readConfig } from "../src/config.ts";
+import { due, parseCron, previousRun } from "../src/publish-schedule.ts";
+
+const county = {
+  owner: "studio",
+  state: "FL",
+  site: "acclaim",
+  hosts: ["or.duvalclerk.com"],
+  docTypes: ["MTG"],
+  packagePath: "/tmp/duval.zip",
+  sha256: "a".repeat(64),
+  backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+};
+const load = (publish?: object, extra: object = {}) =>
+  readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      counties: { duval: { ...county, ...extra, publish } },
+    }),
+  );
+
+test("publishing is off and a dry run unless configured", () => {
+  assert.equal(load().counties.duval.publish, undefined);
+  assert.deepEqual(load({}).counties.duval.publish, {
+    enabled: false,
+    onBackfillEnd: false,
+    atlasRepo: "elephant-xyz/atlas",
+    dryRun: true,
+    concurrency: 1,
+    allowReplace: false,
+    timeoutMs: 300000,
+  });
+});
+
+test("the publish block is strict and needs a schedule or backfill trigger", () => {
+  assert.throws(() => load({ enabled: true, token: "x" }), /token/);
+  assert.throws(() => load({ enabled: true }), /publish needs/);
+  assert.throws(
+    () => load({ enabled: true, onBackfillEnd: true }, { backfill: undefined }),
+    /publish needs/,
+  );
+  assert.throws(
+    () =>
+      load(
+        { enabled: true, onBackfillEnd: true },
+        { owner: "another-node", enabled: false },
+      ),
+    /publish needs/,
+  );
+  assert.equal(
+    load({ enabled: true, onBackfillEnd: true }).counties.duval.publish
+      ?.enabled,
+    true,
+  );
+  const weekly = {
+    enabled: true,
+    schedule: { weekday: "sun", runAt: "03:00", timeZone: "America/New_York" },
+  };
+  assert.deepEqual(load(weekly).counties.duval.publish?.schedule, {
+    weekday: "sun",
+    runAt: "03:00",
+    timeZone: "America/New_York",
+  });
+  assert.throws(() =>
+    load({ ...weekly, schedule: { ...weekly.schedule, weekday: "sunday" } }),
+  );
+  assert.throws(() =>
+    load({ ...weekly, schedule: { cron: "61 * * * *", timeZone: "UTC" } }),
+  );
+  assert.throws(() =>
+    load({ ...weekly, schedule: { cron: "0 3 * * 0", timeZone: "Mars/Base" } }),
+  );
+  assert.throws(() => load({ ...weekly, atlasRepo: "not a repo" }));
+  assert.throws(() => load({ ...weekly, concurrency: 9 }));
+  assert.throws(() => load({ ...weekly, elephantCli: "elephant-cli" }));
+});
+
+test("cron fields expand lists, ranges and steps", () => {
+  const c = parseCron("*/15 1-3 * * 1,5");
+  assert.deepEqual([...c.minute], [0, 15, 30, 45]);
+  assert.deepEqual([...c.hour], [1, 2, 3]);
+  assert.deepEqual([...c.dow], [1, 5]);
+  assert.deepEqual([...parseCron("0 0 * * 7").dow].sort(), [0, 7]);
+  assert.throws(() => parseCron("0 0 * *"));
+  assert.throws(() => parseCron("0 24 * * *"));
+});
+
+test("the latest scheduled time follows the county's time zone and DST", () => {
+  const weekly = {
+    weekday: "sun",
+    runAt: "03:00",
+    timeZone: "America/New_York",
+  };
+  // Sunday 2026-12-13 03:00 EST is 08:00Z.
+  assert.equal(
+    previousRun(weekly, Date.parse("2026-12-15T12:00:00Z")),
+    Date.parse("2026-12-13T08:00:00Z"),
+  );
+  assert.equal(
+    previousRun(weekly, Date.parse("2026-12-13T07:59:00Z")),
+    Date.parse("2026-12-06T08:00:00Z"),
+  );
+  // Sunday 2026-07-12 03:00 EDT is 07:00Z.
+  assert.equal(
+    previousRun(weekly, Date.parse("2026-07-13T00:00:00Z")),
+    Date.parse("2026-07-12T07:00:00Z"),
+  );
+  // First day of the month, 02:30 UTC.
+  assert.equal(
+    previousRun(
+      { cron: "30 2 1 * *", timeZone: "UTC" },
+      Date.parse("2026-12-16T00:00:00Z"),
+    ),
+    Date.parse("2026-12-01T02:30:00Z"),
+  );
+});
+
+test("a publish is due after the next scheduled time or once per finished backfill", () => {
+  const p = {
+    schedule: { cron: "0 3 * * *", timeZone: "UTC" },
+    onBackfillEnd: true,
+  };
+  const now = Date.parse("2026-12-16T04:00:00Z");
+  // Never armed: enabling a county never publishes at once.
+  assert.equal(due(p, {}, now), null);
+  assert.equal(
+    due(p, { armedAt: Date.parse("2026-12-16T02:00:00Z") }, now),
+    "schedule",
+  );
+  assert.equal(
+    due(
+      p,
+      {
+        armedAt: Date.parse("2026-12-10T00:00:00Z"),
+        lastAttempt: Date.parse("2026-12-16T03:05:00Z"),
+      },
+      now,
+    ),
+    null,
+  );
+  assert.equal(due(p, { armedAt: now }, now, "initial"), "backfill");
+  assert.equal(
+    due(p, { armedAt: now, backfillPublished: "initial" }, now, "initial"),
+    null,
+  );
+  assert.equal(
+    due({ onBackfillEnd: false }, { armedAt: 0 }, now, "initial"),
+    null,
+  );
+});

@@ -1,4 +1,5 @@
 import { updatesSchema } from "./updates.ts";
+import { validCron, weekdays } from "./publish-schedule.ts";
 import { isAbsolute, resolve } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
@@ -26,6 +27,54 @@ const login = z.strictObject({
   username: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
   password: z.string().regex(/^\/[A-Za-z0-9_./-]+$/),
 });
+const timeZone = z.string().refine((t) => {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: t });
+    return true;
+  } catch {
+    return false;
+  }
+});
+const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+// Mortgage publishing to Atlas for one county. Off unless enabled; a dry run
+// (the default) builds and validates the county CAR and tables but uploads
+// nothing and opens no pull request. Tokens and storage keys come from the
+// environment, never from this file.
+const publish = z.strictObject({
+  enabled: z.boolean().default(false),
+  schedule: z
+    .union([
+      z.strictObject({ cron: z.string().refine(validCron), timeZone }),
+      z.strictObject({
+        weekday: z.enum(weekdays),
+        runAt: clock,
+        timeZone,
+      }),
+    ])
+    .optional(),
+  // Also publish once when the backfill pass finishes and its queue drains.
+  onBackfillEnd: z.boolean().default(false),
+  atlasRepo: z
+    .string()
+    .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/)
+    .default("elephant-xyz/atlas"),
+  dryRun: z.boolean().default(true),
+  // Loans packaged at once; each runs OCR in elephant-cli.
+  concurrency: z.int().min(1).max(4).default(1),
+  // The elephant-cli binary (2.1+ with `package`); PATH lookup by default.
+  elephantCli: absolute.optional(),
+  // A pinned mortgage package; otherwise the signed county-scripts release's.
+  package: z
+    .strictObject({
+      packagePath: absolute,
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    })
+    .optional(),
+  // Replace a mortgage group on the county's Atlas page this node did not publish.
+  allowReplace: z.boolean().default(false),
+  timeoutMs: z.int().min(1000).max(600000).default(300000),
+});
+export type Publish = z.infer<typeof publish>;
 const browser = z.discriminatedUnion("engine", [
   z.strictObject({
     engine: z.literal("chrome"),
@@ -75,20 +124,11 @@ const source = z
       .optional(),
     retryMs: z.int().min(1000).max(86400000).default(60000),
     pacing: policy.prefault({}),
+    publish: publish.optional(),
     recent: z
       .strictObject({
-        timeZone: z.string().refine((t) => {
-          try {
-            new Intl.DateTimeFormat("en", { timeZone: t });
-            return true;
-          } catch {
-            return false;
-          }
-        }),
-        runAt: z
-          .string()
-          .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
-          .default("02:00"),
+        timeZone,
+        runAt: clock.default("02:00"),
         lookbackDays: z.int().min(1).max(365).default(30),
       })
       .optional(),
@@ -199,6 +239,12 @@ export function readConfig(yaml: string): Config {
           name + " needs one session and a dedicated HTTPS login form",
         );
     }
+    if (
+      c.publish?.enabled &&
+      (c.owner !== cfg.nodeId ||
+        (!c.publish.schedule && !(c.publish.onBackfillEnd && c.backfill)))
+    )
+      throw Error(name + " publish needs this node and a schedule or backfill");
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
