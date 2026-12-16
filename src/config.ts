@@ -59,9 +59,9 @@ const publish = z.strictObject({
     .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/)
     .default("elephant-xyz/atlas"),
   dryRun: z.boolean().default(true),
-  // Loans packaged at once; each runs OCR in elephant-cli.
+  // Loans transformed at once; each runs OCR in elephant-cli.
   concurrency: z.int().min(1).max(4).default(1),
-  // The elephant-cli binary (2.1+ with `package`); PATH lookup by default.
+  // elephant-cli 2.2+ with OCR and Seedless Mortgage hashing. Defaults to PATH.
   elephantCli: absolute.optional(),
   // A pinned mortgage package; otherwise the signed county-scripts release's.
   package: z

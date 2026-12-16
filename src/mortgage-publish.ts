@@ -3,7 +3,7 @@
 // dist/mortgage.zip). The package OCRs each PDF itself; the node only prepares
 // one input per document and drives the CLI:
 //
-//   package (per loan: transform, validate, hash, self-verify)
+//   transform -> validate (per loan)
 //   -> hash (every loan into one county CAR) -> validate (the CAR)
 //   -> export-tables (tables and the Atlas page entry)
 //   -> upload (CAR and tables) -> Atlas pull request
@@ -16,8 +16,9 @@
 // and replace guard, the package loader and the held-loan report follow
 // Aya's draft (elephant-xyz/mining-node#7).
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  link,
   mkdir,
   open,
   readFile,
@@ -29,35 +30,48 @@ import {
 import { join } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
-import { verifiedHandler } from "./runner.ts";
+import { verifiedPackage } from "./runner.ts";
 
 // ---- Clients ---------------------------------------------------------------
 
 // A publish that cannot go on without a person: a missing token or package,
 // or a mortgage group on the Atlas page this node did not publish.
 export class Blocked extends Error {}
-// A loan that cannot be built from its current input (a failed package check
-// or a bad PDF). It is kept as the loan's result; any other error is retried.
+// Bad PDFs, handler failures and invalid loans wait for new input.
+// Other errors stop the batch so the step can retry.
 class LoanFailed extends Error {}
 
-// One Elephant CLI command with --json: its parsed report, and whether it
-// succeeded (exit 0). Exit 1 is a failed check with a report; anything else
-// means the command could not run.
-export type Cli = (args: string[]) => Promise<{ ok: boolean; report: unknown }>;
+// Return the JSON report for successful commands and failed checks.
+// Throw if the CLI could not complete the command.
+export type Cli = (
+  args: string[],
+  timeoutMs?: number,
+) => Promise<{ ok: boolean; report: unknown }>;
 export function elephantCli(binary = "elephant-cli"): Cli {
   const run = promisify(execFile);
-  return async (args) => {
+  return async (args, timeoutMs = 3600000) => {
     try {
       const { stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
-        timeout: 3600000,
+        timeout: timeoutMs,
       });
       return { ok: true, report: JSON.parse(stdout) };
     } catch (e) {
       const error = e as { code?: number; stdout?: string; stderr?: string };
-      if (error.code === 1 && error.stdout) {
+      if (
+        error.stdout &&
+        (error.code === 1 || (args[0] === "transform" && error.code === 2))
+      ) {
         try {
-          return { ok: false, report: JSON.parse(error.stdout) };
+          const report = JSON.parse(error.stdout);
+          // Handler exceptions also exit 2. Keep document failures separate
+          // from setup, schema and filesystem errors, which must be retried.
+          if (
+            error.code === 1 ||
+            report.error?.includes("--- stderr (tail) ---") ||
+            report.error?.startsWith("Transform failed: Transform v2 timed out")
+          )
+            return { ok: false, report };
         } catch {}
       }
       throw Error(
@@ -202,26 +216,28 @@ export type MortgagePackage = {
 };
 export type LoadedPackage = {
   pkg: MortgagePackage;
-  handlerPath: string; // the verified handler.js, for `elephant-cli package`
+  transformZip: string;
   sha256: string;
 };
 
-// The package ZIP, checked against its pinned sha256, imported for `seed` and
-// written out as the handler file the CLI runs (the same bytes).
+// Import seed() and give transform the same verified ZIP, even if the
+// configured package is replaced during a run.
 export async function loadMortgagePackage(
   source: { packagePath: string; sha256: string },
   work: string,
 ): Promise<LoadedPackage> {
-  const code = await verifiedHandler(source);
+  const { code, bytes } = await verifiedPackage(source);
   const pkg = (await import(
     "data:text/javascript;base64," + code.toString("base64")
   )) as MortgagePackage;
   if (typeof pkg.seed !== "function" || typeof pkg.version !== "string")
     throw Error("The mortgage package does not export seed() and version");
   await mkdir(work, { recursive: true });
-  const handlerPath = join(work, `handler-${source.sha256}.js`);
-  await writeFile(handlerPath, code);
-  return { pkg, handlerPath, sha256: source.sha256 };
+  const transformZip = join(work, `mortgage-${source.sha256}.zip`);
+  const tmp = transformZip + "." + randomUUID();
+  await writeFile(tmp, bytes);
+  await rename(tmp, transformZip);
+  return { pkg, transformZip, sha256: source.sha256 };
 }
 
 // ---- The archive -----------------------------------------------------------
@@ -345,7 +361,6 @@ export function seedFor(
 
 type LoanState = {
   input: string;
-  cid?: string;
   seeded?: boolean;
   error?: string;
 };
@@ -437,6 +452,7 @@ export async function plan(o: Options) {
     if ("parcel" in seed) seeded++;
     inputs[doc.key] = sha(
       JSON.stringify({
+        command: "transform",
         pdf: doc.pdf.sha256,
         loan: doc.loan,
         seed,
@@ -456,49 +472,54 @@ export async function plan(o: Options) {
   return { docSetHash, documents: docs.length, seeded, held: held.length };
 }
 
-async function prepareInput(o: Options, doc: Doc, dir: string) {
-  await rm(dir, { recursive: true, force: true });
-  await mkdir(join(dir, "captures"), { recursive: true });
+function addJson(zip: AdmZip, name: string, value: object) {
+  zip.addFile(name, Buffer.from(JSON.stringify(value)));
+}
+
+async function prepareInput(o: Options, doc: Doc, path: string) {
   const bytes = await o.store.get(doc.pdf.key);
   if (!bytes || sha(bytes) !== doc.pdf.sha256)
     throw new LoanFailed("archived PDF missing or not matching its receipt");
-  await writeFile(join(dir, "captures", "document.pdf"), bytes);
-  await writeFile(
-    join(dir, "captures", "receipt.json"),
-    JSON.stringify({
-      fips: o.fips,
-      loans: [{ ...doc.loan, document: "document" }],
-    }),
-  );
+  const zip = new AdmZip();
+  zip.addFile("captures/document.pdf", bytes);
+  addJson(zip, "captures/receipt.json", {
+    fips: o.fips,
+    loans: [{ ...doc.loan, document: "document" }],
+  });
   // The document first: it is what the source URL returns.
-  await writeFile(
-    join(dir, "captures.json"),
-    JSON.stringify({
-      ...(doc.loan.sourceUrl ? { sourceUrl: doc.loan.sourceUrl } : {}),
-      captures: [
-        { name: "document", path: "captures/document.pdf" },
-        { name: "receipt", path: "captures/receipt.json" },
-      ],
-    }),
-  );
+  addJson(zip, "captures.json", {
+    ...(doc.loan.sourceUrl ? { sourceUrl: doc.loan.sourceUrl } : {}),
+    captures: [
+      { name: "document", path: "captures/document.pdf" },
+      { name: "receipt", path: "captures/receipt.json" },
+    ],
+  });
   const seed = seedFor(doc, o.mortgage.pkg, o.parcelRule);
   if ("parcel" in seed) {
-    await writeFile(
-      join(dir, "parcel.json"),
-      JSON.stringify({ parcel_identifier: seed.parcel }),
-    );
-    await writeFile(
-      join(dir, "address.json"),
-      JSON.stringify({ unnormalized_address: seed.address }),
-    );
+    addJson(zip, "parcel.json", { parcel_identifier: seed.parcel });
+    addJson(zip, "address.json", { unnormalized_address: seed.address });
   }
+  await writeFile(path, zip.toBuffer());
   return "parcel" in seed;
 }
 
-// Packages up to `limit` loans that are not built for their current input,
-// `concurrency` at a time, saving progress after each. Failed loans are not
-// retried until their input changes; an error that is not the loan's (the CLI
-// cannot run, a storage read fails) stops the batch so the step retries it.
+// Handler mode writes the Mortgage root and the handler writes both seed
+// entities. Without their Seed root, hash would key this loan as Seedless.
+async function addSeed(path: string) {
+  const zip = new AdmZip(path);
+  addJson(zip, "data/address_has_parcel.json", {
+    from: { "/": "./address.json" },
+    to: { "/": "./parcel.json" },
+  });
+  addJson(zip, "data/seed.json", {
+    label: "Seed",
+    relationships: { address_has_parcel: { "/": "./address_has_parcel.json" } },
+  });
+  await writeFile(path, zip.toBuffer());
+}
+
+// Transform and validate up to `limit` outstanding loans, saving progress
+// after each. Only a validated ZIP may enter the county hash.
 export async function buildLoans(o: Options, limit = Infinity) {
   const path = join(o.work, "state.json");
   const progress = await readJson<Progress>(path, { loans: {} });
@@ -509,7 +530,8 @@ export async function buildLoans(o: Options, limit = Infinity) {
     const s = progress.loans[key];
     const built =
       s?.input === inputs[key] &&
-      (s.error || (await exists(join(o.work, "loans", key, "hashed.zip"))));
+      (s.error ||
+        (await exists(join(o.work, "loans", key, "transformed.zip"))));
     if (!built) todo.push(key);
   }
   const batch = todo.slice(0, limit);
@@ -528,35 +550,48 @@ export async function buildLoans(o: Options, limit = Infinity) {
       const doc = docs.get(key)!;
       const state: LoanState = { input: inputs[key] };
       try {
-        const input = join(o.work, "inputs", key);
         const out = join(o.work, "loans", key);
-        state.seeded = await prepareInput(o, doc, input);
         await rm(out, { recursive: true, force: true });
-        const r = await o.cli([
-          "package",
-          "--input-dir",
-          input,
-          "--handler",
-          o.mortgage.handlerPath,
-          "--data-group",
-          "Mortgage",
-          "--embed-captures",
-          "--timeout-ms",
-          String(o.timeoutMs ?? 300000),
-          "--output-dir",
-          out,
-        ]);
-        const report = r.report as {
-          property_cid?: string;
-          group_cid?: string;
-        };
-        if (!r.ok)
+        await mkdir(out, { recursive: true });
+        const input = join(out, "input.zip");
+        const zip = join(out, "pending.zip");
+        state.seeded = await prepareInput(o, doc, input);
+        const transformed = await o
+          .cli(
+            [
+              "transform",
+              "--input-zip",
+              input,
+              "--transform-zip",
+              o.mortgage.transformZip,
+              "--data-group",
+              "Mortgage",
+              "--embed-captures",
+              "--output-zip",
+              zip,
+            ],
+            o.timeoutMs ?? 300000,
+          )
+          .finally(() => rm(input));
+        if (!transformed.ok)
           throw new LoanFailed(
-            "package failed: " + JSON.stringify(report).slice(0, 300),
+            "transform failed: " +
+              JSON.stringify(transformed.report).slice(0, 300),
           );
-        state.cid = report.property_cid ?? report.group_cid;
-        await rm(input, { recursive: true, force: true });
-        o.log?.(`${key}: ${state.seeded ? "seeded" : "seedless"} ${state.cid}`);
+        if (state.seeded) await addSeed(zip);
+        const checked = await o.cli([
+          "validate",
+          zip,
+          "--output-csv",
+          join(out, "validate.csv"),
+        ]);
+        if (!checked.ok)
+          throw new LoanFailed(
+            "validation failed: " +
+              JSON.stringify(checked.report).slice(0, 300),
+          );
+        await rename(zip, join(out, "transformed.zip"));
+        o.log?.(`${key}: ${state.seeded ? "seeded" : "seedless"}`);
       } catch (e) {
         if (!(e instanceof LoanFailed)) {
           fatal ??= e;
@@ -587,65 +622,16 @@ export async function buildLoans(o: Options, limit = Infinity) {
   };
 }
 
-// A loan's hashed ZIP as a property directory `hash` can take again: every
-// link to a block of the ZIP ({"/": "<cid>"}) points at its file instead
-// ({"/": "./<cid>.json"}). Re-hashing gives the same CIDs. `hash` cannot read
-// a linked group from the hashed ZIP itself (a group too big for one packed
-// block, as with a long embedded PDF), so every loan goes through this.
-async function unhash(zip: string, dir: string) {
-  const entries = new AdmZip(zip).getEntries().filter((e) => !e.isDirectory);
-  const names = new Set(entries.map((e) => e.entryName.split("/").at(-1)));
-  const relink = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(relink);
-    if (!value || typeof value !== "object") return value;
-    const keys = Object.keys(value);
-    const link = (value as Record<string, unknown>)["/"];
-    if (
-      keys.length === 1 &&
-      typeof link === "string" &&
-      names.has(link + ".json")
-    )
-      return { "/": "./" + link + ".json" };
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, relink(v)]),
-    );
-  };
-  await mkdir(dir, { recursive: true });
-  for (const entry of entries) {
-    const name = entry.entryName.split("/").at(-1)!;
-    const data = entry.getData();
-    await writeFile(
-      join(dir, name),
-      name.endsWith(".json")
-        ? JSON.stringify(relink(JSON.parse(data.toString())))
-        : data,
-    );
-  }
-}
-
-// Field completion of the loans in one package's hashed ZIP: for each loan
-// field, the share of loans with a value. Best effort: an output this does
-// not recognise counts no loans.
+// The mortgage handler writes one loan_<n>.json per loan, including loans
+// with no address relationship. Skip captures and other entity records.
 function loanFields(zip: string) {
-  const loans: Record<string, unknown>[] = [];
-  for (const entry of new AdmZip(zip).getEntries()) {
-    if (!entry.entryName.endsWith(".json")) continue;
-    let block: {
-      entities?: Record<string, Record<string, unknown>>;
-      relationships?: Record<string, unknown>;
-    };
-    try {
-      block = JSON.parse(entry.getData().toString());
-    } catch {
-      continue;
-    }
-    const links = block?.relationships?.loan_has_address;
-    if (!block.entities || !links) continue;
-    for (const link of [links].flat() as { from?: string }[])
-      if (link?.from && block.entities[link.from])
-        loans.push(block.entities[link.from]);
-  }
-  return loans;
+  return new AdmZip(zip)
+    .getEntries()
+    .filter((entry) => /^data\/loan_\d+\.json$/.test(entry.entryName))
+    .map(
+      (entry) =>
+        JSON.parse(entry.getData().toString()) as Record<string, unknown>,
+    );
 }
 
 export type Summary = {
@@ -686,7 +672,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   let read = 0;
   for (const key of progress.plan.keys) {
     const s = progress.loans[key];
-    const zip = join(o.work, "loans", key, "hashed.zip");
+    const zip = join(o.work, "loans", key, "transformed.zip");
     if (
       s?.input !== progress.plan.inputs[key] ||
       s.error ||
@@ -701,7 +687,8 @@ export async function assemble(o: Options, page: CountyPage | null) {
     summary.loans++;
     if (s.seeded) summary.seeded++;
     else summary.seedless++;
-    await unhash(zip, join(county, key));
+    // hash reads a directory of ZIPs. Include only validated loans in this plan.
+    await link(zip, join(county, key + ".zip"));
     for (const loan of loanFields(zip)) {
       read++;
       for (const [field, value] of Object.entries(loan))
@@ -832,7 +819,7 @@ export function pullRequest(
       ? ["", "Top reasons a loan was left out:", "", ...failures]
       : []),
     "",
-    "The county CAR passed `elephant-cli validate`; every loan passed `elephant-cli package`.",
+    "Every loan passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
     ...(o.dryRun
       ? ["", "**Dry run**: nothing was uploaded; do not merge."]
       : []),

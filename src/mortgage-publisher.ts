@@ -52,7 +52,7 @@ export type PublisherStatus = {
   failingSince?: number;
   counts?: {
     documents: number; // archived documents with a PDF
-    built: number; // loans packaged and validated (transform)
+    built: number; // loans transformed and validated (transform)
     failed: number;
     loans?: number; // loans in the county CAR
     uploaded?: number; // loans in the uploaded CAR

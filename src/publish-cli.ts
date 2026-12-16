@@ -12,7 +12,7 @@ import {
 import { setup, type PublishCounty } from "./mortgage-publisher.ts";
 
 // Runs one county's mortgage publish stage as a dry run: every loan is
-// packaged and validated, the county CAR is hashed, validated and exported,
+// transformed and validated, the county CAR is hashed, validated and exported,
 // and the Atlas page and pull request text are written under
 // data/publish/<county>/out. Nothing is uploaded and no pull request opens.
 //
