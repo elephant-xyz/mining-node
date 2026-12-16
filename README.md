@@ -157,12 +157,13 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 
 Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and adds a `merged` entry (`key`, `bytes`, `sha256`, `pages`) to `index.json`. The pages and the rest of the receipt stay as they were. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
 
-To merge page sets saved before this release, or retry a failed merge, run from the node's install directory (it reads `config.yaml`, or `MINING_CONFIG`, and the same storage credentials as the node):
+To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads that config (or `MINING_CONFIG`) and uses the same storage credentials as the node. On a macOS install:
 
 ```bash
-npm run merge -- dallas 2024/202400012345   # one instrument: <year>/<instrument>
-npm run merge -- dallas                     # every page set of the county
+cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
 ```
+
+Pass `<year>/<instrument>` for one document, or only the county for every page set. In a development checkout, `npm run merge -- dallas` from the directory holding `config.yaml` does the same.
 
 It prints each PDF it writes and a summary. Documents whose receipt already records a merge are skipped, so reruns only do new work. The PDF is a pure function of the pages, so a rerun after a crash writes identical bytes. `audit(row)` also checks the merged PDF against its receipt entry. Progress per county is kept in `data/merge/` in the install directory and reported in the heartbeat's `prepare` stage.
 

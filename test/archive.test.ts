@@ -24,7 +24,11 @@ async function collect(keys: AsyncIterable<string>) {
 async function local(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "archive-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return createArchive({ provider: "filesystem", root });
+  return createArchive(
+    { provider: "filesystem", root },
+    join(root, ".inventory"),
+    join(root, ".merge"),
+  );
 }
 
 test("filesystem supports absent, immutable, replayed and explicitly replaced objects", async (t) => {
@@ -452,7 +456,11 @@ test("a worker retry skips the published document and clears only its generation
   await page(1, async () => png.bytes);
   await page(2, async () => png.bytes);
   // Simulate a crash after publication but before completing the checkpoint.
-  await createArchive(cfg.storage).save(row, [png], url, 1, 1, c.generation);
+  await createArchive(
+    cfg.storage,
+    join(root, ".inventory"),
+    join(root, ".merge"),
+  ).save(row, [png], url, 1, 1, c.generation);
   const app = services(cfg, "http://localhost", async () => cfg);
   t.after(async () => {
     await app.close();

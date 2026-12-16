@@ -5,11 +5,14 @@ import { readConfig } from "./config.ts";
 // Merges stored page sets into document.pdf. New downloads merge as they are
 // saved; this command covers page sets stored before that, or a failed merge.
 //
-//   npm run merge -- <county>                      every page set of the county
-//   npm run merge -- <county> <year>/<instrument>  one document
+//   node <release>/src/merge.ts <county>                      every page set
+//   node <release>/src/merge.ts <county> <year>/<instrument>  one document
 //
-// Run it from the node's install directory, so it uses the node's config.yaml
-// (or MINING_CONFIG) and records progress for the heartbeat in data/merge.
+// Run it from the node's working directory (on macOS installs,
+// ~/.local/share/elephant-miner), so it reads the node's config.yaml (or
+// MINING_CONFIG) and records progress in the data/merge the heartbeat reads.
+// `npm run merge` works too: npm moves into the package, so the command goes
+// back to the directory npm was started from.
 export async function mergeCounty(
   configPath: string,
   county: string,
@@ -53,9 +56,12 @@ export async function mergeCounty(
 }
 
 if (import.meta.main) {
+  if (process.env.INIT_CWD) process.chdir(process.env.INIT_CWD);
   const [county, ...only] = process.argv.slice(2);
   if (!county) {
-    console.error("Usage: npm run merge -- <county> [<year>/<instrument> ...]");
+    console.error(
+      "Usage: node src/merge.ts <county> [<year>/<instrument> ...]",
+    );
     process.exit(2);
   }
   const counts = await mergeCounty(
