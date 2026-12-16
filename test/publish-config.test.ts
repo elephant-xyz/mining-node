@@ -142,6 +142,11 @@ test("a publish is due after the next scheduled time or once per finished backfi
     null,
   );
   assert.equal(due(p, { armedAt: now }, now, "initial"), "backfill");
+  // A failed backfill publish is retried a day later, not every minute.
+  assert.equal(
+    due(p, { armedAt: now, lastAttempt: now - 60000 }, now, "initial"),
+    null,
+  );
   assert.equal(
     due(p, { armedAt: now, backfillPublished: "initial" }, now, "initial"),
     null,

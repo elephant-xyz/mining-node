@@ -8,9 +8,9 @@
 //   -> export-tables (tables and the Atlas page entry)
 //   -> upload (CAR and tables) -> Atlas pull request
 //
-// Upload and the pull request go through injectable clients and are skipped
-// in a dry run. Per-loan progress is kept on disk beside the outputs it
-// indexes (state.json), so a restart resumes where it stopped.
+// Upload and the pull request are skipped in a dry run. Per-loan progress is
+// kept on disk beside the outputs it indexes (state.json), so a restart
+// resumes where it stopped.
 //
 // The CLI runner, the build-validate-hash-export chain, the Atlas page lookup
 // and replace guard, the package loader and the held-loan report follow
@@ -29,12 +29,16 @@ import {
 import { join } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
+import { verifiedHandler } from "./runner.ts";
 
 // ---- Clients ---------------------------------------------------------------
 
 // A publish that cannot go on without a person: a missing token or package,
 // or a mortgage group on the Atlas page this node did not publish.
 export class Blocked extends Error {}
+// A loan that cannot be built from its current input (a failed package check
+// or a bad PDF). It is kept as the loan's result; any other error is retried.
+class LoanFailed extends Error {}
 
 // One Elephant CLI command with --json: its parsed report, and whether it
 // succeeded (exit 0). Exit 1 is a failed check with a report; anything else
@@ -75,14 +79,11 @@ export type CountyPage = {
   fips: string;
   groups: Record<string, GroupEntry>;
 };
-// Sends the county CAR and the tables to IPFS (Filebase) and checks them.
-export type Uploader = {
-  upload(path: string, kind: "car" | "tables"): Promise<unknown>;
-};
-// Reads a county's Atlas page and opens or updates its pull request.
+// Reads a county's Atlas page and opens or updates its pull request (not
+// in a dry run).
 export type AtlasClient = {
   page(repo: string, path: string): Promise<CountyPage | null>;
-  propose(o: {
+  propose?(o: {
     repo: string;
     branch: string;
     path: string;
@@ -91,27 +92,6 @@ export type AtlasClient = {
     body: string;
   }): Promise<string>;
 };
-
-// `elephant-cli upload`; its credentials (FILEBASE_* or IPFS_API and
-// IPFS_API_TOKEN) come from the node's environment.
-export function cliUploader(cli: Cli, out: string): Uploader {
-  return {
-    async upload(path, kind) {
-      const r = await cli([
-        "upload",
-        path,
-        "--output-json",
-        join(out, `upload-${kind}.json`),
-      ]);
-      if (!r.ok)
-        throw Error(
-          `upload of the ${kind} failed: ` +
-            JSON.stringify(r.report).slice(0, 300),
-        );
-      return r.report;
-    },
-  };
-}
 
 // The public Atlas page, read without a token.
 export async function publicPage(
@@ -232,13 +212,7 @@ export async function loadMortgagePackage(
   source: { packagePath: string; sha256: string },
   work: string,
 ): Promise<LoadedPackage> {
-  const bytes = await readFile(source.packagePath);
-  if (createHash("sha256").update(bytes).digest("hex") !== source.sha256)
-    throw Error("Mortgage package SHA256 mismatch");
-  const entries = new AdmZip(bytes).getEntries();
-  if (entries.length !== 1 || entries[0].entryName !== "handler.js")
-    throw Error("The mortgage package must contain only handler.js");
-  const code = entries[0].getData();
+  const code = await verifiedHandler(source);
   const pkg = (await import(
     "data:text/javascript;base64," + code.toString("base64")
   )) as MortgagePackage;
@@ -302,9 +276,10 @@ export async function collectDocuments(
     if (!name.endsWith("/index.json")) continue;
     const base = name.slice(0, -"index.json".length);
     const key = base.split("/").slice(-3, -1).join("-");
+    const raw = await store.get(name);
     let m: Manifest;
     try {
-      m = JSON.parse((await store.get(name))!.toString());
+      m = JSON.parse(raw!.toString());
     } catch {
       held.push({ key, reason: "unreadable index.json" });
       continue;
@@ -375,15 +350,15 @@ type LoanState = {
   error?: string;
 };
 export type Progress = {
-  plan?: { docSetHash: string; keys: string[]; inputs: Record<string, string> };
+  plan?: { keys: string[]; inputs: Record<string, string> };
   loans: Record<string, LoanState>;
 };
 export type Last = {
   at: number;
   cid: string;
   loans: number;
-  docSetHash: string;
   keys?: string[];
+  cids?: string[]; // every groups.mortgage CID this node has proposed
   pr?: string;
 };
 
@@ -472,9 +447,10 @@ export async function plan(o: Options) {
   const progress = await readJson<Progress>(join(o.work, "state.json"), {
     loans: {},
   });
-  progress.plan = { docSetHash, keys, inputs };
+  progress.plan = { keys, inputs };
   await mkdir(o.work, { recursive: true });
   await writeJson(join(o.work, "state.json"), progress);
+  await writeJson(join(o.work, "docs.json"), docs);
   await writeJson(join(o.work, "held.json"), held);
   return { docSetHash, documents: docs.length, seeded, held: held.length };
 }
@@ -484,7 +460,7 @@ async function prepareInput(o: Options, doc: Doc, dir: string) {
   await mkdir(join(dir, "captures"), { recursive: true });
   const bytes = await o.store.get(doc.pdf.key);
   if (!bytes || sha(bytes) !== doc.pdf.sha256)
-    throw Error("archived PDF missing or not matching its receipt");
+    throw new LoanFailed("archived PDF missing or not matching its receipt");
   await writeFile(join(dir, "captures", "document.pdf"), bytes);
   await writeFile(
     join(dir, "captures", "receipt.json"),
@@ -520,7 +496,8 @@ async function prepareInput(o: Options, doc: Doc, dir: string) {
 
 // Packages up to `limit` loans that are not built for their current input,
 // `concurrency` at a time, saving progress after each. Failed loans are not
-// retried until their input changes.
+// retried until their input changes; an error that is not the loan's (the CLI
+// cannot run, a storage read fails) stops the batch so the step retries it.
 export async function buildLoans(o: Options, limit = Infinity) {
   const path = join(o.work, "state.json");
   const progress = await readJson<Progress>(path, { loans: {} });
@@ -536,20 +513,21 @@ export async function buildLoans(o: Options, limit = Infinity) {
   }
   const batch = todo.slice(0, limit);
   const docs = new Map(
-    (await collectDocuments(o.store, o.state, o.county)).docs.map((d) => [
+    (await readJson<Doc[]>(join(o.work, "docs.json"), [])).map((d) => [
       d.key,
       d,
     ]),
   );
   let next = 0;
   let saving = Promise.resolve();
+  let fatal: unknown;
   const worker = async () => {
-    while (next < batch.length) {
+    while (next < batch.length && !fatal) {
       const key = batch[next++];
       const doc = docs.get(key);
       const state: LoanState = { input: inputs[key] };
       try {
-        if (!doc) throw Error("document left the archive");
+        if (!doc) throw new LoanFailed("document left the archive");
         const input = join(o.work, "inputs", key);
         const out = join(o.work, "loans", key);
         state.seeded = await prepareInput(o, doc, input);
@@ -574,14 +552,18 @@ export async function buildLoans(o: Options, limit = Infinity) {
           error?: unknown;
         };
         if (!r.ok)
-          throw Error(
+          throw new LoanFailed(
             "package failed: " + JSON.stringify(report).slice(0, 300),
           );
         state.cid = report.property_cid ?? report.group_cid;
         await rm(input, { recursive: true, force: true });
         o.log?.(`${key}: ${state.seeded ? "seeded" : "seedless"} ${state.cid}`);
       } catch (e) {
-        state.error = String(e instanceof Error ? e.message : e).slice(0, 300);
+        if (!(e instanceof LoanFailed)) {
+          fatal ??= e;
+          return;
+        }
+        state.error = e.message.slice(0, 300);
         o.log?.(`${key}: ${state.error}`);
       }
       progress.loans[key] = state;
@@ -592,6 +574,7 @@ export async function buildLoans(o: Options, limit = Infinity) {
   await Promise.all(
     Array.from({ length: Math.min(o.concurrency ?? 1, batch.length) }, worker),
   );
+  if (fatal) throw fatal;
   let ok = 0;
   for (const key of keys) {
     const s = progress.loans[key];
@@ -859,34 +842,6 @@ export function pullRequest(
   return { title, body };
 }
 
-// The whole stage for one county, for the command line and tests. The node
-// runs the same steps as separate durable phases (mortgage-publisher.ts).
-export async function publishCounty(
-  o: Options & {
-    repo: string;
-    dryRun: boolean;
-    allowReplace?: boolean;
-    last?: Last;
-    lastBuild?: { docSetHash: string; cid: string };
-    uploader?: Uploader;
-    atlas: Pick<AtlasClient, "page"> & Partial<Pick<AtlasClient, "propose">>;
-  },
-) {
-  const release = await lock(o.work);
-  try {
-    const planned = await plan(o);
-    if (
-      o.lastBuild?.docSetHash === planned.docSetHash &&
-      (o.dryRun || o.last?.cid === o.lastBuild.cid)
-    )
-      return { outcome: "unchanged" as const, planned };
-    await buildLoans(o);
-    return { planned, ...(await finish(o)) };
-  } finally {
-    await release();
-  }
-}
-
 // After the loans are built: county CAR, checks, then (unless a dry run)
 // upload and the Atlas pull request.
 export type Finished = {
@@ -904,14 +859,17 @@ export async function finish(
     dryRun: boolean;
     allowReplace?: boolean;
     last?: Last;
-    uploader?: Uploader;
-    atlas: Pick<AtlasClient, "page"> & Partial<Pick<AtlasClient, "propose">>;
+    atlas: AtlasClient;
   },
 ): Promise<Finished> {
   const path = `counties/${o.state}/${o.county}.json`;
   const page = await o.atlas.page(o.repo, path);
   const published = page?.groups?.mortgage?.cid;
-  const foreign = published && published !== o.last?.cid ? published : null;
+  // Ours if this node proposed it, even when a later proposal is still open.
+  const foreign =
+    published && published !== o.last?.cid && !o.last?.cids?.includes(published)
+      ? published
+      : null;
   // A dry run only reports it: nothing is replaced without a publish.
   if (foreign && !o.allowReplace && !o.dryRun)
     throw new Blocked(
@@ -934,10 +892,25 @@ export async function finish(
     return { outcome: "unchanged" as const, summary: a.summary, ...build };
   if (o.dryRun)
     return { outcome: "dry-run" as const, summary: a.summary, ...build, out };
-  if (!o.uploader || !o.atlas.propose)
-    throw Error("Publishing needs an uploader and an Atlas client");
-  await o.uploader.upload(a.car, "car");
-  await o.uploader.upload(a.tables!, "tables");
+  if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
+  // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
+  // node's environment.
+  for (const [kind, file] of [
+    ["car", a.car],
+    ["tables", a.tables!],
+  ]) {
+    const r = await o.cli([
+      "upload",
+      file,
+      "--output-json",
+      join(out, `upload-${kind}.json`),
+    ]);
+    if (!r.ok)
+      throw Error(
+        `upload of the ${kind} failed: ` +
+          JSON.stringify(r.report).slice(0, 300),
+      );
+  }
   const url = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/mortgage-${o.state.toLowerCase()}-${o.county}`,

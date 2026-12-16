@@ -16,7 +16,6 @@ import {
   loadMortgagePackage,
   lock,
   plan,
-  publishCounty,
   type CountyPage,
   type Options,
 } from "../src/mortgage-publish.ts";
@@ -46,6 +45,12 @@ async function setup(fail: string[] = []) {
   return { root, store, source, o, calls };
 }
 const noPage = { page: async () => null };
+// Every step in one go, as the node runs them as separate durable steps.
+async function publishAll(o: Parameters<typeof finish>[0]) {
+  await plan(o);
+  await buildLoans(o);
+  return finish(o);
+}
 
 test("documents with a PDF are collected; a page set without its merged PDF is held", async () => {
   const { docs, held } = await collectDocuments(fakeArchive(), "FL", "duval");
@@ -60,12 +65,20 @@ test("documents with a PDF are collected; a page set without its merged PDF is h
   assert.deepEqual(held, [
     { key: "2022-2022000004", reason: "no PDF (page set not merged yet)" },
   ]);
+  // A failed read stops the plan instead of leaving the document out.
+  const flaky = fakeArchive();
+  const get = flaky.get;
+  flaky.get = async (key) => {
+    if (key.endsWith("2020000001/index.json")) throw Error("SlowDown");
+    return get(key);
+  };
+  await assert.rejects(collectDocuments(flaky, "FL", "duval"), /SlowDown/);
 });
 
 test("a dry run packages each loan, then hashes, validates and exports one county CAR", async (t) => {
   const { root, o, calls } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
-  const result = await publishCounty({
+  const result = await publishAll({
     ...o,
     repo: "elephant-xyz/atlas",
     dryRun: true,
@@ -139,6 +152,16 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
   const { root, o, calls, store } = await setup(["2021000002"]);
   t.after(() => rm(root, { recursive: true, force: true }));
   await plan(o);
+  // A CLI that cannot run fails the batch and keeps nothing.
+  await assert.rejects(
+    buildLoans({
+      ...o,
+      cli: async () => {
+        throw Error("elephant-cli package could not run: ENOENT");
+      },
+    }),
+    /could not run/,
+  );
   assert.deepEqual(await buildLoans(o, 1), {
     built: 1,
     pending: 2,
@@ -183,9 +206,8 @@ test("a restart resumes: built loans are kept, failed loans wait for a new input
 });
 
 test("publishing uploads the CAR and tables and proposes the Atlas page with the delta", async (t) => {
-  const { root, o } = await setup();
+  const { root, o, calls } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
-  const uploads: string[] = [];
   const proposals: { content: string; body: string; branch: string }[] = [];
   const page: CountyPage = {
     county: "duval",
@@ -196,7 +218,7 @@ test("publishing uploads the CAR and tables and proposes the Atlas page with the
       mortgage: { cid: "old-mortgage", schema: "s", tables: "t" },
     },
   };
-  const result = await publishCounty({
+  const result = await publishAll({
     ...o,
     repo: "elephant-xyz/atlas",
     dryRun: false,
@@ -204,14 +226,7 @@ test("publishing uploads the CAR and tables and proposes the Atlas page with the
       at: 1,
       cid: "old-mortgage",
       loans: 1,
-      docSetHash: "x",
       keys: ["2020-2020000001", "2019-gone"],
-    },
-    uploader: {
-      upload: async (path, kind) => {
-        uploads.push(kind + ":" + path.split("/").at(-1));
-        return {};
-      },
     },
     atlas: {
       page: async () => page,
@@ -224,7 +239,12 @@ test("publishing uploads the CAR and tables and proposes the Atlas page with the
   assert.equal(result.outcome, "published");
   assert.ok("pr" in result);
   assert.equal(result.pr, "https://github.com/elephant-xyz/atlas/pull/1");
-  assert.deepEqual(uploads, ["car:duval-mortgage.car", "tables:tables"]);
+  assert.deepEqual(
+    calls
+      .filter((c) => c.args[0] === "upload")
+      .map((c) => c.args[1].split("/").at(-1)),
+    ["duval-mortgage.car", "tables"],
+  );
   const [proposal] = proposals;
   assert.equal(proposal.branch, "mining-node/mortgage-fl-duval");
   const proposed = JSON.parse(proposal.content);
@@ -253,6 +273,19 @@ test("a mortgage group this node did not publish is never replaced unless allowe
     (e) => e instanceof Blocked && /someone-else/.test(e.message),
   );
   assert.ok(!calls.some((c) => c.args[0] === "hash"));
+  // A group this node proposed earlier (merged while a newer PR is open) is ours.
+  const ours = await finish({
+    ...o,
+    repo: "elephant-xyz/atlas",
+    dryRun: true,
+    last: { at: 1, cid: "newer", loans: 3, cids: ["someone-else", "newer"] },
+    atlas,
+  });
+  assert.doesNotMatch(
+    await readFile(join(o.work, "out", "pr.md"), "utf8"),
+    /replaces/,
+  );
+  assert.equal(ours.outcome, "dry-run");
   // A dry run reports what it would replace.
   const dry = await finish({
     ...o,
@@ -275,38 +308,23 @@ test("a mortgage group this node did not publish is never replaced unless allowe
   assert.equal(allowed.outcome, "dry-run");
 });
 
-test("an unchanged document set or CID publishes nothing", async (t) => {
-  const { root, o, calls } = await setup();
+test("a rebuild to the CID of the last publish publishes nothing", async (t) => {
+  const { root, o } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
-  const first = await publishCounty({
+  const first = await publishAll({
     ...o,
     repo: "elephant-xyz/atlas",
     dryRun: true,
     atlas: noPage,
   });
   assert.ok(first.outcome === "dry-run" && "cid" in first);
-  const docSetHash = (
-    JSON.parse(await readFile(join(o.work, "state.json"), "utf8")) as {
-      plan: { docSetHash: string };
-    }
-  ).plan.docSetHash;
-  const before = calls.length;
-  const again = await publishCounty({
-    ...o,
-    repo: "elephant-xyz/atlas",
-    dryRun: true,
-    atlas: noPage,
-    lastBuild: { docSetHash, cid: first.cid! },
-  });
-  assert.equal(again.outcome, "unchanged");
-  assert.equal(calls.length, before);
-  // Rebuilt to the same CID as the last publish: no upload, no PR.
+  // No upload, no PR.
   const same = await finish({
     ...o,
     repo: "elephant-xyz/atlas",
     dryRun: false,
     atlas: noPage,
-    last: { at: 1, cid: first.cid!, loans: 3, docSetHash },
+    last: { at: 1, cid: first.cid!, loans: 3 },
   });
   assert.equal(same.outcome, "unchanged");
 });
@@ -372,11 +390,11 @@ test("the GitHub client opens one ready pull request per county and updates it l
     title: "t",
     body: "b",
   };
-  assert.equal(await atlas.propose(proposal), "https://pr/7");
+  assert.equal(await atlas.propose!(proposal), "https://pr/7");
   assert.ok(seen.includes("POST /repos/o/atlas/git/refs"));
   assert.ok(seen.includes("POST /repos/o/atlas/pulls"));
   seen.length = 0;
-  assert.equal(await atlas.propose(proposal), "https://pr/7");
+  assert.equal(await atlas.propose!(proposal), "https://pr/7");
   assert.ok(seen.includes("PATCH /repos/o/atlas/pulls/7"));
   assert.ok(!seen.includes("POST /repos/o/atlas/pulls"));
 });
@@ -420,7 +438,7 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   const publisher = mortgagePublisher({
     store,
     root,
-    load: async () => ({}) as never,
+    load: async () => ({ counties: { duval: c } }) as never,
     clients: () => ({ cli, atlas: noPage }),
     done: (_ctx, county) => done.push(county),
   });
@@ -468,6 +486,19 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   await handlers.nudge(ctx, { c });
   assert.equal(status().stage, "unchanged");
   assert.equal(calls.length, before);
+  // A dry run on a finished backfill leaves it due for the first real
+  // publish, retried a day later rather than every minute.
+  const onEnd = { ...c, publish: { ...c.publish, onBackfillEnd: true } };
+  await handlers.nudge(ctx, { c: onEnd, backfill: "initial" });
+  assert.equal(status().reason, "schedule");
+  ctx.tick(86400000);
+  await handlers.nudge(ctx, { c: onEnd, backfill: "initial" });
+  assert.equal(status().reason, "backfill");
+  assert.equal(status().backfillPublished, undefined);
+  const attempt = status().lastAttempt;
+  ctx.tick(60000);
+  await handlers.nudge(ctx, { c: onEnd, backfill: "initial" });
+  assert.equal(status().lastAttempt, attempt);
   // A publish without a token is blocked, not retried forever.
   const real = { ...c, publish: { ...c.publish, dryRun: false } };
   const blocked = mortgagePublisher({
@@ -542,7 +573,7 @@ test(
       },
       join(root, "duval"),
     );
-    const result = await publishCounty({
+    const result = await publishAll({
       state: "FL",
       county: "duval",
       fips: "12031",

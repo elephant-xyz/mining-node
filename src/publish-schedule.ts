@@ -186,7 +186,13 @@ export function due(
   now: number,
   backfill?: string,
 ): "schedule" | "backfill" | null {
-  if (p.onBackfillEnd && backfill && state.backfillPublished !== backfill)
+  // Retried a day after a failed or dry-run attempt.
+  if (
+    p.onBackfillEnd &&
+    backfill &&
+    state.backfillPublished !== backfill &&
+    now - (state.lastAttempt ?? 0) >= 86400000
+  )
     return "backfill";
   if (!p.schedule) return null;
   const last = previousRun(p.schedule, now);

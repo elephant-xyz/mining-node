@@ -87,7 +87,7 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
   );
   const handlers = handlersOf(fleet);
   const ctx = fakeFleet("studio", {
-    "HarvestCounty/status": { cursor: "2024-12-31" },
+    "HarvestCounty/status": { cursor: "2024-12-31", pass: "initial" },
     "DocumentLedger/status": {
       delayed: 0,
       recent: 0,

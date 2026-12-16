@@ -10,16 +10,13 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
-import {
-  mortgagePublisher,
-  type Clients,
-  type PublishCounty,
-} from "./mortgage-publisher.ts";
+import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 
 type Progress = {
   blockedUntil?: number;
   gaps: number;
   cursor?: string;
+  pass?: string; // the backfill pass the cursor belongs to
   recent?: Window;
   lastRecent?: string;
   recentThrough?: string;
@@ -34,7 +31,6 @@ export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
-  publishClients?: (c: PublishCounty, work: string) => Clients,
 ) {
   const archive = createArchive(initial.storage);
   const pageRoot =
@@ -212,6 +208,7 @@ export function services(
             const pass = "history:" + c.backfill?.pass;
             progress.cursor =
               (await ctx.get<string>(pass)) ?? c.backfill?.startFrom;
+            progress.pass = c.backfill?.pass;
             if (c.recent && !progress.recent)
               progress.recent =
                 schedule(c.recent, now, progress.lastRecent) ?? undefined;
@@ -378,7 +375,6 @@ export function services(
     store: archive,
     root: join("data", "publish"),
     load,
-    clients: publishClients,
     done: (ctx, name) =>
       ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
   });
@@ -400,7 +396,12 @@ export function services(
         const queued = counts
           ? counts.recent + counts.history + counts.recovery + counts.delayed
           : 0;
-        if (progress?.cursor && progress.cursor < c.backfill.through && !queued)
+        if (
+          progress?.pass === c.backfill.pass &&
+          progress.cursor &&
+          progress.cursor < c.backfill.through &&
+          !queued
+        )
           backfill = c.backfill.pass;
       }
       ctx.set("publishNudge:" + name, now);

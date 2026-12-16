@@ -176,6 +176,8 @@ export function fakeCli(fail: string[] = []) {
       }
       case "validate":
         return { ok: true, report: { valid: true, error_count: 0 } };
+      case "upload":
+        return { ok: true, report: {} };
       case "export-tables": {
         const car = await readFile(args[1], "utf8");
         const path = opt("--atlas-page");

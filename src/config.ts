@@ -74,7 +74,6 @@ const publish = z.strictObject({
   allowReplace: z.boolean().default(false),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
 });
-export type Publish = z.infer<typeof publish>;
 const browser = z.discriminatedUnion("engine", [
   z.strictObject({
     engine: z.literal("chrome"),

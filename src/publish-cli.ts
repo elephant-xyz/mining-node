@@ -9,11 +9,7 @@ import {
   plan,
   type Last,
 } from "./mortgage-publish.ts";
-import {
-  defaultClients,
-  setup,
-  type PublishCounty,
-} from "./mortgage-publisher.ts";
+import { setup, type PublishCounty } from "./mortgage-publisher.ts";
 
 // Runs one county's mortgage publish stage as a dry run: every loan is
 // packaged and validated, the county CAR is hashed, validated and exported,
@@ -43,13 +39,7 @@ export async function dryRunCounty(
   } as PublishCounty;
   const archive = createArchive(config.storage);
   const root = join("data", "publish");
-  const { o, clients, work } = await setup(
-    c,
-    archive,
-    root,
-    config.updates,
-    defaultClients,
-  );
+  const { o, clients, work } = await setup(c, archive, root, config.updates);
   o.log = log;
   const release = await lock(work);
   try {
