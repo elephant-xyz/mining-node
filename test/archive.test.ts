@@ -209,9 +209,11 @@ test("resumes an interrupted upload, preserves original receipt on retries and r
   assert.deepEqual(await archive.get(index), original);
   await assert.rejects(archive.save(row, [pdf], url, 1), /conflict/i);
   // document.pdf is the page set's merge, never the conflicting download.
-  const merged = JSON.parse((await archive.get(index))!.toString()).merged;
+  const merged = JSON.parse(
+    (await archive.get(prefix + "merged.json"))!.toString(),
+  );
   assert.equal(digest((await archive.get(prefix + pdf.name))!), merged.sha256);
-  assert.equal((await collect(archive.list(prefix))).length, 4);
+  assert.equal((await collect(archive.list(prefix))).length, 5);
 });
 
 test("concurrent retries agree on a single immutable receipt", async (t) => {

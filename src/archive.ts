@@ -181,24 +181,41 @@ function parseManifest(raw: Buffer, row: Row) {
   for (const [field, value] of Object.entries(expected)) {
     if (manifest[field] !== value) throw invalid;
   }
-  const merged: Merged | undefined = manifest.merged;
-  if (
-    merged !== undefined &&
-    (pdf ||
-      merged?.key !== base + "document.pdf" ||
-      merged.contentType !== "application/pdf" ||
-      merged.pages !== files.length ||
-      !Number.isSafeInteger(merged.bytes) ||
-      merged.bytes <= 0 ||
-      typeof merged.sha256 !== "string" ||
-      !/^[a-f0-9]{64}$/.test(merged.sha256))
-  )
-    throw invalid;
-  return { ...expected, merged, receipt: manifest as Record<string, unknown> };
+  return { ...expected, files };
 }
 
-// A page set's pages merged, in order, into one PDF next to them.
-type Merged = Entry & { contentType: "application/pdf"; pages: number };
+// A page set's pages merged, in order, into one PDF next to them. Recorded in
+// its own create-only merged.json, so receipts are never rewritten.
+type Merged = Entry & {
+  contentType: "application/pdf";
+  pages: number;
+  receiptSha256: string;
+};
+
+function parseMerged(
+  raw: Buffer,
+  base: string,
+  manifest: { files: Entry[]; sha256: string },
+) {
+  let merged: Merged;
+  try {
+    merged = JSON.parse(raw.toString());
+  } catch {
+    throw new Error(`Invalid merge record ${base}merged.json`);
+  }
+  if (
+    merged?.key !== base + "document.pdf" ||
+    merged.contentType !== "application/pdf" ||
+    merged.pages !== manifest.files.length ||
+    merged.receiptSha256 !== manifest.sha256 ||
+    !Number.isSafeInteger(merged.bytes) ||
+    merged.bytes <= 0 ||
+    typeof merged.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(merged.sha256)
+  )
+    throw new Error(`Invalid merge record ${base}merged.json`);
+  return merged;
+}
 export type MergeResult = "merged" | "already" | "pdf" | "missing";
 
 type Config =
@@ -382,30 +399,37 @@ export function createArchive(
         throw new Error(`Corrupt archived file ${file.key}`);
       checkBytes(bytes, manifest.contentType === "application/pdf");
     }
-    if (manifest.merged && audit) {
-      const bytes = await get(manifest.merged.key);
+    const record =
+      audit && manifest.contentType !== "application/pdf"
+        ? await get(prefix(row) + "merged.json")
+        : null;
+    if (record) {
+      const merged = parseMerged(record, prefix(row), manifest);
+      const bytes = await get(merged.key);
       if (
         !bytes ||
-        bytes.length !== manifest.merged.bytes ||
-        digest(bytes) !== manifest.merged.sha256
+        bytes.length !== merged.bytes ||
+        digest(bytes) !== merged.sha256
       )
-        throw new Error(`Corrupt merged file ${manifest.merged.key}`);
+        throw new Error(`Corrupt merged file ${merged.key}`);
       checkBytes(bytes, true);
     }
     if (expectedHash && manifest.sha256 !== expectedHash)
       throw new Error("Document content conflict");
     return true;
   }
-  // Builds document.pdf from a committed page set and records it in the
-  // receipt. The PDF is a pure function of the pages, so a rerun after a crash
-  // between the two writes rewrites the same bytes.
+  // Builds document.pdf from a committed page set and records it in
+  // merged.json. Both writes are create-only. The PDF is a pure function of
+  // the pages, so a rerun after a crash between them finds identical bytes.
   async function merge(row: Row, known?: Buffer[]): Promise<MergeResult> {
     const base = prefix(row);
     const raw = await get(base + "index.json");
     if (!raw) return "missing";
     const manifest = parseManifest(raw, row);
     if (manifest.contentType === "application/pdf") return "pdf";
-    if (manifest.merged) {
+    const record = await get(base + "merged.json");
+    if (record) {
+      parseMerged(record, base, manifest);
       await log.record(row.county, base, true);
       return "already";
     }
@@ -430,13 +454,12 @@ export function createArchive(
       sha256: digest(pdf),
       contentType: "application/pdf",
       pages: pages.length,
+      receiptSha256: manifest.sha256,
     };
-    // Nothing references an unrecorded PDF, so replacing a stale one is safe.
-    await put(merged.key, pdf, true);
+    await put(merged.key, pdf);
     await put(
-      base + "index.json",
-      Buffer.from(JSON.stringify({ ...manifest.receipt, merged }, null, 2)),
-      true,
+      base + "merged.json",
+      Buffer.from(JSON.stringify(merged, null, 2)),
     );
     await log.record(row.county, base, true);
     return "merged";

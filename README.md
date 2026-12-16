@@ -155,7 +155,7 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 
 ## Merging page images into one PDF
 
-Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and adds a `merged` entry (`key`, `bytes`, `sha256`, `pages`) to `index.json`. The pages and the rest of the receipt stay as they were. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
+Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and records it in `merged.json` (`key`, `bytes`, `sha256`, `pages`, and the receipt's `receiptSha256`). Both are written create-only, like the pages and `index.json`; nothing is ever overwritten. On S3 the node's role needs `s3:PutObject` on `document.pdf` and `merged.json` for these counties, and may require `s3:if-none-match`. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
 
 To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads that config (or `MINING_CONFIG`) and uses the same storage credentials as the node. On a macOS install:
 
@@ -212,7 +212,7 @@ The fleet schedules ready work immediately through the same ownership, configura
 `counts.stored` includes `counts.skipped` (archive hits since this upgrade). Already known ledger IDs do not increment either count. For a separate integrity check in Node, import `createArchive` from `src/archive.ts` and call `await createArchive(config.storage).audit(row)` with a saved index row. This reads and hashes every file. It returns false for a missing receipt and throws on a mismatch. PDF validation covers file boundaries and hashes.
 
 - `indexes/<county>/<pass-id>/<from>-<to>.jsonl` holds recording metadata.
-- `documents/<ST>/<county>/<year>/<instrument>/` holds `document.pdf` or numbered PNGs and the final `index.json`. A page set also gets a merged `document.pdf`, recorded under `merged` in `index.json`. Join by `requestIdentifier`.
+- `documents/<ST>/<county>/<year>/<instrument>/` holds `document.pdf` or numbered PNGs and the final `index.json`. A page set also gets a merged `document.pdf`, recorded in `merged.json`. Join by `requestIdentifier`.
 - `progress/<county>-<year>.json` mirrors the latest county-wide snapshot for work touching that year. Restate remains authoritative for scheduling.
 
 ## Verification
