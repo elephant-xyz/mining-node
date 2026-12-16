@@ -7,7 +7,6 @@
 // publish stages.
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
 import type { Config, County } from "./config.ts";
 import { countyFips } from "./fips.ts";
 import { due } from "./publish-schedule.ts";
@@ -22,6 +21,8 @@ import {
   lock,
   plan,
   publicPage,
+  readLast,
+  writeJson,
   Blocked,
   type AtlasClient,
   type Cli,
@@ -193,7 +194,7 @@ export function mortgagePublisher(deps: {
           loans: s.lastBuild.loans,
           uploaded: s.last?.cid === s.lastBuild.cid ? s.lastBuild.loans : 0,
         });
-        return succeed(s, "unchanged", c, backfill);
+        return succeed(s, "unchanged", backfill);
       }
       for (let i = 0; ; i++) {
         const built = await step("build:" + i, ({ o }) => buildLoans(o, 10));
@@ -207,9 +208,7 @@ export function mortgagePublisher(deps: {
         // The block as it is now: a run can outlast a switch to a dry run or off.
         const now = (await deps.load()).counties[c.county]?.publish;
         if (!now?.enabled) throw new Blocked("publishing was turned off");
-        const saved = await readFile(join(work, "last.json"), "utf8")
-          .then((t) => JSON.parse(t) as Last)
-          .catch(() => undefined);
+        const saved = await readLast(work);
         const last = s.last
           ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
           : undefined;
@@ -230,7 +229,7 @@ export function mortgagePublisher(deps: {
             cids: [...(last?.cids ?? []), done.cid!],
             pr: done.pr,
           };
-          await writeFile(join(work, "last.json"), JSON.stringify(record));
+          await writeJson(join(work, "last.json"), record);
         }
         // Journal only what the status needs, never the loan list.
         return {
@@ -261,7 +260,7 @@ export function mortgagePublisher(deps: {
       } else
         s.counts.uploaded =
           s.last?.cid === s.lastBuild?.cid ? s.counts.loans : 0;
-      return succeed(s, result.outcome, c, backfill);
+      return succeed(s, result.outcome, backfill);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       s.stage = message.startsWith("blocked: ") ? "blocked" : "failed";
@@ -271,16 +270,12 @@ export function mortgagePublisher(deps: {
       return s;
     }
   }
-  function succeed(
-    s: PublisherStatus,
-    stage: Stage,
-    c: PublishCounty,
-    backfill?: string,
-  ) {
+  function succeed(s: PublisherStatus, stage: Stage, backfill?: string) {
     s.stage = stage;
     delete s.failingSince;
-    // A dry run leaves the finished backfill due for the first real publish.
-    if (s.reason === "backfill" && backfill && !c.publish.dryRun)
+    // Only a published build uses up the finished backfill; a dry run leaves
+    // it due for the first real publish.
+    if (s.reason === "backfill" && backfill && s.last?.cid === s.lastBuild?.cid)
       s.backfillPublished = backfill;
     return s;
   }

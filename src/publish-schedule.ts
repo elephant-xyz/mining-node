@@ -131,18 +131,14 @@ function instant(
   return guess;
 }
 
-// The latest scheduled instant at or before `now`, looking back up to 8 days
-// for weekday schedules (and 400 for sparse cron expressions); null if none.
-export function previousRun(
-  s: PublishSchedule,
-  now: number,
-  lookbackDays = "cron" in s ? 400 : 8,
-): number | null {
+// The latest scheduled instant at or before `now`, looking back up to 400
+// days (for sparse cron expressions); null if none.
+export function previousRun(s: PublishSchedule, now: number): number | null {
   const cron = asCron(s);
   const today = local(now, s.timeZone);
   const hours = [...cron.hour].sort((a, b) => b - a);
   const minutes = [...cron.minute].sort((a, b) => b - a);
-  for (let back = 0; back <= lookbackDays; back++) {
+  for (let back = 0; back <= 400; back++) {
     const date = new Date(Date.UTC(today.year, today.month - 1, today.day));
     date.setUTCDate(date.getUTCDate() - back);
     const [y, mo, d, wd] = [

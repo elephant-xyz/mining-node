@@ -370,11 +370,13 @@ async function readJson<T>(path: string, fallback: T): Promise<T> {
     throw e;
   }
 }
-async function writeJson(path: string, value: unknown) {
+export async function writeJson(path: string, value: unknown) {
   const tmp = path + ".tmp";
   await writeFile(tmp, JSON.stringify(value, null, 1) + "\n");
   await rename(tmp, path);
 }
+export const readLast = (work: string) =>
+  readJson<Last | undefined>(join(work, "last.json"), undefined);
 const exists = (path: string) =>
   stat(path).then(
     () => true,
@@ -524,10 +526,9 @@ export async function buildLoans(o: Options, limit = Infinity) {
   const worker = async () => {
     while (next < batch.length && !fatal) {
       const key = batch[next++];
-      const doc = docs.get(key);
+      const doc = docs.get(key)!;
       const state: LoanState = { input: inputs[key] };
       try {
-        if (!doc) throw new LoanFailed("document left the archive");
         const input = join(o.work, "inputs", key);
         const out = join(o.work, "loans", key);
         state.seeded = await prepareInput(o, doc, input);
@@ -549,7 +550,6 @@ export async function buildLoans(o: Options, limit = Infinity) {
         const report = r.report as {
           property_cid?: string;
           group_cid?: string;
-          error?: unknown;
         };
         if (!r.ok)
           throw new LoanFailed(
@@ -851,7 +851,6 @@ export type Finished = {
   loans?: number;
   keys?: string[];
   pr?: string;
-  out?: string;
 };
 export async function finish(
   o: Options & {
@@ -891,7 +890,7 @@ export async function finish(
   if (o.last?.cid === a.group.cid)
     return { outcome: "unchanged" as const, summary: a.summary, ...build };
   if (o.dryRun)
-    return { outcome: "dry-run" as const, summary: a.summary, ...build, out };
+    return { outcome: "dry-run" as const, summary: a.summary, ...build };
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
   // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
   // node's environment.

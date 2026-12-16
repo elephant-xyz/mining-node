@@ -7,7 +7,7 @@ import {
   finish,
   lock,
   plan,
-  type Last,
+  readLast,
 } from "./mortgage-publish.ts";
 import { setup, type PublishCounty } from "./mortgage-publisher.ts";
 
@@ -51,9 +51,7 @@ export async function dryRunCounty(
     log(
       `${county}: ${built.ok} loans built, ${built.failed} failed, ${built.pending} not built yet`,
     );
-    const last = await readFile(join(work, "last.json"), "utf8")
-      .then((t) => JSON.parse(t) as Last)
-      .catch(() => undefined);
+    const last = await readLast(work);
     const result = await finish({
       ...o,
       ...clients,

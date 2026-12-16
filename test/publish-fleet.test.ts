@@ -86,8 +86,9 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
     (d) => (d as { name: string }).name === "HarvestFleet",
   );
   const handlers = handlersOf(fleet);
+  const county: { cursor: string; pass?: string } = { cursor: "2024-12-31" };
   const ctx = fakeFleet("studio", {
-    "HarvestCounty/status": { cursor: "2024-12-31", pass: "initial" },
+    "HarvestCounty/status": county,
     "DocumentLedger/status": {
       delayed: 0,
       recent: 0,
@@ -116,6 +117,16 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
   await handlers.publishDone(ctx, { name: "duval" });
   await handlers.reconcile(ctx);
   assert.equal(nudges().length, 2);
+  // A cursor left by another backfill pass is not this pass finishing.
+  county.pass = "older";
+  ctx.tick(60000);
+  await handlers.publishDone(ctx, { name: "duval" });
+  await handlers.reconcile(ctx);
+  assert.equal(nudges().length, 3);
+  assert.equal(
+    (nudges()[2].input as { backfill?: string }).backfill,
+    undefined,
+  );
   assert.ok(
     runtime.definitions.some(
       (d) => (d as { name: string }).name === "MortgagePublisher",

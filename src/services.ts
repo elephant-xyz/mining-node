@@ -397,8 +397,9 @@ export function services(
           ? counts.recent + counts.history + counts.recovery + counts.delayed
           : 0;
         if (
-          progress?.pass === c.backfill.pass &&
-          progress.cursor &&
+          // A cursor saved before `pass` was recorded counts as this pass.
+          progress?.cursor &&
+          (progress.pass ?? c.backfill.pass) === c.backfill.pass &&
           progress.cursor < c.backfill.through &&
           !queued
         )
