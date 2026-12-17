@@ -221,3 +221,25 @@ test("a manual live publish refuses disabled publishing before looking up the CL
   );
   await assert.rejects(publishCounty(file, "duval"), /publishing is disabled/);
 });
+
+test("prepare takes a built-in source or the county's own ZIPs, never both or neither", () => {
+  const source = "permits.example.gov";
+  const bare = {
+    packagePath: undefined,
+    sha256: undefined,
+    docTypes: undefined,
+  };
+  const prepare = (p: object) =>
+    load({ enabled: true }, { ...bare, prepare: p });
+  const c = prepare({ source }).counties.duval;
+  assert.equal(c.prepare?.source, source);
+  assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
+  const zip = { workflowZip: "/tmp/w.zip", sha256: "a".repeat(64) };
+  assert.throws(() => prepare({ source, ...zip }), /not both/);
+  assert.throws(() => prepare({}), /needs a source, or workflowZip/);
+  assert.throws(() => prepare({ workflowZip: "/tmp/w.zip" }), /needs a source/);
+  assert.equal(
+    load(undefined, { dataGroup: "Sales History" }).counties.duval.dataGroup,
+    "Sales History",
+  );
+});

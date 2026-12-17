@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { promisify } from "node:util";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join, dirname, basename } from "node:path";
 import { prepareRun, localCdpUrl, validateRange } from "./cli-prepare.ts";
@@ -8,7 +10,26 @@ import { stage } from "./updates.ts";
 import { elephantCli, groupKey, lock, type Cli } from "./mortgage-publish.ts";
 import { verifiedPackage } from "./runner.ts";
 
+// The flags for a script elephant-cli has built in. Counties are named
+// "san-diego-ca" here and "San_Diego" there; the CLI matches in any case.
+export function builtIn(c: County) {
+  if (!c.prepare?.source) return null;
+  const county =
+    c.prepare.county ??
+    c.county
+      .replace(new RegExp("-" + c.state + "$", "i"), "")
+      .replaceAll("-", " ");
+  return ["--state", c.state, "--county", county, "--source", c.prepare.source];
+}
+
 export async function resolveCli(root: string) {
+  // For testing an unreleased elephant-cli: the node uses this binary as it is.
+  const local = process.env.ELEPHANT_CLI_BIN;
+  if (local) {
+    const { stdout } = await promisify(execFile)(local, ["--version"]);
+    const version = stdout.trim().replace(/^elephant-cli /, "") + "-local";
+    return { cli: elephantCli(local), version };
+  }
   const pin = await ensureElephantCli(join(root, "publish"));
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
@@ -25,14 +46,17 @@ export async function prepareBatch(
   log: (line: string) => void = () => {},
 ) {
   if (!c.prepare) throw Error(c.county + " has no prepare block");
-  const { bytes } = await verifiedPackage({
-    packagePath: c.prepare.workflowZip,
-    sha256: c.prepare.sha256,
-  });
-  const cache = join(dirname(runDir), ".workflows");
-  await mkdir(cache, { recursive: true });
-  const workflowZip = join(cache, c.prepare.sha256 + ".zip");
-  await stage(workflowZip, bytes);
+  let script = builtIn(c)?.concat("--data-group", c.dataGroup);
+  if (!script) {
+    const { workflowZip: packagePath, sha256 } = c.prepare;
+    if (!packagePath || !sha256) throw Error(c.county + " has no workflow");
+    const { bytes } = await verifiedPackage({ packagePath, sha256 });
+    const cache = join(dirname(runDir), ".workflows");
+    await mkdir(cache, { recursive: true });
+    const workflowZip = join(cache, sha256 + ".zip");
+    await stage(workflowZip, bytes);
+    script = ["--prepare-zip", workflowZip];
+  }
   let cli = extra.cli;
   if (!cli) {
     const pin = await resolveCli("data");
@@ -43,7 +67,7 @@ export async function prepareBatch(
   await mkdir(completed, { recursive: true });
   return prepareRun({
     county: c.county,
-    workflowZip,
+    script,
     params: c.prepare.params,
     ...range,
     runDir,

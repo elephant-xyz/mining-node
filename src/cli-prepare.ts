@@ -17,7 +17,7 @@ import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 export type PrepareOptions = {
   county: string;
-  workflowZip: string; // verified by the caller
+  script: string[]; // the flags that name the workflow: a verified ZIP, or a built-in source
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
@@ -118,8 +118,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const paramsPath = join(o.runDir, "params.json");
   await writeFile(paramsPath, JSON.stringify(o.params));
   const common = [
-    "--prepare-zip",
-    o.workflowZip,
+    ...o.script,
     "--params",
     paramsPath,
     "--timeout-ms",

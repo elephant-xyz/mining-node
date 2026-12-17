@@ -28,7 +28,7 @@ import {
 } from "../src/mortgage-publish.ts";
 
 // Convenience for running both stages manually.
-async function publishPrepared(o: PublishOptions & { transformZip: string }) {
+async function publishPrepared(o: PublishOptions & { script: string[] }) {
   const { failed } = await transformPrepared(o);
   const published = await publishValidated(o);
   return { ...published, failed };
@@ -126,8 +126,8 @@ const base = {
   state: "FL",
   fips: "12031",
   dataGroup: "Permit",
-  transformZip: "/tmp/permit-transform.zip",
-  transformSha256: "c".repeat(64),
+  script: ["--transform-zip", "/tmp/permit-transform.zip"],
+  transform: "cccccccccccc",
   cliVersion: "2.5.0",
   repo: "elephant-xyz/atlas",
   dryRun: false,

@@ -40,7 +40,7 @@ export type PublishOptions = {
   dataGroup: string;
   prepareRoot: string; // data/prepare/<county>/<group>: one folder per run
   work: string; // data/publish-runs/<county>/<group>
-  transformSha256: string;
+  transform: string; // what transformed the records, for the pull request
   cli: Cli;
   cliVersion: string;
   atlas: AtlasClient;
@@ -103,7 +103,7 @@ export async function preparedZips(prepareRoot: string) {
 type TransformOptions = Pick<
   PublishOptions,
   "work" | "prepareRoot" | "county" | "cli" | "dataGroup" | "log"
-> & { transformZip: string; timeoutMs?: number; limit?: number };
+> & { script: string[]; timeoutMs?: number; limit?: number };
 
 function recordName(zip: string) {
   return basename(dirname(dirname(zip))) + "-" + basename(zip);
@@ -158,8 +158,7 @@ export async function transformPrepared(o: TransformOptions) {
         "transform",
         "--input-zip",
         zip,
-        "--transform-zip",
-        o.transformZip,
+        ...o.script,
         "--data-group",
         o.dataGroup,
         "--embed-captures",
@@ -305,7 +304,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
           `| replaces | \`${foreign}\`, a ${key} group this node did not publish |`,
         ]
       : []),
-    `| configured transform package | \`${o.transformSha256.slice(0, 12)}\` |`,
+    `| transform | \`${o.transform}\` |`,
     `| elephant-cli | ${o.cliVersion} |`,
     "",
     "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",

@@ -108,7 +108,7 @@ const source = z
     // written before this field keep working.
     dataGroup: z
       .string()
-      .regex(/^[A-Z][A-Za-z]{0,62}$/)
+      .regex(/^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$/)
       .default("Mortgage"),
     // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
     // run this county's workflow ZIP (one handler.js) and the node keeps
@@ -116,9 +116,17 @@ const source = z
     // county and data group itself, the county names its ZIP here.
     prepare: z
       .strictObject({
-        workflowZip: absolute,
+        // Either a source whose scripts elephant-cli has built in (a folder of
+        // elephant-xyz/cli-configurations: state, county, data group, source
+        // host), or the county's own workflow ZIP.
+        source: z.hostname().optional(),
+        county: z.string().min(1).optional(), // default: from the config name
+        workflowZip: absolute.optional(),
         batchSize: z.int().positive().max(100).optional(),
-        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        sha256: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
         params: z.record(z.string(), z.unknown()).default({}),
         timeoutMs: z.int().min(1000).max(3600000).default(300000),
         // The transform script that turns each prepared.zip into the data
@@ -176,8 +184,21 @@ const source = z
   })
   .transform(({ exitIp: _legacy, ...county }, ctx) => {
     const { prepare, publish } = county;
-    const packagePath = county.packagePath ?? prepare?.workflowZip;
-    const sha256 = county.sha256 ?? prepare?.sha256;
+    if (prepare?.source) {
+      if (prepare.workflowZip || prepare.sha256 || prepare.transform)
+        ctx.addIssue({
+          code: "custom",
+          message: "prepare takes a source or ZIPs, not both",
+        });
+      prepare.transform = { packagePath: "", sha256: "" };
+    } else if (prepare && (!prepare.workflowZip || !prepare.sha256))
+      ctx.addIssue({
+        code: "custom",
+        message: "prepare needs a source, or workflowZip and sha256",
+      });
+    const packagePath =
+      county.packagePath ?? prepare?.workflowZip ?? prepare?.source;
+    const sha256 = county.sha256 ?? prepare?.sha256 ?? prepare?.source;
     if (!packagePath || !sha256 || (!prepare && !county.docTypes)) {
       ctx.addIssue({
         code: "custom",

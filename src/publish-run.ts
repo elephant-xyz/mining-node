@@ -16,7 +16,7 @@ import {
   type AtlasClient,
   type Cli,
 } from "./mortgage-publish.ts";
-import { resolveCli } from "./prepare-cli.ts";
+import { builtIn, resolveCli } from "./prepare-cli.ts";
 import { stage } from "./updates.ts";
 import { verifiedPackage } from "./runner.ts";
 
@@ -51,13 +51,14 @@ export async function transformBatch(
       prepareRoot,
       county: c.county,
       dataGroup: c.dataGroup,
-      transformZip,
+      script: builtIn(c) ?? ["--transform-zip", transformZip],
       limit,
       log,
       timeoutMs: c.publish?.timeoutMs,
       cli: async (args, timeout) => {
         if (!cli) {
-          await stage(transformZip, (await verifiedPackage(source)).bytes);
+          if (!builtIn(c))
+            await stage(transformZip, (await verifiedPackage(source)).bytes);
           cli = (await resolve()).cli;
         }
         return cli(args, timeout).catch((e) => ({
@@ -106,7 +107,10 @@ export async function publishSnapshot(
       dataGroup: c.dataGroup,
       work,
       prepareRoot,
-      transformSha256: transform.sha256,
+      transform:
+        builtIn(c)
+          ?.filter((_, i) => i % 2)
+          .join(" / ") ?? transform.sha256.slice(0, 12),
       cli,
       cliVersion: version,
       atlas,

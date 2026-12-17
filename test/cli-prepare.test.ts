@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
+  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -12,7 +13,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localCdpUrl, prepareRun } from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
-import { prepareBatch, prepareCounty } from "../src/prepare-cli.ts";
+import {
+  builtIn,
+  prepareBatch,
+  prepareCounty,
+  resolveCli,
+} from "../src/prepare-cli.ts";
 import { readConfig } from "../src/config.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 
@@ -56,7 +62,7 @@ async function run(
   const waits: number[] = [];
   const result = await prepareRun({
     county: "duval",
-    workflowZip: "/tmp/workflow.zip",
+    script: ["--prepare-zip", "/tmp/workflow.zip"],
     params: { portal: "x" },
     from: "2026-12-01",
     to: "2026-12-02",
@@ -477,4 +483,79 @@ esac
   });
   // Other commands still treat exit 2 as "could not run".
   await assert.rejects(cli(["hash"]), /could not run/);
+});
+
+test("a source names the script elephant-cli has built in, with no ZIP on disk", async () => {
+  const county = (name: string, state: string, extra: object = {}) => ({
+    ...readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/x" },
+        counties: {
+          [name]: {
+            owner: "studio",
+            state,
+            site: name,
+            hosts: ["a.example"],
+            backfill: { startFrom: "2026-12-01", through: "2026-11-01" },
+            ...extra,
+          },
+        },
+      }),
+    ).counties[name],
+    county: name,
+  });
+  const c = county("san-diego-ca", "CA", {
+    dataGroup: "Property Improvement",
+    prepare: { source: "permits.example.gov", params: { a: 1 } },
+  });
+  const flags = [
+    "--state",
+    "CA",
+    "--county",
+    "san diego",
+    "--source",
+    "permits.example.gov",
+  ];
+  assert.deepEqual(builtIn(c), flags);
+  const named = { source: "a.example", county: "De Kalb" };
+  assert.equal(
+    builtIn(county("dekalb-permits", "GA", { prepare: named }))?.[3],
+    "De Kalb",
+  );
+  const zips = { workflowZip: "/tmp/p.zip", sha256: "b".repeat(64) };
+  assert.equal(builtIn(county("duval", "FL", { prepare: zips })), null);
+
+  const { cli, calls } = fakeCli(rows.slice(0, 1));
+  const root = await mkdtemp(join(tmpdir(), "built-in-"));
+  await prepareBatch(
+    c,
+    join(root, "run"),
+    { from: "2026-12-01", to: "2026-12-01" },
+    { cli },
+  );
+  for (const args of calls) {
+    assert.deepEqual(args.slice(2, 8), flags);
+    assert.equal(
+      args[args.indexOf("--data-group") + 1],
+      "Property Improvement",
+    );
+    assert.ok(!args.includes("--prepare-zip"));
+  }
+  assert.ok(!(await readdir(root)).includes(".workflows"));
+});
+
+test("ELEPHANT_CLI_BIN runs a local elephant-cli build and says so", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "local-cli-"));
+  const bin = join(root, "elephant-cli");
+  await writeFile(
+    bin,
+    '#!/bin/sh\n[ "$1" = --version ] && echo "elephant-cli 9.9.9" || echo \'{"ran":true}\'\n',
+  );
+  await chmod(bin, 0o755);
+  process.env.ELEPHANT_CLI_BIN = bin;
+  t.after(() => delete process.env.ELEPHANT_CLI_BIN);
+  const { cli, version } = await resolveCli(root);
+  assert.equal(version, "9.9.9-local");
+  assert.deepEqual((await cli(["validate", "x"])).report, { ran: true });
 });

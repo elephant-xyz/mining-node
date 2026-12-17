@@ -278,23 +278,34 @@ counties:
     backfill: { startFrom: "2026-12-01", through: "2026-01-01" }
     recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 1 }
     prepare:
-      workflowZip: /absolute/path/to/permits-workflow.zip
-      sha256: "<SHA-256 of the workflow ZIP>"
+      source: permits.example.org # a script built into elephant-cli
       params: {}
       batchSize: 10
-      transform:
-        packagePath: /absolute/path/to/permits-transform.zip
-        sha256: "<SHA-256 of the transform ZIP>"
     publish:
       enabled: true
       dryRun: true
       atlasRepo: elephant-xyz/atlas
 ```
 
+`prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). The county comes from its config name without the state (`san-diego-ca` is `San_Diego`); set `prepare.county` when the two differ. The script must export `list`, because the node asks for new records by date. This needs an elephant-cli release with `--source`.
+
+To use your own scripts, replace `source` with ZIPs that each hold one `handler.js`:
+
+```yaml
+prepare:
+  workflowZip: /absolute/path/to/permits-workflow.zip
+  sha256: "<SHA-256 of the workflow ZIP>"
+  transform:
+    packagePath: /absolute/path/to/permits-transform.zip
+    sha256: "<SHA-256 of the transform ZIP>"
+```
+
+To test an unreleased elephant-cli, start the node with `ELEPHANT_CLI_BIN` set to the binary. Set `ELEPHANT_CLI_CONFIGURATIONS` to a cli-configurations checkout to test scripts that are not merged. Set neither in production: the node then runs that binary as it is, without checking its release.
+
 Run the node normally. Restate schedules three independent workers per county. Each worker holds only its own lock. During continuous work the node checks for the latest stable elephant-cli release every 15 minutes and verifies it before use. If a refresh fails, the running process keeps its last verified release.
 
 1. **Prepare** lists one date at a time and fetches up to `prepare.batchSize` rows per batch (default 10, range 1–100). Configure `recent`, `backfill` or both. Recent work takes priority over backfill. The first recent run covers the last `lookbackDays` completed local days. Later runs pick up newly completed days, including any missed during downtime. The node checkpoints each row and exposes a ZIP only after the fetch succeeds. It retries incomplete listings and failed rows while continuing other dates. Repeated failures double the delay from `retryMs` up to one day. A rate limit pauses portal work and respects the site's cooldown. Scheduled list and fetch calls each consume one site permit. A dedicated Chrome profile must already be running for browser workflows.
-2. **Transform** starts as soon as batches become available, alongside the next preparation batch. It transforms and validates each prepared ZIP. Only successful outputs enter the validated directory. Failed inputs stay available for retry. Leave out `prepare.transform` and disable publishing to collect inputs only.
+2. **Transform** starts as soon as batches become available, alongside the next preparation batch. It transforms and validates each prepared ZIP. Only successful outputs enter the validated directory. Failed inputs stay available for retry. With your own ZIPs, leave out `prepare.transform` and disable publishing to collect inputs only.
 3. **Publish** takes a snapshot at the top of each UTC hour by default. The fleet checks the schedule about once a minute. Override it with `publish.schedule` if needed. A snapshot includes previously merged records and all newly validated records for that county and group. Later validations wait for the next snapshot. The publisher hashes the group into one CAR, validates it and exports tables. Empty batches cause no upload. If the open PR already covers the snapshot, the worker skips the build. An unchanged CID skips both uploads and the PR update.
 
 Publishing is off by default. With `publish.enabled: true`, dry runs build and check the snapshot locally. Set `dryRun: false` and provide the upload credentials and `ATLAS_GITHUB_TOKEN` described above to upload the CAR and tables and open or update one Atlas PR per county and group. Review the existing Atlas group before using `allowReplace`. An unrelated group is protected by default.

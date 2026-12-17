@@ -769,6 +769,7 @@ test(
 test("the Atlas group key, PR text and branch follow the county's data group", () => {
   assert.equal(groupKey("Mortgage"), "mortgage");
   assert.equal(groupKey("Permit"), "permit");
+  assert.equal(groupKey("Property Improvement"), "property_improvement");
   const pr = pullRequest(
     {
       state: "FL",

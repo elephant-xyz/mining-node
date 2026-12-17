@@ -466,7 +466,8 @@ async function acquire(path: string) {
 }
 
 // The key of a data group on an Atlas county page: Mortgage -> mortgage.
-export const groupKey = (dataGroup: string) => dataGroup.toLowerCase();
+export const groupKey = (dataGroup: string) =>
+  dataGroup.toLowerCase().replaceAll(" ", "_");
 
 // ---- The stage ---------------------------------------------------------------
 
