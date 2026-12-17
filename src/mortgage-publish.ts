@@ -20,7 +20,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   link,
   mkdir,
-  open,
   readFile,
   rename,
   rm,
@@ -393,7 +392,7 @@ export type Last = {
   pr?: string;
 };
 
-async function readJson<T>(path: string, fallback: T): Promise<T> {
+export async function readJson<T>(path: string, fallback: T): Promise<T> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as T;
   } catch (e) {
@@ -423,16 +422,21 @@ export async function lock(work: string) {
   const path = join(work, ".lock");
   for (let i = 0; i < 2; i++) {
     try {
-      const f = await open(path, "wx");
-      await f.write(String(process.pid));
-      await f.close();
+      // A second process must never observe an empty lock as a dead PID.
+      const tmp = path + "." + randomUUID();
+      await writeFile(tmp, String(process.pid), { flag: "wx" });
+      try {
+        await link(tmp, path);
+      } finally {
+        await rm(tmp, { force: true });
+      }
       return () => rm(path, { force: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
       let alive = false;
       try {
-        alive = pid > 0 && pid !== process.pid && process.kill(pid, 0);
+        alive = pid > 0 && process.kill(pid, 0);
       } catch {}
       if (alive) throw Error("Another publish is running (pid " + pid + ")");
       await rm(path, { force: true });

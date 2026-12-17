@@ -117,6 +117,7 @@ const source = z
     prepare: z
       .strictObject({
         workflowZip: absolute,
+        batchSize: z.int().positive().max(100).optional(),
         sha256: z.string().regex(/^[0-9a-f]{64}$/),
         params: z.record(z.string(), z.unknown()).default({}),
         timeoutMs: z.int().min(1000).max(3600000).default(300000),
@@ -130,11 +131,14 @@ const source = z
           .optional(),
       })
       .optional(),
-    packagePath: absolute,
-    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    packagePath: absolute.optional(),
+    sha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     hosts: z.array(z.hostname()).min(1),
     params: z.record(z.string(), z.unknown()).default({}),
-    docTypes: z.array(z.string().min(1)).min(1),
+    docTypes: z.array(z.string().min(1)).min(1).optional(),
     // Read old configs without carrying obsolete network settings into sessions.
     exitIp: z.unknown().optional(),
     requiresDisclaimer: z.boolean().default(false),
@@ -170,7 +174,27 @@ const source = z
       })
       .optional(),
   })
-  .transform(({ exitIp: _legacy, ...county }) => county);
+  .transform(({ exitIp: _legacy, ...county }, ctx) => {
+    const { prepare, publish } = county;
+    const packagePath = county.packagePath ?? prepare?.workflowZip;
+    const sha256 = county.sha256 ?? prepare?.sha256;
+    if (!packagePath || !sha256 || (!prepare && !county.docTypes)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Missing handler packagePath, sha256 or docTypes",
+      });
+      return z.NEVER;
+    }
+    if (prepare && publish?.enabled) {
+      if (!prepare.transform)
+        ctx.addIssue({
+          code: "custom",
+          message: "CLI publishing needs prepare.transform",
+        });
+      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
+    }
+    return { ...county, packagePath, sha256, docTypes: county.docTypes ?? [] };
+  });
 const schema = z.strictObject({
   platform: updatesSchema.optional(),
   updates: updatesSchema.optional(),

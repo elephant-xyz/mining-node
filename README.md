@@ -262,47 +262,57 @@ The fleet schedules ready work immediately through the same ownership, configura
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary, `CHROME_PATH` to a Chrome executable, and `CAMOUCAT_PYTHON` to a Python interpreter with `camoucat==0.5.12` installed to include all local integration suites. The tests use temporary storage, synthetic responses, local HTTP and WebSocket servers and mocked AWS and GitHub calls. No live county or production storage is required.
 
-## New prepare path (elephant-cli)
+## Continuous mining with elephant-cli
 
-A county can be fetched by `elephant-cli prepare` instead of the node's own handlers. The node runs the county's workflow ZIP and keeps whatever each fetch returns. It makes no decisions about the records: no identity and no "already have it" check. Needs elephant-cli 2.5.0 or later, installed the same way as for publishing.
+Add a `prepare` block to select the CLI workflow for a county. Counties without it keep their existing archive and mortgage publisher. Use the same node ownership, site, host and date settings as above. The CLI workflow does not require a separate top-level handler package, digest or document types.
 
 ```yaml
 counties:
-  duval-permits:
+  duval:
+    enabled: true
+    owner: studio
+    state: FL
+    site: duval-permits
+    hosts: [permits.example.org]
     dataGroup: Permit
+    backfill: { startFrom: "2026-12-01", through: "2026-01-01" }
+    recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 1 }
     prepare:
-      workflowZip: /absolute/path/to/permits-workflow.zip # one handler.js with list and fetch
-      sha256: "<sha256 of the ZIP>"
-      params: {} # passed to the workflow as --params
-      timeoutMs: 300000
+      workflowZip: /absolute/path/to/permits-workflow.zip
+      sha256: "<SHA-256 of the workflow ZIP>"
+      params: {}
+      batchSize: 10
+      transform:
+        packagePath: /absolute/path/to/permits-transform.zip
+        sha256: "<SHA-256 of the transform ZIP>"
+    publish:
+      enabled: true
+      dryRun: true
+      atlasRepo: elephant-xyz/atlas
 ```
 
-For now, run it outside the scheduler, from the node's working directory:
+Run the node normally. Restate schedules three independent workers per county. Each worker holds only its own lock. The node checks for a verified elephant-cli release (2.5.0 or newer) every 15 minutes during continuous work.
+
+1. **Prepare** lists one date at a time and fetches up to `prepare.batchSize` rows per batch (default 10, range 1–100). Configure `recent`, `backfill` or both. A recent window takes priority over backfill. The node checkpoints each row and exposes a ZIP only after the fetch succeeds. It retries incomplete listings and failed rows while continuing other dates. A rate limit pauses portal work and respects the site's cooldown. Scheduled list and fetch calls each consume one site permit. A dedicated Chrome profile must already be running for browser workflows.
+2. **Transform** starts as soon as batches become available, alongside the next preparation batch. It transforms and validates each prepared ZIP. Only successful outputs enter the validated directory. Failed inputs stay available for retry. Leave out `prepare.transform` and disable publishing to collect inputs only.
+3. **Publish** takes a snapshot at the top of each UTC hour by default. The fleet checks the schedule about once a minute. Override it with `publish.schedule` if needed. A snapshot includes previously merged records and all newly validated records for that county and group. Later validations wait for the next snapshot. The publisher hashes the group into one CAR, validates it and exports tables. Empty batches cause no upload. An unchanged CID skips both uploads and the PR update.
+
+Publishing is off by default. With `publish.enabled: true`, dry runs build and check the snapshot locally. Set `dryRun: false` and provide the upload credentials and `ATLAS_GITHUB_TOKEN` described above to upload the CAR and tables and open or update one Atlas PR per county and group. Review the existing Atlas group before using `allowReplace`. An unrelated group is protected by default.
+
+### Progress and recovery
+
+Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/status` and `/MiningWorker/duval-publish/status` through Restate. The heartbeat reports the backfill cursor and counts for validation, upload and publication. Counts measure ZIP inputs, so repeated input records can contribute more than once.
+
+Keep both directories on persistent local storage and transfer them with the county. There is no S3 copy of CLI outputs.
+
+- `data/prepare/<county>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
+- `data/publish-runs/<county>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
+
+### Manual runs
+
+From the node's working directory, use the same configuration for a bounded preparation run or a one-off build. Repeating a date range resumes its unfinished manual run. Once complete, repeating it starts a new run. The manual publisher processes any outstanding transforms before building a snapshot. A live run requires both the county and publishing to be enabled.
 
 ```bash
-npm run prepare-run -- duval-permits --from 2026-12-01 --to 2026-12-01 --limit 5
+npm run prepare-run -- duval --from 2026-12-01 --to 2026-12-01 --limit 5
+npm run publish-run -- duval --dry-run
 ```
-
-The run lists the date range with `prepare list`, then runs `prepare fetch` for each record, one at a time and at least `pacing.minGapMs` apart. A county with a dedicated Chrome profile passes that browser through `--cdp-url`; `--cdp-url` on the command line overrides it. An HTTP 429 stops the run. Everything lands in `data/prepare/<county>/<group>/<from>_<to>-<time>/`: `rows.jsonl`, `records/<n>.json`, `prepared/<n>.zip` and `run.json`, the summary. A listing is `complete` only when the site's total matches, nothing was truncated and the workflow reported no gaps. These ZIPs stay on the node's disk; there is no S3 copy.
-
-### Publishing what the prepare path left on disk
-
-Give the county a transform script and a `publish` block:
-
-```yaml
-prepare:
-  # … workflowZip, sha256 as above
-  transform:
-    { packagePath: /absolute/path/to/transform.zip, sha256: "<sha256>" }
-publish: { atlasRepo: elephant-xyz/atlas, dryRun: true }
-```
-
-Then, from the node's working directory:
-
-```bash
-npm run publish-run -- duval-permits --dry-run
-```
-
-Every `prepared.zip` under `data/prepare/<county>/<group>/` is transformed with `--data-group` and validated. Together with the records already published, they're hashed into one county CAR, which is validated and exported. Without `--dry-run`, and with `publish.dryRun: false`, the CAR and tables are uploaded and one Atlas pull request is opened or updated on `mining-node/<group>-<st>-<county>`. Work and state live in `data/publish-runs/<county>/<group>/`.
-
-Each run first checks the last proposal. Once its pull request is merged, the prepared ZIPs it published are deleted, along with the run folders they emptied. A ZIP that failed to transform or validate stays on disk and is tried again on the next run. Their transformed records stay in `records/` and go into every later CAR, because a publish replaces the whole group on Atlas. A pull request closed without merging deletes nothing.

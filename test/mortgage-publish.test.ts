@@ -444,6 +444,7 @@ test("one publish per county work directory at a time", async (t) => {
   // A lock left by a process that died is taken over.
   await writeFile(join(root, ".lock"), "999999");
   const release = await lock(root);
+  await assert.rejects(lock(root), /Another publish is running/);
   await release();
 });
 
@@ -792,4 +793,31 @@ test("the Atlas group key, PR text and branch follow the county's data group", (
   assert.match(pr.body, /^Permit group for duval/);
   assert.match(pr.body, /\| groups\.permit cid \| `bafy` \|/);
   assert.doesNotMatch(pr.title + pr.body, /mortgage/i);
+});
+
+test("the legacy operator endpoint cannot publish a CLI county", async (t) => {
+  const { root, store } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const publisher = mortgagePublisher({
+    root,
+    store,
+    load: async () =>
+      ({
+        nodeId: "studio",
+        counties: {
+          duval: {
+            owner: "studio",
+            prepare: {},
+            publish: { enabled: true, dryRun: true },
+          },
+        },
+      }) as never,
+    resolveCli: async () => {
+      throw Error("unexpected legacy run");
+    },
+  });
+  await assert.rejects(
+    handlersOf(publisher).run(fakeContext("duval")),
+    /not enabled/,
+  );
 });

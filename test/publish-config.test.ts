@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { publishCounty } from "../src/publish-run.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readConfig } from "../src/config.ts";
@@ -165,4 +169,55 @@ test("a county carries its data group as input, Mortgage for older configs", () 
   );
   for (const bad of ["permit", "Per mit", "", "Permit/x"])
     assert.throws(() => load(undefined, { dataGroup: bad }), /dataGroup/);
+});
+
+test("a CLI county needs no legacy handler and publishes hourly by default", () => {
+  const transform = {
+    packagePath: "/tmp/transform.zip",
+    sha256: "b".repeat(64),
+  };
+  const input = {
+    enabled: true,
+    packagePath: undefined,
+    sha256: undefined,
+    docTypes: undefined,
+    prepare: {
+      workflowZip: "/tmp/workflow.zip",
+      sha256: county.sha256,
+      batchSize: 5,
+      transform,
+    },
+  };
+  const c = load({ enabled: true }, input).counties.duval;
+  assert.equal(c.prepare?.batchSize, 5);
+  assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
+  assert.equal(c.publish?.dryRun, true);
+  assert.throws(() => load(undefined, { ...input, prepare: undefined }));
+  assert.throws(
+    () =>
+      load(
+        { enabled: true },
+        { ...input, prepare: { ...input.prepare, transform: undefined } },
+      ),
+    /transform/,
+  );
+});
+
+test("a manual live publish refuses disabled publishing before looking up the CLI", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => {
+    throw Error("unexpected network");
+  });
+  const root = await mkdtemp(join(tmpdir(), "disabled-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "config.yaml");
+  const prepare = {
+    workflowZip: county.packagePath,
+    sha256: county.sha256,
+    transform: { packagePath: county.packagePath, sha256: county.sha256 },
+  };
+  await writeFile(
+    file,
+    JSON.stringify(load({ dryRun: false }, { prepare, enabled: true })),
+  );
+  await assert.rejects(publishCounty(file, "duval"), /publishing is disabled/);
 });

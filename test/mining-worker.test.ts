@@ -1,0 +1,281 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fakePackage } from "./fake-publish.ts";
+import { readConfig } from "../src/config.ts";
+import {
+  miningWorker,
+  type Completion,
+  type Stage,
+  type WorkerStatus,
+} from "../src/mining-worker.ts";
+import type { Cli } from "../src/mortgage-publish.ts";
+
+async function setup(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "pipeline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pkg = await fakePackage(root);
+  const c = {
+    ...readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        counties: {
+          duval: {
+            enabled: true,
+            owner: "studio",
+            site: "clerk",
+            hosts: ["clerk.example"],
+            state: "FL",
+            dataGroup: "Permit",
+            prepare: {
+              workflowZip: pkg.packagePath,
+              sha256: pkg.sha256,
+              transform: pkg,
+              batchSize: 1,
+            },
+            backfill: { startFrom: "2026-02-02", through: "2026-02-01" },
+            publish: { enabled: true, dryRun: false },
+          },
+        },
+      }),
+    ).counties.duval,
+    county: "duval",
+  };
+  const fetched: string[] = [];
+  const releases: number[] = [];
+  const portal = {
+    limited: false,
+    bad: "",
+    offline: false,
+    wait: Promise.resolve(),
+  };
+  const hashes: string[][] = [];
+  const uploads: string[] = [];
+  const proposals: string[] = [];
+  const cli: Cli = async (args) => {
+    const flag = (key: string) => args[args.indexOf(key) + 1];
+    if (args[1] === "list") {
+      const date = flag("--from");
+      await writeFile(
+        flag("--output-jsonl"),
+        [1, 2].map((i) => JSON.stringify(date + "-" + i)).join("\n"),
+      );
+      return { ok: true, report: { count: 2, portal_total: 2 } };
+    }
+    if (args[1] === "fetch") {
+      if (portal.limited)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", retry_after_seconds: 120 },
+        };
+      const id = JSON.parse(await readFile(flag("--input"), "utf8"));
+      if (id === portal.bad)
+        return { ok: false, report: { error: "temporarily unavailable" } };
+      await portal.wait;
+      fetched.push(id);
+      await writeFile(flag("--output-zip"), id);
+      return { ok: true, report: {} };
+    }
+    if (args[0] === "transform") {
+      await writeFile(
+        flag("--output-zip"),
+        await readFile(flag("--input-zip")),
+      );
+      return { ok: true, report: {} };
+    }
+    if (args[0] === "validate") return { ok: true, report: {} };
+    if (args[0] === "hash") {
+      if (portal.offline) throw Error("disk offline");
+      hashes.push(await readdir(args[1]));
+    } else if (args[0] === "export-tables") {
+      await writeFile(
+        flag("--atlas-page"),
+        JSON.stringify({
+          groups: { permit: { cid: "permit-" + hashes.at(-1)?.length } },
+        }),
+      );
+    } else if (args[0] === "upload") uploads.push(args[1]);
+    else throw Error("Unexpected command " + args[0]);
+    return { ok: true, report: {} };
+  };
+  const completed: Completion[] = [];
+  const worker = miningWorker({
+    root,
+    resolve: async () => ({ cli, version: "2.7.0" }),
+    gate: () => ({
+      acquire: async () => "permit",
+      release: async (_, status) => {
+        releases.push(status);
+      },
+      challenge: async () => {},
+    }),
+    atlas: {
+      page: async () => null,
+      status: async () => "open",
+      propose: async ({ content }) => {
+        proposals.push(JSON.parse(content).groups.permit.cid);
+        return "https://github.com/example/atlas/pull/1";
+      },
+    },
+    verify: async () => {},
+    done: (_, result) => completed.push(result),
+  });
+  const handlers = (
+    worker as unknown as {
+      object: Record<
+        string,
+        (ctx: unknown, input?: unknown) => Promise<WorkerStatus>
+      >;
+    }
+  ).object;
+  let now = Date.parse("2026-12-16T04:10:00Z");
+  const state = new Map<string, unknown>();
+  async function advance(stage: Stage) {
+    const ctx = {
+      key: c.county + "-" + stage,
+      get: async (key: string) =>
+        structuredClone(state.get(stage + key) ?? null),
+      set: (key: string, value: unknown) =>
+        state.set(stage + key, structuredClone(value)),
+      date: { now: async () => now },
+      run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    };
+    await handlers.advance(ctx, { c, stage });
+    return handlers.status(ctx);
+  }
+  return {
+    c,
+    advance,
+    hashes,
+    uploads,
+    proposals,
+    portal,
+    releases,
+    fetched,
+    completed,
+    tick: (ms: number) => (now += ms),
+  };
+}
+
+test("preparation drains successive batches before advancing the backfill day", async (t) => {
+  const s = await setup(t);
+  const first = await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-1"]);
+  assert.equal(first.cursor, "2026-02-02");
+  assert.equal(s.completed.at(-1)?.again, true);
+  assert.equal(s.completed.at(-1)?.fetched, true);
+  for (let i = 0; i < 4; i++) await s.advance("prepare");
+  assert.deepEqual(s.fetched, [
+    "2026-02-02-1",
+    "2026-02-02-2",
+    "2026-02-01-1",
+    "2026-02-01-2",
+  ]);
+  assert.equal(s.completed.at(-1)?.again, false);
+});
+
+test("both list and fetch use the site gate and a 429 pauses only preparation", async (t) => {
+  const s = await setup(t);
+  s.portal.limited = true;
+  const paused = await s.advance("prepare");
+  assert.deepEqual(s.releases, [200, 429]);
+  assert.ok(paused.blockedUntil);
+  assert.equal(s.completed.at(-1)?.again, false);
+  s.portal.limited = false;
+  s.tick(119000);
+  await s.advance("prepare");
+  assert.equal(s.fetched.length, 0);
+  s.tick(1000);
+  const resumed = await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-1"]);
+  assert.equal(resumed.blockedUntil, undefined);
+});
+
+test("the daily recent window takes priority then returns to the current backfill batch", async (t) => {
+  const s = await setup(t);
+  await s.advance("prepare");
+  s.c.recent = { timeZone: "UTC", runAt: "04:00", lookbackDays: 1 };
+  for (let i = 0; i < 3; i++) await s.advance("prepare");
+  assert.deepEqual(s.fetched, [
+    "2026-02-02-1",
+    "2026-12-16-1",
+    "2026-12-16-2",
+    "2026-02-02-2",
+  ]);
+  s.tick(86400000);
+  await s.advance("prepare");
+  assert.equal(s.fetched.at(-1), "2026-12-17-1");
+});
+
+test("validated output advances while the next fetch is still in flight", async (t) => {
+  const s = await setup(t);
+  await s.advance("prepare");
+  const pause = Promise.withResolvers<void>();
+  s.portal.wait = pause.promise;
+  const preparing = s.advance("prepare");
+  try {
+    const status = await s.advance("transform");
+    assert.equal(status?.validated, 1);
+    assert.equal(s.fetched.length, 1);
+  } finally {
+    pause.resolve();
+    await preparing;
+  }
+  assert.equal((await s.advance("transform")).validated, 2);
+});
+
+test("on the hour only validated records publish, and the next hour includes later validations", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  await s.advance("prepare");
+  s.tick(50 * 60000 - 1);
+  await s.advance("publish");
+  assert.equal(s.hashes.length, 0);
+  s.tick(1);
+  assert.equal((await s.advance("publish"))?.published, 1);
+  assert.deepEqual(s.proposals, ["permit-1"]);
+  assert.equal(s.uploads.length, 2);
+  await s.advance("transform");
+  await s.advance("publish");
+  assert.equal(s.hashes.length, 1);
+  s.tick(3600000);
+  assert.equal((await s.advance("publish")).published, 2);
+  assert.deepEqual(s.proposals, ["permit-1", "permit-2"]);
+});
+
+test("a failed hourly build releases the worker, backs off, then retries the same snapshot", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  s.tick(3600000);
+  s.portal.offline = true;
+  const failed = await s.advance("publish");
+  assert.ok(failed.error);
+  assert.equal(s.completed.at(-1)?.stage, "publish");
+  s.portal.offline = false;
+  await s.advance("publish");
+  assert.equal(s.proposals.length, 0);
+  s.tick(s.c.retryMs);
+  const retried = await s.advance("publish");
+  assert.equal(retried.error, undefined);
+  assert.equal(retried.published, 1);
+});
+
+test("a bad record is retried without holding up later days or repeating good records", async (t) => {
+  const s = await setup(t);
+  s.portal.bad = "2026-02-02-1";
+  for (let i = 0; i < 4; i++) await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-2", "2026-02-01-1", "2026-02-01-2"]);
+  s.portal.bad = "";
+  s.tick(s.c.retryMs);
+  const recovered = await s.advance("prepare");
+  assert.equal(s.fetched.at(-1), "2026-02-02-1");
+  assert.equal(recovered.prepared, 4);
+  assert.equal(recovered.cursor, "2026-01-31");
+});

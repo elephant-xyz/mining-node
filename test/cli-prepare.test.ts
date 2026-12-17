@@ -1,10 +1,22 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localCdpUrl, prepareRun } from "../src/cli-prepare.ts";
-import { supportsPrepare } from "../src/prepare-cli.ts";
+import { fakePackage } from "./fake-publish.ts";
+import {
+  prepareBatch,
+  prepareCounty,
+  supportsPrepare,
+} from "../src/prepare-cli.ts";
 import { readConfig } from "../src/config.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 
@@ -44,7 +56,7 @@ async function run(
   cli: Cli,
   extra: Partial<Parameters<typeof prepareRun>[0]> = {},
 ) {
-  const runDir = await mkdtemp(join(tmpdir(), "prepare-"));
+  const runDir = extra.runDir ?? (await mkdtemp(join(tmpdir(), "prepare-")));
   const waits: number[] = [];
   const result = await prepareRun({
     county: "duval",
@@ -160,10 +172,231 @@ test("a rate limit stops the run and keeps the site's retry time", async () => {
   assert.equal(calls.length, 3); // list, fetch 1, fetch 2; never fetch 3
 });
 
-test("--limit fetches only the first records", async () => {
-  const { cli } = fakeCli(rows);
-  const { result } = await run(cli, { limit: 2 });
+test("bounded batches resume the listing after earlier ZIPs have been published", async () => {
+  const { cli, calls } = fakeCli(rows);
+  const { runDir, result } = await run(cli, { limit: 2, resume: true });
   assert.equal(result.fetched, 2);
+  assert.equal(result.more, true);
+  await assert.rejects(readFile(join(runDir, "run.json")), { code: "ENOENT" });
+  await rm(join(runDir, "prepared", "0001.zip"));
+  const next = await run(cli, { runDir, limit: 2, resume: true });
+  assert.equal(next.result.fetched, 1);
+  assert.equal(next.result.more, false);
+  assert.deepEqual(next.waits, [1500]);
+  assert.deepEqual(
+    calls.map((c) => c[1]),
+    ["list", "fetch", "fetch", "fetch"],
+  );
+  assert.deepEqual(await readdir(join(runDir, "prepared")), [
+    "0002.zip",
+    "0003.zip",
+  ]);
+  const saved = JSON.parse(await readFile(join(runDir, "run.json"), "utf8"));
+  assert.equal(saved.fetched, 3);
+});
+
+test("failed fetches wait behind new work, rate limits resume at the stopped record", async () => {
+  const { cli, calls } = fakeCli(
+    rows,
+    {},
+    {
+      1: { error: "unavailable" },
+      2: { error_kind: "rate_limited", retry_after_seconds: 42 },
+    },
+  );
+  const { result, runDir } = await run(cli, { resume: true });
+  assert.equal(result.stopped?.retryAfterSeconds, 42);
+  const next = await run(cli, { resume: true, runDir, limit: 2 });
+  assert.equal(next.result.fetched, 2);
+  assert.equal(next.result.more, true);
+  assert.equal(next.result.retryOnly, true);
+  assert.deepEqual(
+    next.result.failed.map((f) => f.record),
+    [1],
+  );
+  const final = await run(cli, { resume: true, runDir, limit: 2 });
+  assert.equal(final.result.more, false);
+  assert.equal(final.result.fetched, 1);
+  assert.deepEqual(
+    calls.slice(1).map((c) => c[c.indexOf("--input") + 1].split("/").pop()),
+    ["0001.json", "0002.json", "0002.json", "0003.json", "0001.json"],
+  );
+});
+
+test("the publisher never sees an in-flight or failed ZIP", async () => {
+  const runDir = await mkdtemp(join(tmpdir(), "prepare-"));
+  const prepared = join(runDir, "prepared");
+  const { cli } = fakeCli(rows.slice(0, 2));
+  const observed: string[][] = [];
+  const attempt = await run(
+    async (args) => {
+      const r = await cli(args);
+      if (args[1] === "fetch") {
+        observed.push(await readdir(prepared));
+        if (observed.length === 2) throw Error("download interrupted");
+      }
+      return r;
+    },
+    { runDir, resume: true },
+  );
+  assert.deepEqual(observed, [[], ["0001.zip"]]);
+  assert.deepEqual(await readdir(prepared), ["0001.zip"]);
+  assert.equal(attempt.result.failed.length, 1);
+});
+
+test("a restart completes an interrupted handoff without listing or fetching twice", async () => {
+  const { cli, calls } = fakeCli(rows.slice(0, 1));
+  const runDir = await mkdtemp(join(tmpdir(), "prepare-"));
+  const zip = join(runDir, "prepared", "0001.zip");
+  await mkdir(zip, { recursive: true }); // Block the rename after the download.
+  await assert.rejects(run(cli, { runDir, resume: true }), { code: "EISDIR" });
+  await rm(zip, { recursive: true });
+  const { result } = await run(cli, { runDir, resume: true });
+  assert.equal(result.more, false);
+  assert.deepEqual(JSON.parse(await readFile(zip, "utf8")), rows[0]);
+  assert.deepEqual(
+    calls.map((c) => c[1]),
+    ["list", "fetch"],
+  );
+});
+
+test("resume re-lists incomplete windows before assigning ZIP numbers", async () => {
+  const partial = fakeCli(rows.slice(0, 2), { truncated: true });
+  const { runDir, result } = await run(partial.cli, { resume: true });
+  assert.equal(result.more, true);
+  assert.equal(result.fetched, 0);
+  const full = fakeCli(rows);
+  const retry = await run(full.cli, { resume: true, runDir });
+  assert.equal(retry.result.fetched, 3);
+  assert.equal(retry.result.complete, true);
+});
+
+test("a rate limit while listing returns the retry delay and leaves the window open", async () => {
+  const { result } = await run(
+    async () => ({
+      ok: false,
+      report: { error_kind: "rate_limited", retry_after_seconds: 60 },
+    }),
+    { resume: true },
+  );
+  assert.equal(result.stopped?.retryAfterSeconds, 60);
+  assert.equal(result.more, true);
+  assert.equal(result.complete, false);
+});
+
+async function countySetup(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "workflow-"));
+  const pkg = await fakePackage(root);
+  const cwd = process.cwd();
+  t.after(async () => {
+    process.chdir(cwd);
+    await rm(root, { force: true, recursive: true });
+  });
+  const config = {
+    nodeId: "studio",
+    storage: { provider: "filesystem", root },
+    counties: {
+      duval: {
+        owner: "studio",
+        state: "FL",
+        site: "clerk",
+        hosts: ["clerk.example"],
+        prepare: { workflowZip: pkg.packagePath, sha256: pkg.sha256 },
+      },
+    },
+  };
+  const c = {
+    ...readConfig(JSON.stringify(config)).counties.duval,
+    county: "duval",
+  };
+  const runDir = join(root, "prepare", "scheduled-2026-12-01");
+  const range = { from: "2026-12-01", to: "2026-12-01" };
+  process.chdir(root);
+  await writeFile("config.yaml", JSON.stringify(config));
+  return { c, runDir, range, pkg };
+}
+
+test("a scheduled batch uses the verified workflow even when its source is replaced", async (t) => {
+  const { c, runDir, range, pkg } = await countySetup(t);
+  const before = await readFile(pkg.packagePath);
+  const inner = fakeCli(rows.slice(0, 1));
+  const cli: Cli = async (args) => {
+    if (args[1] === "list") await writeFile(pkg.packagePath, "updated");
+    assert.deepEqual(
+      await readFile(args[args.indexOf("--prepare-zip") + 1]),
+      before,
+    );
+    return inner.cli(args);
+  };
+  const result = await prepareBatch(c, runDir, range, { cli });
+  assert.equal(result.fetched, 1);
+});
+
+test("a completed day stays complete if merge cleanup precedes the scheduler checkpoint", async (t) => {
+  const { c, runDir, range } = await countySetup(t);
+  const { cli, calls } = fakeCli(rows);
+  await prepareBatch(c, runDir, range, { cli });
+  await rm(runDir, { recursive: true });
+  const resumed = await prepareBatch(c, runDir, range, { cli });
+  assert.equal(resumed.fetched, 0);
+  assert.equal(resumed.more, false);
+  assert.equal(calls.length, 4);
+  await assert.rejects(readdir(runDir), { code: "ENOENT" });
+});
+
+test("repeating manual --limit progresses through a single date-range listing", async (t) => {
+  const { range } = await countySetup(t);
+  const { cli, calls } = fakeCli(rows);
+  const invoke = () =>
+    prepareCounty("config.yaml", "duval", range, { limit: 2, cli }, () => {});
+  const first = await invoke();
+  const next = await invoke();
+  assert.equal(first.runDir, next.runDir);
+  assert.equal(next.run.fetched, 1);
+  assert.equal(next.run.more, false);
+  assert.equal(calls.length, 4);
+});
+
+test("invalid manual dates are rejected before deriving any paths from them", async (t) => {
+  const { range } = await countySetup(t);
+  await assert.rejects(
+    prepareCounty(
+      "config.yaml",
+      "duval",
+      { ...range, from: "invalid/directory" },
+      { cli: fakeCli(rows).cli },
+    ),
+    /Invalid date range/,
+  );
+  await assert.rejects(
+    readdir(join("data", "prepare", "duval", "mortgage", "invalid")),
+    { code: "ENOENT" },
+  );
+});
+
+test("a restart after the first fetch failure keeps the listing and the retry queue", async () => {
+  const { cli, calls } = fakeCli(rows, {}, { 1: { error: "busy" } });
+  const runDir = await mkdtemp(join(tmpdir(), "interrupted-"));
+  await assert.rejects(
+    run(cli, {
+      runDir,
+      resume: true,
+      wait: async () => {
+        throw Error("interrupted");
+      },
+    }),
+    /interrupted/,
+  );
+  const { result } = await run(cli, { runDir, resume: true, limit: 1 });
+  assert.deepEqual(
+    calls.map((c) => c[1]),
+    ["list", "fetch", "fetch"],
+  );
+  assert.deepEqual(
+    result.failed.map((f) => f.record),
+    [1],
+  );
+  assert.deepEqual(await readdir(join(runDir, "prepared")), ["0002.zip"]);
 });
 
 test("a failed listing or a bad date range stops before any fetch", async () => {

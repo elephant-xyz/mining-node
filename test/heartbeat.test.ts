@@ -1,8 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { heartbeatFor, heartbeats, publicIp } from "../src/heartbeat.ts";
+import {
+  heartbeatFor,
+  heartbeats,
+  publicIp,
+  type Heartbeat,
+} from "../src/heartbeat.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { mergeLog } from "../src/merge-log.ts";
+import type { WorkerStatus } from "../src/mining-worker.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -439,4 +445,161 @@ test("the heartbeat reports the county's own data group, not a fixed one", () =>
       ?.data_group,
     "permit",
   );
+});
+
+async function workerBeat(
+  workers: Record<string, WorkerStatus>,
+  mode: "publish" | "prepare" | "dry" = "publish",
+  site?: string,
+) {
+  const prepareOnly = mode === "prepare";
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      heartbeat: {
+        url: "https://hb.example.org/send",
+        ipAddress: "203.0.113.7",
+      },
+      counties: {
+        dallas: {
+          ...county,
+          prepare: {
+            workflowZip: "/tmp/workflow.zip",
+            sha256: "a".repeat(64),
+            transform: prepareOnly
+              ? undefined
+              : { packagePath: "/tmp/permit.zip", sha256: "b".repeat(64) },
+          },
+          publish: prepareOnly
+            ? undefined
+            : { enabled: true, dryRun: mode === "dry" },
+        },
+      },
+    }),
+  );
+  let body: Heartbeat | undefined;
+  const paths: string[] = [];
+  const send = (async (url: string, init: RequestInit) => {
+    if (url.startsWith("http://ingress")) paths.push(new URL(url).pathname);
+    if (url.includes("/HarvestFleet/"))
+      return Response.json({ counties: { dallas: site } });
+    const stage = url.match(/\/MiningWorker\/dallas-(\w+)\/status$/)?.[1];
+    if (stage) return Response.json(workers[stage] ?? null);
+    if (url === cfg.heartbeat!.url) body = JSON.parse(String(init.body)).input;
+    return Response.json({});
+  }) as typeof fetch;
+  await heartbeats("http://ingress", async () => cfg, "key", send)();
+  if (prepareOnly)
+    assert.deepEqual(paths, [
+      "/HarvestFleet/studio/status",
+      "/MiningWorker/dallas-prepare/status",
+    ]);
+  assert.ok(body);
+  return body;
+}
+
+test("CLI county reports the preparation cursor, validated inputs and hourly publication independently", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2026-06-30" },
+    transform: { prepared: 13, validated: 10 },
+    publish: { uploaded: 7, published: 6 },
+  });
+  const running = { progress_type: "COUNT", status: "RUNNING" };
+  assert.deepEqual(beat.stages, {
+    prepare: {
+      progress_type: "DATE",
+      status: "RUNNING",
+      target_date: "2026-01-01T00:00:00Z",
+      done_date: "2026-06-30T00:00:00Z",
+    },
+    transform: { ...running, expected_count: 13, done_count: 10 },
+    upload: { ...running, expected_count: 10, done_count: 7 },
+    publish: { ...running, expected_count: 10, done_count: 6 },
+  });
+});
+
+test("CLI backfill completes only once both queues have drained", async () => {
+  const done = (validated: number, published: number) =>
+    workerBeat({
+      prepare: { cursor: "2025-12-31" },
+      transform: { prepared: 6, validated },
+      publish: { uploaded: published, published },
+    });
+  assert.equal((await done(4, 4)).status, "RUNNING");
+  assert.equal((await done(6, 4)).status, "RUNNING");
+  assert.equal((await done(6, 6)).status, "COMPLETED");
+});
+
+test("CLI worker errors block the county and only the affected stages", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2026-10-01" },
+    transform: { prepared: 6, validated: 5, error: "transform failed" },
+    publish: { uploaded: 5, published: 5 },
+  });
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "RUNNING");
+  assert.equal(beat.stages?.transform?.status, "BLOCKED");
+  assert.equal(beat.stages?.publish?.status, "COMPLETED");
+});
+
+test("a dry CLI run drains validation without waiting for uploads or an Atlas PR", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { cursor: "2025-12-31" },
+      transform: { prepared: 5, validated: 5 },
+    },
+    "dry",
+  );
+  assert.equal(beat.status, "COMPLETED");
+  assert.equal(beat.stages?.upload?.status, "STOPPED");
+  assert.equal(beat.stages?.publish?.status, "STOPPED");
+});
+
+test("CLI heartbeat doesn't mark a finished backfill complete while the transformer is catching up", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2025-12-31", prepared: 7 },
+    transform: { prepared: 5, validated: 5 },
+    publish: { uploaded: 5, published: 5 },
+  });
+  assert.equal(beat.status, "RUNNING");
+  assert.equal(beat.stages?.transform?.expected_count, 7);
+});
+
+test("a busy or unreported CLI transformer has not yet confirmed its queue is empty", async () => {
+  for (const transform of [null, { running: true }]) {
+    const beat = await workerBeat({
+      prepare: { cursor: "2025-12-31" },
+      ...(transform && { transform }),
+      publish: { uploaded: 0, published: 0 },
+    });
+    assert.equal(beat.status, "RUNNING");
+    assert.equal(beat.stages?.transform?.status, "RUNNING");
+  }
+});
+
+test("a prepare-only CLI county reports cooldown without calling unconfigured services", async () => {
+  const beat = await workerBeat(
+    { prepare: { blockedUntil: Date.now() + 60000 } },
+    "prepare",
+  );
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "BLOCKED");
+  assert.equal(beat.stages?.transform, undefined);
+  assert.equal(beat.stages?.publish, undefined);
+});
+
+test("a site hold blocks CLI preparation while the local workers can finish", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { cursor: "2026-06-30" },
+      transform: { prepared: 1, validated: 1 },
+      publish: { published: 1, uploaded: 1 },
+    },
+    "publish",
+    "challenge",
+  );
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "BLOCKED");
+  assert.equal(beat.stages?.publish?.status, "COMPLETED");
 });

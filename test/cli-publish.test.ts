@@ -14,7 +14,9 @@ import { join } from "node:path";
 import {
   cleanupMerged,
   preparedZips,
-  publishPrepared,
+  type PublishOptions,
+  transformPrepared,
+  publishValidated,
 } from "../src/cli-publish.ts";
 import {
   Blocked,
@@ -23,6 +25,13 @@ import {
   type Cli,
   type CountyPage,
 } from "../src/mortgage-publish.ts";
+
+// Convenience for running both stages manually.
+async function publishPrepared(o: PublishOptions & { transformZip: string }) {
+  const { failed } = await transformPrepared(o);
+  const published = await publishValidated(o);
+  return { ...published, failed };
+}
 
 // A stand-in for elephant-cli that writes real files: transform copies its
 // input, hash lists the ZIPs it was given in the CAR, export-tables derives
@@ -99,13 +108,14 @@ async function setup() {
   const root = await mkdtemp(join(tmpdir(), "publish-runs-"));
   const prepareRoot = join(root, "prepare", "duval", "permit");
   const work = join(root, "work");
-  const addRun = async (run: string, n: number) => {
+  const addRun = async (run: string, n: number, active = false) => {
     await mkdir(join(prepareRoot, run, "prepared"), { recursive: true });
     for (let i = 1; i <= n; i++)
       await writeFile(
         join(prepareRoot, run, "prepared", String(i).padStart(4, "0") + ".zip"),
         `${run}/${i}`,
       );
+    if (!active) await writeFile(join(prepareRoot, run, "run.json"), "{}");
   };
   return { root, prepareRoot, work, addRun };
 }
@@ -374,4 +384,191 @@ test("GitHub reports merged, open or closed for this repository's pull requests 
     gh.status!("elephant-xyz/atlas", "https://github.com/other/repo/pull/7"),
     /Not a pull request/,
   );
+});
+
+test("an open proposal keeps its validated records through later attempts and the next merge", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const [zip] = await preparedZips(s.prepareRoot);
+  const a = fakeAtlas();
+  const options = { ...base, ...s, atlas: a.atlas };
+  await publishPrepared({ ...options, cli: fakeCli().cli });
+  const { cli, calls } = fakeCli({ [zip]: "transform" });
+  assert.equal(
+    (await publishPrepared({ ...options, cli })).outcome,
+    "unchanged",
+  );
+  assert.ok(!calls.some(([command]) => command === "transform"));
+  a.set("merged");
+  await cleanupMerged(options);
+  await s.addRun("r2", 1);
+  assert.equal((await publishPrepared({ ...options, cli })).records, 2);
+});
+
+test("publication consumes only records validated before the hourly snapshot", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  const options = { ...base, ...s, cli, atlas: a.atlas };
+  assert.equal((await publishValidated(options)).outcome, "empty");
+  assert.deepEqual(await transformPrepared(options), {
+    prepared: 1,
+    validated: 1,
+    failed: [],
+    more: false,
+  });
+  assert.deepEqual(
+    calls.map(([command]) => command),
+    ["transform", "validate"],
+  );
+  await s.addRun("r2", 1);
+  const first = await publishValidated({
+    ...options,
+    cli: async (args) => {
+      if (args[0] === "hash") await transformPrepared(options);
+      return cli(args);
+    },
+  });
+  assert.equal(first.records, 1);
+  a.set("merged");
+  await cleanupMerged(options);
+  assert.equal((await preparedZips(s.prepareRoot)).length, 1);
+  assert.deepEqual(await transformPrepared(options), {
+    prepared: 2,
+    validated: 2,
+    failed: [],
+    more: false,
+  });
+  const next = await publishValidated(options);
+  assert.equal(next.records, 2);
+  assert.notEqual(first.cid, next.cid);
+  assert.equal(calls.filter(([command]) => command === "transform").length, 2);
+});
+
+test("merge cleanup leaves an active run writable after publishing its first ZIP", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1, true);
+  const a = fakeAtlas();
+  const options = { ...base, ...s, cli: fakeCli().cli, atlas: a.atlas };
+  await publishPrepared(options);
+  a.set("merged");
+  await cleanupMerged(options);
+  const next = join(s.prepareRoot, "r1", "prepared", "0002.zip");
+  await writeFile(next, "second");
+  assert.deepEqual(await preparedZips(s.prepareRoot), [next]);
+  assert.equal((await publishPrepared(options)).records, 2);
+});
+
+test("bounded transformation advances past failures and retries them on the next pass", async () => {
+  const s = await setup();
+  await s.addRun("r1", 3);
+  const [bad] = await preparedZips(s.prepareRoot);
+  const { cli } = fakeCli({ [bad]: "transform" });
+  const options = { ...base, ...s, cli, limit: 1 };
+  const first = await transformPrepared(options);
+  assert.equal(first.failed[0].zip, bad);
+  assert.equal(first.validated, 0);
+  assert.equal(first.more, true);
+  assert.equal((await transformPrepared(options)).validated, 1);
+  const last = await transformPrepared(options);
+  assert.equal(last.validated, 2);
+  assert.equal(last.more, false);
+  const retry = await transformPrepared({ ...options, cli: fakeCli().cli });
+  assert.equal(retry.validated, 3);
+  assert.equal(retry.more, false);
+});
+
+test("disabling publication during a build prevents live uploads", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  await assert.rejects(
+    publishPrepared({
+      ...base,
+      ...s,
+      cli,
+      atlas: a.atlas,
+      beforeUpload: async () => {
+        throw new Blocked("disabled");
+      },
+    }),
+    /disabled/,
+  );
+  assert.ok(calls.some(([step]) => step === "hash"));
+  assert.ok(!calls.some(([step]) => step === "upload"));
+  assert.equal(a.proposals.length, 0);
+});
+
+test("an interrupted manual transform is never published as a validated record", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const legacy = join(s.work, "records");
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, "r1-0001.zip"), "not yet validated");
+  await writeFile(join(legacy, "old-0001.zip"), "merged");
+  await writeFile(
+    join(s.work, "state.json"),
+    JSON.stringify({
+      published: ["old-0001.zip"],
+      cids: [],
+    }),
+  );
+  const { cli, calls } = fakeCli();
+  const options = { ...base, ...s, cli, atlas: fakeAtlas().atlas };
+  assert.equal((await publishValidated(options)).outcome, "empty");
+  assert.equal((await transformPrepared(options)).validated, 2);
+  assert.equal(calls[0][0], "transform");
+  assert.equal((await publishValidated(options)).records, 2);
+});
+
+test("a legacy pending record must be revalidated before replacement or merge cleanup", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const [zip] = await preparedZips(s.prepareRoot);
+  await mkdir(s.work);
+  await writeFile(
+    join(s.work, "state.json"),
+    JSON.stringify({
+      pending: {
+        names: ["r1-0001.zip"],
+        zips: [zip],
+        pr: "prior",
+        cid: "prior",
+        records: 1,
+      },
+      cids: ["prior"],
+    }),
+  );
+  const a = fakeAtlas();
+  const options = { ...base, ...s, cli: fakeCli().cli, atlas: a.atlas };
+  await assert.rejects(publishValidated(options), Blocked);
+  a.set("merged");
+  await assert.rejects(cleanupMerged(options), Blocked);
+  assert.equal(await exists(zip), true);
+  assert.equal((await transformPrepared(options)).validated, 1);
+  assert.equal((await cleanupMerged(options)).outcome, "deleted");
+});
+
+test("disabling a county during upload prevents further uploads and Atlas changes", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  await assert.rejects(
+    publishPrepared({
+      ...base,
+      ...s,
+      cli,
+      atlas: a.atlas,
+      beforeUpload: async () => {
+        if (calls.some(([step]) => step === "upload"))
+          throw new Blocked("disabled");
+      },
+    }),
+    /disabled/,
+  );
+  assert.equal(calls.filter(([step]) => step === "upload").length, 1);
+  assert.equal(a.proposals.length, 0);
 });

@@ -137,3 +137,76 @@ test("the reconcile loop nudges an idle publisher once a minute and passes a fin
     ),
   );
 });
+
+test("CLI counties have independent workers and never enter either legacy pipeline", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "fleet-cli-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sha256 = "a".repeat(64);
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        duval: {
+          enabled: true,
+          owner: "studio",
+          state: "FL",
+          site: "clerk",
+          hosts: ["clerk.example"],
+          backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+          prepare: {
+            workflowZip: "/tmp/w.zip",
+            sha256,
+            transform: { packagePath: "/tmp/t.zip", sha256 },
+          },
+          publish: { enabled: true },
+        },
+      },
+    }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = handlersOf(
+    runtime.definitions.find((d) => d.name === "HarvestFleet"),
+  );
+  const replies: Record<string, unknown> = {};
+  const ctx = fakeFleet("studio", replies);
+  await fleet.reconcile(ctx);
+  assert.deepEqual(
+    ctx.sent.map((s) => [s.to, s.key]),
+    ["prepare", "transform", "publish"].map((stage) => [
+      "MiningWorker",
+      "duval-" + stage,
+    ]),
+  );
+  ctx.sent.length = 0;
+  ctx.tick(120000);
+  await fleet.reconcile(ctx);
+  assert.equal(ctx.sent.length, 0);
+  // Even while publishing, another finished batch can wake both upstream workers.
+  await fleet.miningDone(ctx, { name: "duval", stage: "transform" });
+  await fleet.miningDone(ctx, {
+    name: "duval",
+    stage: "prepare",
+    again: true,
+    fetched: true,
+  });
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(
+    ctx.sent.map((s) => s.key),
+    ["duval-prepare", "duval-transform"],
+  );
+
+  // A portal challenge stops new network work, not local processing.
+  for (const stage of ["prepare", "transform", "publish"])
+    await fleet.miningDone(ctx, { name: "duval", stage });
+  replies["SitePacer/status"] = { challengedAt: 0 };
+  ctx.sent.length = 0;
+  ctx.tick(60000);
+  await fleet.reconcile(ctx);
+  assert.deepEqual(
+    ctx.sent.map((s) => s.key),
+    ["duval-transform", "duval-publish"],
+  );
+});

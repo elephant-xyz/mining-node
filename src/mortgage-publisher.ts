@@ -235,7 +235,8 @@ export function mortgagePublisher(deps: {
       ctx.set("status", s);
       const result = await step("finish", async ({ o, clients, work }) => {
         // The block as it is now: a run can outlast a switch to a dry run or off.
-        const now = (await deps.load()).counties[c.county]?.publish;
+        const current = (await deps.load()).counties[c.county];
+        const now = !current?.prepare ? current?.publish : undefined;
         if (!now?.enabled) throw new Blocked("publishing was turned off");
         const saved = await readLast(work);
         const last = s.last
@@ -330,7 +331,7 @@ export function mortgagePublisher(deps: {
           { c, backfill }: { c: PublishCounty; backfill?: string },
         ): Promise<void> => {
           try {
-            if (!c.publish?.enabled) return;
+            if (c.prepare || !c.publish?.enabled) return;
             const s = (await ctx.get<PublisherStatus>("status")) ?? {
               stage: "idle",
             };
@@ -357,7 +358,9 @@ export function mortgagePublisher(deps: {
           const cfg = await ctx.run("read-config", async () => {
             const loaded = await deps.load();
             const c = loaded.counties[ctx.key];
-            return c?.publish?.enabled && c.owner === loaded.nodeId
+            return c?.publish?.enabled &&
+              !c.prepare &&
+              c.owner === loaded.nodeId
               ? { ...c, county: ctx.key }
               : null;
           });

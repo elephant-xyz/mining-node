@@ -9,22 +9,24 @@
 // No loans, seeds or other per-group logic: the transform script owns that.
 // The prepared ZIPs stay on disk until the pull request that published them
 // is merged; then cleanupMerged() deletes them. Their transformed records
-// stay in <work>/records/ and go into every later CAR, because each publish
+// stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import {
   link,
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   Blocked,
   groupKey,
   writeJson,
+  readJson,
   type AtlasClient,
   type Cli,
   type CountyPage,
@@ -37,7 +39,6 @@ export type PublishOptions = {
   dataGroup: string;
   prepareRoot: string; // data/prepare/<county>/<group>: one folder per run
   work: string; // data/publish-runs/<county>/<group>
-  transformZip: string; // verified by the caller
   transformSha256: string;
   cli: Cli;
   cliVersion: string;
@@ -45,7 +46,7 @@ export type PublishOptions = {
   repo: string;
   dryRun: boolean;
   allowReplace?: boolean;
-  timeoutMs?: number;
+  beforeUpload?: () => Promise<void>;
   log?: (line: string) => void;
 };
 
@@ -56,7 +57,7 @@ export type PublishState = {
     pr: string;
     cid: string;
     zips: string[];
-    names: string[]; // the transformed records it added, under <work>/records/
+    names: string[]; // the transformed records it added, under <work>/validated/
     records: number;
     at: number;
   };
@@ -79,70 +80,88 @@ export type Published = {
 };
 
 const short = (value: unknown) => JSON.stringify(value).slice(0, 300);
-const isDir = (path: string) =>
-  stat(path).then(
-    (s) => s.isDirectory(),
-    () => false,
-  );
 
-async function readState(work: string): Promise<PublishState> {
+// Cleanup may remove a completed run while the transform worker scans it.
+async function list(dir: string) {
   try {
-    return JSON.parse(await readFile(join(work, "state.json"), "utf8"));
+    return await readdir(dir);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { cids: [] };
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
     throw e;
   }
 }
 
+const readState = (work: string) =>
+  readJson<PublishState>(join(work, "state.json"), { cids: [] });
+
 // Every prepared.zip of every run of this county and group, oldest run first.
 export async function preparedZips(prepareRoot: string) {
-  if (!(await isDir(prepareRoot))) return [];
   const zips: string[] = [];
-  for (const run of (await readdir(prepareRoot)).sort()) {
+  for (const run of await list(prepareRoot)) {
     const dir = join(prepareRoot, run, "prepared");
-    if (!(await isDir(dir))) continue;
-    for (const name of (await readdir(dir)).sort())
+    for (const name of await list(dir))
       if (name.endsWith(".zip")) zips.push(join(dir, name));
   }
-  return zips;
+  return zips.sort();
 }
 
-export async function publishPrepared(o: PublishOptions): Promise<Published> {
-  const log = o.log ?? (() => {});
-  const key = groupKey(o.dataGroup);
-  const state = await readState(o.work);
-  const zips = await preparedZips(o.prepareRoot);
-  const result: Published = {
-    outcome: "empty",
-    zips: zips.length,
-    records: 0,
-    failed: [],
-  };
-  if (!zips.length) return result;
+type TransformOptions = Pick<
+  PublishOptions,
+  "work" | "prepareRoot" | "county" | "cli" | "dataGroup" | "log"
+> & { transformZip: string; timeoutMs?: number; limit?: number };
 
-  const out = join(o.work, "out");
-  const group = join(o.work, "group"); // hash reads a directory of ZIPs
-  const records = join(o.work, "records");
-  await rm(out, { recursive: true, force: true });
-  await rm(group, { recursive: true, force: true });
-  await mkdir(out, { recursive: true });
-  await mkdir(group, { recursive: true });
+function recordName(zip: string) {
+  return basename(dirname(dirname(zip))) + "-" + basename(zip);
+}
+
+// Older manual publishes wrote straight into records/, before validation.
+// Carry forward only the files already confirmed by a merged proposal.
+async function validatedRecords(work: string, state: PublishState) {
+  const ready = new Map<string, string>();
+  for (const name of state.published ?? [])
+    ready.set(name, join(work, "records", name));
+  const records = join(work, "validated");
+  for (const name of await list(records))
+    if (name.endsWith(".zip")) ready.set(name, join(records, name));
+  return ready;
+}
+
+export async function transformPrepared(o: TransformOptions) {
+  const records = join(o.work, "validated");
+  const stage = join(o.work, "staging");
   await mkdir(records, { recursive: true });
-  for (const name of state.published ?? []) {
-    await link(join(records, name), join(group, name));
-    result.records++;
-  }
-  const names: string[] = [];
-  const added: string[] = []; // the prepared ZIPs behind `names`
+  const zips = await preparedZips(o.prepareRoot);
+  const ready = await validatedRecords(o.work, await readState(o.work));
+  const todo = zips.filter((zip) => !ready.has(recordName(zip)));
+  const result = {
+    prepared: ready.size + todo.length,
+    validated: ready.size,
+    failed: [] as Published["failed"],
+    more: false,
+  };
+  if (!todo.length) return result;
 
-  for (const [i, zip] of zips.entries()) {
-    // <run>-<n>.zip: unique across runs, and traceable to the prepared ZIP.
-    const name = zip.split("/").slice(-3, -2)[0] + "-" + zip.split("/").pop();
-    const transformed = join(records, name);
-    const fail = async (error: string) => {
+  // A pass ends at its original last ZIP, even if fetch keeps adding more.
+  // Retry failed records on the next pass instead of blocking later batches.
+  const cursor = join(o.work, "transform-cursor.json");
+  const [after, through]: string[] = o.limit
+    ? await readJson<string[]>(cursor, [])
+    : [];
+  const end = through ?? todo.at(-1)!;
+  const remaining = todo.filter((zip) => (!after || zip > after) && zip <= end);
+  const batch = remaining.slice(0, o.limit);
+  result.more = batch.length < remaining.length;
+
+  // Never expose a partial transform or failed validation to the publisher.
+  await rm(stage, { recursive: true, force: true });
+  await mkdir(stage);
+  for (const zip of batch) {
+    const name = recordName(zip);
+    const transformed = join(stage, name);
+    const fail = (error: string) => {
       result.failed.push({ zip, error });
-      await rm(transformed, { force: true });
-      log(`${o.county}: ${zip} failed`);
+      o.log?.(`${o.county}: ${zip} failed: ${error}`);
     };
     const t = await o.cli(
       [
@@ -160,25 +179,64 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
       o.timeoutMs ?? 300000,
     );
     if (!t.ok) {
-      await fail("transform: " + short(t.report));
+      fail("transform: " + short(t.report));
       continue;
     }
     const v = await o.cli([
       "validate",
       transformed,
       "--output-csv",
-      join(out, `validate-${i + 1}.csv`),
+      join(stage, name + ".csv"),
     ]);
     if (!v.ok) {
-      await fail("validate: " + short(v.report));
+      fail("validate: " + short(v.report));
       continue;
     }
-    await link(transformed, join(group, name));
-    names.push(name);
-    added.push(zip);
+
+    await rename(transformed, join(records, name));
+    result.validated++;
+  }
+  if (result.more) await writeJson(cursor, [batch.at(-1), end]);
+  else if (after) await rm(cursor, { force: true });
+  return result;
+}
+
+async function snapshot(work: string, state: PublishState) {
+  const ready = await validatedRecords(work, state);
+  if (state.pending?.names.some((name) => !ready.has(name)))
+    throw new Blocked(
+      "Pending Atlas records must be validated before publication or cleanup",
+    );
+  return ready;
+}
+
+export async function publishValidated(o: PublishOptions): Promise<Published> {
+  const key = groupKey(o.dataGroup);
+  const state = await readState(o.work);
+  // Freeze the snapshot before linking. Records are immutable after validation.
+  const ready = await snapshot(o.work, state);
+  const publishedNames = new Set(state.published);
+  const names = [...ready.keys()]
+    .filter((name) => !publishedNames.has(name))
+    .sort();
+  const result: Published = {
+    outcome: "empty",
+    zips: names.length,
+    records: 0,
+    failed: [],
+  };
+  if (!names.length) return result;
+
+  const out = join(o.work, "out");
+  const group = join(o.work, "group");
+  await rm(out, { recursive: true, force: true });
+  await rm(group, { recursive: true, force: true });
+  await mkdir(out, { recursive: true });
+  await mkdir(group, { recursive: true });
+  for (const [name, path] of ready) {
+    await link(path, join(group, name));
     result.records++;
   }
-  if (!names.length) return result;
 
   const run = async (step: string, args: string[]) => {
     const r = await o.cli(args);
@@ -245,14 +303,14 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
     `| groups.${key} cid | \`${entry.cid}\` |`,
     `| tables | \`${entry.tables}\` |`,
     `| schema | \`${entry.schema}\` |`,
-    `| records | ${result.records} (${names.length} new from ${zips.length} prepared ZIPs, ${result.failed.length} failed transform or validation) |`,
+    `| records | ${result.records} (${names.length} newly validated) |`,
     `| previous cid | ${state.last ? "`" + state.last.cid + "`" : "none"} |`,
     ...(foreign
       ? [
           `| replaces | \`${foreign}\`, a ${key} group this node did not publish |`,
         ]
       : []),
-    `| transform package | \`${o.transformSha256.slice(0, 12)}\` |`,
+    `| configured transform package | \`${o.transformSha256.slice(0, 12)}\` |`,
     `| elephant-cli | ${o.cliVersion} |`,
     "",
     "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
@@ -278,13 +336,16 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
   for (const [kind, file] of [
     ["car", car],
     ["tables", join(out, "tables")],
-  ])
+  ]) {
+    await o.beforeUpload?.();
     await run(`upload of the ${kind}`, [
       "upload",
       file,
       "--output-json",
       join(out, `upload-${kind}.json`),
     ]);
+  }
+  await o.beforeUpload?.();
   const pr = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${key}-${o.state.toLowerCase()}-${o.county}`,
@@ -293,21 +354,26 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
     title,
     body,
   });
-  // The ZIPs in this proposal, including those of an earlier proposal it
-  // replaces on the same branch. One that failed is not in it, so it stays on
-  // disk after the merge and the next publish tries it again.
+  // Each name is <run>-<number>.zip. The run can contain hyphens.
   state.pending = {
     pr,
     cid: entry.cid,
-    zips: added,
+    zips: names.map((name) => {
+      const i = name.lastIndexOf("-");
+      return join(
+        o.prepareRoot,
+        name.slice(0, i),
+        "prepared",
+        name.slice(i + 1),
+      );
+    }),
     names,
     records: result.records,
     at: Date.now(),
   };
   if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);
-  await mkdir(o.work, { recursive: true });
   await writeJson(join(o.work, "state.json"), state);
-  log(`${o.county}: proposed ${pr}`);
+  o.log?.(`${o.county}: proposed ${pr}`);
   return { ...result, outcome: "published", pr };
 }
 
@@ -337,6 +403,7 @@ export async function cleanupMerged(o: {
     await writeJson(join(o.work, "state.json"), state);
     return { outcome: "closed", pr: pending.pr };
   }
+  await snapshot(o.work, state);
   let deleted = 0;
   for (const zip of pending.zips) {
     // Only ZIPs under this county's prepare folder, never anything else.
@@ -351,9 +418,10 @@ export async function cleanupMerged(o: {
       .map((zip) => join(zip, "..", "..")),
   );
   for (const run of runs) {
-    const left = await readdir(join(run, "prepared")).catch(
-      () => [] as string[],
-    );
+    // prepare writes its summary last. An empty directory alone can mean
+    // the next ZIP is still being fetched.
+    if (!(await stat(join(run, "run.json")).catch(() => null))) continue;
+    const left = await list(join(run, "prepared"));
     if (!left.some((n) => n.endsWith(".zip")))
       await rm(run, { recursive: true, force: true });
   }

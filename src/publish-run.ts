@@ -1,103 +1,177 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { cleanupMerged, publishPrepared } from "./cli-publish.ts";
-import { readConfig } from "./config.ts";
-import { ensureElephantCli } from "./elephant-cli.ts";
+import {
+  cleanupMerged,
+  transformPrepared,
+  publishValidated,
+} from "./cli-publish.ts";
+import { readConfig, type County } from "./config.ts";
 import { countyFips } from "./fips.ts";
 import {
   Blocked,
-  elephantCli,
   githubAtlas,
   groupKey,
   lock,
   publicPage,
   type AtlasClient,
+  type Cli,
 } from "./mortgage-publish.ts";
-import { MIN_CLI, supportsPrepare } from "./prepare-cli.ts";
+import { resolveCli } from "./prepare-cli.ts";
+import { stage } from "./updates.ts";
 import { verifiedPackage } from "./runner.ts";
 
-// Publishes what the new prepare path left on disk for one county:
-//
-//   node <release>/src/publish-run.ts <county> [--dry-run]
-//
-// First, if the last proposal's Atlas pull request was merged, its prepared
-// ZIPs are deleted. Then every prepared ZIP on disk is transformed and
-// validated, hashed with the records already on Atlas into one county CAR,
-// uploaded, and proposed to Atlas. The county needs `prepare.transform` and a
-// `publish` block (atlasRepo, dryRun, allowReplace); it may be disabled.
-// Run it from the node's working directory, like prepare-run.
+export type ResolveCli = () => ReturnType<typeof resolveCli>;
+
+export function paths(root: string, c: County) {
+  const key = groupKey(c.dataGroup);
+  return {
+    work: join(root, "publish-runs", c.county, key),
+    prepareRoot: join(root, "prepare", c.county, key),
+  };
+}
+
+export async function transformBatch(
+  root: string,
+  c: County,
+  resolve: ResolveCli,
+  limit?: number,
+  log?: (line: string) => void,
+) {
+  const source = c.prepare?.transform;
+  if (!source) throw Error(c.county + " needs prepare.transform");
+  const { work, prepareRoot } = paths(root, c);
+  const dir = join(work, "transform");
+  const release = await lock(dir);
+  try {
+    // Idle scans need neither a CLI download nor a transform package.
+    const transformZip = join(dir, source.sha256 + ".zip");
+    let cli: Cli | undefined;
+    return await transformPrepared({
+      work,
+      prepareRoot,
+      county: c.county,
+      dataGroup: c.dataGroup,
+      transformZip,
+      limit,
+      log,
+      timeoutMs: c.publish?.timeoutMs,
+      cli: async (args, timeout) => {
+        if (!cli) {
+          await stage(transformZip, (await verifiedPackage(source)).bytes);
+          cli = (await resolve()).cli;
+        }
+        return cli(args, timeout);
+      },
+    });
+  } finally {
+    await release();
+  }
+}
+
+function atlasClient(dryRun: boolean): AtlasClient {
+  if (dryRun) return { page: publicPage };
+  const token = process.env.ATLAS_GITHUB_TOKEN;
+  if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
+  return githubAtlas(token);
+}
+
+export async function publishSnapshot(
+  root: string,
+  c: County,
+  resolve: ResolveCli,
+  beforeUpload: () => Promise<void>,
+  client?: AtlasClient,
+  log?: (line: string) => void,
+) {
+  const { county, publish } = c;
+  const transform = c.prepare?.transform;
+  if (!publish || !transform)
+    throw Error(county + " needs prepare.transform and publish");
+  const fips = countyFips(county, c);
+  if (!fips) throw new Blocked("No FIPS code for " + county);
+  const { work, prepareRoot } = paths(root, c);
+  const { dryRun, atlasRepo: repo, allowReplace } = publish;
+  const atlas = client ?? atlasClient(dryRun);
+  const release = await lock(work);
+  try {
+    const cleaned = dryRun
+      ? { outcome: "none" as const }
+      : await cleanupMerged({ work, prepareRoot, repo, atlas, log });
+    const { cli, version } = await resolve();
+    const published = await publishValidated({
+      county,
+      state: c.state,
+      fips,
+      dataGroup: c.dataGroup,
+      work,
+      prepareRoot,
+      transformSha256: transform.sha256,
+      cli,
+      cliVersion: version,
+      atlas,
+      repo,
+      dryRun,
+      allowReplace,
+      beforeUpload,
+      log,
+    });
+    return { cleaned, published };
+  } finally {
+    await release();
+  }
+}
+
+// The operator can still run both stages once, sharing the workers' locks.
 export async function publishCounty(
   configPath: string,
   county: string,
   forceDryRun = false,
   log: (line: string) => void = console.log,
 ) {
-  const config = readConfig(await readFile(configPath, "utf8"));
-  const c = config.counties[county];
-  const transform = c?.prepare?.transform;
-  if (!c || !transform || !c.publish)
-    throw Error(
-      `${county} needs prepare.transform and a publish block in ${configPath}`,
-    );
-  const fips = countyFips(county, c);
-  if (!fips) throw new Blocked("No FIPS code for " + county);
-  await verifiedPackage(transform);
-  const dryRun = forceDryRun || c.publish.dryRun;
-  let atlas: AtlasClient;
-  if (dryRun) atlas = { page: (repo, path) => publicPage(repo, path) };
-  else {
-    const token = process.env.ATLAS_GITHUB_TOKEN;
-    if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
-    atlas = githubAtlas(token);
-  }
-  const pin = await ensureElephantCli(join("data", "publish"));
-  if (!supportsPrepare(pin.version))
-    throw Error(
-      `elephant-cli ${pin.version} is too old; need ${MIN_CLI.join(".")}+`,
-    );
-  const key = groupKey(c.dataGroup);
-  const prepareRoot = join("data", "prepare", county, key);
-  const work = join("data", "publish-runs", county, key);
-  const release = await lock(work);
-  try {
-    const cleaned = dryRun
-      ? { outcome: "none" as const }
-      : await cleanupMerged({
-          work,
-          prepareRoot,
-          repo: c.publish.atlasRepo,
-          atlas,
-          log,
-        });
-    const published = await publishPrepared({
-      county,
-      state: c.state,
-      fips,
-      dataGroup: c.dataGroup,
-      prepareRoot,
-      work,
-      transformZip: transform.packagePath,
-      transformSha256: transform.sha256,
-      cli: elephantCli(pin.binary),
-      cliVersion: pin.version,
-      atlas,
-      repo: c.publish.atlasRepo,
-      dryRun,
-      allowReplace: c.publish.allowReplace,
-      timeoutMs: c.publish.timeoutMs,
-      log,
-    });
-    log(
-      `${county}: ${published.outcome}, ${published.records} records` +
-        (published.failed.length ? `, ${published.failed.length} failed` : "") +
-        (published.cid ? `, groups.${key} ${published.cid}` : "") +
-        (published.pr ? `, ${published.pr}` : "") +
-        `; see ${join(work, "out")}`,
-    );
-    return { cleaned, published };
-  } finally {
-    await release();
-  }
+  const load = async () => readConfig(await readFile(configPath, "utf8"));
+  const config = await load();
+  const source = config.counties[county];
+  if (!source?.prepare?.transform || !source.publish)
+    throw Error(county + " needs prepare.transform and publish");
+  const c = {
+    ...source,
+    county,
+    publish: {
+      ...source.publish,
+      dryRun: forceDryRun || source.publish.dryRun,
+    },
+  };
+  if (!c.publish.dryRun && (!c.enabled || !c.publish.enabled))
+    throw new Blocked(county + " publishing is disabled");
+  const pin = await resolveCli("data");
+  const resolve = async () => pin;
+  const { failed } = await transformBatch("data", c, resolve, undefined, log);
+  const result = await publishSnapshot(
+    "data",
+    c,
+    resolve,
+    async () => {
+      if (
+        JSON.stringify((await load()).counties[county]) !==
+        JSON.stringify(source)
+      )
+        throw new Blocked("Assignment changed");
+    },
+    undefined,
+    log,
+  );
+  const { published } = result;
+  published.failed = failed;
+  log(
+    `${county}: ${published.outcome}, ${published.records} records` +
+      (failed.length ? `, ${failed.length} failed` : "") +
+      (published.cid
+        ? `, groups.${groupKey(c.dataGroup)} ${published.cid}`
+        : "") +
+      (published.pr ? `, ${published.pr}` : "") +
+      `; see ${join(paths("data", c).work, "out")}`,
+  );
+  return result;
 }
 
 if (import.meta.main) {
