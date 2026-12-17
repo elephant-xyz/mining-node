@@ -17,8 +17,6 @@ import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 export type PrepareOptions = {
   county: string;
-  state: string;
-  dataGroup: string;
   workflowZip: string; // verified by the caller
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
@@ -43,11 +41,6 @@ export type ListReport = {
 };
 
 export type PrepareRun = {
-  county: string;
-  state: string;
-  dataGroup: string;
-  from: string;
-  to: string;
   list: ListReport;
   // The site's own total matches what was listed, nothing was cut off and
   // the workflow reported no gaps.
@@ -138,11 +131,6 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const checkpoint = join(o.runDir, "progress.json");
   const saved = await readJson<Progress | null>(checkpoint, null);
   const run: PrepareRun = {
-    county: o.county,
-    state: o.state,
-    dataGroup: o.dataGroup,
-    from: o.from,
-    to: o.to,
     list: saved?.list ?? {
       count: 0,
       portal_total: null,

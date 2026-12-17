@@ -43,8 +43,6 @@ export async function prepareBatch(
   await mkdir(completed, { recursive: true });
   return prepareRun({
     county: c.county,
-    state: c.state,
-    dataGroup: c.dataGroup,
     workflowZip,
     params: c.prepare.params,
     ...range,

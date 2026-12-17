@@ -12,6 +12,7 @@ import {
   type WorkerStatus,
 } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
+import { publishSnapshot } from "../src/publish-run.ts";
 
 async function setup(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "pipeline-"));
@@ -45,10 +46,11 @@ async function setup(t: TestContext) {
     county: "duval",
   };
   const fetched: string[] = [];
-  const releases: number[] = [];
+  const releases: [number, string?][] = [];
   const portal = {
     foreign: false,
-    limited: false,
+    merged: false,
+    limited: null as Record<string, string | number> | null,
     badList: "",
     held: false,
     bad: "",
@@ -75,7 +77,7 @@ async function setup(t: TestContext) {
       if (portal.limited)
         return {
           ok: false,
-          report: { error_kind: "rate_limited", retry_after_seconds: 120 },
+          report: { error_kind: "rate_limited", ...portal.limited },
         };
       const id = JSON.parse(await readFile(flag("--input"), "utf8"));
       if (id === portal.bad)
@@ -121,8 +123,8 @@ async function setup(t: TestContext) {
         if (portal.held && releases.length) throw Error("Site paused");
         return "permit";
       },
-      release: async (_, status) => {
-        releases.push(status);
+      release: async (_, status, retryAfter) => {
+        releases.push([status, retryAfter]);
       },
       challenge: async () => {},
     }),
@@ -136,7 +138,7 @@ async function setup(t: TestContext) {
               groups: { permit: { cid: "foreign", tables: "t", schema: "s" } },
             }
           : null,
-      status: async () => "open",
+      status: async () => (portal.merged ? "merged" : "open"),
       propose: async ({ content }) => {
         proposals.push(JSON.parse(content).groups.permit.cid);
         return "https://github.com/example/atlas/pull/1";
@@ -171,6 +173,17 @@ async function setup(t: TestContext) {
   return {
     c,
     advance,
+    manualPublish: () =>
+      publishSnapshot(
+        root,
+        c,
+        async () => ({ cli, version: "2.7.0" }),
+        async () => {},
+        {
+          page: async () => null,
+          propose: async () => "https://github.com/example/atlas/pull/2",
+        },
+      ),
     hashes,
     uploads,
     proposals,
@@ -201,12 +214,15 @@ test("preparation drains successive batches before advancing the backfill day", 
 
 test("both list and fetch use the site gate and a 429 pauses only preparation", async (t) => {
   const s = await setup(t);
-  s.portal.limited = true;
+  s.portal.limited = { retry_after_seconds: 120 };
   const paused = await s.advance("prepare");
-  assert.deepEqual(s.releases, [200, 429]);
+  assert.deepEqual(s.releases, [
+    [200, undefined],
+    [429, "120"],
+  ]);
   assert.ok(paused.blockedUntil);
   assert.equal(s.completed.at(-1)?.again, false);
-  s.portal.limited = false;
+  s.portal.limited = null;
   s.tick(119000);
   await s.advance("prepare");
   assert.equal(s.fetched.length, 0);
@@ -395,4 +411,40 @@ test("a date that cannot be listed backs off while other days continue", async (
   s.tick(s.c.retryMs);
   await s.advance("prepare");
   assert.equal(s.fetched.at(-1), "2026-02-02-1");
+});
+
+test("a drained backfill still reports outstanding retries between overdue dates", async (t) => {
+  const s = await setup(t);
+  for (const date of ["2026-02-02", "2026-02-01"]) {
+    s.portal.badList = date;
+    await s.advance("prepare");
+  }
+  s.tick(s.c.retryMs);
+  s.portal.badList = "";
+  s.c.prepare!.batchSize = 2;
+  assert.ok((await s.advance("prepare")).error);
+  assert.equal(s.completed.at(-1)?.again, true);
+  assert.equal((await s.advance("prepare")).error, undefined);
+  assert.equal(s.fetched.length, 4);
+});
+
+test("the hourly worker counts a manual publication merged between runs without rebuilding", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  await s.manualPublish();
+  s.portal.merged = true;
+  s.tick(3600000);
+  assert.equal((await s.advance("publish")).published, 1);
+  assert.equal(s.hashes.length, 1);
+  assert.deepEqual(s.proposals, []);
+});
+
+test("an HTTP-date Retry-After reaches the shared site pacer", async (t) => {
+  const s = await setup(t);
+  const date = "Wed, 16 Dec 2026 06:00:00 GMT";
+  s.portal.limited = { retry_after: date };
+  await s.advance("prepare");
+  assert.deepEqual(s.releases.at(-1), [429, date]);
 });

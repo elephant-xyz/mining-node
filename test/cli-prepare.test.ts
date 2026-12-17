@@ -56,8 +56,6 @@ async function run(
   const waits: number[] = [];
   const result = await prepareRun({
     county: "duval",
-    state: "FL",
-    dataGroup: "Permit",
     workflowZip: "/tmp/workflow.zip",
     params: { portal: "x" },
     from: "2026-12-01",
@@ -112,7 +110,6 @@ test("lists a date range, then fetches every record into its own ZIP", async () 
   // One fetch at a time, spaced by the county's pacing.
   assert.deepEqual(waits, [1500, 1500]);
   const saved = JSON.parse(await readFile(join(runDir, "run.json"), "utf8"));
-  assert.equal(saved.dataGroup, "Permit");
   assert.equal(saved.fetched, 3);
 });
 

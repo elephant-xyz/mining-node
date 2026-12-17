@@ -209,24 +209,17 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   // Freeze the snapshot before linking. Records are immutable after validation.
   const ready = await snapshot(o.work, state);
   const publishedNames = new Set(state.published);
-  const names = [...ready.keys()]
-    .filter((name) => !publishedNames.has(name))
-    .sort();
+  const names = [...ready].filter((name) => !publishedNames.has(name));
   const result: Published = {
     outcome: "empty",
-    records: 0,
+    records: ready.size,
   };
   if (!names.length) return result;
-  if (
-    !o.dryRun &&
-    state.pending &&
-    state.pending.names.length === names.length &&
-    names.every((name, i) => name === state.pending!.names[i])
-  )
+  // snapshot verifies that every pending name is still in the validated set.
+  if (!o.dryRun && state.pending?.names.length === names.length)
     return {
       ...result,
       outcome: "unchanged",
-      records: ready.size,
       cid: state.pending.cid,
       pr: state.pending.pr,
     };
@@ -246,10 +239,8 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   await rm(group, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await mkdir(group, { recursive: true });
-  for (const name of ready) {
+  for (const name of ready)
     await link(join(o.work, "validated", name), join(group, name));
-    result.records++;
-  }
 
   const run = async (step: string, args: string[]) => {
     const r = await o.cli(args);

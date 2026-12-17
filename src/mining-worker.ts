@@ -55,12 +55,14 @@ function paced(cli: Cli, gate: Gate): Cli {
       const response = await cli(args, timeout);
       const report = response.report as {
         error_kind?: string;
+        retry_after?: string;
         retry_after_seconds?: number;
       };
       if (response.ok) status = 200;
       else if (report?.error_kind === "rate_limited") {
         status = 429;
-        retryAfter = report.retry_after_seconds?.toString();
+        retryAfter =
+          report.retry_after ?? report.retry_after_seconds?.toString();
       }
       return response;
     } finally {
@@ -181,11 +183,9 @@ export function miningWorker(deps: {
           delete s.recent;
         }
       }
-      result.again =
-        !!(c.recent && s.recent) ||
-        !!history() ||
-        retries.some((r) => r.due <= end);
-      if (!result.again && retries.length)
+      const open = !!(c.recent && s.recent) || !!history();
+      result.again = open || retries.some((r) => r.due <= end);
+      if (!open && retries.length)
         s.error = "Waiting to retry failed preparation";
     }
     ctx.set("status", s);
@@ -244,12 +244,8 @@ export function miningWorker(deps: {
                   ),
                 );
                 s.lastAttempt = now;
-                if (
-                  published.outcome === "published" ||
-                  published.outcome === "unchanged"
-                ) {
+                if (published.outcome !== "dry-run")
                   s.published = published.records;
-                }
               }
               ctx.set("status", s);
             }
