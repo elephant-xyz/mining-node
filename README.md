@@ -261,3 +261,26 @@ The fleet schedules ready work immediately through the same ownership, configura
 ## Verification
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary, `CHROME_PATH` to a Chrome executable, and `CAMOUCAT_PYTHON` to a Python interpreter with `camoucat==0.5.12` installed to include all local integration suites. The tests use temporary storage, synthetic responses, local HTTP and WebSocket servers and mocked AWS and GitHub calls. No live county or production storage is required.
+
+## New prepare path (elephant-cli)
+
+A county can be fetched by `elephant-cli prepare` instead of the node's own handlers. The node runs the county's workflow ZIP and keeps whatever each fetch returns. It makes no decisions about the records: no identity and no "already have it" check. Needs elephant-cli 2.5.0 or later, installed the same way as for publishing.
+
+```yaml
+counties:
+  duval-permits:
+    dataGroup: Permit
+    prepare:
+      workflowZip: /absolute/path/to/permits-workflow.zip # one handler.js with list and fetch
+      sha256: "<sha256 of the ZIP>"
+      params: {} # passed to the workflow as --params
+      timeoutMs: 300000
+```
+
+For now, run it outside the scheduler, from the node's working directory:
+
+```bash
+npm run prepare-run -- duval-permits --from 2026-12-01 --to 2026-12-01 --limit 5
+```
+
+The run lists the date range with `prepare list`, then runs `prepare fetch` for each record, one at a time and at least `pacing.minGapMs` apart. A county with a dedicated Chrome profile passes that browser through `--cdp-url`; `--cdp-url` on the command line overrides it. An HTTP 429 stops the run. Everything lands in `data/prepare/<county>/<group>/<from>_<to>-<time>/`: `rows.jsonl`, `records/<n>.json`, `prepared/<n>.zip` and `run.json`, the summary. A listing is `complete` only when the site's total matches, nothing was truncated and the workflow reported no gaps. These ZIPs stay on the node's disk; there is no S3 copy.

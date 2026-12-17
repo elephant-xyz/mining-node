@@ -60,14 +60,18 @@ export function elephantCli(binary: string): Cli {
       const error = e as { code?: number; stdout?: string; stderr?: string };
       if (
         error.stdout &&
-        (error.code === 1 || (args[0] === "transform" && error.code === 2))
+        (error.code === 1 ||
+          (["transform", "prepare"].includes(args[0]) && error.code === 2))
       ) {
         try {
           const report = JSON.parse(error.stdout);
           // Handler exceptions also exit 2. Keep document failures separate
           // from setup, schema and filesystem errors, which must be retried.
+          // A failed prepare workflow (including an HTTP 429, reported as
+          // error_kind "rate_limited") exits 2 with its report on stdout.
           if (
             error.code === 1 ||
+            (args[0] === "prepare" && report.command === "prepare") ||
             report.error?.includes("--- stderr (tail) ---") ||
             report.error?.startsWith("Transform failed: Transform v2 timed out")
           )

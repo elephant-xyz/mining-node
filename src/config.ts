@@ -110,6 +110,18 @@ const source = z
       .string()
       .regex(/^[A-Z][A-Za-z]{0,62}$/)
       .default("Mortgage"),
+    // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
+    // run this county's workflow ZIP (one handler.js) and the node keeps
+    // whatever each fetch returns. Until elephant-cli finds workflows from
+    // county and data group itself, the county names its ZIP here.
+    prepare: z
+      .strictObject({
+        workflowZip: absolute,
+        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        params: z.record(z.string(), z.unknown()).default({}),
+        timeoutMs: z.int().min(1000).max(3600000).default(300000),
+      })
+      .optional(),
     packagePath: absolute,
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
     hosts: z.array(z.hostname()).min(1),
