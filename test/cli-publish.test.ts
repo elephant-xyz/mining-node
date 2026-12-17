@@ -267,6 +267,36 @@ test("ZIPs are deleted only once the pull request is merged, and their records s
   assert.match(a.proposals[1].title, /3 records/);
 });
 
+test("a ZIP that failed is kept after the merge, and published once it works", async () => {
+  const s = await setup();
+  await s.addRun("r1", 2);
+  await s.addRun("r2", 1);
+  const [good, failed, alsoFailed] = await preparedZips(s.prepareRoot);
+  const a = fakeAtlas();
+  const { cli } = fakeCli({ [failed]: "transform", [alsoFailed]: "transform" });
+  await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  a.set("merged");
+  const cleaned = await cleanupMerged({
+    ...s,
+    repo: base.repo,
+    atlas: a.atlas,
+  });
+  assert.equal(cleaned.outcome === "deleted" && cleaned.deleted, 1);
+  assert.equal(await exists(good), false);
+  assert.deepEqual(await preparedZips(s.prepareRoot), [failed, alsoFailed]);
+
+  // Say the transform was fixed: both are still there to publish.
+  const next = await publishPrepared({
+    ...base,
+    ...s,
+    cli: fakeCli().cli,
+    atlas: a.atlas,
+  });
+  assert.equal(next.records, 3);
+  await cleanupMerged({ ...s, repo: base.repo, atlas: a.atlas });
+  assert.deepEqual(await preparedZips(s.prepareRoot), []);
+});
+
 test("a pull request closed without merging deletes nothing; the next publish proposes again", async () => {
   const s = await setup();
   await s.addRun("r1", 1);

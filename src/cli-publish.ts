@@ -133,6 +133,7 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
     result.records++;
   }
   const names: string[] = [];
+  const added: string[] = []; // the prepared ZIPs behind `names`
 
   for (const [i, zip] of zips.entries()) {
     // <run>-<n>.zip: unique across runs, and traceable to the prepared ZIP.
@@ -174,6 +175,7 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
     }
     await link(transformed, join(group, name));
     names.push(name);
+    added.push(zip);
     result.records++;
   }
   if (!names.length) return result;
@@ -291,12 +293,13 @@ export async function publishPrepared(o: PublishOptions): Promise<Published> {
     title,
     body,
   });
-  // Every ZIP on disk went into this proposal, including those of an earlier
-  // proposal it replaces on the same branch.
+  // The ZIPs in this proposal, including those of an earlier proposal it
+  // replaces on the same branch. One that failed is not in it, so it stays on
+  // disk after the merge and the next publish tries it again.
   state.pending = {
     pr,
     cid: entry.cid,
-    zips,
+    zips: added,
     names,
     records: result.records,
     at: Date.now(),
