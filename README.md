@@ -42,6 +42,7 @@ counties:
     generation: 1
     state: FL
     site: duval-acclaim
+    dataGroup: Mortgage # carried to transform, the Atlas group and the heartbeat
     hosts: [or.duvalclerk.com]
     packagePath: /absolute/path/to/duval.zip
     sha256: "0000000000000000000000000000000000000000000000000000000000000000"

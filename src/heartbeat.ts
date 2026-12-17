@@ -20,7 +20,7 @@ type DateStage = {
 };
 export type Heartbeat = {
   ip_address: string;
-  data_group: "mortgage";
+  data_group: string; // the county input's dataGroup, lowercased
   source: string;
   county: string;
   status: Status;
@@ -91,7 +91,7 @@ export function heartbeatFor(
     status = "BLOCKED";
   const beat: Heartbeat = {
     ip_address: ipAddress,
-    data_group: "mortgage",
+    data_group: c.dataGroup.toLowerCase(),
     source: "https://" + c.hosts[0] + "/",
     county: c.fips,
     status,

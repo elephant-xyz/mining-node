@@ -156,3 +156,13 @@ test("a publish is due after the next scheduled time or once per finished backfi
     null,
   );
 });
+
+test("a county carries its data group as input, Mortgage for older configs", () => {
+  assert.equal(load().counties.duval.dataGroup, "Mortgage");
+  assert.equal(
+    load(undefined, { dataGroup: "Permit" }).counties.duval.dataGroup,
+    "Permit",
+  );
+  for (const bad of ["permit", "Per mit", "", "Permit/x"])
+    assert.throws(() => load(undefined, { dataGroup: bad }), /dataGroup/);
+});

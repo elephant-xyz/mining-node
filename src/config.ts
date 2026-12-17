@@ -101,6 +101,15 @@ const source = z
       .regex(/^[0-9]{5}$/)
       .optional(),
     site: slug,
+    // The Atlas data group this county's run produces, as elephant-cli names
+    // it (Mortgage, Permit, County, ...). It is part of the run's input and is
+    // carried to every step: transform, the Atlas group, the heartbeat. The
+    // node itself never branches on it. Defaults to Mortgage only so configs
+    // written before this field keep working.
+    dataGroup: z
+      .string()
+      .regex(/^[A-Z][A-Za-z]{0,62}$/)
+      .default("Mortgage"),
     packagePath: absolute,
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
     hosts: z.array(z.hostname()).min(1),
