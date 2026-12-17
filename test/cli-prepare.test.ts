@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localCdpUrl, prepareRun, readSeed } from "../src/cli-prepare.ts";
+import { localCdpUrl, prepareRun, readList } from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
 import {
   builtIn,
@@ -560,30 +560,30 @@ test("ELEPHANT_CLI_BIN runs a local elephant-cli build and says so", async (t) =
   assert.deepEqual((await cli(["validate", "x"])).report, { ran: true });
 });
 
-test("a seed keeps every column as text and is named by its content", async () => {
-  const path = join(await mkdtemp(join(tmpdir(), "seed-")), "orange.csv");
+test("a list keeps every column as text and is named by its content", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "list-")), "orange.csv");
   const read = async (text: string) => {
     await writeFile(path, text);
-    return readSeed(path);
+    return readList(path);
   };
-  const seed = await read(
+  const list = await read(
     '\uFEFFparcel_id,address\r\n0012,"1 Test Rd, ""A"""\r\n0013,\r\n\r\n',
   );
-  assert.deepEqual(seed.rows, [
+  assert.deepEqual(list.rows, [
     { parcel_id: "0012", address: '1 Test Rd, "A"' },
     { parcel_id: "0013", address: "" },
   ]);
-  assert.match(seed.id, /^seed-[0-9a-f]{12}$/);
-  assert.notEqual((await read("parcel_id\n1")).id, seed.id);
+  assert.match(list.id, /^list-[0-9a-f]{12}$/);
+  assert.notEqual((await read("parcel_id\n1")).id, list.id);
   await assert.rejects(read("parcel_id\n"), /No records/);
   await assert.rejects(read("a,b\n1\n"), /does not match the header/);
   await assert.rejects(read('a\n"x" y\n'), /Invalid CSV/);
 });
 
-test("with a seed, every row goes to fetch and list is never called", async () => {
+test("with a list, every row goes to fetch and `prepare list` never runs", async () => {
   const { cli, calls } = fakeCli([]);
-  const seed = [{ parcel_id: "0012" }, { parcel_id: "0013" }];
-  const { result, runDir } = await run(cli, { seed, from: "", to: "" });
+  const list = [{ parcel_id: "0012" }, { parcel_id: "0013" }];
+  const { result, runDir } = await run(cli, { list, from: "", to: "" });
   assert.deepEqual(
     calls.map((args) => args[1]),
     ["fetch", "fetch"],
@@ -592,6 +592,6 @@ test("with a seed, every row goes to fetch and list is never called", async () =
   assert.equal(result.complete, true);
   assert.deepEqual(
     JSON.parse(await readFile(join(runDir, "prepared", "0001.zip"), "utf8")),
-    seed[0],
+    list[0],
   );
 });

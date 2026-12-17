@@ -454,12 +454,12 @@ test("an HTTP-date Retry-After reaches the shared site pacer", async (t) => {
   assert.deepEqual(s.releases.at(-1), [429, date]);
 });
 
-test("a seed is fetched row by row without listing, and each row only once", async (t) => {
+test("a list is fetched row by row without `prepare list`, and each row only once", async (t) => {
   const s = await setup(t);
   const path = join(s.root, "duval.csv");
   await writeFile(path, "parcel_id\n001\n002\n003\n");
   delete s.c.backfill;
-  s.c.prepare!.seed = path;
+  s.c.prepare!.list = path;
   s.portal.bad = "002";
   const first = await s.advance("prepare");
   assert.deepEqual(s.fetched, ["001"]);
@@ -468,7 +468,7 @@ test("a seed is fetched row by row without listing, and each row only once", asy
   for (let i = 0; i < 4; i++) await s.advance("prepare");
   assert.deepEqual(s.fetched, ["001", "003"]);
 
-  // The failed row is tried again by itself, then the seed is finished.
+  // The failed row is tried again by itself, then the list is finished.
   s.portal.bad = "";
   for (let i = 0; i < 3; i++) {
     s.tick(86400000);
@@ -477,7 +477,7 @@ test("a seed is fetched row by row without listing, and each row only once", asy
   assert.deepEqual(s.fetched, ["001", "003", "002"]);
   assert.equal(s.completed.at(-1)?.again, false);
 
-  // An edited seed fetches only its new rows.
+  // An edited list fetches only its new rows.
   await writeFile(path, "parcel_id\n001\n002\n004\n004\n");
   await s.advance("prepare");
   await s.advance("prepare");

@@ -23,7 +23,7 @@ export type PrepareOptions = {
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
-  seed?: object[]; // the records to fetch, instead of listing the dates
+  list?: object[]; // the records to fetch, instead of listing the dates
   runDir: string;
   cli: Cli;
   cdpUrl?: string;
@@ -99,9 +99,9 @@ export function validateRange(o: { from: string; to: string }) {
     throw Error(`Invalid date range ${o.from}..${o.to}`);
 }
 
-// The seed: one record per CSV row, named by the header. Every value stays
+// The list: one record per CSV row, named by the header. Every value stays
 // text, so a parcel number keeps its leading zeros.
-export async function readSeed(path: string) {
+export async function readList(path: string) {
   const text = (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
   const table: string[][] = [[]];
   const field = /("(?:[^"]|"")*"|(?:[^",\r\n][^,\r\n]*)?)(,|\r?\n|$)/y;
@@ -120,7 +120,7 @@ export async function readSeed(path: string) {
   if (rows.some((r) => r.length !== header.length))
     throw Error("A row does not match the header in " + path);
   return {
-    id: "seed-" + createHash("sha256").update(text).digest("hex").slice(0, 12),
+    id: "list-" + createHash("sha256").update(text).digest("hex").slice(0, 12),
     rows: rows.map((r) =>
       Object.fromEntries(header.map((name, i) => [name.trim(), r[i]])),
     ),
@@ -128,7 +128,7 @@ export async function readSeed(path: string) {
 }
 
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
-  if (!o.seed) validateRange(o);
+  if (!o.list) validateRange(o);
   const summaryPath = join(o.runDir, "run.json");
   // The publisher may remove a finished run before the scheduler journals
   // its cursor. Keep a durable receipt outside that run, and link it last.
@@ -178,15 +178,15 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     o
       .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
-  // An edited seed must not publish a record twice, so fetch only new rows.
-  const fetchedPath = join(dirname(o.receipt), "seed-fetched.jsonl");
-  if (!saved && o.seed) {
+  // An edited list must not publish a record twice, so fetch only new rows.
+  const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
+  if (!saved && o.list) {
     const old = await readFile(fetchedPath, "utf8").catch((e) => {
       if (e.code !== "ENOENT") throw e;
       return "";
     });
     const had = new Set(old.split("\n"));
-    const rows = new Set(o.seed.map((row) => JSON.stringify(row)));
+    const rows = new Set(o.list.map((row) => JSON.stringify(row)));
     const fresh = [...rows].filter((row) => !had.has(row));
     await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
     run.list.count = fresh.length;
@@ -244,7 +244,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
         if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
       },
     );
-    if (o.seed) await appendFile(fetchedPath, lines[n - 1] + "\n");
+    if (o.list) await appendFile(fetchedPath, lines[n - 1] + "\n");
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.

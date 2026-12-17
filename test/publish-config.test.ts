@@ -244,14 +244,14 @@ test("prepare takes a built-in source or the county's own ZIPs, never both or ne
   );
 });
 
-test("a county mines a seed or dates, not both", () => {
-  const prepare = { source: "parcels.example.gov", seed: "/tmp/seed.csv" };
+test("a county mines a list or dates, not both", () => {
+  const prepare = { source: "parcels.example.gov", list: "/tmp/list.csv" };
   const bare = { packagePath: undefined, sha256: undefined };
-  const seeded = (extra: object) =>
+  const listed = (extra: object) =>
     load({ enabled: true }, { ...bare, enabled: true, prepare, ...extra });
-  const c = seeded({ backfill: undefined }).counties.duval;
-  assert.equal(c.prepare?.seed, "/tmp/seed.csv");
-  assert.throws(() => seeded({}), /a seed or dates, not both/);
+  const c = listed({ backfill: undefined }).counties.duval;
+  assert.equal(c.prepare?.list, "/tmp/list.csv");
+  assert.throws(() => listed({}), /a list or dates, not both/);
   assert.throws(
     () =>
       load(undefined, {

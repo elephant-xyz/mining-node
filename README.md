@@ -289,12 +289,12 @@ counties:
 
 `prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). The county comes from its config name without the state (`san-diego-ca` is `San_Diego`); set `prepare.county` when the two differ. To find new records, the node asks the script's `list` for one date at a time. This needs an elephant-cli release with `--source`.
 
-Some data is about known properties, such as County, Tax and Sales History. Give those a seed instead of `recent` and `backfill`. The node then never calls `list`: it fetches every row of the CSV file, and passes each one to the script as it is, with the header's names. It fetches each row once. When you add rows to the file, it fetches only the new ones.
+Some data is about known properties, such as County, Tax and Sales History. Give those a `list` instead of `recent` and `backfill`. The node then never runs `prepare list`: it fetches every row of the CSV file, and passes each one to the script as it is, with the header's names. It fetches each row once. When you add rows to the file, it fetches only the new ones.
 
 ```yaml
 prepare:
   source: parcels.example.org
-  seed: /absolute/path/to/orange.csv # parcel_id, and any other column the script reads
+  list: /absolute/path/to/orange.csv # parcel_id, and any other column the script reads
 ```
 
 To use your own scripts, replace `source` with ZIPs that each hold one `handler.js`:

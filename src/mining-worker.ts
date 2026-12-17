@@ -15,7 +15,7 @@ import {
   type Cli,
 } from "./mortgage-publish.ts";
 import { due, type DueState } from "./publish-schedule.ts";
-import { readSeed } from "./cli-prepare.ts";
+import { readList } from "./cli-prepare.ts";
 import { prepareBatch, resolveCli } from "./prepare-cli.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
@@ -43,7 +43,7 @@ type Progress = WorkerStatus &
     lastRecent?: string;
     retries?: { date: string; run: string; due: number; attempt: number }[];
     retried?: boolean;
-    seed?: string; // the last seed fetched to its end
+    list?: string; // the last list fetched to its end
   };
 
 // One permit per CLI portal operation, shared with other counties on this site.
@@ -108,10 +108,10 @@ export function miningWorker(deps: {
     result: Completion,
     step: <T>(fn: () => Promise<T>) => Promise<T>,
   ) {
-    const path = c.prepare!.seed;
-    const seed = path && (await step(async () => (await readSeed(path)).id));
-    // A finished seed needs nothing more until its content changes.
-    if (seed && s.seed === seed) return void ctx.set("status", s);
+    const path = c.prepare!.list;
+    const list = path && (await step(async () => (await readList(path)).id));
+    // A finished list needs nothing more until its content changes.
+    if (list && s.list === list) return void ctx.set("status", s);
     if (c.backfill && s.pass !== c.backfill.pass) {
       s.cursor = c.backfill.startFrom;
       s.pass = c.backfill.pass;
@@ -132,8 +132,8 @@ export function miningWorker(deps: {
         ? s.cursor
         : undefined;
     const retries = (s.retries ??= []);
-    if (seed && retries[0]?.run !== seed) retries.length = 0;
-    const fresh = seed && !retries.length ? seed : (recent?.to ?? history());
+    if (list && retries[0]?.run !== list) retries.length = 0;
+    const fresh = list && !retries.length ? list : (recent?.to ?? history());
     const retry =
       !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
     const date = retry?.date ?? fresh;
@@ -141,7 +141,7 @@ export function miningWorker(deps: {
     const { prepareRoot } = paths(deps.root, c);
     const name =
       retry?.run ??
-      seed ??
+      list ??
       date + (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
     const dir = join(prepareRoot, name);
     const run = await step(async () => {
@@ -154,7 +154,7 @@ export function miningWorker(deps: {
           { from: date, to: date },
           {
             limit: c.prepare!.batchSize ?? 10,
-            seed: path ? (await readSeed(path)).rows : undefined,
+            list: path ? (await readList(path)).rows : undefined,
             cli: paced(cli, deps.gate(c)),
           },
           console.warn,
@@ -184,8 +184,8 @@ export function miningWorker(deps: {
             end +
             (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
         });
-      if (seed) {
-        if (!run.more) s.seed = seed;
+      if (list) {
+        if (!run.more) s.list = list;
         else if (!run.retryOnly) result.again = true;
       } else if (!retry && (!run.more || run.retryOnly)) {
         if (!recent) s.cursor = day(date, -1);

@@ -6,7 +6,7 @@ import { join, dirname, basename } from "node:path";
 import {
   localCdpUrl,
   prepareRun,
-  readSeed,
+  readList,
   validateRange,
 } from "./cli-prepare.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
@@ -39,7 +39,7 @@ export async function resolveCli(root: string) {
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
 
-type Extra = { limit?: number; cli?: Cli; seed?: object[] };
+type Extra = { limit?: number; cli?: Cli; list?: object[] };
 
 // Both the scheduler and the operator hold the prepare root lock. The
 // scheduler supplies a CLI paced through its shared request gate.
@@ -81,7 +81,7 @@ export async function prepareBatch(
     minGapMs: extra.cli ? 0 : c.pacing.minGapMs,
     timeoutMs: c.prepare.timeoutMs,
     limit: extra.limit,
-    seed: extra.seed,
+    list: extra.list,
     receipt: join(completed, basename(runDir) + ".json"),
     log,
   });
@@ -98,12 +98,12 @@ export async function prepareCounty(
   const c = config.counties[county];
   if (!c?.prepare)
     throw Error(`${county} has no prepare block in ${configPath}`);
-  const seed = c.prepare.seed ? await readSeed(c.prepare.seed) : null;
-  if (!seed) validateRange(range);
+  const list = c.prepare.list ? await readList(c.prepare.list) : null;
+  if (!list) validateRange(range);
   const root = join("data", "prepare", county, groupKey(c.dataGroup));
   const release = await lock(root);
   try {
-    const prefix = `${seed?.id ?? `${range.from}_${range.to}`}-manual-`;
+    const prefix = `${list?.id ?? `${range.from}_${range.to}`}-manual-`;
     const active = (await readdir(root)).find(
       (name) =>
         name.startsWith(prefix) && !existsSync(join(root, name, "run.json")),
@@ -116,7 +116,7 @@ export async function prepareCounty(
       { ...c, county },
       runDir,
       range,
-      { ...extra, seed: seed?.rows },
+      { ...extra, list: list?.rows },
       log,
     );
     log(

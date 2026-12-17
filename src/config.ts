@@ -122,8 +122,8 @@ const source = z
         source: z.hostname().optional(),
         county: z.string().min(1).optional(), // default: from the config name
         workflowZip: absolute.optional(),
-        // The records to fetch, as a CSV file. With one, the node never lists.
-        seed: absolute.optional(),
+        // The records to fetch, as a CSV file. With one, the node never runs `prepare list`.
+        list: absolute.optional(),
         batchSize: z.int().positive().max(100).optional(),
         sha256: z
           .string()
@@ -324,9 +324,9 @@ export function readConfig(yaml: string): Config {
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
       throw Error(name + " requires disclaimer approval");
-    if (c.prepare?.seed) {
+    if (c.prepare?.list) {
       if (c.backfill || c.recent)
-        throw Error(name + " takes a seed or dates, not both");
+        throw Error(name + " takes a list or dates, not both");
     } else if (!c.backfill && !c.recent)
       throw Error(name + " missing schedule");
     if (
