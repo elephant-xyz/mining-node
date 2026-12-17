@@ -1,7 +1,7 @@
 // A county's Mortgage archive for Atlas, made entirely by the Elephant CLI running the shared
 // mortgage package (county-scripts), the way the Oracle publishes a county group. The node pins
 // the documents and prepares one CLI input per parcel from the stored extraction (the page texts
-// as captures, a receipt, the seed from the package's `seed`). Then, all with the CLI:
+// as captures, the loans in captures.json, the seed from the package's `seed`). Then, all with the CLI:
 //   transform (per parcel, the package's handler) -> validate (the county directory) ->
 //   hash (one county CAR) -> validate (the CAR) -> export-tables (tables + the Atlas page entry)
 // and, only when asked, `upload` of the CAR and the tables to Filebase (publishMortgageGroup).
@@ -195,11 +195,8 @@ export async function buildMortgageGroup(o: BuildOptions) {
           pages: pageNames,
         });
       }
-      zip.addFile(
-        "captures/receipt.json",
-        Buffer.from(JSON.stringify({ fips: o.fips, loans: receiptLoans })),
-      );
-      captures.unshift({ name: "receipt", path: "captures/receipt.json" });
+      // The loans go in the manifest, not in a capture: the package reads them from there, and the
+      // CLI embeds only captures, so they are never stored as a source_document.
       // The seed: the county's own parcel record (same content, same CID) and the printed address.
       zip.addFile(
         "parcel.json",
@@ -211,7 +208,9 @@ export async function buildMortgageGroup(o: BuildOptions) {
       );
       zip.addFile(
         "captures.json",
-        Buffer.from(JSON.stringify({ sourceUrl, captures })),
+        Buffer.from(
+          JSON.stringify({ sourceUrl, captures, fips: o.fips, loans: receiptLoans }),
+        ),
       );
       const input = join(o.out, "inputs", parcel + ".zip");
       await writeFile(input, zip.toBuffer());

@@ -268,7 +268,7 @@ test("build one county archive with the CLI: transform per parcel, validate, has
   const page = JSON.parse(readFileSync(result.atlasPage!, "utf8"));
   assert.deepEqual(Object.keys(page.groups), ["county", "mortgage"]);
   assert.equal(page.groups.county.cid, "x");
-  // The prepared input: the seed, the captures and the receipt.
+  // The prepared input: the seed, the captures and the loans (in captures.json, not a capture).
   const zip = inputs[0];
   const json = (name: string) => JSON.parse(zip.readAsText(name));
   assert.deepEqual(json("parcel.json"), { parcel_identifier: "0129160305R" });
@@ -280,7 +280,6 @@ test("build one county archive with the CLI: transform per parcel, validate, has
   assert.deepEqual(
     captures.captures.map((c: { name: string }) => c.name),
     [
-      "receipt",
       "l1-vision-p1",
       "l1-livetext-p1",
       "l1-vision-p2",
@@ -290,7 +289,8 @@ test("build one county archive with the CLI: transform per parcel, validate, has
     ],
   );
   assert.equal(zip.readAsText("captures/l2-vision-p1.txt"), "page one of D2");
-  const receipt = json("captures/receipt.json");
+  assert.equal(zip.getEntry("captures/receipt.json"), null);
+  const receipt = captures;
   assert.equal(receipt.fips, "12031");
   assert.deepEqual(receipt.loans[0].files, [
     {
