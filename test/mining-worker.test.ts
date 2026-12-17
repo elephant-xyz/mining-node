@@ -47,9 +47,13 @@ async function setup(t: TestContext) {
   const fetched: string[] = [];
   const releases: number[] = [];
   const portal = {
+    foreign: false,
     limited: false,
+    held: false,
     bad: "",
     offline: false,
+    releaseOffline: false,
+    corrupt: false,
     wait: Promise.resolve(),
   };
   const hashes: string[][] = [];
@@ -80,6 +84,8 @@ async function setup(t: TestContext) {
       return { ok: true, report: {} };
     }
     if (args[0] === "transform") {
+      if (portal.corrupt && flag("--input-zip").endsWith("0001.zip"))
+        throw Error("corrupt ZIP");
       await writeFile(
         flag("--output-zip"),
         await readFile(flag("--input-zip")),
@@ -104,16 +110,30 @@ async function setup(t: TestContext) {
   const completed: Completion[] = [];
   const worker = miningWorker({
     root,
-    resolve: async () => ({ cli, version: "2.7.0" }),
+    resolve: async () => {
+      if (portal.releaseOffline) throw Error("offline");
+      return { cli, version: "2.7.0" };
+    },
     gate: () => ({
-      acquire: async () => "permit",
+      acquire: async () => {
+        if (portal.held && releases.length) throw Error("Site paused");
+        return "permit";
+      },
       release: async (_, status) => {
         releases.push(status);
       },
       challenge: async () => {},
     }),
     atlas: {
-      page: async () => null,
+      page: async () =>
+        portal.foreign
+          ? {
+              county: "duval",
+              state: "FL",
+              fips: "12031",
+              groups: { permit: { cid: "foreign", tables: "t", schema: "s" } },
+            }
+          : null,
       status: async () => "open",
       propose: async ({ content }) => {
         proposals.push(JSON.parse(content).groups.permit.cid);
@@ -201,13 +221,13 @@ test("the daily recent window takes priority then returns to the current backfil
   for (let i = 0; i < 3; i++) await s.advance("prepare");
   assert.deepEqual(s.fetched, [
     "2026-02-02-1",
-    "2026-12-16-1",
-    "2026-12-16-2",
+    "2026-12-15-1",
+    "2026-12-15-2",
     "2026-02-02-2",
   ]);
   s.tick(86400000);
   await s.advance("prepare");
-  assert.equal(s.fetched.at(-1), "2026-12-17-1");
+  assert.equal(s.fetched.at(-1), "2026-12-16-1");
 });
 
 test("validated output advances while the next fetch is still in flight", async (t) => {
@@ -278,4 +298,69 @@ test("a bad record is retried without holding up later days or repeating good re
   assert.equal(s.fetched.at(-1), "2026-02-02-1");
   assert.equal(recovered.prepared, 4);
   assert.equal(recovered.cursor, "2026-01-31");
+});
+
+test("a thrown CLI error on one ZIP leaves later records eligible", async (t) => {
+  const s = await setup(t);
+  await s.advance("prepare");
+  await s.advance("prepare");
+  s.portal.corrupt = true;
+  await s.advance("transform");
+  assert.equal((await s.advance("transform")).validated, 1);
+  s.portal.corrupt = false;
+  assert.equal((await s.advance("transform")).validated, 2);
+});
+
+test("a refused site permit stops the batch without advancing past the held row", async (t) => {
+  const s = await setup(t);
+  s.portal.held = true;
+  const held = await s.advance("prepare");
+  assert.ok(held.blockedUntil);
+  assert.equal(s.completed.at(-1)?.again, false);
+  s.portal.held = false;
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-1"]);
+});
+
+test("repeated bad days back off rather than using a permit every minute", async (t) => {
+  const s = await setup(t);
+  s.portal.bad = "2026-02-02-1";
+  s.c.backfill!.through = s.c.backfill!.startFrom;
+  await s.advance("prepare");
+  await s.advance("prepare");
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.equal(s.releases.length, 4);
+  s.c.recent = { timeZone: "UTC", runAt: "04:00", lookbackDays: 1 };
+  await s.advance("prepare");
+  assert.equal(s.fetched.at(-1), "2026-12-15-1");
+});
+
+test("an Atlas ownership block explains the hold and waits for the next schedule before hashing", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  s.portal.foreign = true;
+  s.tick(3600000);
+  const blocked = await s.advance("publish");
+  assert.match(blocked.error!, /allowReplace/);
+  s.portal.foreign = false;
+  s.tick(s.c.retryMs);
+  await s.advance("publish");
+  assert.equal(s.hashes.length, 0);
+  s.tick(3600000);
+  assert.equal((await s.advance("publish")).published, 1);
+});
+
+test("a failed release refresh keeps a previously verified CLI for continuous work", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const s = await setup(t);
+  await s.advance("prepare");
+  t.mock.timers.tick(900000);
+  s.portal.releaseOffline = true;
+  assert.equal((await s.advance("transform")).validated, 1);
 });

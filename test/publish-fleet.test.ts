@@ -209,4 +209,12 @@ test("CLI counties have independent workers and never enter either legacy pipeli
     ctx.sent.map((s) => s.key),
     ["duval-transform", "duval-publish"],
   );
+  // Lost acknowledgements must not disable a stage forever.
+  ctx.sent.length = 0;
+  ctx.tick(86400000);
+  await fleet.reconcile(ctx);
+  assert.deepEqual(
+    ctx.sent.map((s) => s.key),
+    ["duval-transform", "duval-publish"],
+  );
 });

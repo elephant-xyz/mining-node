@@ -60,7 +60,10 @@ export async function transformBatch(
           await stage(transformZip, (await verifiedPackage(source)).bytes);
           cli = (await resolve()).cli;
         }
-        return cli(args, timeout);
+        return cli(args, timeout).catch((e) => ({
+          ok: false,
+          report: { error: String(e) },
+        }));
       },
     });
   } finally {
@@ -94,11 +97,9 @@ export async function publishSnapshot(
   const atlas = client ?? atlasClient(dryRun);
   const release = await lock(work);
   try {
-    const cleaned = dryRun
-      ? { outcome: "none" as const }
-      : await cleanupMerged({ work, prepareRoot, repo, atlas, log });
+    if (!dryRun) await cleanupMerged({ work, prepareRoot, repo, atlas, log });
     const { cli, version } = await resolve();
-    const published = await publishValidated({
+    return await publishValidated({
       county,
       state: c.state,
       fips,
@@ -115,7 +116,6 @@ export async function publishSnapshot(
       beforeUpload,
       log,
     });
-    return { cleaned, published };
   } finally {
     await release();
   }
@@ -146,7 +146,7 @@ export async function publishCounty(
   const pin = await resolveCli("data");
   const resolve = async () => pin;
   const { failed } = await transformBatch("data", c, resolve, undefined, log);
-  const result = await publishSnapshot(
+  const published = await publishSnapshot(
     "data",
     c,
     resolve,
@@ -160,8 +160,6 @@ export async function publishCounty(
     undefined,
     log,
   );
-  const { published } = result;
-  published.failed = failed;
   log(
     `${county}: ${published.outcome}, ${published.records} records` +
       (failed.length ? `, ${failed.length} failed` : "") +
@@ -171,7 +169,7 @@ export async function publishCounty(
       (published.pr ? `, ${published.pr}` : "") +
       `; see ${join(paths("data", c).work, "out")}`,
   );
-  return result;
+  return { ...published, failed };
 }
 
 if (import.meta.main) {
@@ -187,7 +185,7 @@ if (import.meta.main) {
     county,
     args.includes("--dry-run"),
   ).then(
-    ({ published }) => process.exit(published.failed.length ? 1 : 0),
+    ({ failed }) => process.exit(failed.length ? 1 : 0),
     (e) => {
       console.error(String(e));
       process.exit(1);

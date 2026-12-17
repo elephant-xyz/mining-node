@@ -63,6 +63,7 @@ test("two distinct sites may share a group gap while keeping independent challen
 });
 
 function pacerFixture() {
+  let now = 100000000;
   const cfg = readConfig(
     JSON.stringify({
       nodeId: "studio",
@@ -77,7 +78,7 @@ function pacerFixture() {
   const state = new Map<string, unknown>();
   const ctx = {
     key: "x",
-    date: { now: async () => 100000000 },
+    date: { now: async () => now },
     rand: { uuidv4: () => "permit" },
     get: async (key: string) => structuredClone(state.get(key) ?? null),
     set: (key: string, value: unknown) =>
@@ -85,7 +86,12 @@ function pacerFixture() {
     run: async (_: string, fn: () => unknown) => fn(),
     console: { warn() {} },
   } as unknown as ObjectContext;
-  return { ctx, object, source: cfg.counties.a };
+  return {
+    ctx,
+    object,
+    source: cfg.counties.a,
+    tick: (ms: number) => (now += ms),
+  };
 }
 
 test("a hold before the first permit blocks the site without consuming quota", async () => {
@@ -201,4 +207,19 @@ test("expired and released leases discard their provider assignments", () => {
   tracked.groups.now = "common";
   report(tracked, "now", 200, 300100);
   assert.deepEqual(tracked.groups, {});
+});
+
+test("CLI leases cover the configured timeout and late rate-limit reports", async () => {
+  const { ctx, object, source, tick } = pacerFixture();
+  source.prepare = {
+    workflowZip: "/tmp/prepare.zip",
+    sha256: county.sha256,
+    timeoutMs: 600000,
+    params: {},
+  };
+  const { id } = await object.acquire(ctx, { county: "a" });
+  tick(655000);
+  assert.ok((await object.acquire(ctx, { county: "a" })).wait);
+  await object.release(ctx, { id: id!, status: 429 });
+  assert.equal((await object.acquire(ctx, { county: "a" })).wait, 900000);
 });

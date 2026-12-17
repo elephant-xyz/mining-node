@@ -446,6 +446,10 @@ test("one publish per county work directory at a time", async (t) => {
   const release = await lock(root);
   await assert.rejects(lock(root), /Another publish is running/);
   await release();
+  await writeFile(join(root, ".lock"), String(process.pid));
+  await (
+    await lock(root)
+  )();
 });
 
 test("the GitHub client opens one ready pull request per county and updates it later", async () => {

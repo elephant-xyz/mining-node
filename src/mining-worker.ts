@@ -8,7 +8,12 @@ import {
   transformBatch,
   type ResolveCli,
 } from "./publish-run.ts";
-import { lock, type AtlasClient, type Cli } from "./mortgage-publish.ts";
+import {
+  Blocked,
+  lock,
+  type AtlasClient,
+  type Cli,
+} from "./mortgage-publish.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import { prepareBatch, resolveCli } from "./prepare-cli.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -36,14 +41,15 @@ type Progress = WorkerStatus &
     pass?: string;
     recent?: Window & { through: string };
     lastRecent?: string;
-    retries?: { date: string; run: string; due: number }[];
+    retries?: { date: string; run: string; due: number; attempt: number }[];
     retried?: boolean;
   };
 
 // One permit per CLI portal operation, shared with other counties on this site.
 function paced(cli: Cli, gate: Gate): Cli {
   return async (args, timeout) => {
-    const id = await gate.acquire();
+    const id = await gate.acquire().catch(() => null);
+    if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
     let status = 500;
     let retryAfter: string | undefined;
     try {
@@ -77,10 +83,14 @@ export function miningWorker(deps: {
   let release: ReturnType<typeof resolveCli> | undefined;
   let refreshAt = 0;
   function resolve() {
-    if (deps.resolve) return deps.resolve();
     if (!release || Date.now() >= refreshAt) {
       refreshAt = Date.now() + 900000;
-      release = resolveCli(deps.root).catch((e) => {
+      const previous = release;
+      release = (deps.resolve?.() ?? resolveCli(deps.root)).catch((e) => {
+        if (previous) {
+          console.warn("CLI refresh failed, keeping the last verified release");
+          return previous;
+        }
         release = undefined;
         throw e;
       });
@@ -101,7 +111,13 @@ export function miningWorker(deps: {
     }
     if (c.recent && !s.recent) {
       const window = schedule(c.recent, now, s.lastRecent);
-      if (window) s.recent = { ...window, through: window.to };
+      // The run date is the first open day. Only list completed local days.
+      if (window)
+        s.recent = {
+          from: s.lastRecent ?? day(window.from, -1),
+          to: day(window.to, -1),
+          through: window.to,
+        };
     }
     const recent = c.recent && s.recent;
     const history = () =>
@@ -147,11 +163,15 @@ export function miningWorker(deps: {
       // Alternate retries with new batches so one bad record cannot stall a backfill.
       s.retried = !!retry;
       if (retry) retries.splice(retries.indexOf(retry), 1);
+      const attempt = retry?.attempt ?? 0;
       if (run.retryOnly || (retry && run.more))
         retries.push({
           date,
           run: name,
-          due: end + (run.retryOnly ? c.retryMs : 0),
+          attempt: run.retryOnly ? attempt + 1 : 0,
+          due:
+            end +
+            (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
         });
       if (!retry && (!run.more || run.retryOnly)) {
         if (!recent) s.cursor = day(date, -1);
@@ -166,7 +186,7 @@ export function miningWorker(deps: {
         !!history() ||
         retries.some((r) => r.due <= end);
       if (!result.again && retries.length)
-        s.blockedUntil = Math.min(...retries.map((r) => r.due));
+        s.error = "Waiting to retry failed preparation";
     }
     ctx.set("status", s);
   }
@@ -202,6 +222,8 @@ export function miningWorker(deps: {
                   await deps.verify(c);
                   return await fn();
                 } catch (e) {
+                  if (e instanceof Blocked)
+                    throw new r.TerminalError("blocked: " + e.message);
                   console.warn(c.county, stage, String(e).slice(0, 300));
                   throw new r.TerminalError(stage + " failed");
                 }
@@ -212,7 +234,7 @@ export function miningWorker(deps: {
             if (stage === "publish" && c.publish?.enabled) {
               s.armedAt ??= now;
               if (due(c.publish, s, now)) {
-                const { published } = await step(() =>
+                const published = await step(() =>
                   publishSnapshot(
                     deps.root,
                     c,
@@ -253,7 +275,9 @@ export function miningWorker(deps: {
           } catch (e) {
             if (!(e instanceof r.TerminalError)) throw e;
             s.error = e.message;
-            s.blockedUntil = (await ctx.date.now()) + c.retryMs;
+            if (stage === "publish" && e.message.startsWith("blocked:"))
+              s.lastAttempt = await ctx.date.now();
+            else s.blockedUntil = (await ctx.date.now()) + c.retryMs;
             ctx.set("status", s);
           } finally {
             deps.done(ctx, result);

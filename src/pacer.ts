@@ -12,6 +12,7 @@ export function permit(
   p: County["pacing"],
   now: number,
   id: string,
+  leaseMs = 300000,
 ): { state: State; id?: string; wait?: number; blocked?: boolean } {
   const day = Math.floor(now / 86400000);
   const state = s ?? { leases: {}, next: 0, day, count: 0 };
@@ -39,7 +40,7 @@ export function permit(
     now + p.minGapMs,
     state.count >= p.dailyCap ? (day + 1) * 86400000 : 0,
   );
-  state.leases[id] = now + 300_000;
+  state.leases[id] = now + leaseMs;
   return { state, id };
 }
 function cooldown(status: number, now: number, retryAfter?: string) {
@@ -105,6 +106,9 @@ export function sitePacer(load: () => Promise<Config>) {
           c.pacing,
           await ctx.date.now(),
           ctx.rand.uuidv4(),
+          c.prepare
+            ? Math.max(300000, c.prepare.timeoutMs + 120000)
+            : undefined,
         );
         const group = c.pacing.group;
         if (decision.id && group) {

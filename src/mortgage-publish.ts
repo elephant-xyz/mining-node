@@ -26,7 +26,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
 import { verifiedPackage } from "./runner.ts";
@@ -36,6 +36,8 @@ import { verifiedPackage } from "./runner.ts";
 // A publish that cannot go on without a person: a missing token or package,
 // or a mortgage group on the Atlas page this node did not publish.
 export class Blocked extends Error {}
+export const short = (value: unknown) =>
+  (JSON.stringify(value) ?? "").slice(0, 300);
 // Bad PDFs, handler failures and invalid loans wait for new input.
 // Other errors stop the batch so the step can retry.
 class LoanFailed extends Error {}
@@ -417,9 +419,27 @@ const sha = (data: string | Buffer) =>
 
 // One run at a time per county (the node and the command line share the
 // work directory). A lock left by a process that died is taken over.
+const held = new Set<string>();
 export async function lock(work: string) {
   await mkdir(work, { recursive: true });
-  const path = join(work, ".lock");
+  const path = resolve(work, ".lock");
+  if (held.has(path)) throw Error("Another publish is running in " + work);
+  held.add(path);
+  try {
+    await acquire(path);
+  } catch (e) {
+    held.delete(path);
+    throw e;
+  }
+  return async () => {
+    try {
+      await rm(path, { force: true });
+    } finally {
+      held.delete(path);
+    }
+  };
+}
+async function acquire(path: string) {
   for (let i = 0; i < 2; i++) {
     try {
       // A second process must never observe an empty lock as a dead PID.
@@ -430,19 +450,19 @@ export async function lock(work: string) {
       } finally {
         await rm(tmp, { force: true });
       }
-      return () => rm(path, { force: true });
+      return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
       let alive = false;
       try {
-        alive = pid > 0 && process.kill(pid, 0);
+        alive = pid > 0 && pid !== process.pid && process.kill(pid, 0);
       } catch {}
       if (alive) throw Error("Another publish is running (pid " + pid + ")");
       await rm(path, { force: true });
     }
   }
-  throw Error("Cannot lock " + work);
+  throw Error("Cannot lock " + path);
 }
 
 // The key of a data group on an Atlas county page: Mortgage -> mortgage.

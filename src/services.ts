@@ -489,9 +489,17 @@ export function services(
               async () => (await rejected(cfg.platform!.directory)) !== version,
             );
             if (allowed) {
-              const busy = (await ctx.stateKeys()).some((key) =>
-                key.startsWith("busy:"),
-              );
+              const now = await ctx.date.now();
+              let busy = false;
+              for (const key of await ctx.stateKeys()) {
+                if (!key.startsWith("busy:")) continue;
+                if (
+                  key.startsWith("busy:cli:") &&
+                  ((await ctx.get<number>(key)) ?? 0) <= now
+                )
+                  ctx.clear(key);
+                else busy = true;
+              }
               ctx.set("status", {
                 draining: true,
                 version,
@@ -562,11 +570,11 @@ export function services(
                 continue;
               const key = name + "-" + stage;
               if (
-                (await ctx.get("busy:cli:" + key)) ||
+                ((await ctx.get<number>("busy:cli:" + key)) ?? 0) > now ||
                 ((await ctx.get<number>("after:" + key)) ?? 0) > now
               )
                 continue;
-              ctx.set("busy:cli:" + key, true);
+              ctx.set("busy:cli:" + key, now + 86400000);
               ctx.set("after:" + key, now + 60000);
               ctx
                 .objectSendClient(mining, key)

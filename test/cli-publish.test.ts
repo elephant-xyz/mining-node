@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -175,7 +176,7 @@ test("every prepared ZIP is transformed, validated, hashed into one CAR, uploade
   assert.equal(JSON.parse(p.content).groups.permit.cid, result.cid);
   const state = JSON.parse(await readFile(join(s.work, "state.json"), "utf8"));
   assert.equal(state.pending.pr, result.pr);
-  assert.equal(state.pending.zips.length, 3);
+  assert.equal(state.pending.names.length, 3);
 });
 
 test("a record that fails transform or validation is left out, the rest publish", async () => {
@@ -333,7 +334,7 @@ test("an unchanged group is not uploaded or proposed twice", async () => {
   calls.length = 0;
   const again = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
   assert.equal(again.outcome, "unchanged");
-  assert.ok(!calls.some((c) => c[0] === "upload"));
+  assert.deepEqual(calls, []);
   assert.equal(a.proposals.length, 1);
 });
 
@@ -501,26 +502,17 @@ test("disabling publication during a build prevents live uploads", async () => {
   assert.equal(a.proposals.length, 0);
 });
 
-test("an interrupted manual transform is never published as a validated record", async () => {
+test("a missing published record blocks replacement by an incomplete snapshot", async () => {
   const s = await setup();
   await s.addRun("r1", 1);
-  const legacy = join(s.work, "records");
-  await mkdir(legacy, { recursive: true });
-  await writeFile(join(legacy, "r1-0001.zip"), "not yet validated");
-  await writeFile(join(legacy, "old-0001.zip"), "merged");
-  await writeFile(
-    join(s.work, "state.json"),
-    JSON.stringify({
-      published: ["old-0001.zip"],
-      cids: [],
-    }),
-  );
-  const { cli, calls } = fakeCli();
-  const options = { ...base, ...s, cli, atlas: fakeAtlas().atlas };
-  assert.equal((await publishValidated(options)).outcome, "empty");
-  assert.equal((await transformPrepared(options)).validated, 2);
-  assert.equal(calls[0][0], "transform");
-  assert.equal((await publishValidated(options)).records, 2);
+  const a = fakeAtlas();
+  const options = { ...base, ...s, cli: fakeCli().cli, atlas: a.atlas };
+  await publishPrepared(options);
+  a.set("merged");
+  await cleanupMerged(options);
+  await rm(join(s.work, "validated", "r1-0001.zip"));
+  await s.addRun("r2", 1);
+  await assert.rejects(publishPrepared(options), Blocked);
 });
 
 test("a legacy pending record must be revalidated before replacement or merge cleanup", async () => {
@@ -533,7 +525,6 @@ test("a legacy pending record must be revalidated before replacement or merge cl
     JSON.stringify({
       pending: {
         names: ["r1-0001.zip"],
-        zips: [zip],
         pr: "prior",
         cid: "prior",
         records: 1,
@@ -571,4 +562,29 @@ test("disabling a county during upload prevents further uploads and Atlas change
   );
   assert.equal(calls.filter(([step]) => step === "upload").length, 1);
   assert.equal(a.proposals.length, 0);
+});
+
+test("a merged Atlas proposal with a lost response is recognized after restart", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  let page: CountyPage | null = null;
+  const atlas: AtlasClient = {
+    page: async () => page,
+    propose: async ({ content }) => {
+      page = JSON.parse(content);
+      throw Error("lost reply");
+    },
+  };
+  const options = { ...base, ...s, cli, atlas };
+  await assert.rejects(publishPrepared(options), /lost reply/);
+  calls.length = 0;
+  assert.equal((await publishValidated(options)).outcome, "unchanged");
+  assert.ok(!calls.some(([step]) => step === "upload"));
+  await s.addRun("r2", 1);
+  assert.equal(
+    (await publishPrepared({ ...options, atlas: fakeAtlas(page).atlas }))
+      .records,
+    2,
+  );
 });

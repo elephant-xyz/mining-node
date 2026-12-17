@@ -25,6 +25,7 @@ import { basename, dirname, join } from "node:path";
 import {
   Blocked,
   groupKey,
+  short,
   writeJson,
   readJson,
   type AtlasClient,
@@ -56,7 +57,6 @@ export type PublishState = {
   pending?: {
     pr: string;
     cid: string;
-    zips: string[];
     names: string[]; // the transformed records it added, under <work>/validated/
     records: number;
     at: number;
@@ -72,14 +72,10 @@ export type PublishState = {
 
 export type Published = {
   outcome: "empty" | "dry-run" | "unchanged" | "published";
-  zips: number;
   records: number;
-  failed: { zip: string; error: string }[];
   cid?: string;
   pr?: string;
 };
-
-const short = (value: unknown) => JSON.stringify(value).slice(0, 300);
 
 // Cleanup may remove a completed run while the transform worker scans it.
 async function list(dir: string) {
@@ -115,16 +111,12 @@ function recordName(zip: string) {
   return basename(dirname(dirname(zip))) + "-" + basename(zip);
 }
 
-// Older manual publishes wrote straight into records/, before validation.
-// Carry forward only the files already confirmed by a merged proposal.
-async function validatedRecords(work: string, state: PublishState) {
-  const ready = new Map<string, string>();
-  for (const name of state.published ?? [])
-    ready.set(name, join(work, "records", name));
-  const records = join(work, "validated");
-  for (const name of await list(records))
-    if (name.endsWith(".zip")) ready.set(name, join(records, name));
-  return ready;
+async function validatedRecords(work: string) {
+  return new Set(
+    (await list(join(work, "validated"))).filter((name) =>
+      name.endsWith(".zip"),
+    ),
+  );
 }
 
 export async function transformPrepared(o: TransformOptions) {
@@ -132,12 +124,12 @@ export async function transformPrepared(o: TransformOptions) {
   const stage = join(o.work, "staging");
   await mkdir(records, { recursive: true });
   const zips = await preparedZips(o.prepareRoot);
-  const ready = await validatedRecords(o.work, await readState(o.work));
+  const ready = await validatedRecords(o.work);
   const todo = zips.filter((zip) => !ready.has(recordName(zip)));
   const result = {
     prepared: ready.size + todo.length,
     validated: ready.size,
-    failed: [] as Published["failed"],
+    failed: [] as { zip: string; error: string }[],
     more: false,
   };
   if (!todo.length) return result;
@@ -202,10 +194,13 @@ export async function transformPrepared(o: TransformOptions) {
 }
 
 async function snapshot(work: string, state: PublishState) {
-  const ready = await validatedRecords(work, state);
-  if (state.pending?.names.some((name) => !ready.has(name)))
+  const ready = await validatedRecords(work);
+  if (
+    state.published?.some((name) => !ready.has(name)) ||
+    state.pending?.names.some((name) => !ready.has(name))
+  )
     throw new Blocked(
-      "Pending Atlas records must be validated before publication or cleanup",
+      "Missing validated Atlas records, restore them before publication or cleanup",
     );
   return ready;
 }
@@ -221,20 +216,40 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     .sort();
   const result: Published = {
     outcome: "empty",
-    zips: names.length,
     records: 0,
-    failed: [],
   };
   if (!names.length) return result;
+  if (
+    !o.dryRun &&
+    state.pending &&
+    state.pending.names.length === names.length &&
+    names.every((name, i) => name === state.pending!.names[i])
+  )
+    return {
+      ...result,
+      outcome: "unchanged",
+      records: ready.size,
+      cid: state.pending.cid,
+      pr: state.pending.pr,
+    };
 
+  const path = `counties/${o.state}/${o.county}.json`;
+  const page = await o.atlas.page(o.repo, path);
+  const published = page?.groups?.[key]?.cid;
+  const foreign =
+    published && !state.cids.includes(published) ? published : null;
+  if (foreign && !o.allowReplace && !o.dryRun)
+    throw new Blocked(
+      `${o.state}/${o.county} already publishes a ${key} group (${published}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
+    );
   const out = join(o.work, "out");
   const group = join(o.work, "group");
   await rm(out, { recursive: true, force: true });
   await rm(group, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await mkdir(group, { recursive: true });
-  for (const [name, path] of ready) {
-    await link(path, join(group, name));
+  for (const name of ready) {
+    await link(join(o.work, "validated", name), join(group, name));
     result.records++;
   }
 
@@ -261,15 +276,6 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     join(out, "car-validate.csv"),
   ]);
 
-  const path = `counties/${o.state}/${o.county}.json`;
-  const page = await o.atlas.page(o.repo, path);
-  const published = page?.groups?.[key]?.cid;
-  const foreign =
-    published && !state.cids.includes(published) ? published : null;
-  if (foreign && !o.allowReplace && !o.dryRun)
-    throw new Blocked(
-      `${o.state}/${o.county} already publishes a ${key} group (${published}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
-    );
   const atlasPage = join(out, "atlas", "counties", o.state, o.county + ".json");
   await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
   if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
@@ -322,6 +328,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
 
   if (o.dryRun) return { ...result, outcome: "dry-run" };
   if (
+    (!foreign && published === entry.cid) ||
     state.pending?.cid === entry.cid ||
     (!state.pending && state.last?.cid === entry.cid)
   )
@@ -346,6 +353,11 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     ]);
   }
   await o.beforeUpload?.();
+  // GitHub can merge our commit even if its response never reaches us.
+  if (!state.cids.includes(entry.cid)) {
+    state.cids.push(entry.cid);
+    await writeJson(join(o.work, "state.json"), state);
+  }
   const pr = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${key}-${o.state.toLowerCase()}-${o.county}`,
@@ -354,24 +366,13 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     title,
     body,
   });
-  // Each name is <run>-<number>.zip. The run can contain hyphens.
   state.pending = {
     pr,
     cid: entry.cid,
-    zips: names.map((name) => {
-      const i = name.lastIndexOf("-");
-      return join(
-        o.prepareRoot,
-        name.slice(0, i),
-        "prepared",
-        name.slice(i + 1),
-      );
-    }),
     names,
     records: result.records,
     at: Date.now(),
   };
-  if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);
   await writeJson(join(o.work, "state.json"), state);
   o.log?.(`${o.county}: proposed ${pr}`);
   return { ...result, outcome: "published", pr };
@@ -404,19 +405,16 @@ export async function cleanupMerged(o: {
     return { outcome: "closed", pr: pending.pr };
   }
   await snapshot(o.work, state);
-  let deleted = 0;
-  for (const zip of pending.zips) {
-    // Only ZIPs under this county's prepare folder, never anything else.
-    if (!zip.startsWith(o.prepareRoot + "/")) continue;
-    await rm(zip, { force: true });
-    deleted++;
+  const runs = new Set<string>();
+  const deleted = pending.names.length;
+  for (const name of pending.names) {
+    // Only validated filenames of the form <run>-<number>.zip can point back to a run.
+    const match = /^([a-zA-Z0-9_-]+)-(\d+\.zip)$/.exec(name);
+    if (!match) throw new Blocked("Invalid record name " + name);
+    const run = join(o.prepareRoot, match[1]);
+    await rm(join(run, "prepared", match[2]), { force: true });
+    runs.add(run);
   }
-  // Only runs this proposal published from: a run still fetching is untouched.
-  const runs = new Set(
-    pending.zips
-      .filter((zip) => zip.startsWith(o.prepareRoot + "/"))
-      .map((zip) => join(zip, "..", "..")),
-  );
   for (const run of runs) {
     // prepare writes its summary last. An empty directory alone can mean
     // the next ZIP is still being fetched.

@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { readJson, writeJson, type Cli } from "./mortgage-publish.ts";
+import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 export type PrepareOptions = {
   county: string;
@@ -29,8 +29,7 @@ export type PrepareOptions = {
   minGapMs: number;
   timeoutMs: number;
   limit?: number; // fetch at most this many records in this batch
-  resume?: boolean;
-  receipt?: string;
+  receipt: string;
   log?: (line: string) => void;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -79,7 +78,6 @@ export async function localCdpUrl(profileDir: string) {
 }
 
 const name = (n: number) => String(n).padStart(4, "0");
-const short = (value: unknown) => JSON.stringify(value).slice(0, 300);
 
 function rateLimit(report: unknown): PrepareRun["stopped"] {
   const failure = report as {
@@ -110,17 +108,15 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const summaryPath = join(o.runDir, "run.json");
   // The publisher may remove a finished run before the scheduler journals
   // its cursor. Keep a durable receipt outside that run, and link it last.
-  async function finish(receipt: string) {
-    await link(receipt, summaryPath).catch((e) => {
+  async function finish() {
+    await link(o.receipt, summaryPath).catch((e) => {
       if (e.code !== "ENOENT" && e.code !== "EEXIST") throw e;
     });
   }
-  if (o.receipt) {
-    const done = await readJson<PrepareRun | null>(o.receipt, null);
-    if (done) {
-      await finish(o.receipt);
-      return { ...done, fetched: 0 };
-    }
+  const done = await readJson<PrepareRun | null>(o.receipt, null);
+  if (done) {
+    await finish();
+    return { ...done, fetched: 0 };
   }
   const log = o.log ?? (() => {});
   const wait = o.wait ?? sleep;
@@ -140,9 +136,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
 
   const rowsPath = join(o.runDir, "rows.jsonl");
   const checkpoint = join(o.runDir, "progress.json");
-  const saved = o.resume
-    ? await readJson<Progress | null>(checkpoint, null)
-    : undefined;
+  const saved = await readJson<Progress | null>(checkpoint, null);
   const run: PrepareRun = {
     county: o.county,
     state: o.state,
@@ -203,11 +197,11 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     list.count === lines.length &&
     (list.listed_count === null || list.listed_count === lines.length) &&
     (list.portal_total === null || list.portal_total === lines.length);
-  if (o.resume && !run.complete) return run;
+  if (!run.complete) return run;
   let next = saved?.next ?? 0;
   const save = (ready?: number) =>
     writeJson(checkpoint, { list, next, failed: run.failed, ready });
-  if (o.resume && !saved) await save();
+  if (!saved) await save();
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
   const deliver = (n: number) =>
     rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip"));
@@ -255,26 +249,24 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     else run.failed.shift();
     if (result.ok) {
       await stat(staged(n));
-      if (o.resume) await save(n);
+      await save(n);
       await deliver(n);
       run.fetched++;
     } else {
       run.failed.push({ record: n, error: short(result.report) });
-      if (o.resume) await save();
+      await save();
       log(`${o.county}: record ${n} failed`);
     }
   }
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
-  if (!o.resume || !run.more) {
-    await writeJson(o.receipt ?? summaryPath, {
+  if (!run.more) {
+    await writeJson(o.receipt, {
       ...run,
       fetched: next - run.failed.length,
     });
-    if (o.receipt) {
-      if (!lines.length) await rm(o.runDir, { recursive: true, force: true });
-      else await finish(o.receipt);
-    }
+    if (!lines.length) await rm(o.runDir, { recursive: true, force: true });
+    else await finish();
   }
   return run;
 }

@@ -8,37 +8,17 @@ import { stage } from "./updates.ts";
 import { elephantCli, groupKey, lock, type Cli } from "./mortgage-publish.ts";
 import { verifiedPackage } from "./runner.ts";
 
-// Runs the new prepare path for one county and one date range, outside the
-// node's scheduler: `prepare list`, then `prepare fetch` for each record, into
-// a run folder under data/prepare/<county>/<group>/.
-//
-//   node <release>/src/prepare-cli.ts <county> --from 2026-12-01 --to 2026-12-01
-//     [--limit <records>] [--cdp-url ws://127.0.0.1:<port>/devtools/browser/<id>]
-//
-// Run it from the node's working directory (on macOS installs,
-// ~/.local/share/elephant-miner) so it reads the node's config.yaml (or
-// MINING_CONFIG). The county needs a `prepare` block; it may still be
-// disabled. Without --cdp-url, a county with a dedicated Chrome profile uses
-// that Chrome; otherwise the workflow gets no browser.
-export const MIN_CLI = [2, 5, 0];
-
-export function supportsPrepare(version: string) {
-  const parts = version.split(".").map(Number);
-  for (let i = 0; i < MIN_CLI.length; i++)
-    if (parts[i] !== MIN_CLI[i]) return parts[i] > MIN_CLI[i];
-  return true;
-}
-
 export async function resolveCli(root: string) {
   const pin = await ensureElephantCli(join(root, "publish"));
-  if (!supportsPrepare(pin.version))
+  const [major, minor] = pin.version.split(".").map(Number);
+  if (major === 2 && minor < 5)
     throw Error(
-      `elephant-cli ${pin.version} has no prepare list/fetch; need ${MIN_CLI.join(".")}+`,
+      `elephant-cli ${pin.version} has no prepare list/fetch; need 2.5.0+`,
     );
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
 
-type Extra = { limit?: number; cdpUrl?: string; cli?: Cli };
+type Extra = { limit?: number; cli?: Cli };
 
 // Both the scheduler and the operator hold the prepare root lock. The
 // scheduler supplies a CLI paced through its shared request gate.
@@ -64,9 +44,6 @@ export async function prepareBatch(
     log(`Using elephant-cli ${pin.version}`);
     cli = pin.cli;
   }
-  const cdpUrl =
-    extra.cdpUrl ??
-    (c.profileDir ? await localCdpUrl(c.profileDir) : undefined);
   const completed = join(dirname(runDir), ".completed");
   await mkdir(completed, { recursive: true });
   return prepareRun({
@@ -78,11 +55,10 @@ export async function prepareBatch(
     ...range,
     runDir,
     cli,
-    cdpUrl,
+    cdpUrl: c.profileDir ? await localCdpUrl(c.profileDir) : undefined,
     minGapMs: extra.cli ? 0 : c.pacing.minGapMs,
     timeoutMs: c.prepare.timeoutMs,
     limit: extra.limit,
-    resume: true,
     receipt: join(completed, basename(runDir) + ".json"),
     log,
   });
@@ -138,7 +114,7 @@ if (import.meta.main) {
   const limit = flag("--limit");
   if (!county || !from || !to || (limit && !/^\d+$/.test(limit))) {
     console.error(
-      "Usage: node src/prepare-cli.ts <county> --from YYYY-MM-DD [--to YYYY-MM-DD] [--limit <records>] [--cdp-url <ws-url>]",
+      "Usage: node src/prepare-cli.ts <county> --from YYYY-MM-DD [--to YYYY-MM-DD] [--limit <records>]",
     );
     process.exit(2);
   }
@@ -146,7 +122,7 @@ if (import.meta.main) {
     process.env.MINING_CONFIG ?? "config.yaml",
     county,
     { from, to },
-    { limit: limit ? Number(limit) : undefined, cdpUrl: flag("--cdp-url") },
+    { limit: limit ? Number(limit) : undefined },
   ).then(
     ({ run }) => process.exit(run.failed.length || run.stopped ? 1 : 0),
     (e) => {
