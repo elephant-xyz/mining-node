@@ -284,3 +284,25 @@ npm run prepare-run -- duval-permits --from 2026-12-01 --to 2026-12-01 --limit 5
 ```
 
 The run lists the date range with `prepare list`, then runs `prepare fetch` for each record, one at a time and at least `pacing.minGapMs` apart. A county with a dedicated Chrome profile passes that browser through `--cdp-url`; `--cdp-url` on the command line overrides it. An HTTP 429 stops the run. Everything lands in `data/prepare/<county>/<group>/<from>_<to>-<time>/`: `rows.jsonl`, `records/<n>.json`, `prepared/<n>.zip` and `run.json`, the summary. A listing is `complete` only when the site's total matches, nothing was truncated and the workflow reported no gaps. These ZIPs stay on the node's disk; there is no S3 copy.
+
+### Publishing what the prepare path left on disk
+
+Give the county a transform script and a `publish` block:
+
+```yaml
+prepare:
+  # … workflowZip, sha256 as above
+  transform:
+    { packagePath: /absolute/path/to/transform.zip, sha256: "<sha256>" }
+publish: { atlasRepo: elephant-xyz/atlas, dryRun: true }
+```
+
+Then, from the node's working directory:
+
+```bash
+npm run publish-run -- duval-permits --dry-run
+```
+
+Every `prepared.zip` under `data/prepare/<county>/<group>/` is transformed with `--data-group` and validated. Together with the records already published, they're hashed into one county CAR, which is validated and exported. Without `--dry-run`, and with `publish.dryRun: false`, the CAR and tables are uploaded and one Atlas pull request is opened or updated on `mining-node/<group>-<st>-<county>`. Work and state live in `data/publish-runs/<county>/<group>/`.
+
+Each run first checks the last proposal. Once its pull request is merged, the prepared ZIPs it published are deleted, along with the run folders they emptied. Their transformed records stay in `records/` and go into every later CAR, because a publish replaces the whole group on Atlas. A pull request closed without merging deletes nothing.

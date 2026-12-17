@@ -8,6 +8,7 @@
     "merge": "node src/merge.ts",
     "publish-dry-run": "node src/publish-cli.ts",
     "prepare-run": "node src/prepare-cli.ts",
+    "publish-run": "node src/publish-run.ts",
     "check": "npm run lint && npm run format:check && npm run typecheck",
     "test": "node --test test/*.test.ts",
     "format:check": "oxfmt --check .",

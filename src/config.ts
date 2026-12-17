@@ -120,6 +120,14 @@ const source = z
         sha256: z.string().regex(/^[0-9a-f]{64}$/),
         params: z.record(z.string(), z.unknown()).default({}),
         timeoutMs: z.int().min(1000).max(3600000).default(300000),
+        // The transform script that turns each prepared.zip into the data
+        // group (`elephant-cli transform --transform-zip`). Needed to publish.
+        transform: z
+          .strictObject({
+            packagePath: absolute,
+            sha256: z.string().regex(/^[0-9a-f]{64}$/),
+          })
+          .optional(),
       })
       .optional(),
     packagePath: absolute,

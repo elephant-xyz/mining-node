@@ -1,0 +1,347 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  cleanupMerged,
+  preparedZips,
+  publishPrepared,
+} from "../src/cli-publish.ts";
+import {
+  Blocked,
+  githubAtlas,
+  type AtlasClient,
+  type Cli,
+  type CountyPage,
+} from "../src/mortgage-publish.ts";
+
+// A stand-in for elephant-cli that writes real files: transform copies its
+// input, hash lists the ZIPs it was given in the CAR, export-tables derives
+// the group CID from that list.
+function fakeCli(fail: Record<string, string> = {}) {
+  const calls: string[][] = [];
+  const cli: Cli = async (args) => {
+    calls.push(args);
+    const at = (flag: string) => args[args.indexOf(flag) + 1];
+    switch (args[0]) {
+      case "transform": {
+        const input = at("--input-zip");
+        if (fail[input] === "transform")
+          return { ok: false, report: { error: "no mortgage found" } };
+        await writeFile(at("--output-zip"), await readFile(input));
+        return { ok: true, report: {} };
+      }
+      case "validate":
+        if (
+          !args[1].endsWith(".car") &&
+          Object.entries(fail).some(
+            ([zip, step]) =>
+              step === "validate" &&
+              args[1].endsWith("-" + zip.split("/").pop()),
+          )
+        )
+          return { ok: false, report: { error: "missing lender" } };
+        return { ok: true, report: {} };
+      case "hash": {
+        const names = (await readdir(args[1])).sort();
+        await writeFile(at("--output-car"), names.join("\n"));
+        return { ok: true, report: { files: names.length } };
+      }
+      case "export-tables": {
+        const car = await readFile(args[1], "utf8");
+        const cid =
+          "bafy" + createHash("sha256").update(car).digest("hex").slice(0, 12);
+        const page: CountyPage = JSON.parse(
+          await readFile(at("--atlas-page"), "utf8").catch(
+            () => '{"county":"duval","state":"FL","fips":"12031","groups":{}}',
+          ),
+        );
+        page.groups.permit = {
+          cid,
+          tables: "bafytables",
+          schema: "bafyschema",
+        };
+        await writeFile(at("--atlas-page"), JSON.stringify(page));
+        return { ok: true, report: {} };
+      }
+      case "upload":
+        return { ok: true, report: {} };
+    }
+    throw Error("unexpected " + args[0]);
+  };
+  return { cli, calls };
+}
+
+function fakeAtlas(page: CountyPage | null = null) {
+  const proposals: Parameters<NonNullable<AtlasClient["propose"]>>[0][] = [];
+  let status: "merged" | "open" | "closed" = "open";
+  const atlas: AtlasClient = {
+    page: async () => page,
+    async propose(p) {
+      proposals.push(p);
+      return "https://github.com/elephant-xyz/atlas/pull/" + proposals.length;
+    },
+    status: async () => status,
+  };
+  return { atlas, proposals, set: (s: typeof status) => (status = s) };
+}
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), "publish-runs-"));
+  const prepareRoot = join(root, "prepare", "duval", "permit");
+  const work = join(root, "work");
+  const addRun = async (run: string, n: number) => {
+    await mkdir(join(prepareRoot, run, "prepared"), { recursive: true });
+    for (let i = 1; i <= n; i++)
+      await writeFile(
+        join(prepareRoot, run, "prepared", String(i).padStart(4, "0") + ".zip"),
+        `${run}/${i}`,
+      );
+  };
+  return { root, prepareRoot, work, addRun };
+}
+
+const base = {
+  county: "duval",
+  state: "FL",
+  fips: "12031",
+  dataGroup: "Permit",
+  transformZip: "/tmp/permit-transform.zip",
+  transformSha256: "c".repeat(64),
+  cliVersion: "2.5.0",
+  repo: "elephant-xyz/atlas",
+  dryRun: false,
+};
+const exists = (path: string) =>
+  stat(path).then(
+    () => true,
+    () => false,
+  );
+
+test("every prepared ZIP is transformed, validated, hashed into one CAR, uploaded and proposed", async () => {
+  const s = await setup();
+  await s.addRun("2026-12-01_2026-12-01-a", 2);
+  await s.addRun("2026-12-02_2026-12-02-b", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  const result = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  assert.equal(result.outcome, "published");
+  assert.equal(result.records, 3);
+  const transforms = calls.filter((c) => c[0] === "transform");
+  assert.equal(transforms.length, 3);
+  for (const t of transforms) {
+    assert.equal(t[t.indexOf("--data-group") + 1], "Permit");
+    assert.equal(
+      t[t.indexOf("--transform-zip") + 1],
+      "/tmp/permit-transform.zip",
+    );
+    assert.ok(t.includes("--embed-captures"));
+  }
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    [
+      ...Array(3).fill(["transform", "validate"]).flat(),
+      "hash",
+      "validate",
+      "export-tables",
+      "upload",
+      "upload",
+    ],
+  );
+  assert.equal(a.proposals.length, 1);
+  const p = a.proposals[0];
+  assert.equal(p.branch, "mining-node/permit-fl-duval");
+  assert.equal(p.path, "counties/FL/duval.json");
+  assert.match(p.title, /^FL\/duval: permit group, 3 records$/);
+  assert.equal(JSON.parse(p.content).groups.permit.cid, result.cid);
+  const state = JSON.parse(await readFile(join(s.work, "state.json"), "utf8"));
+  assert.equal(state.pending.pr, result.pr);
+  assert.equal(state.pending.zips.length, 3);
+});
+
+test("a record that fails transform or validation is left out, the rest publish", async () => {
+  const s = await setup();
+  await s.addRun("r1", 3);
+  const zips = await preparedZips(s.prepareRoot);
+  const { cli } = fakeCli({ [zips[0]]: "transform", [zips[2]]: "validate" });
+  const result = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+  });
+  assert.equal(result.records, 1);
+  assert.deepEqual(
+    result.failed.map((f) => [f.zip, f.error.split(":")[0]]),
+    [
+      [zips[0], "transform"],
+      [zips[2], "validate"],
+    ],
+  );
+  assert.deepEqual(await readdir(join(s.work, "group")), ["r1-0002.zip"]);
+});
+
+test("a dry run builds and checks but uploads nothing and opens no pull request", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  const result = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: a.atlas,
+    dryRun: true,
+  });
+  assert.equal(result.outcome, "dry-run");
+  assert.ok(!calls.some((c) => c[0] === "upload"));
+  assert.equal(a.proposals.length, 0);
+  assert.match(await readFile(join(s.work, "out", "pr.md"), "utf8"), /Dry run/);
+});
+
+test("nothing prepared, nothing published", async () => {
+  const s = await setup();
+  const { cli, calls } = fakeCli();
+  const result = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+  });
+  assert.equal(result.outcome, "empty");
+  assert.equal(calls.length, 0);
+});
+
+test("ZIPs are deleted only once the pull request is merged, and their records stay in later CARs", async () => {
+  const s = await setup();
+  await s.addRun("r1", 2);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+
+  // Still open: nothing is deleted.
+  assert.equal(
+    (await cleanupMerged({ ...s, repo: base.repo, atlas: a.atlas })).outcome,
+    "open",
+  );
+  assert.equal((await preparedZips(s.prepareRoot)).length, 2);
+
+  // A run that starts after the proposal is never touched by its cleanup.
+  await s.addRun("r2", 1);
+  a.set("merged");
+  const cleaned = await cleanupMerged({
+    ...s,
+    repo: base.repo,
+    atlas: a.atlas,
+  });
+  assert.deepEqual(cleaned, {
+    outcome: "deleted",
+    pr: "https://github.com/elephant-xyz/atlas/pull/1",
+    deleted: 2,
+  });
+  assert.equal(await exists(join(s.prepareRoot, "r1")), false);
+  assert.deepEqual(await preparedZips(s.prepareRoot), [
+    join(s.prepareRoot, "r2", "prepared", "0001.zip"),
+  ]);
+
+  // The next publish transforms only the new ZIP but hashes all three records.
+  calls.length = 0;
+  a.set("open");
+  const next = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  assert.equal(calls.filter((c) => c[0] === "transform").length, 1);
+  assert.equal(next.records, 3);
+  assert.deepEqual((await readdir(join(s.work, "group"))).sort(), [
+    "r1-0001.zip",
+    "r1-0002.zip",
+    "r2-0001.zip",
+  ]);
+  assert.match(a.proposals[1].title, /3 records/);
+});
+
+test("a pull request closed without merging deletes nothing; the next publish proposes again", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli } = fakeCli();
+  const a = fakeAtlas();
+  await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  a.set("closed");
+  assert.equal(
+    (await cleanupMerged({ ...s, repo: base.repo, atlas: a.atlas })).outcome,
+    "closed",
+  );
+  assert.equal((await preparedZips(s.prepareRoot)).length, 1);
+  const again = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  assert.equal(again.outcome, "published");
+  assert.equal(a.proposals.length, 2);
+});
+
+test("an unchanged group is not uploaded or proposed twice", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  const a = fakeAtlas();
+  await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  calls.length = 0;
+  const again = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  assert.equal(again.outcome, "unchanged");
+  assert.ok(!calls.some((c) => c[0] === "upload"));
+  assert.equal(a.proposals.length, 1);
+});
+
+test("a group on Atlas this node did not publish blocks the publish unless replacing is allowed", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const page: CountyPage = {
+    county: "duval",
+    state: "FL",
+    fips: "12031",
+    groups: { permit: { cid: "bafyforeign", tables: "t", schema: "s" } },
+  };
+  const { cli } = fakeCli();
+  await assert.rejects(
+    publishPrepared({ ...base, ...s, cli, atlas: fakeAtlas(page).atlas }),
+    Blocked,
+  );
+  const a = fakeAtlas(page);
+  const ok = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: a.atlas,
+    allowReplace: true,
+  });
+  assert.equal(ok.outcome, "published");
+  assert.match(a.proposals[0].body, /replaces \| `bafyforeign`/);
+});
+
+test("GitHub reports merged, open or closed for this repository's pull requests only", async () => {
+  const answers: Record<string, object> = {
+    "/repos/elephant-xyz/atlas/pulls/7": { merged: true, state: "closed" },
+    "/repos/elephant-xyz/atlas/pulls/8": { merged: false, state: "open" },
+    "/repos/elephant-xyz/atlas/pulls/9": { merged: false, state: "closed" },
+  };
+  const send = (async (url: string) => {
+    const body = answers[new URL(url).pathname];
+    return new Response(JSON.stringify(body ?? {}), {
+      status: body ? 200 : 404,
+    });
+  }) as unknown as typeof fetch;
+  const gh = githubAtlas("token", send);
+  const pr = (n: number) => "https://github.com/elephant-xyz/atlas/pull/" + n;
+  assert.equal(await gh.status!("elephant-xyz/atlas", pr(7)), "merged");
+  assert.equal(await gh.status!("elephant-xyz/atlas", pr(8)), "open");
+  assert.equal(await gh.status!("elephant-xyz/atlas", pr(9)), "closed");
+  await assert.rejects(
+    gh.status!("elephant-xyz/atlas", "https://github.com/other/repo/pull/7"),
+    /Not a pull request/,
+  );
+});

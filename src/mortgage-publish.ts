@@ -109,6 +109,9 @@ export type AtlasClient = {
     title: string;
     body: string;
   }): Promise<string>;
+  // Whether a proposed pull request was merged, is still open, or was
+  // closed without merging.
+  status?(repo: string, url: string): Promise<"merged" | "open" | "closed">;
 };
 
 // The public Atlas page, read without a token.
@@ -152,6 +155,15 @@ export function githubAtlas(
   }
   return {
     page: (repo, path) => publicPage(repo, path, send),
+    async status(repo, url) {
+      const number = new RegExp(
+        `^https://github\\.com/${repo.replace(/[.]/g, "\\.")}/pull/(\\d+)$`,
+      ).exec(url)?.[1];
+      if (!number) throw Error("Not a pull request of " + repo + ": " + url);
+      const pr = await api(`/repos/${repo}/pulls/${number}`);
+      if (!pr) throw Error("Pull request not found: " + url);
+      return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
+    },
     async propose({ repo, branch, path, content, title, body }) {
       const meta = await api(`/repos/${repo}`);
       if (!meta) throw Error("Atlas repository not found: " + repo);
