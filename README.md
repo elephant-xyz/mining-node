@@ -291,7 +291,7 @@ counties:
       atlasRepo: elephant-xyz/atlas
 ```
 
-Run the node normally. Restate schedules three independent workers per county. Each worker holds only its own lock. The node checks for a verified elephant-cli release (2.5.0 or newer) every 15 minutes during continuous work. If a refresh fails, the running process keeps its last verified release.
+Run the node normally. Restate schedules three independent workers per county. Each worker holds only its own lock. During continuous work the node checks for the latest stable elephant-cli release every 15 minutes and verifies it before use. If a refresh fails, the running process keeps its last verified release.
 
 1. **Prepare** lists one date at a time and fetches up to `prepare.batchSize` rows per batch (default 10, range 1–100). Configure `recent`, `backfill` or both. Recent work takes priority over backfill. The first recent run covers the last `lookbackDays` completed local days. Later runs pick up newly completed days, including any missed during downtime. The node checkpoints each row and exposes a ZIP only after the fetch succeeds. It retries incomplete listings and failed rows while continuing other dates. Repeated failures double the delay from `retryMs` up to one day. A rate limit pauses portal work and respects the site's cooldown. Scheduled list and fetch calls each consume one site permit. A dedicated Chrome profile must already be running for browser workflows.
 2. **Transform** starts as soon as batches become available, alongside the next preparation batch. It transforms and validates each prepared ZIP. Only successful outputs enter the validated directory. Failed inputs stay available for retry. Leave out `prepare.transform` and disable publishing to collect inputs only.

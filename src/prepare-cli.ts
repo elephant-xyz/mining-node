@@ -10,11 +10,6 @@ import { verifiedPackage } from "./runner.ts";
 
 export async function resolveCli(root: string) {
   const pin = await ensureElephantCli(join(root, "publish"));
-  const [major, minor] = pin.version.split(".").map(Number);
-  if (major === 2 && minor < 5)
-    throw Error(
-      `elephant-cli ${pin.version} has no prepare list/fetch; need 2.5.0+`,
-    );
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
 
@@ -124,7 +119,8 @@ if (import.meta.main) {
     { from, to },
     { limit: limit ? Number(limit) : undefined },
   ).then(
-    ({ run }) => process.exit(run.failed.length || run.stopped ? 1 : 0),
+    ({ run }) =>
+      process.exit(!run.complete || run.failed.length || run.stopped ? 1 : 0),
     (e) => {
       console.error(String(e));
       process.exit(1);

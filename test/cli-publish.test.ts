@@ -581,10 +581,42 @@ test("a merged Atlas proposal with a lost response is recognized after restart",
   calls.length = 0;
   assert.equal((await publishValidated(options)).outcome, "unchanged");
   assert.ok(!calls.some(([step]) => step === "upload"));
+  calls.length = 0;
+  await publishValidated(options);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await preparedZips(s.prepareRoot), []);
   await s.addRun("r2", 1);
   assert.equal(
     (await publishPrepared({ ...options, atlas: fakeAtlas(page).atlas }))
       .records,
     2,
   );
+});
+
+test("new inputs with the same group CID join the pending snapshot without another upload", async () => {
+  const s = await setup();
+  const a = fakeAtlas();
+  const { cli, calls } = fakeCli();
+  const options = { ...base, ...s, cli, atlas: a.atlas };
+  await s.addRun("r1", 1);
+  await publishPrepared(options);
+  await s.addRun("r2", 1);
+  const same = await publishPrepared({
+    ...options,
+    cli: async (args) => {
+      // Simulate the hasher identifying a duplicate record.
+      if (args[0] !== "hash") return cli(args);
+      await writeFile(args[args.indexOf("--output-car") + 1], "r1-0001.zip");
+      return { ok: true, report: {} };
+    },
+  });
+  assert.equal(same.outcome, "unchanged");
+  assert.equal(a.proposals.length, 1);
+  calls.length = 0;
+  assert.equal((await publishValidated(options)).records, 2);
+  assert.deepEqual(calls, []);
+  assert.equal((await preparedZips(s.prepareRoot)).length, 2);
+  a.set("merged");
+  await cleanupMerged(options);
+  assert.deepEqual(await preparedZips(s.prepareRoot), []);
 });

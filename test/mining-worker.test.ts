@@ -49,6 +49,7 @@ async function setup(t: TestContext) {
   const portal = {
     foreign: false,
     limited: false,
+    badList: "",
     held: false,
     bad: "",
     offline: false,
@@ -63,6 +64,7 @@ async function setup(t: TestContext) {
     const flag = (key: string) => args[args.indexOf(key) + 1];
     if (args[1] === "list") {
       const date = flag("--from");
+      if (date === portal.badList) throw Error("list timed out");
       await writeFile(
         flag("--output-jsonl"),
         [1, 2].map((i) => JSON.stringify(date + "-" + i)).join("\n"),
@@ -305,7 +307,13 @@ test("a thrown CLI error on one ZIP leaves later records eligible", async (t) =>
   await s.advance("prepare");
   await s.advance("prepare");
   s.portal.corrupt = true;
-  await s.advance("transform");
+  const warn = t.mock.method(console, "warn", () => {});
+  const failed = await s.advance("transform");
+  assert.match(
+    warn.mock.calls[0]?.arguments.join(" ") ?? "",
+    /0001.zip.*corrupt ZIP/,
+  );
+  assert.doesNotMatch(JSON.stringify(failed), /corrupt ZIP/);
   assert.equal((await s.advance("transform")).validated, 1);
   s.portal.corrupt = false;
   assert.equal((await s.advance("transform")).validated, 2);
@@ -363,4 +371,28 @@ test("a failed release refresh keeps a previously verified CLI for continuous wo
   t.mock.timers.tick(900000);
   s.portal.releaseOffline = true;
   assert.equal((await s.advance("transform")).validated, 1);
+});
+
+test("a date that cannot be listed backs off while other days continue", async (t) => {
+  const s = await setup(t);
+  s.portal.badList = "2026-02-02";
+  const warn = t.mock.method(console, "warn", () => {});
+  await s.advance("prepare");
+  assert.match(
+    warn.mock.calls[0]?.arguments.join(" ") ?? "",
+    /2026-02-02.*list timed out/,
+  );
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-01-1"]);
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  await s.advance("prepare");
+  assert.equal(s.fetched.at(-1), "2026-02-01-2");
+  s.portal.badList = "";
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.equal(s.fetched.length, 2);
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.equal(s.fetched.at(-1), "2026-02-02-1");
 });

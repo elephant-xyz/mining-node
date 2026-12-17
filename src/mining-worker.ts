@@ -25,7 +25,6 @@ export type WorkerStatus = {
   running?: boolean;
   prepared?: number;
   validated?: number;
-  uploaded?: number;
   published?: number;
 };
 export type Stage = "prepare" | "transform" | "publish";
@@ -147,6 +146,7 @@ export function miningWorker(deps: {
             limit: c.prepare!.batchSize ?? 10,
             cli: paced(cli, deps.gate(c)),
           },
+          console.warn,
         );
         return { fetched, more, retryOnly, stopped };
       } finally {
@@ -248,7 +248,7 @@ export function miningWorker(deps: {
                   published.outcome === "published" ||
                   published.outcome === "unchanged"
                 ) {
-                  s.uploaded = s.published = published.records;
+                  s.published = published.records;
                 }
               }
               ctx.set("status", s);
@@ -261,6 +261,7 @@ export function miningWorker(deps: {
                     c,
                     resolve,
                     c.prepare!.batchSize ?? 10,
+                    console.warn,
                   );
                 return { prepared, validated, more, failed: failed.length };
               });

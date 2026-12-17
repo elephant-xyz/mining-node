@@ -503,7 +503,7 @@ test("CLI county reports the preparation cursor, validated inputs and hourly pub
   const beat = await workerBeat({
     prepare: { cursor: "2026-06-30" },
     transform: { prepared: 13, validated: 10 },
-    publish: { uploaded: 7, published: 6 },
+    publish: { published: 6 },
   });
   const running = { progress_type: "COUNT", status: "RUNNING" };
   assert.deepEqual(beat.stages, {
@@ -514,7 +514,7 @@ test("CLI county reports the preparation cursor, validated inputs and hourly pub
       done_date: "2026-06-30T00:00:00Z",
     },
     transform: { ...running, expected_count: 13, done_count: 10 },
-    upload: { ...running, expected_count: 10, done_count: 7 },
+    upload: { ...running, expected_count: 10, done_count: 6 },
     publish: { ...running, expected_count: 10, done_count: 6 },
   });
 });
@@ -524,7 +524,7 @@ test("CLI backfill completes only once both queues have drained", async () => {
     workerBeat({
       prepare: { cursor: "2025-12-31" },
       transform: { prepared: 6, validated },
-      publish: { uploaded: published, published },
+      publish: { published },
     });
   assert.equal((await done(4, 4)).status, "RUNNING");
   assert.equal((await done(6, 4)).status, "RUNNING");
@@ -535,7 +535,7 @@ test("CLI worker errors block the county and only the affected stages", async ()
   const beat = await workerBeat({
     prepare: { cursor: "2026-10-01" },
     transform: { prepared: 6, validated: 5, error: "transform failed" },
-    publish: { uploaded: 5, published: 5 },
+    publish: { published: 5 },
   });
   assert.equal(beat.status, "BLOCKED");
   assert.equal(beat.stages?.prepare?.status, "RUNNING");
@@ -560,7 +560,7 @@ test("CLI heartbeat doesn't mark a finished backfill complete while the transfor
   const beat = await workerBeat({
     prepare: { cursor: "2025-12-31", prepared: 7 },
     transform: { prepared: 5, validated: 5 },
-    publish: { uploaded: 5, published: 5 },
+    publish: { published: 5 },
   });
   assert.equal(beat.status, "RUNNING");
   assert.equal(beat.stages?.transform?.expected_count, 7);
@@ -571,7 +571,7 @@ test("a busy or unreported CLI transformer has not yet confirmed its queue is em
     const beat = await workerBeat({
       prepare: { cursor: "2025-12-31" },
       ...(transform && { transform }),
-      publish: { uploaded: 0, published: 0 },
+      publish: { published: 0 },
     });
     assert.equal(beat.status, "RUNNING");
     assert.equal(beat.stages?.transform?.status, "RUNNING");
@@ -594,7 +594,7 @@ test("a site hold blocks CLI preparation while the local workers can finish", as
     {
       prepare: { cursor: "2026-06-30" },
       transform: { prepared: 1, validated: 1 },
-      publish: { published: 1, uploaded: 1 },
+      publish: { published: 1 },
     },
     "publish",
     "challenge",

@@ -394,7 +394,10 @@ test("a restart after the first fetch failure keeps the listing and the retry qu
 
 test("a failed listing or a bad date range stops before any fetch", async () => {
   const failing: Cli = async () => ({ ok: false, report: { error: "boom" } });
-  await assert.rejects(run(failing), /prepare list failed/);
+  const { result } = await run(failing);
+  assert.equal(result.retryOnly, true);
+  assert.equal(result.complete, false);
+  assert.equal(result.fetched, 0);
   await assert.rejects(
     run(fakeCli(rows).cli, { from: "2026-12-03", to: "2026-12-01" }),
     /Invalid date range/,

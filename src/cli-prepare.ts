@@ -156,25 +156,26 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     retryOnly: true,
     failed: saved?.failed ?? [],
   };
+  const prepare = (operation: string, ...args: string[]) =>
+    o
+      .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
+      .catch((e) => ({ ok: false, report: { error: String(e) } }));
   if (!saved) {
-    const listed = await o.cli(
-      [
-        "prepare",
-        "list",
-        ...common,
-        "--from",
-        o.from,
-        "--to",
-        o.to,
-        "--output-jsonl",
-        rowsPath,
-      ],
-      o.timeoutMs + 60000,
+    const listed = await prepare(
+      "list",
+      "--from",
+      o.from,
+      "--to",
+      o.to,
+      "--output-jsonl",
+      rowsPath,
     );
     if (!listed.ok) {
       run.stopped = rateLimit(listed.report);
-      if (run.stopped) return run;
-      throw Error("prepare list failed: " + short(listed.report));
+      log(
+        `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
+      );
+      return run;
     }
     const report = listed.report as Partial<ListReport>;
     run.list = {
@@ -188,7 +189,6 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const lines = (await readFile(rowsPath, "utf8"))
     .split("\n")
     .filter((line) => line.trim());
-  log(`${o.county}: listed ${lines.length} records for ${o.from}..${o.to}`);
 
   const { list } = run;
   run.complete =
@@ -197,7 +197,12 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     list.count === lines.length &&
     (list.listed_count === null || list.listed_count === lines.length) &&
     (list.portal_total === null || list.portal_total === lines.length);
-  if (!run.complete) return run;
+  if (!run.complete) {
+    log(
+      `${o.county}: incomplete list ${o.from}..${o.to} (${lines.length} rows): ${short(list)}`,
+    );
+    return run;
+  }
   let next = saved?.next ?? 0;
   const save = (ready?: number) =>
     writeJson(checkpoint, { list, next, failed: run.failed, ready });
@@ -223,23 +228,13 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     const record = join(o.runDir, "records", name(n) + ".json");
     await writeFile(record, lines[n - 1]);
     await rm(staged(n), { force: true });
-    let result: { ok: boolean; report: unknown };
-    try {
-      result = await o.cli(
-        [
-          "prepare",
-          "fetch",
-          ...common,
-          "--input",
-          record,
-          "--output-zip",
-          staged(n),
-        ],
-        o.timeoutMs + 60000,
-      );
-    } catch (e) {
-      result = { ok: false, report: { error: String(e) } };
-    }
+    const result = await prepare(
+      "fetch",
+      "--input",
+      record,
+      "--output-zip",
+      staged(n),
+    );
     if (!result.ok) run.stopped = rateLimit(result.report);
     if (run.stopped) {
       log(`${o.county}: rate limited at record ${n}; stopping this run`);
@@ -253,9 +248,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       await deliver(n);
       run.fetched++;
     } else {
-      run.failed.push({ record: n, error: short(result.report) });
+      const error = short(result.report);
+      run.failed.push({ record: n, error });
       await save();
-      log(`${o.county}: record ${n} failed`);
+      log(`${o.county}: ${o.from} record ${n} failed: ${error}`);
     }
   }
   run.more = next < lines.length || !!run.failed.length;

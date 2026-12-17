@@ -58,8 +58,6 @@ export type PublishState = {
     pr: string;
     cid: string;
     names: string[]; // the transformed records it added, under <work>/validated/
-    records: number;
-    at: number;
   };
   // Records already in the group on Atlas. Their prepared ZIPs are gone, so
   // their transformed ZIPs stay and go into every later CAR: a publish
@@ -67,7 +65,7 @@ export type PublishState = {
   published?: string[];
   // Every group CID this node proposed, to tell its own from someone else's.
   cids: string[];
-  last?: { pr: string; cid: string; records: number; at: number };
+  last?: { pr?: string; cid: string };
 };
 
 export type Published = {
@@ -327,16 +325,21 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
 
   if (o.dryRun) return { ...result, outcome: "dry-run" };
+  if (state.pending?.cid === entry.cid) {
+    state.pending.names = names;
+    await writeJson(join(o.work, "state.json"), state);
+    return { ...result, outcome: "unchanged", pr: state.pending.pr };
+  }
   if (
-    (!foreign && published === entry.cid) ||
-    state.pending?.cid === entry.cid ||
-    (!state.pending && state.last?.cid === entry.cid)
-  )
-    return {
-      ...result,
-      outcome: "unchanged",
-      pr: state.pending?.pr ?? state.last?.pr,
-    };
+    !state.pending &&
+    !foreign &&
+    (published === entry.cid || state.last?.cid === entry.cid)
+  ) {
+    // Atlas already has this snapshot, even if GitHub lost the proposal response.
+    const pr = state.last?.cid === entry.cid ? state.last.pr : undefined;
+    await recordPublished(o, state, names, entry.cid, pr);
+    return { ...result, outcome: "unchanged", pr };
+  }
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
   // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
   // node's environment.
@@ -366,13 +369,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     title,
     body,
   });
-  state.pending = {
-    pr,
-    cid: entry.cid,
-    names,
-    records: result.records,
-    at: Date.now(),
-  };
+  state.pending = { pr, cid: entry.cid, names };
   await writeJson(join(o.work, "state.json"), state);
   o.log?.(`${o.county}: proposed ${pr}`);
   return { ...result, outcome: "published", pr };
@@ -405,9 +402,21 @@ export async function cleanupMerged(o: {
     return { outcome: "closed", pr: pending.pr };
   }
   await snapshot(o.work, state);
-  const runs = new Set<string>();
+  await recordPublished(o, state, pending.names, pending.cid, pending.pr);
   const deleted = pending.names.length;
-  for (const name of pending.names) {
+  o.log?.(`${pending.pr} merged: deleted ${deleted} prepared ZIPs`);
+  return { outcome: "deleted", pr: pending.pr, deleted };
+}
+
+async function recordPublished(
+  o: Pick<PublishOptions, "prepareRoot" | "work">,
+  state: PublishState,
+  names: string[],
+  cid: string,
+  pr?: string,
+) {
+  const runs = new Set<string>();
+  for (const name of names) {
     // Only validated filenames of the form <run>-<number>.zip can point back to a run.
     const match = /^([a-zA-Z0-9_-]+)-(\d+\.zip)$/.exec(name);
     if (!match) throw new Blocked("Invalid record name " + name);
@@ -423,17 +432,8 @@ export async function cleanupMerged(o: {
     if (!left.some((n) => n.endsWith(".zip")))
       await rm(run, { recursive: true, force: true });
   }
-  state.published = [
-    ...new Set([...(state.published ?? []), ...pending.names]),
-  ];
-  state.last = {
-    pr: pending.pr,
-    cid: pending.cid,
-    records: pending.records,
-    at: Date.now(),
-  };
+  state.published = [...(state.published ?? []), ...names];
+  state.last = { pr, cid };
   delete state.pending;
   await writeJson(join(o.work, "state.json"), state);
-  o.log?.(`${pending.pr} merged: deleted ${deleted} prepared ZIPs`);
-  return { outcome: "deleted", pr: pending.pr, deleted };
 }

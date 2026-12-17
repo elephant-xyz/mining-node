@@ -260,8 +260,8 @@ export function heartbeats(
       );
     if (c.publish?.enabled) {
       const state = c.publish.dryRun ? "STOPPED" : status(publish);
-      stages.upload = countStage(validated, publish?.uploaded, state);
       stages.publish = countStage(validated, publish?.published, state);
+      stages.upload = stages.publish;
     }
     if ([prepare, transform, publish].some(blocked)) beat.status = "BLOCKED";
     else if (
