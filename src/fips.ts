@@ -3162,5 +3162,11 @@ export function countyFips(
   name: string,
   county: { state: string; fips?: string },
 ): string | undefined {
-  return county.fips ?? codes[county.state + "/" + slug(name)];
+  // county-scripts adds the state to some names: "lake-fl", "san-diego-ca".
+  const plain = name.replace(new RegExp("-" + county.state + "$", "i"), "");
+  return (
+    county.fips ??
+    codes[county.state + "/" + slug(name)] ??
+    codes[county.state + "/" + slug(plain)]
+  );
 }

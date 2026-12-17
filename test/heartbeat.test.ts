@@ -300,6 +300,14 @@ test("heartbeats use the detected address when none is configured", async () => 
 test("countyFips looks a county up by state and config name", async () => {
   const { countyFips } = await import("../src/fips.ts");
   assert.equal(countyFips("hillsborough", { state: "FL" }), "12057");
+  for (const [name, state, fips] of [
+    ["lake-fl", "FL", "12069"],
+    ["pima-az", "AZ", "04019"],
+    ["pinal-az", "AZ", "04021"],
+    ["san-diego-ca", "CA", "06073"],
+    ["san-bernardino-ca", "CA", "06071"],
+  ])
+    assert.equal(countyFips(name, { state }), fips, name);
   assert.equal(countyFips("hillsborough", { state: "NH" }), "33011");
   assert.equal(countyFips("miami-dade", { state: "FL" }), "12086");
   assert.equal(countyFips("St Johns County", { state: "FL" }), "12109");
