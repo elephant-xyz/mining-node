@@ -246,7 +246,14 @@ export function heartbeats(
       c.publish?.enabled ? worker("publish") : null,
     ]);
     const now = Date.now();
-    const beat = heartbeatFor(ip, c, fleetState, prepare, null, now);
+    const beat = heartbeatFor(
+      ip,
+      c,
+      fleetState,
+      c.prepare?.list ? null : prepare,
+      null,
+      now,
+    );
     if (!beat) return null;
     const blocked = (w: WorkerStatus | null) =>
       !!w?.error || (w?.blockedUntil ?? 0) > now;
@@ -263,12 +270,8 @@ export function heartbeats(
     const validated = inList(transform?.validated);
     const stages = (beat.stages ??= {});
     const expected = c.prepare?.list ? (prepare?.expected ?? 0) : undefined;
-    if (c.prepare?.list)
-      stages.prepare = countStage(
-        expected ?? 0,
-        prepare?.prepared,
-        status(prepare),
-      );
+    if (expected !== undefined)
+      stages.prepare = countStage(expected, prepare?.prepared, status(prepare));
     else if (!c.backfill && c.recent) {
       // The worker walks backwards. "through" is the first open day and
       // "to" is still in progress, so only later closed days are done.

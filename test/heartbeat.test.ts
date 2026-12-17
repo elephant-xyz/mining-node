@@ -766,3 +766,20 @@ test("recent-only preparation reports closed local days, with record counts down
   });
   assert.equal(idle.status, "RUNNING");
 });
+
+test("a previous daily lookback cannot keep a finished CSV running", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: {
+        recent: { from: "2026-12-14", to: "2026-12-15", through: "2026-12-16" },
+        prepared: 2,
+        expected: 2,
+      },
+    },
+    "prepare",
+    undefined,
+    "list",
+  );
+  assert.equal(beat.stages?.prepare?.status, "COMPLETED");
+  assert.equal(beat.status, "COMPLETED");
+});

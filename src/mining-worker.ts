@@ -15,6 +15,7 @@ import {
   type Cli,
 } from "./mortgage-publish.ts";
 import { due, type DueState } from "./publish-schedule.ts";
+import { dateRecords } from "./cli-publish.ts";
 import { listRows, readList } from "./cli-prepare.ts";
 import { prepareBatch, resolveCli } from "./prepare-cli.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -112,14 +113,16 @@ export function miningWorker(deps: {
     step: <T>(fn: () => Promise<T>) => Promise<T>,
   ) {
     const path = c.prepare!.list;
-    const { prepareRoot } = paths(deps.root, c);
+    const dateRetries = () =>
+      s.retries?.filter((r) => !r.run.startsWith("list-")) ?? [];
+    const { prepareRoot, work } = paths(deps.root, c);
     let input: Awaited<ReturnType<typeof readList>> | undefined;
     if (path) {
-      // Only the counts and content ID belong in Restate. Recount the ledger
-      // on list changes so an extension starts with its already fetched rows.
+      // Resume from delivered rows even if the last batch died before
+      // reporting its count. Only counts and the content ID enter Restate.
       const progress = await step(async () => {
         input = await readList(path);
-        if (input.id === s.list && s.expected !== undefined) return;
+        if (input.id === s.list && s.listDone) return;
         const { rows, fetched } = await listRows(
           input.rows,
           join(prepareRoot, ".completed"),
@@ -130,13 +133,29 @@ export function miningWorker(deps: {
           list: input.id,
           expected: rows.size,
           prepared,
-          outsideList: fetched.size - prepared,
+          outsideList:
+            input.id === s.list && s.outsideList !== undefined
+              ? s.outsideList
+              : fetched.size -
+                prepared +
+                (await dateRecords(prepareRoot, work)),
         };
       });
-      if (progress) Object.assign(s, progress, { listDone: false });
-      if (s.listDone) return void ctx.set("status", s);
+      if (!progress) return void ctx.set("status", s);
+      Object.assign(s, progress, { listDone: false });
+    } else if (s.list || s.retries?.[0]?.run.startsWith("list-")) {
+      // A list ID cannot be retried as a date. Keep the date cursors so
+      // returning to a backfill resumes it at its previous position.
+      delete s.list;
+      delete s.listDone;
+      delete s.expected;
+      delete s.outsideList;
+      s.retries = dateRetries();
+      if (s.retries.length) s.error = "Waiting to retry failed preparation";
+      else delete s.error;
+      ctx.set("status", s);
     }
-    const list = path && s.list;
+    const list = s.list;
     if (c.backfill && s.pass !== c.backfill.pass) {
       s.cursor = c.backfill.startFrom;
       s.pass = c.backfill.pass;
@@ -156,8 +175,9 @@ export function miningWorker(deps: {
       c.backfill && s.cursor && s.cursor >= c.backfill.through
         ? s.cursor
         : undefined;
-    const retries = (s.retries ??= []);
-    if (list && retries[0]?.run !== list) retries.length = 0;
+    const retries = list
+      ? (s.retries?.filter((r) => r.run === list) ?? [])
+      : (s.retries ??= []);
     const fresh = list && !retries.length ? list : (recent?.to ?? history());
     const retry =
       !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
@@ -220,6 +240,7 @@ export function miningWorker(deps: {
             (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
         });
       if (list) {
+        s.retries = dateRetries().concat(retries);
         if (!run.more) {
           s.listDone = true;
           s.prepared = s.expected;

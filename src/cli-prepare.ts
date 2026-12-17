@@ -91,6 +91,7 @@ type Progress = {
   list: ListReport;
   next: number;
   ready?: number;
+  skipped?: number;
   failed: PrepareRun["failed"];
 };
 
@@ -135,8 +136,11 @@ async function fetchedRows(path: string) {
   return new Set(text.split("\n").filter(Boolean));
 }
 
+const uniqueRows = (list: object[]) =>
+  new Set(list.map((row) => JSON.stringify(row)));
+
 export async function listRows(list: object[], completedDir: string) {
-  const rows = new Set(list.map((row) => JSON.stringify(row)));
+  const rows = uniqueRows(list);
   const fetched = await fetchedRows(join(completedDir, "list-fetched.jsonl"));
   return { rows, fetched };
 }
@@ -194,9 +198,9 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
-  if (!saved && o.list) {
-    const { rows, fetched } = await listRows(o.list, dirname(o.receipt));
-    const fresh = [...rows].filter((row) => !fetched.has(row));
+  const fetched = o.list && (await fetchedRows(fetchedPath));
+  if (!saved && o.list && fetched) {
+    const fresh = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
     await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
     run.list.count = fresh.length;
   } else if (!saved) {
@@ -243,8 +247,9 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     return run;
   }
   let next = saved?.next ?? 0;
+  let skipped = saved?.skipped ?? 0;
   const save = (ready?: number) =>
-    writeJson(checkpoint, { list, next, failed: run.failed, ready });
+    writeJson(checkpoint, { list, next, failed: run.failed, ready, skipped });
   if (!saved) await save();
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
   const deliver = async (n: number) => {
@@ -253,25 +258,30 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
         if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
       },
     );
-    if (o.list) {
-      const row = lines[n - 1];
-      if (n === saved?.ready && (await fetchedRows(fetchedPath)).has(row))
-        return;
+    const row = lines[n - 1];
+    if (fetched && !fetched.has(row)) {
       await appendFile(fetchedPath, row + "\n");
+      fetched.add(row);
     }
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
   if (saved?.ready) await deliver(saved.ready);
   // New rows first, then at most one attempt per outstanding failure.
-  const total = Math.min(
-    lines.length - next + run.failed.length,
-    o.limit ?? Infinity,
-  );
+  const total = lines.length - next + run.failed.length;
+  let attempts = 0;
   for (let i = 0; i < total; i++) {
-    if (next && o.minGapMs) await wait(o.minGapMs);
     const fresh = next < lines.length;
     const n = fresh ? next + 1 : run.failed[0].record;
+    // Another list may have delivered this row while this run was paused.
+    if (fetched?.has(lines[n - 1])) {
+      if (fresh) next++;
+      else run.failed.shift();
+      skipped++;
+      continue;
+    }
+    if (attempts++ >= (o.limit ?? Infinity)) break;
+    if (next && o.minGapMs) await wait(o.minGapMs);
     const record = join(o.runDir, "records", name(n) + ".json");
     await writeFile(record, lines[n - 1]);
     await rm(staged(n), { force: true });
@@ -303,12 +313,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   }
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
-  // Clear the last handoff so a normal batch resume needn't replay it.
-  if (run.more && o.list) await save();
   if (!run.more) {
     await writeJson(o.receipt, {
       ...run,
-      fetched: next - run.failed.length,
+      fetched: next - skipped,
     });
     if (!lines.length) await rm(o.runDir, { recursive: true, force: true });
     else await finish();

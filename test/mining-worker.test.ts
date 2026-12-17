@@ -55,6 +55,7 @@ async function setup(t: TestContext) {
     badList: "",
     held: false,
     bad: "",
+    missingZip: "",
     offline: false,
     releaseOffline: false,
     corrupt: false,
@@ -85,6 +86,7 @@ async function setup(t: TestContext) {
       const id = row.parcel_id ?? row;
       if (id === portal.bad)
         return { ok: false, report: { error: "temporarily unavailable" } };
+      if (id === portal.missingZip) return { ok: true, report: {} };
       await portal.wait;
       fetched.push(id);
       await writeFile(flag("--output-zip"), id);
@@ -174,9 +176,13 @@ async function setup(t: TestContext) {
     return handlers.status(ctx);
   }
   return {
-    root,
     c,
     advance,
+    list(...ids: string[]) {
+      delete c.backfill;
+      c.prepare!.list = join(root, "parcels.csv");
+      return writeFile(c.prepare!.list, ["parcel_id", ...ids, ""].join("\n"));
+    },
     manualPublish: () =>
       publishSnapshot(
         root,
@@ -456,10 +462,7 @@ test("an HTTP-date Retry-After reaches the shared site pacer", async (t) => {
 
 test("a list is fetched row by row without `prepare list`, and each row only once", async (t) => {
   const s = await setup(t);
-  const path = join(s.root, "duval.csv");
-  await writeFile(path, "parcel_id\n001\n002\n003\n");
-  delete s.c.backfill;
-  s.c.prepare!.list = path;
+  await s.list("001", "002", "003");
   s.portal.bad = "002";
   const first = await s.advance("prepare");
   assert.deepEqual(s.fetched, ["001"]);
@@ -487,7 +490,7 @@ test("a list is fetched row by row without `prepare list`, and each row only onc
   assert.ok(!finished.running && !finished.error);
 
   // An edited list fetches only its new rows.
-  await writeFile(path, "parcel_id\n001\n002\n004\n004\n");
+  await s.list("001", "002", "004", "004");
   await s.advance("prepare");
   const edited = await s.advance("prepare");
   assert.equal(edited.expected, 3);
@@ -500,12 +503,10 @@ test("a list is fetched row by row without `prepare list`, and each row only onc
 
 test("an extended CSV counts earlier fetches before the first new batch completes", async (t) => {
   const s = await setup(t);
-  delete s.c.backfill;
-  const path = (s.c.prepare!.list = join(s.root, "parcels.csv"));
-  await writeFile(path, "parcel_id\n001\n002\n");
+  await s.list("001", "002");
   await s.advance("prepare");
   await s.advance("prepare");
-  await writeFile(path, "parcel_id\n001\n002\n001\n003\n004\n");
+  await s.list("001", "002", "001", "003", "004");
   s.portal.limited = { retry_after_seconds: 30 };
   const limited = await s.advance("prepare");
   assert.equal(limited.expected, 4);
@@ -516,4 +517,98 @@ test("an extended CSV counts earlier fetches before the first new batch complete
   assert.equal((await s.advance("prepare")).prepared, 3);
   assert.equal((await s.advance("prepare")).prepared, 4);
   assert.deepEqual(s.fetched, ["001", "002", "003", "004"]);
+});
+
+test("returning to a partial CSV skips both untried and failed rows delivered by another list", async (t) => {
+  const s = await setup(t);
+  const original = ["001", "002", "003"];
+  await s.list(...original);
+  s.portal.bad = "002";
+  await s.advance("prepare");
+  await s.advance("prepare");
+  s.portal.bad = "";
+  await s.list(...original, "004");
+  s.c.prepare!.batchSize = 10;
+  await s.advance("prepare");
+
+  await s.list(...original);
+  const reverted = await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["001", "002", "003", "004"]);
+  assert.equal(reverted.prepared, 3);
+  assert.equal(reverted.outsideList, 1);
+  assert.equal((await s.advance("transform")).validated, 4);
+});
+
+test("an interrupted batch credits delivered rows even when another row still fails", async (t) => {
+  const s = await setup(t);
+  s.c.prepare!.batchSize = 3;
+  await s.list("001", "002", "003", "004", "005");
+  s.portal.missingZip = "003";
+  assert.ok((await s.advance("prepare")).error);
+  s.tick(s.c.retryMs);
+  s.portal.missingZip = "";
+  s.portal.bad = "005";
+  const resumed = await s.advance("prepare");
+  assert.ok(resumed.error);
+  assert.equal(resumed.prepared, 4);
+  assert.deepEqual(s.fetched, ["001", "002", "003", "004"]);
+});
+
+test("a failed list row cannot enter the date retry queue", async (t) => {
+  const s = await setup(t);
+  const backfill = s.c.backfill;
+  await s.list("001", "002");
+  s.portal.bad = "002";
+  s.c.prepare!.batchSize = 2;
+  assert.ok((await s.advance("prepare")).error);
+
+  delete s.c.prepare!.list;
+  s.c.backfill = backfill;
+  s.tick(s.c.retryMs);
+  const date = await s.advance("prepare");
+  assert.equal(date.error, undefined);
+  assert.equal(date.expected, undefined);
+  assert.equal(date.cursor, "2026-02-01");
+  assert.deepEqual(s.fetched, ["001", "2026-02-02-1", "2026-02-02-2"]);
+});
+
+test("switching to a CSV excludes previous date records even across a merge and a queued transform", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  s.tick(3600000);
+  await s.advance("publish");
+  s.portal.merged = true;
+  s.tick(3600000);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  await s.advance("prepare");
+
+  await s.list("001", "002", "003");
+  const first = await s.advance("prepare");
+  assert.equal(first.prepared, 1);
+  assert.equal(first.expected, 3);
+  assert.equal(first.outsideList, 3);
+  s.c.prepare!.batchSize = 10;
+  assert.equal((await s.advance("transform")).validated, 4);
+  assert.equal((await s.advance("prepare")).outsideList, 3);
+});
+
+test("a saved date retry survives an intervening CSV run", async (t) => {
+  const s = await setup(t);
+  const backfill = s.c.backfill!;
+  backfill.through = backfill.startFrom;
+  s.portal.badList = backfill.startFrom;
+  assert.ok((await s.advance("prepare")).error);
+  await s.list("001");
+  assert.equal((await s.advance("prepare")).error, undefined);
+
+  delete s.c.prepare!.list;
+  s.c.backfill = backfill;
+  s.portal.badList = "";
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["001", "2026-02-02-1"]);
 });

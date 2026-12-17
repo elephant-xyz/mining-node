@@ -130,6 +130,14 @@ async function validatedRecords(work: string) {
   );
 }
 
+// A county may switch from dates to a CSV. Count prior date records once,
+// whether awaiting transformation, validated or already cleaned up at merge.
+export async function dateRecords(prepareRoot: string, work: string) {
+  const names = new Set((await preparedZips(prepareRoot)).map(recordName));
+  for (const name of await validatedRecords(work)) names.add(name);
+  return [...names].filter((name) => !name.startsWith("list-")).length;
+}
+
 export async function transformPrepared(o: TransformOptions) {
   const records = join(o.work, "validated");
   const stage = join(o.work, "staging");
