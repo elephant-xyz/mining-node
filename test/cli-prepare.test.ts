@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localCdpUrl, prepareRun } from "../src/cli-prepare.ts";
+import { localCdpUrl, prepareRun, readSeed } from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
 import {
   builtIn,
@@ -558,4 +558,40 @@ test("ELEPHANT_CLI_BIN runs a local elephant-cli build and says so", async (t) =
   const { cli, version } = await resolveCli(root);
   assert.equal(version, "9.9.9-local");
   assert.deepEqual((await cli(["validate", "x"])).report, { ran: true });
+});
+
+test("a seed keeps every column as text and is named by its content", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "seed-")), "orange.csv");
+  const read = async (text: string) => {
+    await writeFile(path, text);
+    return readSeed(path);
+  };
+  const seed = await read(
+    '\uFEFFparcel_id,address\r\n0012,"1 Test Rd, ""A"""\r\n0013,\r\n\r\n',
+  );
+  assert.deepEqual(seed.rows, [
+    { parcel_id: "0012", address: '1 Test Rd, "A"' },
+    { parcel_id: "0013", address: "" },
+  ]);
+  assert.match(seed.id, /^seed-[0-9a-f]{12}$/);
+  assert.notEqual((await read("parcel_id\n1")).id, seed.id);
+  await assert.rejects(read("parcel_id\n"), /No records/);
+  await assert.rejects(read("a,b\n1\n"), /does not match the header/);
+  await assert.rejects(read('a\n"x" y\n'), /Invalid CSV/);
+});
+
+test("with a seed, every row goes to fetch and list is never called", async () => {
+  const { cli, calls } = fakeCli([]);
+  const seed = [{ parcel_id: "0012" }, { parcel_id: "0013" }];
+  const { result, runDir } = await run(cli, { seed, from: "", to: "" });
+  assert.deepEqual(
+    calls.map((args) => args[1]),
+    ["fetch", "fetch"],
+  );
+  assert.equal(result.fetched, 2);
+  assert.equal(result.complete, true);
+  assert.deepEqual(
+    JSON.parse(await readFile(join(runDir, "prepared", "0001.zip"), "utf8")),
+    seed[0],
+  );
 });

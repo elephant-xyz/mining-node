@@ -2,7 +2,9 @@
 // next new row and failed rows to retry, even after earlier prepared ZIPs
 // merge and leave disk. Only completed fetches are visible in prepared/.
 // run.json marks the run safe for cleanup.
+import { createHash } from "node:crypto";
 import {
+  appendFile,
   link,
   mkdir,
   readFile,
@@ -11,7 +13,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
@@ -21,6 +23,7 @@ export type PrepareOptions = {
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
+  seed?: object[]; // the records to fetch, instead of listing the dates
   runDir: string;
   cli: Cli;
   cdpUrl?: string;
@@ -96,8 +99,36 @@ export function validateRange(o: { from: string; to: string }) {
     throw Error(`Invalid date range ${o.from}..${o.to}`);
 }
 
+// The seed: one record per CSV row, named by the header. Every value stays
+// text, so a parcel number keeps its leading zeros.
+export async function readSeed(path: string) {
+  const text = (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
+  const table: string[][] = [[]];
+  const field = /("(?:[^"]|"")*"|(?:[^",\r\n][^,\r\n]*)?)(,|\r?\n|$)/y;
+  while (field.lastIndex < text.length) {
+    const m = field.exec(text);
+    if (!m) throw Error("Invalid CSV in " + path);
+    table
+      .at(-1)!
+      .push(
+        m[1].startsWith('"') ? m[1].slice(1, -1).replaceAll('""', '"') : m[1],
+      );
+    if (m[2] !== ",") table.push([]);
+  }
+  const [header, ...rows] = table.filter((r) => r.some((v) => v.trim()));
+  if (!header || !rows.length) throw Error("No records in " + path);
+  if (rows.some((r) => r.length !== header.length))
+    throw Error("A row does not match the header in " + path);
+  return {
+    id: "seed-" + createHash("sha256").update(text).digest("hex").slice(0, 12),
+    rows: rows.map((r) =>
+      Object.fromEntries(header.map((name, i) => [name.trim(), r[i]])),
+    ),
+  };
+}
+
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
-  validateRange(o);
+  if (!o.seed) validateRange(o);
   const summaryPath = join(o.runDir, "run.json");
   // The publisher may remove a finished run before the scheduler journals
   // its cursor. Keep a durable receipt outside that run, and link it last.
@@ -147,7 +178,19 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     o
       .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
-  if (!saved) {
+  // An edited seed must not publish a record twice, so fetch only new rows.
+  const fetchedPath = join(dirname(o.receipt), "seed-fetched.jsonl");
+  if (!saved && o.seed) {
+    const old = await readFile(fetchedPath, "utf8").catch((e) => {
+      if (e.code !== "ENOENT") throw e;
+      return "";
+    });
+    const had = new Set(old.split("\n"));
+    const rows = new Set(o.seed.map((row) => JSON.stringify(row)));
+    const fresh = [...rows].filter((row) => !had.has(row));
+    await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
+    run.list.count = fresh.length;
+  } else if (!saved) {
     const listed = await prepare(
       "list",
       "--from",
@@ -195,14 +238,17 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     writeJson(checkpoint, { list, next, failed: run.failed, ready });
   if (!saved) await save();
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
-  const deliver = (n: number) =>
-    rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip"));
+  const deliver = async (n: number) => {
+    await rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip")).catch(
+      (e) => {
+        if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
+      },
+    );
+    if (o.seed) await appendFile(fetchedPath, lines[n - 1] + "\n");
+  };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
-  if (saved?.ready)
-    await deliver(saved.ready).catch((e) => {
-      if (e.code !== "ENOENT") throw e;
-    });
+  if (saved?.ready) await deliver(saved.ready);
   // New rows first, then at most one attempt per outstanding failure.
   const total = Math.min(
     lines.length - next + run.failed.length,

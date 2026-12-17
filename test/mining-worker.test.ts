@@ -46,6 +46,7 @@ async function setup(t: TestContext) {
     county: "duval",
   };
   const fetched: string[] = [];
+  const listed: string[][] = [];
   const releases: [number, string?][] = [];
   const portal = {
     foreign: false,
@@ -65,6 +66,7 @@ async function setup(t: TestContext) {
   const cli: Cli = async (args) => {
     const flag = (key: string) => args[args.indexOf(key) + 1];
     if (args[1] === "list") {
+      listed.push(args);
       const date = flag("--from");
       if (date === portal.badList) throw Error("list timed out");
       await writeFile(
@@ -79,7 +81,8 @@ async function setup(t: TestContext) {
           ok: false,
           report: { error_kind: "rate_limited", ...portal.limited },
         };
-      const id = JSON.parse(await readFile(flag("--input"), "utf8"));
+      const row = JSON.parse(await readFile(flag("--input"), "utf8"));
+      const id = row.parcel_id ?? row;
       if (id === portal.bad)
         return { ok: false, report: { error: "temporarily unavailable" } };
       await portal.wait;
@@ -171,6 +174,7 @@ async function setup(t: TestContext) {
     return handlers.status(ctx);
   }
   return {
+    root,
     c,
     advance,
     manualPublish: () =>
@@ -190,6 +194,7 @@ async function setup(t: TestContext) {
     portal,
     releases,
     fetched,
+    listed,
     completed,
     tick: (ms: number) => (now += ms),
   };
@@ -447,4 +452,36 @@ test("an HTTP-date Retry-After reaches the shared site pacer", async (t) => {
   s.portal.limited = { retry_after: date };
   await s.advance("prepare");
   assert.deepEqual(s.releases.at(-1), [429, date]);
+});
+
+test("a seed is fetched row by row without listing, and each row only once", async (t) => {
+  const s = await setup(t);
+  const path = join(s.root, "duval.csv");
+  await writeFile(path, "parcel_id\n001\n002\n003\n");
+  delete s.c.backfill;
+  s.c.prepare!.seed = path;
+  s.portal.bad = "002";
+  const first = await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["001"]);
+  assert.equal(first.error, undefined);
+  assert.equal(s.completed.at(-1)?.again, true);
+  for (let i = 0; i < 4; i++) await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["001", "003"]);
+
+  // The failed row is tried again by itself, then the seed is finished.
+  s.portal.bad = "";
+  for (let i = 0; i < 3; i++) {
+    s.tick(86400000);
+    await s.advance("prepare");
+  }
+  assert.deepEqual(s.fetched, ["001", "003", "002"]);
+  assert.equal(s.completed.at(-1)?.again, false);
+
+  // An edited seed fetches only its new rows.
+  await writeFile(path, "parcel_id\n001\n002\n004\n004\n");
+  await s.advance("prepare");
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["001", "003", "002", "004"]);
+  assert.deepEqual(s.listed, []);
+  assert.equal((await s.advance("transform")).validated, 1);
 });

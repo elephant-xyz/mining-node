@@ -243,3 +243,22 @@ test("prepare takes a built-in source or the county's own ZIPs, never both or ne
     "Sales History",
   );
 });
+
+test("a county mines a seed or dates, not both", () => {
+  const prepare = { source: "parcels.example.gov", seed: "/tmp/seed.csv" };
+  const bare = { packagePath: undefined, sha256: undefined };
+  const seeded = (extra: object) =>
+    load({ enabled: true }, { ...bare, enabled: true, prepare, ...extra });
+  const c = seeded({ backfill: undefined }).counties.duval;
+  assert.equal(c.prepare?.seed, "/tmp/seed.csv");
+  assert.throws(() => seeded({}), /a seed or dates, not both/);
+  assert.throws(
+    () =>
+      load(undefined, {
+        enabled: true,
+        backfill: undefined,
+        recent: undefined,
+      }),
+    /missing schedule/,
+  );
+});

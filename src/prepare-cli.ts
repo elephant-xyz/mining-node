@@ -3,7 +3,12 @@ import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join, dirname, basename } from "node:path";
-import { prepareRun, localCdpUrl, validateRange } from "./cli-prepare.ts";
+import {
+  localCdpUrl,
+  prepareRun,
+  readSeed,
+  validateRange,
+} from "./cli-prepare.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import { readConfig, type County } from "./config.ts";
 import { stage } from "./updates.ts";
@@ -34,7 +39,7 @@ export async function resolveCli(root: string) {
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
 
-type Extra = { limit?: number; cli?: Cli };
+type Extra = { limit?: number; cli?: Cli; seed?: object[] };
 
 // Both the scheduler and the operator hold the prepare root lock. The
 // scheduler supplies a CLI paced through its shared request gate.
@@ -76,6 +81,7 @@ export async function prepareBatch(
     minGapMs: extra.cli ? 0 : c.pacing.minGapMs,
     timeoutMs: c.prepare.timeoutMs,
     limit: extra.limit,
+    seed: extra.seed,
     receipt: join(completed, basename(runDir) + ".json"),
     log,
   });
@@ -88,15 +94,16 @@ export async function prepareCounty(
   extra: Extra = {},
   log: (line: string) => void = console.log,
 ) {
-  validateRange(range);
   const config = readConfig(await readFile(configPath, "utf8"));
   const c = config.counties[county];
   if (!c?.prepare)
     throw Error(`${county} has no prepare block in ${configPath}`);
+  const seed = c.prepare.seed ? await readSeed(c.prepare.seed) : null;
+  if (!seed) validateRange(range);
   const root = join("data", "prepare", county, groupKey(c.dataGroup));
   const release = await lock(root);
   try {
-    const prefix = `${range.from}_${range.to}-manual-`;
+    const prefix = `${seed?.id ?? `${range.from}_${range.to}`}-manual-`;
     const active = (await readdir(root)).find(
       (name) =>
         name.startsWith(prefix) && !existsSync(join(root, name, "run.json")),
@@ -105,7 +112,13 @@ export async function prepareCounty(
       root,
       active ?? prefix + new Date().toISOString().replace(/[:.]/g, "-"),
     );
-    const run = await prepareBatch({ ...c, county }, runDir, range, extra, log);
+    const run = await prepareBatch(
+      { ...c, county },
+      runDir,
+      range,
+      { ...extra, seed: seed?.rows },
+      log,
+    );
     log(
       `${county}: ${run.fetched} fetched, ${run.failed.length} failed` +
         (run.stopped ? `, stopped (${run.stopped.reason})` : "") +
@@ -126,12 +139,12 @@ if (import.meta.main) {
     const i = rest.indexOf(name);
     return i >= 0 ? rest[i + 1] : undefined;
   };
-  const from = flag("--from");
+  const from = flag("--from") ?? "";
   const to = flag("--to") ?? from;
   const limit = flag("--limit");
-  if (!county || !from || !to || (limit && !/^\d+$/.test(limit))) {
+  if (!county || (limit && !/^\d+$/.test(limit))) {
     console.error(
-      "Usage: node src/prepare-cli.ts <county> --from YYYY-MM-DD [--to YYYY-MM-DD] [--limit <records>]",
+      "Usage: node src/prepare-cli.ts <county> [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit <records>]",
     );
     process.exit(2);
   }
