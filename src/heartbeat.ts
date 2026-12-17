@@ -255,12 +255,13 @@ export function heartbeats(
       now,
     );
     if (!beat) return null;
+    const expected = c.prepare?.list ? (prepare?.expected ?? 0) : undefined;
     const blocked = (w: WorkerStatus | null) =>
       !!w?.error || (w?.blockedUntil ?? 0) > now;
     const status = (w: WorkerStatus | null) =>
       blocked(w)
         ? "BLOCKED"
-        : !w || w.running || (c.prepare?.list && !prepare?.expected)
+        : !w || w.running || expected === 0
           ? "RUNNING"
           : undefined;
     // Transform and publication cover the county archive, which keeps rows
@@ -269,7 +270,6 @@ export function heartbeats(
       Math.max(0, count - (c.prepare?.list ? (prepare?.outsideList ?? 0) : 0));
     const validated = inList(transform?.validated);
     const stages = (beat.stages ??= {});
-    const expected = c.prepare?.list ? (prepare?.expected ?? 0) : undefined;
     if (expected !== undefined)
       stages.prepare = countStage(expected, prepare?.prepared, status(prepare));
     else if (!c.backfill && c.recent) {
@@ -316,7 +316,10 @@ export function heartbeats(
       stages.upload = countStage(
         expected ?? validated,
         uploaded,
-        state !== "STOPPED" && uploaded > 0 && uploaded >= validated
+        state !== "STOPPED" &&
+          expected !== 0 &&
+          uploaded > 0 &&
+          uploaded >= validated
           ? undefined
           : state,
       );

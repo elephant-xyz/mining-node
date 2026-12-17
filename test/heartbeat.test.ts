@@ -658,15 +658,21 @@ test("list heartbeats use the full input for every enabled stage, even before th
 });
 
 test("an initializing list never reports completion at zero, even between worker calls", async () => {
-  const beat = await workerBeat(
-    { prepare: {}, transform: {}, publish: {} },
-    "publish",
-    undefined,
-    "list",
-  );
-  assert.equal(beat.status, "RUNNING");
-  for (const stage of Object.values(beat.stages!))
-    assert.equal(stage.status, "RUNNING");
+  for (const archived of [0, 50]) {
+    const beat = await workerBeat(
+      {
+        prepare: { prepared: archived },
+        transform: { validated: archived },
+        publish: { published: archived },
+      },
+      "publish",
+      undefined,
+      "list",
+    );
+    assert.equal(beat.status, "RUNNING");
+    for (const [name, stage] of Object.entries(beat.stages!))
+      assert.equal(stage.status, "RUNNING", name);
+  }
 });
 
 test("an edited list excludes previously mined rows removed from this input", async () => {
