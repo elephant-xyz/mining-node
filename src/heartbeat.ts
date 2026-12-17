@@ -1,3 +1,6 @@
+import { day } from "./schedule.ts";
+import { uploadedRecords } from "./cli-publish.ts";
+import { paths } from "./publish-run.ts";
 import { countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import type { Config } from "./config.ts";
@@ -189,6 +192,7 @@ export function heartbeats(
   send: typeof fetch = fetch,
   detect = publicIp(send),
   merges = mergeLog("data/merge"),
+  uploads = uploadedRecords,
 ) {
   // A county disabled since the last beat gets one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -247,21 +251,72 @@ export function heartbeats(
     const blocked = (w: WorkerStatus | null) =>
       !!w?.error || (w?.blockedUntil ?? 0) > now;
     const status = (w: WorkerStatus | null) =>
-      blocked(w) ? "BLOCKED" : !w || w.running ? "RUNNING" : undefined;
-    const validated = transform?.validated ?? 0;
+      blocked(w)
+        ? "BLOCKED"
+        : !w || w.running || (c.prepare?.list && !prepare?.expected)
+          ? "RUNNING"
+          : undefined;
+    // Transform and publication cover the county archive, which keeps rows
+    // from earlier lists. Credit only work beyond those historical records.
+    const inList = (count = 0) =>
+      Math.max(0, count - (c.prepare?.list ? (prepare?.outsideList ?? 0) : 0));
+    const validated = inList(transform?.validated);
     const stages = (beat.stages ??= {});
+    const expected = c.prepare?.list ? (prepare?.expected ?? 0) : undefined;
+    if (c.prepare?.list)
+      stages.prepare = countStage(
+        expected ?? 0,
+        prepare?.prepared,
+        status(prepare),
+      );
+    else if (!c.backfill && c.recent) {
+      // The worker walks backwards. "through" is the first open day and
+      // "to" is still in progress, so only later closed days are done.
+      const recent = prepare?.recent;
+      const last = prepare?.lastRecent;
+      const today = new Date(now).toLocaleDateString("sv-SE", {
+        timeZone: c.recent.timeZone,
+      });
+      const done = recent ? day(recent.to, 1) : last && day(last, -1);
+      stages.prepare = {
+        progress_type: "DATE",
+        status: !recent && last ? "COMPLETED" : "RUNNING",
+        target_date: midnight(
+          recent?.from ?? done ?? day(today, -c.recent.lookbackDays),
+        ),
+      };
+      if (done && (!recent || done < recent.through))
+        stages.prepare.done_date = midnight(done);
+    }
     if (stages.prepare && (blocked(prepare) || beat.status === "BLOCKED"))
       stages.prepare.status = "BLOCKED";
     if (c.prepare?.transform)
       stages.transform = countStage(
-        Math.max(prepare?.prepared ?? 0, transform?.prepared ?? 0),
+        expected ?? Math.max(prepare?.prepared ?? 0, transform?.prepared ?? 0),
         validated,
         status(transform),
       );
     if (c.publish?.enabled) {
       const state = c.publish.dryRun ? "STOPPED" : status(publish);
-      stages.publish = countStage(validated, publish?.published, state);
-      stages.upload = stages.publish;
+      const published = inList(publish?.published);
+      stages.publish = countStage(expected ?? validated, published, state);
+      // Both uploads finish before the proposal. Only look up the durable
+      // count while the worker is busy or failed between those steps.
+      let uploaded = published;
+      if (!c.publish.dryRun && (publish?.running || blocked(publish))) {
+        const { work } = paths("data", { ...c, county: name });
+        uploaded = Math.max(
+          published,
+          inList(await uploads(work).catch(() => 0)),
+        );
+      }
+      stages.upload = countStage(
+        expected ?? validated,
+        uploaded,
+        state !== "STOPPED" && uploaded > 0 && uploaded >= validated
+          ? undefined
+          : state,
+      );
     }
     if ([prepare, transform, publish].some(blocked)) beat.status = "BLOCKED";
     else if (

@@ -63,7 +63,9 @@ export type PublishState = {
   // their transformed ZIPs stay and go into every later CAR: a publish
   // replaces the whole group, so dropping them would drop them from Atlas.
   published?: string[];
-  // Every group CID this node proposed, to tell its own from someone else's.
+  // Both uploads can succeed even if the Atlas proposal fails.
+  uploaded?: number;
+  // Every group CID this node uploaded, to tell its own from someone else's.
   cids: string[];
   last?: { pr?: string; cid: string };
 };
@@ -86,8 +88,19 @@ async function list(dir: string) {
   }
 }
 
-const readState = (work: string) =>
-  readJson<PublishState>(join(work, "state.json"), { cids: [] });
+async function readState(work: string) {
+  const state = await readJson<PublishState>(join(work, "state.json"), {
+    cids: [],
+  });
+  // A merged or pending proposal proves coverage even on older nodes.
+  const covered =
+    (state.published?.length ?? 0) + (state.pending?.names.length ?? 0);
+  return { ...state, uploaded: Math.max(state.uploaded ?? 0, covered) };
+}
+
+export async function uploadedRecords(work: string): Promise<number> {
+  return (await readState(work)).uploaded;
+}
 
 // Every prepared.zip of every run of this county and group, oldest run first.
 export async function preparedZips(prepareRoot: string) {
@@ -345,12 +358,11 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
       join(out, `upload-${kind}.json`),
     ]);
   }
-  await o.beforeUpload?.();
   // GitHub can merge our commit even if its response never reaches us.
-  if (!state.cids.includes(entry.cid)) {
-    state.cids.push(entry.cid);
-    await writeJson(join(o.work, "state.json"), state);
-  }
+  if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);
+  state.uploaded = result.records;
+  await writeJson(join(o.work, "state.json"), state);
+  await o.beforeUpload?.();
   const pr = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${key}-${o.state.toLowerCase()}-${o.county}`,

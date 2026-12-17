@@ -18,6 +18,7 @@ import {
   type PublishOptions,
   transformPrepared,
   publishValidated,
+  uploadedRecords,
 } from "../src/cli-publish.ts";
 import {
   Blocked,
@@ -214,6 +215,7 @@ test("a dry run builds and checks but uploads nothing and opens no pull request"
     dryRun: true,
   });
   assert.equal(result.outcome, "dry-run");
+  assert.equal(await uploadedRecords(s.work), 0);
   assert.ok(!calls.some((c) => c[0] === "upload"));
   assert.equal(a.proposals.length, 0);
   assert.match(await readFile(join(s.work, "out", "pr.md"), "utf8"), /Dry run/);
@@ -314,12 +316,19 @@ test("a pull request closed without merging deletes nothing; the next publish pr
   const { cli } = fakeCli();
   const a = fakeAtlas();
   await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
+  // A proposal from before upload counts were stored.
+  const path = join(s.work, "state.json");
+  const prior = JSON.parse(await readFile(path, "utf8"));
+  delete prior.uploaded;
+  await writeFile(path, JSON.stringify(prior));
+  assert.equal(await uploadedRecords(s.work), 1);
   a.set("closed");
   assert.equal(
     (await cleanupMerged({ ...s, repo: base.repo, atlas: a.atlas })).outcome,
     "closed",
   );
   assert.equal((await preparedZips(s.prepareRoot)).length, 1);
+  assert.equal(await uploadedRecords(s.work), 1);
   const again = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
   assert.equal(again.outcome, "published");
   assert.equal(a.proposals.length, 2);
@@ -542,26 +551,31 @@ test("a legacy pending record must be revalidated before replacement or merge cl
   assert.equal((await cleanupMerged(options)).outcome, "deleted");
 });
 
-test("disabling a county during upload prevents further uploads and Atlas changes", async () => {
+test("disabling a county stops publication and retains only fully uploaded snapshots", async () => {
   const s = await setup();
-  await s.addRun("r1", 1);
   const { cli, calls } = fakeCli();
   const a = fakeAtlas();
-  await assert.rejects(
-    publishPrepared({
-      ...base,
-      ...s,
-      cli,
-      atlas: a.atlas,
-      beforeUpload: async () => {
-        if (calls.some(([step]) => step === "upload"))
-          throw new Blocked("disabled");
-      },
-    }),
-    /disabled/,
-  );
-  assert.equal(calls.filter(([step]) => step === "upload").length, 1);
-  assert.equal(a.proposals.length, 0);
+  const options = { ...base, ...s, cli, atlas: a.atlas };
+  await s.addRun("r1", 1);
+  await publishPrepared(options);
+  await s.addRun("r2", 2);
+  const uploads = () => calls.filter(([step]) => step === "upload").length;
+  // Stop after the CAR, then after both the CAR and tables, before the PR.
+  for (const stopAfter of [1, 2]) {
+    calls.length = 0;
+    await assert.rejects(
+      publishPrepared({
+        ...options,
+        beforeUpload: async () => {
+          if (uploads() === stopAfter) throw new Blocked("disabled");
+        },
+      }),
+      /disabled/,
+    );
+    assert.equal(uploads(), stopAfter);
+    assert.equal(await uploadedRecords(s.work), stopAfter === 2 ? 3 : 1);
+    assert.equal(a.proposals.length, 1);
+  }
 });
 
 test("a merged Atlas proposal with a lost response is recognized after restart", async () => {
@@ -578,6 +592,7 @@ test("a merged Atlas proposal with a lost response is recognized after restart",
   };
   const options = { ...base, ...s, cli, atlas };
   await assert.rejects(publishPrepared(options), /lost reply/);
+  assert.equal(await uploadedRecords(s.work), 1);
   calls.length = 0;
   assert.equal((await publishValidated(options)).outcome, "unchanged");
   assert.ok(!calls.some(([step]) => step === "upload"));
@@ -611,6 +626,7 @@ test("new inputs with the same group CID join the pending snapshot without anoth
     },
   });
   assert.equal(same.outcome, "unchanged");
+  assert.equal(await uploadedRecords(s.work), 2);
   assert.equal(a.proposals.length, 1);
   calls.length = 0;
   assert.equal((await publishValidated(options)).records, 2);

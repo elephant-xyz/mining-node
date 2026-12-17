@@ -11,7 +11,12 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localCdpUrl, prepareRun, readList } from "../src/cli-prepare.ts";
+import {
+  listRows,
+  localCdpUrl,
+  prepareRun,
+  readList,
+} from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
 import {
   builtIn,
@@ -594,4 +599,58 @@ test("with a list, every row goes to fetch and `prepare list` never runs", async
     JSON.parse(await readFile(join(runDir, "prepared", "0001.zip"), "utf8")),
     list[0],
   );
+});
+
+for (const resume of [
+  "next batch",
+  "restart before append",
+  "restart after append",
+]) {
+  test(`list ledger records each delivery once on ${resume}`, async () => {
+    const runDir = await mkdtemp(join(tmpdir(), "list-"));
+    const ledger = join(runDir, "list-fetched.jsonl");
+    const { cli, calls } = fakeCli([]);
+    const options = { runDir, list: rows, limit: 1 };
+    if (resume === "next batch") await run(cli, options);
+    else {
+      await assert.rejects(
+        run(cli, {
+          runDir,
+          list: rows,
+          wait: async () => {
+            throw Error("interrupted");
+          },
+        }),
+        /interrupted/,
+      );
+      if (resume === "restart before append") await rm(ledger);
+    }
+    await rm(join(runDir, "prepared", "0001.zip"));
+    await run(cli, options);
+    await run(cli, options);
+    assert.equal(calls.length, rows.length);
+    assert.equal(
+      await readFile(ledger, "utf8"),
+      await readFile(join(runDir, "rows.jsonl"), "utf8"),
+    );
+  });
+}
+
+test("list progress counts distinct inputs and deliveries across edits", async () => {
+  const runDir = await mkdtemp(join(tmpdir(), "list-"));
+  const prior = [rows[0], rows[0], rows[2]];
+  await writeFile(
+    join(runDir, "list-fetched.jsonl"),
+    prior.map((r) => JSON.stringify(r) + "\n").join(""),
+  );
+  const list = [rows[0], rows[1], rows[1]];
+  const current = await listRows(list, runDir);
+  assert.equal(current.rows.size, 2);
+  assert.deepEqual(
+    [...current.fetched],
+    [JSON.stringify(rows[0]), JSON.stringify(rows[2])],
+  );
+  const { result } = await run(fakeCli([]).cli, { runDir, list });
+  assert.equal(result.fetched, 1);
+  assert.equal((await listRows(list, runDir)).fetched.size, 3);
 });

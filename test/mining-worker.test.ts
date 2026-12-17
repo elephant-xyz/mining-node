@@ -464,9 +464,15 @@ test("a list is fetched row by row without `prepare list`, and each row only onc
   const first = await s.advance("prepare");
   assert.deepEqual(s.fetched, ["001"]);
   assert.equal(first.error, undefined);
+  assert.equal(first.expected, 3);
+  assert.equal(first.prepared, 1);
   assert.equal(s.completed.at(-1)?.again, true);
   for (let i = 0; i < 4; i++) await s.advance("prepare");
   assert.deepEqual(s.fetched, ["001", "003"]);
+  const waiting = await s.advance("prepare");
+  assert.equal(waiting.prepared, 2);
+  assert.ok(waiting.error);
+  assert.ok(!waiting.running);
 
   // The failed row is tried again by itself, then the list is finished.
   s.portal.bad = "";
@@ -476,12 +482,38 @@ test("a list is fetched row by row without `prepare list`, and each row only onc
   }
   assert.deepEqual(s.fetched, ["001", "003", "002"]);
   assert.equal(s.completed.at(-1)?.again, false);
+  const finished = await s.advance("prepare");
+  assert.equal(finished.prepared, 3);
+  assert.ok(!finished.running && !finished.error);
 
   // An edited list fetches only its new rows.
   await writeFile(path, "parcel_id\n001\n002\n004\n004\n");
   await s.advance("prepare");
-  await s.advance("prepare");
+  const edited = await s.advance("prepare");
+  assert.equal(edited.expected, 3);
+  assert.equal(edited.prepared, 3);
+  assert.equal(edited.outsideList, 1);
   assert.deepEqual(s.fetched, ["001", "003", "002", "004"]);
   assert.deepEqual(s.listed, []);
   assert.equal((await s.advance("transform")).validated, 1);
+});
+
+test("an extended CSV counts earlier fetches before the first new batch completes", async (t) => {
+  const s = await setup(t);
+  delete s.c.backfill;
+  const path = (s.c.prepare!.list = join(s.root, "parcels.csv"));
+  await writeFile(path, "parcel_id\n001\n002\n");
+  await s.advance("prepare");
+  await s.advance("prepare");
+  await writeFile(path, "parcel_id\n001\n002\n001\n003\n004\n");
+  s.portal.limited = { retry_after_seconds: 30 };
+  const limited = await s.advance("prepare");
+  assert.equal(limited.expected, 4);
+  assert.equal(limited.prepared, 2);
+  assert.ok(limited.blockedUntil);
+  s.tick(s.c.retryMs + 30000);
+  s.portal.limited = null;
+  assert.equal((await s.advance("prepare")).prepared, 3);
+  assert.equal((await s.advance("prepare")).prepared, 4);
+  assert.deepEqual(s.fetched, ["001", "002", "003", "004"]);
 });

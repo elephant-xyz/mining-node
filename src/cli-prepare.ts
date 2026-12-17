@@ -127,6 +127,20 @@ export async function readList(path: string) {
   };
 }
 
+async function fetchedRows(path: string) {
+  const text = await readFile(path, "utf8").catch((e) => {
+    if (e.code !== "ENOENT") throw e;
+    return "";
+  });
+  return new Set(text.split("\n").filter(Boolean));
+}
+
+export async function listRows(list: object[], completedDir: string) {
+  const rows = new Set(list.map((row) => JSON.stringify(row)));
+  const fetched = await fetchedRows(join(completedDir, "list-fetched.jsonl"));
+  return { rows, fetched };
+}
+
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!o.list) validateRange(o);
   const summaryPath = join(o.runDir, "run.json");
@@ -181,13 +195,8 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
   if (!saved && o.list) {
-    const old = await readFile(fetchedPath, "utf8").catch((e) => {
-      if (e.code !== "ENOENT") throw e;
-      return "";
-    });
-    const had = new Set(old.split("\n"));
-    const rows = new Set(o.list.map((row) => JSON.stringify(row)));
-    const fresh = [...rows].filter((row) => !had.has(row));
+    const { rows, fetched } = await listRows(o.list, dirname(o.receipt));
+    const fresh = [...rows].filter((row) => !fetched.has(row));
     await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
     run.list.count = fresh.length;
   } else if (!saved) {
@@ -244,7 +253,12 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
         if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
       },
     );
-    if (o.list) await appendFile(fetchedPath, lines[n - 1] + "\n");
+    if (o.list) {
+      const row = lines[n - 1];
+      if (n === saved?.ready && (await fetchedRows(fetchedPath)).has(row))
+        return;
+      await appendFile(fetchedPath, row + "\n");
+    }
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
@@ -289,6 +303,8 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   }
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
+  // Clear the last handoff so a normal batch resume needn't replay it.
+  if (run.more && o.list) await save();
   if (!run.more) {
     await writeJson(o.receipt, {
       ...run,

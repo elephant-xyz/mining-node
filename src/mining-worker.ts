@@ -15,15 +15,19 @@ import {
   type Cli,
 } from "./mortgage-publish.ts";
 import { due, type DueState } from "./publish-schedule.ts";
-import { readList } from "./cli-prepare.ts";
+import { listRows, readList } from "./cli-prepare.ts";
 import { prepareBatch, resolveCli } from "./prepare-cli.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type WorkerStatus = {
   cursor?: string;
+  recent?: Window & { through: string };
+  lastRecent?: string;
   blockedUntil?: number;
   error?: string;
   running?: boolean;
+  expected?: number;
+  outsideList?: number;
   prepared?: number;
   validated?: number;
   published?: number;
@@ -39,11 +43,10 @@ type Progress = WorkerStatus &
   DueState & {
     group?: string;
     pass?: string;
-    recent?: Window & { through: string };
-    lastRecent?: string;
     retries?: { date: string; run: string; due: number; attempt: number }[];
     retried?: boolean;
-    list?: string; // the last list fetched to its end
+    list?: string; // content ID of the current list
+    listDone?: boolean;
   };
 
 // One permit per CLI portal operation, shared with other counties on this site.
@@ -109,9 +112,31 @@ export function miningWorker(deps: {
     step: <T>(fn: () => Promise<T>) => Promise<T>,
   ) {
     const path = c.prepare!.list;
-    const list = path && (await step(async () => (await readList(path)).id));
-    // A finished list needs nothing more until its content changes.
-    if (list && s.list === list) return void ctx.set("status", s);
+    const { prepareRoot } = paths(deps.root, c);
+    let input: Awaited<ReturnType<typeof readList>> | undefined;
+    if (path) {
+      // Only the counts and content ID belong in Restate. Recount the ledger
+      // on list changes so an extension starts with its already fetched rows.
+      const progress = await step(async () => {
+        input = await readList(path);
+        if (input.id === s.list && s.expected !== undefined) return;
+        const { rows, fetched } = await listRows(
+          input.rows,
+          join(prepareRoot, ".completed"),
+        );
+        let prepared = 0;
+        for (const row of rows) if (fetched.has(row)) prepared++;
+        return {
+          list: input.id,
+          expected: rows.size,
+          prepared,
+          outsideList: fetched.size - prepared,
+        };
+      });
+      if (progress) Object.assign(s, progress, { listDone: false });
+      if (s.listDone) return void ctx.set("status", s);
+    }
+    const list = path && s.list;
     if (c.backfill && s.pass !== c.backfill.pass) {
       s.cursor = c.backfill.startFrom;
       s.pass = c.backfill.pass;
@@ -137,8 +162,13 @@ export function miningWorker(deps: {
     const retry =
       !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
     const date = retry?.date ?? fresh;
-    if (!date) return;
-    const { prepareRoot } = paths(deps.root, c);
+    if (!date) {
+      if (list) {
+        s.error = "Waiting to retry failed preparation";
+        ctx.set("status", s);
+      }
+      return;
+    }
     const name =
       retry?.run ??
       list ??
@@ -147,6 +177,11 @@ export function miningWorker(deps: {
     const run = await step(async () => {
       const release = await lock(prepareRoot);
       try {
+        // A replay may have the journaled ID but no in-memory rows.
+        if (path && !input) {
+          input = await readList(path);
+          if (input.id !== list) throw Error("List changed");
+        }
         const { cli } = await resolve();
         const { fetched, more, retryOnly, stopped } = await prepareBatch(
           c,
@@ -154,7 +189,7 @@ export function miningWorker(deps: {
           { from: date, to: date },
           {
             limit: c.prepare!.batchSize ?? 10,
-            list: path ? (await readList(path)).rows : undefined,
+            list: input?.rows,
             cli: paced(cli, deps.gate(c)),
           },
           console.warn,
@@ -185,8 +220,10 @@ export function miningWorker(deps: {
             (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
         });
       if (list) {
-        if (!run.more) s.list = list;
-        else if (!run.retryOnly) result.again = true;
+        if (!run.more) {
+          s.listDone = true;
+          s.prepared = s.expected;
+        } else if (!run.retryOnly) result.again = true;
       } else if (!retry && (!run.more || run.retryOnly)) {
         if (!recent) s.cursor = day(date, -1);
         else if (date > recent.from) recent.to = day(date, -1);
@@ -225,6 +262,7 @@ export function miningWorker(deps: {
             const now = await ctx.date.now();
             if ((s.blockedUntil ?? 0) > now) return;
             delete s.blockedUntil;
+            delete s.running;
             // Return control to the fleet on failure so reassignment or a disabled
             // county can stop retries, and never send raw CLI reports to Restate.
             const step = async <T>(fn: () => Promise<T>) => {
