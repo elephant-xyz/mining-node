@@ -640,7 +640,8 @@ test("CLI worker errors block the county and only the affected stages", async ()
   assert.equal(beat.status, "BLOCKED");
   assert.equal(beat.stages?.prepare?.status, "RUNNING");
   assert.equal(beat.stages?.transform?.status, "BLOCKED");
-  assert.equal(beat.stages?.publish?.status, "COMPLETED");
+  // Caught up with what is prepared, but the range is not done yet.
+  assert.equal(beat.stages?.publish?.status, "RUNNING");
 });
 
 test("a dry CLI run drains validation without waiting for uploads or an Atlas PR", async () => {
@@ -701,7 +702,8 @@ test("a site hold blocks CLI preparation while the local workers can finish", as
   );
   assert.equal(beat.status, "BLOCKED");
   assert.equal(beat.stages?.prepare?.status, "BLOCKED");
-  assert.equal(beat.stages?.publish?.status, "COMPLETED");
+  // Caught up with what is prepared, but the range is not done yet.
+  assert.equal(beat.stages?.publish?.status, "RUNNING");
 });
 
 test("list heartbeats use the full input for every enabled stage, even before the first batch lands", async () => {
@@ -925,6 +927,11 @@ test("a CLI backfill reports transform, upload and publish as date coverage behi
   const none = await beat([], []);
   assert.deepEqual(none.stages?.publish, running);
   assert.deepEqual(none.stages?.upload, running);
+  // Counts that look complete don't make an uncovered range COMPLETED.
+  const other = ["a", "b", "c", "d"].map((n) => n + ".zip");
+  const counted = await beat(other, other);
+  assert.deepEqual(counted.stages?.publish, running);
+  assert.deepEqual(counted.stages?.upload, running);
 });
 
 test("failed records keep a CLI stage running, while a failed stage still blocks", async () => {
