@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { updatesSchema } from "./updates.ts";
 import { validCron, weekdays } from "./publish-schedule.ts";
 import { isAbsolute, resolve } from "node:path";
@@ -13,9 +14,14 @@ const indexPrefix = z
   .optional();
 const policy = z.strictObject({
   group: z
-    .strictObject({ name: slug, minGapMs: z.int().min(100).max(15000) })
+    // Accept the legacy minGapMs: a group follows each site's learned gap.
+    .strictObject({
+      name: slug,
+      minGapMs: z.int().min(100).max(15000).optional(),
+    })
     .optional(),
-  minGapMs: z.int().min(100).default(1500),
+  // Only the starting gap: the site pacer learns its own from responses.
+  minGapMs: z.int().min(100).default(1000),
   dailyCap: z.int().positive().default(10000),
   concurrency: z.int().min(1).max(8).default(1),
   clearChallenge: z.int().nonnegative().default(0),
@@ -245,10 +251,18 @@ const schema = z.strictObject({
 });
 export type Config = z.infer<typeof schema>;
 export type County = Config["counties"][string] & { county: string };
+// A short digest of one county's settings, for spotting a change without
+// sending the whole entry around.
+export function settingsOf(c: County) {
+  return createHash("sha256")
+    .update(JSON.stringify(c))
+    .digest("hex")
+    .slice(0, 16);
+}
 export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();
-  const groups = new Map<string, number>();
+  const groups = new Map<string, number | undefined>();
   for (const [name, c] of Object.entries(cfg.counties)) {
     const camoucat = c.browser?.engine === "camoucat";
     if (

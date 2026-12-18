@@ -1,4 +1,5 @@
 import type { County } from "./config.ts";
+export type SiteState = State;
 type State = {
   leases: Record<string, number>;
   groups?: Record<string, string>;
@@ -6,14 +7,30 @@ type State = {
   challengedAt?: number;
   day: number;
   count: number;
+  // The learned spacing between request starts, seeded from minGapMs.
+  gap?: number;
 };
+// Each success shortens the gap a little; a rate limit doubles it.
+const floor = 250;
+const ceiling = 60000;
+function adapt(gap: number, status: number) {
+  if ([403, 429, 503].includes(status)) return Math.min(ceiling, gap * 2);
+  if (status >= 400) return gap;
+  return Math.max(Math.min(floor, gap), Math.round(gap * 0.98));
+}
 export function permit(
   s: State | undefined,
   p: County["pacing"],
   now: number,
   id: string,
   leaseMs = 300000,
-): { state: State; id?: string; wait?: number; blocked?: boolean } {
+): {
+  state: State;
+  id?: string;
+  wait?: number;
+  blocked?: boolean;
+  gap?: number;
+} {
   const day = Math.floor(now / 86400000);
   const state = s ?? { leases: {}, next: 0, day, count: 0 };
   if (state.challengedAt !== undefined) {
@@ -36,12 +53,13 @@ export function permit(
   if (leases.length >= p.concurrency)
     return { state, wait: Math.min(...leases) - now };
   state.count++;
+  const gap = (state.gap ??= p.minGapMs);
   state.next = Math.max(
-    now + p.minGapMs,
+    now + gap,
     state.count >= p.dailyCap ? (day + 1) * 86400000 : 0,
   );
   state.leases[id] = now + leaseMs;
-  return { state, id };
+  return { state, id, gap };
 }
 function cooldown(status: number, now: number, retryAfter?: string) {
   if (![403, 429, 503].includes(status)) return 0;
@@ -59,8 +77,10 @@ export function report(
   now: number,
   retryAfter?: string,
 ) {
-  if (s.leases[id])
+  if (s.leases[id]) {
     s.next = Math.max(s.next, cooldown(status, now, retryAfter));
+    if (s.gap !== undefined) s.gap = adapt(s.gap, status);
+  }
   delete s.leases[id];
   delete s.groups?.[id];
   return s;
@@ -114,7 +134,7 @@ export function sitePacer(load: () => Promise<Config>) {
         if (decision.id && group) {
           const delay = await ctx
             .objectClient(providerPacer, group.name)
-            .reserve(group.minGapMs);
+            .reserve(decision.gap ?? c.pacing.minGapMs);
           if (delay) return { wait: delay };
           (state.groups ??= {})[decision.id] = group.name;
         }
@@ -214,14 +234,13 @@ export function requestGate(
           if (delay > 15000) throw Error("Site paused");
           if (delay > 0) await wait(Math.ceil(delay));
           await verify();
-          const decision = await post<{ id?: string; wait?: number }>(
-            "acquire",
-            { county: c.county },
-          );
+          const decision = await post<{
+            id?: string;
+            wait?: number;
+            gap?: number;
+          }>("acquire", { county: c.county });
           if (decision.id) {
-            next =
-              performance.now() +
-              Math.max(c.pacing.minGapMs, group?.minGapMs ?? 0);
+            next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
             current = decision.id;
             this.blocked = false;
             return current;

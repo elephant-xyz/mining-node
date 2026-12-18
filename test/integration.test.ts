@@ -238,11 +238,9 @@ test(
       (await rpc("SitePacer/demo/acquire", { county: "demo" })).blocked,
     );
     assert.equal(progress.cursor, "2026-10-31");
-    const owner = join(root, "progress/owners/demo.json");
-    const assignment = await readFile(owner, "utf8");
-    assert.equal(JSON.parse(assignment).nodeId, "test");
+    // Ownership comes from the configuration; nothing is written to storage.
+    await assert.rejects(readFile(join(root, "progress/owners/demo.json")));
     await drain();
-    await writeFile(owner, JSON.stringify({ nodeId: "other", generation: 2 }));
     const imported = join(root, "indexes/demo/legacy");
     await mkdir(imported, { recursive: true });
     const archive = createArchive({ provider: "filesystem", root });
@@ -302,12 +300,6 @@ test(
       // the first missing PDF beyond a full batch of archive hits.
       interval: 120000,
     });
-    await eventually(
-      () => rpc("HarvestFleet/test/status"),
-      (s) => s?.counties?.demo === "owner mismatch",
-    );
-    assert.equal(await receipt("104"), null);
-    await writeFile(owner, assignment);
     await rpc("HarvestFleet/test/reconcile");
     const firstImport = await eventually(
       () => rpc("HarvestCounty/demo/status"),

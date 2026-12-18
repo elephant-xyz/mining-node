@@ -4,17 +4,19 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakePackage } from "./fake-publish.ts";
-import { readConfig } from "../src/config.ts";
+import { readConfig, settingsOf } from "../src/config.ts";
 import {
+  continues,
   miningWorker,
   type Completion,
+  type FleetStatus,
   type Stage,
   type WorkerStatus,
 } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { publishSnapshot } from "../src/publish-run.ts";
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, continuous = false) {
   const root = await mkdtemp(join(tmpdir(), "pipeline-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const pkg = await fakePackage(root);
@@ -117,8 +119,19 @@ async function setup(t: TestContext) {
     return { ok: true, report: {} };
   };
   const completed: Completion[] = [];
+  const sends: { key?: string; parameter: { turn?: number } }[] = [];
+  const live = {
+    fleet: null as FleetStatus | null,
+    checks: 0,
+  };
   const worker = miningWorker({
     root,
+    check: continuous
+      ? async (_, county, stage) => {
+          live.checks++;
+          return continues(live.fleet, county, stage);
+        }
+      : undefined,
     resolve: async () => {
       if (portal.releaseOffline) throw Error("offline");
       return { cli, version: "2.7.0" };
@@ -162,7 +175,7 @@ async function setup(t: TestContext) {
   ).object;
   let now = Date.parse("2026-12-16T04:10:00Z");
   const state = new Map<string, unknown>();
-  async function advance(stage: Stage) {
+  async function advance(stage: Stage, turn?: number) {
     const ctx = {
       key: c.county + "-" + stage,
       get: async (key: string) =>
@@ -171,8 +184,9 @@ async function setup(t: TestContext) {
         state.set(stage + key, structuredClone(value)),
       date: { now: async () => now },
       run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+      genericSend: (call: (typeof sends)[number]) => void sends.push(call),
     };
-    await handlers.advance(ctx, { c, stage });
+    await handlers.advance(ctx, { c, stage, turn });
     return handlers.status(ctx);
   }
   return {
@@ -202,6 +216,9 @@ async function setup(t: TestContext) {
     fetched,
     listed,
     completed,
+    sends,
+    live,
+    now: () => now,
     tick: (ms: number) => (now += ms),
   };
 }
@@ -221,6 +238,52 @@ test("preparation drains successive batches before advancing the backfill day", 
     "2026-02-01-2",
   ]);
   assert.equal(s.completed.at(-1)?.again, false);
+});
+
+test("a worker with more to do starts its next batch itself and reads the fleet's verdict every tenth batch", async (t) => {
+  const s = await setup(t, true);
+  await s.list(...Array.from({ length: 15 }, (_, i) => "p" + i));
+  await s.advance("prepare");
+  assert.equal(s.completed.length, 0);
+  assert.equal(s.live.checks, 0);
+  assert.deepEqual(
+    s.sends.map((x) => [x.key, x.parameter.turn]),
+    [["duval-prepare", 1]],
+  );
+  for (let turn = 1; turn < 9; turn++) await s.advance("prepare", turn);
+  assert.equal(s.live.checks, 0);
+  s.live.fleet = { counties: { duval: "cooldown" } };
+  await s.advance("prepare", 9);
+  assert.equal(s.live.checks, 1);
+  assert.equal(s.completed.at(-1)?.again, true);
+  assert.equal(s.sends.length, 9);
+});
+
+test("the fleet's last verdict decides which stages keep going", () => {
+  const c = { county: "duval", enabled: true } as never;
+  const fleet = (verdict: string): FleetStatus => ({
+    counties: { duval: verdict },
+    settings: { duval: settingsOf(c) },
+  });
+  // Until the first reconcile there is nothing to stop for.
+  assert.equal(continues(null, c, "prepare"), true);
+  assert.equal(continues({ draining: true }, c, "transform"), false);
+  assert.equal(continues(fleet("assigned"), c, "prepare"), true);
+  for (const verdict of ["challenge", "cooldown"]) {
+    assert.equal(continues(fleet(verdict), c, "prepare"), false);
+    assert.equal(continues(fleet(verdict), c, "transform"), true);
+  }
+  assert.equal(continues(fleet("disabled"), c, "transform"), false);
+  assert.equal(continues({ counties: {} }, c, "publish"), false);
+  // Changed settings hand the worker back so the next pass applies them.
+  assert.equal(
+    continues(
+      { counties: { duval: "assigned" }, settings: { duval: "other" } },
+      c,
+      "prepare",
+    ),
+    false,
+  );
 });
 
 test("both list and fetch use the site gate and a 429 pauses only preparation", async (t) => {

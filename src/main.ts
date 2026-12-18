@@ -11,7 +11,7 @@ export async function start({
   admin,
   ingress,
   port,
-  interval = 5000,
+  interval = 300000,
 }: {
   config: string;
   admin: string;
