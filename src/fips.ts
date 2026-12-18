@@ -3156,17 +3156,46 @@ const slug = (name: string) =>
     .replace(/^-|-$/g, "")
     .replace(/-(county|parish|borough)$/, "");
 
-// The county's FIPS code: the configured one if set, otherwise looked up from
-// its state and config name. Undefined when the county is not in the list.
-export function countyFips(
-  name: string,
-  county: { state: string; fips?: string },
-): string | undefined {
-  // county-scripts adds the state to some names: "lake-fl", "san-diego-ca".
-  const plain = name.replace(new RegExp("-" + county.state + "$", "i"), "");
-  return (
-    county.fips ??
-    codes[county.state + "/" + slug(name)] ??
-    codes[county.state + "/" + slug(plain)]
-  );
+type CountyInput = {
+  state: string;
+  fips?: string;
+  dataGroup?: string;
+  prepare?: { county?: string };
+};
+
+// Source folders can spell "DeKalb" as "De Kalb" or "San Diego" as "San_Diego".
+const countyNames = new Map<string, string>();
+const countyByFips = new Map<string, string>();
+for (const [key, fips] of Object.entries(codes)) {
+  const [state, county] = key.split("/");
+  countyNames.set(key.replaceAll("-", ""), county);
+  countyByFips.set(state + "/" + fips, county);
+}
+
+// The entry name identifies a worker. Only the geographic county belongs on Atlas.
+export function resolveCounty(name: string, c: CountyInput) {
+  const prefix = c.state + "/";
+  const stateSuffix = new RegExp("-" + c.state + "$", "i");
+  const configured = c.prepare?.county;
+  const key = slug(configured ?? name);
+  const plain = slug((configured ?? name).replace(stateSuffix, ""));
+  const lookup = (value: string) =>
+    countyNames.get(prefix + value.replaceAll("-", ""));
+  let county = lookup(key) ?? lookup(plain);
+  if (!county && !configured && c.prepare && c.dataGroup) {
+    // Strip only this entry's exact group suffix, and only for a known county.
+    const suffix = "-" + c.dataGroup.toLowerCase().replaceAll(" ", "-");
+    if (plain.endsWith(suffix))
+      county = lookup(plain.slice(0, -suffix.length).replace(stateSuffix, ""));
+    if (!county && c.fips) county = countyByFips.get(prefix + c.fips);
+  }
+  return {
+    county: county ?? (configured ? key : name),
+    scriptCounty: configured ?? (county ?? plain).replaceAll("-", " "),
+    fips: c.fips ?? (county ? codes[prefix + county] : undefined),
+  };
+}
+
+export function countyFips(name: string, c: CountyInput): string | undefined {
+  return resolveCounty(name, c).fips;
 }

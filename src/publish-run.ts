@@ -6,7 +6,7 @@ import {
   publishValidated,
 } from "./cli-publish.ts";
 import { readConfig, type County } from "./config.ts";
-import { countyFips } from "./fips.ts";
+import { resolveCounty } from "./fips.ts";
 import {
   Blocked,
   githubAtlas,
@@ -87,12 +87,12 @@ export async function publishSnapshot(
   client?: AtlasClient,
   log?: (line: string) => void,
 ) {
-  const { county, publish } = c;
+  const { publish } = c;
   const transform = c.prepare?.transform;
   if (!publish || !transform)
-    throw Error(county + " needs prepare.transform and publish");
-  const fips = countyFips(county, c);
-  if (!fips) throw new Blocked("No FIPS code for " + county);
+    throw Error(c.county + " needs prepare.transform and publish");
+  const { county, fips } = resolveCounty(c.county, c);
+  if (!county || !fips) throw new Blocked("No FIPS code for " + c.county);
   const { work, prepareRoot } = paths(root, c);
   const { dryRun, atlasRepo: repo, allowReplace } = publish;
   const atlas = client ?? atlasClient(dryRun);

@@ -211,7 +211,7 @@ It transforms and validates up to `--limit` loans (all without it), builds and v
 
 ## Status heartbeats
 
-To report each county's mining status, add a `heartbeat` block. The node finds each county's five-digit FIPS code from its `state` and config name (`hillsborough` in `FL` is 12057), using the US county list in `src/fips.ts`. Set `fips` on a county only when its config name is not the county's name:
+To report each county's mining status, add a `heartbeat` block. The node looks up the five-digit FIPS code by state and county in `src/fips.ts`. CLI workflows use the same county for heartbeats and Atlas. An explicit `fips` overrides the lookup.
 
 ```yaml
 heartbeat:
@@ -287,7 +287,9 @@ counties:
       atlasRepo: elephant-xyz/atlas
 ```
 
-`prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). The county comes from its config name without the state (`san-diego-ca` is `San_Diego`); set `prepare.county` when the two differ. To find new records, the node asks the script's `list` for one date at a time. This needs an elephant-cli release with `--source`.
+`prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). To find new records, the node asks the script's `list` for one date at a time. This needs an elephant-cli release with `--source`.
+
+Each entry runs its own workers and keeps its own files. The node uses `prepare.county` for the CLI script, Atlas page and FIPS lookup when present. Otherwise it recognizes county names with an optional state suffix (`san-diego-ca`) or matching data group suffix. For example, `sacramento-tax`, `sacramento-sales-history` and `sacramento-property-improvement` with their respective data groups all publish to `counties/CA/sacramento.json` on separate PR branches. A known FIPS code in the configured state can also identify the county for a custom entry name.
 
 Some data is about known properties, such as County, Tax and Sales History. Give those a `list` instead of `recent` and `backfill`. The node then never runs `prepare list`: it fetches every row of the CSV file, and passes each one to the script as it is, with the header's names. It fetches each row once. When you add rows to the file, it fetches only the new ones.
 
@@ -330,8 +332,8 @@ A list starts `RUNNING` while the node reads the CSV. The county reports `BLOCKE
 
 Keep both directories on persistent local storage and transfer them with the county. There is no S3 copy of CLI outputs.
 
-- `data/prepare/<county>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
-- `data/publish-runs/<county>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
+- `data/prepare/<entry>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
+- `data/publish-runs/<entry>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
 
 ### Manual runs
 

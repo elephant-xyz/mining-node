@@ -95,7 +95,7 @@ const source = z
     owner: slug,
     state: z.string().regex(/^[A-Z]{2}$/),
     // Five-digit county FIPS code. Leave it out to look it up from `state` and
-    // the county's config name; a county with no code sends no heartbeat.
+    // the resolved county name. A county with no code sends no heartbeat.
     fips: z
       .string()
       .regex(/^[0-9]{5}$/)
@@ -120,7 +120,8 @@ const source = z
         // elephant-xyz/cli-configurations: state, county, data group, source
         // host), or the county's own workflow ZIP.
         source: z.hostname().optional(),
-        county: z.string().min(1).optional(), // default: from the config name
+        // County for script selection, Atlas and FIPS lookup. Defaults to the entry name.
+        county: z.string().min(1).optional(),
         workflowZip: absolute.optional(),
         // The records to fetch, as a CSV file. With one, the node never runs `prepare list`.
         list: absolute.optional(),

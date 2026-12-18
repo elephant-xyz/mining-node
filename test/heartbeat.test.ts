@@ -318,6 +318,59 @@ test("countyFips looks a county up by state and config name", async () => {
     "48113",
   );
   assert.equal(countyFips("nowhere", { state: "TX" }), undefined);
+  const tax = { state: "CA", prepare: {}, dataGroup: "Tax" };
+  assert.equal(countyFips("san-diego-ca-tax", tax), "06073");
+  assert.equal(countyFips("san-diego-other", tax), undefined);
+  assert.equal(
+    countyFips("sacramento-tax", {
+      ...tax,
+      prepare: { county: "San Diego" },
+    }),
+    "06073",
+  );
+  assert.equal(
+    countyFips("dekalb-permits", {
+      state: "GA",
+      prepare: { county: "De Kalb" },
+    }),
+    "13089",
+  );
+});
+
+test("CLI heartbeats use the configured county but read progress by entry name", async () => {
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      heartbeat: {
+        url: "https://hb.example.org/send",
+        ipAddress: "203.0.113.7",
+      },
+      counties: {
+        "parcel-sales": {
+          ...county,
+          state: "CA",
+          fips: undefined,
+          dataGroup: "Sales History",
+          prepare: { source: "a.example", county: "San_Diego" },
+        },
+      },
+    }),
+  );
+  const requests: string[] = [];
+  const beats: Heartbeat[] = [];
+  const send = (async (url: string, init: RequestInit) => {
+    if (url === cfg.heartbeat!.url)
+      beats.push(JSON.parse(String(init.body)).input);
+    else requests.push(new URL(url).pathname);
+    return Response.json({});
+  }) as typeof fetch;
+  await heartbeats("http://ingress", async () => cfg, "key", send)();
+  assert.ok(requests.includes("/MiningWorker/parcel-sales-prepare/status"));
+  assert.deepEqual(
+    beats.map((b) => [b.county, b.data_group]),
+    [["06073", "sales history"]],
+  );
 });
 
 const publishing = {
