@@ -369,7 +369,7 @@ test("CLI heartbeats use the configured county but read progress by entry name",
   assert.ok(requests.includes("/MiningWorker/parcel-sales-prepare/status"));
   assert.deepEqual(
     beats.map((b) => [b.county, b.data_group]),
-    [["06073", "sales history"]],
+    [["06073", "sales_history"]],
   );
 });
 
@@ -494,6 +494,21 @@ test("a failed publish, or one blocked for over a day, reports BLOCKED", () => {
     built,
   );
   assert.equal(done?.status, "COMPLETED");
+});
+
+test("the heartbeat sends multi-word data groups in snake_case, as heartbeat-ingest expects", () => {
+  const group = (dataGroup: string) =>
+    heartbeatFor(
+      "203.0.113.7",
+      { ...county, dataGroup } as Config["counties"][string],
+      "running",
+      {},
+      counts,
+      now,
+    )?.data_group;
+  assert.equal(group("Sales History"), "sales_history");
+  assert.equal(group("Property Improvement"), "property_improvement");
+  assert.equal(group("Tax"), "tax");
 });
 
 test("the heartbeat reports the county's own data group, not a fixed one", () => {

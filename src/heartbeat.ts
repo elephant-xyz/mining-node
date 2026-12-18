@@ -3,6 +3,7 @@ import { uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
 import { countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
+import { groupKey } from "./mortgage-publish.ts";
 import type { Config } from "./config.ts";
 import type { PublisherStatus } from "./mortgage-publisher.ts";
 import type { Stage, WorkerStatus } from "./mining-worker.ts";
@@ -24,7 +25,7 @@ type DateStage = {
 };
 export type Heartbeat = {
   ip_address: string;
-  data_group: string; // the county input's dataGroup, lowercased
+  data_group: string; // the county input's dataGroup in snake_case, e.g. sales_history
   source: string;
   county: string;
   status: Status;
@@ -104,7 +105,7 @@ export function heartbeatFor(
     status = "BLOCKED";
   const beat: Heartbeat = {
     ip_address: ipAddress,
-    data_group: c.dataGroup.toLowerCase(),
+    data_group: groupKey(c.dataGroup),
     source: "https://" + c.hosts[0] + "/",
     county: c.fips,
     status,
