@@ -380,8 +380,12 @@ export function heartbeats(
           found && start.done_date
             ? covered(found.days, start.done_date.slice(0, 10), checks[key])
             : undefined;
+        // COMPLETED needs the whole range covered, not only matching counts.
+        const reached = !!done && midnight(done) <= start.target_date;
+        const status =
+          s.status === "COMPLETED" && !reached ? "RUNNING" : s.status;
         stages[key] = {
-          status: s.status,
+          status,
           progress_type: "DATE",
           target_date: start.target_date,
           ...(done && s.status !== "STOPPED"
