@@ -27,6 +27,9 @@ const county = {
   sha256: "a".repeat(64),
   backfill: { startFrom: "2026-12-01", through: "2026-01-01", pass: "initial" },
 } as unknown as Config["counties"][string];
+// Count stages only: date stages have no done_count.
+const done = (stage?: object) =>
+  stage && "done_count" in stage ? stage.done_count : undefined;
 const counts = { delayed: 0, recent: 0, history: 3, recovery: 0 };
 const now = Date.parse("2026-12-15T00:00:00Z");
 
@@ -425,7 +428,7 @@ test("a publishing county reports transform, upload and publish counts", () => {
       lastBuild: { ...built.lastBuild, cid: "bafy-next" },
     },
   );
-  assert.equal(pending?.stages?.publish?.done_count, 0);
+  assert.equal(done(pending?.stages?.publish), 0);
   assert.equal(pending?.stages?.publish?.status, "RUNNING");
   // A dry run never uploads: those stages are STOPPED.
   const dry = heartbeatFor(
@@ -529,6 +532,7 @@ async function workerBeat(
   site?: string,
   input: "list" | "backfill" | "recent" = "backfill",
   uploaded = 0,
+  days?: Parameters<typeof heartbeats>[7],
 ) {
   const prepareOnly = mode === "prepare";
   const cfg = readConfig(
@@ -584,6 +588,7 @@ async function workerBeat(
       assert.equal(work, "data/publish-runs/dallas/mortgage");
       return uploaded;
     },
+    days ?? (async () => ({ days: {}, uploaded: [], published: [] })),
   )();
   if (prepareOnly)
     assert.deepEqual(paths, [
@@ -600,17 +605,17 @@ test("CLI county reports the preparation cursor, validated inputs and hourly pub
     transform: { prepared: 13, validated: 10 },
     publish: { published: 6 },
   });
-  const running = { progress_type: "COUNT", status: "RUNNING" };
+  const stage = {
+    progress_type: "DATE",
+    status: "RUNNING",
+    target_date: "2026-01-01T00:00:00Z",
+    done_date: "2026-06-30T00:00:00Z",
+  };
   assert.deepEqual(beat.stages, {
-    prepare: {
-      progress_type: "DATE",
-      status: "RUNNING",
-      target_date: "2026-01-01T00:00:00Z",
-      done_date: "2026-06-30T00:00:00Z",
-    },
-    transform: { ...running, expected_count: 13, done_count: 10 },
-    upload: { ...running, expected_count: 10, done_count: 6 },
-    publish: { ...running, expected_count: 10, done_count: 6 },
+    prepare: stage,
+    transform: stage,
+    upload: stage,
+    publish: stage,
   });
 });
 
@@ -658,7 +663,7 @@ test("CLI heartbeat doesn't mark a finished backfill complete while the transfor
     publish: { published: 5 },
   });
   assert.equal(beat.status, "RUNNING");
-  assert.equal(beat.stages?.transform?.expected_count, 7);
+  assert.equal(beat.stages?.transform?.status, "RUNNING");
 });
 
 test("a busy or unreported CLI transformer has not yet confirmed its queue is empty", async () => {
@@ -792,11 +797,11 @@ test("uploaded records stay visible while Atlas is pending or refuses a proposal
     assert.equal(beat.status, status);
     assert.equal(beat.stages?.publish?.status, status);
     assert.equal(
-      beat.stages?.publish?.done_count,
+      done(beat.stages?.publish),
       status === "COMPLETED" ? 200 : 100,
     );
     assert.equal(beat.stages?.upload?.status, "COMPLETED");
-    assert.equal(beat.stages?.upload?.done_count, 200);
+    assert.equal(done(beat.stages?.upload), 200);
   }
 });
 
@@ -856,4 +861,83 @@ test("a previous daily lookback cannot keep a finished CSV running", async () =>
   );
   assert.equal(beat.stages?.prepare?.status, "COMPLETED");
   assert.equal(beat.status, "COMPLETED");
+});
+
+test("a CLI backfill reports transform, upload and publish as date coverage behind prepare", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: Date.parse("2026-12-17T04:00:00Z"),
+  });
+  const name = (date: string, n: number) => `${date}-backfill-full-000${n}.zip`;
+  const day = (
+    date: string,
+    n: number,
+    validated: number[],
+    failed: number[] = [],
+  ) => ({
+    records: Array.from({ length: n }, (_, i) => name(date, i + 1)),
+    validated: validated.map((i) => name(date, i)),
+    failed: failed.map((i) => name(date, i)),
+  });
+  const days = {
+    "2026-11-30": day("2026-11-30", 2, [1, 2]),
+    "2026-11-29": day("2026-11-29", 2, [1], [2]),
+    "2026-11-28": day("2026-11-28", 1, []),
+    "2026-11-27": day("2026-11-27", 1, [1]),
+  };
+  const beat = (published: string[], uploaded: string[]) =>
+    workerBeat(
+      {
+        prepare: { cursor: "2026-11-27" },
+        transform: { prepared: 6, validated: 4 },
+        publish: { published: published.length },
+      },
+      "publish",
+      undefined,
+      "backfill",
+      uploaded.length,
+      async (prepareRoot, work) => {
+        assert.equal(prepareRoot, "data/prepare/dallas/mortgage");
+        assert.equal(work, "data/publish-runs/dallas/mortgage");
+        return { days, uploaded, published };
+      },
+    );
+  const target = "2026-01-01T00:00:00Z";
+  const running = {
+    progress_type: "DATE",
+    status: "RUNNING",
+    target_date: target,
+  };
+  const both = [name("2026-11-30", 1), name("2026-11-30", 2)];
+  const done = await beat(both, [...both, name("2026-11-29", 1)]);
+  assert.deepEqual(done.stages?.transform, {
+    ...running,
+    done_date: "2026-11-29T00:00:00Z",
+  });
+  assert.deepEqual(done.stages?.upload, {
+    ...running,
+    done_date: "2026-11-29T00:00:00Z",
+  });
+  assert.deepEqual(done.stages?.publish, {
+    ...running,
+    done_date: "2026-11-30T00:00:00Z",
+  });
+  const none = await beat([], []);
+  assert.deepEqual(none.stages?.publish, running);
+  assert.deepEqual(none.stages?.upload, running);
+});
+
+test("failed records keep a CLI stage running, while a failed stage still blocks", async () => {
+  const beat = (error: string) =>
+    workerBeat({
+      prepare: { cursor: "2026-10-01" },
+      transform: { prepared: 10, validated: 6, error },
+      publish: { published: 6 },
+    });
+  const records = await beat("Transform or validation failed");
+  assert.equal(records.status, "RUNNING");
+  assert.equal(records.stages?.transform?.status, "RUNNING");
+  const stopped = await beat("transform failed");
+  assert.equal(stopped.status, "BLOCKED");
+  assert.equal(stopped.stages?.transform?.status, "BLOCKED");
 });

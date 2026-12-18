@@ -1,12 +1,16 @@
 import { day } from "./schedule.ts";
-import { uploadedRecords } from "./cli-publish.ts";
+import { recordDays, uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
 import { countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import { groupKey } from "./mortgage-publish.ts";
 import type { Config } from "./config.ts";
 import type { PublisherStatus } from "./mortgage-publisher.ts";
-import type { Stage, WorkerStatus } from "./mining-worker.ts";
+import {
+  recordFailures,
+  type Stage,
+  type WorkerStatus,
+} from "./mining-worker.ts";
 
 // Heartbeats run on their own timer, outside Restate, so the API key never
 // enters a journal and a failed heartbeat never affects mining.
@@ -31,9 +35,9 @@ export type Heartbeat = {
   status: Status;
   stages?: {
     prepare?: DateStage | CountStage;
-    transform?: CountStage;
-    upload?: CountStage;
-    publish?: CountStage;
+    transform?: CountStage | DateStage;
+    upload?: CountStage | DateStage;
+    publish?: CountStage | DateStage;
   };
 };
 const DAY = 86400000;
@@ -61,6 +65,28 @@ function countStage(expected: number, done = 0, status?: Status): CountStage {
 }
 
 const midnight = (date: string) => date + "T00:00:00Z";
+
+type Days = Awaited<ReturnType<typeof recordDays>>;
+
+// The oldest day back to which every record has finished a stage: walk back
+// from the newest prepared day and stop before the first day with a record
+// that has not. Never older than prepare's own coverage, `from`.
+function covered(
+  days: Days["days"],
+  from: string,
+  finished: (name: string) => boolean,
+) {
+  const dates = Object.keys(days)
+    .filter((date) => date >= from)
+    .sort()
+    .reverse();
+  const open = dates.find((date) =>
+    days[date].records.some((name) => !finished(name)),
+  );
+  if (!open) return from;
+  // Nothing is finished when the newest day is still open.
+  return open === dates[0] ? undefined : day(open, 1);
+}
 
 // One heartbeat for one county. The `prepare` stage reports how many saved page
 // sets are merged into a PDF for counties that save page images; for every
@@ -194,6 +220,7 @@ export function heartbeats(
   detect = publicIp(send),
   merges = mergeLog("data/merge"),
   uploads = uploadedRecords,
+  coverage = recordDays,
 ) {
   // A county disabled since the last beat gets one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -257,8 +284,10 @@ export function heartbeats(
     );
     if (!beat) return null;
     const expected = c.prepare?.list ? (prepare?.expected ?? 0) : undefined;
+    // Failed records leave the worker running; only a stop blocks a stage.
     const blocked = (w: WorkerStatus | null) =>
-      !!w?.error || (w?.blockedUntil ?? 0) > now;
+      (!!w?.error && w.error !== recordFailures) ||
+      (w?.blockedUntil ?? 0) > now;
     const status = (w: WorkerStatus | null) =>
       blocked(w)
         ? "BLOCKED"
@@ -324,6 +353,42 @@ export function heartbeats(
           ? undefined
           : state,
       );
+    }
+    // A date backfill has no total to count against: report how far back
+    // each later stage has finished, the way prepare does.
+    const start = stages.prepare;
+    if (c.backfill && !c.prepare?.list && start?.progress_type === "DATE") {
+      const { prepareRoot, work } = paths("data", { ...c, county: name });
+      const found = await coverage(prepareRoot, work).catch(() => null);
+      const failed = new Set(
+        Object.values(found?.days ?? {}).flatMap((d) => d.failed),
+      );
+      const validated = new Set(
+        Object.values(found?.days ?? {}).flatMap((d) => d.validated),
+      );
+      const uploaded = new Set(found?.uploaded);
+      const published = new Set(found?.published);
+      const checks = {
+        transform: (n: string) => validated.has(n) || failed.has(n),
+        upload: (n: string) => uploaded.has(n) || failed.has(n),
+        publish: (n: string) => published.has(n) || failed.has(n),
+      };
+      for (const key of ["transform", "upload", "publish"] as const) {
+        const s = stages[key];
+        if (!s) continue;
+        const done =
+          found && start.done_date
+            ? covered(found.days, start.done_date.slice(0, 10), checks[key])
+            : undefined;
+        stages[key] = {
+          status: s.status,
+          progress_type: "DATE",
+          target_date: start.target_date,
+          ...(done && s.status !== "STOPPED"
+            ? { done_date: midnight(done) }
+            : {}),
+        };
+      }
     }
     if ([prepare, transform, publish].some(blocked)) beat.status = "BLOCKED";
     else if (

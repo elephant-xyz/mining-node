@@ -34,6 +34,9 @@ export type WorkerStatus = {
   published?: number;
 };
 export type Stage = "prepare" | "transform" | "publish";
+// Some records in the last transform batch failed; the rest went on. Not a
+// stop: the transformer keeps working and retries them on its next pass.
+export const recordFailures = "Transform or validation failed";
 export type Completion = {
   name: string;
   stage: Stage;
@@ -332,7 +335,7 @@ export function miningWorker(deps: {
                   );
                 return { prepared, validated, more, failed: failed.length };
               });
-              if (batch.failed) s.error = "Transform or validation failed";
+              if (batch.failed) s.error = recordFailures;
               s.prepared = batch.prepared;
               s.validated = batch.validated;
               result.again = batch.more;
