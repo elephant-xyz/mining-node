@@ -223,3 +223,79 @@ test("CLI leases cover the configured timeout and late rate-limit reports", asyn
   await object.release(ctx, { id: id!, status: 429 });
   assert.equal((await object.acquire(ctx, { county: "a" })).wait, 900000);
 });
+
+test("the gap adapts to the site: successes shorten it, rate limits double it, other failures leave it", () => {
+  const start = { ...policy, minGapMs: 1000, dailyCap: 100000 };
+  let now = Date.parse("2026-12-18T00:00:00Z");
+  let state = permit(undefined, start, now, "a").state;
+  assert.equal(state.gap, 1000);
+  report(state, "a", 200, now);
+  assert.equal(state.gap, 980);
+  for (let i = 0; i < 500; i++) {
+    now += 60000;
+    state = permit(state, start, now, "s" + i).state;
+    report(state, "s" + i, 200, now);
+  }
+  assert.equal(state.gap, 250);
+  now += 60000;
+  state = permit(state, start, now, "e").state;
+  report(state, "e", 500, now);
+  assert.equal(state.gap, 250);
+  now += 60000;
+  state = permit(state, start, now, "l").state;
+  report(state, "l", 429, now);
+  assert.equal(state.gap, 500);
+  for (let i = 0; i < 20; i++) {
+    now += 86400000;
+    state = permit(state, start, now, "x" + i).state;
+    report(state, "x" + i, 503, now);
+  }
+  assert.equal(state.gap, 60000);
+  // The learned gap spaces the next permit, not the configured start.
+  now += 86400000;
+  const next = permit(state, start, now, "n");
+  assert.equal(next.gap, 60000);
+  assert.equal(permit(next.state, start, now + 1000, "m").wait, 59000);
+});
+
+test("a site with no configured gap starts at one second", () => {
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/data" },
+      counties: {
+        a: {
+          ...county,
+          site: "x",
+          pacing: { dailyCap: 8, concurrency: 1, clearChallenge: 0 },
+        },
+      },
+    }),
+  );
+  assert.equal(permit(undefined, cfg.counties.a.pacing, 0, "a").gap, 1000);
+});
+
+test("local admission waits the gap the pacer granted", async (t) => {
+  const grants = [
+    { id: "a", gap: 40 },
+    { id: "b", gap: 40 },
+  ];
+  t.mock.method(globalThis, "fetch", async (url: string) =>
+    Response.json(url.endsWith("/acquire") ? grants.shift() : true),
+  );
+  const gate = requestGate(
+    "http://localhost",
+    {
+      county: "a",
+      site: "x",
+      pacing: { ...policy, minGapMs: 5000 },
+    } as County,
+    async () => {},
+    new Map(),
+  );
+  const begun = performance.now();
+  await gate.acquire();
+  await gate.acquire();
+  const spent = performance.now() - begun;
+  assert.ok(spent >= 35 && spent < 2000, "waited " + spent);
+});

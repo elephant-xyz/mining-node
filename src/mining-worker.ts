@@ -1,6 +1,6 @@
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
-import type { County } from "./config.ts";
+import type { Config, County } from "./config.ts";
 import type { Gate } from "./runner.ts";
 import {
   paths,
@@ -82,6 +82,8 @@ function paced(cli: Cli, gate: Gate): Cli {
 
 export function miningWorker(deps: {
   root: string;
+  // With the live configuration a worker keeps going without the fleet.
+  load?: () => Promise<Config>;
   verify: (c: County) => Promise<void>;
   gate: (c: County) => Gate;
   resolve?: ResolveCli;
@@ -275,9 +277,10 @@ export function miningWorker(deps: {
         { ingressPrivate: true },
         async (
           ctx: r.ObjectContext,
-          { c, stage }: { c: County; stage: Stage },
+          { c, stage, since }: { c: County; stage: Stage; since?: number },
         ): Promise<void> => {
           const result: Completion = { name: c.county, stage, again: false };
+          const start = since ?? (await ctx.date.now());
           const prior = await ctx.get<Progress>("status");
           const s: Progress =
             prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
@@ -351,7 +354,33 @@ export function miningWorker(deps: {
             else s.blockedUntil = (await ctx.date.now()) + c.retryMs;
             ctx.set("status", s);
           } finally {
-            deps.done(ctx, result);
+            // Start the next batch here rather than queueing behind the fleet's
+            // reconcile. Hand back after ten minutes so ownership is rechecked,
+            // or as soon as the county is disabled or its settings change.
+            const load = deps.load;
+            const next =
+              result.again &&
+              !!load &&
+              (await ctx.date.now()) - start < 600000 &&
+              (await ctx.run("continue", async () => {
+                const live = (await load().catch(() => null))?.counties[
+                  c.county
+                ];
+                return (
+                  !!live?.enabled &&
+                  JSON.stringify({ ...live, county: c.county }) ===
+                    JSON.stringify(c)
+                );
+              }));
+            if (next)
+              ctx.genericSend({
+                service: "MiningWorker",
+                method: "advance",
+                key: ctx.key,
+                parameter: { c, stage, since: start },
+                inputSerde: r.serde.json,
+              });
+            else deps.done(ctx, result);
           }
         },
       ),

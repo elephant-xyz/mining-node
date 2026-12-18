@@ -8,7 +8,12 @@ import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
-import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
+import {
+  requestGate,
+  sitePacer,
+  providerPacer,
+  type SiteState,
+} from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 import { miningWorker, type Completion } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
@@ -27,6 +32,13 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
+// Restate needs its own combinator for durable calls; test fakes return
+// plain promises.
+function all<T>(calls: Promise<T>[]): Promise<T[]> {
+  return calls.every(r.isRestatePromise)
+    ? r.RestatePromise.all(calls as r.RestatePromise<T>[])
+    : Promise.all(calls);
+}
 export function services(
   initial: Config,
   ingress: string,
@@ -415,6 +427,7 @@ export function services(
   }
   const mining = miningWorker({
     root: "data",
+    load,
     gate,
     verify,
     done: (ctx, result) =>
@@ -520,12 +533,32 @@ export function services(
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         await nudgePublishers(ctx, cfg);
+        // Ask every site and provider pacer at once: one at a time, a pass
+        // took seconds and held up every completion queued behind it.
+        const enabled = Object.values(cfg.counties).filter((c) => c.enabled);
+        const sites = [...new Set(enabled.map((c) => c.site))];
+        const providers = [
+          ...new Set(enabled.flatMap((c) => c.pacing.group?.name ?? [])),
+        ];
+        const answers = await all<unknown>([
+          ...sites.map((s) => ctx.objectClient(pacer, s).status()),
+          ...providers.map((g) => ctx.objectClient(providerPacer, g).status()),
+        ]);
+        const siteState = new Map(
+          sites.map((s, i) => [s, answers[i] as SiteState | null]),
+        );
+        const providerNext = new Map(
+          providers.map((g, i) => [
+            g,
+            answers[sites.length + i] as number | null,
+          ]),
+        );
         for (const [name, c] of Object.entries(cfg.counties)) {
           if (!c.enabled) {
             counties[name] = "disabled";
             continue;
           }
-          const site = await ctx.objectClient(pacer, c.site).status();
+          const site = siteState.get(c.site);
           const challenged =
             site?.challengedAt !== undefined &&
             site.challengedAt >= c.pacing.clearChallenge;
@@ -536,10 +569,7 @@ export function services(
           const group = c.pacing.group;
           const next = Math.max(
             site?.next ?? 0,
-            group
-              ? ((await ctx.objectClient(providerPacer, group.name).status()) ??
-                  0)
-              : 0,
+            group ? (providerNext.get(group.name) ?? 0) : 0,
           );
           const cooldown =
             next - (await ctx.date.now()) > 15000 ? next : undefined;

@@ -218,3 +218,48 @@ test("CLI counties have independent workers and never enter either legacy pipeli
     ["duval-transform", "duval-publish"],
   );
 });
+
+test("a reconcile asks every site pacer at once rather than one site after another", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "fleet-sites-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sha256 = "a".repeat(64);
+  const entry = (site: string) => ({
+    enabled: true,
+    owner: "studio",
+    state: "FL",
+    site,
+    hosts: [site + ".example"],
+    backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+    prepare: { workflowZip: "/tmp/w.zip", sha256 },
+  });
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: { a: entry("one"), b: entry("two"), c: entry("three") },
+    }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = handlersOf(
+    runtime.definitions.find((d) => d.name === "HarvestFleet"),
+  );
+  // Each status answers only once all three have been asked.
+  const asked = Promise.withResolvers<void>();
+  let calls = 0;
+  const ctx = fakeFleet("studio", {
+    "SitePacer/status": async () => {
+      if (++calls === 3) asked.resolve();
+      await asked.promise;
+      return null;
+    },
+  });
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(Error("pacers asked one at a time")), 2000).unref(),
+  );
+  await Promise.race([fleet.reconcile(ctx), timeout]);
+  assert.deepEqual(
+    ctx.sent.map((s) => s.key),
+    ["a-prepare", "b-prepare", "c-prepare"],
+  );
+});
