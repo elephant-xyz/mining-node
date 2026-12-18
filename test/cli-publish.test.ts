@@ -12,6 +12,9 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readConfig } from "../src/config.ts";
+import { builtIn } from "../src/prepare-cli.ts";
+import { paths, publishSnapshot } from "../src/publish-run.ts";
 import {
   cleanupMerged,
   preparedZips,
@@ -38,7 +41,7 @@ async function publishPrepared(o: PublishOptions & { script: string[] }) {
 // A stand-in for elephant-cli that writes real files: transform copies its
 // input, hash lists the ZIPs it was given in the CAR, export-tables derives
 // the group CID from that list.
-function fakeCli(fail: Record<string, string> = {}) {
+function fakeCli(fail: Record<string, string> = {}, group = "permit") {
   const calls: string[][] = [];
   const cli: Cli = async (args) => {
     calls.push(args);
@@ -76,7 +79,7 @@ function fakeCli(fail: Record<string, string> = {}) {
             () => '{"county":"duval","state":"FL","fips":"12031","groups":{}}',
           ),
         );
-        page.groups.permit = {
+        page.groups[group] = {
           cid,
           tables: "bafytables",
           schema: "bafyschema",
@@ -138,6 +141,73 @@ const exists = (path: string) =>
     () => true,
     () => false,
   );
+
+test("separate mining entries publish their groups to one configured county", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "county-groups-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const page: CountyPage = {
+    county: "sacramento",
+    state: "CA",
+    fips: "06067",
+    groups: {},
+  };
+  const a = fakeAtlas(page);
+  const entry = (dataGroup: string, county?: string) => ({
+    owner: "studio",
+    state: "CA",
+    site: "records",
+    hosts: ["records.example"],
+    dataGroup,
+    prepare: { source: "records.example", county },
+    publish: { enabled: true, dryRun: false },
+  });
+  const { counties } = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        "sacramento-tax": entry("Tax"),
+        "parcel-sales": entry("Sales History", "Sacramento"),
+        "sacramento-property-improvement": entry("Property Improvement"),
+      },
+    }),
+  );
+  const path = "counties/CA/sacramento.json";
+  for (const [county, source] of Object.entries(counties)) {
+    const c = { ...source, county };
+    const group = c.dataGroup.toLowerCase().replaceAll(" ", "_");
+    assert.equal(builtIn(c)?.[3].toLowerCase(), "sacramento");
+    const { work } = paths(root, c);
+    assert.equal(work, join(root, "publish-runs", county, group));
+    await mkdir(join(work, "validated"), { recursive: true });
+    await writeFile(join(work, "validated", "run-1.zip"), county);
+    const { cli, calls } = fakeCli({}, group);
+    await publishSnapshot(
+      root,
+      c,
+      async () => ({ cli, version: "test" }),
+      async () => {},
+      {
+        ...a.atlas,
+        page: async (_, lookup) => {
+          assert.equal(lookup, path);
+          return page;
+        },
+      },
+    );
+    const args = calls.find(([command]) => command === "export-tables")!;
+    assert.equal(args[args.indexOf("--county") + 1], "sacramento");
+    assert.equal(args[args.indexOf("--fips") + 1], "06067");
+    assert.equal(
+      args[args.indexOf("--atlas-page") + 1],
+      join(work, "out", "atlas", path),
+    );
+    const proposal = a.proposals.at(-1)!;
+    assert.equal(proposal.path, path);
+    assert.equal(proposal.branch, `mining-node/${group}-ca-sacramento`);
+    assert.ok(JSON.parse(proposal.content).groups[group]);
+  }
+});
 
 test("every prepared ZIP is transformed, validated, hashed into one CAR, uploaded and proposed", async () => {
   const s = await setup();

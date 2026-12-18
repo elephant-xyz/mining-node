@@ -11,6 +11,7 @@ import {
 } from "./cli-prepare.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import { readConfig, type County } from "./config.ts";
+import { resolveCounty } from "./fips.ts";
 import { stage } from "./updates.ts";
 import { elephantCli, groupKey, lock, type Cli } from "./mortgage-publish.ts";
 import { verifiedPackage } from "./runner.ts";
@@ -19,12 +20,15 @@ import { verifiedPackage } from "./runner.ts";
 // "san-diego-ca" here and "San_Diego" there; the CLI matches in any case.
 export function builtIn(c: County) {
   if (!c.prepare?.source) return null;
-  const county =
-    c.prepare.county ??
-    c.county
-      .replace(new RegExp("-" + c.state + "$", "i"), "")
-      .replaceAll("-", " ");
-  return ["--state", c.state, "--county", county, "--source", c.prepare.source];
+  const { scriptCounty } = resolveCounty(c.county, c);
+  return [
+    "--state",
+    c.state,
+    "--county",
+    scriptCounty,
+    "--source",
+    c.prepare.source,
+  ];
 }
 
 export async function resolveCli(root: string) {

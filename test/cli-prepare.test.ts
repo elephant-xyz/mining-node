@@ -528,6 +528,12 @@ test("a source names the script elephant-cli has built in, with no ZIP on disk",
     builtIn(county("dekalb-permits", "GA", { prepare: named }))?.[3],
     "De Kalb",
   );
+  const sales = county("parcel-sales", "CA", {
+    dataGroup: "Sales History",
+    fips: "06067",
+    prepare: { source: "a.example" },
+  });
+  assert.equal(builtIn(sales)?.[3], "sacramento");
   const zips = { workflowZip: "/tmp/p.zip", sha256: "b".repeat(64) };
   assert.equal(builtIn(county("duval", "FL", { prepare: zips })), null);
 
