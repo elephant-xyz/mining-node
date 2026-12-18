@@ -10,6 +10,7 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
+import { miningWorker, type Completion } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 
 type Progress = {
@@ -386,7 +387,7 @@ export function services(
   async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
     const now = await ctx.date.now();
     for (const [name, c] of Object.entries(cfg.counties)) {
-      if (!c.publish?.enabled || c.owner !== cfg.nodeId) continue;
+      if (c.prepare || !c.publish?.enabled || c.owner !== cfg.nodeId) continue;
       const busy = await ctx.get<number>("publishing:" + name);
       // A run can take hours; a lost completion frees the county after a day.
       if (busy && now - busy < 86400000) continue;
@@ -412,9 +413,30 @@ export function services(
       });
     }
   }
+  const mining = miningWorker({
+    root: "data",
+    gate,
+    verify,
+    done: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
+  });
   const fleet = r.object({
     name: "HarvestFleet",
     handlers: {
+      miningDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { name, stage, again, fetched }: Completion,
+        ): Promise<void> => {
+          const key = name + "-" + stage;
+          ctx.clear("busy:cli:" + key);
+          if (again) ctx.clear("after:" + key);
+          if (fetched) ctx.clear("after:" + name + "-transform");
+          if (again || fetched)
+            ctx.objectSendClient(fleet, ctx.key).reconcile();
+        },
+      ),
       publishDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -467,9 +489,17 @@ export function services(
               async () => (await rejected(cfg.platform!.directory)) !== version,
             );
             if (allowed) {
-              const busy = (await ctx.stateKeys()).some((key) =>
-                key.startsWith("busy:"),
-              );
+              const now = await ctx.date.now();
+              let busy = false;
+              for (const key of await ctx.stateKeys()) {
+                if (!key.startsWith("busy:")) continue;
+                if (
+                  key.startsWith("busy:cli:") &&
+                  ((await ctx.get<number>(key)) ?? 0) <= now
+                )
+                  ctx.clear(key);
+                else busy = true;
+              }
               ctx.set("status", {
                 draining: true,
                 version,
@@ -488,10 +518,10 @@ export function services(
             continue;
           }
           const site = await ctx.objectClient(pacer, c.site).status();
-          if (
+          const challenged =
             site?.challengedAt !== undefined &&
-            site.challengedAt >= c.pacing.clearChallenge
-          ) {
+            site.challengedAt >= c.pacing.clearChallenge;
+          if (challenged && !c.prepare) {
             counties[name] = "challenge";
             continue;
           }
@@ -514,7 +544,7 @@ export function services(
               const assigned = await archive.get(ownerKey(name));
               if (!assigned) await archive.put(ownerKey(name), owner(c));
               else if (!assigned.equals(owner(c))) return null;
-              return cfg.updates
+              return !c.prepare && cfg.updates
                 ? ((await resolvePackage(cfg.updates, name)) ?? {})
                 : {};
             } catch {
@@ -528,7 +558,29 @@ export function services(
             : pin === null
               ? "owner mismatch"
               : "assignment or package error";
-          if (pin) {
+          if (pin && c.prepare) {
+            if (challenged) counties[name] = "challenge";
+            const now = await ctx.date.now();
+            for (const stage of ["prepare", "transform", "publish"] as const) {
+              if (
+                (stage === "prepare" && (challenged || cooldown)) ||
+                (stage === "transform" && !c.prepare.transform) ||
+                (stage === "publish" && !c.publish?.enabled)
+              )
+                continue;
+              const key = name + "-" + stage;
+              if (
+                ((await ctx.get<number>("busy:cli:" + key)) ?? 0) > now ||
+                ((await ctx.get<number>("after:" + key)) ?? 0) > now
+              )
+                continue;
+              ctx.set("busy:cli:" + key, now + 86400000);
+              ctx.set("after:" + key, now + 60000);
+              ctx
+                .objectSendClient(mining, key)
+                .advance({ c: { ...c, county: name }, stage });
+            }
+          } else if (pin) {
             ctx.set("busy:" + name, true);
             ctx
               .objectSendClient(county, name)
@@ -558,6 +610,7 @@ export function services(
       pacer,
       providerPacer,
       publisher,
+      mining,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };

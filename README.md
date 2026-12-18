@@ -65,7 +65,7 @@ counties:
 - Browser redirects are blocked by default. Maricopa can use `browserPdfRedirect: { from: "/recdocdata/unofficialpdfdocs.aspx", directory: "/UnOfficialDocs/pdf/" }` to allow one same-origin 302 to a PDF in that directory. Each request requires its own permit. Navigation, further redirects and other paths stay blocked.
 - For S3, replace storage with `{provider: s3, bucket: elephant-mortgage-documents-904370092316, region: us-east-2}` after verifying the AWS account, permissions and credential renewal. Credentials come from the AWS SDK provider chain. Use a distinct Restate data directory for a different archive. Identity and storage changes need a restart.
 - Stop and drain the old miner and disable its scheduled restart before enabling a county. Every node must have a unique identity and share the same authoritative archive. A conditional write creates `progress/owners/<county>.json` on first assignment. For transfer, pause and drain the old owner, then replace that file conditionally with the new compact JSON object containing `nodeId` and a higher `generation`. Verify the new file before enabling the new owner. Keep the same Restate state for the site. If it cannot be transferred, leave the site paused until its limits and holds have been reconciled. Independent local filesystems and legacy miners cannot coordinate through this mechanism.
-- The fleet checks configuration every five seconds and between work batches. Set `enabled: false` to stop admissions. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers at least 15 minutes of cooldown. Exhausting the daily quota pauses the site until UTC midnight. A refused permit holds the current date for retry.
+- The fleet checks configuration every five seconds and between work batches. Set `enabled: false` to stop admissions. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. CLI preparation extends this to at least the workflow timeout plus two minutes. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers at least 15 minutes of cooldown. Exhausting the daily quota pauses the site until UTC midnight. A refused permit holds the current date for retry.
 - Recent work runs by local time and covers days missed during outages. Historical dates are inclusive, newest first. Supply `backfill.importIndex: indexes/duval/job-name/` for a saved JSONL job instead of a portal backfill. Keep the date range and use a new `pass` for a deliberate rerun. A pass has its own cursor. Existing queued work survives changes. Configure the approved document codes. Indexes without codes must already be scoped to the approved types.
 
 - To reuse a completed historical job while still searching uncovered days, set `backfill.cachedIndex` to a county prefix such as `indexes/duval/full-20261126/`. Use a trusted set of non-overlapping `YYYYMMDD-YYYYMMDD.jsonl` snapshots. Only the remaining dates in the pass are imported. A saved snapshot cannot discover later additions. Recent searches still run on schedule. Use either `cachedIndex` or `importIndex` per pass.
@@ -223,7 +223,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. The `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -261,3 +261,83 @@ The fleet schedules ready work immediately through the same ownership, configura
 ## Verification
 
 Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict TypeScript on the node, tests and deployment scripts. Apply formatting with `npm run format`. Set `RESTATE_SERVER` to the absolute server binary, `CHROME_PATH` to a Chrome executable, and `CAMOUCAT_PYTHON` to a Python interpreter with `camoucat==0.5.12` installed to include all local integration suites. The tests use temporary storage, synthetic responses, local HTTP and WebSocket servers and mocked AWS and GitHub calls. No live county or production storage is required.
+
+## Continuous mining with elephant-cli
+
+Add a `prepare` block to select the CLI workflow for a county. Counties without it keep their existing archive and mortgage publisher. Use the same node ownership, site, host and date settings as above. The CLI workflow does not require a separate top-level handler package, digest or document types.
+
+```yaml
+counties:
+  duval:
+    enabled: true
+    owner: studio
+    state: FL
+    site: duval-permits
+    hosts: [permits.example.org]
+    dataGroup: Permit
+    backfill: { startFrom: "2026-12-01", through: "2026-01-01" }
+    recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 1 }
+    prepare:
+      source: permits.example.org # a script built into elephant-cli
+      params: {}
+      batchSize: 10
+    publish:
+      enabled: true
+      dryRun: true
+      atlasRepo: elephant-xyz/atlas
+```
+
+`prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). The county comes from its config name without the state (`san-diego-ca` is `San_Diego`); set `prepare.county` when the two differ. To find new records, the node asks the script's `list` for one date at a time. This needs an elephant-cli release with `--source`.
+
+Some data is about known properties, such as County, Tax and Sales History. Give those a `list` instead of `recent` and `backfill`. The node then never runs `prepare list`: it fetches every row of the CSV file, and passes each one to the script as it is, with the header's names. It fetches each row once. When you add rows to the file, it fetches only the new ones.
+
+```yaml
+prepare:
+  source: parcels.example.org
+  list: /absolute/path/to/orange.csv # parcel_id, and any other column the script reads
+```
+
+To use your own scripts, replace `source` with ZIPs that each hold one `handler.js`:
+
+```yaml
+prepare:
+  workflowZip: /absolute/path/to/permits-workflow.zip
+  sha256: "<SHA-256 of the workflow ZIP>"
+  transform:
+    packagePath: /absolute/path/to/permits-transform.zip
+    sha256: "<SHA-256 of the transform ZIP>"
+```
+
+To test an unreleased elephant-cli, start the node with `ELEPHANT_CLI_BIN` set to the binary. Set `ELEPHANT_CLI_CONFIGURATIONS` to a cli-configurations checkout to test scripts that are not merged. Set neither in production: the node then runs that binary as it is, without checking its release.
+
+Run the node normally. Restate schedules three independent workers per county. Each worker holds only its own lock. During continuous work the node checks for the latest stable elephant-cli release every 15 minutes and verifies it before use. If a refresh fails, the running process keeps its last verified release.
+
+1. **Prepare** reads the CSV or lists one date at a time and fetches up to `prepare.batchSize` rows per batch (default 10, range 1–100). For date inputs, configure `recent`, `backfill` or both. Recent work takes priority over backfill. The first recent run covers the last `lookbackDays` completed local days. Later runs pick up newly completed days, including any missed during downtime. The node checkpoints each row and exposes a ZIP only after the fetch succeeds. It retries incomplete listings and failed rows while continuing other dates. Repeated failures double the delay from `retryMs` up to one day. A rate limit pauses portal work and respects the site's cooldown. Scheduled list and fetch calls each consume one site permit. A dedicated Chrome profile must already be running for browser workflows.
+2. **Transform** starts as soon as batches become available, alongside the next preparation batch. It transforms and validates each prepared ZIP. Only successful outputs enter the validated directory. Failed inputs stay available for retry. With your own ZIPs, leave out `prepare.transform` and disable publishing to collect inputs only.
+3. **Publish** takes a snapshot at the top of each UTC hour by default. The fleet checks the schedule about once a minute. Override it with `publish.schedule` if needed. A snapshot includes previously merged records and all newly validated records for that county and group. Later validations wait for the next snapshot. The publisher hashes the group into one CAR, validates it and exports tables. Empty batches cause no upload. If the open PR already covers the snapshot, the worker skips the build. An unchanged CID skips both uploads and the PR update.
+
+Publishing is off by default. With `publish.enabled: true`, dry runs build and check the snapshot locally. Set `dryRun: false` and provide the upload credentials and `ATLAS_GITHUB_TOKEN` described above to upload the CAR and tables and open or update one Atlas PR per county and group. Review the existing Atlas group before using `allowReplace`. An unrelated group is protected by default.
+
+### Progress and recovery
+
+Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/status` and `/MiningWorker/duval-publish/status` through Restate. The heartbeat reports progress for each enabled stage.
+
+- With `prepare.list`, all stages use the number of **distinct CSV rows** as their total. Prepare counts successful fetches. Extending a finished 200-row list with 100 new rows starts at 200/300. Removing rows from the list keeps their validated records in the county archive.
+- With dates, Prepare reports a `DATE` targeting `backfill.through` with the backfill cursor as progress. A recent-only schedule reports the closed days in its current window. Transform uses the prepared record count as its total. Upload and Publish use the validated record count.
+- Transform advances after validation. Upload advances once both the county CAR and tables upload successfully. Publish advances when the node opens or updates the Atlas PR, or confirms the records are already covered. A dry run reports Upload and Publish as `STOPPED`.
+
+A list starts `RUNNING` while the node reads the CSV. The county reports `BLOCKED` during a hold or worker failure. A finite run reports `COMPLETED` once every enabled stage finishes. A recurring schedule stays active between runs.
+
+Keep both directories on persistent local storage and transfer them with the county. There is no S3 copy of CLI outputs.
+
+- `data/prepare/<county>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
+- `data/publish-runs/<county>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
+
+### Manual runs
+
+From the node's working directory, use the same configuration for a bounded preparation run or a one-off build. Repeating a date range resumes its unfinished manual run. Once complete, repeating it starts a new run. Manual preparation uses the configured gap between fetches and bypasses the shared site pacer. Avoid using it while scheduled workers use that site. The manual publisher processes any outstanding transforms before building a snapshot. A live run requires both the county and publishing to be enabled.
+
+```bash
+npm run prepare-run -- duval --from 2026-12-01 --to 2026-12-01 --limit 5
+npm run publish-run -- duval --dry-run
+```

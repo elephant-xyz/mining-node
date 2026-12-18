@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { publishCounty } from "../src/publish-run.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readConfig } from "../src/config.ts";
@@ -165,4 +169,96 @@ test("a county carries its data group as input, Mortgage for older configs", () 
   );
   for (const bad of ["permit", "Per mit", "", "Permit/x"])
     assert.throws(() => load(undefined, { dataGroup: bad }), /dataGroup/);
+});
+
+test("a CLI county needs no legacy handler and publishes hourly by default", () => {
+  const transform = {
+    packagePath: "/tmp/transform.zip",
+    sha256: "b".repeat(64),
+  };
+  const input = {
+    enabled: true,
+    packagePath: undefined,
+    sha256: undefined,
+    docTypes: undefined,
+    prepare: {
+      workflowZip: "/tmp/workflow.zip",
+      sha256: county.sha256,
+      batchSize: 5,
+      transform,
+    },
+  };
+  const c = load({ enabled: true }, input).counties.duval;
+  assert.equal(c.prepare?.batchSize, 5);
+  assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
+  assert.equal(c.publish?.dryRun, true);
+  assert.throws(() => load(undefined, { ...input, prepare: undefined }));
+  assert.throws(
+    () =>
+      load(
+        { enabled: true },
+        { ...input, prepare: { ...input.prepare, transform: undefined } },
+      ),
+    /transform/,
+  );
+});
+
+test("a manual live publish refuses disabled publishing before looking up the CLI", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => {
+    throw Error("unexpected network");
+  });
+  const root = await mkdtemp(join(tmpdir(), "disabled-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "config.yaml");
+  const prepare = {
+    workflowZip: county.packagePath,
+    sha256: county.sha256,
+    transform: { packagePath: county.packagePath, sha256: county.sha256 },
+  };
+  await writeFile(
+    file,
+    JSON.stringify(load({ dryRun: false }, { prepare, enabled: true })),
+  );
+  await assert.rejects(publishCounty(file, "duval"), /publishing is disabled/);
+});
+
+test("prepare takes a built-in source or the county's own ZIPs, never both or neither", () => {
+  const source = "permits.example.gov";
+  const bare = {
+    packagePath: undefined,
+    sha256: undefined,
+    docTypes: undefined,
+  };
+  const prepare = (p: object) =>
+    load({ enabled: true }, { ...bare, prepare: p });
+  const c = prepare({ source }).counties.duval;
+  assert.equal(c.prepare?.source, source);
+  assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
+  const zip = { workflowZip: "/tmp/w.zip", sha256: "a".repeat(64) };
+  assert.throws(() => prepare({ source, ...zip }), /not both/);
+  assert.throws(() => prepare({}), /needs a source, or workflowZip/);
+  assert.throws(() => prepare({ workflowZip: "/tmp/w.zip" }), /needs a source/);
+  assert.equal(
+    load(undefined, { dataGroup: "Sales History" }).counties.duval.dataGroup,
+    "Sales History",
+  );
+});
+
+test("a county mines a list or dates, not both", () => {
+  const prepare = { source: "parcels.example.gov", list: "/tmp/list.csv" };
+  const bare = { packagePath: undefined, sha256: undefined };
+  const listed = (extra: object) =>
+    load({ enabled: true }, { ...bare, enabled: true, prepare, ...extra });
+  const c = listed({ backfill: undefined }).counties.duval;
+  assert.equal(c.prepare?.list, "/tmp/list.csv");
+  assert.throws(() => listed({}), /a list or dates, not both/);
+  assert.throws(
+    () =>
+      load(undefined, {
+        enabled: true,
+        backfill: undefined,
+        recent: undefined,
+      }),
+    /missing schedule/,
+  );
 });

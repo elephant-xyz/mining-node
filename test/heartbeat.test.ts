@@ -1,8 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { heartbeatFor, heartbeats, publicIp } from "../src/heartbeat.ts";
+import {
+  heartbeatFor,
+  heartbeats,
+  publicIp,
+  type Heartbeat,
+} from "../src/heartbeat.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { mergeLog } from "../src/merge-log.ts";
+import type { WorkerStatus } from "../src/mining-worker.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -294,6 +300,14 @@ test("heartbeats use the detected address when none is configured", async () => 
 test("countyFips looks a county up by state and config name", async () => {
   const { countyFips } = await import("../src/fips.ts");
   assert.equal(countyFips("hillsborough", { state: "FL" }), "12057");
+  for (const [name, state, fips] of [
+    ["lake-fl", "FL", "12069"],
+    ["pima-az", "AZ", "04019"],
+    ["pinal-az", "AZ", "04021"],
+    ["san-diego-ca", "CA", "06073"],
+    ["san-bernardino-ca", "CA", "06071"],
+  ])
+    assert.equal(countyFips(name, { state }), fips, name);
   assert.equal(countyFips("hillsborough", { state: "NH" }), "33011");
   assert.equal(countyFips("miami-dade", { state: "FL" }), "12086");
   assert.equal(countyFips("St Johns County", { state: "FL" }), "12109");
@@ -439,4 +453,339 @@ test("the heartbeat reports the county's own data group, not a fixed one", () =>
       ?.data_group,
     "permit",
   );
+});
+
+async function workerBeat(
+  workers: Record<string, WorkerStatus>,
+  mode: "publish" | "prepare" | "dry" = "publish",
+  site?: string,
+  input: "list" | "backfill" | "recent" = "backfill",
+  uploaded = 0,
+) {
+  const prepareOnly = mode === "prepare";
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      heartbeat: {
+        url: "https://hb.example.org/send",
+        ipAddress: "203.0.113.7",
+      },
+      counties: {
+        dallas: {
+          ...county,
+          backfill: input === "backfill" ? county.backfill : undefined,
+          recent:
+            input === "recent"
+              ? { lookbackDays: 2, runAt: "04:00", timeZone: "UTC" }
+              : undefined,
+          prepare: {
+            list: input === "list" ? "/tmp/parcels.csv" : undefined,
+            workflowZip: "/tmp/workflow.zip",
+            sha256: "a".repeat(64),
+            transform: prepareOnly
+              ? undefined
+              : { packagePath: "/tmp/permit.zip", sha256: "b".repeat(64) },
+          },
+          publish: prepareOnly
+            ? undefined
+            : { enabled: true, dryRun: mode === "dry" },
+        },
+      },
+    }),
+  );
+  let body: Heartbeat | undefined;
+  const paths: string[] = [];
+  const send = (async (url: string, init: RequestInit) => {
+    if (url.startsWith("http://ingress")) paths.push(new URL(url).pathname);
+    if (url.includes("/HarvestFleet/"))
+      return Response.json({ counties: { dallas: site } });
+    const stage = url.match(/\/MiningWorker\/dallas-(\w+)\/status$/)?.[1];
+    if (stage) return Response.json(workers[stage] ?? null);
+    if (url === cfg.heartbeat!.url) body = JSON.parse(String(init.body)).input;
+    return Response.json({});
+  }) as typeof fetch;
+  await heartbeats(
+    "http://ingress",
+    async () => cfg,
+    "key",
+    send,
+    undefined,
+    undefined,
+    async (work) => {
+      assert.equal(work, "data/publish-runs/dallas/mortgage");
+      return uploaded;
+    },
+  )();
+  if (prepareOnly)
+    assert.deepEqual(paths, [
+      "/HarvestFleet/studio/status",
+      "/MiningWorker/dallas-prepare/status",
+    ]);
+  assert.ok(body);
+  return body;
+}
+
+test("CLI county reports the preparation cursor, validated inputs and hourly publication independently", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2026-06-30" },
+    transform: { prepared: 13, validated: 10 },
+    publish: { published: 6 },
+  });
+  const running = { progress_type: "COUNT", status: "RUNNING" };
+  assert.deepEqual(beat.stages, {
+    prepare: {
+      progress_type: "DATE",
+      status: "RUNNING",
+      target_date: "2026-01-01T00:00:00Z",
+      done_date: "2026-06-30T00:00:00Z",
+    },
+    transform: { ...running, expected_count: 13, done_count: 10 },
+    upload: { ...running, expected_count: 10, done_count: 6 },
+    publish: { ...running, expected_count: 10, done_count: 6 },
+  });
+});
+
+test("CLI backfill completes only once both queues have drained", async () => {
+  const done = (validated: number, published: number) =>
+    workerBeat({
+      prepare: { cursor: "2025-12-31" },
+      transform: { prepared: 6, validated },
+      publish: { published },
+    });
+  assert.equal((await done(4, 4)).status, "RUNNING");
+  assert.equal((await done(6, 4)).status, "RUNNING");
+  assert.equal((await done(6, 6)).status, "COMPLETED");
+});
+
+test("CLI worker errors block the county and only the affected stages", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2026-10-01" },
+    transform: { prepared: 6, validated: 5, error: "transform failed" },
+    publish: { published: 5 },
+  });
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "RUNNING");
+  assert.equal(beat.stages?.transform?.status, "BLOCKED");
+  assert.equal(beat.stages?.publish?.status, "COMPLETED");
+});
+
+test("a dry CLI run drains validation without waiting for uploads or an Atlas PR", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { cursor: "2025-12-31" },
+      transform: { prepared: 5, validated: 5 },
+    },
+    "dry",
+  );
+  assert.equal(beat.status, "COMPLETED");
+  assert.equal(beat.stages?.upload?.status, "STOPPED");
+  assert.equal(beat.stages?.publish?.status, "STOPPED");
+});
+
+test("CLI heartbeat doesn't mark a finished backfill complete while the transformer is catching up", async () => {
+  const beat = await workerBeat({
+    prepare: { cursor: "2025-12-31", prepared: 7 },
+    transform: { prepared: 5, validated: 5 },
+    publish: { published: 5 },
+  });
+  assert.equal(beat.status, "RUNNING");
+  assert.equal(beat.stages?.transform?.expected_count, 7);
+});
+
+test("a busy or unreported CLI transformer has not yet confirmed its queue is empty", async () => {
+  for (const transform of [null, { running: true }]) {
+    const beat = await workerBeat({
+      prepare: { cursor: "2025-12-31" },
+      ...(transform && { transform }),
+      publish: { published: 0 },
+    });
+    assert.equal(beat.status, "RUNNING");
+    assert.equal(beat.stages?.transform?.status, "RUNNING");
+  }
+});
+
+test("a prepare-only CLI county reports cooldown without calling unconfigured services", async () => {
+  const beat = await workerBeat(
+    { prepare: { blockedUntil: Date.now() + 60000 } },
+    "prepare",
+  );
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "BLOCKED");
+  assert.equal(beat.stages?.transform, undefined);
+  assert.equal(beat.stages?.publish, undefined);
+});
+
+test("a site hold blocks CLI preparation while the local workers can finish", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { cursor: "2026-06-30" },
+      transform: { prepared: 1, validated: 1 },
+      publish: { published: 1 },
+    },
+    "publish",
+    "challenge",
+  );
+  assert.equal(beat.status, "BLOCKED");
+  assert.equal(beat.stages?.prepare?.status, "BLOCKED");
+  assert.equal(beat.stages?.publish?.status, "COMPLETED");
+});
+
+test("list heartbeats use the full input for every enabled stage, even before the first batch lands", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { expected: 200, prepared: 0, running: true },
+      transform: { prepared: 0, validated: 0 },
+      publish: { published: 0 },
+    },
+    "publish",
+    undefined,
+    "list",
+  );
+  const waiting = {
+    progress_type: "COUNT",
+    status: "RUNNING",
+    expected_count: 200,
+    done_count: 0,
+  };
+  assert.deepEqual(beat.stages, {
+    prepare: waiting,
+    transform: waiting,
+    upload: waiting,
+    publish: waiting,
+  });
+  assert.equal(beat.status, "RUNNING");
+});
+
+test("an initializing list never reports completion at zero, even between worker calls", async () => {
+  for (const archived of [0, 50]) {
+    const beat = await workerBeat(
+      {
+        prepare: { prepared: archived },
+        transform: { validated: archived },
+        publish: { published: archived },
+      },
+      "publish",
+      undefined,
+      "list",
+    );
+    assert.equal(beat.status, "RUNNING");
+    for (const [name, stage] of Object.entries(beat.stages!))
+      assert.equal(stage.status, "RUNNING", name);
+  }
+});
+
+test("an edited list excludes previously mined rows removed from this input", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { expected: 100, prepared: 70, outsideList: 100 },
+      transform: { prepared: 170, validated: 160 },
+      publish: { published: 130 },
+    },
+    "publish",
+    undefined,
+    "list",
+  );
+  const stage = (done_count: number) => ({
+    progress_type: "COUNT",
+    expected_count: 100,
+    done_count,
+    status: "RUNNING",
+  });
+  assert.deepEqual(beat.stages, {
+    prepare: stage(70),
+    transform: stage(60),
+    upload: stage(30),
+    publish: stage(30),
+  });
+});
+
+test("uploaded records stay visible while Atlas is pending or refuses a proposal", async () => {
+  for (const publish of [{ running: true }, { error: "proposal failed" }, {}]) {
+    const beat = await workerBeat(
+      {
+        prepare: { expected: 200, prepared: 200 },
+        transform: { prepared: 200, validated: 200 },
+        publish: {
+          published: publish.running || publish.error ? 100 : 200,
+          ...publish,
+        },
+      },
+      "publish",
+      undefined,
+      "list",
+      200,
+    );
+    const status = publish.running
+      ? "RUNNING"
+      : publish.error
+        ? "BLOCKED"
+        : "COMPLETED";
+    assert.equal(beat.status, status);
+    assert.equal(beat.stages?.publish?.status, status);
+    assert.equal(
+      beat.stages?.publish?.done_count,
+      status === "COMPLETED" ? 200 : 100,
+    );
+    assert.equal(beat.stages?.upload?.status, "COMPLETED");
+    assert.equal(beat.stages?.upload?.done_count, 200);
+  }
+});
+
+test("recent-only preparation reports closed local days, with record counts downstream", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: Date.parse("2026-12-16T04:15:00Z"),
+  });
+  const latest = (prepare: WorkerStatus) =>
+    workerBeat(
+      {
+        prepare,
+        transform: { prepared: 8, validated: 6 },
+        publish: { published: 4 },
+      },
+      "publish",
+      undefined,
+      "recent",
+    );
+  const first = {
+    progress_type: "DATE",
+    status: "RUNNING",
+    target_date: "2026-12-14T00:00:00Z",
+  };
+  assert.deepEqual((await latest({})).stages?.prepare, first);
+  const active = await latest({
+    recent: { from: "2026-12-14", to: "2026-12-14", through: "2026-12-16" },
+  });
+  assert.deepEqual(active.stages?.prepare, {
+    ...first,
+    done_date: "2026-12-15T00:00:00Z",
+  });
+  for (const stage of ["transform", "upload", "publish"] as const)
+    assert.equal(active.stages?.[stage]?.progress_type, "COUNT");
+  const idle = await latest({ lastRecent: "2026-12-16" });
+  assert.deepEqual(idle.stages?.prepare, {
+    progress_type: "DATE",
+    status: "COMPLETED",
+    target_date: "2026-12-15T00:00:00Z",
+    done_date: "2026-12-15T00:00:00Z",
+  });
+  assert.equal(idle.status, "RUNNING");
+});
+
+test("a previous daily lookback cannot keep a finished CSV running", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: {
+        recent: { from: "2026-12-14", to: "2026-12-15", through: "2026-12-16" },
+        prepared: 2,
+        expected: 2,
+      },
+    },
+    "prepare",
+    undefined,
+    "list",
+  );
+  assert.equal(beat.stages?.prepare?.status, "COMPLETED");
+  assert.equal(beat.status, "COMPLETED");
 });

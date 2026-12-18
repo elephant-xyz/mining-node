@@ -1,0 +1,357 @@
+import * as r from "@restatedev/restate-sdk";
+import { join } from "node:path";
+import type { County } from "./config.ts";
+import type { Gate } from "./runner.ts";
+import {
+  paths,
+  publishSnapshot,
+  transformBatch,
+  type ResolveCli,
+} from "./publish-run.ts";
+import {
+  Blocked,
+  lock,
+  type AtlasClient,
+  type Cli,
+} from "./mortgage-publish.ts";
+import { due, type DueState } from "./publish-schedule.ts";
+import { dateRecords } from "./cli-publish.ts";
+import { listRows, readList } from "./cli-prepare.ts";
+import { prepareBatch, resolveCli } from "./prepare-cli.ts";
+import { day, schedule, type Window } from "./schedule.ts";
+
+export type WorkerStatus = {
+  cursor?: string;
+  recent?: Window & { through: string };
+  lastRecent?: string;
+  blockedUntil?: number;
+  error?: string;
+  running?: boolean;
+  expected?: number;
+  outsideList?: number;
+  prepared?: number;
+  validated?: number;
+  published?: number;
+};
+export type Stage = "prepare" | "transform" | "publish";
+export type Completion = {
+  name: string;
+  stage: Stage;
+  again?: boolean;
+  fetched?: boolean;
+};
+type Progress = WorkerStatus &
+  DueState & {
+    group?: string;
+    pass?: string;
+    retries?: { date: string; run: string; due: number; attempt: number }[];
+    retried?: boolean;
+    list?: string; // content ID of the current list
+    listDone?: boolean;
+  };
+
+// One permit per CLI portal operation, shared with other counties on this site.
+function paced(cli: Cli, gate: Gate): Cli {
+  return async (args, timeout) => {
+    const id = await gate.acquire().catch(() => null);
+    if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
+    let status = 500;
+    let retryAfter: string | undefined;
+    try {
+      const response = await cli(args, timeout);
+      const report = response.report as {
+        error_kind?: string;
+        retry_after?: string;
+        retry_after_seconds?: number;
+      };
+      if (response.ok) status = 200;
+      else if (report?.error_kind === "rate_limited") {
+        status = 429;
+        retryAfter =
+          report.retry_after ?? report.retry_after_seconds?.toString();
+      }
+      return response;
+    } finally {
+      await gate.release(id, status, retryAfter);
+    }
+  };
+}
+
+export function miningWorker(deps: {
+  root: string;
+  verify: (c: County) => Promise<void>;
+  gate: (c: County) => Gate;
+  resolve?: ResolveCli;
+  atlas?: AtlasClient;
+  done: (ctx: r.ObjectContext, result: Completion) => void;
+}) {
+  // Share one verified release across counties and batches without a GitHub
+  // request per batch. A running batch keeps its own immutable executable.
+  let release: ReturnType<typeof resolveCli> | undefined;
+  let refreshAt = 0;
+  function resolve() {
+    if (!release || Date.now() >= refreshAt) {
+      refreshAt = Date.now() + 900000;
+      const previous = release;
+      release = (deps.resolve?.() ?? resolveCli(deps.root)).catch((e) => {
+        if (previous) {
+          console.warn("CLI refresh failed, keeping the last verified release");
+          return previous;
+        }
+        release = undefined;
+        throw e;
+      });
+    }
+    return release;
+  }
+  async function prepare(
+    ctx: r.ObjectContext,
+    c: County,
+    s: Progress,
+    now: number,
+    result: Completion,
+    step: <T>(fn: () => Promise<T>) => Promise<T>,
+  ) {
+    const path = c.prepare!.list;
+    const dateRetries = () =>
+      s.retries?.filter((r) => !r.run.startsWith("list-")) ?? [];
+    const { prepareRoot, work } = paths(deps.root, c);
+    let input: Awaited<ReturnType<typeof readList>> | undefined;
+    if (path) {
+      // Resume from delivered rows even if the last batch died before
+      // reporting its count. Only counts and the content ID enter Restate.
+      const progress = await step(async () => {
+        input = await readList(path);
+        if (input.id === s.list && s.listDone) return;
+        const { rows, fetched } = await listRows(
+          input.rows,
+          join(prepareRoot, ".completed"),
+        );
+        let prepared = 0;
+        for (const row of rows) if (fetched.has(row)) prepared++;
+        return {
+          list: input.id,
+          expected: rows.size,
+          prepared,
+          outsideList:
+            input.id === s.list && s.outsideList !== undefined
+              ? s.outsideList
+              : fetched.size -
+                prepared +
+                (await dateRecords(prepareRoot, work)),
+        };
+      });
+      if (!progress) return void ctx.set("status", s);
+      Object.assign(s, progress, { listDone: false });
+    } else if (s.list || s.retries?.[0]?.run.startsWith("list-")) {
+      // A list ID cannot be retried as a date. Keep the date cursors so
+      // returning to a backfill resumes it at its previous position.
+      delete s.list;
+      delete s.listDone;
+      delete s.expected;
+      delete s.outsideList;
+      s.retries = dateRetries();
+      if (s.retries.length) s.error = "Waiting to retry failed preparation";
+      else delete s.error;
+      ctx.set("status", s);
+    }
+    const list = s.list;
+    if (c.backfill && s.pass !== c.backfill.pass) {
+      s.cursor = c.backfill.startFrom;
+      s.pass = c.backfill.pass;
+    }
+    if (c.recent && !s.recent) {
+      const window = schedule(c.recent, now, s.lastRecent);
+      // The run date is the first open day. Only list completed local days.
+      if (window)
+        s.recent = {
+          from: s.lastRecent ?? day(window.from, -1),
+          to: day(window.to, -1),
+          through: window.to,
+        };
+    }
+    const recent = c.recent && s.recent;
+    const history = () =>
+      c.backfill && s.cursor && s.cursor >= c.backfill.through
+        ? s.cursor
+        : undefined;
+    const retries = list
+      ? (s.retries?.filter((r) => r.run === list) ?? [])
+      : (s.retries ??= []);
+    const fresh = list && !retries.length ? list : (recent?.to ?? history());
+    const retry =
+      !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
+    const date = retry?.date ?? fresh;
+    if (!date) {
+      if (list) {
+        s.error = "Waiting to retry failed preparation";
+        ctx.set("status", s);
+      }
+      return;
+    }
+    const name =
+      retry?.run ??
+      list ??
+      date + (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
+    const dir = join(prepareRoot, name);
+    const run = await step(async () => {
+      const release = await lock(prepareRoot);
+      try {
+        // A replay may have the journaled ID but no in-memory rows.
+        if (path && !input) {
+          input = await readList(path);
+          if (input.id !== list) throw Error("List changed");
+        }
+        const { cli } = await resolve();
+        const { fetched, more, retryOnly, stopped } = await prepareBatch(
+          c,
+          dir,
+          { from: date, to: date },
+          {
+            limit: c.prepare!.batchSize ?? 10,
+            list: input?.rows,
+            cli: paced(cli, deps.gate(c)),
+          },
+          console.warn,
+        );
+        return { fetched, more, retryOnly, stopped };
+      } finally {
+        await release();
+      }
+    });
+    s.prepared = (s.prepared ?? 0) + run.fetched;
+    result.fetched = run.fetched > 0;
+    const end = await ctx.date.now();
+    if (run.stopped) {
+      s.blockedUntil =
+        end + Math.max(c.retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
+    } else {
+      // Alternate retries with new batches so one bad record cannot stall a backfill.
+      s.retried = !!retry;
+      if (retry) retries.splice(retries.indexOf(retry), 1);
+      const attempt = retry?.attempt ?? 0;
+      if (run.retryOnly || (retry && run.more))
+        retries.push({
+          date,
+          run: name,
+          attempt: run.retryOnly ? attempt + 1 : 0,
+          due:
+            end +
+            (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
+        });
+      if (list) {
+        s.retries = dateRetries().concat(retries);
+        if (!run.more) {
+          s.listDone = true;
+          s.prepared = s.expected;
+        } else if (!run.retryOnly) result.again = true;
+      } else if (!retry && (!run.more || run.retryOnly)) {
+        if (!recent) s.cursor = day(date, -1);
+        else if (date > recent.from) recent.to = day(date, -1);
+        else {
+          s.lastRecent = recent.through;
+          delete s.recent;
+        }
+      }
+      const open = !!(c.recent && s.recent) || !!history();
+      result.again ||= open || retries.some((r) => r.due <= end);
+      if (!open && retries.length)
+        s.error = "Waiting to retry failed preparation";
+    }
+    ctx.set("status", s);
+  }
+
+  return r.object({
+    name: "MiningWorker",
+    options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
+    handlers: {
+      status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
+        ctx.get<WorkerStatus>("status"),
+      ),
+      advance: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { c, stage }: { c: County; stage: Stage },
+        ): Promise<void> => {
+          const result: Completion = { name: c.county, stage, again: false };
+          const prior = await ctx.get<Progress>("status");
+          const s: Progress =
+            prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
+          try {
+            if (!c.enabled || !c.prepare) return;
+            const now = await ctx.date.now();
+            if ((s.blockedUntil ?? 0) > now) return;
+            delete s.blockedUntil;
+            delete s.running;
+            // Return control to the fleet on failure so reassignment or a disabled
+            // county can stop retries, and never send raw CLI reports to Restate.
+            const step = async <T>(fn: () => Promise<T>) => {
+              ctx.set("status", { ...s, running: true });
+              const output = await ctx.run(stage, async () => {
+                try {
+                  await deps.verify(c);
+                  return await fn();
+                } catch (e) {
+                  if (e instanceof Blocked)
+                    throw new r.TerminalError("blocked: " + e.message);
+                  console.warn(c.county, stage, String(e).slice(0, 300));
+                  throw new r.TerminalError(stage + " failed");
+                }
+              });
+              delete s.error;
+              return output;
+            };
+            if (stage === "publish" && c.publish?.enabled) {
+              s.armedAt ??= now;
+              if (due(c.publish, s, now)) {
+                const published = await step(() =>
+                  publishSnapshot(
+                    deps.root,
+                    c,
+                    resolve,
+                    () => deps.verify(c),
+                    deps.atlas,
+                  ),
+                );
+                s.lastAttempt = now;
+                if (published.outcome !== "dry-run")
+                  s.published = published.records;
+              }
+              ctx.set("status", s);
+            }
+            if (stage === "transform" && c.prepare.transform) {
+              const batch = await step(async () => {
+                const { prepared, validated, more, failed } =
+                  await transformBatch(
+                    deps.root,
+                    c,
+                    resolve,
+                    c.prepare!.batchSize ?? 10,
+                    console.warn,
+                  );
+                return { prepared, validated, more, failed: failed.length };
+              });
+              if (batch.failed) s.error = "Transform or validation failed";
+              s.prepared = batch.prepared;
+              s.validated = batch.validated;
+              result.again = batch.more;
+              ctx.set("status", s);
+            }
+            if (stage === "prepare")
+              await prepare(ctx, c, s, now, result, step);
+          } catch (e) {
+            if (!(e instanceof r.TerminalError)) throw e;
+            s.error = e.message;
+            if (stage === "publish" && e.message.startsWith("blocked:"))
+              s.lastAttempt = await ctx.date.now();
+            else s.blockedUntil = (await ctx.date.now()) + c.retryMs;
+            ctx.set("status", s);
+          } finally {
+            deps.done(ctx, result);
+          }
+        },
+      ),
+    },
+  });
+}

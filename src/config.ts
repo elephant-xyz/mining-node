@@ -108,13 +108,47 @@ const source = z
     // written before this field keep working.
     dataGroup: z
       .string()
-      .regex(/^[A-Z][A-Za-z]{0,62}$/)
+      .regex(/^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$/)
       .default("Mortgage"),
-    packagePath: absolute,
-    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
+    // run this county's workflow ZIP (one handler.js) and the node keeps
+    // whatever each fetch returns. Until elephant-cli finds workflows from
+    // county and data group itself, the county names its ZIP here.
+    prepare: z
+      .strictObject({
+        // Either a source whose scripts elephant-cli has built in (a folder of
+        // elephant-xyz/cli-configurations: state, county, data group, source
+        // host), or the county's own workflow ZIP.
+        source: z.hostname().optional(),
+        county: z.string().min(1).optional(), // default: from the config name
+        workflowZip: absolute.optional(),
+        // The records to fetch, as a CSV file. With one, the node never runs `prepare list`.
+        list: absolute.optional(),
+        batchSize: z.int().positive().max(100).optional(),
+        sha256: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
+        params: z.record(z.string(), z.unknown()).default({}),
+        timeoutMs: z.int().min(1000).max(3600000).default(300000),
+        // The transform script that turns each prepared.zip into the data
+        // group (`elephant-cli transform --transform-zip`). Needed to publish.
+        transform: z
+          .strictObject({
+            packagePath: absolute,
+            sha256: z.string().regex(/^[0-9a-f]{64}$/),
+          })
+          .optional(),
+      })
+      .optional(),
+    packagePath: absolute.optional(),
+    sha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     hosts: z.array(z.hostname()).min(1),
     params: z.record(z.string(), z.unknown()).default({}),
-    docTypes: z.array(z.string().min(1)).min(1),
+    docTypes: z.array(z.string().min(1)).min(1).optional(),
     // Read old configs without carrying obsolete network settings into sessions.
     exitIp: z.unknown().optional(),
     requiresDisclaimer: z.boolean().default(false),
@@ -150,7 +184,40 @@ const source = z
       })
       .optional(),
   })
-  .transform(({ exitIp: _legacy, ...county }) => county);
+  .transform(({ exitIp: _legacy, ...county }, ctx) => {
+    const { prepare, publish } = county;
+    if (prepare?.source) {
+      if (prepare.workflowZip || prepare.sha256 || prepare.transform)
+        ctx.addIssue({
+          code: "custom",
+          message: "prepare takes a source or ZIPs, not both",
+        });
+      prepare.transform = { packagePath: "", sha256: "" };
+    } else if (prepare && (!prepare.workflowZip || !prepare.sha256))
+      ctx.addIssue({
+        code: "custom",
+        message: "prepare needs a source, or workflowZip and sha256",
+      });
+    const packagePath =
+      county.packagePath ?? prepare?.workflowZip ?? prepare?.source;
+    const sha256 = county.sha256 ?? prepare?.sha256 ?? prepare?.source;
+    if (!packagePath || !sha256 || (!prepare && !county.docTypes)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Missing handler packagePath, sha256 or docTypes",
+      });
+      return z.NEVER;
+    }
+    if (prepare && publish?.enabled) {
+      if (!prepare.transform)
+        ctx.addIssue({
+          code: "custom",
+          message: "CLI publishing needs prepare.transform",
+        });
+      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
+    }
+    return { ...county, packagePath, sha256, docTypes: county.docTypes ?? [] };
+  });
 const schema = z.strictObject({
   platform: updatesSchema.optional(),
   updates: updatesSchema.optional(),
@@ -257,7 +324,11 @@ export function readConfig(yaml: string): Config {
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
     if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
       throw Error(name + " requires disclaimer approval");
-    if (!c.backfill && !c.recent) throw Error(name + " missing schedule");
+    if (c.prepare?.list) {
+      if (c.backfill || c.recent)
+        throw Error(name + " takes a list or dates, not both");
+    } else if (!c.backfill && !c.recent)
+      throw Error(name + " missing schedule");
     if (
       c.backfill &&
       (c.backfill.startFrom < c.backfill.through ||

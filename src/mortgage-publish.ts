@@ -20,14 +20,13 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   link,
   mkdir,
-  open,
   readFile,
   rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
 import { verifiedPackage } from "./runner.ts";
@@ -37,6 +36,8 @@ import { verifiedPackage } from "./runner.ts";
 // A publish that cannot go on without a person: a missing token or package,
 // or a mortgage group on the Atlas page this node did not publish.
 export class Blocked extends Error {}
+export const short = (value: unknown) =>
+  (JSON.stringify(value) ?? "").slice(0, 300);
 // Bad PDFs, handler failures and invalid loans wait for new input.
 // Other errors stop the batch so the step can retry.
 class LoanFailed extends Error {}
@@ -60,14 +61,18 @@ export function elephantCli(binary: string): Cli {
       const error = e as { code?: number; stdout?: string; stderr?: string };
       if (
         error.stdout &&
-        (error.code === 1 || (args[0] === "transform" && error.code === 2))
+        (error.code === 1 ||
+          (["transform", "prepare"].includes(args[0]) && error.code === 2))
       ) {
         try {
           const report = JSON.parse(error.stdout);
           // Handler exceptions also exit 2. Keep document failures separate
           // from setup, schema and filesystem errors, which must be retried.
+          // A failed prepare workflow (including an HTTP 429, reported as
+          // error_kind "rate_limited") exits 2 with its report on stdout.
           if (
             error.code === 1 ||
+            (args[0] === "prepare" && report.command === "prepare") ||
             report.error?.includes("--- stderr (tail) ---") ||
             report.error?.startsWith("Transform failed: Transform v2 timed out")
           )
@@ -105,6 +110,9 @@ export type AtlasClient = {
     title: string;
     body: string;
   }): Promise<string>;
+  // Whether a proposed pull request was merged, is still open, or was
+  // closed without merging.
+  status?(repo: string, url: string): Promise<"merged" | "open" | "closed">;
 };
 
 // The public Atlas page, read without a token.
@@ -148,6 +156,15 @@ export function githubAtlas(
   }
   return {
     page: (repo, path) => publicPage(repo, path, send),
+    async status(repo, url) {
+      const number = new RegExp(
+        `^https://github\\.com/${repo.replace(/[.]/g, "\\.")}/pull/(\\d+)$`,
+      ).exec(url)?.[1];
+      if (!number) throw Error("Not a pull request of " + repo + ": " + url);
+      const pr = await api(`/repos/${repo}/pulls/${number}`);
+      if (!pr) throw Error("Pull request not found: " + url);
+      return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
+    },
     async propose({ repo, branch, path, content, title, body }) {
       const meta = await api(`/repos/${repo}`);
       if (!meta) throw Error("Atlas repository not found: " + repo);
@@ -377,7 +394,7 @@ export type Last = {
   pr?: string;
 };
 
-async function readJson<T>(path: string, fallback: T): Promise<T> {
+export async function readJson<T>(path: string, fallback: T): Promise<T> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as T;
   } catch (e) {
@@ -402,15 +419,38 @@ const sha = (data: string | Buffer) =>
 
 // One run at a time per county (the node and the command line share the
 // work directory). A lock left by a process that died is taken over.
+const held = new Set<string>();
 export async function lock(work: string) {
   await mkdir(work, { recursive: true });
-  const path = join(work, ".lock");
+  const path = resolve(work, ".lock");
+  if (held.has(path)) throw Error("Another publish is running in " + work);
+  held.add(path);
+  try {
+    await acquire(path);
+  } catch (e) {
+    held.delete(path);
+    throw e;
+  }
+  return async () => {
+    try {
+      await rm(path, { force: true });
+    } finally {
+      held.delete(path);
+    }
+  };
+}
+async function acquire(path: string) {
   for (let i = 0; i < 2; i++) {
     try {
-      const f = await open(path, "wx");
-      await f.write(String(process.pid));
-      await f.close();
-      return () => rm(path, { force: true });
+      // A second process must never observe an empty lock as a dead PID.
+      const tmp = path + "." + randomUUID();
+      await writeFile(tmp, String(process.pid), { flag: "wx" });
+      try {
+        await link(tmp, path);
+      } finally {
+        await rm(tmp, { force: true });
+      }
+      return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
@@ -422,11 +462,12 @@ export async function lock(work: string) {
       await rm(path, { force: true });
     }
   }
-  throw Error("Cannot lock " + work);
+  throw Error("Cannot lock " + path);
 }
 
 // The key of a data group on an Atlas county page: Mortgage -> mortgage.
-export const groupKey = (dataGroup: string) => dataGroup.toLowerCase();
+export const groupKey = (dataGroup: string) =>
+  dataGroup.toLowerCase().replaceAll(" ", "_");
 
 // ---- The stage ---------------------------------------------------------------
 
