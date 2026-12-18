@@ -111,7 +111,9 @@ export async function start({
     try {
       const res = await fetch(
         ingress + "/HarvestFleet/" + initial.nodeId + "/reconcile",
-        { method: "POST", signal: AbortSignal.timeout(30000) },
+        // Wait for this reconcile instead of queueing another behind it on the
+        // exclusive fleet object; a slow pass must not grow a backlog.
+        { method: "POST", signal: AbortSignal.timeout(600000) },
       );
       if (!res.ok) throw Error("Fleet unavailable " + res.status);
       const upgrade = await res.json();
