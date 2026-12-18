@@ -138,6 +138,37 @@ export async function dateRecords(prepareRoot: string, work: string) {
   return [...names].filter((name) => !name.startsWith("list-")).length;
 }
 
+// Records whose last transform or validation failed, so date coverage can
+// count a day as transformed once each record has passed or failed.
+const failedPath = (work: string) => join(work, "failed.json");
+
+// Each date run's records with what has become of them, for date coverage.
+export async function recordDays(prepareRoot: string, work: string) {
+  const validated = await validatedRecords(work);
+  const failed = new Set(await readJson<string[]>(failedPath(work), []));
+  const names = new Set((await preparedZips(prepareRoot)).map(recordName));
+  for (const name of [...validated, ...failed]) names.add(name);
+  const days: Record<
+    string,
+    { records: string[]; validated: string[]; failed: string[] }
+  > = {};
+  for (const name of [...names].sort()) {
+    const date = /^\d{4}-\d{2}-\d{2}(?=-)/.exec(name)?.[0];
+    if (!date) continue;
+    const d = (days[date] ??= { records: [], validated: [], failed: [] });
+    d.records.push(name);
+    if (validated.has(name)) d.validated.push(name);
+    else if (failed.has(name)) d.failed.push(name);
+  }
+  const state = await readState(work);
+  const published = state.published ?? [];
+  return {
+    days,
+    published,
+    uploaded: [...published, ...(state.pending?.names ?? [])],
+  };
+}
+
 export async function transformPrepared(o: TransformOptions) {
   const records = join(o.work, "validated");
   const stage = join(o.work, "staging");
@@ -206,6 +237,10 @@ export async function transformPrepared(o: TransformOptions) {
     await rename(transformed, join(records, name));
     result.validated++;
   }
+  const failed = new Set(await readJson<string[]>(failedPath(o.work), []));
+  for (const zip of batch) failed.delete(recordName(zip));
+  for (const { zip } of result.failed) failed.add(recordName(zip));
+  await writeJson(failedPath(o.work), [...failed].sort());
   if (result.more) await writeJson(cursor, [batch.at(-1), end]);
   else if (after) await rm(cursor, { force: true });
   return result;

@@ -18,6 +18,7 @@ import { paths, publishSnapshot } from "../src/publish-run.ts";
 import {
   cleanupMerged,
   preparedZips,
+  recordDays,
   type PublishOptions,
   transformPrepared,
   publishValidated,
@@ -705,4 +706,34 @@ test("new inputs with the same group CID join the pending snapshot without anoth
   a.set("merged");
   await cleanupMerged(options);
   assert.deepEqual(await preparedZips(s.prepareRoot), []);
+});
+
+test("record days group each run's records by date and remember failed transforms", async () => {
+  const s = await setup();
+  await s.addRun("2026-12-16-backfill-full", 2);
+  await s.addRun("2026-12-15-backfill-full", 2);
+  const zips = await preparedZips(s.prepareRoot);
+  const bad = zips.find(
+    (zip) => zip.includes("2026-12-15") && zip.endsWith("0002.zip"),
+  )!;
+  const options = { ...base, ...s, atlas: fakeAtlas().atlas };
+  await transformPrepared({
+    ...options,
+    cli: fakeCli({ [bad]: "transform" }).cli,
+  });
+  const first = await recordDays(s.prepareRoot, s.work);
+  assert.deepEqual(first.days["2026-12-15"], {
+    records: [
+      "2026-12-15-backfill-full-0001.zip",
+      "2026-12-15-backfill-full-0002.zip",
+    ],
+    validated: ["2026-12-15-backfill-full-0001.zip"],
+    failed: ["2026-12-15-backfill-full-0002.zip"],
+  });
+  assert.equal(first.days["2026-12-16"].validated.length, 2);
+  assert.deepEqual([first.uploaded, first.published], [[], []]);
+  await transformPrepared({ ...options, cli: fakeCli().cli });
+  const second = await recordDays(s.prepareRoot, s.work);
+  assert.deepEqual(second.days["2026-12-15"].failed, []);
+  assert.equal(second.days["2026-12-15"].validated.length, 2);
 });
