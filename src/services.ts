@@ -433,8 +433,12 @@ export function services(
           ctx.clear("busy:cli:" + key);
           if (again) ctx.clear("after:" + key);
           if (fetched) ctx.clear("after:" + name + "-transform");
-          if (again || fetched)
+          if ((again || fetched) && !(await ctx.get("queued"))) {
+            // One queued pass sees every completion before it; more only
+            // grow the backlog on this exclusive object.
+            ctx.set("queued", true);
             ctx.objectSendClient(fleet, ctx.key).reconcile();
+          }
         },
       ),
       publishDone: r.handlers.object.exclusive(
@@ -453,10 +457,14 @@ export function services(
           { name, again }: { name: string; again: boolean },
         ): Promise<void> => {
           ctx.clear("busy:" + name);
-          if (again) ctx.objectSendClient(fleet, ctx.key).reconcile();
+          if (again && !(await ctx.get("queued"))) {
+            ctx.set("queued", true);
+            ctx.objectSendClient(fleet, ctx.key).reconcile();
+          }
         },
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
+        ctx.clear("queued");
         const cfg = await ctx.run("read-config", async () =>
           load().catch(() => null),
         );
@@ -539,18 +547,31 @@ export function services(
             counties[name] = cooldown ? "cooldown" : "running";
             continue;
           }
-          const pin = await ctx.run("assignment", async () => {
-            try {
-              const assigned = await archive.get(ownerKey(name));
-              if (!assigned) await archive.put(ownerKey(name), owner(c));
-              else if (!assigned.equals(owner(c))) return null;
-              return !c.prepare && cfg.updates
-                ? ((await resolvePackage(cfg.updates, name)) ?? {})
-                : {};
-            } catch {
-              return false as const;
-            }
-          });
+          // A CLI entry's claim was confirmed within 10 minutes: skip the S3 read.
+          const claim = owner(c).toString();
+          const owned = await ctx.get<{ at: number; claim: string }>(
+            "owned:" + name,
+          );
+          const now = await ctx.date.now();
+          const fresh =
+            !!c.prepare && owned?.claim === claim && now - owned.at < 600000;
+          const pin = fresh
+            ? {}
+            : await ctx.run("assignment", async () => {
+                try {
+                  const assigned = await archive.get(ownerKey(name));
+                  if (!assigned) await archive.put(ownerKey(name), owner(c));
+                  else if (!assigned.equals(owner(c))) return null;
+                  return !c.prepare && cfg.updates
+                    ? ((await resolvePackage(cfg.updates, name)) ?? {})
+                    : {};
+                } catch {
+                  return false as const;
+                }
+              });
+          if (!fresh && pin && c.prepare)
+            ctx.set("owned:" + name, { at: now, claim });
+          if (pin === null) ctx.clear("owned:" + name);
           counties[name] = pin
             ? cooldown
               ? "cooldown"
