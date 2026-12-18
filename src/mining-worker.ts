@@ -1,6 +1,6 @@
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
-import type { Config, County } from "./config.ts";
+import { settingsOf, type County } from "./config.ts";
 import type { Gate } from "./runner.ts";
 import {
   paths,
@@ -37,6 +37,24 @@ export type Stage = "prepare" | "transform" | "publish";
 // Some records in the last transform batch failed; the rest went on. Not a
 // stop: the transformer keeps working and retries them on its next pass.
 export const recordFailures = "Transform or validation failed";
+// What a worker reads from the fleet's last reconcile.
+export type FleetStatus = {
+  draining?: boolean;
+  counties?: Record<string, string>;
+  settings?: Record<string, string>;
+};
+// Until the first reconcile there is nothing to stop for. A site hold stops
+// only network work; disabling or changing the county stops every stage.
+export function continues(fleet: FleetStatus | null, c: County, stage: Stage) {
+  // An update waits for every worker to hand back.
+  if (fleet?.draining) return false;
+  if (!fleet?.counties) return true;
+  const verdict = fleet.counties[c.county];
+  if (!verdict || verdict === "disabled") return false;
+  if (fleet.settings && fleet.settings[c.county] !== settingsOf(c))
+    return false;
+  return stage !== "prepare" || !["challenge", "cooldown"].includes(verdict);
+}
 export type Completion = {
   name: string;
   stage: Stage;
@@ -82,8 +100,8 @@ function paced(cli: Cli, gate: Gate): Cli {
 
 export function miningWorker(deps: {
   root: string;
-  // With the live configuration a worker keeps going without the fleet.
-  load?: () => Promise<Config>;
+  // Every tenth batch, whether the fleet's last checks let this worker go on.
+  check?: (ctx: r.ObjectContext, c: County, stage: Stage) => Promise<boolean>;
   verify: (c: County) => Promise<void>;
   gate: (c: County) => Gate;
   resolve?: ResolveCli;
@@ -277,10 +295,9 @@ export function miningWorker(deps: {
         { ingressPrivate: true },
         async (
           ctx: r.ObjectContext,
-          { c, stage, since }: { c: County; stage: Stage; since?: number },
+          { c, stage, turn = 0 }: { c: County; stage: Stage; turn?: number },
         ): Promise<void> => {
           const result: Completion = { name: c.county, stage, again: false };
-          const start = since ?? (await ctx.date.now());
           const prior = await ctx.get<Progress>("status");
           const s: Progress =
             prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
@@ -354,30 +371,20 @@ export function miningWorker(deps: {
             else s.blockedUntil = (await ctx.date.now()) + c.retryMs;
             ctx.set("status", s);
           } finally {
-            // Start the next batch here rather than queueing behind the fleet's
-            // reconcile. Hand back after ten minutes so ownership is rechecked,
-            // or as soon as the county is disabled or its settings change.
-            const load = deps.load;
+            // Start the next batch here rather than queueing behind the fleet.
+            // Every tenth batch, read the fleet's last background checks and
+            // hand back if the county was disabled, paused or changed.
+            const check = deps.check;
             const next =
               result.again &&
-              !!load &&
-              (await ctx.date.now()) - start < 600000 &&
-              (await ctx.run("continue", async () => {
-                const live = (await load().catch(() => null))?.counties[
-                  c.county
-                ];
-                return (
-                  !!live?.enabled &&
-                  JSON.stringify({ ...live, county: c.county }) ===
-                    JSON.stringify(c)
-                );
-              }));
+              !!check &&
+              ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage)));
             if (next)
               ctx.genericSend({
                 service: "MiningWorker",
                 method: "advance",
                 key: ctx.key,
-                parameter: { c, stage, since: start },
+                parameter: { c, stage, turn: turn + 1 },
                 inputSerde: r.serde.json,
               });
             else deps.done(ctx, result);

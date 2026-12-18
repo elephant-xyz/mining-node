@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { updatesSchema } from "./updates.ts";
 import { validCron, weekdays } from "./publish-schedule.ts";
 import { isAbsolute, resolve } from "node:path";
@@ -250,6 +251,14 @@ const schema = z.strictObject({
 });
 export type Config = z.infer<typeof schema>;
 export type County = Config["counties"][string] & { county: string };
+// A short digest of one county's settings, for spotting a change without
+// sending the whole entry around.
+export function settingsOf(c: County) {
+  return createHash("sha256")
+    .update(JSON.stringify(c))
+    .digest("hex")
+    .slice(0, 16);
+}
 export function readConfig(yaml: string): Config {
   const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
   const sites = new Map<string, string>();

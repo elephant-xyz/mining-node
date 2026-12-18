@@ -3,7 +3,7 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
-import type { Config, County } from "./config.ts";
+import { settingsOf, type Config, type County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -15,7 +15,12 @@ import {
   type SiteState,
 } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
-import { miningWorker, type Completion } from "./mining-worker.ts";
+import {
+  continues,
+  miningWorker,
+  type Completion,
+  type FleetStatus,
+} from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 
 type Progress = {
@@ -51,9 +56,6 @@ export function services(
       : join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
-  const ownerKey = (name: string) => "progress/owners/" + name + ".json";
-  const owner = (c: Config["counties"][string]) =>
-    Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
   async function verify(c: County) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -66,8 +68,7 @@ export function services(
         county: c.county,
         sha256: c.sha256,
         packagePath: c.packagePath,
-      }) !== JSON.stringify(c) ||
-      !(await archive.get(ownerKey(c.county)))?.equals(owner(c))
+      }) !== JSON.stringify(c)
     )
       throw Error("Assignment changed");
   }
@@ -427,9 +428,17 @@ export function services(
   }
   const mining = miningWorker({
     root: "data",
-    load,
     gate,
     verify,
+    // The fleet's status is a shared read: it never waits behind a reconcile.
+    check: async (ctx, c, stage) =>
+      continues(
+        (await ctx
+          .objectClient(fleet, initial.nodeId)
+          .status()) as FleetStatus | null,
+        c,
+        stage,
+      ),
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
@@ -577,38 +586,23 @@ export function services(
             counties[name] = cooldown ? "cooldown" : "running";
             continue;
           }
-          // A CLI entry's claim was confirmed within 10 minutes: skip the S3 read.
-          const claim = owner(c).toString();
-          const owned = await ctx.get<{ at: number; claim: string }>(
-            "owned:" + name,
-          );
-          const now = await ctx.date.now();
-          const fresh =
-            !!c.prepare && owned?.claim === claim && now - owned.at < 600000;
-          const pin = fresh
-            ? {}
-            : await ctx.run("assignment", async () => {
-                try {
-                  const assigned = await archive.get(ownerKey(name));
-                  if (!assigned) await archive.put(ownerKey(name), owner(c));
-                  else if (!assigned.equals(owner(c))) return null;
-                  return !c.prepare && cfg.updates
-                    ? ((await resolvePackage(cfg.updates, name)) ?? {})
-                    : {};
-                } catch {
-                  return false as const;
-                }
-              });
-          if (!fresh && pin && c.prepare)
-            ctx.set("owned:" + name, { at: now, claim });
-          if (pin === null) ctx.clear("owned:" + name);
+          // Ownership comes from the configuration alone (config `owner` must
+          // be this node); there is no per-pass storage round trip.
+          const pin =
+            !c.prepare && cfg.updates
+              ? await ctx.run("package", async () => {
+                  try {
+                    return (await resolvePackage(cfg.updates!, name)) ?? {};
+                  } catch {
+                    return false as const;
+                  }
+                })
+              : {};
           counties[name] = pin
             ? cooldown
               ? "cooldown"
               : "assigned"
-            : pin === null
-              ? "owner mismatch"
-              : "assignment or package error";
+            : "package error";
           if (pin && c.prepare) {
             if (challenged) counties[name] = "challenge";
             const now = await ctx.date.now();
@@ -638,9 +632,13 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
+        const settings: Record<string, string> = {};
+        for (const [name, c] of Object.entries(cfg.counties))
+          if (c.enabled) settings[name] = settingsOf({ ...c, county: name });
         ctx.set("status", {
           checkedAt: await ctx.date.now(),
           counties,
+          settings,
           version: runningVersion,
         });
         return null;

@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readConfig } from "../src/config.ts";
+import { readConfig, settingsOf } from "../src/config.ts";
 import { services } from "../src/services.ts";
 
 type Handlers = Record<
@@ -261,5 +261,15 @@ test("a reconcile asks every site pacer at once rather than one site after anoth
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
     ["a-prepare", "b-prepare", "c-prepare"],
+  );
+  // No ownership round trip to storage, and each county's settings are
+  // recorded for workers to compare against.
+  await assert.rejects(stat(join(root, "progress/owners/a.json")));
+  const status = ctx.state.get("status") as {
+    settings: Record<string, string>;
+  };
+  assert.equal(
+    status.settings.a,
+    settingsOf({ ...cfg.counties.a, county: "a" }),
   );
 });
