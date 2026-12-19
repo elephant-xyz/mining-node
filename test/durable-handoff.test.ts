@@ -143,11 +143,7 @@ function pinalConfig(list: string, batchSize?: number) {
     hosts: ["assessor.pinal.example.org"],
     dataGroups: ["County", "Tax", "Sales History"],
     sources: {
-      assessor: {
-        list,
-        ...(batchSize !== undefined ? { batchSize } : {}),
-        pacing,
-      },
+      assessor: { list, batchSize, pacing },
     },
   };
 }
@@ -239,13 +235,13 @@ function hillsboroughConfig(
       assessor: {
         hosts: ["assessor.hillsborough.example.org"],
         list: assessorList,
-        ...(batchSize !== undefined ? { batchSize } : {}),
+        batchSize,
         pacing,
       },
       permits: {
         hosts: ["permits.hillsborough.example.org"],
         list: permitsList,
-        ...(batchSize !== undefined ? { batchSize } : {}),
+        batchSize,
         pacing,
       },
     },
@@ -368,7 +364,7 @@ async function setupFixture(
   ) =>
     h.invoke<TransformWorkPage>("DatasetTracker", key, "listTransformWork", {
       transformId,
-      ...(statuses ? { statuses } : {}),
+      statuses,
     });
   const setTx = (
     key: string,
@@ -381,7 +377,7 @@ async function setupFixture(
       archiveId,
       transformId,
       status,
-      ...(error !== undefined ? { error } : {}),
+      error,
     });
   return { root, h, advance, dsStatus, archive, work, setTx };
 }
@@ -707,7 +703,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
     ) =>
       h.invoke("DatasetTracker", asmKey, "setAssemblyStatus", {
         status,
-        ...(error !== undefined ? { error } : {}),
+        error,
       });
 
     if (order === "assessor-first") {
@@ -718,6 +714,11 @@ test("assembled datasets track multi-source prerequisites in either order, share
       assert.equal(asm1.assembly?.status, "waiting");
       assert.equal(asm1.counts.readyRecords, 0);
       assert.deepEqual(asm1.missingSources, ["assessor", "permits"]);
+      // Waiting assembly cannot transition to failed (must not bypass prerequisite gate).
+      await assert.rejects(
+        () => setAsm("failed", "too early"),
+        /Cannot fail assembly/,
+      );
 
       const rec1Id = (await work(passKey, "county")).items[0].archiveId;
       await setTx(passKey, rec1Id, "county", "completed");
@@ -1003,6 +1004,40 @@ test("enforces strict 40-char revision separation, handles dataGroups expansion 
   assert.equal(statusA.cleanupEligible, true);
   assert.equal(statusB.cleanupEligible, false);
 
+  // Replaying arcA1 under the expanded 3-group plan adds sales_history to BOTH archive and tracker.
+  const expandedReplay = await h.invoke<{
+    created: boolean;
+    status: InputArchiveStatus;
+  }>("InputArchive", arcA1, "register", {
+    kind: "source",
+    configCommit: SHARED_A,
+    county: statusA.county,
+    sourceId: "assessor",
+    runId: statusA.runId,
+    recordIndex: 1,
+    recordKey: "1",
+    row: statusA.row,
+    archive: statusA.archive,
+    consumers: [
+      txSpec("county", "County"),
+      txSpec("tax", "Tax"),
+      txSpec("sales_history", "Sales History"),
+    ],
+  });
+  assert.equal(expandedReplay.created, false);
+  assert.equal(expandedReplay.status.cleanupEligible, false);
+  const trackerReplay = await h.invoke<{
+    created: boolean;
+    readyRecords: number;
+  }>("DatasetTracker", dsAKey, "recordPassThrough", {
+    meta: dsA.meta,
+    archiveId: arcA1,
+  });
+  assert.equal(trackerReplay.created, false);
+  assert.equal(trackerReplay.readyRecords, 2);
+  await setTx(dsAKey, arcA1, "sales_history", "completed");
+  assert.equal((await archive(arcA1)).cleanupEligible, true);
+
   await assert.rejects(
     () => setTx(dsAKey, arcA1, "county", "failed", "late failure"),
     /Completed consumer.*cannot transition/,
@@ -1219,7 +1254,7 @@ process.exit(2);
         archiveId,
         transformId,
         status,
-        ...(error !== undefined ? { error } : {}),
+        error,
       });
     const getArchive = (id: string) =>
       fetch(`${ingress}/InputArchive/${id}/status`).then(

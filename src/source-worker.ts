@@ -185,7 +185,6 @@ export function sourceWorker(deps: {
                 const dir = join(sourceRoot, runId);
                 const completed = join(sourceRoot, ".completed");
                 await mkdir(completed, { recursive: true });
-                const receiptPath = join(completed, basename(dir) + ".json");
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 const limit = resolved.batchSize ?? 10;
                 if (pending.length >= limit) {
@@ -218,7 +217,7 @@ export function sourceWorker(deps: {
                   timeoutMs: resolved.timeoutMs,
                   limit: limit - pending.length,
                   list,
-                  receipt: receiptPath,
+                  receipt: join(completed, basename(dir) + ".json"),
                   onDelivered: async (d) => {
                     await deps.sink?.onRecordPrepared?.({
                       county: c.county,
@@ -255,7 +254,6 @@ export function sourceWorker(deps: {
               const release = await lock(sourceRoot);
               try {
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
-                if (!pending.length) return;
                 const acked = new Set(delivered.map(stagedKey));
                 const remaining = pending.filter(
                   (d) => !acked.has(stagedKey(d)),

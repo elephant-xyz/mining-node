@@ -94,12 +94,7 @@ export type DatasetMeta = {
   transforms: PlannedTransformTarget[];
 };
 
-export type TransformCounts = {
-  ready: number;
-  running: number;
-  failed: number;
-  completed: number;
-};
+export type TransformCounts = Record<TransformStatus, number>;
 
 export type DatasetCounts = {
   readyRecords: number;
@@ -451,9 +446,7 @@ export const inputArchive = r.object({
             fail("Conflicting re-registration for archive " + ctx.key);
           let changed = false;
           for (const [id, consumer] of Object.entries(consumers)) {
-            const prior = Object.hasOwn(existing.consumers, id)
-              ? existing.consumers[id]
-              : undefined;
+            const prior = existing.consumers[id];
             if (!prior) {
               existing.consumers[id] = consumer;
               changed = true;
@@ -495,20 +488,13 @@ export const inputArchive = r.object({
           );
         }
         const now = await ctx.date.now();
-        if (input.status === "running") {
-          if (consumer.status !== "running") consumer.attempts++;
-          consumer.status = "running";
-          delete consumer.lastError;
-        } else if (input.status === "failed") {
-          consumer.status = "failed";
+        if (input.status === "running" && consumer.status !== "running")
+          consumer.attempts++;
+        consumer.status = input.status;
+        if (input.status === "failed")
           consumer.lastError = input.error ?? "failed";
-        } else if (input.status === "ready") {
-          consumer.status = "ready";
-        } else if (input.status === "completed") {
-          consumer.status = "completed";
-          consumer.completedAt = now;
-          delete consumer.lastError;
-        }
+        else if (input.status !== "ready") delete consumer.lastError;
+        if (input.status === "completed") consumer.completedAt = now;
         consumer.updatedAt = now;
         ctx.set("record", record);
         return withCleanup(record);
@@ -563,43 +549,22 @@ async function ensureDatasetMeta(
 ): Promise<{ meta: DatasetMeta; counts: DatasetCounts }> {
   validateMeta(ctx.key, incoming);
   const existing = await ctx.get<DatasetMeta>("meta");
-  const counts = (await ctx.get<DatasetCounts>("counts")) ?? {
-    readyRecords: 0,
-    transforms: Object.fromEntries(
-      incoming.transforms.map((t) => [
-        t.transformId,
-        { ready: 0, running: 0, failed: 0, completed: 0 },
-      ]),
-    ),
-  };
-  if (!existing) {
-    ctx.set("meta", incoming);
-    ctx.set("counts", counts);
-    if (incoming.assemble) {
-      const assembly: AssemblyState = {
-        assembler: incoming.assemble,
-        status: "waiting",
-        attempts: 0,
-        updatedAt: await ctx.date.now(),
-      };
-      ctx.set("assembly", assembly);
-      for (const sourceId of incoming.sources)
-        ctx.set("src:" + sourceId, { recordCount: 0, sourceComplete: false });
-    }
-    return { meta: incoming, counts };
-  }
   if (
-    existing.assemble !== incoming.assemble ||
-    JSON.stringify(existing.sources) !== JSON.stringify(incoming.sources)
+    existing &&
+    (existing.assemble !== incoming.assemble ||
+      JSON.stringify(existing.sources) !== JSON.stringify(incoming.sources))
   )
     fail("Conflicting dataset metadata for " + ctx.key);
-  let changed = false;
+  const meta: DatasetMeta = existing ?? { ...incoming, transforms: [] };
+  const counts: DatasetCounts = (await ctx.get<DatasetCounts>("counts")) ?? {
+    readyRecords: 0,
+    transforms: {},
+  };
+  let changed = !existing;
   for (const t of incoming.transforms) {
-    const prior = existing.transforms.find(
-      (x) => x.transformId === t.transformId,
-    );
+    const prior = meta.transforms.find((x) => x.transformId === t.transformId);
     if (!prior) {
-      existing.transforms.push(t);
+      meta.transforms.push(t);
       counts.transforms[t.transformId] = {
         ready: 0,
         running: 0,
@@ -611,11 +576,22 @@ async function ensureDatasetMeta(
       fail("Conflicting dataset metadata for " + ctx.key);
     }
   }
+  if (!existing && incoming.assemble) {
+    const assembly: AssemblyState = {
+      assembler: incoming.assemble,
+      status: "waiting",
+      attempts: 0,
+      updatedAt: await ctx.date.now(),
+    };
+    ctx.set("assembly", assembly);
+    for (const sourceId of incoming.sources)
+      ctx.set("src:" + sourceId, { recordCount: 0, sourceComplete: false });
+  }
   if (changed) {
-    ctx.set("meta", existing);
+    ctx.set("meta", meta);
     ctx.set("counts", counts);
   }
-  return { meta: existing, counts };
+  return { meta, counts };
 }
 
 async function readSourceStates(
@@ -644,16 +620,24 @@ function indexReadyRecord(
   transforms: readonly PlannedTransformTarget[],
   counts: DatasetCounts,
   archiveId: string,
+  prior: Record<string, TransformStatus> | null,
 ) {
-  const state: Record<string, TransformStatus> = {};
+  const state = prior ?? {};
+  let changed = !prior;
+  if (!prior) {
+    ctx.set("rec:" + counts.readyRecords, archiveId);
+    counts.readyRecords++;
+  }
   for (const t of transforms) {
+    if (Object.hasOwn(state, t.transformId)) continue;
     state[t.transformId] = "ready";
     counts.transforms[t.transformId].ready++;
+    changed = true;
   }
-  ctx.set("rec:" + counts.readyRecords, archiveId);
-  counts.readyRecords++;
-  ctx.set("recState:" + archiveId, state);
-  ctx.set("counts", counts);
+  if (changed) {
+    ctx.set("recState:" + archiveId, state);
+    ctx.set("counts", counts);
+  }
 }
 
 async function readIndexed(
@@ -692,10 +676,17 @@ export const datasetTracker = r.object({
           );
         assertNonEmptyString(input.archiveId, "archiveId");
         const { counts } = await ensureDatasetMeta(ctx, input.meta);
-        if (await ctx.get("recState:" + input.archiveId))
-          return { created: false, readyRecords: counts.readyRecords };
-        indexReadyRecord(ctx, input.meta.transforms, counts, input.archiveId);
-        return { created: true, readyRecords: counts.readyRecords };
+        const prior = await ctx.get<Record<string, TransformStatus>>(
+          "recState:" + input.archiveId,
+        );
+        indexReadyRecord(
+          ctx,
+          input.meta.transforms,
+          counts,
+          input.archiveId,
+          prior,
+        );
+        return { created: !prior, readyRecords: counts.readyRecords };
       },
     ),
     recordSourceInput: r.handlers.object.exclusive(
@@ -769,8 +760,8 @@ export const datasetTracker = r.object({
           assembly.status = "running";
           delete assembly.lastError;
         } else if (input.status === "failed") {
-          if (assembly.status === "completed")
-            fail("Completed assembly cannot transition to failed");
+          if (assembly.status === "completed" || assembly.status === "waiting")
+            fail(`Cannot fail assembly while status is ${assembly.status}`);
           assembly.status = "failed";
           assembly.lastError = input.error || "failed";
         } else if (input.status === "completed") {
@@ -824,9 +815,8 @@ export const datasetTracker = r.object({
             ...t,
           })),
         });
-        if (existing) return { archiveId, created: false };
-        indexReadyRecord(ctx, meta.transforms, counts, archiveId);
-        return { archiveId, created: true };
+        indexReadyRecord(ctx, meta.transforms, counts, archiveId, existing);
+        return { archiveId, created: !existing };
       },
     ),
     // ponytail: bounded by snapshotCounts taken at assembly start; late source
@@ -901,7 +891,7 @@ export const datasetTracker = r.object({
           .setConsumerStatus({
             consumerId: transformConsumerId(meta.datasetId, input.transformId),
             status: input.status,
-            ...(input.error !== undefined ? { error: input.error } : {}),
+            error: input.error,
           });
         if (prev !== input.status) {
           counts.transforms[input.transformId][prev]--;
