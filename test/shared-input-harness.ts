@@ -35,8 +35,13 @@ export function createRuntimeHarness(
     definitions.filter((d) => d.object).map((d) => [d.name, d.object!]),
   );
   const stores = new Map<string, Map<string, unknown>>();
-  const sent: { to: string; key: string; method: string; input: unknown }[] =
-    [];
+  const sent: {
+    to: string;
+    key: string;
+    method: string;
+    input: unknown;
+    delayMs?: number;
+  }[] = [];
   let now = Date.parse("2026-12-19T10:00:00Z");
 
   const makeCtx = (service: string, key: string) => {
@@ -52,14 +57,42 @@ export function createRuntimeHarness(
         new Proxy(
           {},
           {
-            get: (_t, method: string) => async (input: unknown) => {
-              guard(record ? "objectSendClient" : "objectClient");
-              if (record) {
-                sent.push({ to: def.name, key: target, method, input });
-                return null;
-              }
-              return invoke(def.name, target, method, input);
-            },
+            get:
+              (_t, method: string) =>
+              async (input: unknown, opts?: unknown) => {
+                guard(record ? "objectSendClient" : "objectClient");
+                if (record) {
+                  const rawOpts =
+                    opts &&
+                    typeof opts === "object" &&
+                    "getOpts" in opts &&
+                    typeof (opts as { getOpts?: unknown }).getOpts ===
+                      "function"
+                      ? (
+                          opts as {
+                            getOpts: () => {
+                              delay?: number | { milliseconds?: number };
+                            };
+                          }
+                        ).getOpts()
+                      : (opts as
+                          | { delay?: number | { milliseconds?: number } }
+                          | undefined);
+                  const delayMs =
+                    typeof rawOpts?.delay === "number"
+                      ? rawOpts.delay
+                      : rawOpts?.delay?.milliseconds;
+                  sent.push({
+                    to: def.name,
+                    key: target,
+                    method,
+                    input,
+                    ...(delayMs !== undefined ? { delayMs } : {}),
+                  });
+                  return null;
+                }
+                return invoke(def.name, target, method, input);
+              },
           },
         );
     return {
@@ -71,6 +104,10 @@ export function createRuntimeHarness(
       set: (k: string, v: unknown) => {
         guard("set");
         state.set(k, structuredClone(v));
+      },
+      clear: (k: string) => {
+        guard("clear");
+        state.delete(k);
       },
       date: {
         now: async () => {

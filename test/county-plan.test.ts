@@ -219,8 +219,9 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
 
   // Deliver completion back to fleet, advance time, and reconcile again:
   // pinned plan survives reconcile (no second prepare --plan call, still COMMIT_A).
-  assert.equal(workerCtx.sent[0]?.method, "sourceDone");
-  await fleet.sourceDone(ctx, workerCtx.sent[0].input);
+  const doneMsg = workerCtx.sent.find((s) => s.method === "sourceDone");
+  assert.ok(doneMsg, "expected sourceDone completion message");
+  await fleet.sourceDone(ctx, doneMsg.input);
   ctx.sent.length = 0;
   ctx.tick(60000);
   await fleet.reconcile(ctx);
@@ -1241,8 +1242,14 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   );
 
   // Deliver completions: permits_services5 has another backfill day (again: true).
-  await fleet.sourceDone(ctx, w1.sent[0].input);
-  await fleet.sourceDone(ctx, w5.sent[0].input);
+  await fleet.sourceDone(
+    ctx,
+    w1.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
+  await fleet.sourceDone(
+    ctx,
+    w5.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
 
   // Challenge permits_services1's site ONLY; permits_services5 still schedules and fetches day 2!
   siteStatuses["sacramento~permits_services1"] = { challengedAt: 0 };
@@ -1582,7 +1589,10 @@ process.exit(2);
 
   // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B
   // and advancing the worker re-acquires with COMMIT_B!
-  await fleet.sourceDone(ctx, workerCtx.sent[0].input);
+  await fleet.sourceDone(
+    ctx,
+    workerCtx.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
   await fleet.reconcile(ctx);
   assert.equal(
     ((await fleet.plan(ctx, "franklin")) as { configCommit: string })
@@ -1713,7 +1723,11 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
   await fleet.reconcile(fleetCtx);
   const advanceA = fleetCtx.sent.shift()!.input;
   await sourceWorker.advance(workerCtx, advanceA);
-  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+  await fleet.sourceDone(
+    fleetCtx,
+    workerCtx.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
+  workerCtx.sent.length = 0;
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
   assert.equal(deliveries[0].archivePin, SHARED_PREFIX_A);
@@ -1735,9 +1749,17 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
 
   // Two batches under revision B must fetch both rows cleanly under B (no A replay, no stale ready replay).
   await sourceWorker.advance(workerCtx, advanceB);
-  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+  await fleet.sourceDone(
+    fleetCtx,
+    workerCtx.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
+  workerCtx.sent.length = 0;
   await sourceWorker.advance(workerCtx, advanceB);
-  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+  await fleet.sourceDone(
+    fleetCtx,
+    workerCtx.sent.findLast((s) => s.method === "sourceDone")!.input,
+  );
+  workerCtx.sent.length = 0;
 
   for (const d of deliveries) {
     assert.equal(

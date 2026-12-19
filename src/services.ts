@@ -38,7 +38,19 @@ import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
-import { datasetTracker, inputArchive } from "./input-state.ts";
+import {
+  datasetTracker,
+  datasetTrackerKey,
+  inputArchive,
+} from "./input-state.ts";
+import {
+  datasetAssembler,
+  transformWorker,
+  transformWorkerKey,
+  type AssemblyRunInput,
+  type TransformWakeInput,
+} from "./dataset-dispatch.ts";
+import { publicationHandoff } from "./publication-handoff.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -471,6 +483,38 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
+  const transforms = transformWorker({
+    root,
+    artifacts,
+    verify,
+    resolve: resolveSharedCli,
+  });
+  const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
+    ctx
+      .objectSendClient(
+        transforms,
+        transformWorkerKey(
+          msg.plan.fips,
+          msg.datasetId,
+          msg.transformId,
+          msg.plan.configCommit,
+        ),
+      )
+      .wake(msg);
+  const assembler = datasetAssembler({
+    root,
+    artifacts,
+    verify,
+    resolve: resolveSharedCli,
+    dispatchTransform,
+  });
+  const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
+    ctx
+      .objectSendClient(
+        assembler,
+        datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
+      )
+      .run(msg);
   const sources = sourceWorker({
     root,
     artifacts,
@@ -478,6 +522,8 @@ export function services(
     verify,
     resolve: resolveSharedCli,
     sink: options?.sink,
+    dispatchTransform,
+    dispatchAssembly,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
@@ -696,6 +742,7 @@ export function services(
               plan = planned.plan;
               ctx.set("plan:" + name, { plan, fingerprint });
               ctx.clear("planFailure:" + name);
+              ctx.clear("after:dispatch:" + name);
               const afterPrefix = "after:source:" + name + "~";
               for (const key of await ctx.stateKeys())
                 if (key.startsWith(afterPrefix)) ctx.clear(key);
@@ -723,6 +770,7 @@ export function services(
               continue;
             }
 
+            const sharedCounty = { ...c, county: name };
             const states: string[] = [];
             for (const sourceId of Object.keys(plan.sources)) {
               const resolved = resolveSourceConfig(c, sourceId);
@@ -758,11 +806,69 @@ export function services(
               ctx.set("busy:cli:source:" + workerKey, now + 86400000);
               ctx.set("after:source:" + workerKey, now + 60000);
               ctx.objectSendClient(sources, workerKey).advance({
-                c: { ...c, county: name },
+                c: sharedCounty,
                 plan,
                 sourceId,
               });
               states.push("assigned");
+            }
+            if (
+              ((await ctx.get<number>("after:dispatch:" + name)) ?? 0) <= now
+            ) {
+              ctx.set("after:dispatch:" + name, now + 60000);
+              for (const [datasetId, dataset] of Object.entries(
+                plan.datasets,
+              )) {
+                const tKey = datasetTrackerKey(
+                  plan.fips,
+                  datasetId,
+                  plan.configCommit,
+                );
+                const trackerStatus = await ctx
+                  .objectClient(datasetTracker, tKey)
+                  .status();
+                if (!trackerStatus) continue;
+                if (dataset.assemble && trackerStatus.assemblyReady) {
+                  const asmStatus = await ctx
+                    .objectClient(assembler, tKey)
+                    .status();
+                  const blocked =
+                    asmStatus?.blockedUntil !== undefined &&
+                    asmStatus.blockedUntil > now;
+                  if (asmStatus?.phase !== "done" && !blocked) {
+                    dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
+                  }
+                }
+                for (const t of trackerStatus.meta.transforms) {
+                  const tc = trackerStatus.counts.transforms[t.transformId];
+                  if (!tc) continue;
+                  const active = tc.ready + tc.running;
+                  if (active === 0 && tc.failed === 0) continue;
+                  const bKey = transformWorkerKey(
+                    plan.fips,
+                    datasetId,
+                    t.transformId,
+                    plan.configCommit,
+                  );
+                  if (active === 0) {
+                    const twStatus = await ctx
+                      .objectClient(transforms, bKey)
+                      .status();
+                    if (
+                      twStatus?.nextRetryAt !== undefined &&
+                      twStatus.nextRetryAt > now
+                    )
+                      continue;
+                  }
+                  dispatchTransform(ctx, {
+                    c: sharedCounty,
+                    plan,
+                    datasetId,
+                    transformId: t.transformId,
+                    publicationGroup: t.publicationGroup,
+                  });
+                }
+              }
             }
             counties[name] = [
               "assigned",
@@ -861,6 +967,9 @@ export function services(
       sources,
       inputArchive,
       datasetTracker,
+      assembler,
+      transforms,
+      publicationHandoff,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };

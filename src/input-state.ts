@@ -5,7 +5,7 @@ import { FULL_COMMIT_SHA, type CountyPlan } from "./county-plan.ts";
 
 const FIPS_RE = /^\d{5}$/;
 const STATE_RE = /^[A-Z]{2}$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const INPUT_ARCHIVE_ID_RE = /^[sa]-[0-9a-f]{64}$/;
 const ARTIFACT_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const MAX_PAGE_LIMIT = 100;
@@ -176,22 +176,22 @@ function fail(message: string): never {
   throw new r.TerminalError(message);
 }
 
-function assertFullCommit(commit: string) {
+export function assertFullCommit(commit: string) {
   if (typeof commit !== "string" || !FULL_COMMIT_SHA.test(commit))
     fail("Invalid pinned config commit: " + String(commit));
 }
 
-function assertFips(fips: string) {
+export function assertFips(fips: string) {
   if (typeof fips !== "string" || !FIPS_RE.test(fips))
     fail("Invalid canonical FIPS: " + String(fips));
 }
 
-function assertLogicalId(id: string, label: string) {
+export function assertLogicalId(id: string, label: string) {
   if (typeof id !== "string" || !logicalIdPattern.test(id))
     fail(`Invalid ${label}: ${String(id)}`);
 }
 
-function assertNonEmptyString(
+export function assertNonEmptyString(
   value: unknown,
   label: string,
 ): asserts value is string {
@@ -199,7 +199,7 @@ function assertNonEmptyString(
     fail(`Invalid ${label}: expected non-empty string`);
 }
 
-function assertPositiveInt(
+export function assertPositiveInt(
   value: unknown,
   label: string,
 ): asserts value is number {
@@ -207,7 +207,7 @@ function assertPositiveInt(
     fail(`Invalid ${label}: expected positive integer`);
 }
 
-function assertCounty(county: CanonicalCounty) {
+export function assertCounty(county: CanonicalCounty) {
   if (!county || typeof county !== "object") fail("Missing canonical county");
   if (typeof county.state !== "string" || !STATE_RE.test(county.state))
     fail("Invalid county state: " + String(county.state));
@@ -245,11 +245,11 @@ export function assertArchiveRef(
   fail("Invalid archive reference");
 }
 
-function sha256Hex(parts: readonly string[]) {
+export function sha256Hex(parts: readonly string[]) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function clampPage(offset?: number, limit?: number) {
+export function clampPage(offset?: number, limit?: number) {
   const start =
     typeof offset === "number" && Number.isInteger(offset) && offset >= 0
       ? offset
@@ -822,7 +822,7 @@ export const datasetTracker = r.object({
       async (
         ctx: r.ObjectContext,
         input: { meta: DatasetMeta; sourceId: string },
-      ): Promise<void> => {
+      ): Promise<{ assemblyReady: boolean; status: AssemblyStatus }> => {
         if (!input.meta.assemble)
           fail("markSourceComplete requires an explicitly assembled dataset");
         const { meta } = await ensureDatasetMeta(ctx, input.meta);
@@ -842,6 +842,7 @@ export const datasetTracker = r.object({
           assembly.updatedAt = now;
           ctx.set("assembly", assembly);
         }
+        return { assemblyReady, status: assembly.status };
       },
     ),
     setAssemblyStatus: r.handlers.object.exclusive(

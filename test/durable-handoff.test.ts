@@ -1551,11 +1551,11 @@ process.exit(2);
     const hillsAsmKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_C);
 
     // Wait until Pinal's 2nd fetch (00102-B) is genuinely stalled in the default batch (10),
-    // and assert 1st record (00101-A) is ALREADY ready in real Restate DatasetTracker.
+    // and assert 1st record (00101-A) is ALREADY tracked in real Restate DatasetTracker.
     await secondFetchStarted.promise;
     const stalledPage = await postJson<TransformWorkPage>(
       `/DatasetTracker/${pinalDsKey}/listTransformWork`,
-      { transformId: "county", statuses: ["ready"] },
+      { transformId: "county" },
     );
     assert.equal(stalledPage.items.length, 1);
     const firstPinalArc = await getArchive(stalledPage.items[0].archiveId);
@@ -1622,7 +1622,7 @@ process.exit(2);
     const pinalItems = (
       await postJson<TransformWorkPage>(
         `/DatasetTracker/${pinalDsKey}/listTransformWork`,
-        { transformId: "county", statuses: ["ready"] },
+        { transformId: "county" },
       )
     ).items;
     assert.equal(pinalItems.length, 3);

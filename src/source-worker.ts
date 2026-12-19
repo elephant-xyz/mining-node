@@ -34,6 +34,10 @@ import {
   sourceRecordKey,
   type StorageArchiveRef,
 } from "./input-state.ts";
+import type {
+  AssemblyRunInput,
+  TransformWakeInput,
+} from "./dataset-dispatch.ts";
 import { paced } from "./mining-worker.ts";
 import { lock, readJson, writeJson } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
@@ -90,6 +94,8 @@ export function sourceWorker(deps: {
   gate: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   resolve: ResolveCli;
   sink?: SourceAcquisitionSink;
+  dispatchTransform?: (ctx: r.ObjectContext, msg: TransformWakeInput) => void;
+  dispatchAssembly?: (ctx: r.ObjectContext, msg: AssemblyRunInput) => void;
   done: (ctx: r.ObjectContext, result: SourceCompletion) => void;
 }) {
   return r.object({
@@ -391,7 +397,17 @@ export function sourceWorker(deps: {
                       sourceId,
                       archiveId,
                     });
-                  else await tracker.recordPassThrough({ meta, archiveId });
+                  else {
+                    await tracker.recordPassThrough({ meta, archiveId });
+                    for (const t of meta.transforms)
+                      deps.dispatchTransform?.(ctx, {
+                        c,
+                        plan,
+                        datasetId: meta.datasetId,
+                        transformId: t.transformId,
+                        publicationGroup: t.publicationGroup,
+                      });
+                  }
                 }
               }
               await step("ack-handoff", () => ackPendingHandoff(delivered));
@@ -427,9 +443,21 @@ export function sourceWorker(deps: {
             };
 
             const handoffRunComplete = async () => {
-              for (const { meta, tracker } of trackers)
-                if (meta.assemble)
-                  await tracker.markSourceComplete({ meta, sourceId });
+              for (const { meta, tracker } of trackers) {
+                if (meta.assemble) {
+                  const res = await tracker.markSourceComplete({
+                    meta,
+                    sourceId,
+                  });
+                  if (res?.assemblyReady && res.status !== "completed") {
+                    deps.dispatchAssembly?.(ctx, {
+                      c,
+                      plan,
+                      datasetId: meta.datasetId,
+                    });
+                  }
+                }
+              }
             };
 
             const applyOutcome = async (
