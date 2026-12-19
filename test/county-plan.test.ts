@@ -33,14 +33,16 @@ const handlersOf = (
   return (found as unknown as { object: Handlers }).object;
 };
 
-function fakeFleetCtx(
+function fakeCtx(
   key: string,
   replies: Record<string, (target: string, input: unknown) => unknown> = {},
+  clock?: () => number,
 ) {
   const state = new Map<string, unknown>();
   const sent: { to: string; key: string; method: string; input: unknown }[] =
     [];
   let now = Date.parse("2026-12-16T04:00:00Z");
+  const current = () => (clock ? clock() : now);
   const client =
     (record: boolean) => (definition: { name: string }, target: string) =>
       new Proxy(
@@ -59,42 +61,15 @@ function fakeFleetCtx(
     state,
     sent,
     tick: (ms: number) => (now += ms),
-    now: () => now,
+    now: current,
     get: async (k: string) => structuredClone(state.get(k) ?? null),
     set: (k: string, v: unknown) => state.set(k, structuredClone(v)),
     clear: (k: string) => state.delete(k),
     stateKeys: async () => [...state.keys()],
-    date: { now: async () => now },
+    date: { now: async () => current() },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
     objectClient: client(false),
     objectSendClient: client(true),
-  };
-}
-
-function fakeWorkerCtx(key: string, nowFn: () => number) {
-  const state = new Map<string, unknown>();
-  const sent: { to: string; key: string; method: string; input: unknown }[] =
-    [];
-  return {
-    key,
-    state,
-    sent,
-    get: async (k: string) => structuredClone(state.get(k) ?? null),
-    set: (k: string, v: unknown) => state.set(k, structuredClone(v)),
-    clear: (k: string) => state.delete(k),
-    stateKeys: async () => [...state.keys()],
-    date: { now: async () => nowFn() },
-    run: async (_name: string, fn: () => Promise<unknown>) => fn(),
-    objectSendClient: (definition: { name: string }, target: string) =>
-      new Proxy(
-        {},
-        {
-          get: (_t, method: string) => async (input: unknown) => {
-            sent.push({ to: definition.name, key: target, method, input });
-            return null;
-          },
-        },
-      ),
   };
 }
 
@@ -205,7 +180,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
 
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
-  const ctx = fakeFleetCtx("studio");
+  const ctx = fakeCtx("studio");
 
   // First reconcile plans once and schedules exactly ONE source worker for all three groups.
   await fleet.reconcile(ctx);
@@ -222,7 +197,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   assert.deepEqual(Object.keys(pinnedPlan.sources), ["assessor"]);
 
   // Execute the scheduled SourceWorker and confirm real fetch runs with pinned commit env only.
-  const workerCtx = fakeWorkerCtx("pinal~assessor", ctx.now);
+  const workerCtx = fakeCtx("pinal~assessor", {}, ctx.now);
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
   assert.equal(fetchCalls.length, 2);
   for (const call of fetchCalls) {
@@ -527,7 +502,7 @@ test("accepts standard CLI envelope fields and rejects malformed plans, non-full
   );
   t.after(() => runtime.close());
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
-  const ctx = fakeFleetCtx("studio");
+  const ctx = fakeCtx("studio");
   await fleet.reconcile(ctx);
   assert.equal(cliCalled, false);
   assert.equal(ctx.sent.length, 0);
@@ -597,7 +572,7 @@ test("accepts standard CLI envelope fields and rejects malformed plans, non-full
   );
   t.after(() => dupRuntime.close());
   const dupFleet = handlersOf(dupRuntime.definitions, "HarvestFleet");
-  const dupCtx = fakeFleetCtx("studio");
+  const dupCtx = fakeCtx("studio");
   await dupFleet.reconcile(dupCtx);
   assert.equal(dupCtx.sent.length, 0);
   const dupStatus = (await dupFleet.status(dupCtx)) as {
@@ -667,9 +642,12 @@ test("enforces narrowed host consent, mode contracts, and browser/credential iso
       }),
     );
     let fetches = 0;
+    let plans = 0;
     const cli: Cli = async (args) => {
-      if (args[0] === "prepare" && args[1] === "--plan")
+      if (args[0] === "prepare" && args[1] === "--plan") {
+        plans++;
         return { ok: true, report: planReport };
+      }
       fetches++;
       return { ok: true, report: {} };
     };
@@ -679,12 +657,18 @@ test("enforces narrowed host consent, mode contracts, and browser/credential iso
     });
     t.after(() => runtime.close());
     const fleet = handlersOf(runtime.definitions, "HarvestFleet");
-    const ctx = fakeFleetCtx("studio");
+    const ctx = fakeCtx("studio");
     await fleet.reconcile(ctx);
     const status = (await fleet.status(ctx)) as {
       counties: Record<string, string>;
     };
-    return { sent: ctx.sent, status: status.counties, fetches };
+    return {
+      sent: ctx.sent,
+      status: status.counties,
+      fetches,
+      plans: () => plans,
+      reconcileAgain: () => fleet.reconcile(ctx),
+    };
   }
 
   // 1. Narrowed host consent violation: county consents both hosts, but permits_services1
@@ -716,6 +700,10 @@ test("enforces narrowed host consent, mode contracts, and browser/credential iso
     assert.equal(res.sent.length, 0);
     assert.equal(res.fetches, 0);
     assert.match(res.status.sacramento, /not in consented hosts/);
+    // Valid plan stays pinned across reconcile even while preflight fails (no 5s re-plan storm).
+    await res.reconcileAgain();
+    assert.equal(res.plans(), 1);
+    assert.equal(res.sent.length, 0);
   }
 
   // 2. Bad direct CSV input on ONE source prevents ANY source of the county from starting.
@@ -1163,7 +1151,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const siteStatuses: Record<string, unknown> = {};
-  const ctx = fakeFleetCtx("studio", {
+  const ctx = fakeCtx("studio", {
     "SitePacer/status": (target) => siteStatuses[target] ?? null,
   });
 
@@ -1182,8 +1170,8 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   assert.equal(ctx.sent.length, 0);
 
   // Run both workers: permits_services1 fails, permits_services5 succeeds unblocked!
-  const w1 = fakeWorkerCtx("sacramento~permits_services1", ctx.now);
-  const w5 = fakeWorkerCtx("sacramento~permits_services5", ctx.now);
+  const w1 = fakeCtx("sacramento~permits_services1", {}, ctx.now);
+  const w5 = fakeCtx("sacramento~permits_services5", {}, ctx.now);
   await sourceWorker.advance(w1, send1.input);
   await sourceWorker.advance(w5, send5.input);
 
@@ -1381,7 +1369,7 @@ test("keeps independent per-source pacing for two source IDs on the same hostnam
 
   // HarvestFleet respects each source's independent SitePacer status even on the same hostname.
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
-  const fleetCtx = fakeFleetCtx("studio", {
+  const fleetCtx = fakeCtx("studio", {
     "SitePacer/status": (target) =>
       target === "pinal~parcel_detail" ? { challengedAt: 0 } : null,
   });
@@ -1462,13 +1450,6 @@ process.exit(2);
 
   const initial = await load();
   const preparedRecords: AcquiredRecord[] = [];
-  const completedBatches: {
-    county: string;
-    sourceId: string;
-    configCommit: string;
-    plan: CountyPlan;
-    fetched: number;
-  }[] = [];
 
   const beforeRef = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
   const realSubprocessCli = elephantCli(fakeCliPath);
@@ -1485,16 +1466,13 @@ process.exit(2);
       onRecordPrepared: async (record) => {
         preparedRecords.push(record);
       },
-      onSourceBatchCompleted: async (batch) => {
-        completedBatches.push(batch);
-      },
     },
   });
   t.after(() => runtime.close());
 
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
-  const ctx = fakeFleetCtx("studio");
+  const ctx = fakeCtx("studio");
 
   await fleet.reconcile(ctx);
   assert.deepEqual(
@@ -1504,7 +1482,7 @@ process.exit(2);
   const firstAdvance = ctx.sent[0].input;
 
   // Execute bulk SourceWorker via real subprocess CLI.
-  const workerCtx = fakeWorkerCtx("franklin~county_roll", ctx.now);
+  const workerCtx = fakeCtx("franklin~county_roll", {}, ctx.now);
   await sourceWorker.advance(workerCtx, firstAdvance);
 
   // Verify per-process env isolation (parent process.env untouched) and subprocess received COMMIT_A.
@@ -1520,20 +1498,20 @@ process.exit(2);
   assert.equal(invocations[1].ref, COMMIT_A);
   assert.ok(!invocations[1].args.includes("--data-group"));
 
-  // Verify 3.3 / 3.4 / 3.5 boundary hooks received exact metadata and staged archive exists.
+  // Verify 3.3 / 3.4 / 3.5 boundary hook received exact metadata and staged archive exists.
   assert.equal(preparedRecords.length, 1);
   assert.equal(preparedRecords[0].sourceId, "county_roll");
-  assert.equal(preparedRecords[0].sourceMode, "bulk");
-  assert.equal(preparedRecords[0].configCommit, COMMIT_A);
-  assert.equal(preparedRecords[0].recordKey, "county_roll");
-  assert.deepEqual(preparedRecords[0].datasets, ["parcels"]);
-  assert.equal(existsSync(preparedRecords[0].archivePath), true);
-  assert.equal(completedBatches.length, 1);
+  assert.equal(preparedRecords[0].plan.configCommit, COMMIT_A);
   assert.equal(
-    completedBatches[0].plan.datasets.parcels.assemble,
+    preparedRecords[0].plan.datasets.parcels.assemble,
     "split_parcels",
   );
-  assert.equal(completedBatches[0].fetched, 1);
+  assert.equal(
+    (JSON.parse(preparedRecords[0].row) as { request_identifier: string })
+      .request_identifier,
+    "county_roll",
+  );
+  assert.equal(existsSync(preparedRecords[0].archivePath), true);
 
   // Re-running SourceWorker on the same bulk run does NOT fetch a second time.
   await sourceWorker.advance(workerCtx, firstAdvance);
@@ -1554,7 +1532,8 @@ process.exit(2);
     COMMIT_A,
   );
 
-  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B.
+  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B
+  // and advancing the worker re-acquires with COMMIT_B!
   await fleet.sourceDone(ctx, workerCtx.sent[0].input);
   await fleet.reconcile(ctx);
   assert.equal(
@@ -1566,6 +1545,15 @@ process.exit(2);
     ctx.sent.map((s) => s.key),
     ["franklin~county_roll"],
   );
+  await sourceWorker.advance(workerCtx, ctx.sent[0].input);
+  assert.equal(preparedRecords.length, 2);
+  assert.equal(preparedRecords[1].plan.configCommit, COMMIT_B);
+  const allInvocations = (await readFile(logPath, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { args: string[]; ref: string | null });
+  assert.equal(allInvocations.at(-1)?.args[2], "fetch");
+  assert.equal(allInvocations.at(-1)?.ref, COMMIT_B);
 });
 
 const restateBinary = process.env.RESTATE_SERVER;

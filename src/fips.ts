@@ -3206,16 +3206,8 @@ export function resolveStateCounty(
   state: string,
   countyName: string,
 ): { county: string; fips: string } | null {
-  const prefix = state + "/";
-  const stateSuffix = new RegExp("-" + state + "$", "i");
-  const key = slug(countyName);
-  const plain = slug(countyName.replace(stateSuffix, ""));
-  const lookup = (value: string) =>
-    countyNames.get(prefix + value.replaceAll("-", ""));
-  const county = lookup(key) ?? lookup(plain);
-  if (!county) return null;
-  const fips = codes[prefix + county];
-  return fips ? { county, fips } : null;
+  const r = resolveCounty(countyName, { state });
+  return r.fips ? { county: r.county, fips: r.fips } : null;
 }
 
 // Strict canonical identity check for shared-input counties: rejects unknown

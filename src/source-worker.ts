@@ -6,12 +6,12 @@ import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { listRows, localCdpUrl, prepareRun, readList } from "./cli-prepare.ts";
 import {
   pinnedCli,
-  sourcePaths,
   type CountyPlan,
   type SourceAcquisitionSink,
   type SourceMode,
 } from "./county-plan.ts";
-import { lock, type Cli } from "./mortgage-publish.ts";
+import { paced } from "./mining-worker.ts";
+import { lock } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -40,9 +40,10 @@ export type SourceCompletion = {
   fetched?: boolean;
 };
 
+type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
   pass?: string;
-  retries?: { date: string; run: string; due: number; attempt: number }[];
+  retries?: Retry[];
   retried?: boolean;
   list?: string;
   listDone?: boolean;
@@ -50,57 +51,9 @@ type SourceProgress = SourceWorkerStatus & {
   bulkDone?: boolean;
 };
 
-function paced(cli: Cli, gate: Gate): Cli {
-  return async (args, timeout, env) => {
-    const id = await gate.acquire().catch(() => null);
-    if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
-    let status = 500;
-    let retryAfter: string | undefined;
-    try {
-      const response = await cli(args, timeout, env);
-      const report = response.report as {
-        error_kind?: string;
-        retry_after?: string;
-        retry_after_seconds?: number;
-      };
-      if (response.ok) status = 200;
-      else if (report?.error_kind === "rate_limited") {
-        status = 429;
-        retryAfter =
-          report.retry_after ?? report.retry_after_seconds?.toString();
-      }
-      return response;
-    } finally {
-      await gate.release(id, status, retryAfter);
-    }
-  };
-}
-
-function recordKeyFor(row: string): string {
-  try {
-    const parsed = JSON.parse(row) as { request_identifier?: unknown };
-    if (
-      typeof parsed?.request_identifier === "string" &&
-      parsed.request_identifier.trim()
-    )
-      return parsed.request_identifier;
-  } catch {}
-  return createHash("sha256").update(row).digest("hex");
-}
-
-function datasetsForSource(plan: CountyPlan, sourceId: string): string[] {
-  return Object.entries(plan.datasets)
-    .filter(([, dataset]) => dataset.sources.includes(sourceId))
-    .map(([datasetId]) => datasetId);
-}
-
 export function sourceWorker(deps: {
   root: string;
-  verify: (
-    c: SharedCounty,
-    plan: CountyPlan,
-    sourceId: string,
-  ) => Promise<void>;
+  verify: (c: SharedCounty) => Promise<void>;
   gate: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   resolve: ResolveCli;
   sink?: SourceAcquisitionSink;
@@ -148,7 +101,7 @@ export function sourceWorker(deps: {
             delete s.blockedUntil;
             delete s.running;
 
-            const verify = () => deps.verify(c, plan, sourceId);
+            const verify = () => deps.verify(c);
             const step = async <T>(name: string, fn: () => Promise<T>) => {
               ctx.set("status", { ...s, running: true });
               const output = await ctx.run(name, async () => {
@@ -170,7 +123,12 @@ export function sourceWorker(deps: {
               return output;
             };
 
-            const { sourceRoot } = sourcePaths(deps.root, c.county, sourceId);
+            const sourceRoot = join(
+              deps.root,
+              "prepare-sources",
+              c.county,
+              sourceId,
+            );
             const script = [
               "--state",
               c.state,
@@ -179,7 +137,6 @@ export function sourceWorker(deps: {
               "--source",
               sourceId,
             ];
-            const datasets = datasetsForSource(plan, sourceId);
             const target: PacingTarget = {
               county: c.county,
               sourceId,
@@ -190,85 +147,63 @@ export function sourceWorker(deps: {
             const runBatch = async (
               runId: string,
               range: { from: string; to: string },
-              list?: object[],
+              loadRows?: () => Promise<object[]>,
             ) => {
-              const dir = join(sourceRoot, runId);
-              const completed = join(sourceRoot, ".completed");
-              await mkdir(completed, { recursive: true });
-              const { cli } = await deps.resolve();
-              const gatedCli = paced(
-                pinnedCli(cli, plan.configCommit),
-                deps.gate(target, verify),
-              );
-              return prepareRun({
-                county: `${c.county}.${sourceId}`,
-                script,
-                params: resolved.params,
-                ...range,
-                runDir: dir,
-                cli: gatedCli,
-                cdpUrl: resolved.profileDir
-                  ? await localCdpUrl(resolved.profileDir)
-                  : undefined,
-                minGapMs: 0,
-                timeoutMs: resolved.timeoutMs,
-                limit: resolved.batchSize ?? 10,
-                list,
-                receipt: join(completed, basename(dir) + ".json"),
-                onDelivered: deps.sink?.onRecordPrepared
-                  ? async ({ recordIndex, row, archivePath }) => {
-                      await deps.sink!.onRecordPrepared!({
-                        county: c.county,
-                        canonicalCounty: plan.county,
-                        state: c.state,
-                        fips: plan.fips,
-                        sourceId,
-                        sourceMode: planned.mode,
-                        configCommit: plan.configCommit,
-                        runId,
-                        recordIndex,
-                        recordKey: recordKeyFor(row),
-                        archivePath,
-                        datasets,
-                      });
-                    }
-                  : undefined,
-                log: console.warn,
-              });
-            };
-
-            const notifyBatch = async (fetched: number) => {
-              if (fetched > 0 && deps.sink?.onSourceBatchCompleted) {
-                await step("batch-notify", async () => {
-                  await deps.sink!.onSourceBatchCompleted!({
-                    county: c.county,
-                    sourceId,
-                    configCommit: plan.configCommit,
-                    plan,
-                    fetched,
-                  });
+              const release = await lock(sourceRoot);
+              try {
+                const list = loadRows ? await loadRows() : undefined;
+                const dir = join(sourceRoot, runId);
+                const completed = join(sourceRoot, ".completed");
+                await mkdir(completed, { recursive: true });
+                const { cli } = await deps.resolve();
+                const gatedCli = paced(
+                  pinnedCli(cli, plan.configCommit),
+                  deps.gate(target, verify),
+                );
+                const { fetched, more, retryOnly, stopped } = await prepareRun({
+                  county: `${c.county}.${sourceId}`,
+                  script,
+                  params: resolved.params,
+                  ...range,
+                  runDir: dir,
+                  cli: gatedCli,
+                  cdpUrl: resolved.profileDir
+                    ? await localCdpUrl(resolved.profileDir)
+                    : undefined,
+                  minGapMs: 0,
+                  timeoutMs: resolved.timeoutMs,
+                  limit: resolved.batchSize ?? 10,
+                  list,
+                  receipt: join(completed, basename(dir) + ".json"),
+                  onDelivered: deps.sink?.onRecordPrepared
+                    ? ({ recordIndex, row, archivePath }) =>
+                        deps.sink!.onRecordPrepared!({
+                          county: c.county,
+                          sourceId,
+                          runId,
+                          recordIndex,
+                          row,
+                          archivePath,
+                          plan,
+                        })
+                    : undefined,
+                  log: console.warn,
                 });
+                return { fetched, more, retryOnly, stopped };
+              } finally {
+                await release();
               }
             };
 
-            const finishStaticRun = async (
+            const applyOutcome = async (
+              retries: Retry[],
+              retry: Retry | undefined,
+              date: string,
               runId: string,
-              retries: NonNullable<SourceProgress["retries"]>,
-              retry: NonNullable<SourceProgress["retries"]>[number] | undefined,
-              run: {
-                fetched: number;
-                more: boolean;
-                retryOnly: boolean;
-                stopped?: {
-                  reason: "rate_limited";
-                  retryAfterSeconds?: number;
-                };
-              },
-              onComplete: () => void,
+              run: Awaited<ReturnType<typeof runBatch>>,
             ) => {
               s.prepared = (s.prepared ?? 0) + run.fetched;
               result.fetched = run.fetched > 0;
-              await notifyBatch(run.fetched);
               const end = await ctx.date.now();
               if (run.stopped) {
                 s.blockedUntil =
@@ -277,40 +212,50 @@ export function sourceWorker(deps: {
                     retryMs,
                     (run.stopped.retryAfterSeconds ?? 0) * 1000,
                   );
-              } else {
-                const remaining = retry
-                  ? retries.filter((r) => r !== retry)
-                  : [...retries];
-                const attempt = retry?.attempt ?? 0;
-                if (run.retryOnly || (retry && run.more)) {
-                  remaining.push({
-                    date: runId,
-                    run: runId,
-                    attempt: run.retryOnly ? attempt + 1 : 0,
-                    due:
-                      end +
-                      (run.retryOnly
-                        ? Math.min(86400000, retryMs * 2 ** attempt)
-                        : 0),
-                  });
-                }
-                s.retries = remaining;
-                if (!run.more) onComplete();
+                return { end, stopped: true };
+              }
+              if (retry) retries.splice(retries.indexOf(retry), 1);
+              const attempt = retry?.attempt ?? 0;
+              if (run.retryOnly || (retry && run.more)) {
+                retries.push({
+                  date,
+                  run: runId,
+                  attempt: run.retryOnly ? attempt + 1 : 0,
+                  due:
+                    end +
+                    (run.retryOnly
+                      ? Math.min(86400000, retryMs * 2 ** attempt)
+                      : 0),
+                });
+              }
+              return { end, stopped: false };
+            };
+
+            const finishStatic = async (
+              runId: string,
+              retries: Retry[],
+              retry: Retry | undefined,
+              run: Awaited<ReturnType<typeof runBatch>>,
+              onDone: () => void,
+            ) => {
+              const { stopped } = await applyOutcome(
+                retries,
+                retry,
+                runId,
+                runId,
+                run,
+              );
+              if (!stopped) {
+                s.retries = retries;
+                if (!run.more) onDone();
                 else if (!run.retryOnly) result.again = true;
                 else s.error = "Waiting to retry failed preparation";
               }
               ctx.set("status", s);
             };
 
-            if (
-              planned.mode === "direct" ||
-              (planned.mode === "bulk" && resolved.list)
-            ) {
+            if (resolved.list) {
               const listPath = resolved.list;
-              if (!listPath)
-                throw new r.TerminalError(
-                  `${sourceId} direct mode requires a CSV list file`,
-                );
               let input: Awaited<ReturnType<typeof readList>> | undefined;
               const progress = await step("list-progress", async () => {
                 input = await readList(listPath);
@@ -323,41 +268,28 @@ export function sourceWorker(deps: {
                 for (const row of rows) if (fetched.has(row)) prepared++;
                 return { list: input.id, expected: rows.size, prepared };
               });
-              if (!progress) {
-                ctx.set("status", s);
-                return;
-              }
+              if (!progress) return void ctx.set("status", s);
               Object.assign(s, progress, { listDone: false });
               const listId = s.list!;
               const retries = (s.retries ?? []).filter((r) => r.run === listId);
               const retry = retries.find((r) => r.due <= now);
               if (retries.length && !retry) {
                 s.error = "Waiting to retry failed preparation";
-                ctx.set("status", s);
-                return;
+                return void ctx.set("status", s);
               }
-              const run = await step("prepare", async () => {
-                const release = await lock(sourceRoot);
-                try {
+              const run = await step("prepare", () =>
+                runBatch(listId, { from: listId, to: listId }, async () => {
                   if (!input) {
                     input = await readList(listPath);
                     if (input.id !== listId) throw Error("List changed");
                   }
-                  const { fetched, more, retryOnly, stopped } = await runBatch(
-                    listId,
-                    { from: listId, to: listId },
-                    input.rows,
-                  );
-                  return { fetched, more, retryOnly, stopped };
-                } finally {
-                  await release();
-                }
-              });
-              await finishStaticRun(listId, retries, retry, run, () => {
+                  return input.rows;
+                }),
+              );
+              return await finishStatic(listId, retries, retry, run, () => {
                 s.listDone = true;
                 s.prepared = s.expected;
               });
-              return;
             }
 
             if (planned.mode === "bulk") {
@@ -373,10 +305,8 @@ export function sourceWorker(deps: {
                   )
                   .digest("hex")
                   .slice(0, 12);
-              if (s.bulkRun === bulkRun && s.bulkDone) {
-                ctx.set("status", s);
-                return;
-              }
+              if (s.bulkRun === bulkRun && s.bulkDone)
+                return void ctx.set("status", s);
               s.bulkRun = bulkRun;
               s.bulkDone = false;
               s.expected = 1;
@@ -386,27 +316,17 @@ export function sourceWorker(deps: {
               const retry = retries.find((r) => r.due <= now);
               if (retries.length && !retry) {
                 s.error = "Waiting to retry failed preparation";
-                ctx.set("status", s);
-                return;
+                return void ctx.set("status", s);
               }
-              const run = await step("prepare", async () => {
-                const release = await lock(sourceRoot);
-                try {
-                  const { fetched, more, retryOnly, stopped } = await runBatch(
-                    bulkRun,
-                    { from: bulkRun, to: bulkRun },
-                    [{ request_identifier: sourceId }],
-                  );
-                  return { fetched, more, retryOnly, stopped };
-                } finally {
-                  await release();
-                }
-              });
-              await finishStaticRun(bulkRun, retries, retry, run, () => {
+              const run = await step("prepare", () =>
+                runBatch(bulkRun, { from: bulkRun, to: bulkRun }, async () => [
+                  { request_identifier: sourceId, run: bulkRun },
+                ]),
+              );
+              return await finishStatic(bulkRun, retries, retry, run, () => {
                 s.bulkDone = true;
                 s.prepared = 1;
               });
-              return;
             }
 
             // list mode (date windows: recent + backfill + retries)
@@ -445,42 +365,18 @@ export function sourceWorker(deps: {
               retry?.run ??
               date +
                 (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
-            const run = await step("prepare", async () => {
-              const release = await lock(sourceRoot);
-              try {
-                const { fetched, more, retryOnly, stopped } = await runBatch(
-                  runId,
-                  { from: date, to: date },
-                );
-                return { fetched, more, retryOnly, stopped };
-              } finally {
-                await release();
-              }
-            });
-            s.prepared = (s.prepared ?? 0) + run.fetched;
-            result.fetched = run.fetched > 0;
-            await notifyBatch(run.fetched);
-            const end = await ctx.date.now();
-            if (run.stopped) {
-              s.blockedUntil =
-                end +
-                Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
-            } else {
+            const run = await step("prepare", () =>
+              runBatch(runId, { from: date, to: date }),
+            );
+            const { end, stopped } = await applyOutcome(
+              retries,
+              retry,
+              date,
+              runId,
+              run,
+            );
+            if (!stopped) {
               s.retried = !!retry;
-              if (retry) retries.splice(retries.indexOf(retry), 1);
-              const attempt = retry?.attempt ?? 0;
-              if (run.retryOnly || (retry && run.more)) {
-                retries.push({
-                  date,
-                  run: runId,
-                  attempt: run.retryOnly ? attempt + 1 : 0,
-                  due:
-                    end +
-                    (run.retryOnly
-                      ? Math.min(86400000, retryMs * 2 ** attempt)
-                      : 0),
-                });
-              }
               if (!retry && (!run.more || run.retryOnly)) {
                 if (!recent) s.cursor = day(date, -1);
                 else if (date > recent.from) recent.to = day(date, -1);

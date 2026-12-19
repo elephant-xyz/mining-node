@@ -8,6 +8,8 @@ import {
   resolveSourceConfig,
   type Config,
   type County,
+  type PacingPolicy,
+  type SharedInputCountyConfig,
 } from "./config.ts";
 import {
   planCounty,
@@ -31,14 +33,10 @@ import {
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 import { miningWorker, type Completion } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
-import { resolveCli } from "./prepare-cli.ts";
+import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
-import {
-  sourceWorker,
-  type SharedCounty,
-  type SourceCompletion,
-} from "./source-worker.ts";
+import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -78,23 +76,7 @@ export function services(
   const ownerKey = (name: string) => "progress/owners/" + name + ".json";
   const owner = (c: Config["counties"][string]) =>
     Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
-  let cliRelease: ReturnType<typeof resolveCli> | undefined;
-  let cliRefreshAt = 0;
-  function resolveSharedCli() {
-    if (!cliRelease || Date.now() >= cliRefreshAt) {
-      cliRefreshAt = Date.now() + 900000;
-      const previous = cliRelease;
-      cliRelease = (options?.resolve?.() ?? resolveCli(root)).catch((e) => {
-        if (previous) {
-          console.warn("CLI refresh failed, keeping the last verified release");
-          return previous;
-        }
-        cliRelease = undefined;
-        throw e;
-      });
-    }
-    return cliRelease;
-  }
+  const resolveSharedCli = sharedCli(root, options?.resolve);
   async function verify(c: County) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -111,24 +93,6 @@ export function services(
       !(await archive.get(ownerKey(c.county)))?.equals(owner(c))
     )
       throw Error("Assignment changed");
-  }
-  async function verifySource(
-    c: SharedCounty,
-    plan: CountyPlan,
-    sourceId: string,
-  ) {
-    await verify(c);
-    const planned = Object.hasOwn(plan.sources, sourceId)
-      ? plan.sources[sourceId]
-      : undefined;
-    if (!planned) throw Error("Source not in pinned plan: " + sourceId);
-    const resolved = resolveSourceConfig(c, sourceId);
-    if (
-      !resolved.hosts.some(
-        (h) => h.toLowerCase() === planned.host.toLowerCase(),
-      )
-    )
-      throw Error("Host consent changed for " + sourceId);
   }
   const starts = new Map<string, Promise<number>>();
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
@@ -507,12 +471,52 @@ export function services(
   const sources = sourceWorker({
     root,
     gate: sourceGate,
-    verify: verifySource,
+    verify,
     resolve: resolveSharedCli,
     sink: options?.sink,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
+  async function siteState(
+    ctx: r.ObjectContext,
+    siteName: string,
+    pacing: PacingPolicy,
+    now: number,
+  ) {
+    const site = await ctx.objectClient(pacer, siteName).status();
+    const challenged =
+      site?.challengedAt !== undefined &&
+      site.challengedAt >= pacing.clearChallenge;
+    const group = pacing.group;
+    const next = Math.max(
+      site?.next ?? 0,
+      group
+        ? ((await ctx.objectClient(providerPacer, group.name).status()) ?? 0)
+        : 0,
+    );
+    return { challenged, cooldown: next - now > 15000 ? next : undefined };
+  }
+  async function ownerState(
+    ctx: r.ObjectContext,
+    name: string,
+    c: SharedInputCountyConfig,
+    claim: boolean,
+  ) {
+    return ctx.run(
+      (claim ? "claim-owner:" : "check-owner:") + name,
+      async () => {
+        try {
+          const assigned = await archive.get(ownerKey(name));
+          if (!assigned) {
+            if (claim) await archive.put(ownerKey(name), owner(c));
+          } else if (!assigned.equals(owner(c))) return "owner mismatch";
+          return null;
+        } catch {
+          return "assignment error";
+        }
+      },
+    );
+  }
   const fleet = r.object({
     name: "HarvestFleet",
     handlers: {
@@ -630,23 +634,9 @@ export function services(
           }
           if (isSharedInputCounty(c)) {
             const now = await ctx.date.now();
-            const ownerCheck = await ctx.run(
-              "check-owner:" + name,
-              async () => {
-                try {
-                  const assigned = await archive.get(ownerKey(name));
-                  if (assigned && !assigned.equals(owner(c))) return "mismatch";
-                  return "ok";
-                } catch {
-                  return "error";
-                }
-              },
-            );
-            if (ownerCheck !== "ok") {
-              counties[name] =
-                ownerCheck === "mismatch"
-                  ? "owner mismatch"
-                  : "assignment error";
+            const ownerError = await ownerState(ctx, name, c, false);
+            if (ownerError) {
+              counties[name] = ownerError;
               continue;
             }
 
@@ -677,15 +667,13 @@ export function services(
                 counties[name] = "draining";
                 continue;
               }
-              const configSnapshot = JSON.stringify(c);
-              const lastFailedConfig = await ctx.get<string>(
-                "planConfig:" + name,
-              );
-              const retryAfter =
-                (await ctx.get<number>("planAfter:" + name)) ?? 0;
-              if (lastFailedConfig === configSnapshot && retryAfter > now) {
-                counties[name] =
-                  (await ctx.get<string>("planError:" + name)) ?? "plan error";
+              const failed = await ctx.get<{
+                fingerprint: string;
+                after: number;
+                error: string;
+              }>("planFailure:" + name);
+              if (failed?.fingerprint === fingerprint && failed.after > now) {
+                counties[name] = failed.error;
                 continue;
               }
               const planned = await ctx.run("plan:" + name, async () => {
@@ -703,85 +691,58 @@ export function services(
                 }
               });
               if (!planned.ok) {
-                const msg = "plan error: " + planned.error.slice(0, 200);
-                ctx.set("planAfter:" + name, now + c.retryMs);
-                ctx.set("planConfig:" + name, configSnapshot);
-                ctx.set("planError:" + name, msg);
-                counties[name] = msg;
+                const error = "plan error: " + planned.error.slice(0, 200);
+                ctx.set("planFailure:" + name, {
+                  fingerprint,
+                  after: now + c.retryMs,
+                  error,
+                });
+                counties[name] = error;
                 continue;
               }
               plan = planned.plan;
-            }
-
-            const preflight = await ctx.run("validate:" + name, async () => {
-              try {
-                const resolved = await validatePlannedCounty(
-                  cfg,
-                  name,
-                  c,
-                  plan,
-                );
-                return { ok: true as const, sources: [...resolved.entries()] };
-              } catch (e) {
-                return {
-                  ok: false as const,
-                  error: e instanceof Error ? e.message : String(e),
-                };
-              }
-            });
-            if (!preflight.ok) {
-              counties[name] = "config error: " + preflight.error.slice(0, 200);
-              continue;
-            }
-
-            const claimed = await ctx.run("claim-owner:" + name, async () => {
-              try {
-                const assigned = await archive.get(ownerKey(name));
-                if (!assigned) await archive.put(ownerKey(name), owner(c));
-                else if (!assigned.equals(owner(c))) return "mismatch";
-                return "ok";
-              } catch {
-                return "error";
-              }
-            });
-            if (claimed !== "ok") {
-              counties[name] =
-                claimed === "mismatch" ? "owner mismatch" : "assignment error";
-              continue;
-            }
-
-            if (existing?.fingerprint !== fingerprint) {
               ctx.set("plan:" + name, { plan, fingerprint });
-              ctx.clear("planAfter:" + name);
-              ctx.clear("planConfig:" + name);
-              ctx.clear("planError:" + name);
+              ctx.clear("planFailure:" + name);
               const afterPrefix = "after:source:" + name + "~";
               for (const key of await ctx.stateKeys())
                 if (key.startsWith(afterPrefix)) ctx.clear(key);
             }
 
+            const preflightError = await ctx.run(
+              "validate:" + name,
+              async () => {
+                try {
+                  await validatePlannedCounty(cfg, name, c, plan);
+                  return null;
+                } catch (e) {
+                  return e instanceof Error ? e.message : String(e);
+                }
+              },
+            );
+            if (preflightError) {
+              counties[name] = "config error: " + preflightError.slice(0, 200);
+              continue;
+            }
+
+            const claimError = await ownerState(ctx, name, c, true);
+            if (claimError) {
+              counties[name] = claimError;
+              continue;
+            }
+
             const states: string[] = [];
-            for (const [sourceId, resolved] of preflight.sources) {
-              const site = await ctx
-                .objectClient(pacer, resolved.site)
-                .status();
-              const challenged =
-                site?.challengedAt !== undefined &&
-                site.challengedAt >= resolved.pacing.clearChallenge;
+            for (const sourceId of Object.keys(plan.sources)) {
+              const resolved = resolveSourceConfig(c, sourceId);
+              const { challenged, cooldown } = await siteState(
+                ctx,
+                resolved.site,
+                resolved.pacing,
+                now,
+              );
               if (challenged) {
                 states.push("challenge");
                 continue;
               }
-              const group = resolved.pacing.group;
-              const next = Math.max(
-                site?.next ?? 0,
-                group
-                  ? ((await ctx
-                      .objectClient(providerPacer, group.name)
-                      .status()) ?? 0)
-                  : 0,
-              );
-              const cooldown = next - now > 15000 ? next : undefined;
               if (cooldown) {
                 states.push("cooldown");
                 continue;
@@ -810,33 +771,24 @@ export function services(
               });
               states.push("assigned");
             }
-            counties[name] = states.includes("assigned")
-              ? "assigned"
-              : states.includes("running")
-                ? "running"
-                : states.includes("cooldown")
-                  ? "cooldown"
-                  : "challenge";
+            counties[name] = [
+              "assigned",
+              "running",
+              "cooldown",
+              "challenge",
+            ].find((s) => states.includes(s))!;
             continue;
           }
-          const site = await ctx.objectClient(pacer, c.site).status();
-          const challenged =
-            site?.challengedAt !== undefined &&
-            site.challengedAt >= c.pacing.clearChallenge;
+          const { challenged, cooldown } = await siteState(
+            ctx,
+            c.site,
+            c.pacing,
+            await ctx.date.now(),
+          );
           if (challenged && !c.prepare) {
             counties[name] = "challenge";
             continue;
           }
-          const group = c.pacing.group;
-          const next = Math.max(
-            site?.next ?? 0,
-            group
-              ? ((await ctx.objectClient(providerPacer, group.name).status()) ??
-                  0)
-              : 0,
-          );
-          const cooldown =
-            next - (await ctx.date.now()) > 15000 ? next : undefined;
           if (await ctx.get("busy:" + name)) {
             counties[name] = cooldown ? "cooldown" : "running";
             continue;

@@ -203,10 +203,9 @@ export function sitePacer(load: () => Promise<Config>) {
           if (!state?.leases[request.id]) return false;
           state.challengedAt = clear;
         } else {
-          const target = await ctx.run("policy", async () => {
-            const cfg = await load().catch(() => null);
-            return resolvePacingTarget(cfg, request.county, request.sourceId);
-          });
+          const target = await ctx.run("policy", async () =>
+            resolvePacingTarget(await load(), request.county, request.sourceId),
+          );
           if (
             target?.site !== ctx.key ||
             request.clear !== target.pacing.clearChallenge ||
@@ -233,9 +232,7 @@ export function requestGate(
   verify: () => Promise<void>,
   starts: Map<string, Promise<number>>,
 ): Gate & { blocked: boolean } {
-  const payload = c.sourceId
-    ? { county: c.county, sourceId: c.sourceId }
-    : { county: c.county };
+  const payload = { county: c.county, sourceId: c.sourceId };
   async function post<T>(method: string, body: object): Promise<T> {
     const res = await fetch(ingress + "/SitePacer/" + c.site + "/" + method, {
       method: "POST",

@@ -1,12 +1,13 @@
-import { createHash } from "node:crypto";
-import { join, resolve as resolvePath } from "node:path";
+import { resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import {
+  checkInteractiveIsolation,
   isSharedInputCounty,
+  logicalIdPattern,
+  policyTracker,
   resolveSourceConfig,
   type Config,
-  type PacingPolicy,
-  type ResolvedSourceConfig,
+  type InteractiveEndpoint,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import { localCdpUrl, readList } from "./cli-prepare.ts";
@@ -14,25 +15,50 @@ import { canonicalCounty, resolveCounty, resolveStateCounty } from "./fips.ts";
 import { short, type Cli } from "./mortgage-publish.ts";
 
 export const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/;
-const LOGICAL_ID = /^[a-z][a-z0-9_-]{0,63}$/;
-const FQDN_HOST =
-  /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
 
-export type SourceMode = "direct" | "list" | "bulk";
+const logicalIdSchema = z.string().regex(logicalIdPattern);
+const fqdnHost = z
+  .hostname()
+  .refine((h) => h.includes(".") && h === h.toLowerCase());
+const sourceSchema = z.strictObject({
+  mode: z.enum(["direct", "list", "bulk"]),
+  host: fqdnHost,
+});
+const datasetSchema = z
+  .strictObject({
+    sources: z.array(logicalIdSchema).min(1),
+    assemble: logicalIdSchema.nullish(),
+  })
+  .transform(({ sources, assemble }) =>
+    assemble ? { sources, assemble } : { sources },
+  );
+const transformSchema = z.strictObject({
+  dataset: logicalIdSchema,
+});
+const planEnvelopeSchema = z.object({
+  command: z.literal("prepare"),
+  operation: z.string().optional(),
+  ok: z.boolean().optional(),
+  passed: z.boolean().optional(),
+  error: z.unknown().optional(),
+  error_kind: z.unknown().optional(),
+  input: z.strictObject({
+    state: z.string().regex(/^[A-Z]{2}$/),
+    county: z.string().min(1),
+    data_groups: z.array(z.string().min(1)).min(1),
+  }),
+  version: z.literal(1),
+  config_commit: z.string().regex(FULL_COMMIT_SHA),
+  sources: z.record(logicalIdSchema, sourceSchema),
+  datasets: z.record(logicalIdSchema, datasetSchema),
+  transforms: z.record(logicalIdSchema, transformSchema),
+  publications: z.record(z.string().min(1), z.array(logicalIdSchema).min(1)),
+});
 
-export type PlannedSource = {
-  mode: SourceMode;
-  host: string;
-};
-
-export type PlannedDataset = {
-  sources: string[];
-  assemble?: string;
-};
-
-export type PlannedTransform = {
-  dataset: string;
-};
+export type PlannedSource = z.infer<typeof sourceSchema>;
+export type SourceMode = PlannedSource["mode"];
+export type PlannedDataset = z.infer<typeof datasetSchema>;
+export type PlannedTransform = z.infer<typeof transformSchema>;
 
 export type CountyPlan = {
   version: 1;
@@ -53,84 +79,26 @@ export type PinnedCountyPlan = {
   fingerprint: string;
 };
 
-/** 3.3 / 3.4 integration boundary: one durably staged prepared source record. */
+/** 3.3 / 3.4 / 3.5 integration boundary: at-least-once handoff of one staged source record. */
 export type AcquiredRecord = {
   county: string;
-  canonicalCounty: string;
-  state: string;
-  fips: string;
   sourceId: string;
-  sourceMode: SourceMode;
-  configCommit: string;
   runId: string;
   recordIndex: number;
-  recordKey: string;
+  row: string;
   archivePath: string;
-  datasets: string[];
+  plan: CountyPlan;
 };
 
-/** 3.3 / 3.4 / 3.5 integration hooks invoked by SourceWorker after durable staging. */
 export type SourceAcquisitionSink = {
   onRecordPrepared?(record: AcquiredRecord): Promise<void>;
-  onSourceBatchCompleted?(batch: {
-    county: string;
-    sourceId: string;
-    configCommit: string;
-    plan: CountyPlan;
-    fetched: number;
-  }): Promise<void>;
 };
 
-const logicalIdSchema = z.string().regex(LOGICAL_ID);
-const sourceSchema = z.strictObject({
-  mode: z.enum(["direct", "list", "bulk"]),
-  host: z.string().regex(FQDN_HOST),
-});
-const datasetSchema = z.strictObject({
-  sources: z.array(logicalIdSchema).min(1),
-  assemble: logicalIdSchema.nullish(),
-});
-const transformSchema = z.strictObject({
-  dataset: logicalIdSchema,
-});
-const planInputSchema = z.strictObject({
-  state: z.string().regex(/^[A-Z]{2}$/),
-  county: z.string().min(1),
-  data_groups: z.array(z.string().min(1)).min(1),
-});
-const planEnvelopeSchema = z.object({
-  command: z.literal("prepare"),
-  operation: z.string().optional(),
-  ok: z.boolean().optional(),
-  passed: z.boolean().optional(),
-  error: z.unknown().optional(),
-  error_kind: z.unknown().optional(),
-  input: planInputSchema,
-  version: z.literal(1),
-  config_commit: z.string().regex(FULL_COMMIT_SHA),
-  sources: z.record(logicalIdSchema, sourceSchema),
-  datasets: z.record(logicalIdSchema, datasetSchema),
-  transforms: z.record(logicalIdSchema, transformSchema),
-  publications: z.record(z.string().min(1), z.array(logicalIdSchema).min(1)),
-});
+const hasDuplicates = (items: readonly string[]) =>
+  new Set(items).size !== items.length;
 
-function hasDuplicates(items: readonly string[]): boolean {
-  return new Set(items).size !== items.length;
-}
-
-function canonicalGroupKey(name: string): string {
-  return name.trim().toLowerCase().replaceAll("_", " ").replace(/\s+/g, " ");
-}
-
-export function sourcePaths(root: string, county: string, sourceId: string) {
-  return {
-    sourceRoot: join(root, "prepare-sources", county, sourceId),
-  };
-}
-
-export function sourceWorkerKey(county: string, sourceId: string): string {
-  return `${county}~${sourceId}`;
-}
+export const sourceWorkerKey = (county: string, sourceId: string) =>
+  `${county}~${sourceId}`;
 
 export function pinnedCli(cli: Cli, configCommit: string): Cli {
   if (!FULL_COMMIT_SHA.test(configCommit))
@@ -147,17 +115,13 @@ export function planFingerprint(
   c: SharedInputCountyConfig,
 ): string {
   const canonical = canonicalCounty(name, c);
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        state: c.state,
-        county: canonical.county,
-        fips: canonical.fips,
-        dataGroups: c.dataGroups,
-        generation: c.generation,
-      }),
-    )
-    .digest("hex");
+  return JSON.stringify([
+    c.state,
+    canonical.county,
+    canonical.fips,
+    c.dataGroups,
+    c.generation,
+  ]);
 }
 
 export function parseCountyPlan(
@@ -172,9 +136,9 @@ export function parseCountyPlan(
   const plan = parsed.data;
   if (plan.ok === false || plan.passed === false)
     throw Error("CLI prepare --plan reported failure");
-  if (plan.error !== undefined && plan.error !== null)
+  if (plan.error != null)
     throw Error("CLI prepare --plan returned error: " + short(plan.error));
-  if (plan.error_kind !== undefined && plan.error_kind !== null)
+  if (plan.error_kind != null)
     throw Error(
       "CLI prepare --plan returned error_kind: " + short(plan.error_kind),
     );
@@ -195,36 +159,22 @@ export function parseCountyPlan(
       `Plan county ${plan.input.county} conflicts with canonical identity ${canonical.county} (${canonical.fips})`,
     );
 
-  if (hasDuplicates(plan.input.data_groups))
-    throw Error("Plan input.data_groups contains duplicates");
-  const requestedSet = new Set(c.dataGroups);
+  const requested = new Set(c.dataGroups);
   if (
-    plan.input.data_groups.length !== requestedSet.size ||
-    plan.input.data_groups.some((g) => !requestedSet.has(g))
+    hasDuplicates(plan.input.data_groups) ||
+    plan.input.data_groups.length !== requested.size ||
+    plan.input.data_groups.some((g) => !requested.has(g))
   )
     throw Error("Plan input.data_groups does not match requested dataGroups");
 
-  const pubEntries = Object.entries(plan.publications);
-  const pubCanonicalKeys = new Set<string>();
-  for (const [group] of pubEntries) {
-    const key = canonicalGroupKey(group);
-    if (pubCanonicalKeys.has(key))
-      throw Error("Duplicate canonical publication group: " + group);
-    pubCanonicalKeys.add(key);
-    if (!requestedSet.has(group))
+  const pubKeys = Object.keys(plan.publications);
+  for (const group of pubKeys)
+    if (!requested.has(group))
       throw Error("Plan includes unrelated publication group: " + group);
-  }
-  if (pubEntries.length !== requestedSet.size)
+  if (pubKeys.length !== requested.size)
     throw Error("Plan is missing one or more requested publication groups");
 
-  const sourceIds = Object.keys(plan.sources);
-  const datasetIds = Object.keys(plan.datasets);
-  const transformIds = Object.keys(plan.transforms);
-  if (!sourceIds.length || !datasetIds.length || !transformIds.length)
-    throw Error("Plan graph maps must be non-empty");
-
   const referencedSources = new Set<string>();
-  const normalizedDatasets: Record<string, PlannedDataset> = {};
   for (const [datasetId, dataset] of Object.entries(plan.datasets)) {
     if (hasDuplicates(dataset.sources))
       throw Error(`Dataset ${datasetId} lists duplicate sources`);
@@ -237,52 +187,31 @@ export function parseCountyPlan(
     }
     if (dataset.sources.length > 1 && !dataset.assemble)
       throw Error(`Multi-source dataset ${datasetId} requires an assembler`);
-    normalizedDatasets[datasetId] = dataset.assemble
-      ? { sources: [...dataset.sources], assemble: dataset.assemble }
-      : { sources: [...dataset.sources] };
   }
-  for (const sourceId of sourceIds)
+  for (const sourceId of Object.keys(plan.sources))
     if (!referencedSources.has(sourceId))
       throw Error(`Plan includes unreferenced source ${sourceId}`);
 
   const referencedDatasets = new Set<string>();
-  const normalizedTransforms: Record<string, PlannedTransform> = {};
   for (const [transformId, transform] of Object.entries(plan.transforms)) {
     if (!Object.hasOwn(plan.datasets, transform.dataset))
       throw Error(
         `Transform ${transformId} references unknown dataset ${transform.dataset}`,
       );
     referencedDatasets.add(transform.dataset);
-    normalizedTransforms[transformId] = { dataset: transform.dataset };
   }
-  for (const datasetId of datasetIds)
+  for (const datasetId of Object.keys(plan.datasets))
     if (!referencedDatasets.has(datasetId))
       throw Error(`Plan includes unreferenced dataset ${datasetId}`);
 
-  const transformPubCount = new Map<string, number>();
-  const normalizedPublications: Record<string, string[]> = {};
-  for (const [group, transforms] of pubEntries) {
-    if (hasDuplicates(transforms))
-      throw Error(`Publication ${group} lists duplicate transforms`);
-    for (const transformId of transforms) {
-      if (!Object.hasOwn(plan.transforms, transformId))
-        throw Error(
-          `Publication ${group} references unknown transform ${transformId}`,
-        );
-      transformPubCount.set(
-        transformId,
-        (transformPubCount.get(transformId) ?? 0) + 1,
-      );
-    }
-    normalizedPublications[group] = [...transforms];
-  }
-  for (const transformId of transformIds) {
-    const count = transformPubCount.get(transformId) ?? 0;
-    if (count !== 1)
-      throw Error(
-        `Transform ${transformId} must belong to exactly one publication (found ${count})`,
-      );
-  }
+  const published = Object.values(plan.publications).flat();
+  if (hasDuplicates(published))
+    throw Error("A transform cannot belong to more than one publication");
+  for (const transformId of published)
+    if (!Object.hasOwn(plan.transforms, transformId))
+      throw Error("Publication references unknown transform " + transformId);
+  if (published.length !== Object.keys(plan.transforms).length)
+    throw Error("Plan includes unreferenced transform");
 
   return {
     version: 1,
@@ -292,15 +221,10 @@ export function parseCountyPlan(
     scriptCounty: canonical.scriptCounty,
     fips: canonical.fips,
     dataGroups: [...c.dataGroups],
-    sources: Object.fromEntries(
-      Object.entries(plan.sources).map(([id, s]) => [
-        id,
-        { mode: s.mode, host: s.host },
-      ]),
-    ),
-    datasets: normalizedDatasets,
-    transforms: normalizedTransforms,
-    publications: normalizedPublications,
+    sources: plan.sources,
+    datasets: plan.datasets,
+    transforms: plan.transforms,
+    publications: plan.publications,
   };
 }
 
@@ -336,31 +260,52 @@ export async function validatePlannedCounty(
   name: string,
   c: SharedInputCountyConfig,
   plan: CountyPlan,
-): Promise<Map<string, ResolvedSourceConfig>> {
-  if (!c.enabled) throw Error(`${name} is disabled`);
-  if (c.owner !== cfg.nodeId) throw Error(`${name} owner mismatch`);
+): Promise<void> {
   const canonical = canonicalCounty(name, c);
-  if (
-    plan.state !== c.state ||
-    plan.county !== canonical.county ||
-    plan.fips !== canonical.fips
-  )
-    throw Error(`${name} plan identity conflicts with county config`);
+  const { recordGroup, recordSite } = policyTracker();
+  const endpoints: InteractiveEndpoint[] = [];
 
-  // Check canonical identity conflicts against other enabled counties in this node config.
   for (const [otherName, other] of Object.entries(cfg.counties)) {
     if (otherName === name || !other.enabled) continue;
     if (isSharedInputCounty(other)) {
-      let otherCanonical: ReturnType<typeof canonicalCounty>;
       try {
-        otherCanonical = canonicalCounty(otherName, other);
-      } catch {
-        continue;
+        const otherCanonical = canonicalCounty(otherName, other);
+        if (other.state === c.state && otherCanonical.fips === canonical.fips)
+          throw Error(
+            `${name} conflicts with enabled county ${otherName} on canonical FIPS ${canonical.fips}`,
+          );
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("conflicts with enabled"))
+          throw e;
       }
-      if (other.state === c.state && otherCanonical.fips === canonical.fips)
-        throw Error(
-          `${name} conflicts with enabled county ${otherName} on canonical FIPS ${canonical.fips}`,
-        );
+      recordGroup(other.pacing.group);
+      const overrideEntries = Object.keys(other.sources);
+      if (
+        !overrideEntries.length ||
+        other.profileDir ||
+        other.interactiveBrowser
+      )
+        endpoints.push({
+          label: otherName,
+          site: other.site,
+          profileDir: other.profileDir,
+          interactiveBrowser: other.interactiveBrowser,
+        });
+      for (const otherSourceId of overrideEntries) {
+        const target = resolveSourceConfig(other, otherSourceId);
+        recordSite(target.site, target.pacing);
+        endpoints.push({
+          label: `${otherName}.${otherSourceId}`,
+          site: target.site,
+          profileDir: target.profileDir,
+          interactiveBrowser: target.interactiveBrowser,
+        });
+      }
+      // Guard derived site collision when two shared-input counties share an explicit site.
+      if (other.site === c.site)
+        for (const sourceId of Object.keys(plan.sources))
+          if (!Object.hasOwn(other.sources, sourceId))
+            recordSite(`${other.site}~${sourceId}`, other.pacing);
     } else {
       const otherResolved = resolveCounty(otherName, other);
       if (
@@ -371,64 +316,8 @@ export async function validatePlannedCounty(
         throw Error(
           `${name} overlaps legacy county ${otherName} on FIPS ${canonical.fips} and group ${other.dataGroup}`,
         );
-    }
-  }
-
-  // Track site and group pacing consistency across other enabled counties and all planned sources.
-  type BrowserEndpoint = {
-    label: string;
-    site: string;
-    profileDir?: string;
-    interactiveBrowser?: boolean;
-  };
-  const sites = new Map<string, string>();
-  const groups = new Map<string, number>();
-  const externalEndpoints: BrowserEndpoint[] = [];
-
-  const recordGroup = (group?: PacingPolicy["group"]) => {
-    if (!group) return;
-    if (groups.has(group.name) && groups.get(group.name) !== group.minGapMs)
-      throw Error("Inconsistent group gap for " + group.name);
-    groups.set(group.name, group.minGapMs);
-  };
-  const recordSite = (site: string, p: PacingPolicy) => {
-    recordGroup(p.group);
-    const settings = JSON.stringify(p);
-    if (sites.has(site) && sites.get(site) !== settings)
-      throw Error("Inconsistent site policy for " + site);
-    sites.set(site, settings);
-  };
-
-  for (const [otherName, other] of Object.entries(cfg.counties)) {
-    if (otherName === name || !other.enabled) continue;
-    if (isSharedInputCounty(other)) {
-      recordGroup(other.pacing.group);
-      const overrideEntries = Object.keys(other.sources);
-      if (
-        !overrideEntries.length ||
-        other.profileDir ||
-        other.interactiveBrowser
-      ) {
-        externalEndpoints.push({
-          label: otherName,
-          site: other.site,
-          profileDir: other.profileDir,
-          interactiveBrowser: other.interactiveBrowser,
-        });
-      }
-      for (const otherSourceId of overrideEntries) {
-        const target = resolveSourceConfig(other, otherSourceId);
-        recordSite(target.site, target.pacing);
-        externalEndpoints.push({
-          label: `${otherName}.${otherSourceId}`,
-          site: target.site,
-          profileDir: target.profileDir,
-          interactiveBrowser: target.interactiveBrowser,
-        });
-      }
-    } else {
       recordSite(other.site, other.pacing);
-      externalEndpoints.push({
+      endpoints.push({
         label: otherName,
         site: other.site,
         profileDir: other.profileDir,
@@ -437,15 +326,11 @@ export async function validatePlannedCounty(
     }
   }
 
-  const resolvedSources = new Map<string, ResolvedSourceConfig>();
   const plannedProfiles = new Map<string, string>();
-  const plannedEndpoints: BrowserEndpoint[] = [];
-
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const label = `${name}.${sourceId}`;
     const resolved = resolveSourceConfig(c, sourceId);
 
-    // Narrowed host consent check.
     if (
       !resolved.hosts.some(
         (h) => h.toLowerCase() === planned.host.toLowerCase(),
@@ -455,38 +340,19 @@ export async function validatePlannedCounty(
         `${label} planned host ${planned.host} is not in consented hosts`,
       );
 
-    // Access, disclaimer, browser, and credential checks (including inherited defaults).
-    if (
-      resolved.requiresDisclaimer &&
-      resolved.params.disclaimerApproved !== true
-    )
-      throw Error(`${label} requires disclaimer approval`);
     if (resolved.browser?.engine === "camoucat")
       throw Error(`${label} camoucat browser is not supported on CLI prepare`);
-    if (Boolean(resolved.browserPath) !== Boolean(resolved.profileDir))
-      throw Error(`${label} needs browserPath and profileDir together`);
     if (resolved.browserSearchUrl) {
       const searchUrl = new URL(resolved.browserSearchUrl);
-      if (
-        !resolved.operatorBrowser ||
-        searchUrl.host.toLowerCase() !== planned.host.toLowerCase()
-      )
+      if (searchUrl.host.toLowerCase() !== planned.host.toLowerCase())
         throw Error(
-          `${label} browserSearchUrl must target planned host ${planned.host} with operatorBrowser`,
+          `${label} browserSearchUrl must target planned host ${planned.host}`,
         );
     }
-    if (resolved.login) {
-      const loginUrl = new URL(resolved.login.url);
-      if (loginUrl.host.toLowerCase() !== planned.host.toLowerCase())
-        throw Error(
-          `${label} login URL host ${loginUrl.host} does not match planned host ${planned.host}`,
-        );
-      if (resolved.pacing.concurrency !== 1 || resolved.browserPath)
-        throw Error(`${label} login needs one session without a browser`);
+    if (resolved.login)
       throw Error(
         `${label} SSM login credentials are not supported by CLI prepare`,
       );
-    }
     if (resolved.profileDir) {
       const normalized = resolvePath(resolved.profileDir);
       const existing = plannedProfiles.get(normalized);
@@ -498,7 +364,6 @@ export async function validatePlannedCounty(
       await localCdpUrl(resolved.profileDir);
     }
 
-    // Mode contracts: direct (list/file) vs list (date) vs bulk.
     if (planned.mode === "direct") {
       if (!resolved.list)
         throw Error(`${label} direct mode requires a CSV list file`);
@@ -517,42 +382,19 @@ export async function validatePlannedCounty(
           `${label} list mode does not support legacy mortgage index prefixes`,
         );
     } else {
-      // bulk mode
       if (resolved.recent || resolved.backfill)
         throw Error(`${label} bulk mode cannot use date schedules`);
       if (resolved.list) await readList(resolved.list);
     }
 
     recordSite(resolved.site, resolved.pacing);
-    plannedEndpoints.push({
+    endpoints.push({
       label,
       site: resolved.site,
       profileDir: resolved.profileDir,
       interactiveBrowser: resolved.interactiveBrowser,
     });
-    resolvedSources.set(sourceId, resolved);
   }
 
-  // Interactive browser isolation across ALL planned sources and all other enabled endpoints.
-  const collides = (a: BrowserEndpoint, b: BrowserEndpoint) =>
-    a !== b &&
-    (a.site === b.site ||
-      (a.profileDir &&
-        b.profileDir &&
-        resolvePath(a.profileDir) === resolvePath(b.profileDir)));
-  const allEndpoints = [...externalEndpoints, ...plannedEndpoints];
-  for (const current of plannedEndpoints)
-    if (
-      current.interactiveBrowser &&
-      allEndpoints.some((other) => collides(current, other))
-    )
-      throw Error(current.label + " needs a dedicated site and profile");
-  for (const other of externalEndpoints)
-    if (
-      other.interactiveBrowser &&
-      plannedEndpoints.some((current) => collides(other, current))
-    )
-      throw Error(other.label + " needs a dedicated site and profile");
-
-  return resolvedSources;
+  checkInteractiveIsolation(endpoints);
 }
