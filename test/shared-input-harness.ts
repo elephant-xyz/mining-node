@@ -6,13 +6,21 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   readConfig,
   type Config,
   type SharedInputCountyConfig,
 } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
+import {
+  assembledArchiveKey,
+  sourceArchiveKey,
+  sourceArtifactKey,
+  type CanonicalCounty,
+} from "../src/input-state.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
+import { publicationHandoffKey } from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -434,6 +442,232 @@ export function fakePublishCli(planReport: unknown) {
     throw Error("Unexpected CLI command: " + args.join(" "));
   };
   return { cli, uploads };
+}
+
+export const PINAL: CanonicalCounty = {
+  state: "AZ",
+  county: "pinal",
+  scriptCounty: "pinal",
+  fips: "04021",
+};
+export const HOURLY_LIVE = {
+  enabled: true,
+  dryRun: false,
+  schedule: { cron: "0 * * * *", timeZone: "UTC" },
+};
+
+export function fakeAtlas() {
+  const pages = new Map<string, CountyPage>();
+  const proposals: Parameters<NonNullable<AtlasClient["propose"]>>[0][] = [];
+  const prState = new Map<string, "open" | "closed" | "merged">();
+  const prBranch = new Map<string, string>();
+  let statusCalls = 0;
+  const atlas: AtlasClient = {
+    page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
+    propose: async (p) => {
+      proposals.push(structuredClone(p));
+      const existing = prBranch.get(p.branch);
+      if (existing && prState.get(existing) === "open") return existing;
+      const url = `https://github.com/${p.repo}/pull/${proposals.length}`;
+      prBranch.set(p.branch, url);
+      prState.set(url, "open");
+      return url;
+    },
+    status: async (_repo, url) => {
+      statusCalls++;
+      return prState.get(url) ?? "closed";
+    },
+  };
+  return {
+    atlas,
+    pages,
+    proposals,
+    get statusCalls() {
+      return statusCalls;
+    },
+    setPrStatus(url: string, state: "open" | "closed" | "merged") {
+      prState.set(url, state);
+      if (state === "merged") {
+        const latest = [...proposals]
+          .reverse()
+          .find((p) => prBranch.get(p.branch) === url);
+        if (latest)
+          pages.set(latest.path, JSON.parse(latest.content) as CountyPage);
+      }
+    },
+  };
+}
+
+export function pinalPlanReport(configCommit = COMMIT_A, groups = ["County"]) {
+  const transforms: Record<string, { dataset: string }> = {};
+  const publications: Record<string, string[]> = {};
+  const map: Record<string, string> = {
+    County: "property",
+    Tax: "taxes",
+    "Sales History": "sales",
+  };
+  for (const g of groups) {
+    transforms[map[g]] = { dataset: "parcels" };
+    publications[g] = [map[g]];
+  }
+  return {
+    command: "prepare",
+    operation: "plan",
+    input: { state: "AZ", county: "pinal", data_groups: groups },
+    version: 1,
+    config_commit: configCommit,
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms,
+    publications,
+  };
+}
+
+export function pinalCountyCfg(
+  list: string,
+  publish: Record<string, unknown> = HOURLY_LIVE,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County"],
+    sources: { assessor: { list, pacing } },
+    publish,
+    ...extra,
+  };
+}
+
+export async function seedValidatedOutput(params: {
+  root: string;
+  h: ReturnType<typeof createRuntimeHarness>;
+  county?: CanonicalCounty;
+  publicationGroup?: string;
+  configCommit?: string;
+  datasetId?: string;
+  transformId?: string;
+  sourceId?: string;
+  assembler?: string;
+  runId: string;
+  recordKey: string;
+  recordIndex?: number;
+  payload: string;
+  generation?: number;
+  seedSourceArchive?: boolean;
+}) {
+  const county = params.county ?? PINAL;
+  const publicationGroup = params.publicationGroup ?? "County";
+  const configCommit = params.configCommit ?? COMMIT_A;
+  const datasetId = params.datasetId ?? "parcels";
+  const transformId = params.transformId ?? "property";
+  const sourceId = params.sourceId ?? "assessor";
+  const recordIndex = params.recordIndex ?? 1;
+
+  const artifacts = createArtifactStore({
+    provider: "filesystem",
+    root: params.root,
+  });
+  const tmpDir = join(params.root, ".tmp-seed");
+  await mkdir(tmpDir, { recursive: true });
+  const inputArchiveId = params.assembler
+    ? assembledArchiveKey({
+        fips: county.fips,
+        configCommit,
+        datasetId,
+        runId: params.runId,
+        recordKey: params.recordKey,
+      })
+    : sourceArchiveKey({
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      });
+  let sourceArchivePath: string | undefined;
+  if (params.seedSourceArchive) {
+    const srcLocal = join(tmpDir, `src-${inputArchiveId}.zip`);
+    await writeFile(srcLocal, `raw-source:${params.recordKey}`);
+    const src = await artifacts.putSourceArchive(
+      {
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      },
+      srcLocal,
+    );
+    sourceArchivePath = join(
+      params.root,
+      sourceArtifactKey({
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      }),
+    );
+    assert.ok(src.archive.location);
+  }
+  const outLocal = join(
+    tmpDir,
+    `out-${transformId}-${params.recordKey}-${sha256(params.payload).slice(0, 8)}.zip`,
+  );
+  await writeFile(outLocal, params.payload);
+  const committed = await artifacts.putTransformOutput(
+    {
+      fips: county.fips,
+      configCommit,
+      datasetId,
+      transformId,
+      publicationGroup,
+      inputArchiveId,
+    },
+    outLocal,
+  );
+  const res = await params.h.invoke<{
+    created: boolean;
+    record: { workId: string; slotId: string };
+  }>(
+    "PublicationHandoff",
+    publicationHandoffKey(county.fips, publicationGroup),
+    "recordOutput",
+    {
+      county,
+      publicationGroup,
+      configCommit,
+      owner: "studio",
+      generation: params.generation ?? 1,
+      archive: committed.archive,
+      producer: {
+        datasetId,
+        transformId,
+        scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
+        scriptSha256: sha256(`script:${transformId}`),
+      },
+      lineage: params.assembler
+        ? {
+            inputArchiveId,
+            inputKind: "assembled",
+            assembler: params.assembler,
+            runId: params.runId,
+            recordKey: params.recordKey,
+          }
+        : {
+            inputArchiveId,
+            inputKind: "source",
+            sourceId,
+            runId: params.runId,
+            recordKey: params.recordKey,
+            recordIndex,
+          },
+      cliVersion: "2.11.0-test",
+    },
+  );
+  return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
 
 export async function startRestate(

@@ -94,18 +94,14 @@ export type SharedPublishBuild = {
   cid: string;
   slots: number;
   at: number;
-  configCommit?: string;
-  pinCursor?: number;
-};
-
-export type SharedPublishUpload = {
-  snapshotHash: string;
-  cid: string;
-  slots: number;
-  at: number;
   configCommit: string;
   pinCursor: number;
 };
+
+export type SharedPublishUpload = Pick<
+  SharedPublishBuild,
+  "snapshotHash" | "cid" | "slots"
+>;
 
 export type SharedPublisherStatus = DueState & {
   county?: CanonicalCounty;
@@ -115,6 +111,7 @@ export type SharedPublisherStatus = DueState & {
   reason?: "schedule" | "manual";
   activePin?: string;
   errorPin?: string;
+  fenceBlocked?: boolean;
   pinCursor: number;
   cliVersion?: string;
   error?: string;
@@ -154,7 +151,6 @@ type InFlightIngest = {
 type PublisherState = SharedPublisherStatus & {
   inFlightIngest?: InFlightIngest;
   forceDryRun?: boolean;
-  fenceBlocked?: boolean;
 };
 
 type FencedAssignment = {
@@ -338,7 +334,6 @@ function isPlannedProducer(
 function publicStatus({
   inFlightIngest: _ignored,
   forceDryRun: _dryRun,
-  fenceBlocked: _fenceBlocked,
   ...rest
 }: PublisherState): SharedPublisherStatus {
   return rest;
@@ -611,7 +606,6 @@ export function sharedPublisher(deps: {
         s.fenceBlocked = true;
         s.error = fenced.reason.slice(0, 500);
         if (fenced.configCommit) s.errorPin = fenced.configCommit;
-        else delete s.errorPin;
         s.failingSince ??= now;
         s.updatedAt = now;
         ctx.set("status", s);
@@ -623,7 +617,7 @@ export function sharedPublisher(deps: {
       if (s.stage === "blocked") {
         s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
         delete s.error;
-        delete s.errorPin;
+        if (s.stage === "idle") delete s.errorPin;
         delete s.failingSince;
       }
     }
@@ -1293,17 +1287,22 @@ export function sharedPublisher(deps: {
     if ("cliVersion" in buildStep && buildStep.cliVersion)
       s.cliVersion = buildStep.cliVersion;
 
+    const buildProof = (b: {
+      snapshotHash: string;
+      cid: string;
+      records: number;
+    }): SharedPublishBuild => ({
+      snapshotHash: b.snapshotHash,
+      cid: b.cid,
+      slots: b.records,
+      at,
+      configCommit: plan.configCommit,
+      pinCursor: s.pinCursor,
+    });
+
     if (buildStep.action !== "ready-to-upload") {
-      if (buildStep.action !== "empty" && "cid" in buildStep && buildStep.cid) {
-        s.lastBuild = {
-          snapshotHash: buildStep.snapshotHash,
-          cid: buildStep.cid,
-          slots: buildStep.records,
-          at,
-          configCommit: plan.configCommit,
-          pinCursor: s.pinCursor,
-        };
-      }
+      if (buildStep.action !== "empty" && "cid" in buildStep && buildStep.cid)
+        s.lastBuild = buildProof(buildStep);
       if (buildStep.action === "recovered-published") {
         s.last = buildStep.last;
         s.counts.publishedSlots = buildStep.publishedSlots;
@@ -1320,14 +1319,7 @@ export function sharedPublisher(deps: {
       s.last = buildStep.reconciled.last;
       s.counts.publishedSlots = buildStep.reconciled.publishedSlots;
     }
-    s.lastBuild = {
-      snapshotHash: buildStep.snapshotHash,
-      cid: buildStep.cid,
-      slots: buildStep.records,
-      at,
-      configCommit: plan.configCommit,
-      pinCursor: s.pinCursor,
-    };
+    s.lastBuild = buildProof(buildStep);
     delete s.lastUpload;
     ctx.set("status", s);
 
@@ -1378,15 +1370,11 @@ export function sharedPublisher(deps: {
         { updateAttempt: true, scheduleRetry: true },
       );
 
-    const uploadedAt = await ctx.date.now();
     s.counts.uploadedSlots = buildStep.records;
     s.lastUpload = {
       snapshotHash: buildStep.snapshotHash,
       cid: buildStep.cid,
       slots: buildStep.records,
-      at: uploadedAt,
-      configCommit: plan.configCommit,
-      pinCursor: s.pinCursor,
     };
     ctx.set("status", s);
 
@@ -1528,14 +1516,6 @@ export function sharedPublisher(deps: {
       s.last = proposeStep.last;
       s.counts.publishedSlots = proposeStep.publishedSlots;
     }
-    s.lastBuild = {
-      snapshotHash: buildStep.snapshotHash,
-      cid: buildStep.cid,
-      slots: buildStep.records,
-      at: doneAt,
-      configCommit: plan.configCommit,
-      pinCursor: s.pinCursor,
-    };
     s.pending = { ...proposeStep.pending, proposedAt: doneAt };
     s.counts.pendingSlots = buildStep.records;
     return succeed(ctx, s, "published", doneAt);

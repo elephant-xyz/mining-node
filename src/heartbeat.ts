@@ -763,12 +763,12 @@ export function heartbeats(
       if (c.publish?.enabled) {
         const pub = publisherMap.get(group);
         const pubMatchesPin = pub?.activePin === plan.configCommit;
-        const pubCurrent =
-          pubMatchesPin ||
-          pub?.activePin === undefined ||
-          pub?.errorPin === plan.configCommit;
+        const errPin = pub?.errorPin ?? pub?.activePin;
         pubBlocked =
-          pubCurrent && (pub?.stage === "failed" || pub?.stage === "blocked");
+          (pub?.stage === "failed" || pub?.stage === "blocked") &&
+          (pub.fenceBlocked === true ||
+            errPin === undefined ||
+            errPin === plan.configCommit);
         const pubBusy =
           pubMatchesPin &&
           (pub.stage === "ingesting" || pub.stage === "building");
@@ -789,41 +789,23 @@ export function heartbeats(
           pubDone = !pubBlocked && !pubBusy;
         } else {
           const build = pubMatchesPin ? pub.lastBuild : undefined;
-          const buildIsCurrent =
-            !!build &&
-            (build.configCommit === undefined ||
-              build.configCommit === plan.configCommit) &&
-            (build.pinCursor === undefined ||
-              build.pinCursor === pub!.pinCursor);
           const matchesBuild = (meta: { cid: string; snapshotHash: string }) =>
             !!build &&
-            buildIsCurrent &&
+            build.configCommit === plan.configCommit &&
+            build.pinCursor === pub!.pinCursor &&
             meta.cid === build.cid &&
             meta.snapshotHash === build.snapshotHash;
           const coversLatest = (meta?: {
-            configCommit?: string;
             cid: string;
             snapshotHash: string;
             slotCount: number;
-          }) => {
-            if (!pubMatchesPin || !meta) return undefined;
-            if (build) return matchesBuild(meta) ? meta.slotCount : undefined;
-            return meta.configCommit === plan.configCommit &&
-              pub.stage === "published"
-              ? meta.slotCount
-              : undefined;
-          };
+          }) => (meta && matchesBuild(meta) ? meta.slotCount : undefined);
           const latestPublishedSlots =
             coversLatest(pub?.pending) ?? coversLatest(pub?.last);
           const up = pubMatchesPin ? pub.lastUpload : undefined;
           const latestUploadedSlots =
             latestPublishedSlots ??
-            (up &&
-            up.configCommit === plan.configCommit &&
-            up.pinCursor === pub!.pinCursor &&
-            (!build || matchesBuild(up))
-              ? up.slots
-              : undefined);
+            (up && matchesBuild(up) ? up.slots : undefined);
           const priorPinCovered = (meta?: {
             configCommit?: string;
             slotCount: number;
@@ -833,9 +815,7 @@ export function heartbeats(
               : undefined;
           const oldCoveredSlots =
             priorPinCovered(pub?.pending) ?? priorPinCovered(pub?.last) ?? 0;
-          const priorUploaded =
-            up?.configCommit === plan.configCommit ? up.slots : 0;
-          const partialUploaded = Math.max(oldCoveredSlots, priorUploaded);
+          const partialUploaded = Math.max(oldCoveredSlots, up?.slots ?? 0);
           const coveredSlots =
             latestPublishedSlots ??
             (oldCoveredSlots < publishExpected ? oldCoveredSlots : 0);
@@ -859,8 +839,7 @@ export function heartbeats(
             : readyForCommit &&
                 (emptyComplete ||
                   (publishExpected > 0 &&
-                    latestPublishedSlots !== undefined &&
-                    latestPublishedSlots >= publishExpected &&
+                    (latestPublishedSlots ?? 0) >= publishExpected &&
                     (pub.stage === "published" || pub.stage === "unchanged")))
               ? "COMPLETED"
               : "RUNNING";
@@ -869,8 +848,7 @@ export function heartbeats(
             readyForCommit &&
             (emptyComplete ||
               (publishExpected > 0 &&
-                latestUploadedSlots !== undefined &&
-                latestUploadedSlots >= publishExpected))
+                (latestUploadedSlots ?? 0) >= publishExpected))
               ? "COMPLETED"
               : pubBlocked
                 ? "BLOCKED"
