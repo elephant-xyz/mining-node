@@ -60,14 +60,6 @@ export type CatalogMeta = {
   last?: CatalogLastMeta;
 };
 
-export type CatalogCounts = {
-  ingestedWorks: number;
-  activeSlots: number;
-  publishedSlots: number;
-  pendingSlots: number;
-  legacyRecords: number;
-};
-
 export type CatalogSnapshotSummary = {
   slotCount: number;
   totalRecords: number;
@@ -325,7 +317,6 @@ export class SharedPublisherCatalog {
     try {
       db = new DatabaseSync(dbPath, { timeout: 5000 });
       const initSchema = () => {
-        db!.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         db!.exec("BEGIN IMMEDIATE;");
         try {
           db!.exec(SCHEMA_SQL);
@@ -340,6 +331,9 @@ export class SharedPublisherCatalog {
           throw e;
         }
       };
+
+      if (createIfMissing)
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
       if (!info || info.size === 0) {
         initSchema();
@@ -368,8 +362,6 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               `Publisher catalog has invalid schema metadata (${metaRow?.schema_version ?? "missing"}); restore work directory before continuing`,
             );
-          if (createIfMissing)
-            db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         }
       }
     } catch (e) {
@@ -422,14 +414,14 @@ export class SharedPublisherCatalog {
     sql: string,
     startAfter: string,
     chunkSize: number,
-    bind: (after: string, limit: number) => SQLInputValue[],
     keyOf: (row: Row) => string,
     onChunk: (rows: Row[], lastKey: string) => void | Promise<void>,
+    params: SQLInputValue[] = [],
   ): Promise<void> {
     const stmt = this.db.prepare(sql);
     let after = startAfter;
     while (true) {
-      const rows = stmt.all(...bind(after, chunkSize)) as Row[];
+      const rows = stmt.all(...params, after, chunkSize) as Row[];
       if (!rows.length) break;
       const lastKey = keyOf(rows[rows.length - 1]);
       await onChunk(rows, lastKey);
@@ -477,19 +469,14 @@ export class SharedPublisherCatalog {
     };
   }
 
-  readCounts(): CatalogCounts {
-    const row = this.rawMeta();
-    return {
-      ingestedWorks: row.ingested_works,
-      activeSlots: row.active_slots,
-      publishedSlots: this.count(
-        "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
-      ),
-      pendingSlots: this.count(
-        "SELECT COUNT(*) AS c FROM slots WHERE pending_work_id IS NOT NULL",
-      ),
-      legacyRecords: this.count("SELECT COUNT(*) AS c FROM legacy_records"),
-    };
+  publishedSlotsCount(): number {
+    return this.count(
+      "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
+    );
+  }
+
+  legacyRecordsCount(): number {
+    return this.count("SELECT COUNT(*) AS c FROM legacy_records");
   }
 
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
@@ -559,28 +546,15 @@ export class SharedPublisherCatalog {
   }
 
   private pruneWorkIds(workIds: Iterable<string>) {
-    const checkPub = this.db.prepare(
-      "SELECT 1 FROM slots WHERE published_work_id = ? LIMIT 1",
+    const delWork = this.db.prepare(
+      `DELETE FROM works
+       WHERE work_id = ?
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
     );
-    const checkPend = this.db.prepare(
-      "SELECT 1 FROM slots WHERE pending_work_id = ? LIMIT 1",
-    );
-    const checkStg = this.db.prepare(
-      "SELECT 1 FROM slots WHERE staged_work_id = ? LIMIT 1",
-    );
-    const checkAtt = this.db.prepare(
-      "SELECT 1 FROM attempt_slots WHERE work_id = ? LIMIT 1",
-    );
-    const delWork = this.db.prepare("DELETE FROM works WHERE work_id = ?");
-    for (const id of new Set(workIds)) {
-      if (
-        !checkPub.get(id) &&
-        !checkPend.get(id) &&
-        !checkStg.get(id) &&
-        !checkAtt.get(id)
-      )
-        delWork.run(id);
-    }
+    for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
 
   private async clearColumnWhere(
@@ -626,19 +600,18 @@ export class SharedPublisherCatalog {
     cid?: string;
     exceptCid?: string;
   }) {
-    const onlyCid = options?.cid ?? null;
-    const exceptCid = options?.exceptCid ?? null;
+    const filter = options?.cid ?? options?.exceptCid ?? null;
     const selectChunk = this.db.prepare(
-      `SELECT cid, slot_id, work_id FROM attempt_slots
-       WHERE (?1 IS NULL OR cid = ?1) AND (?2 IS NULL OR cid != ?2)
-       LIMIT ?3`,
+      options?.cid
+        ? "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid = ? LIMIT ?"
+        : "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid IS NOT ? LIMIT ?",
     );
     const delSlot = this.db.prepare(
       "DELETE FROM attempt_slots WHERE cid = ? AND slot_id = ?",
     );
     while (true) {
       const processed = this.tx(() => {
-        const rows = selectChunk.all(onlyCid, exceptCid, MUTATE_CHUNK_SIZE) as {
+        const rows = selectChunk.all(filter, MUTATE_CHUNK_SIZE) as {
           cid: string;
           slot_id: string;
           work_id: string;
@@ -662,11 +635,9 @@ export class SharedPublisherCatalog {
     this.tx(() => {
       const filter = exceptCid ?? null;
       this.db
-        .prepare("DELETE FROM attempt_legacy WHERE (?1 IS NULL OR cid != ?1)")
+        .prepare("DELETE FROM attempt_legacy WHERE cid IS NOT ?")
         .run(filter);
-      this.db
-        .prepare("DELETE FROM attempts WHERE (?1 IS NULL OR cid != ?1)")
-        .run(filter);
+      this.db.prepare("DELETE FROM attempts WHERE cid IS NOT ?").run(filter);
     });
     await this.clearAttemptSlots(exceptCid ? { exceptCid } : undefined);
   }
@@ -709,7 +680,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       startAfter,
       MUTATE_CHUNK_SIZE,
-      (after, limit) => [cid, after, limit],
       (r) => r.slot_id,
       (rows, lastSlot) => {
         this.tx(() => {
@@ -723,6 +693,7 @@ export class SharedPublisherCatalog {
           saveCursor(lastSlot);
         });
       },
+      [cid],
     );
   }
 
@@ -748,7 +719,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       startAfter,
       MUTATE_CHUNK_SIZE,
-      (after, limit) => [after, limit],
       (r) => r.slot_id,
       (rows, lastSlot) => {
         this.tx(() => {
@@ -867,9 +837,7 @@ export class SharedPublisherCatalog {
               pr: op.pr ?? pending.pr,
               cid: pending.cid,
               snapshotHash: pending.snapshotHash,
-              ...(pending.configCommit
-                ? { configCommit: pending.configCommit }
-                : {}),
+              configCommit: pending.configCommit,
               slotCount: pending.slotCount,
               publishedAt: op.publishedAt,
             };
@@ -932,12 +900,10 @@ export class SharedPublisherCatalog {
               .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
               .run(attempt.cid);
             const last: CatalogLastMeta = {
-              ...(op.pr ? { pr: op.pr } : {}),
+              pr: op.pr,
               cid: attempt.cid,
               snapshotHash: attempt.snapshotHash,
-              ...(attempt.configCommit
-                ? { configCommit: attempt.configCommit }
-                : {}),
+              configCommit: attempt.configCommit,
               slotCount: attempt.slotCount,
               publishedAt: op.publishedAt,
             };
@@ -974,7 +940,6 @@ export class SharedPublisherCatalog {
            LIMIT ?`,
           op.afterSlot ?? "",
           MUTATE_CHUNK_SIZE,
-          (after, limit) => [after, limit],
           (r) => r.slot_id,
           (rows, lastSlot) => {
             this.tx(() => {
@@ -1056,9 +1021,7 @@ export class SharedPublisherCatalog {
               pr: op.pr,
               cid: attempt.cid,
               snapshotHash: attempt.snapshotHash,
-              ...(attempt.configCommit
-                ? { configCommit: attempt.configCommit }
-                : {}),
+              configCommit: attempt.configCommit,
               slotCount: attempt.slotCount,
               changedCount: attempt.changedCount,
               proposedAt: op.proposedAt,
@@ -1120,10 +1083,10 @@ export class SharedPublisherCatalog {
             .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
             .run(op.cid);
           const last: CatalogLastMeta = {
-            ...(op.pr ? { pr: op.pr } : {}),
+            pr: op.pr,
             cid: op.cid,
             snapshotHash: op.snapshotHash,
-            ...(op.configCommit ? { configCommit: op.configCommit } : {}),
+            configCommit: op.configCommit,
             slotCount: op.slotCount,
             publishedAt: op.publishedAt,
           };
@@ -1333,7 +1296,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
-      (after, limit) => [after, limit],
       (r) => r.slot_id,
       (rows) => {
         for (const row of rows) {
@@ -1370,7 +1332,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
-      (after, limit) => [after, limit],
       (r) => r.name,
       (rows) => {
         for (const row of rows) {
@@ -1410,7 +1371,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
-      (after, limit) => [after, limit],
       (r) => r.slot_id,
       async (rows) => {
         for (const row of rows) {
@@ -1440,7 +1400,6 @@ export class SharedPublisherCatalog {
        LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
-      (after, limit) => [after, limit],
       (r) => r.name,
       async (rows) => {
         for (const row of rows)
@@ -1509,7 +1468,7 @@ export class SharedPublisherCatalog {
     await this.runOp(op);
     return {
       last: this.readMeta().last,
-      publishedSlots: this.readCounts().publishedSlots,
+      publishedSlots: this.publishedSlotsCount(),
     };
   }
 
@@ -1532,7 +1491,7 @@ export class SharedPublisherCatalog {
     await this.runOp(op);
     return {
       last: this.readMeta().last,
-      publishedSlots: this.readCounts().publishedSlots,
+      publishedSlots: this.publishedSlotsCount(),
     };
   }
 
@@ -1570,7 +1529,7 @@ export class SharedPublisherCatalog {
     await this.runOp(op);
     return {
       last: this.readMeta().last!,
-      publishedSlots: this.readCounts().publishedSlots,
+      publishedSlots: this.publishedSlotsCount(),
     };
   }
 

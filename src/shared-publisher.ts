@@ -661,11 +661,10 @@ export function sharedPublisher(deps: {
         return withCatalog(work, expectedProgress(s), async (catalog) => {
           const summary = () => {
             const meta = catalog.readMeta();
-            const counts = catalog.readCounts();
             return {
               ok: true as const,
               adoption: meta.legacyAdoption!,
-              legacyCount: counts.legacyRecords,
+              legacyCount: catalog.legacyRecordsCount(),
               last: meta.last,
               pending: meta.pending,
             };
@@ -882,7 +881,7 @@ export function sharedPublisher(deps: {
         return {
           outcome: "merged",
           last: meta.last,
-          publishedSlots: catalog.readCounts().publishedSlots,
+          publishedSlots: catalog.publishedSlotsCount(),
         };
       }
       if (liveCid && !catalog.hasCid(liveCid)) {
@@ -1445,13 +1444,12 @@ export function sharedPublisher(deps: {
             now,
           );
           const meta = catalog.readMeta();
-          const counts = catalog.readCounts();
           return {
             ok: true as const,
             action: "proposed" as const,
             pending,
             last: meta.last,
-            publishedSlots: counts.publishedSlots,
+            publishedSlots: catalog.publishedSlotsCount(),
           };
         },
       );

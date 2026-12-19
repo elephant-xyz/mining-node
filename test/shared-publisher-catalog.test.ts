@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -321,7 +321,6 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   // Crash during first create (0-byte file, zero prior Restate progress) self-heals cleanly.
   const initCrashDir = await mkdtemp(join(tmpdir(), "shared-pub-init-crash-"));
   t.after(() => rm(initCrashDir, { recursive: true, force: true }));
-  const { writeFile } = await import("node:fs/promises");
   await writeFile(catalogDbPath(initCrashDir), "");
   const healed = (await SharedPublisherCatalog.open(initCrashDir))!;
   assert.equal(healed.readMeta().pinCursor, 0);
