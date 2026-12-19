@@ -3,10 +3,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Cut a release: `npm run release`, or Run workflow on main in the Actions tab.
+  workflow_dispatch:
 permissions:
   contents: read
-# Runs on main finish in merge order, so the latest release is always the newest code.
-concurrency: ${{ github.event_name == 'push' && 'main' || github.run_id }}
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -37,8 +37,7 @@ jobs:
       - run: npm test
   release:
     needs: verify
-    # Every merge to main is a release.
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
     runs-on: ubuntu-latest
