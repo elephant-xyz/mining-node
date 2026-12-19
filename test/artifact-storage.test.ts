@@ -282,6 +282,11 @@ test("filesystem store rejects conflicting writes, empty files, missing or corru
   await writeFile(storedPath, Buffer.from("short"));
   await assert.rejects(
     store.materialize(committed.archive, sentinelDest),
+    /corrupt|integrity/i,
+  );
+  await writeFile(storedPath, Buffer.concat([payloadA, Buffer.from("extra")]));
+  await assert.rejects(
+    store.materialize(committed.archive, sentinelDest),
     /corrupt|size/i,
   );
   assert.equal(await readFile(sentinelDest, "utf8"), "keep-me");

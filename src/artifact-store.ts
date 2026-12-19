@@ -26,17 +26,6 @@ export type SourceArtifactParams = Parameters<typeof sourceArchiveKey>[0];
 export type AssembledArtifactParams = Parameters<typeof assembledArchiveKey>[0];
 export type TransformArtifactParams = Parameters<typeof transformOutputKey>[0];
 
-export type StoredArtifact = {
-  archive: StorageArchiveRef;
-  created: boolean;
-};
-
-export type MaterializedArtifact = {
-  path: string;
-  sha256: string;
-  bytes: number;
-};
-
 export const sourceArtifactKey = (p: SourceArtifactParams) =>
   `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/sources/${p.sourceId}/${sourceArchiveKey(p)}.zip`;
 
@@ -46,9 +35,7 @@ export const assembledArtifactKey = (p: AssembledArtifactParams) =>
 export const transformArtifactKey = (p: TransformArtifactParams) =>
   `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/transforms/${p.datasetId}/${p.transformId}/${transformOutputKey(p)}.zip`;
 
-async function hashStream(
-  stream: Readable,
-): Promise<{ sha256: string; bytes: number }> {
+async function hashStream(stream: Readable) {
   const hash = createHash("sha256");
   let bytes = 0;
   for await (const chunk of stream) {
@@ -63,7 +50,7 @@ async function streamToTemp(
   src: Readable,
   tempPath: string,
   { flush = false, maxBytes }: { flush?: boolean; maxBytes?: number } = {},
-): Promise<{ sha256: string; bytes: number }> {
+) {
   const hash = createHash("sha256");
   let bytes = 0;
   await pipeline(
@@ -115,7 +102,6 @@ type StorageBackend = {
 function filesystemBackend(root: string): StorageBackend {
   return {
     async putFile(key, localPath) {
-      await assertRegularFile(localPath, "staged artifact");
       const target = await pathFor(root, key);
       const dir = dirname(target);
       await mkdir(dir, { recursive: true });
@@ -153,7 +139,6 @@ function s3Backend(bucket: string, region: string): StorageBackend {
 
   return {
     async putFile(key, localPath) {
-      await assertRegularFile(localPath, "staged artifact");
       const { sha256, bytes } = await hashStream(createReadStream(localPath));
 
       // ponytail: single PutObject, 5 GiB ceiling; multipart when an archive exceeds it
@@ -203,20 +188,21 @@ export function createArtifactStore(config: Config["storage"]) {
       ? filesystemBackend(config.root)
       : s3Backend(config.bucket, config.region);
 
-  async function commitStorage(
-    key: string,
-    localPath: string,
-  ): Promise<StoredArtifact> {
+  async function commitStorage(key: string, localPath: string) {
+    await assertRegularFile(localPath, "staged artifact");
     const { sha256, bytes, created } = await backend.putFile(key, localPath);
     if (!created) {
       const actual = await hashStream(await backend.readStream(key));
       if (actual.bytes !== bytes || actual.sha256 !== sha256)
         throw Error("Artifact conflict at " + key);
     }
-    return {
-      archive: { kind: "storage", location: key, sha256, bytes },
-      created,
+    const archive: StorageArchiveRef = {
+      kind: "storage",
+      location: key,
+      sha256,
+      bytes,
     };
+    return { archive, created };
   }
 
   return {
@@ -231,10 +217,7 @@ export function createArtifactStore(config: Config["storage"]) {
     putTransformOutput: async (p: TransformArtifactParams, localPath: string) =>
       commitStorage(transformArtifactKey(p), localPath),
 
-    async materialize(
-      ref: ArchiveRef,
-      destPath: string,
-    ): Promise<MaterializedArtifact> {
+    async materialize(ref: ArchiveRef, destPath: string) {
       assertArchiveRef(ref);
       const stream =
         ref.kind === "storage"
