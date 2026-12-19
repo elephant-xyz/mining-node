@@ -6,6 +6,7 @@ import { FULL_COMMIT_SHA, type CountyPlan } from "./county-plan.ts";
 const FIPS_RE = /^\d{5}$/;
 const STATE_RE = /^[A-Z]{2}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const INPUT_ARCHIVE_ID_RE = /^[sa]-[0-9a-f]{64}$/;
 const ARTIFACT_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const MAX_PAGE_LIMIT = 100;
 const DEFAULT_PAGE_LIMIT = 50;
@@ -15,7 +16,6 @@ export const ARTIFACT_STORAGE_PREFIX = "artifacts/v1/";
 export function isSafeStorageKey(key: unknown): key is string {
   if (typeof key !== "string" || !key.startsWith(ARTIFACT_STORAGE_PREFIX))
     return false;
-  if (/[\\\p{Cc}]/u.test(key)) return false;
   const segments = key.split("/");
   return (
     segments.length >= 4 && segments.every((s) => ARTIFACT_SEGMENT_RE.test(s))
@@ -25,8 +25,8 @@ export function isSafeStorageKey(key: unknown): key is string {
 export type LocalArchiveRef = {
   kind: "local";
   location: string;
-  sha256?: string;
-  bytes?: number;
+  sha256?: undefined;
+  bytes?: undefined;
 };
 
 export type StorageArchiveRef = {
@@ -216,7 +216,7 @@ function assertCounty(county: CanonicalCounty) {
   assertFips(county.fips);
 }
 
-function assertArchiveRef(archive: ArchiveRef) {
+export function assertArchiveRef(archive: ArchiveRef) {
   if (!archive || typeof archive !== "object")
     fail("Invalid archive reference");
   if (archive.kind === "storage") {
@@ -224,7 +224,6 @@ function assertArchiveRef(archive: ArchiveRef) {
       !isSafeStorageKey(archive.location) ||
       typeof archive.sha256 !== "string" ||
       !SHA256_HEX_RE.test(archive.sha256) ||
-      typeof archive.bytes !== "number" ||
       !Number.isSafeInteger(archive.bytes) ||
       archive.bytes <= 0
     )
@@ -234,19 +233,6 @@ function assertArchiveRef(archive: ArchiveRef) {
   if (archive.kind === "local") {
     if (typeof archive.location !== "string" || !archive.location.trim())
       fail("Invalid local archive reference");
-    if (
-      archive.sha256 !== undefined &&
-      (typeof archive.sha256 !== "string" ||
-        !SHA256_HEX_RE.test(archive.sha256))
-    )
-      fail("Invalid local archive sha256");
-    if (
-      archive.bytes !== undefined &&
-      (typeof archive.bytes !== "number" ||
-        !Number.isSafeInteger(archive.bytes) ||
-        archive.bytes <= 0)
-    )
-      fail("Invalid local archive bytes");
     return;
   }
   fail("Invalid archive reference");
@@ -334,6 +320,38 @@ export function assembledArchiveKey(params: {
       params.datasetId,
       params.runId,
       params.recordKey,
+    ])
+  );
+}
+
+export function transformOutputKey(params: {
+  fips: string;
+  configCommit: string;
+  datasetId: string;
+  transformId: string;
+  publicationGroup: string;
+  inputArchiveId: string;
+}): string {
+  assertFips(params.fips);
+  assertFullCommit(params.configCommit);
+  assertLogicalId(params.datasetId, "datasetId");
+  assertLogicalId(params.transformId, "transformId");
+  assertNonEmptyString(params.publicationGroup, "publicationGroup");
+  if (
+    typeof params.inputArchiveId !== "string" ||
+    !INPUT_ARCHIVE_ID_RE.test(params.inputArchiveId)
+  )
+    fail("Invalid inputArchiveId: " + String(params.inputArchiveId));
+  return (
+    "t-" +
+    sha256Hex([
+      "transform",
+      params.fips,
+      params.configCommit,
+      params.datasetId,
+      params.transformId,
+      params.publicationGroup,
+      params.inputArchiveId,
     ])
   );
 }

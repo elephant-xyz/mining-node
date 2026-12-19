@@ -340,13 +340,9 @@ export function sourceWorker(deps: {
               delivered: readonly StagedRecord[],
             ) => {
               if (!delivered.length) return;
-              const committed = delivered.every(
-                (d): d is CommittedRecord => d.archive !== undefined,
-              )
-                ? delivered
-                : await step("commit-artifact", () =>
-                    commitDelivered(delivered),
-                  );
+              const committed = await step("commit-artifact", () =>
+                commitDelivered(delivered),
+              );
               for (const d of committed) {
                 const archiveId = sourceArchiveKey({
                   fips: canonical.fips,
