@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
@@ -530,11 +530,12 @@ async function writeAssemblyManifestFromPages(
 async function loadStagedManifestMap(
   manifestPath: string,
 ): Promise<Map<string, { ref: string | null; sha256: string }>> {
-  const raw = JSON.parse(await readFile(manifestPath, "utf8")) as {
-    inputs: ManifestInputEntry[];
-  };
+  const { inputs } = await readJson<{ inputs: ManifestInputEntry[] }>(
+    manifestPath,
+    { inputs: [] },
+  );
   return new Map(
-    raw.inputs.map((item) => [
+    inputs.map((item) => [
       `${item.source_id}\0${item.key}`,
       { ref: item.ref ?? null, sha256: item.sha256 },
     ]),
@@ -915,8 +916,9 @@ export function datasetAssembler(deps: {
             );
             if (commitRes.outcome === "aborted") return;
             if (commitRes.outcome === "failed") {
-              // Once any earlier page has been registered under runId, retry this
-              // same commit page with backoff rather than restarting under a new runId.
+              // ponytail: once any earlier page is registered under runId, retry
+              // the same page with backoff rather than minting a new runId; if local
+              // scratch runDir is lost mid-commit, recovery needs re-staging under runId.
               return void (await (job.committedRecords > 0
                 ? retryCommitPage(commitRes.error)
                 : failAttempt(commitRes.error)));
@@ -949,6 +951,8 @@ export function datasetAssembler(deps: {
             job.committedRecords += entries.length;
             if (eof) {
               if (job.committedRecords !== job.declaredCount) {
+                // ponytail: reachable only if index.jsonl mutated after verifyAssembledIndex;
+                // commitOffset is already at EOF, so retryCommitPage parks safely without a new runId.
                 const msg = `Committed record count ${job.committedRecords} does not match declared ${job.declaredCount}`;
                 return void (await (job.committedRecords > 0
                   ? retryCommitPage(msg)
@@ -1150,7 +1154,7 @@ export function transformWorker(deps: {
             const sweepOffset = state.retrySweepOffset ?? 0;
             const page = await tracker.listTransformWork({
               transformId,
-              statuses: ["failed"],
+              statuses: ["failed", "running"],
               offset: sweepOffset,
               limit: PAGE_SIZE,
             });

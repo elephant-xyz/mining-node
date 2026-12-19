@@ -257,7 +257,6 @@ export const publicationHandoff = r.object({
           total,
           input.offset,
           input.limit,
-          false,
         );
       },
     ),

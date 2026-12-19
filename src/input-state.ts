@@ -199,7 +199,7 @@ export function assertNonEmptyString(
     fail(`Invalid ${label}: expected non-empty string`);
 }
 
-export function assertPositiveInt(
+function assertPositiveInt(
   value: unknown,
   label: string,
 ): asserts value is number {

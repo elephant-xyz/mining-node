@@ -13,11 +13,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import { createArtifactStore } from "../src/artifact-store.ts";
-import { readConfig } from "../src/config.ts";
+import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
   transformWorkerKey,
@@ -81,6 +81,25 @@ const sacCounty: CanonicalCounty = {
 };
 
 type Harness = ReturnType<typeof createRuntimeHarness>;
+type SharedCounty = SharedInputCountyConfig & { county: string };
+
+async function tmpRoot(t: TestContext, prefix: string) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+const advance = (
+  h: Harness,
+  c: SharedCounty,
+  plan: CountyPlan,
+  sourceId: string,
+) =>
+  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advance", {
+    c,
+    plan,
+    sourceId,
+  });
 
 const outputsPage = (
   h: Harness,
@@ -109,6 +128,47 @@ const archiveStatus = (h: Harness, archiveId: string) =>
 
 const trackerStatus = (h: Harness, dsKey: string) =>
   h.invoke<DatasetTrackerStatus>("DatasetTracker", dsKey, "status");
+
+const sourceInputs = async (h: Harness, dsKey: string, sourceId: string) =>
+  (
+    await h.invoke<{ archiveIds: string[] }>(
+      "DatasetTracker",
+      dsKey,
+      "listSourceInputs",
+      { sourceId, offset: 0, limit: 100 },
+    )
+  ).archiveIds;
+
+const indexSource = (entry: {
+  source_id: string;
+  key: string;
+  ref?: string | null;
+  sha256: string;
+}) => ({
+  source_id: entry.source_id,
+  key: entry.key,
+  ref: entry.ref ?? null,
+  sha256: entry.sha256,
+});
+
+async function duvalTransform(
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  commit = env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+) {
+  await writeFile(
+    cliFlag(args, "--output-zip"),
+    `tx:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
+  );
+  return fakeTransformReport({
+    transform: "property",
+    dataset: "parcel_roll",
+    dataGroup: "County",
+    state: "FL",
+    county: "Duval",
+    commit,
+  });
+}
 
 function makeOutputArchive(params: {
   fips: string;
@@ -152,12 +212,7 @@ async function writeFakeAssemblyOutput(
   records: {
     recordKey: string;
     payload: string;
-    sources: {
-      source_id: string;
-      key: string;
-      ref: string | null;
-      sha256: string;
-    }[];
+    sources: ReturnType<typeof indexSource>[];
   }[],
 ) {
   await mkdir(outDir, { recursive: true });
@@ -217,6 +272,13 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   ] as unknown as ServiceDef[]);
   const key = publicationHandoffKey("06067", "Property Improvement");
   assert.equal(key, "06067~property_improvement");
+  const record = (input: unknown) =>
+    h.invoke<{ created: boolean; record: ValidatedOutputRecord }>(
+      "PublicationHandoff",
+      key,
+      "recordOutput",
+      input,
+    );
 
   const in1 = "s-" + "a".repeat(64);
   const in2 = "s-" + "b".repeat(64);
@@ -256,10 +318,7 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
     cliVersion: "2.11.0",
   };
 
-  const first = await h.invoke<{
-    created: boolean;
-    record: ValidatedOutputRecord;
-  }>("PublicationHandoff", key, "recordOutput", out1);
+  const first = await record(out1);
   assert.equal(first.created, true);
   assert.equal(
     first.record.workId,
@@ -284,26 +343,16 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   );
   assert.notEqual(first.record.workId, first.record.slotId);
 
-  const replay = await h.invoke<{
-    created: boolean;
-    record: ValidatedOutputRecord;
-  }>("PublicationHandoff", key, "recordOutput", out1);
+  const replay = await record(out1);
   assert.equal(replay.created, false);
   assert.deepEqual(replay.record, first.record);
 
   await assert.rejects(
-    () =>
-      h.invoke("PublicationHandoff", key, "recordOutput", {
-        ...out1,
-        archive: { ...out1.archive, sha256: SHA_2 },
-      }),
+    () => record({ ...out1, archive: { ...out1.archive, sha256: SHA_2 } }),
     /Conflicting/,
   );
 
-  const second = await h.invoke<{
-    created: boolean;
-    record: ValidatedOutputRecord;
-  }>("PublicationHandoff", key, "recordOutput", {
+  const second = await record({
     ...out1,
     archive: makeOutputArchive({
       fips: "06067",
@@ -332,10 +381,7 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   assert.notEqual(second.record.slotId, first.record.slotId);
   assert.notEqual(second.record.workId, first.record.workId);
 
-  const replacement = await h.invoke<{
-    created: boolean;
-    record: ValidatedOutputRecord;
-  }>("PublicationHandoff", key, "recordOutput", {
+  const replacement = await record({
     ...out1,
     configCommit: COMMIT_B,
     generation: 2,
@@ -355,14 +401,7 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   assert.equal(replacement.record.slotId, first.record.slotId);
   assert.notEqual(replacement.record.workId, first.record.workId);
 
-  const pageA = await outputsPage(
-    h,
-    "06067",
-    "Property Improvement",
-    COMMIT_A,
-    0,
-    10,
-  );
+  const pageA = await outputsPage(h, "06067", "Property Improvement", COMMIT_A);
   assert.equal(pageA.total, 2);
   assert.deepEqual(
     pageA.items.map((x) => x.producer.transformId),
@@ -370,14 +409,7 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   );
   assert.ok(pageA.items.every((x) => x.configCommit === COMMIT_A));
 
-  const pageB = await outputsPage(
-    h,
-    "06067",
-    "Property Improvement",
-    COMMIT_B,
-    0,
-    10,
-  );
+  const pageB = await outputsPage(h, "06067", "Property Improvement", COMMIT_B);
   assert.equal(pageB.total, 1);
   assert.equal(pageB.items[0].workId, replacement.record.workId);
 
@@ -401,18 +433,13 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   assert.equal(status?.totalWorks, 3);
 
   await assert.rejects(
-    () =>
-      h.invoke("PublicationHandoff", key, "recordOutput", {
-        ...out1,
-        configCommit: COMMIT_B,
-      }),
+    () => record({ ...out1, configCommit: COMMIT_B }),
     /location mismatch/,
   );
 });
 
 test("pass-through dispatches all selected transform branches immediately while the second fetch is blocked", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-pt-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-pt-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\n00101-A\n00102-B\n");
 
@@ -472,11 +499,7 @@ test("pass-through dispatches all selected transform branches immediately while 
     { retryMs: 1000, ...pinalConfig(listPath, 10) },
     fakeCli,
   );
-  const advancePromise = h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  const advancePromise = advance(h, c, plan, "assessor");
 
   await secondStarted.promise;
   assert.equal(fetchCount, 2);
@@ -531,8 +554,7 @@ test("pass-through dispatches all selected transform branches immediately while 
 });
 
 test("failure of only Tax transform and validation retains input, does not block siblings, and retries with exponential backoff without refetch", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-tax-retry-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-tax-retry-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\n00101-A\n");
 
@@ -610,11 +632,7 @@ test("failure of only Tax transform and validation retains input, does not block
     },
   );
 
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  await advance(h, c, plan, "assessor");
   assert.equal(fetchCount, 1);
 
   await drainDispatch(h);
@@ -650,7 +668,6 @@ test("failure of only Tax transform and validation retains input, does not block
     2000,
   );
 
-  // Attempt 2: transform passes, validate fails -> nothing committed to ArtifactStore or handoff.
   h.advanceClock(2000);
   await drainDispatch(h, { includeDelayed: true, maxSteps: 1 });
   await drainDispatch(h);
@@ -678,7 +695,6 @@ test("failure of only Tax transform and validation retains input, does not block
     4000,
   );
 
-  // Attempt 3: validates & commits artifact, crashes before PublicationHandoff -> NOT completed.
   h.advanceClock(4000);
   await assert.rejects(
     () => drainDispatch(h, { includeDelayed: true, maxSteps: 1 }),
@@ -691,7 +707,6 @@ test("failure of only Tax transform and validation retains input, does not block
     "running",
   );
 
-  // Recovery wake completes handoff idempotently and releases InputArchive with zero refetch.
   await h.invoke("TransformWorker", taxBranchKey, "wake", {
     c,
     plan,
@@ -713,8 +728,7 @@ test("failure of only Tax transform and validation retains input, does not block
 });
 
 test("due retry keeps the forward wake chain alive for remaining ready records without waiting for fleet reconcile", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-retry-chain-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-retry-chain-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\nP-4\n");
 
@@ -761,30 +775,25 @@ test("due retry keeps the forward wake chain alive for remaining ready records w
     },
     fakeCli,
   );
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  await advance(h, c, plan, "assessor");
 
-  // Simulate a single wake (like an assembled commit page) instead of 4 per-record wakes.
   const oneWake = h.sent.find((m) => m.to === "TransformWorker")!;
   h.sent.length = 0;
-  await h.invoke(oneWake.to, oneWake.key, oneWake.method, oneWake.input); // P-1 fails
+  await h.invoke(oneWake.to, oneWake.key, oneWake.method, oneWake.input);
 
-  // Advance clock past retryMs BEFORE the chained wake runs so the chained wake picks the due retry first!
   h.advanceClock(1000);
   await drainDispatch(h, { maxSteps: 20 });
 
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const ds = await trackerStatus(h, dsKey);
+  const ds = await trackerStatus(
+    h,
+    datasetTrackerKey("04021", "parcel_detail", COMMIT_A),
+  );
   assert.equal(ds.counts.transforms.tax.completed, 4);
   assert.equal(ds.counts.transforms.tax.ready, 0);
 });
 
-test("transform retry overflow (> 50 failures) does not hot-loop, advances past failing items, and sweeps overflow once slots free up", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-overflow-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+test("transform retry overflow (> 50 failures) does not hot-loop, advances past failing items, and recovers even an ownership-aborted overflow candidate", async (t) => {
+  const root = await tmpRoot(t, "dispatch-overflow-");
   const total = 53;
   const rows = Array.from({ length: total }, (_, i) => `P-${i + 1}`);
   const listPath = join(root, "pinal.csv");
@@ -797,6 +806,8 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
     publications: { Tax: ["tax"] },
   };
   let failAllExceptLast = true;
+  let flipOwnerOnP51Once = true;
+  let ownerFilePath = "";
   const attemptsByRow = new Map<string, number>();
 
   const fakeCli: Cli = async (args, _timeout, env) => {
@@ -808,6 +819,16 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
       attemptsByRow.set(pid, (attemptsByRow.get(pid) ?? 0) + 1);
       if (failAllExceptLast && pid !== `P-${total}`)
         return { ok: false, report: { command: "transform", error: "fail" } };
+      // Simulate an ownership change mid-transform on overflow candidate P-51:
+      // guardedRun aborts after DatasetTracker marked P-51 "running", and the
+      // overflow sweep must still pick it up once ownership is restored!
+      if (!failAllExceptLast && pid === "P-51" && flipOwnerOnP51Once) {
+        flipOwnerOnP51Once = false;
+        await writeFile(
+          ownerFilePath,
+          JSON.stringify({ nodeId: "other-node", generation: 2 }),
+        );
+      }
       await writeFile(cliFlag(args, "--output-zip"), `tx:${raw}`);
       return fakeTransformReport({
         transform: "tax",
@@ -822,7 +843,7 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  const { c, h } = await setupSharedNode(
+  const { c, h, ownerFile } = await setupSharedNode(
     root,
     "pinal",
     {
@@ -834,11 +855,8 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
     },
     fakeCli,
   );
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  ownerFilePath = ownerFile;
+  await advance(h, c, plan, "assessor");
 
   const steps = await drainDispatch(h, { maxSteps: 200 });
   assert.ok(
@@ -852,17 +870,39 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
   assert.equal(dsMid.counts.transforms.tax.completed, 1);
   assert.equal(dsMid.counts.transforms.tax.failed, 52);
 
+  // Fix failures -> tracked 50 complete, then overflow sweep hits P-51 which aborts on owner flip!
   failAllExceptLast = false;
   h.advanceClock(2000);
   await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+  const dsAborted = await trackerStatus(h, dsKey);
+  assert.equal(dsAborted.counts.transforms.tax.running, 1);
+
+  // Restore owner and wake branch -> overflow sweep picks up orphaned "running" P-51 + P-52!
+  await writeFile(
+    ownerFile,
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  await h.invoke(
+    "TransformWorker",
+    transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A),
+    "wake",
+    {
+      c,
+      plan,
+      datasetId: "parcel_detail",
+      transformId: "tax",
+      publicationGroup: "Tax",
+    },
+  );
+  await drainDispatch(h, { maxSteps: 50 });
   const dsDone = await trackerStatus(h, dsKey);
   assert.equal(dsDone.counts.transforms.tax.completed, total);
   assert.equal(dsDone.counts.transforms.tax.failed, 0);
+  assert.equal(dsDone.counts.transforms.tax.running, 0);
 });
 
 test("two independent producer feeds with identical local record IDs deliver distinct handoffs to one canonical county/group", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-sac-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-sac-");
   const list1 = join(root, "s1.csv");
   const list5 = join(root, "s5.csv");
   await writeFile(list1, "OBJECTID\n1001\n");
@@ -935,16 +975,8 @@ test("two independent producer feeds with identical local record IDs deliver dis
     },
     fakeCli,
   );
-  await h.invoke("SourceWorker", "sacramento~permits_services1", "advance", {
-    c,
-    plan,
-    sourceId: "permits_services1",
-  });
-  await h.invoke("SourceWorker", "sacramento~permits_services5", "advance", {
-    c,
-    plan,
-    sourceId: "permits_services5",
-  });
+  await advance(h, c, plan, "permits_services1");
+  await advance(h, c, plan, "permits_services5");
   await drainDispatch(h);
 
   const page = await h.invoke<PublicationHandoffPage>(
@@ -963,8 +995,7 @@ test("two independent producer feeds with identical local record IDs deliver dis
 });
 
 test("explicit multi-source assembly waits for all prerequisites, pages inputs/outputs > 1 page, dispatches transforms, and acknowledges inputs only after completion", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-asm-multi-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-asm-multi-");
   const count = 30;
   const rows = Array.from(
     { length: count },
@@ -1028,21 +1059,13 @@ test("explicit multi-source assembly waits for all prerequisites, pages inputs/o
       const manifest = JSON.parse(await readFile(inputsPath, "utf8"));
       observed.manifest = manifest;
       const inputsDir = join(inputsPath, "..");
-      const byParcel = new Map<
-        string,
-        { source_id: string; key: string; ref: string | null; sha256: string }[]
-      >();
+      const byParcel = new Map<string, ReturnType<typeof indexSource>[]>();
       for (const entry of manifest.inputs) {
         const body = await readFile(join(inputsDir, entry.archive), "utf8");
         assert.equal(sha256(body), entry.sha256);
         const pid = JSON.parse(body).row.parcel_id as string;
         const list = byParcel.get(pid) ?? [];
-        list.push({
-          source_id: entry.source_id,
-          key: entry.key,
-          ref: entry.ref ?? null,
-          sha256: entry.sha256,
-        });
+        list.push(indexSource(entry));
         byParcel.set(pid, list);
       }
       const records = [...byParcel.entries()].map(([recordKey, sources]) => ({
@@ -1107,11 +1130,7 @@ test("explicit multi-source assembly waits for all prerequisites, pages inputs/o
     fakeCli,
   );
 
-  await h.invoke("SourceWorker", "hillsborough~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  await advance(h, c, plan, "assessor");
   await drainDispatch(h);
   assert.equal(assembleCalls, 0);
 
@@ -1120,11 +1139,7 @@ test("explicit multi-source assembly waits for all prerequisites, pages inputs/o
   assert.equal(dsHalf.assemblyReady, false);
   assert.deepEqual(dsHalf.missingSources, ["permits"]);
 
-  await h.invoke("SourceWorker", "hillsborough~permits", "advance", {
-    c,
-    plan,
-    sourceId: "permits",
-  });
+  await advance(h, c, plan, "permits");
   await drainDispatch(h, { maxSteps: 500 });
 
   assert.equal(assembleCalls, 1);
@@ -1151,14 +1166,9 @@ test("explicit multi-source assembly waits for all prerequisites, pages inputs/o
   assert.equal(dsDone.counts.transforms.sales_history.completed, count);
 
   for (const src of ["assessor", "permits"]) {
-    const page = await h.invoke<{ archiveIds: string[] }>(
-      "DatasetTracker",
-      dsKey,
-      "listSourceInputs",
-      { sourceId: src, offset: 0, limit: 100 },
-    );
-    assert.equal(page.archiveIds.length, count);
-    for (const id of page.archiveIds) {
+    const ids = await sourceInputs(h, dsKey, src);
+    assert.equal(ids.length, count);
+    for (const id of ids) {
       const arc = await archiveStatus(h, id);
       assert.equal(arc.cleanupEligible, true);
       assert.equal(
@@ -1182,8 +1192,7 @@ test("explicit multi-source assembly waits for all prerequisites, pages inputs/o
 });
 
 test("single-source bulk split assembly pages > 100 assembled records (> MAX_PAGE_LIMIT) through transforms and handoff", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-asm-split-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-asm-split-");
   const totalSplit = 105;
   const plan = duvalBulkPlan(COMMIT_A);
 
@@ -1193,18 +1202,13 @@ test("single-source bulk split assembly pages > 100 assembled records (> MAX_PAG
     if (args[0] === "prepare" && args[1] === "assemble") {
       const inputsPath = cliFlag(args, "--inputs");
       const outDir = cliFlag(args, "--output");
-      const src = JSON.parse(await readFile(inputsPath, "utf8")).inputs[0];
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
       const records = Array.from({ length: totalSplit }, (_, i) => ({
         recordKey: `000${String(i + 1).padStart(4, "0")}R`,
         payload: `split-record-${i + 1}`,
-        sources: [
-          {
-            source_id: src.source_id,
-            key: src.key,
-            ref: src.ref ?? null,
-            sha256: src.sha256,
-          },
-        ],
+        sources: [src],
       }));
       await writeFakeAssemblyOutput(outDir, records);
       return fakeAssembleReport({
@@ -1219,20 +1223,7 @@ test("single-source bulk split assembly pages > 100 assembled records (> MAX_PAG
         sources: { county_roll: 1 },
       });
     }
-    if (args[0] === "transform") {
-      await writeFile(
-        cliFlag(args, "--output-zip"),
-        `tx:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
-      );
-      return fakeTransformReport({
-        transform: "property",
-        dataset: "parcel_roll",
-        dataGroup: "County",
-        state: "FL",
-        county: "Duval",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
-    }
+    if (args[0] === "transform") return duvalTransform(args, env);
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
@@ -1243,11 +1234,7 @@ test("single-source bulk split assembly pages > 100 assembled records (> MAX_PAG
     duvalBulkCounty(),
     fakeCli,
   );
-  await h.invoke("SourceWorker", "duval~county_roll", "advance", {
-    c,
-    plan,
-    sourceId: "county_roll",
-  });
+  await advance(h, c, plan, "county_roll");
   await drainDispatch(h, { maxSteps: 500 });
 
   const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
@@ -1256,28 +1243,20 @@ test("single-source bulk split assembly pages > 100 assembled records (> MAX_PAG
   assert.equal(ds.counts.readyRecords, totalSplit);
   assert.equal(ds.counts.transforms.property.completed, totalSplit);
 
-  const p1 = await outputsPage(h, "12031", "County", COMMIT_A, 0, 100);
+  const p1 = await outputsPage(h, "12031", "County", COMMIT_A);
   assert.equal(p1.total, totalSplit);
   assert.equal(p1.items.length, 100);
   assert.equal(p1.nextOffset, 100);
-  const p2 = await outputsPage(h, "12031", "County", COMMIT_A, 100, 100);
+  const p2 = await outputsPage(h, "12031", "County", COMMIT_A, 100);
   assert.equal(p2.items.length, 5);
   assert.equal(p2.nextOffset, null);
 
-  const bulkArcId = (
-    await h.invoke<{ archiveIds: string[] }>(
-      "DatasetTracker",
-      dsKey,
-      "listSourceInputs",
-      { sourceId: "county_roll", offset: 0, limit: 10 },
-    )
-  ).archiveIds[0];
+  const [bulkArcId] = await sourceInputs(h, dsKey, "county_roll");
   assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, true);
 });
 
 test("invalid assembly and transform CLI responses never release inputs, clean up failed runDirs, and retry in a fresh output dir", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-invalid-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-invalid-");
   const plan = duvalBulkPlan(COMMIT_A);
 
   const modes = [
@@ -1302,15 +1281,11 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
       const inputsPath = cliFlag(args, "--inputs");
       const outDir = cliFlag(args, "--output");
       outputDirs.push(outDir);
-      const src = JSON.parse(await readFile(inputsPath, "utf8")).inputs[0];
+      const validSrc = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
       await mkdir(join(outDir, "records", "aa"), { recursive: true });
       const recFile = join(outDir, "records", "aa", "rec.zip");
-      const validSrc = {
-        source_id: src.source_id,
-        key: src.key,
-        ref: src.ref ?? null,
-        sha256: src.sha256,
-      };
       if (mode === "symlink_archive") {
         const outside = join(root, "outside.zip");
         await writeFile(outside, "escaped");
@@ -1367,22 +1342,11 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
       });
     }
     if (args[0] === "transform") {
-      await writeFile(
-        cliFlag(args, "--output-zip"),
-        `tx:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
-      );
       const commit = badTransformPinOnce
         ? COMMIT_B
         : env?.ELEPHANT_CLI_CONFIGURATIONS_REF;
       badTransformPinOnce = false;
-      return fakeTransformReport({
-        transform: "property",
-        dataset: "parcel_roll",
-        dataGroup: "County",
-        state: "FL",
-        county: "Duval",
-        commit,
-      });
+      return duvalTransform(args, env, commit);
     }
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
@@ -1394,21 +1358,10 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
     duvalBulkCounty(1000),
     fakeCli,
   );
-  await h.invoke("SourceWorker", "duval~county_roll", "advance", {
-    c,
-    plan,
-    sourceId: "county_roll",
-  });
+  await advance(h, c, plan, "county_roll");
 
   const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
-  const bulkArcId = (
-    await h.invoke<{ archiveIds: string[] }>(
-      "DatasetTracker",
-      dsKey,
-      "listSourceInputs",
-      { sourceId: "county_roll" },
-    )
-  ).archiveIds[0];
+  const [bulkArcId] = await sourceInputs(h, dsKey, "county_roll");
 
   for (let i = 0; i < 7; i++) {
     await drainDispatch(h);
@@ -1440,9 +1393,8 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
   assert.equal(await outputsCount(h, "12031", "County", COMMIT_A), 1);
 });
 
-test("dropped step / crash replay, page-2 commit retry without new runId, owner fencing, and narrowed dataGroups reconcile", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-replay-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+test("dropped step / crash replay, page-2 commit retry without new runId, and owner fencing", async (t) => {
+  const root = await tmpRoot(t, "dispatch-replay-");
   const plan = duvalBulkPlan(COMMIT_A);
   const totalRecords = 27;
 
@@ -1458,18 +1410,13 @@ test("dropped step / crash replay, page-2 commit retry without new runId, owner 
       assembleRuns++;
       const inputsPath = cliFlag(args, "--inputs");
       const outDir = cliFlag(args, "--output");
-      const src = JSON.parse(await readFile(inputsPath, "utf8")).inputs[0];
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
       const records = Array.from({ length: totalRecords }, (_, i) => ({
         recordKey: `K-${i + 1}`,
         payload: `rec-${i + 1}`,
-        sources: [
-          {
-            source_id: src.source_id,
-            key: src.key,
-            ref: src.ref ?? null,
-            sha256: src.sha256,
-          },
-        ],
+        sources: [src],
       }));
       await writeFakeAssemblyOutput(outDir, records);
       const lastDigest = sha256(`K-${totalRecords}`);
@@ -1492,20 +1439,7 @@ test("dropped step / crash replay, page-2 commit retry without new runId, owner 
         sources: { county_roll: 1 },
       });
     }
-    if (args[0] === "transform") {
-      await writeFile(
-        cliFlag(args, "--output-zip"),
-        `tx:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
-      );
-      return fakeTransformReport({
-        transform: "property",
-        dataset: "parcel_roll",
-        dataGroup: "County",
-        state: "FL",
-        county: "Duval",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
-    }
+    if (args[0] === "transform") return duvalTransform(args, env);
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
@@ -1551,21 +1485,10 @@ test("dropped step / crash replay, page-2 commit retry without new runId, owner 
       },
     },
   );
-  await h.invoke("SourceWorker", "duval~county_roll", "advance", {
-    c,
-    plan,
-    sourceId: "county_roll",
-  });
+  await advance(h, c, plan, "county_roll");
 
   const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
-  const bulkArcId = (
-    await h.invoke<{ archiveIds: string[] }>(
-      "DatasetTracker",
-      dsKey,
-      "listSourceInputs",
-      { sourceId: "county_roll" },
-    )
-  ).archiveIds[0];
+  const [bulkArcId] = await sourceInputs(h, dsKey, "county_roll");
 
   await assert.rejects(
     () => drainDispatch(h),
@@ -1629,8 +1552,7 @@ test("dropped step / crash replay, page-2 commit retry without new runId, owner 
 });
 
 test("HarvestFleet reconcile skips dropped transforms when dataGroups narrows at the same configCommit", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "dispatch-narrow-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tmpRoot(t, "dispatch-narrow-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\n00101-A\n");
 
@@ -2051,8 +1973,7 @@ test(
   "pinned offline real elephant-cli smoke exercises multi-source prepare assemble -> transform -> validate -> durable handoff and deterministic replay",
   { skip: !smokeCliBin || !smokeSchemaDir, timeout: 60000 },
   async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "dispatch-cli-smoke-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    const root = await tmpRoot(t, "dispatch-cli-smoke-");
     const pin = "a5".repeat(20);
     const snap = join(root, ".elephant-cli", "cli-configurations", pin);
     const countyDir = join(snap, "states", "FL", "Duval");
@@ -2209,22 +2130,12 @@ publications:
       },
     );
 
-    await h.invoke("SourceWorker", "duval~roll", "advance", {
-      c,
-      plan,
-      sourceId: "roll",
-    });
-    await h.invoke("SourceWorker", "duval~sales", "advance", {
-      c,
-      plan,
-      sourceId: "sales",
-    });
-    // First transform attempt commits real CLI output ZIP, then crashes before PublicationHandoff.
+    await advance(h, c, plan, "roll");
+    await advance(h, c, plan, "sales");
     await assert.rejects(
       () => drainDispatch(h, { maxSteps: 100 }),
       /simulated crash after real CLI put/,
     );
-    // Replay re-runs real CLI transform + validate + putTransformOutput against existing key -> must match byte-for-byte!
     await h.invoke(
       "TransformWorker",
       transformWorkerKey("12031", "dossier", "property", pin),
