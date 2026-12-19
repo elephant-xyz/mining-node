@@ -99,7 +99,6 @@ test(
     for (let offset = 0; offset < TOTAL; offset += PAGE) {
       const items = Array.from({ length: PAGE }, (_, i) => ({
         idx: offset + i,
-        eligible: true,
         slot: makeSyntheticWork(offset + i, COMMIT_A, 1),
       }));
       const t0 = performance.now();
@@ -120,7 +119,6 @@ test(
       pageLength: PAGE,
       items: Array.from({ length: PAGE }, (_, i) => ({
         idx: i,
-        eligible: true,
         slot: makeSyntheticWork(i, COMMIT_A, 1),
       })),
     });
@@ -202,7 +200,6 @@ test(
     for (let offset = 0; offset < REPLACED; offset += PAGE) {
       const items = Array.from({ length: PAGE }, (_, i) => ({
         idx: offset + i,
-        eligible: true,
         slot: makeSyntheticWork(offset + i, COMMIT_B, 2),
       }));
       catalog.ingestPage({ pageOffset: offset, pageLength: PAGE, items });

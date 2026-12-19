@@ -274,7 +274,6 @@ const SCHEMA_SQL = `
 
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
-  private closed = false;
 
   private constructor(db: DatabaseSync) {
     this.db = db;
@@ -383,8 +382,6 @@ export class SharedPublisherCatalog {
   }
 
   close() {
-    if (this.closed) return;
-    this.closed = true;
     this.db.close();
   }
 
@@ -538,11 +535,13 @@ export class SharedPublisherCatalog {
   }
 
   private syncActiveSlotsCount() {
-    const active = this.count("SELECT COUNT(*) AS c FROM slots");
-    this.db
-      .prepare("UPDATE meta SET active_slots = ? WHERE id = 1")
-      .run(active);
-    return active;
+    this.db.exec(
+      "UPDATE meta SET active_slots = (SELECT COUNT(*) FROM slots) WHERE id = 1;",
+    );
+  }
+
+  private insertCid(cid: string) {
+    this.db.prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)").run(cid);
   }
 
   private pruneWorkIds(workIds: Iterable<string>) {
@@ -559,11 +558,11 @@ export class SharedPublisherCatalog {
 
   private async clearColumnWhere(
     col: SlotColumn,
-    whereSql: string,
+    extraWhere = "",
     ...params: SQLInputValue[]
   ) {
     const selectChunk = this.db.prepare(
-      `SELECT s.slot_id, s.${col} AS work_id FROM slots s WHERE ${whereSql} LIMIT ?`,
+      `SELECT s.slot_id, s.${col} AS work_id FROM slots s WHERE s.${col} IS NOT NULL ${extraWhere} LIMIT ?`,
     );
     const clearRow = this.db.prepare(
       `UPDATE slots SET ${col} = NULL WHERE slot_id = ?`,
@@ -746,10 +745,7 @@ export class SharedPublisherCatalog {
   private async runOp(op: CatalogOp): Promise<void> {
     switch (op.kind) {
       case "switch-pin": {
-        await this.clearColumnWhere(
-          "staged_work_id",
-          "s.staged_work_id IS NOT NULL",
-        );
+        await this.clearColumnWhere("staged_work_id");
         this.tx(() => {
           this.db
             .prepare(
@@ -762,10 +758,7 @@ export class SharedPublisherCatalog {
       }
 
       case "clear-pending": {
-        await this.clearColumnWhere(
-          "pending_work_id",
-          "s.pending_work_id IS NOT NULL",
-        );
+        await this.clearColumnWhere("pending_work_id");
         await this.clearAllAttempts();
         this.tx(() => {
           this.db.exec("UPDATE legacy_records SET is_pending = 0;");
@@ -782,7 +775,7 @@ export class SharedPublisherCatalog {
         if (phase === 1) {
           await this.clearColumnWhere(
             "published_work_id",
-            "s.published_work_id IS NOT NULL AND s.pending_work_id IS NULL",
+            "AND s.pending_work_id IS NULL",
           );
           phase = 2;
           this.tx(() => this.setOp({ ...op, phase: 2 }));
@@ -830,9 +823,7 @@ export class SharedPublisherCatalog {
             "UPDATE legacy_records SET is_published = is_pending, is_pending = 0;",
           );
           if (pending) {
-            this.db
-              .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
-              .run(pending.cid);
+            this.insertCid(pending.cid);
             const last: CatalogLastMeta = {
               pr: op.pr ?? pending.pr,
               cid: pending.cid,
@@ -859,13 +850,10 @@ export class SharedPublisherCatalog {
       case "promote-attempt": {
         let phase = op.phase;
         if (phase === 1) {
-          await this.clearColumnWhere(
-            "pending_work_id",
-            "s.pending_work_id IS NOT NULL",
-          );
+          await this.clearColumnWhere("pending_work_id");
           await this.clearColumnWhere(
             "published_work_id",
-            `s.published_work_id IS NOT NULL AND NOT EXISTS (
+            `AND NOT EXISTS (
                SELECT 1 FROM attempt_slots a WHERE a.cid = ? AND a.slot_id = s.slot_id
              )`,
             op.cid,
@@ -896,9 +884,7 @@ export class SharedPublisherCatalog {
                  is_pending = 0`,
               )
               .run(op.cid);
-            this.db
-              .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
-              .run(attempt.cid);
+            this.insertCid(attempt.cid);
             const last: CatalogLastMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -984,7 +970,7 @@ export class SharedPublisherCatalog {
         if (phase === 1) {
           await this.clearColumnWhere(
             "pending_work_id",
-            `s.pending_work_id IS NOT NULL AND NOT EXISTS (
+            `AND NOT EXISTS (
                SELECT 1 FROM attempt_slots a WHERE a.cid = ? AND a.slot_id = s.slot_id
              )`,
             op.cid,
@@ -1014,9 +1000,7 @@ export class SharedPublisherCatalog {
                  END`,
               )
               .run(op.cid);
-            this.db
-              .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
-              .run(attempt.cid);
+            this.insertCid(attempt.cid);
             const pending: CatalogPendingMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -1079,9 +1063,7 @@ export class SharedPublisherCatalog {
           this.db.exec(
             "UPDATE legacy_records SET is_published = 1, is_pending = 0;",
           );
-          this.db
-            .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
-            .run(op.cid);
+          this.insertCid(op.cid);
           const last: CatalogLastMeta = {
             pr: op.pr,
             cid: op.cid,
@@ -1110,10 +1092,7 @@ export class SharedPublisherCatalog {
 
   addCids(cids: readonly (string | undefined)[]) {
     this.tx(() => {
-      const ins = this.db.prepare(
-        "INSERT OR IGNORE INTO cids (cid) VALUES (?)",
-      );
-      for (const cid of cids) if (cid) ins.run(cid);
+      for (const cid of cids) if (cid) this.insertCid(cid);
     });
   }
 
@@ -1170,12 +1149,8 @@ export class SharedPublisherCatalog {
           );
         }
       }
-      if (input.cids) {
-        const insCid = this.db.prepare(
-          "INSERT OR IGNORE INTO cids (cid) VALUES (?)",
-        );
-        for (const cid of input.cids) if (cid) insCid.run(cid);
-      }
+      if (input.cids)
+        for (const cid of input.cids) if (cid) this.insertCid(cid);
       this.db
         .prepare(
           `UPDATE meta
@@ -1204,7 +1179,7 @@ export class SharedPublisherCatalog {
   ingestPage(input: {
     pageOffset: number;
     pageLength: number;
-    items: readonly { idx: number; eligible: boolean; slot: CatalogWork }[];
+    items: readonly { idx: number; slot: CatalogWork }[];
   }): {
     nextCursor: number;
     ingestedWorks: number;
@@ -1236,7 +1211,7 @@ export class SharedPublisherCatalog {
       const displaced: string[] = [];
 
       for (const item of input.items) {
-        if (item.idx < already || !item.eligible) continue;
+        if (item.idx < already) continue;
         const { slot } = item;
         const existing = getSlot.get(slot.slotId) as
           | { staged_work_id: string | null }

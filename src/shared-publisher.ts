@@ -840,15 +840,14 @@ export function sharedPublisher(deps: {
     async function reconcilePendingOnCatalog(
       catalog: SharedPublisherCatalog,
       atlas: AtlasClient,
-      prStatus: "open" | "closed" | "merged",
+      prStatus: "closed" | "merged",
       pendingRef: { pr: string; cid: string },
       options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
     ): Promise<{
-      outcome: "open" | "closed" | "merged";
+      outcome: "closed" | "merged";
       last?: SharedPublishLast;
       publishedSlots?: number;
     }> {
-      if (prStatus === "open") return { outcome: "open" };
       if (prStatus === "closed") {
         if (!options?.keepAttemptCid) await catalog.clearPending();
         return { outcome: "closed" };
@@ -999,11 +998,7 @@ export function sharedPublisher(deps: {
       const pageOffset = cursor;
       const ingested = await step("ingest-page:" + pageOffset, () =>
         withCatalog(work, expectedProgress(s), async (catalog) => {
-          const validated: {
-            idx: number;
-            eligible: boolean;
-            slot: CatalogWork;
-          }[] = [];
+          const validated: { idx: number; slot: CatalogWork }[] = [];
           for (let i = 0; i < page.items.length; i++) {
             const rec = page.items[i];
             if (rec.configCommit !== plan.configCommit)
@@ -1012,11 +1007,8 @@ export function sharedPublisher(deps: {
               );
             const { owner: _o, generation: _g, ...slot } = rec;
             verifySlotBinding(ctx.key, slot, county);
-            validated.push({
-              idx: pageOffset + i,
-              eligible: isPlannedProducer(plan, publicationGroup, rec.producer),
-              slot,
-            });
+            if (isPlannedProducer(plan, publicationGroup, rec.producer))
+              validated.push({ idx: pageOffset + i, slot });
           }
           const result = catalog.ingestPage({
             pageOffset,
