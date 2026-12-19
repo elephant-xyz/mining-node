@@ -1763,15 +1763,27 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
     1000,
   );
 
-  // Advance 1s -> rebuild attempt 1 runs and fails transiently -> backs off 1s under SAME runId.
-  h.advanceClock(1000);
-  const idx1 = h.sent.findIndex(
-    (m) => m.to === "DatasetAssembler" && m.delayMs,
+  const stepDelayedAsm = async (advanceMs: number) => {
+    h.advanceClock(advanceMs);
+    const idx = h.sent.findIndex(
+      (m) => m.to === "DatasetAssembler" && m.delayMs,
+    );
+    assert.ok(idx >= 0);
+    const [msg] = h.sent.splice(idx, 1);
+    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+    await drainDispatch(h, { maxSteps: 200 });
+  };
+
+  // Advance 1s -> second scratch failure schedules rebuild with 1s backoff.
+  await stepDelayedAsm(1000);
+  assert.equal(assembleRuns, 1);
+  assert.equal(
+    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
+    1000,
   );
-  assert.ok(idx1 >= 0);
-  const [m1] = h.sent.splice(idx1, 1);
-  await h.invoke(m1.to, m1.key, m1.method, m1.input);
-  await drainDispatch(h, { maxSteps: 200 });
+
+  // Advance 1s -> rebuild attempt 1 runs and fails transiently -> escalates to 2s backoff under SAME runId.
+  await stepDelayedAsm(1000);
   assert.equal(assembleRuns, 2);
   assert.equal(
     seenRunDirs[1],
@@ -1783,19 +1795,12 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
   assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
   assert.equal(
     h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
-    1000,
+    2000,
   );
 
-  // Advance 1s -> rebuild attempt 2 succeeds, verifies index digest, commits ONLY page 2,
+  // Advance 2s -> rebuild attempt 2 succeeds, verifies index digest, commits ONLY page 2,
   // completes assembly, acknowledges source input, and never redoes page-1 transforms.
-  h.advanceClock(1000);
-  const idx2 = h.sent.findIndex(
-    (m) => m.to === "DatasetAssembler" && m.delayMs,
-  );
-  assert.ok(idx2 >= 0);
-  const [m2] = h.sent.splice(idx2, 1);
-  await h.invoke(m2.to, m2.key, m2.method, m2.input);
-  await drainDispatch(h, { maxSteps: 200 });
+  await stepDelayedAsm(2000);
 
   assert.equal(assembleRuns, 3);
   assert.equal(
@@ -1886,6 +1891,13 @@ test("mid-commit assembly rebuild fails closed on changed regenerated output wit
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
   h.advanceClock(1000);
+  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+  h.advanceClock(1000);
+  await h.invoke("DatasetAssembler", dsKey, "run", {
+    c,
+    plan,
+    datasetId: "parcel_roll",
+  });
   await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
 
   assert.equal(assembleRuns, 2);
@@ -2007,8 +2019,17 @@ test("damaged assembly index rebuilds automatically while transient artifact put
   assert.equal(assembleRuns, 1);
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
-  // Advance 2s -> still truncated -> automatically rebuilds and completes all 27 records!
+  // Advance 2s -> still truncated -> schedules rebuild with 1s backoff.
   h.advanceClock(2000);
+  const i2 = h.sent.findIndex((m) => m.to === "DatasetAssembler" && m.delayMs);
+  assert.ok(i2 >= 0);
+  const [m2] = h.sent.splice(i2, 1);
+  await h.invoke(m2.to, m2.key, m2.method, m2.input);
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 1);
+
+  // Advance 1s -> automatically rebuilds and completes all 27 records!
+  h.advanceClock(1000);
   await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
   assert.equal(assembleRuns, 2);
   assert.equal((await trackerStatus(h, dsKey)).assembly?.status, "completed");

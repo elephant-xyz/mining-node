@@ -723,20 +723,6 @@ export function datasetAssembler(deps: {
               .run(input, r.rpc.sendOpts({ delay }));
           };
 
-          const startRebuild = async (error: string) => {
-            await ctx.run("cleanup-failed-assembly", () =>
-              rm(runDir, { recursive: true, force: true }).catch(() => {}),
-            );
-            job!.phase = "stage";
-            job!.rebuilding = true;
-            job!.sourceIdx = 0;
-            job!.sourceOffset = 0;
-            delete job!.scratchFailed;
-            delete job!.blockedUntil;
-            job!.lastError = error;
-            await next();
-          };
-
           const retryRebuild = async (error: string) => {
             const at = await ctx.date.now();
             await ctx.run("cleanup-failed-assembly", () =>
@@ -759,6 +745,8 @@ export function datasetAssembler(deps: {
               .run(input, r.rpc.sendOpts({ delay }));
           };
 
+          // ponytail: terminal for this configCommit so diverged rebuild output
+          // can never mix with already-registered partial results; recovery needs a new pin.
           const failClosed = async (error: string) => {
             const at = await ctx.date.now();
             await ctx.run("cleanup-failed-assembly", () =>
@@ -947,7 +935,6 @@ export function datasetAssembler(deps: {
                 ));
               }
               delete job.rebuilding;
-              delete job.rebuildAttempts;
               delete job.scratchFailed;
               delete job.commitRetries;
               delete job.blockedUntil;
@@ -1073,7 +1060,7 @@ export function datasetAssembler(deps: {
                 job.scratchFailed = true;
                 return void (await retryCommitPage(err));
               }
-              return void (await startRebuild(err));
+              return void (await retryRebuild(err));
             }
 
             const { entries, nextByteOffset, eof } = commitRes.value;
@@ -1102,6 +1089,7 @@ export function datasetAssembler(deps: {
               await tracker.setAssemblyStatus({ status: "completed" });
               job.phase = "ack";
             }
+            delete job.rebuildAttempts;
             delete job.scratchFailed;
             delete job.commitRetries;
             delete job.blockedUntil;
@@ -1141,15 +1129,10 @@ export function datasetAssembler(deps: {
   return self;
 }
 
-const earliestRetryDue = (retries: readonly TransformRetry[]) =>
-  retries.length ? Math.min(...retries.map((x) => x.due)) : undefined;
-
 const nextWorkerRetryAt = (state: TransformWorkerState): number | undefined => {
-  const tracked = earliestRetryDue(state.retries);
-  const overflow = state.retryOverflow ? (state.overflowDue ?? 0) : undefined;
-  if (tracked === undefined) return overflow;
-  if (overflow === undefined) return tracked;
-  return Math.min(tracked, overflow);
+  const dues = state.retries.map((x) => x.due);
+  if (state.retryOverflow) dues.push(state.overflowDue ?? 0);
+  return dues.length ? Math.min(...dues) : undefined;
 };
 
 function planMatchesBranch(
@@ -1250,7 +1233,6 @@ export function transformWorker(deps: {
 
           let targetArchiveId: string | undefined;
           let retryEntry: TransformRetry | undefined;
-          let fromOverflowSweep = false;
           let hasMoreReady = false;
           let advanceScanTo: number | undefined;
           let advanceSweepTo: number | undefined;
@@ -1309,6 +1291,8 @@ export function transformWorker(deps: {
 
           // 3. Bounded, fair overflow sweep on its own backoff schedule so permanent
           // tracked failures never starve overflowed failures or running orphans.
+          // ponytail: walks the record index at <= 100 records/wake with shared pass
+          // backoff (<= 24h) to keep TransformWorker state O(MAX_TRACKED_RETRIES).
           if (
             !targetArchiveId &&
             state.retryOverflow &&
@@ -1316,20 +1300,11 @@ export function transformWorker(deps: {
           ) {
             let sweepOffset = state.retrySweepOffset ?? 0;
             for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
-              const sweepEnd = state.retrySweepEnd;
-              const limit =
-                sweepEnd !== undefined
-                  ? Math.min(PAGE_SIZE, Math.max(0, sweepEnd - sweepOffset))
-                  : PAGE_SIZE;
-              if (limit === 0) {
-                completeOverflowPass(now);
-                break;
-              }
               const page = await tracker.listTransformWork({
                 transformId,
                 statuses: ["failed", "running"],
                 offset: sweepOffset,
-                limit,
+                limit: PAGE_SIZE,
               });
               const endBound = state.retrySweepEnd ?? page.total;
               state.retrySweepEnd = endBound;
@@ -1340,8 +1315,6 @@ export function transformWorker(deps: {
               );
               if (candidates.length > 0) {
                 targetArchiveId = candidates[0].archiveId;
-                fromOverflowSweep = true;
-                state.retrySweepOffset = sweepOffset;
                 advanceSweepTo =
                   candidates.length === 1 ? pageEnd : candidates[0].index + 1;
                 if (advanceSweepTo < endBound) hasMoreReady = true;
@@ -1539,7 +1512,9 @@ export function transformWorker(deps: {
             });
             const attempt =
               (retryEntry?.attempt ??
-                (fromOverflowSweep ? (state.overflowAttempt ?? 1) : 0)) + 1;
+                (advanceSweepTo !== undefined
+                  ? (state.overflowAttempt ?? 1)
+                  : 0)) + 1;
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({

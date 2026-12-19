@@ -397,11 +397,6 @@ export type ResolvedSourceConfig = SourceOverrideConfig &
     sourceId: string;
     pacing: PacingPolicy;
   };
-export type ResolvedAssemblyConfig = {
-  datasetId: string;
-  params: Record<string, unknown>;
-  timeoutMs: number;
-};
 
 export function isSharedInputCounty<T extends CountyConfig>(
   c: T,
@@ -412,14 +407,13 @@ export function isSharedInputCounty<T extends CountyConfig>(
 export function resolveAssemblyConfig(
   c: SharedInputCountyConfig,
   datasetId: string,
-): ResolvedAssemblyConfig {
+) {
   if (!logicalIdPattern.test(datasetId))
     throw Error("Invalid dataset ID: " + datasetId);
   const override = Object.hasOwn(c.assembly, datasetId)
     ? c.assembly[datasetId]
     : undefined;
   return {
-    datasetId,
     params: { ...override?.params },
     timeoutMs: override?.timeoutMs ?? DEFAULT_ASSEMBLY_TIMEOUT_MS,
   };

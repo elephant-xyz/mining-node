@@ -791,19 +791,16 @@ test("shared-mode assembly config isolates per-dataset params and timeout from s
   // Assembly resolves strictly per dataset with no bleed from c.params, other datasets, or publish.timeoutMs.
   const parcelsAsm = resolveAssemblyConfig(c, "parcels");
   assert.deepEqual(parcelsAsm, {
-    datasetId: "parcels",
     params: { tax_year: 2026, sales_file_date: "2026-09-18", buckets: 64 },
     timeoutMs: 3600000,
   });
   const otherAsm = resolveAssemblyConfig(c, "other_dataset");
   assert.deepEqual(otherAsm, {
-    datasetId: "other_dataset",
     params: { chunk_bytes: 131072 },
     timeoutMs: DEFAULT_ASSEMBLY_TIMEOUT_MS,
   });
   const unlistedAsm = resolveAssemblyConfig(c, "unlisted_dataset");
   assert.deepEqual(unlistedAsm, {
-    datasetId: "unlisted_dataset",
     params: {},
     timeoutMs: DEFAULT_ASSEMBLY_TIMEOUT_MS,
   });
