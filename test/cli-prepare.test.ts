@@ -662,21 +662,17 @@ test("list progress counts distinct inputs and deliveries across edits", async (
   assert.equal((await listRows(list, runDir)).fetched.size, 3);
 });
 
-test("PrepareSession loads lazy list once and streams limit:1 steps without re-reading rows or list", async () => {
+test("PrepareSession streams limit:1 steps while reusing cached lines and fetched set", async () => {
   const runDir = await mkdtemp(join(tmpdir(), "session-"));
   const { cli } = fakeCli([]);
   const session: PrepareSession = {};
-  let loads = 0;
-  const loadList = async () => {
-    loads++;
-    if (loads > 1)
-      throw Error("list should not be reloaded after progress.json");
-    return rows;
-  };
-  const step1 = await run(cli, { runDir, list: loadList, limit: 1, session });
-  const step2 = await run(cli, { runDir, list: loadList, limit: 1, session });
-  const step3 = await run(cli, { runDir, list: loadList, limit: 1, session });
-  assert.equal(loads, 1);
+  const step1 = await run(cli, { runDir, list: rows, limit: 1, session });
+  const cachedLines = session.lines;
+  const cachedFetched = session.fetched;
+  const step2 = await run(cli, { runDir, list: rows, limit: 1, session });
+  const step3 = await run(cli, { runDir, list: rows, limit: 1, session });
+  assert.equal(session.lines, cachedLines);
+  assert.equal(session.fetched, cachedFetched);
   assert.equal(step1.result.fetched, 1);
   assert.equal(step1.result.more, true);
   assert.equal(step2.result.fetched, 1);

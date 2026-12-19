@@ -22,7 +22,6 @@ export type PrepareSession = {
   lines?: string[];
   fetched?: Set<string>;
   fetchedSize?: number;
-  preparedDirs?: boolean;
   initialFailed?: number;
   failedConsumed?: number;
 };
@@ -33,7 +32,7 @@ export type PrepareOptions = {
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
-  list?: object[] | (() => Promise<object[]>); // the records to fetch, instead of listing the dates
+  list?: object[]; // the records to fetch, instead of listing the dates
   session?: PrepareSession;
   runDir: string;
   cli: Cli;
@@ -174,7 +173,6 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       delete o.session.lines;
       delete o.session.fetched;
       delete o.session.fetchedSize;
-      delete o.session.preparedDirs;
     }
     o.session.initialFailed = 0;
     o.session.failedConsumed = 0;
@@ -194,13 +192,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   }
   const log = o.log ?? (() => {});
   const wait = o.wait ?? sleep;
+  await mkdir(join(o.runDir, "records"), { recursive: true });
+  await mkdir(join(o.runDir, "prepared"), { recursive: true });
   const paramsPath = join(o.runDir, "params.json");
-  if (!o.session?.preparedDirs) {
-    await mkdir(join(o.runDir, "records"), { recursive: true });
-    await mkdir(join(o.runDir, "prepared"), { recursive: true });
-    await writeFile(paramsPath, JSON.stringify(o.params));
-    if (o.session) o.session.preparedDirs = true;
-  }
+  await writeFile(paramsPath, JSON.stringify(o.params));
   const common = [
     ...o.script,
     "--params",
@@ -251,8 +246,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   }
   let lines: string[];
   if (!saved && o.list && fetched) {
-    const items = typeof o.list === "function" ? await o.list() : o.list;
-    const fresh = [...uniqueRows(items)].filter((row) => !fetched.has(row));
+    const fresh = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
     await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
     run.list.count = fresh.length;
     lines = fresh;
@@ -322,7 +316,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       const line = row + "\n";
       await appendFile(fetchedPath, line);
       fetched.add(row);
-      if (o.session?.fetched === fetched) {
+      if (o.session) {
         o.session.fetchedSize =
           (o.session.fetchedSize ?? 0) + Buffer.byteLength(line);
       }
@@ -335,10 +329,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     await save();
   }
   // New rows first, then at most one attempt per outstanding failure.
-  if (o.session) {
-    o.session.initialFailed = run.failed.length;
-    o.session.failedConsumed = 0;
-  }
+  if (o.session) o.session.initialFailed = run.failed.length;
   const total = lines.length - next + run.failed.length;
   let attempts = 0;
   for (let i = 0; i < total; i++) {

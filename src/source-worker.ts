@@ -27,7 +27,7 @@ import {
   sourceRecordKey,
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
-import { lock, readJson, writeJson, type Cli } from "./mortgage-publish.ts";
+import { lock, readJson, writeJson } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -194,10 +194,6 @@ export function sourceWorker(deps: {
               d: Pick<StagedRecord, "runId" | "recordIndex">,
             ) => `${d.runId}\0${d.recordIndex}`;
 
-            let cachedCli: Cli | undefined;
-            let cachedCdp: string | undefined;
-            let cdpResolved = false;
-            let completedReady = false;
             const session: PrepareSession = {};
 
             const runStep = async (
@@ -214,7 +210,6 @@ export function sourceWorker(deps: {
                     more: true,
                     retryOnly: false,
                     complete: true,
-                    stopped: undefined,
                     delivered: pending,
                     drainedPending: true,
                     initialFailed: 0,
@@ -223,23 +218,13 @@ export function sourceWorker(deps: {
                 }
                 const dir = join(sourceRoot, runId);
                 const completed = join(sourceRoot, ".completed");
-                if (!completedReady) {
-                  await mkdir(completed, { recursive: true });
-                  completedReady = true;
-                }
-                if (!cachedCli) {
-                  const { cli } = await deps.resolve();
-                  cachedCli = paced(
-                    pinnedCli(cli, plan.configCommit),
-                    deps.gate(target, verify),
-                  );
-                }
-                if (!cdpResolved) {
-                  cachedCdp = resolved.profileDir
-                    ? await localCdpUrl(resolved.profileDir)
-                    : undefined;
-                  cdpResolved = true;
-                }
+                await mkdir(completed, { recursive: true });
+                const list = await loadRows?.();
+                const { cli } = await deps.resolve();
+                const gatedCli = paced(
+                  pinnedCli(cli, plan.configCommit),
+                  deps.gate(target, verify),
+                );
                 const { fetched, more, retryOnly, complete, stopped } =
                   await prepareRun({
                     county: `${c.county}.${sourceId}`,
@@ -248,12 +233,14 @@ export function sourceWorker(deps: {
                     from: date,
                     to: date,
                     runDir: dir,
-                    cli: cachedCli,
-                    cdpUrl: cachedCdp,
+                    cli: gatedCli,
+                    cdpUrl: resolved.profileDir
+                      ? await localCdpUrl(resolved.profileDir)
+                      : undefined,
                     minGapMs: 0,
                     timeoutMs: resolved.timeoutMs,
                     limit: 1,
-                    list: loadRows,
+                    list,
                     session,
                     receipt: join(completed, basename(dir) + ".json"),
                     onDelivered: async (d) => {
