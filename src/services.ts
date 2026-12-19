@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
+import { createArtifactStore } from "./artifact-store.ts";
 import { createRunner } from "./runner.ts";
 import {
   isSharedInputCounty,
@@ -68,6 +69,7 @@ export function services(
 ) {
   const root = options?.root ?? "data";
   const archive = createArchive(initial.storage);
+  const artifacts = createArtifactStore(initial.storage);
   const pageRoot =
     initial.storage.provider === "s3"
       ? join("data", "pages", initial.storage.bucket)
@@ -471,6 +473,7 @@ export function services(
   });
   const sources = sourceWorker({
     root,
+    artifacts,
     gate: sourceGate,
     verify,
     resolve: resolveSharedCli,

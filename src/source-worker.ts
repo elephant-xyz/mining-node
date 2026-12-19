@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import type { ArtifactStore } from "./artifact-store.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import {
   listRows,
@@ -26,6 +27,7 @@ import {
   sourceArchiveKey,
   sourceConsumersFromPlan,
   sourceRecordKey,
+  type StorageArchiveRef,
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
 import { lock, readJson, writeJson } from "./mortgage-publish.ts";
@@ -61,6 +63,10 @@ type StagedRecord = {
   recordIndex: number;
   row: string;
   archivePath: string;
+  archive?: StorageArchiveRef;
+};
+type CommittedRecord = StagedRecord & {
+  archive: StorageArchiveRef;
 };
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
@@ -75,6 +81,7 @@ type SourceProgress = SourceWorkerStatus & {
 
 export function sourceWorker(deps: {
   root: string;
+  artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
   gate: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   resolve: ResolveCli;
@@ -293,11 +300,54 @@ export function sourceWorker(deps: {
               ),
             }));
 
+            const commitDelivered = async (
+              delivered: readonly StagedRecord[],
+            ): Promise<CommittedRecord[]> => {
+              const release = await lock(sourceRoot);
+              try {
+                const pending = await readJson<StagedRecord[]>(pendingFile, []);
+                const byKey = new Map(pending.map((p) => [stagedKey(p), p]));
+                const committed: CommittedRecord[] = [];
+                for (const d of delivered) {
+                  const entry = byKey.get(stagedKey(d));
+                  let archive = d.archive ?? entry?.archive;
+                  if (!archive) {
+                    const stored = await deps.artifacts.putSourceArchive(
+                      {
+                        fips: canonical.fips,
+                        configCommit: plan.configCommit,
+                        sourceId,
+                        runId: d.runId,
+                        recordIndex: d.recordIndex,
+                      },
+                      d.archivePath,
+                    );
+                    archive = stored.archive;
+                    if (entry) {
+                      entry.archive = archive;
+                      await writeJson(pendingFile, pending);
+                    }
+                  }
+                  committed.push({ ...d, archive });
+                }
+                return committed;
+              } finally {
+                await release();
+              }
+            };
+
             const handoffDelivered = async (
               delivered: readonly StagedRecord[],
             ) => {
               if (!delivered.length) return;
-              for (const d of delivered) {
+              const committed = delivered.every(
+                (d): d is CommittedRecord => d.archive !== undefined,
+              )
+                ? delivered
+                : await step("commit-artifact", () =>
+                    commitDelivered(delivered),
+                  );
+              for (const d of committed) {
                 const archiveId = sourceArchiveKey({
                   fips: canonical.fips,
                   configCommit: plan.configCommit,
@@ -314,7 +364,7 @@ export function sourceWorker(deps: {
                   recordIndex: d.recordIndex,
                   recordKey: sourceRecordKey({ sourceId, row: d.row }),
                   row: d.row,
-                  archive: { kind: "local", location: d.archivePath },
+                  archive: d.archive,
                   consumers: sourceConsumers,
                 });
                 for (const { meta, tracker } of trackers) {

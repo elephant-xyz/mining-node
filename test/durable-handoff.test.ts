@@ -17,6 +17,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
+import {
+  createArtifactStore,
+  sourceArtifactKey,
+} from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
@@ -390,7 +394,7 @@ test("one-source pass-through record becomes immediately ready before county com
   await writeFile(listPath, "parcel_id\n00123-45\n00123-46\n");
 
   let fetches = 0;
-  const { advance, dsStatus, archive, work, setTx } = await setupFixture(
+  const { root, advance, dsStatus, archive, work, setTx } = await setupFixture(
     t,
     "durable-handoff-",
     "pinal",
@@ -434,8 +438,17 @@ test("one-source pass-through record becomes immediately ready before county com
     (JSON.parse(arc.row!) as { parcel_id: string }).parcel_id,
     "00123-45",
   );
-  assert.equal(arc.archive.kind, "local");
-  assert.ok(arc.archive.location.endsWith("/prepared/0001.zip"));
+  assert.equal(arc.archive.kind, "storage");
+  assert.equal(
+    arc.archive.location,
+    sourceArtifactKey({
+      fips: "04021",
+      configCommit: COMMIT_A,
+      sourceId: "assessor",
+      runId: arc.runId,
+      recordIndex: 1,
+    }),
+  );
   assert.equal(arc.cleanupEligible, false);
   assert.equal(arc.retainedBy.length, 3);
 
@@ -471,8 +484,13 @@ test("one-source pass-through record becomes immediately ready before county com
     done.consumers[transformConsumerId("parcel_detail", "tax")].attempts,
     2,
   );
+  const store = createArtifactStore({ provider: "filesystem", root });
+  const mat = await store.materialize(
+    done.archive,
+    join(root, "materialized-pinal.zip"),
+  );
   assert.equal(
-    JSON.parse(await readFile(done.archive.location, "utf8")).parcel_id,
+    JSON.parse(await readFile(mat.path, "utf8")).parcel_id,
     "00123-45",
   );
 });
@@ -1666,6 +1684,16 @@ process.exit(2);
     const firstPinalArc = await getArchive(stalledPage.items[0].archiveId);
     assert.equal(firstPinalArc.row, '{"parcel_id":"00101-A"}');
     assert.notEqual(firstPinalArc.recordKey, "1");
+    assert.equal(firstPinalArc.archive.kind, "storage");
+    const realStore = createArtifactStore({ provider: "filesystem", root });
+    const stalledMat = await realStore.materialize(
+      firstPinalArc.archive,
+      join(root, "stalled-materialize.zip"),
+    );
+    assert.equal(
+      await readFile(stalledMat.path, "utf8"),
+      '{"parcel_id":"00101-A"}',
+    );
     releaseSecondFetch.resolve();
 
     let pinalDs: DatasetTrackerStatus | null = null;
