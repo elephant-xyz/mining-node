@@ -3160,6 +3160,7 @@ type CountyInput = {
   state: string;
   fips?: string;
   dataGroup?: string;
+  dataGroups?: readonly string[];
   prepare?: { county?: string };
 };
 
@@ -3187,8 +3188,9 @@ export function resolveCounty(name: string, c: CountyInput) {
     const suffix = "-" + c.dataGroup.toLowerCase().replaceAll(" ", "-");
     if (plain.endsWith(suffix))
       county = lookup(plain.slice(0, -suffix.length).replace(stateSuffix, ""));
-    if (!county && c.fips) county = countyByFips.get(prefix + c.fips);
   }
+  if (!county && !configured && c.fips && (c.prepare || c.dataGroups))
+    county = countyByFips.get(prefix + c.fips);
   return {
     county: county ?? (configured ? key : name),
     scriptCounty: configured ?? (county ?? plain).replaceAll("-", " "),

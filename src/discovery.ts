@@ -1,6 +1,6 @@
 import * as r from "@restatedev/restate-sdk";
 import type { Row, createArchive } from "./archive.ts";
-import type { County } from "./config.ts";
+import { isSharedInputCounty, type County } from "./config.ts";
 import type { Gate, createRunner } from "./runner.ts";
 import { ledger, type Lane } from "./ledger.ts";
 import { z } from "zod";
@@ -54,6 +54,10 @@ export function discover(
         ctx: r.WorkflowContext,
         { c, slice, lane }: { c: County; slice: Slice; lane: Lane },
       ) => {
+        if (isSharedInputCounty(c))
+          throw new r.TerminalError(
+            c.county + " uses dataGroups, not legacy archive discovery",
+          );
         const { date, index } = slice;
         // A gap can outlive the configuration that selected these dates.
         const from = slice.from ?? c.backfill?.through;

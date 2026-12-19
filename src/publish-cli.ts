@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import { createArchive } from "./archive.ts";
-import { readConfig } from "./config.ts";
+import { isSharedInputCounty, readConfig } from "./config.ts";
 import {
   buildLoans,
   finish,
@@ -34,6 +34,10 @@ export async function dryRunCounty(
   const configured = config.counties[county];
   if (!configured?.publish)
     throw Error(`${county} has no publish block in ${configPath}`);
+  if (isSharedInputCounty(configured))
+    throw Error(
+      `${county} uses dataGroups and is not supported by legacy mortgage publish`,
+    );
   const c = {
     ...configured,
     county,

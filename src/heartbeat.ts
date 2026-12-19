@@ -3,7 +3,7 @@ import { uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
 import { countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
-import type { Config } from "./config.ts";
+import { isSharedInputCounty, type Config } from "./config.ts";
 import type { PublisherStatus } from "./mortgage-publisher.ts";
 import type { Stage, WorkerStatus } from "./mining-worker.ts";
 
@@ -75,7 +75,7 @@ export function heartbeatFor(
   merge: Merge = null,
   publish: PublisherStatus | null = null,
 ): Heartbeat | null {
-  if (!c.fips) return null;
+  if (!c.fips || isSharedInputCounty(c)) return null;
   const queued = counts
     ? counts.recent + counts.history + counts.recovery + counts.delayed
     : 0;
@@ -343,6 +343,7 @@ export function heartbeats(
     );
     const results: { county: string; status: Status; http: number }[] = [];
     for (const [name, configured] of Object.entries(cfg.counties)) {
+      if (isSharedInputCounty(configured)) continue;
       const c = { ...configured, fips: countyFips(name, configured) };
       if (c.owner !== cfg.nodeId || !c.fips) continue;
       if (!c.enabled && stopped.has(name)) continue;

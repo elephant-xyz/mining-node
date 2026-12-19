@@ -277,7 +277,9 @@ export function miningWorker(deps: {
           const result: Completion = { name: c.county, stage, again: false };
           const prior = await ctx.get<Progress>("status");
           const s: Progress =
-            prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
+            prior && prior.group === c.dataGroup
+              ? prior
+              : { group: c.dataGroup };
           try {
             if (!c.enabled || !c.prepare) return;
             const now = await ctx.date.now();

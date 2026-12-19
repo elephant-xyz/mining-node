@@ -5,20 +5,38 @@ import { parse } from "yaml";
 import { z } from "zod";
 
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
+const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+const logicalId = z.string().regex(logicalIdPattern);
+const dataGroupName = z
+  .string()
+  .regex(/^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$/);
 const absolute = z.string().refine(isAbsolute);
 const date = z.iso.date();
 const indexPrefix = z
   .string()
   .regex(/^indexes\/[a-z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/$/)
   .optional();
+const pacingGroup = z.strictObject({
+  name: slug,
+  minGapMs: z.int().min(100).max(15000),
+});
+const minGapMs = z.int().min(100);
+const dailyCap = z.int().positive();
+const concurrency = z.int().min(1).max(8);
+const clearChallenge = z.int().nonnegative();
 const policy = z.strictObject({
-  group: z
-    .strictObject({ name: slug, minGapMs: z.int().min(100).max(15000) })
-    .optional(),
-  minGapMs: z.int().min(100).default(1500),
-  dailyCap: z.int().positive().default(10000),
-  concurrency: z.int().min(1).max(8).default(1),
-  clearChallenge: z.int().nonnegative().default(0),
+  group: pacingGroup.optional(),
+  minGapMs: minGapMs.default(1500),
+  dailyCap: dailyCap.default(10000),
+  concurrency: concurrency.default(1),
+  clearChallenge: clearChallenge.default(0),
+});
+const sourcePolicy = z.strictObject({
+  group: pacingGroup.optional(),
+  minGapMs: minGapMs.optional(),
+  dailyCap: dailyCap.optional(),
+  concurrency: concurrency.optional(),
+  clearChallenge: clearChallenge.optional(),
 });
 const login = z.strictObject({
   deniedPath: z.string().regex(/^\/[\w./-]+$/),
@@ -87,6 +105,43 @@ const browser = z.discriminatedUnion("engine", [
     geoip: z.boolean().default(true),
   }),
 ]);
+const browserPdfRedirect = z.strictObject({
+  from: z.string().regex(/^\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)?$/),
+  directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
+});
+const recent = z.strictObject({
+  timeZone,
+  runAt: clock.default("02:00"),
+  lookbackDays: z.int().min(1).max(365).default(30),
+});
+const backfill = z.strictObject({
+  startFrom: date,
+  through: date,
+  importIndex: indexPrefix,
+  cachedIndex: indexPrefix,
+  pass: slug.default("initial"),
+});
+const sourceOverride = z.strictObject({
+  site: slug.optional(),
+  hosts: z.array(z.hostname()).min(1).optional(),
+  list: absolute.optional(),
+  recent: recent.optional(),
+  backfill: backfill.optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
+  batchSize: z.int().positive().max(100).optional(),
+  timeoutMs: z.int().min(1000).max(3600000).optional(),
+  retryMs: z.int().min(1000).max(86400000).optional(),
+  pacing: sourcePolicy.optional(),
+  requiresDisclaimer: z.boolean().optional(),
+  login: login.optional(),
+  browser: browser.optional(),
+  browserPath: absolute.optional(),
+  profileDir: absolute.optional(),
+  operatorBrowser: z.boolean().optional(),
+  interactiveBrowser: z.boolean().optional(),
+  browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
+  browserPdfRedirect: browserPdfRedirect.optional(),
+});
 const source = z
   .strictObject({
     login: login.optional(),
@@ -100,16 +155,15 @@ const source = z
       .string()
       .regex(/^[0-9]{5}$/)
       .optional(),
-    site: slug,
+    site: slug.optional(),
     // The Atlas data group this county's run produces, as elephant-cli names
     // it (Mortgage, Permit, County, ...). It is part of the run's input and is
     // carried to every step: transform, the Atlas group, the heartbeat. The
-    // node itself never branches on it. Defaults to Mortgage only so configs
-    // written before this field keep working.
-    dataGroup: z
-      .string()
-      .regex(/^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$/)
-      .default("Mortgage"),
+    // node itself never branches on it. Defaults to Mortgage only for legacy
+    // single-group configs written before this field.
+    dataGroup: dataGroupName.optional(),
+    dataGroups: z.array(dataGroupName).min(1).optional(),
+    sources: z.record(logicalId, sourceOverride).optional(),
     // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
     // run this county's workflow ZIP (one handler.js) and the node keeps
     // whatever each fetch returns. Until elephant-cli finds workflows from
@@ -159,34 +213,62 @@ const source = z
     interactiveBrowser: z.boolean().optional(),
     browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
     profileDir: absolute.optional(),
-    browserPdfRedirect: z
-      .strictObject({
-        from: z.string().regex(/^\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)?$/),
-        directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
-      })
-      .optional(),
+    browserPdfRedirect: browserPdfRedirect.optional(),
     retryMs: z.int().min(1000).max(86400000).default(60000),
     pacing: policy.prefault({}),
     publish: publish.optional(),
-    recent: z
-      .strictObject({
-        timeZone,
-        runAt: clock.default("02:00"),
-        lookbackDays: z.int().min(1).max(365).default(30),
-      })
-      .optional(),
-    backfill: z
-      .strictObject({
-        startFrom: date,
-        through: date,
-        importIndex: indexPrefix,
-        cachedIndex: indexPrefix,
-        pass: slug.default("initial"),
-      })
-      .optional(),
+    recent: recent.optional(),
+    backfill: backfill.optional(),
   })
   .transform(({ exitIp: _legacy, ...county }, ctx) => {
-    const { prepare, publish } = county;
+    const { dataGroups, prepare, publish } = county;
+    if (publish?.enabled && (dataGroups || prepare))
+      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
+    if (dataGroups) {
+      if (new Set(dataGroups).size !== dataGroups.length)
+        ctx.addIssue({
+          code: "custom",
+          path: ["dataGroups"],
+          message: "dataGroups must not contain duplicates",
+        });
+      if (
+        county.dataGroup ||
+        prepare ||
+        county.packagePath ||
+        county.sha256 ||
+        county.docTypes
+      )
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "cannot combine dataGroups with dataGroup, prepare, or legacy handler settings",
+        });
+      const {
+        dataGroup: _dataGroup,
+        prepare: _prepare,
+        packagePath: _packagePath,
+        sha256: _sha256,
+        docTypes: _docTypes,
+        ...rest
+      } = county;
+      return { ...rest, dataGroups, sources: county.sources ?? {} };
+    }
+    if (county.sources !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sources"],
+        message: "sources require dataGroups",
+      });
+      return z.NEVER;
+    }
+    if (!county.site) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["site"],
+        message: "site is required",
+      });
+      return z.NEVER;
+    }
     if (prepare?.source) {
       if (prepare.workflowZip || prepare.sha256 || prepare.transform)
         ctx.addIssue({
@@ -209,15 +291,24 @@ const source = z
       });
       return z.NEVER;
     }
-    if (prepare && publish?.enabled) {
-      if (!prepare.transform)
-        ctx.addIssue({
-          code: "custom",
-          message: "CLI publishing needs prepare.transform",
-        });
-      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
-    }
-    return { ...county, packagePath, sha256, docTypes: county.docTypes ?? [] };
+    if (prepare && publish?.enabled && !prepare.transform)
+      ctx.addIssue({
+        code: "custom",
+        message: "CLI publishing needs prepare.transform",
+      });
+    const {
+      dataGroups: _dataGroups,
+      sources: _sources,
+      ...legacyRest
+    } = county;
+    return {
+      ...legacyRest,
+      site: county.site,
+      dataGroup: county.dataGroup ?? "Mortgage",
+      packagePath,
+      sha256,
+      docTypes: county.docTypes ?? [],
+    };
   });
 const schema = z.strictObject({
   platform: updatesSchema.optional(),
@@ -243,114 +334,241 @@ const schema = z.strictObject({
   ]),
   counties: z.record(slug, source),
 });
-export type Config = z.infer<typeof schema>;
-export type County = Config["counties"][string] & { county: string };
+type ParsedCounty = z.infer<typeof source>;
+type SourceOverrideConfig = z.infer<typeof sourceOverride>;
+export type PacingPolicy = z.infer<typeof policy>;
+export type LegacyCountyConfig = Extract<ParsedCounty, { dataGroup: string }>;
+export type SharedInputCountyConfig = Omit<
+  Extract<ParsedCounty, { dataGroups: string[] }>,
+  "site"
+> & {
+  site: string;
+  dataGroup?: undefined;
+  prepare?: undefined;
+  packagePath?: undefined;
+  sha256?: undefined;
+  docTypes?: undefined;
+};
+export type CountyConfig =
+  | (LegacyCountyConfig & { dataGroups?: undefined; sources?: undefined })
+  | SharedInputCountyConfig;
+export type Config = Omit<z.infer<typeof schema>, "counties"> & {
+  counties: Record<string, CountyConfig>;
+};
+export type County = CountyConfig & { county: string };
+export type LegacyCounty = Extract<County, { dataGroup: string }>;
+type ResolvedSourceKeys =
+  | "site"
+  | "hosts"
+  | "params"
+  | "timeoutMs"
+  | "retryMs"
+  | "requiresDisclaimer";
+export type ResolvedSourceConfig = SourceOverrideConfig &
+  Required<Pick<SourceOverrideConfig, ResolvedSourceKeys>> & {
+    sourceId: string;
+    pacing: PacingPolicy;
+  };
+
+export function isSharedInputCounty<T extends CountyConfig>(
+  c: T,
+): c is Extract<T, SharedInputCountyConfig> {
+  return c.dataGroups !== undefined;
+}
+
+export function resolveSourceConfig(
+  c: SharedInputCountyConfig,
+  sourceId: string,
+): ResolvedSourceConfig {
+  if (!logicalIdPattern.test(sourceId))
+    throw Error("Invalid source ID: " + sourceId);
+  const override = Object.hasOwn(c.sources, sourceId)
+    ? c.sources[sourceId]
+    : undefined;
+  return {
+    sourceId,
+    // `~` is RFC 3986 unreserved and excluded from both slug and sourceId,
+    // avoiding collisions with explicit sites and `"group:<name>"` pacer keys.
+    site: override?.site ?? `${c.site}~${sourceId}`,
+    hosts: [...(override?.hosts ?? c.hosts)],
+    list: override?.list,
+    recent: override?.list ? undefined : (override?.recent ?? c.recent),
+    backfill: override?.list ? undefined : (override?.backfill ?? c.backfill),
+    params: { ...c.params, ...override?.params },
+    batchSize: override?.batchSize,
+    timeoutMs: override?.timeoutMs ?? 300000,
+    retryMs: override?.retryMs ?? c.retryMs,
+    pacing: policy.parse({ ...c.pacing, ...override?.pacing }),
+    requiresDisclaimer: override?.requiresDisclaimer ?? c.requiresDisclaimer,
+    login: override?.login ?? c.login,
+    browser: override?.browser ?? c.browser,
+    browserPath: override?.browserPath ?? c.browserPath,
+    profileDir: override?.profileDir ?? c.profileDir,
+    operatorBrowser: override?.operatorBrowser ?? c.operatorBrowser,
+    interactiveBrowser: override?.interactiveBrowser ?? c.interactiveBrowser,
+    browserSearchUrl: override?.browserSearchUrl ?? c.browserSearchUrl,
+    browserPdfRedirect: override?.browserPdfRedirect ?? c.browserPdfRedirect,
+  };
+}
+
+type AccessTarget = Omit<ResolvedSourceConfig, "sourceId" | "timeoutMs">;
+
+function validateAccess(label: string, target: AccessTarget, enabled: boolean) {
+  const camoucat = target.browser?.engine === "camoucat";
+  if (
+    camoucat &&
+    (target.browserPath ||
+      target.operatorBrowser ||
+      target.interactiveBrowser ||
+      target.browserSearchUrl ||
+      target.browserPdfRedirect)
+  )
+    throw Error(
+      label + " cannot combine camoucat with Chrome-only browser settings",
+    );
+  if (
+    target.operatorBrowser &&
+    (!target.browserPath || !target.profileDir || target.browserPdfRedirect)
+  )
+    throw Error(
+      label + " needs a dedicated browser profile without PDF redirects",
+    );
+  if (
+    target.interactiveBrowser &&
+    (!target.operatorBrowser || target.pacing.concurrency !== 1)
+  )
+    throw Error(label + " needs a serial operator browser");
+  if (target.browserPdfRedirect && (!target.browserPath || !target.profileDir))
+    throw Error(label + " PDF delivery requires a browser profile");
+  if (target.browserSearchUrl) {
+    const url = new URL(target.browserSearchUrl);
+    if (
+      !target.operatorBrowser ||
+      !target.hosts.includes(url.host) ||
+      url.origin + url.pathname !== target.browserSearchUrl
+    )
+      throw Error(
+        label + " needs an operator browser and one approved search URL",
+      );
+  }
+  if (target.login) {
+    const url = new URL(target.login.url);
+    if (
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      !target.hosts.includes(url.host) ||
+      target.login.username === target.login.password ||
+      target.browserPath ||
+      camoucat ||
+      target.pacing.concurrency !== 1
+    )
+      throw Error(
+        label + " needs one session and a dedicated HTTPS login form",
+      );
+  }
+  if (!enabled) return;
+  if (target.requiresDisclaimer && target.params.disclaimerApproved !== true)
+    throw Error(label + " requires disclaimer approval");
+  if (!camoucat && Boolean(target.browserPath) !== Boolean(target.profileDir))
+    throw Error(label + " needs browserPath and profileDir together");
+}
+
+function validateBackfill(
+  label: string,
+  countyName: string,
+  bf?: z.infer<typeof backfill>,
+) {
+  if (
+    bf &&
+    (bf.startFrom < bf.through ||
+      (bf.importIndex && bf.cachedIndex) ||
+      [bf.importIndex, bf.cachedIndex].some(
+        (prefix) => prefix && !prefix.startsWith("indexes/" + countyName + "/"),
+      ))
+  )
+    throw Error(label + " invalid backfill");
+}
+
 export function readConfig(yaml: string): Config {
-  const cfg = schema.parse(parse(yaml, { maxAliasCount: 0 }));
+  const parsed = schema.parse(parse(yaml, { maxAliasCount: 0 }));
+  const counties: Record<string, CountyConfig> = {};
+  for (const [name, c] of Object.entries(parsed.counties))
+    counties[name] = "dataGroups" in c ? { ...c, site: c.site ?? name } : c;
+  const cfg: Config = { ...parsed, counties };
   const sites = new Map<string, string>();
   const groups = new Map<string, number>();
+  const enabledEndpoints: { label: string; target: AccessTarget }[] = [];
+  const recordGroup = (group?: PacingPolicy["group"]) => {
+    if (!group) return;
+    if (groups.has(group.name) && groups.get(group.name) !== group.minGapMs)
+      throw Error("Inconsistent group gap for " + group.name);
+    groups.set(group.name, group.minGapMs);
+  };
+  const recordSite = (site: string, p: PacingPolicy) => {
+    recordGroup(p.group);
+    const settings = JSON.stringify(p);
+    if (sites.has(site) && sites.get(site) !== settings)
+      throw Error("Inconsistent site policy for " + site);
+    sites.set(site, settings);
+  };
   for (const [name, c] of Object.entries(cfg.counties)) {
-    const camoucat = c.browser?.engine === "camoucat";
-    if (
-      camoucat &&
-      (c.browserPath ||
-        c.operatorBrowser ||
-        c.interactiveBrowser ||
-        c.browserSearchUrl ||
-        c.browserPdfRedirect)
-    )
-      throw Error(
-        name + " cannot combine camoucat with Chrome-only browser settings",
-      );
-    if (
-      c.operatorBrowser &&
-      (!c.browserPath || !c.profileDir || c.browserPdfRedirect)
-    )
-      throw Error(
-        name + " needs a dedicated browser profile without PDF redirects",
-      );
-    if (c.interactiveBrowser) {
-      if (!c.operatorBrowser || c.pacing.concurrency !== 1)
-        throw Error(name + " needs a serial operator browser");
-      if (
-        c.enabled &&
-        Object.values(cfg.counties).some(
-          (other) =>
-            other !== c &&
-            other.enabled &&
-            (other.site === c.site ||
-              (other.profileDir &&
-                resolve(other.profileDir) === resolve(c.profileDir!))),
-        )
-      )
-        throw Error(name + " needs a dedicated site and profile");
-    }
-    if (c.browserPdfRedirect && (!c.browserPath || !c.profileDir))
-      throw Error(name + " PDF delivery requires a browser profile");
-    if (c.browserSearchUrl) {
-      const url = new URL(c.browserSearchUrl);
-      if (
-        !c.operatorBrowser ||
-        !c.hosts.includes(url.host) ||
-        url.origin + url.pathname !== c.browserSearchUrl
-      )
-        throw Error(
-          name + " needs an operator browser and one approved search URL",
-        );
-    }
-    if (c.login) {
-      const url = new URL(c.login.url);
-      if (
-        url.username ||
-        url.password ||
-        url.search ||
-        url.hash ||
-        !c.hosts.includes(url.host) ||
-        c.login.username === c.login.password ||
-        c.browserPath ||
-        camoucat ||
-        c.pacing.concurrency !== 1
-      )
-        throw Error(
-          name + " needs one session and a dedicated HTTPS login form",
-        );
-    }
+    validateAccess(name, c, c.enabled);
     if (
       c.publish?.enabled &&
       (c.owner !== cfg.nodeId ||
         (!c.publish.schedule && !(c.publish.onBackfillEnd && c.backfill)))
     )
       throw Error(name + " publish needs this node and a schedule or backfill");
+    if (isSharedInputCounty(c)) {
+      if (c.enabled) {
+        if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
+        validateBackfill(name, name, c.backfill);
+        recordGroup(c.pacing.group);
+        if (!Object.keys(c.sources).length)
+          enabledEndpoints.push({ label: name, target: c });
+      }
+      for (const [sourceId, override] of Object.entries(c.sources)) {
+        const label = `${name}.${sourceId}`;
+        for (const host of override.hosts ?? [])
+          if (!c.hosts.includes(host))
+            throw Error(`${label} host ${host} is not in county hosts`);
+        if (override.list && (override.backfill || override.recent))
+          throw Error(label + " takes a list or dates, not both");
+        const target = resolveSourceConfig(c, sourceId);
+        validateAccess(label, target, c.enabled);
+        if (!c.enabled) continue;
+        validateBackfill(label, name, override.backfill);
+        recordSite(target.site, target.pacing);
+        enabledEndpoints.push({ label, target });
+      }
+      continue;
+    }
     if (!c.enabled) continue;
     if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
-    if (c.requiresDisclaimer && c.params.disclaimerApproved !== true)
-      throw Error(name + " requires disclaimer approval");
     if (c.prepare?.list) {
       if (c.backfill || c.recent)
         throw Error(name + " takes a list or dates, not both");
     } else if (!c.backfill && !c.recent)
       throw Error(name + " missing schedule");
+    validateBackfill(name, name, c.backfill);
+    recordSite(c.site, c.pacing);
+    enabledEndpoints.push({ label: name, target: c });
+  }
+  for (const current of enabledEndpoints) {
+    if (!current.target.interactiveBrowser) continue;
     if (
-      c.backfill &&
-      (c.backfill.startFrom < c.backfill.through ||
-        (c.backfill.importIndex && c.backfill.cachedIndex) ||
-        [c.backfill.importIndex, c.backfill.cachedIndex].some(
-          (prefix) => prefix && !prefix.startsWith("indexes/" + name + "/"),
-        ))
+      enabledEndpoints.some(
+        (other) =>
+          other !== current &&
+          (other.target.site === current.target.site ||
+            (other.target.profileDir &&
+              resolve(other.target.profileDir) ===
+                resolve(current.target.profileDir!))),
+      )
     )
-      throw Error(name + " invalid backfill");
-    if (!camoucat && Boolean(c.browserPath) !== Boolean(c.profileDir))
-      throw Error(name + " needs browserPath and profileDir together");
-    const group = c.pacing.group;
-    if (group) {
-      if (groups.has(group.name) && groups.get(group.name) !== group.minGapMs)
-        throw Error("Inconsistent group gap for " + group.name);
-      groups.set(group.name, group.minGapMs);
-    }
-    const settings = JSON.stringify(c.pacing);
-    if (sites.has(c.site) && sites.get(c.site) !== settings)
-      throw Error("Inconsistent site policy for " + c.site);
-    sites.set(c.site, settings);
+      throw Error(current.label + " needs a dedicated site and profile");
   }
   return cfg;
 }
