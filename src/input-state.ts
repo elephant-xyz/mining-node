@@ -164,6 +164,7 @@ export type SourceInputPage = RecordPage & {
 export type TransformWorkItem = {
   archiveId: string;
   status: TransformStatus;
+  index: number;
 };
 
 export type TransformWorkPage = {
@@ -1081,6 +1082,7 @@ export const datasetTracker = r.object({
         if (!counts) return { items: [], nextOffset: null, total: 0 };
         if (!Object.hasOwn(counts.transforms, input.transformId))
           fail("Unknown transform: " + input.transformId);
+        const { start } = clampPage(input.offset, input.limit);
         const page = await readIndexed(
           ctx,
           "rec:",
@@ -1096,7 +1098,11 @@ export const datasetTracker = r.object({
         for (let i = 0; i < page.archiveIds.length; i++) {
           const status = (await states[i])?.[input.transformId];
           if (!status || (wanted && !wanted.has(status))) continue;
-          items.push({ archiveId: page.archiveIds[i], status });
+          items.push({
+            archiveId: page.archiveIds[i],
+            status,
+            index: start + i,
+          });
         }
         return { items, nextOffset: page.nextOffset, total: page.total };
       },

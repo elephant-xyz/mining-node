@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
@@ -25,6 +25,7 @@ import {
 } from "../src/dataset-dispatch.ts";
 import {
   assembleConsumerId,
+  assembledArtifactKey,
   datasetTracker,
   datasetTrackerKey,
   inputArchive,
@@ -899,6 +900,136 @@ test("transform retry overflow (> 50 failures) does not hot-loop, advances past 
   assert.equal(dsDone.counts.transforms.tax.running, 0);
 });
 
+test("permanent tracked transform failures never starve overflow retries, respect backoff, and never block new ready records", async (t) => {
+  const root = await tmpRoot(t, "dispatch-overflow-fair-");
+  const initialTotal = 55;
+  const rows = Array.from({ length: initialTotal }, (_, i) => `P-${i + 1}`);
+  const listPath = join(root, "pinal.csv");
+  await writeFile(listPath, ["parcel_id", ...rows].join("\n") + "\n");
+
+  // P-1..P-50 and P-51 fail permanently; P-52..P-54 recover after initial failure; P-55 succeeds immediately.
+  let failTransient = true;
+  let fetches = 0;
+  const attemptsByRow = new Map<string, number>();
+
+  const fakeCli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      fetches++;
+      return handleFakeFetch(args, (row) => row);
+    }
+    if (args[0] === "transform") {
+      const raw = await readFile(cliFlag(args, "--input-zip"), "utf8");
+      const pid = (JSON.parse(raw) as { parcel_id: string }).parcel_id;
+      const num = Number(pid.slice(2));
+      attemptsByRow.set(pid, (attemptsByRow.get(pid) ?? 0) + 1);
+      if (num <= 51 || (failTransient && num <= 54))
+        return { ok: false, report: { command: "transform", error: "fail" } };
+      return taxTransform(args, raw, env);
+    }
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+
+  const { c, h } = await setupSharedNode(
+    root,
+    "pinal",
+    taxOnlyCounty(listPath, 100),
+    fakeCli,
+  );
+  await advance(h, c, taxOnlyPlan, "assessor");
+  assert.equal(fetches, initialTotal);
+
+  const initialSteps = await drainDispatch(h, { maxSteps: 200 });
+  assert.ok(initialSteps < 120, `expected bounded drain, got ${initialSteps}`);
+  for (const row of rows) assert.equal(attemptsByRow.get(row), 1);
+
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+  const twKey = transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A);
+  const twInitial = await h.invoke<TransformWorkerStatus>(
+    "TransformWorker",
+    twKey,
+    "status",
+  );
+  assert.equal(twInitial.pendingRetries, 50);
+  assert.ok(twInitial.nextRetryAt !== undefined);
+  const firstDelay = h.sent.find(
+    (m) => m.to === "TransformWorker" && m.delayMs,
+  );
+  assert.equal(firstDelay?.delayMs, 1000);
+
+  // Invoking the scheduled wake early (before clock advances) must not retry early or hot-loop.
+  await wake(h, c, taxOnlyPlan, "parcel_detail", "tax", "Tax");
+  assert.equal(attemptsByRow.get("P-51"), 1);
+  assert.equal(attemptsByRow.get("P-52"), 1);
+
+  // Advance 1s (first backoff): P-1..P-51 still fail permanently, P-52..P-54 recover automatically
+  // via the scheduled delayed wake (no manual wake needed, no refetch).
+  failTransient = false;
+  h.advanceClock(1000);
+  // Also deliver a brand-new ready record P-56 while retries are due: it must not be blocked.
+  await writeFile(listPath, ["parcel_id", ...rows, "P-56"].join("\n") + "\n");
+  await advance(h, c, taxOnlyPlan, "assessor");
+  assert.equal(fetches, initialTotal + 1);
+
+  // Deliver the now-due delayed wake, then drain only immediate wakes so future delayed wakes stay queued.
+  const dueIdx = h.sent.findIndex(
+    (m) => m.to === "TransformWorker" && m.delayMs,
+  );
+  assert.ok(dueIdx >= 0);
+  const [dueMsg] = h.sent.splice(dueIdx, 1);
+  await h.invoke(dueMsg.to, dueMsg.key, dueMsg.method, dueMsg.input);
+  const recoverySteps = await drainDispatch(h, { maxSteps: 200 });
+  assert.ok(
+    recoverySteps < 150,
+    `expected bounded recovery, got ${recoverySteps}`,
+  );
+  assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 5); // P-55, P-56, P-52, P-53, P-54
+  assert.equal(attemptsByRow.get("P-52"), 2);
+  assert.equal(attemptsByRow.get("P-53"), 2);
+  assert.equal(attemptsByRow.get("P-54"), 2);
+  assert.equal(attemptsByRow.get("P-56"), 1);
+  // Permanent overflow failure P-51 was attempted once in pass 1 and must now wait 2s backoff.
+  assert.equal(attemptsByRow.get("P-51"), 2);
+  const twAfterPass1 = await h.invoke<TransformWorkerStatus>(
+    "TransformWorker",
+    twKey,
+    "status",
+  );
+  assert.equal(twAfterPass1.pendingRetries, 50);
+  const secondDelay = h.sent.find(
+    (m) => m.to === "TransformWorker" && m.delayMs,
+  );
+  assert.equal(secondDelay?.delayMs, 2000);
+
+  // Advance only 1s (< 2s backoff): P-51 must NOT retry early.
+  h.advanceClock(1000);
+  await wake(h, c, taxOnlyPlan, "parcel_detail", "tax", "Tax");
+  assert.equal(attemptsByRow.get("P-51"), 2);
+
+  // Advance another 1s (total 2s): fire the scheduled delayed wake (no manual wake!) ->
+  // P-51 retries fairly alongside P-1..P-50 and schedules the next 4s backoff wake.
+  h.advanceClock(1000);
+  const dueIdx2 = h.sent.findIndex(
+    (m) => m.to === "TransformWorker" && m.delayMs,
+  );
+  assert.ok(dueIdx2 >= 0);
+  const [dueMsg2] = h.sent.splice(dueIdx2, 1);
+  await h.invoke(dueMsg2.to, dueMsg2.key, dueMsg2.method, dueMsg2.input);
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(attemptsByRow.get("P-1"), 3);
+  assert.equal(attemptsByRow.get("P-50"), 3);
+  assert.equal(attemptsByRow.get("P-51"), 3);
+  assert.equal(
+    h.sent.find((m) => m.to === "TransformWorker" && m.delayMs)?.delayMs,
+    4000,
+  );
+  assert.equal(fetches, initialTotal + 1);
+  assert.equal(
+    (await trackerStatus(h, dsKey)).counts.transforms.tax.completed,
+    5,
+  );
+});
+
 test("two independent producer feeds with identical local record IDs deliver distinct handoffs to one canonical county/group", async (t) => {
   const root = await tmpRoot(t, "dispatch-sac-");
   const list1 = join(root, "s1.csv");
@@ -1538,6 +1669,608 @@ test("dropped step / crash replay, page-2 commit retry without new runId, and ow
   assert.equal(await outputsCount(h, "12031", "County", COMMIT_B), 0);
 });
 
+test("mid-commit assembly scratch loss rebuilds automatically under original runId with failed-rebuild backoff and without redoing completed transforms", async (t) => {
+  const root = await tmpRoot(t, "dispatch-rebuild-");
+  const plan = duvalBulkPlan(COMMIT_A);
+  const totalRecords = 27;
+
+  let assembleRuns = 0;
+  let failRebuildOnce = true;
+  let lastRunDir = "";
+  const seenRunDirs: string[] = [];
+  const transformCounts = new Map<string, number>();
+
+  const fakeCli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(args, () => "bulk-source");
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      assembleRuns++;
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      lastRunDir = join(outDir, "..");
+      seenRunDirs.push(lastRunDir);
+      if (assembleRuns === 2 && failRebuildOnce) {
+        failRebuildOnce = false;
+        return {
+          ok: false,
+          report: {
+            command: "prepare",
+            operation: "assemble",
+            error: "transient rebuild crash",
+          },
+        };
+      }
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
+      const records = Array.from({ length: totalRecords }, (_, i) => ({
+        recordKey: `K-${i + 1}`,
+        payload: `rec-${i + 1}`,
+        sources: [src],
+      }));
+      await writeFakeAssemblyOutput(outDir, records);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Duval",
+        dataset: "parcel_roll",
+        assembler: "split_roll",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: totalRecords,
+        sources: { county_roll: 1 },
+      });
+    }
+    if (args[0] === "transform") {
+      const payload = await readFile(cliFlag(args, "--input-zip"), "utf8");
+      transformCounts.set(payload, (transformCounts.get(payload) ?? 0) + 1);
+      return duvalTransform(args, env);
+    }
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+
+  let commitPageRuns = 0;
+  const { c, h } = await setupSharedNode(
+    root,
+    "duval",
+    duvalBulkCounty(1000),
+    fakeCli,
+    {
+      beforeRun: async (service, _key, name) => {
+        if (service === "DatasetAssembler" && name === "commit-page") {
+          commitPageRuns++;
+          // After page 1 commits (records 1..25), delete the entire scratch runDir before page 2!
+          if (commitPageRuns === 2)
+            await rm(lastRunDir, { recursive: true, force: true });
+        }
+      },
+    },
+  );
+  await advance(h, c, plan, "county_roll");
+
+  const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
+  const [bulkArcId] = await sourceInputs(h, dsKey, "county_roll");
+
+  // Page 1 commits + its 25 transforms complete; page 2 hits missing runDir and backs off 1s.
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 1);
+  assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
+  assert.equal(await outputsCount(h, "12031", "County", COMMIT_A), 25);
+  assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
+  assert.equal(
+    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
+    1000,
+  );
+
+  // Advance 1s -> rebuild attempt 1 runs and fails transiently -> backs off 1s under SAME runId.
+  h.advanceClock(1000);
+  const idx1 = h.sent.findIndex(
+    (m) => m.to === "DatasetAssembler" && m.delayMs,
+  );
+  assert.ok(idx1 >= 0);
+  const [m1] = h.sent.splice(idx1, 1);
+  await h.invoke(m1.to, m1.key, m1.method, m1.input);
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 2);
+  assert.equal(
+    seenRunDirs[1],
+    seenRunDirs[0],
+    "rebuild must keep original runId",
+  );
+  assert.equal((await trackerStatus(h, dsKey)).assembly?.status, "running");
+  assert.equal((await trackerStatus(h, dsKey)).assembly?.attempts, 1);
+  assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
+  assert.equal(
+    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
+    1000,
+  );
+
+  // Advance 1s -> rebuild attempt 2 succeeds, verifies index digest, commits ONLY page 2,
+  // completes assembly, acknowledges source input, and never redoes page-1 transforms.
+  h.advanceClock(1000);
+  const idx2 = h.sent.findIndex(
+    (m) => m.to === "DatasetAssembler" && m.delayMs,
+  );
+  assert.ok(idx2 >= 0);
+  const [m2] = h.sent.splice(idx2, 1);
+  await h.invoke(m2.to, m2.key, m2.method, m2.input);
+  await drainDispatch(h, { maxSteps: 200 });
+
+  assert.equal(assembleRuns, 3);
+  assert.equal(
+    seenRunDirs[2],
+    seenRunDirs[0],
+    "second rebuild keeps original runId",
+  );
+  const dsDone = await trackerStatus(h, dsKey);
+  assert.equal(dsDone.assembly?.status, "completed");
+  assert.equal(dsDone.assembly?.attempts, 1);
+  assert.equal(dsDone.counts.readyRecords, totalRecords);
+  assert.equal(
+    await outputsCount(h, "12031", "County", COMMIT_A),
+    totalRecords,
+  );
+  assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, true);
+  for (let i = 1; i <= totalRecords; i++)
+    assert.equal(transformCounts.get(`rec-${i}`), 1);
+  assert.equal(await lstat(lastRunDir).catch(() => null), null);
+});
+
+test("mid-commit assembly rebuild fails closed on changed regenerated output without mixing results or releasing sources", async (t) => {
+  const root = await tmpRoot(t, "dispatch-rebuild-diverge-");
+  const plan = duvalBulkPlan(COMMIT_A);
+  const totalRecords = 27;
+
+  let assembleRuns = 0;
+  let lastRunDir = "";
+
+  const fakeCli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(args, () => "bulk-source");
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      assembleRuns++;
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      lastRunDir = join(outDir, "..");
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
+      // On rebuild (run 2), emit a changed payload for record 26 so index.jsonl digest diverges!
+      const records = Array.from({ length: totalRecords }, (_, i) => ({
+        recordKey: `K-${i + 1}`,
+        payload:
+          assembleRuns === 2 && i === 25 ? "diverged-rec-26" : `rec-${i + 1}`,
+        sources: [src],
+      }));
+      await writeFakeAssemblyOutput(outDir, records);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Duval",
+        dataset: "parcel_roll",
+        assembler: "split_roll",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: totalRecords,
+        sources: { county_roll: 1 },
+      });
+    }
+    if (args[0] === "transform") return duvalTransform(args, env);
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+
+  let commitPageRuns = 0;
+  const { c, h } = await setupSharedNode(
+    root,
+    "duval",
+    duvalBulkCounty(1000),
+    fakeCli,
+    {
+      beforeRun: async (service, _key, name) => {
+        if (service === "DatasetAssembler" && name === "commit-page") {
+          commitPageRuns++;
+          if (commitPageRuns === 2)
+            await rm(lastRunDir, { recursive: true, force: true });
+        }
+      },
+    },
+  );
+  await advance(h, c, plan, "county_roll");
+  const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
+  const [bulkArcId] = await sourceInputs(h, dsKey, "county_roll");
+
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 1);
+  assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
+
+  h.advanceClock(1000);
+  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+
+  assert.equal(assembleRuns, 2);
+  const dsFailed = await trackerStatus(h, dsKey);
+  assert.equal(dsFailed.assembly?.status, "failed");
+  assert.match(dsFailed.assembly?.lastError ?? "", /diverged/i);
+  assert.equal(dsFailed.counts.readyRecords, 25);
+  assert.equal(await outputsCount(h, "12031", "County", COMMIT_A), 25);
+  assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
+  assert.equal(await lstat(lastRunDir).catch(() => null), null);
+
+  // Subsequent wakes must remain failed-closed and never mint a new runId.
+  h.advanceClock(MAX_TEST_BACKOFF_STEP);
+  await h.invoke("DatasetAssembler", dsKey, "run", {
+    c,
+    plan,
+    datasetId: "parcel_roll",
+  });
+  assert.equal(assembleRuns, 2);
+  assert.equal((await trackerStatus(h, dsKey)).assembly?.attempts, 1);
+  assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
+});
+
+test("damaged assembly index rebuilds automatically while transient artifact put failures retry without rebuilding", async (t) => {
+  const root = await tmpRoot(t, "dispatch-put-vs-index-");
+  const plan = duvalBulkPlan(COMMIT_A);
+  const totalRecords = 27;
+
+  let assembleRuns = 0;
+  let savedOutDir = "";
+  const fakeCli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(args, () => "bulk-source");
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      assembleRuns++;
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      savedOutDir = outDir;
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
+      const records = Array.from({ length: totalRecords }, (_, i) => ({
+        recordKey: `K-${i + 1}`,
+        payload: `rec-${i + 1}`,
+        sources: [src],
+      }));
+      await writeFakeAssemblyOutput(outDir, records);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Duval",
+        dataset: "parcel_roll",
+        assembler: "split_roll",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: totalRecords,
+        sources: { county_roll: 1 },
+      });
+    }
+    if (args[0] === "transform") return duvalTransform(args, env);
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+
+  let commitPageRuns = 0;
+  const assembledDir = dirname(
+    join(
+      root,
+      assembledArtifactKey({
+        fips: "12031",
+        configCommit: COMMIT_A,
+        datasetId: "parcel_roll",
+        runId: "asm-1",
+        recordKey: "K-1",
+      }),
+    ),
+  );
+  const { c, h } = await setupSharedNode(
+    root,
+    "duval",
+    duvalBulkCounty(1000),
+    fakeCli,
+    {
+      beforeRun: async (service, _key, name) => {
+        if (service === "DatasetAssembler" && name === "commit-page") {
+          commitPageRuns++;
+          // Page 2 attempt 1: simulate transient artifact store write error (read-only dir).
+          if (commitPageRuns === 2) await chmod(assembledDir, 0o555);
+          // Page 2 attempt 2: restore storage writeability, then corrupt index.jsonl (truncated).
+          if (commitPageRuns === 3) {
+            await chmod(assembledDir, 0o755);
+            const idxPath = join(savedOutDir, "index.jsonl");
+            const lines = (await readFile(idxPath, "utf8"))
+              .trimEnd()
+              .split("\n");
+            await writeFile(idxPath, lines.slice(0, 26).join("\n") + "\n");
+          }
+        }
+      },
+    },
+  );
+  t.after(() => chmod(assembledDir, 0o755).catch(() => {}));
+
+  await advance(h, c, plan, "county_roll");
+  const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
+
+  // Page 1 succeeds; page 2 hits transient put error -> retries with backoff, NO rebuild!
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 1);
+  assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
+
+  // Advance 1s -> put succeeds now, EXCEPT index.jsonl was truncated -> scratch error + backoff (still no rebuild yet).
+  h.advanceClock(1000);
+  const i1 = h.sent.findIndex((m) => m.to === "DatasetAssembler" && m.delayMs);
+  assert.ok(i1 >= 0);
+  const [m1] = h.sent.splice(i1, 1);
+  await h.invoke(m1.to, m1.key, m1.method, m1.input);
+  await drainDispatch(h, { maxSteps: 200 });
+  assert.equal(assembleRuns, 1);
+  assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
+
+  // Advance 2s -> still truncated -> automatically rebuilds and completes all 27 records!
+  h.advanceClock(2000);
+  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+  assert.equal(assembleRuns, 2);
+  assert.equal((await trackerStatus(h, dsKey)).assembly?.status, "completed");
+  assert.equal(
+    await outputsCount(h, "12031", "County", COMMIT_A),
+    totalRecords,
+  );
+});
+
+test("assembly passes per-dataset params and independent timeout without bleeding county source params or publish timeout", async (t) => {
+  const root = await tmpRoot(t, "dispatch-fl-params-");
+  const plan: CountyPlan = {
+    version: 1,
+    configCommit: COMMIT_A,
+    state: "FL",
+    county: "hillsborough",
+    scriptCounty: "Hillsborough",
+    fips: "12057",
+    dataGroups: ["County", "Tax"],
+    sources: {
+      hcpa_parcels: { mode: "bulk", host: "services.arcgis.com" },
+      hcpa_sales: { mode: "bulk", host: "downloads.hcpafl.org" },
+    },
+    datasets: {
+      parcels: {
+        sources: ["hcpa_parcels", "hcpa_sales"],
+        assemble: "by_parcel",
+      },
+      sales_only: { sources: ["hcpa_sales"], assemble: "by_sales" },
+    },
+    transforms: {
+      county: { dataset: "parcels" },
+      tax: { dataset: "sales_only" },
+    },
+    publications: {
+      County: ["county"],
+      Tax: ["tax"],
+    },
+  };
+
+  // Enforce strict Florida handler allow-lists mirroring Duval/Hillsborough prepare & assembler handlers.
+  const sourceAllowed: Record<string, Set<string>> = {
+    hcpa_parcels: new Set(["page_size", "max_pages", "max_count_drift"]),
+    hcpa_sales: new Set(["url"]),
+  };
+  const assemblerAllowed: Record<string, Set<string>> = {
+    parcels: new Set(["tax_year", "buckets", "chunk_bytes", "sales_file_date"]),
+    sales_only: new Set([]),
+  };
+  const seenFetchParams: Record<string, Record<string, unknown>> = {};
+  const seenAssembleCalls: Record<
+    string,
+    {
+      paramsFlag: boolean;
+      params?: Record<string, unknown>;
+      cliTimeoutMs: number;
+      outerTimeoutMs?: number;
+    }
+  > = {};
+
+  const fakeCli: Cli = async (args, outerTimeoutMs, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      const sourceId = cliFlag(args, "--source");
+      const params = JSON.parse(
+        await readFile(cliFlag(args, "--params"), "utf8"),
+      ) as Record<string, unknown>;
+      for (const k of Object.keys(params))
+        if (!sourceAllowed[sourceId].has(k))
+          throw Error(`Unexpected params field "${k}" for ${sourceId}`);
+      seenFetchParams[sourceId] = params;
+      return handleFakeFetch(args, () => `bulk:${sourceId}`);
+    }
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      const ds = cliFlag(args, "--dataset");
+      const paramsFlag = args.includes("--params");
+      const params = paramsFlag
+        ? (JSON.parse(
+            await readFile(cliFlag(args, "--params"), "utf8"),
+          ) as Record<string, unknown>)
+        : undefined;
+      for (const k of Object.keys(params ?? {}))
+        if (!assemblerAllowed[ds].has(k))
+          throw Error(`Unexpected assembler param "${k}" for ${ds}`);
+      seenAssembleCalls[ds] = {
+        paramsFlag,
+        params,
+        cliTimeoutMs: Number(cliFlag(args, "--timeout-ms")),
+        outerTimeoutMs,
+      };
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
+        inputs: {
+          source_id: string;
+          key: string;
+          ref?: string;
+          sha256: string;
+        }[];
+      };
+      const srcCounts: Record<string, number> = {};
+      for (const item of manifest.inputs)
+        srcCounts[item.source_id] = (srcCounts[item.source_id] ?? 0) + 1;
+      await writeFakeAssemblyOutput(outDir, [
+        {
+          recordKey: `${ds}-R1`,
+          payload: `assembled:${ds}`,
+          sources: manifest.inputs.map(indexSource),
+        },
+      ]);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Hillsborough",
+        dataset: ds,
+        assembler: ds === "parcels" ? "by_parcel" : "by_sales",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: 1,
+        sources: srcCounts,
+      });
+    }
+    if (args[0] === "transform") {
+      const txId = cliFlag(args, "--transform");
+      const ds = txId === "county" ? "parcels" : "sales_only";
+      const group = txId === "county" ? "County" : "Tax";
+      await writeFile(
+        cliFlag(args, "--output-zip"),
+        `tx:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
+      );
+      return fakeTransformReport({
+        transform: txId,
+        dataset: ds,
+        dataGroup: group,
+        state: "FL",
+        county: "Hillsborough",
+        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+      });
+    }
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+
+  const { c, h } = await setupSharedNode(
+    root,
+    "hillsborough",
+    {
+      state: "FL",
+      hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
+      dataGroups: ["County", "Tax"],
+      // County-level params must stay source defaults (never bleed into assembly!).
+      // Note: hcpa_sales does not want page_size, so per-source config uses source-specific params
+      // while county-level params apply only to sources that inherit them (here tested with hcpa_parcels).
+      publish: { enabled: false, timeoutMs: 120000 },
+      sources: {
+        hcpa_parcels: {
+          hosts: ["services.arcgis.com"],
+          params: { page_size: 2000 },
+          pacing,
+        },
+        hcpa_sales: {
+          hosts: ["downloads.hcpafl.org"],
+          params: {
+            url: "https://downloads.hcpafl.org/allsales_09_18_2026.zip",
+          },
+          pacing,
+        },
+      },
+      assembly: {
+        parcels: {
+          params: { tax_year: 2026, sales_file_date: "2026-09-18" },
+          timeoutMs: 3600000,
+        },
+      },
+    },
+    fakeCli,
+  );
+
+  // Also test c.params non-bleed directly on a Duval-style single-source config where c.params has { url }.
+  await advance(h, c, plan, "hcpa_parcels");
+  await advance(h, c, plan, "hcpa_sales");
+  await drainDispatch(h, { maxSteps: 100 });
+
+  assert.deepEqual(seenFetchParams.hcpa_parcels, { page_size: 2000 });
+  assert.deepEqual(seenFetchParams.hcpa_sales, {
+    url: "https://downloads.hcpafl.org/allsales_09_18_2026.zip",
+  });
+  // parcels gets its own params + configured 1h timeout (and +60s outer grace), ignoring publish.timeoutMs (120s).
+  assert.deepEqual(seenAssembleCalls.parcels, {
+    paramsFlag: true,
+    params: { tax_year: 2026, sales_file_date: "2026-09-18" },
+    cliTimeoutMs: 3600000,
+    outerTimeoutMs: 3660000,
+  });
+  // sales_only gets NO params (no bleed from parcels!) and realistic independent default 30m timeout (+60s outer).
+  assert.deepEqual(seenAssembleCalls.sales_only, {
+    paramsFlag: false,
+    params: undefined,
+    cliTimeoutMs: 1800000,
+    outerTimeoutMs: 1860000,
+  });
+  assert.equal(await outputsCount(h, "12057", "County", COMMIT_A), 1);
+  assert.equal(await outputsCount(h, "12057", "Tax", COMMIT_A), 1);
+
+  // Verify county-level c.params (source defaults) never bleed into prepare assemble!
+  const duvalRoot = await tmpRoot(t, "dispatch-duval-params-");
+  const duvalPlan = duvalBulkPlan(COMMIT_A);
+  let duvalSawAssembleParams = false;
+  let duvalFetchParams: Record<string, unknown> | undefined;
+  const duvalCli: Cli = async (args, outerTimeoutMs, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      duvalFetchParams = JSON.parse(
+        await readFile(cliFlag(args, "--params"), "utf8"),
+      ) as Record<string, unknown>;
+      return handleFakeFetch(args, () => "duval-roll");
+    }
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      duvalSawAssembleParams = args.includes("--params");
+      assert.equal(Number(cliFlag(args, "--timeout-ms")), 1800000);
+      assert.equal(outerTimeoutMs, 1860000);
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      const src = indexSource(
+        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+      );
+      await writeFakeAssemblyOutput(outDir, [
+        { recordKey: "RE-1", payload: "p1", sources: [src] },
+      ]);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Duval",
+        dataset: "parcel_roll",
+        assembler: "split_roll",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: 1,
+        sources: { county_roll: 1 },
+      });
+    }
+    if (args[0] === "transform") return duvalTransform(args, env);
+    if (args[0] === "validate") return validateOk();
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+  const duval = await setupSharedNode(
+    duvalRoot,
+    "duval",
+    {
+      ...duvalBulkCounty(1000),
+      params: { url: "https://www.jacksonville.gov/roll.zip" },
+      publish: { enabled: false, timeoutMs: 60000 },
+    },
+    duvalCli,
+  );
+  await advance(duval.h, duval.c, duvalPlan, "county_roll");
+  await drainDispatch(duval.h, { maxSteps: 100 });
+  assert.deepEqual(duvalFetchParams, {
+    url: "https://www.jacksonville.gov/roll.zip",
+  });
+  assert.equal(duvalSawAssembleParams, false);
+  assert.equal(await outputsCount(duval.h, "12031", "County", COMMIT_A), 1);
+});
+
 test("HarvestFleet reconcile skips dropped transforms when dataGroups narrows at the same configCommit", async (t) => {
   const root = await tmpRoot(t, "dispatch-narrow-");
   const listPath = join(root, "pinal.csv");
@@ -1993,7 +2726,14 @@ publications:
     }
     await writeFile(
       join(countyDir, "assemblers", "match", "handler.js"),
-      `export async function assemble({emit,tools,sources}) {
+      `const ALLOWED_PARAMS = new Set(["tax_year", "sales_file_date"]);
+export async function assemble({emit,tools,sources,params}) {
+  if (!params || typeof params !== "object") throw Error("missing assembly params");
+  for (const k of Object.keys(params)) {
+    if (!ALLOWED_PARAMS.has(k)) throw Error("unexpected assembly param: " + k);
+  }
+  if (params.tax_year !== 2026 || params.sales_file_date !== "2026-09-18")
+    throw Error("wrong assembly params: " + JSON.stringify(params));
   const a = sources.roll[0].captures[0];
   const b = sources.sales[0].captures[0];
   const key = JSON.parse(tools.readText(a)).parcel_id;
@@ -2065,6 +2805,12 @@ publications:
     const hybridCli: Cli = async (args, timeout, env) => {
       if (args[0] === "prepare" && args[1] === "fetch") {
         const src = cliFlag(args, "--source");
+        const fetchParams = JSON.parse(
+          await readFile(cliFlag(args, "--params"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(fetchParams, {
+          url: `https://${src}.example.org/bulk.zip`,
+        });
         const z = new AdmZip();
         const cap = {
           name: "detail",
@@ -2083,6 +2829,10 @@ publications:
         await writeFile(cliFlag(args, "--output-zip"), z.toBuffer());
         return { ok: true, report: { command: "prepare", operation: "fetch" } };
       }
+      if (args[0] === "prepare" && args[1] === "assemble") {
+        assert.equal(cliFlag(args, "--timeout-ms"), "2400000");
+        assert.equal(timeout, 2460000);
+      }
       return realCli(args, timeout, { ...smokeEnv, ...env });
     };
 
@@ -2094,9 +2844,21 @@ publications:
         state: "FL",
         hosts: ["roll.example.org", "sales.example.org"],
         dataGroups: ["County"],
+        params: { url: "https://roll.example.org/bulk.zip" },
+        publish: { enabled: false, timeoutMs: 60000 },
         sources: {
           roll: { hosts: ["roll.example.org"], pacing },
-          sales: { hosts: ["sales.example.org"], pacing },
+          sales: {
+            hosts: ["sales.example.org"],
+            params: { url: "https://sales.example.org/bulk.zip" },
+            pacing,
+          },
+        },
+        assembly: {
+          dossier: {
+            params: { tax_year: 2026, sales_file_date: "2026-09-18" },
+            timeoutMs: 2400000,
+          },
         },
       },
       hybridCli,

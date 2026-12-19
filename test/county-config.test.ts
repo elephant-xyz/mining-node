@@ -5,8 +5,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_ASSEMBLY_TIMEOUT_MS,
+  MAX_ASSEMBLY_TIMEOUT_MS,
   isSharedInputCounty,
   readConfig,
+  resolveAssemblyConfig,
   resolveSourceConfig,
 } from "../src/config.ts";
 import { resolveCounty } from "../src/fips.ts";
@@ -735,4 +738,123 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
     publishCounty(configFile, "pinal", true),
     /needs prepare\.transform/i,
   );
+});
+
+test("shared-mode assembly config isolates per-dataset params and timeout from source params and publish timeout", () => {
+  const cfg = base({
+    hillsborough: {
+      enabled: true,
+      owner: "studio",
+      state: "FL",
+      hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
+      dataGroups: ["County"],
+      params: { page_size: 2000 },
+      publish: { enabled: false, timeoutMs: 120000 },
+      sources: {
+        hcpa_parcels: { hosts: ["services.arcgis.com"] },
+        hcpa_sales: {
+          hosts: ["downloads.hcpafl.org"],
+          params: {
+            url: "https://downloads.hcpafl.org/allsales_09_18_2026.zip",
+          },
+        },
+      },
+      assembly: {
+        parcels: {
+          params: {
+            tax_year: 2026,
+            sales_file_date: "2026-09-18",
+            buckets: 64,
+          },
+          timeoutMs: 3600000,
+        },
+        other_dataset: {
+          params: { chunk_bytes: 131072 },
+        },
+      },
+    },
+  });
+  const c = cfg.counties.hillsborough;
+  assert.ok(isSharedInputCounty(c));
+  // Round-trips cleanly without losing or mutating assembly config.
+  assert.deepEqual(readConfig(JSON.stringify(cfg)), cfg);
+
+  // c.params remains source defaults and never receives assembly params.
+  const parcelsSource = resolveSourceConfig(c, "hcpa_parcels");
+  assert.deepEqual(parcelsSource.params, { page_size: 2000 });
+  const salesSource = resolveSourceConfig(c, "hcpa_sales");
+  assert.deepEqual(salesSource.params, {
+    page_size: 2000,
+    url: "https://downloads.hcpafl.org/allsales_09_18_2026.zip",
+  });
+
+  // Assembly resolves strictly per dataset with no bleed from c.params, other datasets, or publish.timeoutMs.
+  const parcelsAsm = resolveAssemblyConfig(c, "parcels");
+  assert.deepEqual(parcelsAsm, {
+    datasetId: "parcels",
+    params: { tax_year: 2026, sales_file_date: "2026-09-18", buckets: 64 },
+    timeoutMs: 3600000,
+  });
+  const otherAsm = resolveAssemblyConfig(c, "other_dataset");
+  assert.deepEqual(otherAsm, {
+    datasetId: "other_dataset",
+    params: { chunk_bytes: 131072 },
+    timeoutMs: DEFAULT_ASSEMBLY_TIMEOUT_MS,
+  });
+  const unlistedAsm = resolveAssemblyConfig(c, "unlisted_dataset");
+  assert.deepEqual(unlistedAsm, {
+    datasetId: "unlisted_dataset",
+    params: {},
+    timeoutMs: DEFAULT_ASSEMBLY_TIMEOUT_MS,
+  });
+  assert.ok(DEFAULT_ASSEMBLY_TIMEOUT_MS >= 1800000);
+  assert.ok(MAX_ASSEMBLY_TIMEOUT_MS >= 3600000);
+
+  // Reject assembly on legacy counties.
+  assert.throws(
+    () =>
+      base({
+        legacy: {
+          owner: "studio",
+          state: "FL",
+          site: "legacy",
+          hosts: ["example.org"],
+          packagePath: "/tmp/h.zip",
+          sha256: "a".repeat(64),
+          docTypes: ["MTG"],
+          assembly: { parcels: { params: { tax_year: 2026 } } },
+        },
+      }),
+    /assembly requires dataGroups/i,
+  );
+
+  // Reject invalid dataset IDs, unknown fields, and out-of-range assembly timeouts.
+  const sharedBase = {
+    owner: "studio",
+    state: "FL",
+    hosts: ["www.jacksonville.gov"],
+    dataGroups: ["County"],
+  };
+  assert.throws(() =>
+    base({ duval: { ...sharedBase, assembly: { BadId: {} } } }),
+  );
+  assert.throws(() =>
+    base({
+      duval: { ...sharedBase, assembly: { parcels: { unknownKey: true } } },
+    }),
+  );
+  assert.throws(() =>
+    base({
+      duval: { ...sharedBase, assembly: { parcels: { timeoutMs: 999 } } },
+    }),
+  );
+  assert.throws(() =>
+    base({
+      duval: {
+        ...sharedBase,
+        assembly: { parcels: { timeoutMs: MAX_ASSEMBLY_TIMEOUT_MS + 1 } },
+      },
+    }),
+  );
+  assert.throws(() => resolveAssemblyConfig(c, "BadId"), /Invalid dataset ID/);
 });

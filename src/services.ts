@@ -837,6 +837,7 @@ export function services(
                     .status();
                   if (
                     asmStatus?.phase !== "done" &&
+                    asmStatus?.phase !== "failed" &&
                     (asmStatus?.blockedUntil ?? 0) <= now
                   )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });

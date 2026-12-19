@@ -142,6 +142,12 @@ const sourceOverride = z.strictObject({
   browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
   browserPdfRedirect: browserPdfRedirect.optional(),
 });
+export const DEFAULT_ASSEMBLY_TIMEOUT_MS = 1800000;
+export const MAX_ASSEMBLY_TIMEOUT_MS = 7200000;
+const assemblyOverride = z.strictObject({
+  params: z.record(z.string(), z.unknown()).optional(),
+  timeoutMs: z.int().min(1000).max(MAX_ASSEMBLY_TIMEOUT_MS).optional(),
+});
 const source = z
   .strictObject({
     login: login.optional(),
@@ -164,6 +170,7 @@ const source = z
     dataGroup: dataGroupName.optional(),
     dataGroups: z.array(dataGroupName).min(1).optional(),
     sources: z.record(logicalId, sourceOverride).optional(),
+    assembly: z.record(logicalId, assemblyOverride).optional(),
     // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
     // run this county's workflow ZIP (one handler.js) and the node keeps
     // whatever each fetch returns. Until elephant-cli finds workflows from
@@ -254,13 +261,26 @@ const source = z
         docTypes: _docTypes,
         ...rest
       } = county;
-      return { ...rest, dataGroups, sources: county.sources ?? {} };
+      return {
+        ...rest,
+        dataGroups,
+        sources: county.sources ?? {},
+        assembly: county.assembly ?? {},
+      };
     }
     if (county.sources !== undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["sources"],
         message: "sources require dataGroups",
+      });
+      return z.NEVER;
+    }
+    if (county.assembly !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["assembly"],
+        message: "assembly requires dataGroups",
       });
       return z.NEVER;
     }
@@ -302,6 +322,7 @@ const source = z
     const {
       dataGroups: _dataGroups,
       sources: _sources,
+      assembly: _assembly,
       ...legacyRest
     } = county;
     return {
@@ -353,7 +374,11 @@ export type SharedInputCountyConfig = Omit<
   docTypes?: undefined;
 };
 export type CountyConfig =
-  | (LegacyCountyConfig & { dataGroups?: undefined; sources?: undefined })
+  | (LegacyCountyConfig & {
+      dataGroups?: undefined;
+      sources?: undefined;
+      assembly?: undefined;
+    })
   | SharedInputCountyConfig;
 export type Config = Omit<z.infer<typeof schema>, "counties"> & {
   counties: Record<string, CountyConfig>;
@@ -372,11 +397,32 @@ export type ResolvedSourceConfig = SourceOverrideConfig &
     sourceId: string;
     pacing: PacingPolicy;
   };
+export type ResolvedAssemblyConfig = {
+  datasetId: string;
+  params: Record<string, unknown>;
+  timeoutMs: number;
+};
 
 export function isSharedInputCounty<T extends CountyConfig>(
   c: T,
 ): c is Extract<T, SharedInputCountyConfig> {
   return c.dataGroups !== undefined;
+}
+
+export function resolveAssemblyConfig(
+  c: SharedInputCountyConfig,
+  datasetId: string,
+): ResolvedAssemblyConfig {
+  if (!logicalIdPattern.test(datasetId))
+    throw Error("Invalid dataset ID: " + datasetId);
+  const override = Object.hasOwn(c.assembly, datasetId)
+    ? c.assembly[datasetId]
+    : undefined;
+  return {
+    datasetId,
+    params: { ...override?.params },
+    timeoutMs: override?.timeoutMs ?? DEFAULT_ASSEMBLY_TIMEOUT_MS,
+  };
 }
 
 export function resolveSourceConfig(
