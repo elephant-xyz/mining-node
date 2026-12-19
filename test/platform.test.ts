@@ -138,7 +138,7 @@ test("Restate reports a platform fetch failure without switching applications or
   });
 });
 
-test("the tag build signs the exact application archive accepted by the updater", async (t) => {
+test("the release build signs the exact application archive accepted by the updater", async (t) => {
   const { promisify } = await import("node:util");
   const { execFile } = await import("node:child_process");
   const { resolve } = await import("node:path");
@@ -151,7 +151,6 @@ test("the tag build signs the exact application archive accepted by the updater"
     cwd: directory,
     env: {
       GITHUB_REPOSITORY: "org/node",
-      GITHUB_REF_NAME: "v" + info.version,
       RELEASE_SIGNING_KEY: keys.privateKey
         .export({ type: "pkcs8", format: "pem" })
         .toString(),

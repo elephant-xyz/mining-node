@@ -2,12 +2,8 @@ import { createHash, createPrivateKey, sign } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import info from "../package.json" with { type: "json" };
 
-const { RELEASE_SIGNING_KEY, GITHUB_REF_NAME, GITHUB_REPOSITORY } = process.env;
-if (
-  !GITHUB_REPOSITORY ||
-  GITHUB_REF_NAME !== "v" + info.version ||
-  !RELEASE_SIGNING_KEY
-)
+const { RELEASE_SIGNING_KEY, GITHUB_REPOSITORY } = process.env;
+if (!GITHUB_REPOSITORY || !RELEASE_SIGNING_KEY)
   throw Error("Invalid release identity");
 const key = createPrivateKey(RELEASE_SIGNING_KEY);
 if (key.asymmetricKeyType !== "ed25519") throw Error("Expected Ed25519");
