@@ -496,9 +496,10 @@ function validateBackfill(
 
 export type InteractiveEndpoint = {
   label: string;
-  site: string;
-  profileDir?: string;
-  interactiveBrowser?: boolean;
+  target: Pick<
+    ResolvedSourceConfig,
+    "site" | "profileDir" | "interactiveBrowser"
+  >;
 };
 
 export function policyTracker() {
@@ -522,19 +523,18 @@ export function policyTracker() {
 
 export function checkInteractiveIsolation(
   endpoints: readonly InteractiveEndpoint[],
+  scope: readonly InteractiveEndpoint[] = endpoints,
 ) {
+  const collides = (a: InteractiveEndpoint, b: InteractiveEndpoint) =>
+    a !== b &&
+    (a.target.site === b.target.site ||
+      (a.target.profileDir &&
+        b.target.profileDir &&
+        resolve(a.target.profileDir) === resolve(b.target.profileDir)));
   for (const current of endpoints) {
-    if (!current.interactiveBrowser) continue;
-    if (
-      endpoints.some(
-        (other) =>
-          other !== current &&
-          (other.site === current.site ||
-            (other.profileDir &&
-              current.profileDir &&
-              resolve(other.profileDir) === resolve(current.profileDir))),
-      )
-    )
+    if (!current.target.interactiveBrowser) continue;
+    const against = scope.includes(current) ? endpoints : scope;
+    if (against.some((other) => collides(current, other)))
       throw Error(current.label + " needs a dedicated site and profile");
   }
 }
@@ -561,12 +561,7 @@ export function readConfig(yaml: string): Config {
         validateBackfill(name, name, c.backfill);
         recordGroup(c.pacing.group);
         if (!Object.keys(c.sources).length)
-          enabledEndpoints.push({
-            label: name,
-            site: c.site,
-            profileDir: c.profileDir,
-            interactiveBrowser: c.interactiveBrowser,
-          });
+          enabledEndpoints.push({ label: name, target: c });
       }
       for (const [sourceId, override] of Object.entries(c.sources)) {
         const label = `${name}.${sourceId}`;
@@ -580,12 +575,7 @@ export function readConfig(yaml: string): Config {
         if (!c.enabled) continue;
         validateBackfill(label, name, override.backfill);
         recordSite(target.site, target.pacing);
-        enabledEndpoints.push({
-          label,
-          site: target.site,
-          profileDir: target.profileDir,
-          interactiveBrowser: target.interactiveBrowser,
-        });
+        enabledEndpoints.push({ label, target });
       }
       continue;
     }
@@ -598,12 +588,7 @@ export function readConfig(yaml: string): Config {
       throw Error(name + " missing schedule");
     validateBackfill(name, name, c.backfill);
     recordSite(c.site, c.pacing);
-    enabledEndpoints.push({
-      label: name,
-      site: c.site,
-      profileDir: c.profileDir,
-      interactiveBrowser: c.interactiveBrowser,
-    });
+    enabledEndpoints.push({ label: name, target: c });
   }
   checkInteractiveIsolation(enabledEndpoints);
   return cfg;

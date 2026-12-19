@@ -263,21 +263,19 @@ export async function validatePlannedCounty(
 ): Promise<void> {
   const canonical = canonicalCounty(name, c);
   const { recordGroup, recordSite } = policyTracker();
-  const endpoints: InteractiveEndpoint[] = [];
+  const external: InteractiveEndpoint[] = [];
 
   for (const [otherName, other] of Object.entries(cfg.counties)) {
     if (otherName === name || !other.enabled) continue;
     if (isSharedInputCounty(other)) {
+      let otherFips: string | undefined;
       try {
-        const otherCanonical = canonicalCounty(otherName, other);
-        if (other.state === c.state && otherCanonical.fips === canonical.fips)
-          throw Error(
-            `${name} conflicts with enabled county ${otherName} on canonical FIPS ${canonical.fips}`,
-          );
-      } catch (e) {
-        if (e instanceof Error && e.message.includes("conflicts with enabled"))
-          throw e;
-      }
+        otherFips = canonicalCounty(otherName, other).fips;
+      } catch {}
+      if (other.state === c.state && otherFips === canonical.fips)
+        throw Error(
+          `${name} conflicts with enabled county ${otherName} on canonical FIPS ${canonical.fips}`,
+        );
       recordGroup(other.pacing.group);
       const overrideEntries = Object.keys(other.sources);
       if (
@@ -285,21 +283,11 @@ export async function validatePlannedCounty(
         other.profileDir ||
         other.interactiveBrowser
       )
-        endpoints.push({
-          label: otherName,
-          site: other.site,
-          profileDir: other.profileDir,
-          interactiveBrowser: other.interactiveBrowser,
-        });
+        external.push({ label: otherName, target: other });
       for (const otherSourceId of overrideEntries) {
         const target = resolveSourceConfig(other, otherSourceId);
         recordSite(target.site, target.pacing);
-        endpoints.push({
-          label: `${otherName}.${otherSourceId}`,
-          site: target.site,
-          profileDir: target.profileDir,
-          interactiveBrowser: target.interactiveBrowser,
-        });
+        external.push({ label: `${otherName}.${otherSourceId}`, target });
       }
       // Guard derived site collision when two shared-input counties share an explicit site.
       if (other.site === c.site)
@@ -317,16 +305,12 @@ export async function validatePlannedCounty(
           `${name} overlaps legacy county ${otherName} on FIPS ${canonical.fips} and group ${other.dataGroup}`,
         );
       recordSite(other.site, other.pacing);
-      endpoints.push({
-        label: otherName,
-        site: other.site,
-        profileDir: other.profileDir,
-        interactiveBrowser: other.interactiveBrowser,
-      });
+      external.push({ label: otherName, target: other });
     }
   }
 
   const plannedProfiles = new Map<string, string>();
+  const plannedEndpoints: InteractiveEndpoint[] = [];
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const label = `${name}.${sourceId}`;
     const resolved = resolveSourceConfig(c, sourceId);
@@ -388,13 +372,11 @@ export async function validatePlannedCounty(
     }
 
     recordSite(resolved.site, resolved.pacing);
-    endpoints.push({
-      label,
-      site: resolved.site,
-      profileDir: resolved.profileDir,
-      interactiveBrowser: resolved.interactiveBrowser,
-    });
+    plannedEndpoints.push({ label, target: resolved });
   }
 
-  checkInteractiveIsolation(endpoints);
+  checkInteractiveIsolation(
+    [...external, ...plannedEndpoints],
+    plannedEndpoints,
+  );
 }

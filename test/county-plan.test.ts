@@ -75,6 +75,11 @@ function fakeCtx(
 
 const COMMIT_A = "a".repeat(40);
 const COMMIT_B = "b".repeat(40);
+const openGate = () => ({
+  acquire: async () => "permit",
+  release: async () => {},
+  challenge: async () => {},
+});
 
 test("one direct input shared by three groups plans via CLI, pins config_commit across reconciles, and schedules one acquisition", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-plan-"));
@@ -170,11 +175,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
     root,
     resolve: async () => ({ cli, version: "2.11.0" }),
-    gate: () => ({
-      acquire: async () => "permit-1",
-      release: async () => {},
-      challenge: async () => {},
-    }),
+    gate: openGate,
   });
   t.after(() => runtime.close());
 
@@ -981,6 +982,54 @@ test("enforces narrowed host consent, mode contracts, and browser/credential iso
       crossCountyInteractive.status.sacramento,
       /dedicated site and profile/,
     );
+
+    // Conversely, a valid neighbour whose override inherits its own county-level interactive
+    // browser must NOT block an unrelated county's preflight.
+    const unrelatedNeighbour = await runReconcile(
+      {
+        maricopa: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          hosts: ["assessor.maricopa.example.org"],
+          dataGroups: ["County"],
+          operatorBrowser: true,
+          interactiveBrowser: true,
+          browserPath: "/chrome",
+          profileDir: profA,
+          sources: {
+            assessor: { hosts: ["assessor.maricopa.example.org"] },
+          },
+        },
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          hosts: ["assessor.pinal.example.org"],
+          dataGroups: ["County"],
+          sources: { assessor: { list: goodCsv } },
+        },
+      },
+      {
+        command: "prepare",
+        input: { state: "AZ", county: "Pinal", data_groups: ["County"] },
+        version: 1,
+        config_commit: COMMIT_A,
+        sources: {
+          assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+        },
+        datasets: { parcels: { sources: ["assessor"] } },
+        transforms: { county: { dataset: "parcels" } },
+        publications: { County: ["county"] },
+      },
+    );
+    assert.deepEqual(
+      unrelatedNeighbour.sent
+        .filter((s) => s.key.startsWith("pinal~"))
+        .map((s) => s.key),
+      ["pinal~assessor"],
+    );
+    assert.equal(unrelatedNeighbour.status.pinal, "assigned");
   }
 
   // 7. Acquisition is restricted strictly to planned sources: extra unreferenced source overrides
@@ -1140,11 +1189,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   const runtime = services(initial, "http://127.0.0.1:1", load, {
     root,
     resolve: async () => ({ cli, version: "2.11.0" }),
-    gate: () => ({
-      acquire: async () => "permit",
-      release: async () => {},
-      challenge: async () => {},
-    }),
+    gate: openGate,
   });
   t.after(() => runtime.close());
 
@@ -1457,11 +1502,7 @@ process.exit(2);
   const runtime = services(initial, "http://127.0.0.1:1", load, {
     root,
     resolve: async () => ({ cli: realSubprocessCli, version: "2.11.0-local" }),
-    gate: () => ({
-      acquire: async () => "permit",
-      release: async () => {},
-      challenge: async () => {},
-    }),
+    gate: openGate,
     sink: {
       onRecordPrepared: async (record) => {
         preparedRecords.push(record);

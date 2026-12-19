@@ -496,26 +496,21 @@ export function services(
     );
     return { challenged, cooldown: next - now > 15000 ? next : undefined };
   }
-  async function ownerState(
+  async function claimOwner(
     ctx: r.ObjectContext,
     name: string,
     c: SharedInputCountyConfig,
-    claim: boolean,
   ) {
-    return ctx.run(
-      (claim ? "claim-owner:" : "check-owner:") + name,
-      async () => {
-        try {
-          const assigned = await archive.get(ownerKey(name));
-          if (!assigned) {
-            if (claim) await archive.put(ownerKey(name), owner(c));
-          } else if (!assigned.equals(owner(c))) return "owner mismatch";
-          return null;
-        } catch {
-          return "assignment error";
-        }
-      },
-    );
+    return ctx.run("claim-owner:" + name, async () => {
+      try {
+        const assigned = await archive.get(ownerKey(name));
+        if (!assigned) await archive.put(ownerKey(name), owner(c));
+        else if (!assigned.equals(owner(c))) return "owner mismatch";
+        return null;
+      } catch {
+        return "assignment error";
+      }
+    });
   }
   const fleet = r.object({
     name: "HarvestFleet",
@@ -634,12 +629,6 @@ export function services(
           }
           if (isSharedInputCounty(c)) {
             const now = await ctx.date.now();
-            const ownerError = await ownerState(ctx, name, c, false);
-            if (ownerError) {
-              counties[name] = ownerError;
-              continue;
-            }
-
             let fingerprint: string;
             try {
               fingerprint = planFingerprint(name, c);
@@ -724,7 +713,7 @@ export function services(
               continue;
             }
 
-            const claimError = await ownerState(ctx, name, c, true);
+            const claimError = await claimOwner(ctx, name, c);
             if (claimError) {
               counties[name] = claimError;
               continue;
