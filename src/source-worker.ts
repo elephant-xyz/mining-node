@@ -4,6 +4,7 @@ import * as r from "@restatedev/restate-sdk";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { listRows, localCdpUrl, prepareRun, readList } from "./cli-prepare.ts";
 import {
+  FULL_COMMIT_SHA,
   pinnedCli,
   type CountyPlan,
   type SourceAcquisitionSink,
@@ -82,26 +83,37 @@ export function sourceWorker(deps: {
           const planned = Object.hasOwn(plan.sources, sourceId)
             ? plan.sources[sourceId]
             : undefined;
-          const prior = (await ctx.get<SourceProgress>("status")) ?? {};
+          const revKey = FULL_COMMIT_SHA.test(plan.configCommit)
+            ? "rev:" + plan.configCommit
+            : undefined;
+          const prior = revKey ? await ctx.get<SourceProgress>(revKey) : null;
           const s: SourceProgress = {
             ...prior,
             sourceId,
             mode: planned?.mode,
             configCommit: plan.configCommit,
           };
+          const saveStatus = (next: SourceProgress) => {
+            if (revKey) ctx.set(revKey, next);
+            ctx.set("status", next);
+          };
           let retryMs = c.retryMs;
           try {
             if (!c.enabled || !planned) return;
+            if (!revKey)
+              throw new r.TerminalError(
+                "Invalid pinned config commit: " + plan.configCommit,
+              );
             const resolved = resolveSourceConfig(c, sourceId);
             retryMs = resolved.retryMs;
             const now = await ctx.date.now();
-            if ((s.blockedUntil ?? 0) > now) return;
+            if ((s.blockedUntil ?? 0) > now) return void saveStatus(s);
             delete s.blockedUntil;
             delete s.running;
 
             const verify = () => deps.verify(c);
             const step = async <T>(name: string, fn: () => Promise<T>) => {
-              ctx.set("status", { ...s, running: true });
+              saveStatus({ ...s, running: true });
               const output = await ctx.run(name, async () => {
                 try {
                   await verify();
@@ -126,6 +138,7 @@ export function sourceWorker(deps: {
               "prepare-sources",
               c.county,
               sourceId,
+              plan.configCommit,
             );
             const script = [
               "--state",
@@ -234,7 +247,7 @@ export function sourceWorker(deps: {
               const retry = retries.find((r) => r.due <= now);
               if (retries.length && !retry) {
                 s.error = "Waiting to retry failed preparation";
-                return void ctx.set("status", s);
+                return void saveStatus(s);
               }
               const run = await step("prepare", () =>
                 runBatch(runId, runId, loadRows),
@@ -252,7 +265,7 @@ export function sourceWorker(deps: {
                 else if (!run.retryOnly) result.again = true;
                 else s.error = "Waiting to retry failed preparation";
               }
-              ctx.set("status", s);
+              saveStatus(s);
             };
 
             if (resolved.list) {
@@ -269,7 +282,7 @@ export function sourceWorker(deps: {
                 for (const row of rows) if (fetched.has(row)) prepared++;
                 return { list: input.id, expected: rows.size, prepared };
               });
-              if (!progress) return void ctx.set("status", s);
+              if (!progress) return void saveStatus(s);
               Object.assign(s, progress, { listDone: false });
               const listId = s.list!;
               return await runStatic(
@@ -289,11 +302,16 @@ export function sourceWorker(deps: {
             }
 
             if (planned.mode === "bulk") {
-              const bulkRun = "bulk-" + plan.configCommit.slice(0, 12);
+              const bulkRun = "bulk-" + plan.configCommit;
               if (s.bulkRun === bulkRun && s.bulkDone)
-                return void ctx.set("status", s);
-              s.bulkRun = bulkRun;
-              s.bulkDone = false;
+                return void saveStatus(s);
+              if (s.bulkRun !== bulkRun) {
+                s.bulkRun = bulkRun;
+                s.bulkDone = false;
+                s.prepared = 0;
+                delete s.list;
+                delete s.listDone;
+              }
               s.expected = 1;
               return await runStatic(
                 bulkRun,
@@ -336,7 +354,11 @@ export function sourceWorker(deps: {
                 ? retries.find((r) => r.due <= now)
                 : undefined;
             const date = retry?.date ?? fresh;
-            if (!date) return;
+            if (!date) {
+              if (retries.length)
+                s.error = "Waiting to retry failed preparation";
+              return void saveStatus(s);
+            }
             const runId =
               retry?.run ??
               date +
@@ -364,12 +386,12 @@ export function sourceWorker(deps: {
               if (!open && retries.length)
                 s.error = "Waiting to retry failed preparation";
             }
-            ctx.set("status", s);
+            saveStatus(s);
           } catch (e) {
             if (!(e instanceof r.TerminalError)) throw e;
             s.error = e.message;
             s.blockedUntil = (await ctx.date.now()) + retryMs;
-            ctx.set("status", s);
+            saveStatus(s);
           } finally {
             deps.done(ctx, result);
           }

@@ -271,7 +271,11 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
-  if (saved?.ready) await deliver(saved.ready);
+  let hasReady = false;
+  if (saved?.ready) {
+    await deliver(saved.ready);
+    await save();
+  }
   // New rows first, then at most one attempt per outstanding failure.
   const total = lines.length - next + run.failed.length;
   let attempts = 0;
@@ -308,14 +312,17 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       await stat(staged(n));
       await save(n);
       await deliver(n);
+      hasReady = true;
       run.fetched++;
     } else {
       const error = short(result.report);
       run.failed.push({ record: n, error });
       await save();
+      hasReady = false;
       log(`${o.county}: ${o.from} record ${n} failed: ${error}`);
     }
   }
+  if (hasReady) await save();
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
   if (!run.more) {

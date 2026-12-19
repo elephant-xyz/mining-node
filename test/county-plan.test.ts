@@ -4,7 +4,14 @@ import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -1595,6 +1602,766 @@ process.exit(2);
     .map((line) => JSON.parse(line) as { args: string[]; ref: string | null });
   assert.equal(allInvocations.at(-1)?.args[2], "fetch");
   assert.equal(allInvocations.at(-1)?.ref, COMMIT_B);
+});
+
+const SHARED_PREFIX_A = "abcdef012345" + "1".repeat(28);
+const SHARED_PREFIX_B = "abcdef012345" + "2".repeat(28);
+
+test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready checkpoints across pins sharing a 12-char prefix while preserving same-revision dedup", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shared-repin-direct-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listPath = join(root, "pinal.csv");
+  await writeFile(listPath, "parcel_id\n00001\n00002\n");
+
+  let generation = 1;
+  let planCommit = SHARED_PREFIX_A;
+  const makeConfig = () =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            generation,
+            state: "AZ",
+            hosts: ["assessor.pinal.example.org"],
+            dataGroups: ["County"],
+            sources: { assessor: { list: listPath, batchSize: 1 } },
+          },
+        },
+      }),
+    );
+
+  const initial = makeConfig();
+  const calls: { op: string; ref?: string; parcel?: string }[] = [];
+  const deliveries: {
+    pin: string;
+    parcel: string;
+    archivePin: string;
+    archivePath: string;
+  }[] = [];
+
+  const cli: Cli = async (args, _timeout, env) => {
+    const flag = (k: string) => args[args.indexOf(k) + 1];
+    if (args[0] === "prepare" && args[1] === "--plan") {
+      calls.push({ op: "plan", ref: env?.ELEPHANT_CLI_CONFIGURATIONS_REF });
+      return {
+        ok: true,
+        report: {
+          command: "prepare",
+          operation: "plan",
+          input: { state: "AZ", county: "Pinal", data_groups: ["County"] },
+          version: 1,
+          config_commit: planCommit,
+          sources: {
+            assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+          },
+          datasets: { parcels: { sources: ["assessor"] } },
+          transforms: { county: { dataset: "parcels" } },
+          publications: { County: ["county"] },
+        },
+      };
+    }
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      const input = JSON.parse(await readFile(flag("--input"), "utf8")) as {
+        parcel_id: string;
+      };
+      const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
+      calls.push({ op: "fetch", ref, parcel: input.parcel_id });
+      await writeFile(
+        flag("--output-zip"),
+        JSON.stringify({ ref, parcel: input.parcel_id }),
+      );
+      return { ok: true, report: { command: "prepare", operation: "fetch" } };
+    }
+    throw Error("Unexpected CLI call: " + args.join(" "));
+  };
+
+  const runtime = services(
+    initial,
+    "http://127.0.0.1:1",
+    async () => makeConfig(),
+    {
+      root,
+      resolve: async () => ({ cli, version: "2.11.0-local" }),
+      gate: openGate,
+      sink: {
+        onRecordPrepared: async (record) => {
+          const payload = JSON.parse(
+            await readFile(record.archivePath, "utf8"),
+          ) as { ref: string; parcel: string };
+          deliveries.push({
+            pin: record.plan.configCommit,
+            parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
+            archivePin: payload.ref,
+            archivePath: record.archivePath,
+          });
+        },
+      },
+    },
+  );
+  t.after(() => runtime.close());
+
+  const fleet = handlersOf(runtime.definitions, "HarvestFleet");
+  const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
+  const fleetCtx = fakeCtx("studio");
+  const workerCtx = fakeCtx("pinal~assessor", {}, fleetCtx.now);
+
+  // Batch 1 under revision A fetches parcel 00001 only.
+  await fleet.reconcile(fleetCtx);
+  const advanceA = fleetCtx.sent.shift()!.input;
+  await sourceWorker.advance(workerCtx, advanceA);
+  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
+  assert.equal(deliveries[0].archivePin, SHARED_PREFIX_A);
+  assert.equal(deliveries[0].parcel, "00001");
+  const archiveA1 = deliveries[0].archivePath;
+
+  // Bump generation and update owner record so fleet re-plans to revision B.
+  generation = 2;
+  planCommit = SHARED_PREFIX_B;
+  await writeFile(
+    join(root, "progress", "owners", "pinal.json"),
+    JSON.stringify({ nodeId: "studio", generation: 2 }),
+  );
+  fleetCtx.sent.length = 0;
+  await fleet.reconcile(fleetCtx);
+  const advanceB = fleetCtx.sent.find(
+    (m) => m.to === "SourceWorker" && m.method === "advance",
+  )!.input;
+
+  // Two batches under revision B must fetch both rows cleanly under B (no A replay, no stale ready replay).
+  await sourceWorker.advance(workerCtx, advanceB);
+  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+  await sourceWorker.advance(workerCtx, advanceB);
+  await fleet.sourceDone(fleetCtx, workerCtx.sent.shift()!.input);
+
+  for (const d of deliveries) {
+    assert.equal(
+      d.archivePin,
+      d.pin,
+      `archive for ${d.parcel} must belong to ${d.pin}, got ${d.archivePin}`,
+    );
+  }
+  const bDeliveries = deliveries.filter((d) => d.pin === SHARED_PREFIX_B);
+  assert.deepEqual(
+    bDeliveries.map((d) => d.parcel),
+    ["00001", "00002"],
+  );
+  assert.notEqual(bDeliveries[0].archivePath, archiveA1);
+  assert.equal(existsSync(archiveA1), true);
+  assert.deepEqual(JSON.parse(await readFile(archiveA1, "utf8")), {
+    ref: SHARED_PREFIX_A,
+    parcel: "00001",
+  });
+
+  // Re-running completed revision B does zero extra fetches.
+  const fetchesBefore = calls.filter((c) => c.op === "fetch").length;
+  await sourceWorker.advance(workerCtx, advanceB);
+  assert.equal(calls.filter((c) => c.op === "fetch").length, fetchesBefore);
+
+  // Editing the CSV under the SAME revision B preserves same-revision dedup and fetches only the new row.
+  await writeFile(listPath, "parcel_id\n00001\n00002\n00003\n");
+  await sourceWorker.advance(workerCtx, advanceB);
+  const bParcelsAfterEdit = deliveries
+    .filter((d) => d.pin === SHARED_PREFIX_B)
+    .map((d) => d.parcel);
+  assert.deepEqual(bParcelsAfterEdit, ["00001", "00002", "00003"]);
+  assert.equal(
+    calls.filter((c) => c.op === "fetch" && c.ref === SHARED_PREFIX_B).length,
+    3,
+  );
+});
+
+test("completed direct CSV repin re-acquires under the new pin and recovers stale ready checkpoints only on the same pin", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shared-repin-ready-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listPath = join(root, "pinal.csv");
+  await writeFile(listPath, "parcel_id\n00001\n00002\n");
+
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          hosts: ["assessor.pinal.example.org"],
+          dataGroups: ["County"],
+          retryMs: 60000,
+          sources: { assessor: { list: listPath, batchSize: 1 } },
+        },
+      },
+    }),
+  );
+  const c = { ...cfg.counties.pinal, county: "pinal" };
+  const makePlan = (configCommit: string): CountyPlan => ({
+    version: 1,
+    configCommit,
+    state: "AZ",
+    county: "pinal",
+    scriptCounty: "pinal",
+    fips: "04021",
+    dataGroups: ["County"],
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms: { county: { dataset: "parcels" } },
+    publications: { County: ["county"] },
+  });
+
+  const fetches: { ref: string; parcel: string }[] = [];
+  const deliveries: { pin: string; parcel: string; archiveRef: string }[] = [];
+  let failSinkOnce = false;
+  const cli: Cli = async (args, _timeout, env) => {
+    const flag = (k: string) => args[args.indexOf(k) + 1];
+    const input = JSON.parse(await readFile(flag("--input"), "utf8")) as {
+      parcel_id: string;
+    };
+    const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
+    fetches.push({ ref, parcel: input.parcel_id });
+    await writeFile(
+      flag("--output-zip"),
+      JSON.stringify({ ref, parcel: input.parcel_id }),
+    );
+    return { ok: true, report: { command: "prepare", operation: "fetch" } };
+  };
+
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({ cli, version: "2.11.0-local" }),
+    gate: openGate,
+    sink: {
+      onRecordPrepared: async (record) => {
+        if (failSinkOnce) {
+          failSinkOnce = false;
+          throw Error("transient downstream sink failure");
+        }
+        const payload = JSON.parse(
+          await readFile(record.archivePath, "utf8"),
+        ) as { ref: string; parcel: string };
+        deliveries.push({
+          pin: record.plan.configCommit,
+          parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
+          archiveRef: payload.ref,
+        });
+      },
+    },
+  });
+  t.after(() => runtime.close());
+  await mkdir(join(root, "progress", "owners"), { recursive: true });
+  await writeFile(
+    join(root, "progress", "owners", "pinal.json"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+
+  const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
+  const workerCtx = fakeCtx("pinal~assessor");
+  const planA = makePlan(SHARED_PREFIX_A);
+  const planB = makePlan(SHARED_PREFIX_B);
+  const planC = makePlan(COMMIT_B);
+
+  // 1. Complete full CSV list under pin A.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "assessor",
+  });
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "assessor",
+  });
+  assert.deepEqual(
+    deliveries.map((d) => [d.pin, d.parcel, d.archiveRef]),
+    [
+      [SHARED_PREFIX_A, "00001", SHARED_PREFIX_A],
+      [SHARED_PREFIX_A, "00002", SHARED_PREFIX_A],
+    ],
+  );
+  // Re-running completed pin A does nothing.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "assessor",
+  });
+  assert.equal(fetches.length, 2);
+
+  // 2. Repin to pin B (sharing 12-char prefix) after A completed, with a sink crash on B's row 1
+  // leaving a ready:1 checkpoint on disk and blockedUntil in B's worker state.
+  failSinkOnce = true;
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "assessor",
+  });
+  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 1);
+  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 0);
+  const bStatusBlocked = (await sourceWorker.status(workerCtx)) as {
+    configCommit?: string;
+    blockedUntil?: number;
+    error?: string;
+  };
+  assert.equal(bStatusBlocked.configCommit, SHARED_PREFIX_B);
+  assert.ok((bStatusBlocked.blockedUntil ?? 0) > workerCtx.now());
+
+  // 3. Pin C must NOT be blocked by B's blockedUntil or see B's stale ready checkpoint.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planC,
+    sourceId: "assessor",
+  });
+  assert.deepEqual(
+    deliveries.filter((d) => d.pin === COMMIT_B),
+    [{ pin: COMMIT_B, parcel: "00001", archiveRef: COMMIT_B }],
+  );
+
+  // 4. Returning to pin B before blockedUntil expires stays blocked and mirrors B status.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "assessor",
+  });
+  assert.equal(
+    ((await sourceWorker.status(workerCtx)) as { configCommit?: string })
+      .configCommit,
+    SHARED_PREFIX_B,
+  );
+  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 0);
+
+  // 5. After blockedUntil expires, same-pin retry on B recovers ready:1 WITHOUT re-fetching row 1,
+  // clears ready, and fetches + delivers row 2.
+  workerCtx.tick(61000);
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "assessor",
+  });
+  assert.deepEqual(
+    fetches.filter((f) => f.ref === SHARED_PREFIX_B).map((f) => f.parcel),
+    ["00001", "00002"],
+  );
+  assert.deepEqual(
+    deliveries.filter((d) => d.pin === SHARED_PREFIX_B),
+    [
+      { pin: SHARED_PREFIX_B, parcel: "00001", archiveRef: SHARED_PREFIX_B },
+      { pin: SHARED_PREFIX_B, parcel: "00002", archiveRef: SHARED_PREFIX_B },
+    ],
+  );
+  // Next advance on completed pin B does zero fetches and zero duplicate deliveries.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "assessor",
+  });
+  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
+  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 2);
+});
+
+test("date-mode repin isolates cursors, recent windows, cached lists, receipts, and retries while preserving same-pin retries", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shared-repin-date-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        sacramento: {
+          enabled: true,
+          owner: "studio",
+          state: "CA",
+          hosts: ["services1.arcgis.example.org"],
+          dataGroups: ["Property Improvement"],
+          retryMs: 60000,
+          sources: {
+            permits: {
+              recent: { runAt: "02:00", timeZone: "UTC", lookbackDays: 1 },
+              backfill: {
+                startFrom: "2026-12-01",
+                through: "2026-12-01",
+                pass: "1",
+              },
+              batchSize: 2,
+            },
+          },
+        },
+      },
+    }),
+  );
+  const c = { ...cfg.counties.sacramento, county: "sacramento" };
+  await mkdir(join(root, "progress", "owners"), { recursive: true });
+  await writeFile(
+    join(root, "progress", "owners", "sacramento.json"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  const makePlan = (configCommit: string): CountyPlan => ({
+    version: 1,
+    configCommit,
+    state: "CA",
+    county: "sacramento",
+    scriptCounty: "sacramento",
+    fips: "06067",
+    dataGroups: ["Property Improvement"],
+    sources: {
+      permits: { mode: "list", host: "services1.arcgis.example.org" },
+    },
+    datasets: { permits: { sources: ["permits"] } },
+    transforms: { permits: { dataset: "permits" } },
+    publications: { "Property Improvement": ["permits"] },
+  });
+
+  const cliCalls: { op: string; ref: string; detail: string }[] = [];
+  const deliveries: {
+    pin: string;
+    id: string;
+    archiveRef: string;
+    archivePath: string;
+  }[] = [];
+  let failFirstBFetch = true;
+  const cli: Cli = async (args, _timeout, env) => {
+    const flag = (k: string) => args[args.indexOf(k) + 1];
+    const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
+    const tag = ref === SHARED_PREFIX_A ? "A" : "B";
+    if (args[0] === "prepare" && args[1] === "list") {
+      const from = flag("--from");
+      cliCalls.push({ op: "list", ref, detail: from });
+      const rows =
+        from === "2026-12-01"
+          ? [
+              { request_identifier: `${tag}:${from}:1` },
+              { request_identifier: `${tag}:${from}:2` },
+            ]
+          : [{ request_identifier: `${tag}:${from}:recent` }];
+      await writeFile(
+        flag("--output-jsonl"),
+        rows.map((r) => JSON.stringify(r) + "\n").join(""),
+      );
+      return {
+        ok: true,
+        report: {
+          command: "prepare",
+          operation: "list",
+          count: rows.length,
+          portal_total: rows.length,
+          listed_count: rows.length,
+        },
+      };
+    }
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      const input = JSON.parse(await readFile(flag("--input"), "utf8")) as {
+        request_identifier: string;
+      };
+      cliCalls.push({ op: "fetch", ref, detail: input.request_identifier });
+      if (
+        ref === SHARED_PREFIX_B &&
+        input.request_identifier === "B:2026-12-01:1" &&
+        failFirstBFetch
+      ) {
+        failFirstBFetch = false;
+        return { ok: false, report: { error: "temporary upstream 503" } };
+      }
+      await writeFile(
+        flag("--output-zip"),
+        JSON.stringify({ ref, id: input.request_identifier }),
+      );
+      return { ok: true, report: { command: "prepare", operation: "fetch" } };
+    }
+    throw Error("Unexpected CLI call: " + args.join(" "));
+  };
+
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({ cli, version: "2.11.0-local" }),
+    gate: openGate,
+    sink: {
+      onRecordPrepared: async (record) => {
+        const payload = JSON.parse(
+          await readFile(record.archivePath, "utf8"),
+        ) as { ref: string; id: string };
+        deliveries.push({
+          pin: record.plan.configCommit,
+          id: (JSON.parse(record.row) as { request_identifier: string })
+            .request_identifier,
+          archiveRef: payload.ref,
+          archivePath: record.archivePath,
+        });
+      },
+    },
+  });
+  t.after(() => runtime.close());
+
+  const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
+  const workerCtx = fakeCtx("sacramento~permits");
+  const planA = makePlan(SHARED_PREFIX_A);
+  const planB = makePlan(SHARED_PREFIX_B);
+
+  // 1. Complete recent window (2026-12-15) and backfill (2026-12-01) under pin A.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "permits",
+  });
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "permits",
+  });
+  const aDeliveries = deliveries.filter((d) => d.pin === SHARED_PREFIX_A);
+  assert.deepEqual(
+    aDeliveries.map((d) => d.id),
+    ["A:2026-12-15:recent", "A:2026-12-01:1", "A:2026-12-01:2"],
+  );
+  const aCallsAfterComplete = cliCalls.length;
+  // Re-running completed pin A performs zero CLI calls.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "permits",
+  });
+  assert.equal(cliCalls.length, aCallsAfterComplete);
+
+  // 2. Repin to pin B (sharing 12-char prefix): must NOT skip recent or backfill,
+  // and must re-run `prepare list` fresh under B (never reusing A's rows.jsonl or .completed receipts).
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "permits",
+  }); // recent 2026-12-15
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "permits",
+  }); // backfill 2026-12-01: rec 1 fails, rec 2 succeeds
+
+  assert.deepEqual(
+    deliveries.filter((d) => d.pin === SHARED_PREFIX_B).map((d) => d.id),
+    ["B:2026-12-15:recent", "B:2026-12-01:2"],
+  );
+  // Before retry backoff elapses, pin B waits without calling CLI.
+  const callsBeforeWait = cliCalls.length;
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "permits",
+  });
+  assert.equal(cliCalls.length, callsBeforeWait);
+  assert.equal(
+    ((await sourceWorker.status(workerCtx)) as { error?: string }).error,
+    "Waiting to retry failed preparation",
+  );
+
+  // After retry backoff, same-pin retry reuses B's cached list (no new list call),
+  // retries ONLY failed record 1, and does NOT re-deliver record 2.
+  const bListCallsBeforeRetry = cliCalls.filter(
+    (x) => x.op === "list" && x.ref === SHARED_PREFIX_B,
+  ).length;
+  workerCtx.tick(61000);
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "permits",
+  });
+  assert.equal(
+    cliCalls.filter((x) => x.op === "list" && x.ref === SHARED_PREFIX_B).length,
+    bListCallsBeforeRetry,
+  );
+  assert.deepEqual(
+    deliveries.filter((d) => d.pin === SHARED_PREFIX_B).map((d) => d.id),
+    ["B:2026-12-15:recent", "B:2026-12-01:2", "B:2026-12-01:1"],
+  );
+  for (const d of deliveries) assert.equal(d.archiveRef, d.pin);
+
+  // Re-running completed pin B performs zero CLI calls.
+  const callsAfterBDone = cliCalls.length;
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "permits",
+  });
+  assert.equal(cliCalls.length, callsAfterBDone);
+
+  // Switching back to pin A preserves A's completed state and evidence without re-fetching.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "permits",
+  });
+  assert.equal(cliCalls.length, callsAfterBDone);
+  assert.equal(
+    ((await sourceWorker.status(workerCtx)) as { configCommit?: string })
+      .configCommit,
+    SHARED_PREFIX_A,
+  );
+  for (const d of aDeliveries) {
+    assert.equal(existsSync(d.archivePath), true);
+    assert.equal(
+      (JSON.parse(await readFile(d.archivePath, "utf8")) as { ref: string })
+        .ref,
+      SHARED_PREFIX_A,
+    );
+  }
+});
+
+test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retries failed pins, and preserves earlier evidence", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shared-repin-bulk-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        franklin: {
+          enabled: true,
+          owner: "studio",
+          state: "OH",
+          hosts: ["auditor.franklin.example.org"],
+          dataGroups: ["County"],
+          retryMs: 60000,
+        },
+      },
+    }),
+  );
+  const c = { ...cfg.counties.franklin, county: "franklin" };
+  await mkdir(join(root, "progress", "owners"), { recursive: true });
+  await writeFile(
+    join(root, "progress", "owners", "franklin.json"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  const makePlan = (configCommit: string): CountyPlan => ({
+    version: 1,
+    configCommit,
+    state: "OH",
+    county: "franklin",
+    scriptCounty: "franklin",
+    fips: "39049",
+    dataGroups: ["County"],
+    sources: {
+      county_roll: { mode: "bulk", host: "auditor.franklin.example.org" },
+    },
+    datasets: {
+      parcels: { sources: ["county_roll"], assemble: "split_parcels" },
+    },
+    transforms: { county: { dataset: "parcels" } },
+    publications: { County: ["county"] },
+  });
+
+  let failFirstB = true;
+  const fetches: string[] = [];
+  const deliveries: {
+    pin: string;
+    runId: string;
+    archiveRef: string;
+    archivePath: string;
+  }[] = [];
+  const cli: Cli = async (args, _timeout, env) => {
+    const flag = (k: string) => args[args.indexOf(k) + 1];
+    const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
+    fetches.push(ref);
+    if (ref === SHARED_PREFIX_B && failFirstB) {
+      failFirstB = false;
+      return { ok: false, report: { error: "bulk download interrupted" } };
+    }
+    await writeFile(flag("--output-zip"), JSON.stringify({ ref }));
+    return { ok: true, report: { command: "prepare", operation: "fetch" } };
+  };
+
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({ cli, version: "2.11.0-local" }),
+    gate: openGate,
+    sink: {
+      onRecordPrepared: async (record) => {
+        const payload = JSON.parse(
+          await readFile(record.archivePath, "utf8"),
+        ) as { ref: string };
+        deliveries.push({
+          pin: record.plan.configCommit,
+          runId: record.runId,
+          archiveRef: payload.ref,
+          archivePath: record.archivePath,
+        });
+      },
+    },
+  });
+  t.after(() => runtime.close());
+
+  const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
+  const workerCtx = fakeCtx("franklin~county_roll");
+  const planA = makePlan(SHARED_PREFIX_A);
+  const planB = makePlan(SHARED_PREFIX_B);
+
+  // Complete bulk acquisition under pin A.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "county_roll",
+  });
+  // Re-running same pin A does zero extra fetches.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planA,
+    sourceId: "county_roll",
+  });
+  assert.deepEqual(fetches, [SHARED_PREFIX_A]);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
+  assert.equal(deliveries[0].archiveRef, SHARED_PREFIX_A);
+  assert.equal(deliveries[0].runId, "bulk-" + SHARED_PREFIX_A);
+
+  // Repin to pin B (same first 12 hex chars): attempt 1 fails, waits for backoff, then succeeds.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "county_roll",
+  });
+  assert.equal(deliveries.length, 1);
+  // Before retry backoff elapses, no retry attempt happens.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "county_roll",
+  });
+  assert.deepEqual(fetches, [SHARED_PREFIX_A, SHARED_PREFIX_B]);
+
+  workerCtx.tick(61000);
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "county_roll",
+  });
+  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries[1].pin, SHARED_PREFIX_B);
+  assert.equal(deliveries[1].archiveRef, SHARED_PREFIX_B);
+  assert.equal(deliveries[1].runId, "bulk-" + SHARED_PREFIX_B);
+  assert.notEqual(deliveries[0].runId, deliveries[1].runId);
+  assert.notEqual(deliveries[0].archivePath, deliveries[1].archivePath);
+
+  // Re-running completed pin B does zero extra fetches.
+  await sourceWorker.advance(workerCtx, {
+    c,
+    plan: planB,
+    sourceId: "county_roll",
+  });
+  assert.deepEqual(fetches, [
+    SHARED_PREFIX_A,
+    SHARED_PREFIX_B,
+    SHARED_PREFIX_B,
+  ]);
+
+  // Earlier pin A archive remains intact on disk.
+  assert.equal(existsSync(deliveries[0].archivePath), true);
+  assert.deepEqual(
+    JSON.parse(await readFile(deliveries[0].archivePath, "utf8")),
+    { ref: SHARED_PREFIX_A },
+  );
 });
 
 const restateBinary = process.env.RESTATE_SERVER;
