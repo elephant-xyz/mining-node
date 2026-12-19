@@ -1932,6 +1932,19 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   await advance(planB);
   assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
   assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 2);
+
+  // 6. Malformed/traversal configCommit fails closed before creating any directory or touching rev state.
+  await advance(makePlan("../escape"));
+  assert.match(
+    ((await sourceWorker.status(workerCtx)) as { error?: string }).error ?? "",
+    /Invalid pinned config commit/,
+  );
+  assert.equal(
+    existsSync(join(root, "prepare-sources", "pinal", "escape")),
+    false,
+  );
+  await advance(planB);
+  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
 });
 
 test("date-mode repin isolates cursors, recent windows, cached lists, receipts, and retries while preserving same-pin retries", async (t) => {
