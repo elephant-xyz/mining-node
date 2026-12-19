@@ -54,9 +54,6 @@ type StagedRecord = {
   row: string;
   archivePath: string;
 };
-type PendingHandoff = {
-  records: StagedRecord[];
-};
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
   pass?: string;
@@ -189,24 +186,19 @@ export function sourceWorker(deps: {
                 const completed = join(sourceRoot, ".completed");
                 await mkdir(completed, { recursive: true });
                 const receiptPath = join(completed, basename(dir) + ".json");
-                const savedPending = await readJson<PendingHandoff | null>(
-                  pendingFile,
-                  null,
-                );
-                const pending = savedPending?.records ?? [];
+                const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 const limit = resolved.batchSize ?? 10;
                 const hasOtherRun = pending.some((p) => p.runId !== runId);
                 if (hasOtherRun || pending.length >= limit) {
-                  const drainedAll =
-                    !hasOtherRun &&
-                    pending.length === limit &&
-                    (await readJson<object | null>(receiptPath, null)) !== null;
+                  const receipt = hasOtherRun
+                    ? null
+                    : await readJson<object | null>(receiptPath, null);
                   return {
                     fetched: 0,
-                    more: !drainedAll,
+                    more: hasOtherRun || receipt === null,
                     retryOnly: false,
                     stopped: undefined,
-                    delivered: pending.slice(0, limit),
+                    delivered: pending,
                   };
                 }
                 const list = loadRows ? await loadRows() : undefined;
@@ -244,19 +236,17 @@ export function sourceWorker(deps: {
                       !pending.some((p) => stagedKey(p) === stagedKey(entry))
                     ) {
                       pending.push(entry);
-                      await writeJson(pendingFile, { records: pending });
+                      await writeJson(pendingFile, pending);
                     }
                   },
                   log: console.warn,
                 });
-                const delivered = pending.slice(0, limit);
-                const hasMorePending = pending.length > delivered.length;
                 return {
                   fetched,
-                  more: hasMorePending ? true : more,
-                  retryOnly: hasMorePending ? false : retryOnly,
+                  more,
+                  retryOnly,
                   stopped,
-                  delivered,
+                  delivered: pending,
                 };
               } finally {
                 await release();
@@ -268,17 +258,13 @@ export function sourceWorker(deps: {
             ) => {
               const release = await lock(sourceRoot);
               try {
-                const savedPending = await readJson<PendingHandoff | null>(
-                  pendingFile,
-                  null,
-                );
-                if (!savedPending?.records.length) return;
+                const pending = await readJson<StagedRecord[]>(pendingFile, []);
+                if (!pending.length) return;
                 const acked = new Set(delivered.map(stagedKey));
-                const remaining = savedPending.records.filter(
+                const remaining = pending.filter(
                   (d) => !acked.has(stagedKey(d)),
                 );
-                if (remaining.length)
-                  await writeJson(pendingFile, { records: remaining });
+                if (remaining.length) await writeJson(pendingFile, remaining);
                 else await rm(pendingFile, { force: true });
               } finally {
                 await release();
@@ -333,7 +319,7 @@ export function sourceWorker(deps: {
               await step("ack-handoff", () => ackPendingHandoff(delivered));
             };
 
-            const handoffRunComplete = async (sourceComplete: boolean) => {
+            const handoffRunComplete = async () => {
               for (const meta of affectedDatasets) {
                 if (!meta.assemble) continue;
                 const dsKey = datasetTrackerKey(
@@ -343,7 +329,7 @@ export function sourceWorker(deps: {
                 );
                 await ctx
                   .objectClient(datasetTracker, dsKey)
-                  .markSourceComplete({ meta, sourceId, sourceComplete });
+                  .markSourceComplete({ meta, sourceId });
               }
             };
 
@@ -354,11 +340,7 @@ export function sourceWorker(deps: {
               runId: string,
               run: Awaited<ReturnType<typeof runBatch>>,
             ) => {
-              s.prepared =
-                (s.prepared ?? 0) +
-                (resolved.list
-                  ? run.fetched
-                  : Math.max(run.fetched, run.delivered.length));
+              s.prepared = (s.prepared ?? 0) + run.fetched;
               const end = await ctx.date.now();
               if (run.stopped) {
                 s.blockedUntil =
@@ -409,7 +391,7 @@ export function sourceWorker(deps: {
                 run,
               );
               if (!stopped) {
-                if (!run.more) await handoffRunComplete(true);
+                if (!run.more) await handoffRunComplete();
                 s.retries = retries;
                 if (!run.more) onDone();
                 else if (!run.retryOnly) result.again = true;
@@ -512,12 +494,11 @@ export function sourceWorker(deps: {
               run,
             );
             if (!stopped) {
+              const advanceDate = !retry && (!run.more || run.retryOnly);
               const nextCursor =
-                !retry && (!run.more || run.retryOnly) && !recent
-                  ? day(date, -1)
-                  : s.cursor;
+                advanceDate && !recent ? day(date, -1) : s.cursor;
               const nextRecent =
-                !retry && (!run.more || run.retryOnly) && recent
+                advanceDate && recent
                   ? date > recent.from
                     ? { ...recent, to: day(date, -1) }
                     : undefined
@@ -527,11 +508,12 @@ export function sourceWorker(deps: {
                 nextCursor &&
                 nextCursor >= resolved.backfill.through;
               const open = !!(resolved.recent && nextRecent) || !!nextHistory;
-              if (!run.more) await handoffRunComplete(!open && !retries.length);
+              if (!run.more && !open && !retries.length)
+                await handoffRunComplete();
               s.retried = !!retry;
-              if (!retry && (!run.more || run.retryOnly)) {
+              if (advanceDate) {
                 if (!recent) s.cursor = nextCursor;
-                else if (date > recent.from) recent.to = day(date, -1);
+                else if (nextRecent) s.recent = nextRecent;
                 else {
                   s.lastRecent = recent.through;
                   delete s.recent;

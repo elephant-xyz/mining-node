@@ -44,6 +44,7 @@ type HarnessHooks = {
 const COMMIT_A = "a".repeat(40);
 const COMMIT_B = "b".repeat(40);
 const COMMIT_C = "c".repeat(40);
+const pacing = { minGapMs: 100, concurrency: 1 };
 const openGate = () => ({
   acquire: async () => "permit",
   release: async () => {},
@@ -57,7 +58,7 @@ function createRuntimeHarness(definitions: ServiceDef[], hooks?: HarnessHooks) {
   const stores = new Map<string, Map<string, unknown>>();
   const sent: { to: string; key: string; method: string; input: unknown }[] =
     [];
-  let now = Date.parse("2026-12-19T10:00:00Z");
+  const now = Date.parse("2026-12-19T10:00:00Z");
 
   const makeCtx = (service: string, key: string) => {
     const id = service + "::" + key;
@@ -91,14 +92,6 @@ function createRuntimeHarness(definitions: ServiceDef[], hooks?: HarnessHooks) {
       set: (k: string, v: unknown) => {
         guard("set");
         state.set(k, structuredClone(v));
-      },
-      clear: (k: string) => {
-        guard("clear");
-        state.delete(k);
-      },
-      stateKeys: async () => {
-        guard("stateKeys");
-        return [...state.keys()];
       },
       date: {
         now: async () => {
@@ -135,7 +128,22 @@ function createRuntimeHarness(definitions: ServiceDef[], hooks?: HarnessHooks) {
     return (await fn(makeCtx(service, key), structuredClone(input))) as T;
   }
 
-  return { invoke, sent, tick: (ms: number) => (now += ms), now: () => now };
+  return { invoke, sent };
+}
+
+function pinalConfig(list: string, batchSize?: number) {
+  return {
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: {
+        list,
+        ...(batchSize !== undefined ? { batchSize } : {}),
+        pacing,
+      },
+    },
+  };
 }
 
 function pinalPlan(configCommit = COMMIT_A): CountyPlan {
@@ -164,6 +172,26 @@ function pinalPlan(configCommit = COMMIT_A): CountyPlan {
   };
 }
 
+function sacramentoConfig() {
+  return {
+    state: "CA",
+    hosts: ["services1.arcgis.example.org", "services5.arcgis.example.org"],
+    dataGroups: ["Property Improvement"],
+    sources: {
+      permits_services1: {
+        hosts: ["services1.arcgis.example.org"],
+        backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
+        pacing,
+      },
+      permits_services5: {
+        hosts: ["services5.arcgis.example.org"],
+        backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
+        pacing,
+      },
+    },
+  };
+}
+
 function sacramentoPlan(configCommit = COMMIT_A): CountyPlan {
   return {
     version: 1,
@@ -186,6 +214,38 @@ function sacramentoPlan(configCommit = COMMIT_A): CountyPlan {
       permits_s5: { dataset: "permits_s5" },
     },
     publications: { "Property Improvement": ["permits_s1", "permits_s5"] },
+  };
+}
+
+function hillsboroughConfig(
+  assessorList: string,
+  permitsList: string,
+  includeSales = true,
+  batchSize?: number,
+) {
+  return {
+    state: "FL",
+    hosts: [
+      "assessor.hillsborough.example.org",
+      "permits.hillsborough.example.org",
+    ],
+    dataGroups: includeSales
+      ? ["County", "Tax", "Sales History"]
+      : ["County", "Tax"],
+    sources: {
+      assessor: {
+        hosts: ["assessor.hillsborough.example.org"],
+        list: assessorList,
+        ...(batchSize !== undefined ? { batchSize } : {}),
+        pacing,
+      },
+      permits: {
+        hosts: ["permits.hillsborough.example.org"],
+        list: permitsList,
+        ...(batchSize !== undefined ? { batchSize } : {}),
+        pacing,
+      },
+    },
   };
 }
 
@@ -301,7 +361,7 @@ async function setupFixture(
       plan,
       sourceId,
     });
-  return { root, cfg, c, h, advance };
+  return { root, h, advance };
 }
 
 test("one-source pass-through record becomes immediately ready before county completes and tracks three independent consumers through cleanup eligibility", async (t) => {
@@ -315,18 +375,7 @@ test("one-source pass-through record becomes immediately ready before county com
     t,
     "durable-handoff-",
     "pinal",
-    {
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["County", "Tax", "Sales History"],
-      sources: {
-        assessor: {
-          list: listPath,
-          batchSize: 1,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    pinalConfig(listPath, 1),
     makeCopyFetchCli(() => fetches++),
   );
 
@@ -384,31 +433,24 @@ test("one-source pass-through record becomes immediately ready before county com
   assert.equal(archive.cleanupEligible, false);
   assert.equal(archive.retainedBy.length, 3);
 
-  await h.invoke("DatasetTracker", dsKey, "startTransform", {
-    archiveId,
-    transformId: "county",
-  });
-  await h.invoke("DatasetTracker", dsKey, "completeTransform", {
-    archiveId,
-    transformId: "county",
-  });
-  await h.invoke("DatasetTracker", dsKey, "startTransform", {
-    archiveId,
-    transformId: "tax",
-  });
-  await h.invoke("DatasetTracker", dsKey, "failTransform", {
-    archiveId,
-    transformId: "tax",
-    error: "transient schema mismatch",
-  });
-  await h.invoke("DatasetTracker", dsKey, "startTransform", {
-    archiveId,
-    transformId: "sales_history",
-  });
-  await h.invoke("DatasetTracker", dsKey, "completeTransform", {
-    archiveId,
-    transformId: "sales_history",
-  });
+  const setTx = (
+    transformId: string,
+    status: "ready" | "running" | "failed" | "completed",
+    error?: string,
+  ) =>
+    h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
+      archiveId,
+      transformId,
+      status,
+      ...(error !== undefined ? { error } : {}),
+    });
+
+  await setTx("county", "running");
+  await setTx("county", "completed");
+  await setTx("tax", "running");
+  await setTx("tax", "failed", "transient schema mismatch");
+  await setTx("sales_history", "running");
+  await setTx("sales_history", "completed");
 
   const mid = await h.invoke<InputArchiveStatus>(
     "InputArchive",
@@ -434,18 +476,9 @@ test("one-source pass-through record becomes immediately ready before county com
     failedTax.items.map((i) => i.archiveId),
     [archiveId],
   );
-  await h.invoke("DatasetTracker", dsKey, "retryTransform", {
-    archiveId,
-    transformId: "tax",
-  });
-  await h.invoke("DatasetTracker", dsKey, "startTransform", {
-    archiveId,
-    transformId: "tax",
-  });
-  await h.invoke("DatasetTracker", dsKey, "completeTransform", {
-    archiveId,
-    transformId: "tax",
-  });
+  await setTx("tax", "ready");
+  await setTx("tax", "running");
+  await setTx("tax", "completed");
 
   const done = await h.invoke<InputArchiveStatus>(
     "InputArchive",
@@ -478,18 +511,7 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     t,
     "durable-crash-",
     "pinal",
-    {
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["County", "Tax", "Sales History"],
-      sources: {
-        assessor: {
-          list: listPath,
-          batchSize: 1,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    pinalConfig(listPath, 1),
     makeCopyFetchCli(() => fetches++),
     {
       afterRun: (service, _key, name) => {
@@ -569,13 +591,15 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   );
   const archiveId = items[0].archiveId;
 
-  await h.invoke("DatasetTracker", dsKey, "completeTransform", {
+  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
     archiveId,
     transformId: "county",
+    status: "completed",
   });
-  await h.invoke("DatasetTracker", dsKey, "failTransform", {
+  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
     archiveId,
     transformId: "tax",
+    status: "failed",
     error: "bad pdf",
   });
 
@@ -687,23 +711,7 @@ test("standalone permit feeds with identical local record ID and run stay distin
     t,
     "durable-permits-",
     "sacramento",
-    {
-      state: "CA",
-      hosts: ["services1.arcgis.example.org", "services5.arcgis.example.org"],
-      dataGroups: ["Property Improvement"],
-      sources: {
-        permits_services1: {
-          hosts: ["services1.arcgis.example.org"],
-          backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-        permits_services5: {
-          hosts: ["services5.arcgis.example.org"],
-          backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    sacramentoConfig(),
     cli,
   );
 
@@ -749,9 +757,10 @@ test("standalone permit feeds with identical local record ID and run stay distin
   assert.equal(c5.publicationGroup, "Property Improvement");
   assert.notEqual(c1.consumerId, c5.consumerId);
 
-  await h.invoke("DatasetTracker", ds1Key, "completeTransform", {
+  await h.invoke("DatasetTracker", ds1Key, "setTransformStatus", {
     archiveId: a1.archiveId,
     transformId: "permits_s1",
+    status: "completed",
   });
   assert.equal(
     (await h.invoke<InputArchiveStatus>("InputArchive", a1.archiveId, "status"))
@@ -782,28 +791,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
       t,
       "durable-assemble-",
       "hillsborough",
-      {
-        state: "FL",
-        hosts: [
-          "assessor.hillsborough.example.org",
-          "permits.hillsborough.example.org",
-        ],
-        dataGroups: ["County", "Tax", "Sales History"],
-        sources: {
-          assessor: {
-            hosts: ["assessor.hillsborough.example.org"],
-            list: assessorCsv,
-            batchSize: 1,
-            pacing: { minGapMs: 100, concurrency: 1 },
-          },
-          permits: {
-            hosts: ["permits.hillsborough.example.org"],
-            list: permitsCsv,
-            batchSize: 1,
-            pacing: { minGapMs: 100, concurrency: 1 },
-          },
-        },
-      },
+      hillsboroughConfig(assessorCsv, permitsCsv, true, 1),
       makeCopyFetchCli(),
     );
 
@@ -834,9 +822,10 @@ test("assembled datasets track multi-source prerequisites in either order, share
         "listTransformWork",
         { transformId: "county" },
       );
-      await h.invoke("DatasetTracker", passKey, "completeTransform", {
+      await h.invoke("DatasetTracker", passKey, "setTransformStatus", {
         archiveId: passWork.items[0].archiveId,
         transformId: "county",
+        status: "completed",
       });
       const sharedRec1 = await h.invoke<InputArchiveStatus>(
         "InputArchive",
@@ -947,11 +936,12 @@ test("assembled datasets track multi-source prerequisites in either order, share
         recordKey: "00123-45",
         archive: { kind: "local" as const, location: join(root, "asm-1.zip") },
       };
-      const reg1 = await h.invoke<{
-        archiveId: string;
-        created: boolean;
-        recordKey: string;
-      }>("DatasetTracker", asmKey, "registerAssembledRecord", regInput);
+      const reg1 = await h.invoke<{ archiveId: string; created: boolean }>(
+        "DatasetTracker",
+        asmKey,
+        "registerAssembledRecord",
+        regInput,
+      );
       const regDup = await h.invoke<{ archiveId: string; created: boolean }>(
         "DatasetTracker",
         asmKey,
@@ -960,7 +950,6 @@ test("assembled datasets track multi-source prerequisites in either order, share
       );
       assert.equal(reg1.created, true);
       assert.equal(regDup.created, false);
-      assert.equal(reg1.recordKey, "00123-45");
       assert.equal(
         reg1.archiveId,
         assembledArchiveKey({
@@ -1012,9 +1001,10 @@ test("assembled datasets track multi-source prerequisites in either order, share
       );
       assert.equal(lateInputs.total, 3);
       const lateArchiveId = lateInputs.items[2].archiveId;
-      await h.invoke("DatasetTracker", passKey, "completeTransform", {
+      await h.invoke("DatasetTracker", passKey, "setTransformStatus", {
         archiveId: lateArchiveId,
         transformId: "county",
+        status: "completed",
       });
 
       // Acknowledge snaps strictly to the 2 inputs present at startAssembly.
@@ -1024,7 +1014,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
           offset: 0,
           limit: 1,
         }),
-        { acknowledged: 1, nextOffset: 1, done: false },
+        { acknowledged: 1, nextOffset: 1 },
       );
       assert.equal(
         (
@@ -1042,9 +1032,8 @@ test("assembled datasets track multi-source prerequisites in either order, share
           offset: 1,
           limit: 10,
         }),
-        { acknowledged: 1, nextOffset: null, done: true },
+        { acknowledged: 1, nextOffset: null },
       );
-      // Late record 3 stays retained by assemble:parcel_enriched!
       const lateStatus = await h.invoke<InputArchiveStatus>(
         "InputArchive",
         lateArchiveId,
@@ -1085,7 +1074,7 @@ test("single-source bulk dataset with explicit assembler waits for bulk input in
       state: "OH",
       hosts: ["ftp.franklin.example.org"],
       dataGroups: ["County"],
-      sources: { bulk_roll: { pacing: { minGapMs: 100, concurrency: 1 } } },
+      sources: { bulk_roll: { pacing } },
     },
     makeCopyFetchCli(),
   );
@@ -1142,14 +1131,7 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
     t,
     "durable-rev-",
     "pinal",
-    {
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["County", "Tax", "Sales History"],
-      sources: {
-        assessor: { list: listPath, pacing: { minGapMs: 100, concurrency: 1 } },
-      },
-    },
+    pinalConfig(listPath),
     makeCopyFetchCli(),
   );
 
@@ -1177,9 +1159,10 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
   assert.notEqual(arcA, arcB);
 
   for (const transformId of ["county", "tax", "sales_history"]) {
-    await h.invoke("DatasetTracker", dsAKey, "completeTransform", {
+    await h.invoke("DatasetTracker", dsAKey, "setTransformStatus", {
       archiveId: arcA,
       transformId,
+      status: "completed",
     });
   }
   const statusA = await h.invoke<InputArchiveStatus>(
@@ -1199,15 +1182,15 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
 
   await assert.rejects(
     () =>
-      h.invoke("DatasetTracker", dsAKey, "failTransform", {
+      h.invoke("DatasetTracker", dsAKey, "setTransformStatus", {
         archiveId: arcA,
         transformId: "county",
+        status: "failed",
         error: "late failure",
       }),
     /Completed consumer.*cannot transition/,
   );
 
-  // Conflicting transform set on the same dataset + commit fails closed.
   const dsA = await h.invoke<DatasetTrackerStatus>(
     "DatasetTracker",
     dsAKey,
@@ -1379,62 +1362,16 @@ process.exit(2);
         nodeId: "testnode",
         storage: { provider: "filesystem", root },
         counties: {
-          pinal: {
-            enabled: true,
-            owner: "testnode",
-            state: "AZ",
-            hosts: ["assessor.pinal.example.org"],
-            dataGroups: ["County", "Tax", "Sales History"],
-            sources: {
-              assessor: {
-                list: pinalCsv,
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-            },
-          },
+          pinal: { enabled: true, owner: "testnode", ...pinalConfig(pinalCsv) },
           sacramento: {
             enabled: true,
             owner: "testnode",
-            state: "CA",
-            hosts: [
-              "services1.arcgis.example.org",
-              "services5.arcgis.example.org",
-            ],
-            dataGroups: ["Property Improvement"],
-            sources: {
-              permits_services1: {
-                hosts: ["services1.arcgis.example.org"],
-                backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-              permits_services5: {
-                hosts: ["services5.arcgis.example.org"],
-                backfill: { startFrom: "2026-12-01", through: "2026-12-01" },
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-            },
+            ...sacramentoConfig(),
           },
           hillsborough: {
             enabled: true,
             owner: "testnode",
-            state: "FL",
-            hosts: [
-              "assessor.hillsborough.example.org",
-              "permits.hillsborough.example.org",
-            ],
-            dataGroups: ["County", "Tax"],
-            sources: {
-              assessor: {
-                hosts: ["assessor.hillsborough.example.org"],
-                list: hillsAssessorCsv,
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-              permits: {
-                hosts: ["permits.hillsborough.example.org"],
-                list: hillsPermitsCsv,
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-            },
+            ...hillsboroughConfig(hillsAssessorCsv, hillsPermitsCsv, false),
           },
         },
       }),
@@ -1510,18 +1447,21 @@ process.exit(2);
         { transformId: "county", statuses: ["ready"] },
       )
     ).items[0].archiveId;
-    await drive(pinalDsKey, "completeTransform", {
+    await drive(pinalDsKey, "setTransformStatus", {
       archiveId: pinalArcId,
       transformId: "county",
+      status: "completed",
     });
-    await drive(pinalDsKey, "failTransform", {
+    await drive(pinalDsKey, "setTransformStatus", {
       archiveId: pinalArcId,
       transformId: "tax",
+      status: "failed",
       error: "transient parse error",
     });
-    await drive(pinalDsKey, "completeTransform", {
+    await drive(pinalDsKey, "setTransformStatus", {
       archiveId: pinalArcId,
       transformId: "sales_history",
+      status: "completed",
     });
     const eligMid = await getArchive(pinalArcId);
     assert.equal(eligMid.cleanupEligible, false);
@@ -1529,13 +1469,15 @@ process.exit(2);
       transformConsumerId("parcel_detail", "tax"),
     ]);
 
-    await drive(pinalDsKey, "retryTransform", {
+    await drive(pinalDsKey, "setTransformStatus", {
       archiveId: pinalArcId,
       transformId: "tax",
+      status: "ready",
     });
-    await drive(pinalDsKey, "completeTransform", {
+    await drive(pinalDsKey, "setTransformStatus", {
       archiveId: pinalArcId,
       transformId: "tax",
+      status: "completed",
     });
     assert.equal((await getArchive(pinalArcId)).cleanupEligible, true);
 
@@ -1569,9 +1511,10 @@ process.exit(2);
         { sourceId: "assessor" },
       )
     ).archiveIds[0];
-    await drive(hillsPassKey, "completeTransform", {
+    await drive(hillsPassKey, "setTransformStatus", {
       archiveId: sharedAssessorArcId,
       transformId: "county",
+      status: "completed",
     });
     const beforeAsm = await getArchive(sharedAssessorArcId);
     assert.equal(beforeAsm.cleanupEligible, false);
