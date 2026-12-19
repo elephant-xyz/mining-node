@@ -19,7 +19,10 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { createArtifactStore } from "../src/artifact-store.ts";
+import {
+  createArtifactStore,
+  type ArtifactStore,
+} from "../src/artifact-store.ts";
 import {
   readConfig,
   type Config,
@@ -1243,10 +1246,13 @@ async function createSourceWorkerCase(
   parcelId: string,
   storage: Config["storage"],
   setup?: (ctx: {
-    workRoot: string;
-    store: ReturnType<typeof createArtifactStore>;
+    caseRoot: string;
+    store: ArtifactStore;
+    readPending: () => Promise<
+      { runId: string; recordIndex: number; archivePath: string }[]
+    >;
   }) => {
-    artifacts?: ReturnType<typeof createArtifactStore>;
+    artifacts?: ArtifactStore;
     hooks?: HarnessHooks;
   },
 ) {
@@ -1276,7 +1282,21 @@ async function createSourceWorkerCase(
     county: "pinal",
   };
   const store = createArtifactStore(cfg.storage);
-  const extra = setup?.({ workRoot, store });
+  const pendingPath = join(
+    workRoot,
+    "prepare-sources",
+    "pinal",
+    "assessor",
+    COMMIT_A,
+    "pending-handoff.json",
+  );
+  const readPending = async () =>
+    JSON.parse(await readFile(pendingPath, "utf8")) as {
+      runId: string;
+      recordIndex: number;
+      archivePath: string;
+    }[];
+  const extra = setup?.({ caseRoot, store, readPending });
   let fetches = 0;
   const payload = `ZIP:${storage.provider}:{"parcel_id":"${parcelId}"}`;
   const worker = sourceWorker({
@@ -1339,24 +1359,15 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   const fsCase = (
     name: string,
     parcelId: string,
-    setup: (ctx: {
-      workRoot: string;
-      storageRoot: string;
-      store: ReturnType<typeof createArtifactStore>;
-    }) => {
-      artifacts?: ReturnType<typeof createArtifactStore>;
-      hooks?: HarnessHooks;
-    },
-  ) => {
-    const storageRoot = join(root, name, "durable");
-    return createSourceWorkerCase(
+    setup: Parameters<typeof createSourceWorkerCase>[4],
+  ) =>
+    createSourceWorkerCase(
       root,
       name,
       parcelId,
-      { provider: "filesystem", root: storageRoot },
-      ({ workRoot, store }) => setup({ workRoot, storageRoot, store }),
+      { provider: "filesystem", root: join(root, name, "durable") },
+      setup,
     );
-  };
 
   // 1. Durable write succeeds, response is lost, and staged file disappears -> retry recovers cleanly.
   let putCalls = 0;
@@ -1422,12 +1433,12 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   const corrupt = await fsCase(
     "corrupt-durable",
     "00001237",
-    ({ storageRoot, store }) => ({
+    ({ caseRoot, store }) => ({
       artifacts: {
         ...store,
         putSourceArchive: async (...args) => {
           const res = await store.putSourceArchive(...args);
-          corruptPath = join(storageRoot, res.archive.location);
+          corruptPath = join(caseRoot, "durable", res.archive.location);
           await writeFile(corruptPath, "CORRUPTED-OVERSIZE-PAYLOAD-".repeat(4));
           await rm(args[1]);
           throw Error("response lost after durable put");
@@ -1454,23 +1465,11 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   const unrecorded = await fsCase(
     "unrecorded-expected",
     "00001238",
-    ({ workRoot, storageRoot }) => ({
+    ({ caseRoot, readPending }) => ({
       hooks: {
         afterRun: async (_svc, _key, stepName) => {
           if (stepName !== "prepare") return;
-          const pendingPath = join(
-            workRoot,
-            "prepare-sources",
-            "pinal",
-            "assessor",
-            COMMIT_A,
-            "pending-handoff.json",
-          );
-          const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
-            runId: string;
-            recordIndex: number;
-            archivePath: string;
-          }[];
+          const pending = await readPending();
           const key = sourceArtifactKey({
             fips: "04021",
             configCommit: COMMIT_A,
@@ -1478,7 +1477,7 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
             runId: pending[0].runId,
             recordIndex: pending[0].recordIndex,
           });
-          unrelatedPath = join(storageRoot, key);
+          unrelatedPath = join(caseRoot, "durable", key);
           await mkdir(join(unrelatedPath, ".."), { recursive: true });
           await writeFile(unrelatedPath, "UNRELATED-EXISTING-BYTES");
           await rm(pending[0].archivePath);
@@ -1544,21 +1543,11 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
       name,
       parcelId,
       { provider: "s3", bucket, region: "us-east-2" },
-      ({ workRoot }) => ({
+      ({ readPending }) => ({
         hooks: {
           beforeRun: async (_svc, _key, stepName) => {
             if (stepName !== "commit-artifact") return;
-            const pendingPath = join(
-              workRoot,
-              "prepare-sources",
-              "pinal",
-              "assessor",
-              COMMIT_A,
-              "pending-handoff.json",
-            );
-            const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
-              archivePath: string;
-            }[];
+            const pending = await readPending();
             stagedToDrop = pending[0]?.archivePath ?? null;
           },
         },
@@ -1627,7 +1616,6 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
 
   // 5. Staged file tampering after expected integrity is captured fails closed before commit on both FS and S3.
   const tamperFile = join(root, "tamper.zip");
-  await writeFile(tamperFile, "original-bytes");
   const tamperParams = {
     fips: "04021",
     configCommit: COMMIT_A,
