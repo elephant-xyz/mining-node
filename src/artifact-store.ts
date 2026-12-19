@@ -202,8 +202,6 @@ function filesystemBackend(root: string): StorageBackend {
         stBefore = await fh.stat({ bigint: true });
         if (!stBefore.isFile())
           throw Error("Refusing to delete non-regular artifact: " + key);
-        if (stBefore.size !== BigInt(expected.bytes))
-          throw Error("Artifact integrity mismatch before delete for " + key);
         const actual = await hashStream(
           createReadStream(target, { fd: fh.fd, autoClose: false }),
           expected.bytes,
@@ -213,14 +211,6 @@ function filesystemBackend(root: string): StorageBackend {
           actual.sha256 !== expected.sha256
         )
           throw Error("Artifact integrity mismatch before delete for " + key);
-        const stAfter = await fh.stat({ bigint: true });
-        if (
-          stAfter.dev !== stBefore.dev ||
-          stAfter.ino !== stBefore.ino ||
-          stAfter.size !== stBefore.size ||
-          stAfter.mtimeNs !== stBefore.mtimeNs
-        )
-          throw Error("Artifact changed before delete for " + key);
       } finally {
         await fh.close();
       }
@@ -229,19 +219,12 @@ function filesystemBackend(root: string): StorageBackend {
       // containment and inode identity immediately before unlink to minimize
       // the residual kernel TOCTOU window.
       const checkedTarget = await containedPath(key);
-      let stNow: BigIntStats;
       try {
-        stNow = await lstat(checkedTarget, { bigint: true });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT")
-          return { alreadyMissing: true };
-        throw e;
-      }
-      if (stNow.isSymbolicLink() || !stNow.isFile())
-        throw Error("Refusing to delete non-regular artifact: " + key);
-      if (!sameFileIdentity(stBefore, stNow))
-        throw Error("Artifact changed before delete for " + key);
-      try {
+        const stNow = await lstat(checkedTarget, { bigint: true });
+        if (stNow.isSymbolicLink() || !stNow.isFile())
+          throw Error("Refusing to delete non-regular artifact: " + key);
+        if (!sameFileIdentity(stBefore, stNow))
+          throw Error("Artifact changed before delete for " + key);
         await unlink(checkedTarget);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT")
@@ -270,13 +253,6 @@ function isS3NotFound(e: unknown): boolean {
     err?.$metadata?.httpStatusCode === 404 ||
     err?.name === "NoSuchKey" ||
     err?.name === "NotFound"
-  );
-}
-
-function isS3PreconditionFailed(e: unknown): boolean {
-  const err = e as S3ServiceException;
-  return (
-    err?.$metadata?.httpStatusCode === 412 || err?.name === "PreconditionFailed"
   );
 }
 
@@ -364,11 +340,6 @@ function s3Backend(bucket: string, region: string): StorageBackend {
         );
       } catch (e) {
         if (isS3NotFound(e)) return { alreadyMissing: true };
-        if (isS3PreconditionFailed(e))
-          throw Error(
-            "Artifact changed before delete (412 PreconditionFailed) for " +
-              key,
-          );
         throw e;
       }
       return { alreadyMissing: false };
@@ -447,7 +418,7 @@ export function createArtifactStore(config: Config["storage"]) {
     async deleteInputArchive(
       ref: StorageArchiveRef,
       expectedKey: string,
-      options?: { beforeDelete?: () => Promise<void> },
+      beforeDelete?: () => Promise<void>,
     ): Promise<DeleteInputArchiveResult> {
       if (!isInputArtifactKey(expectedKey))
         throw Error(
@@ -462,7 +433,7 @@ export function createArtifactStore(config: Config["storage"]) {
           sha256: ref.sha256,
           bytes: ref.bytes,
         },
-        options?.beforeDelete,
+        beforeDelete,
       );
     },
 

@@ -101,11 +101,9 @@ export function inputCleanup(deps: {
                 const res = await deps.artifacts.deleteInputArchive(
                   claimed.archive,
                   req.expectedLocation,
-                  {
-                    beforeDelete: async () => {
-                      if (!(await deps.verifyOwner(req)))
-                        throw new CleanupAborted();
-                    },
+                  async () => {
+                    if (!(await deps.verifyOwner(req)))
+                      throw new CleanupAborted();
                   },
                 );
                 return { outcome: "ok", alreadyMissing: res.alreadyMissing };

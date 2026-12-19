@@ -1,6 +1,7 @@
 import { appendFile, lstat, mkdir, readdir, rm, rmdir } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { pathFor } from "./archive.ts";
 import {
   inspectArtifactFile,
   type ArtifactIntegrity,
@@ -100,104 +101,35 @@ const KNOWN_RUN_FILES = new Set([
 ]);
 const KNOWN_RUN_ENTRIES = new Set([...KNOWN_RUN_FILES, "records", "prepared"]);
 
-function assertSafeRunIdentity(runId: string, recordIndex: number) {
-  if (
-    !SAFE_RUN_ID_RE.test(runId) ||
-    !Number.isInteger(recordIndex) ||
-    recordIndex < 1
-  )
-    throw Error(`Unsafe staging identity for ${runId}#${String(recordIndex)}`);
-}
-
 async function safeStagingPath(
   workRoot: string,
   segments: readonly string[],
-  expect?: "dir" | "file",
 ): Promise<string> {
-  const resolvedRoot = resolve(workRoot);
-  const rootPrefix = resolvedRoot.endsWith(sep)
-    ? resolvedRoot
-    : resolvedRoot + sep;
-  let current = workRoot;
-  let checkExists = true;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (
-      !seg ||
-      seg === "." ||
-      seg === ".." ||
-      seg.includes("/") ||
-      seg.includes("\\") ||
-      seg.includes("\0")
-    )
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || /[/\\\0]/.test(seg))
       throw Error(`Unsafe staging path segment: ${seg}`);
-    current = join(current, seg);
-    if (!resolve(current).startsWith(rootPrefix))
-      throw Error(`Staging path escapes work root: ${segments.join("/")}`);
-    if (!checkExists) continue;
-    let st;
-    try {
-      st = await lstat(current);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-        checkExists = false;
-        continue;
-      }
-      throw e;
-    }
-    if (st.isSymbolicLink())
-      throw Error(
-        `Unsafe staging path crosses symlink: ${segments.slice(0, i + 1).join("/")}`,
-      );
-    const isLast = i === segments.length - 1;
-    if (!isLast) {
-      if (!st.isDirectory())
-        throw Error(
-          `Unsafe staging parent is not a directory: ${segments.slice(0, i + 1).join("/")}`,
-        );
-    } else if (expect === "dir" && !st.isDirectory()) {
-      throw Error(
-        `Unsafe staging directory is not a directory: ${segments.join("/")}`,
-      );
-    } else if (expect === "file" && !st.isFile()) {
-      throw Error(
-        `Unsafe staging file is not a regular file: ${segments.join("/")}`,
-      );
-    }
   }
-  return current;
+  return pathFor(workRoot, segments.join("/"));
 }
 
 async function acquireStagingLock(
   workRoot: string,
   sourceRel: readonly string[],
 ) {
-  const sourceRoot = await safeStagingPath(workRoot, sourceRel, "dir");
-  await safeStagingPath(workRoot, [...sourceRel, ".lock"], "file");
-  const release = await lock(sourceRoot);
-  try {
-    await safeStagingPath(workRoot, sourceRel, "dir");
-  } catch (e) {
-    await release();
-    throw e;
-  }
-  return { sourceRoot, release };
+  const sourceRoot = await safeStagingPath(workRoot, sourceRel);
+  await safeStagingPath(workRoot, [...sourceRel, ".lock"]);
+  return lock(sourceRoot);
 }
 
 async function validatePendingFiles(
   workRoot: string,
   sourceRel: readonly string[],
 ) {
-  const pendingFile = await safeStagingPath(
-    workRoot,
-    [...sourceRel, "pending-handoff.json"],
-    "file",
-  );
-  await safeStagingPath(
-    workRoot,
-    [...sourceRel, "pending-handoff.json.tmp"],
-    "file",
-  );
+  const pendingFile = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    "pending-handoff.json",
+  ]);
+  await safeStagingPath(workRoot, [...sourceRel, "pending-handoff.json.tmp"]);
   return pendingFile;
 }
 
@@ -205,16 +137,15 @@ async function validateCompletedDir(
   workRoot: string,
   sourceRel: readonly string[],
 ) {
-  const completedDir = await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed"],
-    "dir",
-  );
-  const fetchedPath = await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed", "list-fetched.jsonl"],
-    "file",
-  );
+  const completedDir = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+  ]);
+  const fetchedPath = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+    "list-fetched.jsonl",
+  ]);
   return { completedDir, fetchedPath };
 }
 
@@ -225,22 +156,49 @@ async function validateRunStaging(
 ) {
   if (!SAFE_RUN_ID_RE.test(runId))
     throw Error(`Unsafe staging run id: ${runId}`);
-  const receipt = await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed", runId + ".json"],
-    "file",
-  );
-  await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed", runId + ".json.tmp"],
-    "file",
-  );
-  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId], "dir");
-  await safeStagingPath(workRoot, [...sourceRel, runId, "prepared"], "dir");
-  await safeStagingPath(workRoot, [...sourceRel, runId, "records"], "dir");
+  const receipt = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+    runId + ".json",
+  ]);
+  await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+    runId + ".json.tmp",
+  ]);
+  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId]);
+  await safeStagingPath(workRoot, [...sourceRel, runId, "prepared"]);
+  await safeStagingPath(workRoot, [...sourceRel, runId, "records"]);
   for (const name of [...KNOWN_RUN_FILES, "progress.json.tmp"])
-    await safeStagingPath(workRoot, [...sourceRel, runId, name], "file");
+    await safeStagingPath(workRoot, [...sourceRel, runId, name]);
   return { runDir, receipt };
+}
+
+async function validatePreparedPath(
+  workRoot: string,
+  sourceRel: readonly string[],
+  record: Pick<StagedRecord, "runId" | "recordIndex" | "archivePath">,
+) {
+  if (
+    !SAFE_RUN_ID_RE.test(record.runId) ||
+    !Number.isInteger(record.recordIndex) ||
+    record.recordIndex < 1
+  )
+    throw Error(
+      `Unsafe staging identity for ${record.runId}#${String(record.recordIndex)}`,
+    );
+  const stem = recordStem(record.recordIndex);
+  const expectedPrepared = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    record.runId,
+    "prepared",
+    stem + ".zip",
+  ]);
+  if (record.archivePath !== expectedPrepared)
+    throw Error(
+      `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${record.archivePath}`,
+    );
+  return { stem, expectedPrepared };
 }
 
 type ValidatedStagedRecord = {
@@ -255,37 +213,32 @@ async function validateStagedRecord(
   sourceRel: readonly string[],
   record: CommittedRecord,
 ): Promise<ValidatedStagedRecord> {
-  assertSafeRunIdentity(record.runId, record.recordIndex);
-  const stem = recordStem(record.recordIndex);
-  const expectedPrepared = await safeStagingPath(
+  const { stem, expectedPrepared } = await validatePreparedPath(
     workRoot,
-    [...sourceRel, record.runId, "prepared", stem + ".zip"],
-    "file",
+    sourceRel,
+    record,
   );
-  if (record.archivePath !== expectedPrepared)
-    throw Error(
-      `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${record.archivePath}`,
-    );
-  const checkpoint = await safeStagingPath(
-    workRoot,
-    [...sourceRel, record.runId, "progress.json"],
-    "file",
-  );
-  await safeStagingPath(
-    workRoot,
-    [...sourceRel, record.runId, "progress.json.tmp"],
-    "file",
-  );
-  const recordJson = await safeStagingPath(
-    workRoot,
-    [...sourceRel, record.runId, "records", stem + ".json"],
-    "file",
-  );
-  await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed", record.runId + ".json"],
-    "file",
-  );
+  const checkpoint = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    record.runId,
+    "progress.json",
+  ]);
+  await safeStagingPath(workRoot, [
+    ...sourceRel,
+    record.runId,
+    "progress.json.tmp",
+  ]);
+  const recordJson = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    record.runId,
+    "records",
+    stem + ".json",
+  ]);
+  await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+    record.runId + ".json",
+  ]);
   return { record, expectedPrepared, checkpoint, recordJson };
 }
 
@@ -317,15 +270,15 @@ async function reclaimFinishedRun(
 ) {
   if (!SAFE_RUN_ID_RE.test(runId)) return;
   if (remainingPending.some((p) => p.runId === runId)) return;
-  const receiptPath = await safeStagingPath(
-    workRoot,
-    [...sourceRel, ".completed", runId + ".json"],
-    "file",
-  );
+  const receiptPath = await safeStagingPath(workRoot, [
+    ...sourceRel,
+    ".completed",
+    runId + ".json",
+  ]);
   const receipt = await readJson<PrepareRun | null>(receiptPath, null);
   if (!receipt || receipt.more || !receipt.complete) return;
 
-  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId], "dir");
+  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId]);
   let topEntries;
   try {
     topEntries = await readdir(runDir, { withFileTypes: true });
@@ -505,10 +458,7 @@ export function sourceWorker(deps: {
               date: string,
               loadRows?: () => Promise<object[]>,
             ) => {
-              const { release } = await acquireStagingLock(
-                deps.root,
-                sourceRel,
-              );
+              const release = await acquireStagingLock(deps.root, sourceRel);
               try {
                 const pendingFile = await validatePendingFiles(
                   deps.root,
@@ -596,10 +546,7 @@ export function sourceWorker(deps: {
             const ackPendingHandoff = async (
               committed: readonly CommittedRecord[],
             ) => {
-              const { release } = await acquireStagingLock(
-                deps.root,
-                sourceRel,
-              );
+              const release = await acquireStagingLock(deps.root, sourceRel);
               try {
                 const pendingFile = await validatePendingFiles(
                   deps.root,
@@ -658,10 +605,7 @@ export function sourceWorker(deps: {
             const commitDelivered = async (
               delivered: readonly StagedRecord[],
             ): Promise<CommittedRecord[]> => {
-              const { release } = await acquireStagingLock(
-                deps.root,
-                sourceRel,
-              );
+              const release = await acquireStagingLock(deps.root, sourceRel);
               try {
                 const pendingFile = await validatePendingFiles(
                   deps.root,
@@ -674,21 +618,11 @@ export function sourceWorker(deps: {
                   const entry = byKey.get(stagedKey(d));
                   let archive = d.archive ?? entry?.archive;
                   if (!archive) {
-                    assertSafeRunIdentity(d.runId, d.recordIndex);
-                    const expectedPrepared = await safeStagingPath(
+                    const { expectedPrepared } = await validatePreparedPath(
                       deps.root,
-                      [
-                        ...sourceRel,
-                        d.runId,
-                        "prepared",
-                        recordStem(d.recordIndex) + ".zip",
-                      ],
-                      "file",
+                      sourceRel,
+                      d,
                     );
-                    if (d.archivePath !== expectedPrepared)
-                      throw Error(
-                        `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${d.archivePath}`,
-                      );
                     const params = {
                       fips: canonical.fips,
                       configCommit: plan.configCommit,

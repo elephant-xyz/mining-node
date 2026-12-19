@@ -257,6 +257,30 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
   assert.equal(existsSync(outsideFile), true);
 });
 
+function hookReadStreamEnd(t: TestContext) {
+  const origReadStream = fs.createReadStream;
+  let target = "";
+  let onEnd: (() => void) | undefined;
+  fs.createReadStream = function (path, ...args) {
+    const stream = origReadStream(path, ...args);
+    if (String(path) === target && onEnd) {
+      const fn = onEnd;
+      onEnd = undefined;
+      stream.once("end", fn);
+    }
+    return stream;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fs.createReadStream = origReadStream;
+    syncBuiltinESMExports();
+  });
+  return (nextTarget: string, fn: () => void) => {
+    target = nextTarget;
+    onEnd = fn;
+  };
+}
+
 test("filesystem deleteInputArchive guards inode identity, containment, and alreadyMissing when target changes after hashing before unlink", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-store-fs-race-"));
   const storageRoot = join(root, "storage");
@@ -268,24 +292,7 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
     provider: "filesystem",
     root: storageRoot,
   });
-
-  const origReadStream = fs.createReadStream;
-  let hook: ((target: string) => void) | undefined;
-  let hookedTarget = "";
-  fs.createReadStream = function (path, ...args) {
-    const stream = origReadStream(path, ...args);
-    if (String(path) === hookedTarget && hook) {
-      const fn = hook;
-      hook = undefined;
-      stream.once("end", () => fn(String(path)));
-    }
-    return stream;
-  };
-  syncBuiltinESMExports();
-  t.after(() => {
-    fs.createReadStream = origReadStream;
-    syncBuiltinESMExports();
-  });
+  const onStreamEnd = hookReadStreamEnd(t);
 
   const staged = join(staging, "src.zip");
   const original = "original";
@@ -300,15 +307,14 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   };
   const { archive } = await store.putSourceArchive(params, staged);
   const target = join(storageRoot, archive.location);
-  hookedTarget = target;
 
   // 1. Atomic rename replacement after hashing finishes fails closed and leaves replacement intact.
   let swapped = false;
-  hook = () => {
+  onStreamEnd(target, () => {
     fs.writeFileSync(staged, replacement);
     fs.renameSync(staged, target);
     swapped = true;
-  };
+  });
   await assert.rejects(
     store.deleteInputArchive(archive, archive.location),
     /changed|identity|integrity|mismatch/i,
@@ -320,10 +326,10 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   await writeFile(target, original);
   const outsideFile = join(root, "outside-swap.zip");
   await writeFile(outsideFile, original);
-  hook = () => {
+  onStreamEnd(target, () => {
     fs.unlinkSync(target);
     fs.symlinkSync(outsideFile, target);
-  };
+  });
   await assert.rejects(
     store.deleteInputArchive(archive, archive.location),
     /symlink|changed/i,
@@ -340,10 +346,10 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   await mkdir(outsideDir, { recursive: true });
   const outsideTarget = join(outsideDir, archive.location.split("/").at(-1)!);
   await writeFile(outsideTarget, replacement);
-  hook = () => {
+  onStreamEnd(target, () => {
     fs.renameSync(parentDir, savedParent);
     fs.symlinkSync(outsideDir, parentDir);
-  };
+  });
   await assert.rejects(
     store.deleteInputArchive(archive, archive.location),
     /symlink|changed/i,
@@ -353,9 +359,9 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   await rename(savedParent, parentDir);
 
   // 4. Disappearing after hashing finishes returns alreadyMissing: true.
-  hook = () => {
+  onStreamEnd(target, () => {
     fs.unlinkSync(target);
-  };
+  });
   const gone = await store.deleteInputArchive(archive, archive.location);
   assert.deepEqual(gone, { alreadyMissing: true });
 });
@@ -1910,75 +1916,32 @@ test("SourceWorker anchors staging validation at work root, rejects symlinked re
         sourceId: "assessor",
       });
 
-    // Symlinked .lock before lock acquisition
     await mkdir(join(a, ".completed"), { recursive: true });
-    await symlink(bSentinel, join(a, ".lock"));
-    await advance();
-    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
-    assert.equal(fs.lstatSync(join(a, ".lock")).isSymbolicLink(), true);
-    assert.match(
-      (
-        await h.invoke<{ error?: string }>(
-          "SourceWorker",
-          "pinal~assessor",
-          "status",
-        )
-      ).error ?? "",
-      /symlink|unsafe/i,
-    );
-    await rm(join(a, ".lock"));
-
-    // Symlinked list-fetched.jsonl
-    await symlink(bSentinel, join(a, ".completed", "list-fetched.jsonl"));
-    h.advanceClock(c.retryMs + 1);
-    await advance();
-    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
-    assert.match(
-      (
-        await h.invoke<{ error?: string }>(
-          "SourceWorker",
-          "pinal~assessor",
-          "status",
-        )
-      ).error ?? "",
-      /symlink|unsafe/i,
-    );
-    await rm(join(a, ".completed", "list-fetched.jsonl"));
-
-    // Symlinked pending-handoff.json
-    await symlink(bSentinel, join(a, "pending-handoff.json"));
-    h.advanceClock(c.retryMs + 1);
-    await advance();
-    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
-    assert.match(
-      (
-        await h.invoke<{ error?: string }>(
-          "SourceWorker",
-          "pinal~assessor",
-          "status",
-        )
-      ).error ?? "",
-      /symlink|unsafe/i,
-    );
-    await rm(join(a, "pending-handoff.json"));
-
-    // Symlinked receipt .completed/<runId>.json
     const listRunId = "list-" + sha256("parcel_id\nP-001\n").slice(0, 12);
-    await symlink(bSentinel, join(a, ".completed", listRunId + ".json"));
-    h.advanceClock(c.retryMs + 1);
-    await advance();
-    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
-    assert.match(
-      (
-        await h.invoke<{ error?: string }>(
-          "SourceWorker",
-          "pinal~assessor",
-          "status",
-        )
-      ).error ?? "",
-      /symlink|unsafe/i,
-    );
-    await rm(join(a, ".completed", listRunId + ".json"));
+    for (const rel of [
+      ".lock",
+      join(".completed", "list-fetched.jsonl"),
+      "pending-handoff.json",
+      join(".completed", listRunId + ".json"),
+    ]) {
+      const linkPath = join(a, rel);
+      await symlink(bSentinel, linkPath);
+      h.advanceClock(c.retryMs + 1);
+      await advance();
+      assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
+      assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true);
+      assert.match(
+        (
+          await h.invoke<{ error?: string }>(
+            "SourceWorker",
+            "pinal~assessor",
+            "status",
+          )
+        ).error ?? "",
+        /symlink|unsafe/i,
+      );
+      await rm(linkPath);
+    }
   }
 });
 
@@ -2175,6 +2138,53 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   }
 });
 
+async function preparePinalCleanup(
+  h: ReturnType<typeof createRuntimeHarness>,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+) {
+  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
+    c,
+    plan,
+    sourceId: "assessor",
+  });
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", plan.configCommit);
+  const arcId = (
+    await h.invoke<TransformWorkPage>(
+      "DatasetTracker",
+      dsKey,
+      "listTransformWork",
+      { transformId: "county" },
+    )
+  ).items[0].archiveId;
+  const arc = await h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    arcId,
+    "status",
+  );
+  for (const [tx, group] of [
+    ["county", "County"],
+    ["tax", "Tax"],
+    ["sales_history", "Sales History"],
+  ] as const) {
+    await h.invoke(
+      "TransformWorker",
+      transformWorkerKey("04021", "parcel_detail", tx, plan.configCommit),
+      "wake",
+      {
+        c,
+        plan,
+        datasetId: "parcel_detail",
+        transformId: tx,
+        publicationGroup: group,
+      },
+    );
+  }
+  const msg = h.sent.find((m) => m.to === "InputCleanup")!;
+  assert.ok(msg);
+  return { arcId, arc, msg };
+}
+
 test("InputCleanup re-verifies owner/generation immediately before destructive delete after S3 HeadObject and filesystem hashing, and retries S3 412", async (t) => {
   // Part A: S3 backend — owner flips after HeadObject before DeleteObject, and 412 preserves retry.
   {
@@ -2229,48 +2239,11 @@ test("InputCleanup re-verifies owner/generation immediately before destructive d
     });
     t.after(() => runtime.close());
     const h = createRuntimeHarness(runtime.definitions as ServiceDef[]);
-
-    const plan = pinalPlan(COMMIT_A);
-    await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-      c,
-      plan,
-      sourceId: "assessor",
-    });
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const arcId = (
-      await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        dsKey,
-        "listTransformWork",
-        { transformId: "county" },
-      )
-    ).items[0].archiveId;
-    const arc0 = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
+    const {
       arcId,
-      "status",
-    );
-
-    for (const [tx, group] of [
-      ["county", "County"],
-      ["tax", "Tax"],
-      ["sales_history", "Sales History"],
-    ] as const) {
-      await h.invoke(
-        "TransformWorker",
-        transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
-        "wake",
-        {
-          c,
-          plan,
-          datasetId: "parcel_detail",
-          transformId: tx,
-          publicationGroup: group,
-        },
-      );
-    }
-    const msg = h.sent.find((m) => m.to === "InputCleanup")!;
-    assert.ok(msg);
+      arc: arc0,
+      msg,
+    } = await preparePinalCleanup(h, c, pinalPlan(COMMIT_A));
 
     // Generation flips after HeadObject completes, right before DeleteObject.
     s3.calls.length = 0;
@@ -2334,83 +2307,35 @@ test("InputCleanup re-verifies owner/generation immediately before destructive d
       pinalCli("FSR"),
     );
     t.after(() => runtime.close());
-    const plan = pinalPlan(COMMIT_A);
-    await h.invoke("SourceWorker", "pinal~assessor", "advance", {
+    const { arc: arc0, msg } = await preparePinalCleanup(
+      h,
       c,
-      plan,
-      sourceId: "assessor",
-    });
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const arcId = (
-      await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        dsKey,
-        "listTransformWork",
-        { transformId: "county" },
-      )
-    ).items[0].archiveId;
-    const arc0 = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      arcId,
-      "status",
+      pinalPlan(COMMIT_A),
     );
     const storedPath = join(root, arc0.archive.location);
 
-    for (const [tx, group] of [
-      ["county", "County"],
-      ["tax", "Tax"],
-      ["sales_history", "Sales History"],
-    ] as const) {
-      await h.invoke(
-        "TransformWorker",
-        transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
-        "wake",
-        {
-          c,
-          plan,
-          datasetId: "parcel_detail",
-          transformId: tx,
-          publicationGroup: group,
-        },
-      );
-    }
-    const msg = h.sent.find((m) => m.to === "InputCleanup")!;
-    assert.ok(msg);
-
-    const origReadStream = fs.createReadStream;
+    const onStreamEnd = hookReadStreamEnd(t);
     let flipped = false;
-    fs.createReadStream = function (path, ...args) {
-      const stream = origReadStream(path, ...args);
-      if (String(path) === storedPath && !flipped) {
-        stream.once("end", () => {
-          flipped = true;
-          fs.writeFileSync(
-            join(root, "progress", "owners", "pinal.json"),
-            JSON.stringify({ nodeId: "studio", generation: 2 }),
-          );
-        });
-      }
-      return stream;
-    };
-    syncBuiltinESMExports();
-    try {
-      const aborted = await h.invoke<{ outcome: string }>(
-        "InputCleanup",
-        msg.key,
-        "cleanup",
-        msg.input,
+    onStreamEnd(storedPath, () => {
+      flipped = true;
+      fs.writeFileSync(
+        join(root, "progress", "owners", "pinal.json"),
+        JSON.stringify({ nodeId: "studio", generation: 2 }),
       );
-      assert.equal(flipped, true);
-      assert.equal(aborted.outcome, "owner_changed");
-      assert.equal(
-        existsSync(storedPath),
-        true,
-        "File must not be unlinked after post-checksum ownership change",
-      );
-    } finally {
-      fs.createReadStream = origReadStream;
-      syncBuiltinESMExports();
-    }
+    });
+    const aborted = await h.invoke<{ outcome: string }>(
+      "InputCleanup",
+      msg.key,
+      "cleanup",
+      msg.input,
+    );
+    assert.equal(flipped, true);
+    assert.equal(aborted.outcome, "owner_changed");
+    assert.equal(
+      existsSync(storedPath),
+      true,
+      "File must not be unlinked after post-checksum ownership change",
+    );
   }
 });
 
