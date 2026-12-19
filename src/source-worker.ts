@@ -199,7 +199,6 @@ export function sourceWorker(deps: {
                     fetched: 0,
                     more: true,
                     retryOnly: false,
-                    complete: true,
                     delivered: pending,
                     drainedPending: true,
                     initialFailed: 0,
@@ -215,47 +214,45 @@ export function sourceWorker(deps: {
                   pinnedCli(cli, plan.configCommit),
                   deps.gate(target, verify),
                 );
-                const { fetched, more, retryOnly, complete, stopped } =
-                  await prepareRun({
-                    county: `${c.county}.${sourceId}`,
-                    script,
-                    params: resolved.params,
-                    from: date,
-                    to: date,
-                    runDir: dir,
-                    cli: gatedCli,
-                    cdpUrl: resolved.profileDir
-                      ? await localCdpUrl(resolved.profileDir)
-                      : undefined,
-                    minGapMs: 0,
-                    timeoutMs: resolved.timeoutMs,
-                    limit: 1,
-                    list,
-                    session,
-                    receipt: join(completed, basename(dir) + ".json"),
-                    onDelivered: async (d) => {
-                      await deps.sink?.onRecordPrepared?.({
-                        county: c.county,
-                        sourceId,
-                        runId,
-                        plan,
-                        ...d,
-                      });
-                      const entry: StagedRecord = { runId, ...d };
-                      if (
-                        !pending.some((p) => stagedKey(p) === stagedKey(entry))
-                      ) {
-                        pending.push(entry);
-                        await writeJson(pendingFile, pending);
-                      }
-                    },
-                    log: console.warn,
-                  });
+                const { fetched, more, retryOnly, stopped } = await prepareRun({
+                  county: `${c.county}.${sourceId}`,
+                  script,
+                  params: resolved.params,
+                  from: date,
+                  to: date,
+                  runDir: dir,
+                  cli: gatedCli,
+                  cdpUrl: resolved.profileDir
+                    ? await localCdpUrl(resolved.profileDir)
+                    : undefined,
+                  minGapMs: 0,
+                  timeoutMs: resolved.timeoutMs,
+                  limit: 1,
+                  list,
+                  session,
+                  receipt: join(completed, basename(dir) + ".json"),
+                  onDelivered: async (d) => {
+                    await deps.sink?.onRecordPrepared?.({
+                      county: c.county,
+                      sourceId,
+                      runId,
+                      plan,
+                      ...d,
+                    });
+                    const entry: StagedRecord = { runId, ...d };
+                    if (
+                      !pending.some((p) => stagedKey(p) === stagedKey(entry))
+                    ) {
+                      pending.push(entry);
+                      await writeJson(pendingFile, pending);
+                    }
+                  },
+                  log: console.warn,
+                });
                 return {
                   fetched,
                   more,
                   retryOnly,
-                  complete,
                   stopped,
                   delivered: pending,
                   initialFailed: session.initialFailed ?? 0,
@@ -356,7 +353,7 @@ export function sourceWorker(deps: {
                 retryBudget =
                   (retryBudget ?? stepRun.initialFailed) -
                   stepRun.failedConsumed;
-                if (out.stopped || !out.more || !stepRun.complete) break;
+                if (out.stopped || !out.more) break;
                 if (out.retryOnly && retryBudget <= 0) break;
               }
               return out;

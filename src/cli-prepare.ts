@@ -22,7 +22,6 @@ import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 export type PrepareSession = {
   lines?: string[];
   fetched?: Set<string>;
-  fetchedSize?: number;
   initialFailed?: number;
   failedConsumed?: number;
 };
@@ -144,15 +143,12 @@ export async function readList(path: string) {
   };
 }
 
-async function loadFetched(path: string) {
+async function fetchedRows(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;
     return "";
   });
-  return {
-    rows: new Set(text.split("\n").filter(Boolean)),
-    size: Buffer.byteLength(text),
-  };
+  return new Set(text.split("\n").filter(Boolean));
 }
 
 const uniqueRows = (list: object[]) =>
@@ -160,9 +156,7 @@ const uniqueRows = (list: object[]) =>
 
 export async function listRows(list: object[], completedDir: string) {
   const rows = uniqueRows(list);
-  const { rows: fetched } = await loadFetched(
-    join(completedDir, "list-fetched.jsonl"),
-  );
+  const fetched = await fetchedRows(join(completedDir, "list-fetched.jsonl"));
   return { rows, fetched };
 }
 
@@ -223,20 +217,9 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
-  let fetched: Set<string> | undefined;
-  if (o.list) {
-    const s = o.session;
-    if (
-      s?.fetched &&
-      s.fetchedSize === ((await stat(fetchedPath).catch(() => null))?.size ?? 0)
-    ) {
-      fetched = s.fetched;
-    } else {
-      const loaded = await loadFetched(fetchedPath);
-      fetched = loaded.rows;
-      if (s) Object.assign(s, { fetched, fetchedSize: loaded.size });
-    }
-  }
+  const fetched =
+    o.list && (o.session?.fetched ?? (await fetchedRows(fetchedPath)));
+  if (o.session && fetched) o.session.fetched = fetched;
   let lines = saved ? o.session?.lines : undefined;
   if (!saved && o.list && fetched) {
     lines = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
@@ -300,10 +283,8 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     const row = lines[n - 1];
     await o.onDelivered?.({ recordIndex: n, row, archivePath });
     if (fetched && !fetched.has(row)) {
-      const line = row + "\n";
-      await appendFile(fetchedPath, line);
+      await appendFile(fetchedPath, row + "\n");
       fetched.add(row);
-      if (o.session) o.session.fetchedSize! += Buffer.byteLength(line);
     }
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
