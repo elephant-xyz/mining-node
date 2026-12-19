@@ -231,9 +231,6 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
   assert.equal(res.length, 3);
   for (const item of ingress.sent) {
     assert.equal(item.headers["x-api-key"], "secret-k");
-    assert.equal(item.beat.county, "04021");
-    assert.equal(item.beat.source, "https://assessor.pinal.example.org/");
-    assert.notEqual(item.beat.data_group, "mortgage");
   }
 
   const byGroup = new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));

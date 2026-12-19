@@ -434,11 +434,7 @@ export function heartbeats(
       return c.dataGroups
         .filter((group) => !stopped.has(stopKeyFor(group)))
         .map((group) =>
-          makeBeat(
-            group,
-            "STOPPED",
-            lastSource.get(stopKeyFor(group)) ?? fallbackSource,
-          ),
+          makeBeat(group, "STOPPED", lastSource.get(stopKeyFor(group))),
         );
     }
 
@@ -551,7 +547,6 @@ export function heartbeats(
       let prepareExpected = 0;
       let prepareDone = 0;
       let prepareBlocked = false;
-      let allSourcesDone = true;
       let allDateSources = true;
       let hasRecurring = false;
       const dateTargets: string[] = [];
@@ -562,7 +557,7 @@ export function heartbeats(
         const resolved = resolvedSources.get(sourceId)!;
         const planned = plan.sources[sourceId];
         const sw = validSource(sourceId);
-        const site = siteMap.get(resolved.site) ?? null;
+        const site = siteMap.get(resolved.site);
         const providerNext = resolved.pacing.group
           ? (providerMap.get(resolved.pacing.group.name) ?? 0)
           : 0;
@@ -592,9 +587,8 @@ export function heartbeats(
             !resolved.backfill || sw?.pass === resolved.backfill.pass;
           const backfillDone =
             !resolved.backfill ||
-            (!!sw &&
-              passMatch &&
-              !!sw.cursor &&
+            (passMatch &&
+              !!sw?.cursor &&
               sw.cursor < resolved.backfill.through);
           const recentDone =
             !resolved.recent ||
@@ -641,11 +635,9 @@ export function heartbeats(
           sourceDone = idle && finishedFlag && expected > 0;
         }
         sourceDoneById.set(sourceId, sourceDone);
-        if (!sourceDone) allSourcesDone = false;
       }
 
       let assemblyBlocked = false;
-      let allAssembliesDone = true;
       const datasetReadyById = new Map<string, boolean>();
       for (const datasetId of groupDatasets) {
         const dataset = plan.datasets[datasetId];
@@ -657,7 +649,7 @@ export function heartbeats(
           continue;
         }
         const tracker = trackerMap.get(datasetId);
-        const asmJob = assemblerMap.get(datasetId) ?? null;
+        const asmJob = assemblerMap.get(datasetId);
         const blocked =
           tracker?.assembly?.status === "failed" ||
           asmJob?.phase === "failed" ||
@@ -670,11 +662,12 @@ export function heartbeats(
           !!tracker?.assemblyReady &&
           tracker.assembly?.status === "completed" &&
           asmJob?.phase === "done";
-        if (!asmDone) allAssembliesDone = false;
         datasetReadyById.set(datasetId, asmDone);
       }
 
-      const upstreamDone = allSourcesDone && allAssembliesDone;
+      const upstreamDone = groupDatasets.every((id) =>
+        datasetReadyById.get(id),
+      );
       const prepareStatus: Status =
         prepareBlocked || assemblyBlocked || fleetErr
           ? "BLOCKED"
@@ -711,7 +704,7 @@ export function heartbeats(
         const dataset = plan.datasets[datasetId];
         const tracker = trackerMap.get(datasetId);
         const tc = tracker?.counts.transforms[transformId];
-        const tw = transformMap.get(transformId) ?? null;
+        const tw = transformMap.get(transformId);
         const tcTotal = tc
           ? tc.ready + tc.running + tc.failed + tc.completed
           : 0;
@@ -768,10 +761,8 @@ export function heartbeats(
       let pubBlocked = false;
       let pubDone = true;
       if (c.publish?.enabled) {
-        const dry = Boolean(c.publish.dryRun);
-        const pub = publisherMap.get(group) ?? null;
-        const pubMatchesPin =
-          pub !== null && pub.activePin === plan.configCommit;
+        const pub = publisherMap.get(group);
+        const pubMatchesPin = pub?.activePin === plan.configCommit;
         pubBlocked = pub?.stage === "failed" || pub?.stage === "blocked";
         const pubBusy = pub?.stage === "ingesting" || pub?.stage === "building";
         const baseExpected = allFiniteExpected
@@ -785,7 +776,7 @@ export function heartbeats(
           ? pub.counts.activeSlots + unIngested + remainingUpstream
           : baseExpected;
 
-        if (dry) {
+        if (c.publish.dryRun) {
           stages.upload = countStage(publishExpected, 0, "STOPPED");
           stages.publish = countStage(publishExpected, 0, "STOPPED");
           pubDone = !pubBlocked && !pubBusy;
@@ -863,8 +854,7 @@ export function heartbeats(
               ? "COMPLETED"
               : "RUNNING";
 
-      const sourceHost = plan.sources[groupSources[0]]?.host ?? c.hosts[0];
-      const sourceUrl = "https://" + sourceHost + "/";
+      const sourceUrl = "https://" + plan.sources[groupSources[0]].host + "/";
       lastSource.set(stopKeyFor(group), sourceUrl);
       out.push(makeBeat(group, overallStatus, sourceUrl, stages));
     }
