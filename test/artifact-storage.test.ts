@@ -24,7 +24,6 @@ import {
   createArtifactStore,
   sourceArtifactKey,
   transformArtifactKey,
-  transformOutputKey,
 } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import {
@@ -32,6 +31,7 @@ import {
   datasetTrackerKey,
   inputArchive,
   sourceArchiveKey,
+  transformOutputKey,
   type InputArchiveStatus,
   type TransformWorkPage,
 } from "../src/input-state.ts";
@@ -49,6 +49,12 @@ import {
 
 const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
+
+const preconditionFailed = () =>
+  Object.assign(new Error("PreconditionFailed"), {
+    name: "PreconditionFailed",
+    $metadata: { httpStatusCode: 412 },
+  });
 
 function chunkedBody(data: Buffer, chunkSize = 1024) {
   async function* gen() {
@@ -88,12 +94,7 @@ function mockS3(
         );
         uploadBodies.push(cmd.input.Body);
         hooks?.onArtifactPut?.(key, cmd.input.Body);
-        if (objects.has(key)) {
-          throw Object.assign(new Error("PreconditionFailed"), {
-            name: "PreconditionFailed",
-            $metadata: { httpStatusCode: 412 },
-          });
-        }
+        if (objects.has(key)) throw preconditionFailed();
         const chunks: Buffer[] = [];
         for await (const chunk of cmd.input.Body)
           chunks.push(Buffer.from(chunk as Uint8Array));
@@ -105,12 +106,8 @@ function mockS3(
         );
       } else {
         data = cmd.input.Body as Buffer;
-        if (objects.has(key) && cmd.input.IfNoneMatch === "*") {
-          throw Object.assign(new Error("PreconditionFailed"), {
-            name: "PreconditionFailed",
-            $metadata: { httpStatusCode: 412 },
-          });
-        }
+        if (objects.has(key) && cmd.input.IfNoneMatch === "*")
+          throw preconditionFailed();
       }
       objects.set(key, data);
       if (isArtifact) hooks?.afterArtifactWrite?.(key);
@@ -175,7 +172,6 @@ test("filesystem artifact store commits a source archive once with a safe key, r
 
   const first = await store.putSourceArchive(params, stagedFile);
   assert.equal(first.created, true);
-  assert.equal(first.archiveId, expectedArchiveId);
   assert.deepEqual(first.archive, {
     kind: "storage",
     location: expectedKey,
@@ -458,14 +454,16 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
   // 1. Single-archive reuse: one Pinal source archive feeds 3 transforms with distinct outputs.
   const sharedSrcFile = join(staging, "pinal-0001.zip");
   await writeFile(sharedSrcFile, "shared-pinal-assessor-zip");
+  const sharedSrcParams = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "list-abc",
+    recordIndex: 1,
+  };
+  const sharedSrcId = sourceArchiveKey(sharedSrcParams);
   const sharedSrc = await store.putSourceArchive(
-    {
-      fips: "04021",
-      configCommit: COMMIT_A,
-      sourceId: "assessor",
-      runId: "list-abc",
-      recordIndex: 1,
-    },
+    sharedSrcParams,
     sharedSrcFile,
   );
 
@@ -476,53 +474,30 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
   await writeFile(txTaxFile, "validated-tax-zip");
   await writeFile(txSalesFile, "validated-sales-zip");
 
-  const countyOut = await store.putTransformOutput(
-    {
-      fips: "04021",
-      configCommit: COMMIT_A,
-      datasetId: "parcel_detail",
-      transformId: "county",
-      publicationGroup: "County",
-      inputArchiveId: sharedSrc.archiveId,
-    },
-    txCountyFile,
-  );
-  const taxOut = await store.putTransformOutput(
-    {
-      fips: "04021",
-      configCommit: COMMIT_A,
-      datasetId: "parcel_detail",
-      transformId: "tax",
-      publicationGroup: "Tax",
-      inputArchiveId: sharedSrc.archiveId,
-    },
-    txTaxFile,
-  );
-  const salesOut = await store.putTransformOutput(
-    {
-      fips: "04021",
-      configCommit: COMMIT_A,
-      datasetId: "parcel_detail",
-      transformId: "sales_history",
-      publicationGroup: "Sales History",
-      inputArchiveId: sharedSrc.archiveId,
-    },
-    txSalesFile,
-  );
-
-  const salesParams = {
+  const pinalTx = (transformId: string, publicationGroup: string) => ({
     fips: "04021",
     configCommit: COMMIT_A,
     datasetId: "parcel_detail",
-    transformId: "sales_history",
-    publicationGroup: "Sales History",
-    inputArchiveId: sharedSrc.archiveId,
-  };
-  assert.equal(salesOut.outputId, transformOutputKey(salesParams));
+    transformId,
+    publicationGroup,
+    inputArchiveId: sharedSrcId,
+  });
+  const countyParams = pinalTx("county", "County");
+  const taxParams = pinalTx("tax", "Tax");
+  const salesParams = pinalTx("sales_history", "Sales History");
+
+  const countyOut = await store.putTransformOutput(countyParams, txCountyFile);
+  const taxOut = await store.putTransformOutput(taxParams, txTaxFile);
+  const salesOut = await store.putTransformOutput(salesParams, txSalesFile);
+
   assert.equal(salesOut.archive.location, transformArtifactKey(salesParams));
   assert.ok(!salesOut.archive.location.includes(" "));
   assert.equal(
-    new Set([countyOut.outputId, taxOut.outputId, salesOut.outputId]).size,
+    new Set([
+      transformOutputKey(countyParams),
+      transformOutputKey(taxParams),
+      transformOutputKey(salesParams),
+    ]).size,
     3,
   );
   assert.equal(
@@ -539,41 +514,28 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
   const sac5File = join(staging, "sac-s5.zip");
   await writeFile(sac1File, "sac-s1-validated");
   await writeFile(sac5File, "sac-s5-validated");
-  const s1InputId = sourceArchiveKey({
+  const sacTx = (sourceId: string, datasetId: string) => ({
     fips: "06067",
     configCommit: COMMIT_A,
-    sourceId: "permits_services1",
-    runId: "2026-12-01-backfill-initial",
-    recordIndex: 1,
-  });
-  const s5InputId = sourceArchiveKey({
-    fips: "06067",
-    configCommit: COMMIT_A,
-    sourceId: "permits_services5",
-    runId: "2026-12-01-backfill-initial",
-    recordIndex: 1,
-  });
-  const sac1Params = {
-    fips: "06067",
-    configCommit: COMMIT_A,
-    datasetId: "permits_s1",
-    transformId: "permits_s1",
+    datasetId,
+    transformId: datasetId,
     publicationGroup: "Property Improvement",
-    inputArchiveId: s1InputId,
-  };
-  const sac1Out = await store.putTransformOutput(sac1Params, sac1File);
-  const sac5Out = await store.putTransformOutput(
-    {
+    inputArchiveId: sourceArchiveKey({
       fips: "06067",
       configCommit: COMMIT_A,
-      datasetId: "permits_s5",
-      transformId: "permits_s5",
-      publicationGroup: "Property Improvement",
-      inputArchiveId: s5InputId,
-    },
-    sac5File,
+      sourceId,
+      runId: "2026-12-01-backfill-initial",
+      recordIndex: 1,
+    }),
+  });
+  const sac1Params = sacTx("permits_services1", "permits_s1");
+  const sac5Params = sacTx("permits_services5", "permits_s5");
+  const sac1Out = await store.putTransformOutput(sac1Params, sac1File);
+  const sac5Out = await store.putTransformOutput(sac5Params, sac5File);
+  assert.notEqual(
+    transformOutputKey(sac1Params),
+    transformOutputKey(sac5Params),
   );
-  assert.notEqual(sac1Out.outputId, sac5Out.outputId);
   assert.notEqual(sac1Out.archive.location, sac5Out.archive.location);
 
   assert.equal(
@@ -602,9 +564,9 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
     runId: "asm-run-1",
     recordKey: "00501/raw/../key",
   };
+  const asmId = assembledArchiveKey(asmParams);
   const asmStored = await store.putAssembledArchive(asmParams, asmFile);
   assert.equal(asmStored.created, true);
-  assert.equal(asmStored.archiveId, assembledArchiveKey(asmParams));
   assert.equal(asmStored.archive.location, assembledArtifactKey(asmParams));
   assert.ok(!asmStored.archive.location.includes("00501"));
   assert.ok(!asmStored.archive.location.includes(".."));
@@ -616,7 +578,7 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
       datasetId: "parcel_enriched",
       transformId: "tax",
       publicationGroup: "Tax",
-      inputArchiveId: asmStored.archiveId,
+      inputArchiveId: asmId,
     },
     txTaxFile,
   );
@@ -683,7 +645,7 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
     ],
   };
   await assert.rejects(
-    h.invoke("InputArchive", sharedSrc.archiveId, "register", {
+    h.invoke("InputArchive", sharedSrcId, "register", {
       ...baseReg,
       archive: {
         kind: "storage",
@@ -695,7 +657,7 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
     /invalid storage archive/i,
   );
   await assert.rejects(
-    h.invoke("InputArchive", sharedSrc.archiveId, "register", {
+    h.invoke("InputArchive", sharedSrcId, "register", {
       ...baseReg,
       archive: {
         kind: "storage",
@@ -706,12 +668,12 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
     }),
     /invalid storage archive/i,
   );
-  await h.invoke("InputArchive", sharedSrc.archiveId, "register", {
+  await h.invoke("InputArchive", sharedSrcId, "register", {
     ...baseReg,
     archive: sharedSrc.archive,
   });
   await assert.rejects(
-    h.invoke("InputArchive", sharedSrc.archiveId, "register", {
+    h.invoke("InputArchive", sharedSrcId, "register", {
       ...baseReg,
       archive: { ...sharedSrc.archive, sha256: "0".repeat(64) },
     }),
@@ -926,12 +888,7 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
       sourceId: "assessor",
     });
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-
-  failPutOnceAfterWrite = true;
-  await advance();
-  assert.equal(fetches, 1);
-  assert.equal(putCalls, 1);
-  assert.equal(
+  const countyWork = async () =>
     (
       await h.invoke<TransformWorkPage>(
         "DatasetTracker",
@@ -939,9 +896,13 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
         "listTransformWork",
         { transformId: "county" },
       )
-    ).items.length,
-    0,
-  );
+    ).items;
+
+  failPutOnceAfterWrite = true;
+  await advance();
+  assert.equal(fetches, 1);
+  assert.equal(putCalls, 1);
+  assert.equal((await countyWork()).length, 0);
 
   h.advanceClock(2000);
   crashAfterCommitDeleteStagingOnce = true;
@@ -955,14 +916,7 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   await advance();
   assert.equal(fetches, 1);
   assert.equal(putCalls, putsBeforeFinalRetry);
-  const items1 = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items;
+  const items1 = await countyWork();
   assert.equal(items1.length, 1);
   const arc1 = await h.invoke<InputArchiveStatus>(
     "InputArchive",
@@ -987,17 +941,7 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
     [...objects.keys()].filter((k) => k.startsWith("artifacts/")).length,
     artifactsBeforeR2,
   );
-  assert.equal(
-    (
-      await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        dsKey,
-        "listTransformWork",
-        { transformId: "county" },
-      )
-    ).items.length,
-    1,
-  );
+  assert.equal((await countyWork()).length, 1);
 
   objects.set(
     ownerKey,
@@ -1016,15 +960,5 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   await advance();
   assert.equal(fetches, 2);
   assert.deepEqual(objects.get(r2Key), conflictingBytes);
-  assert.equal(
-    (
-      await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        dsKey,
-        "listTransformWork",
-        { transformId: "county" },
-      )
-    ).items.length,
-    1,
-  );
+  assert.equal((await countyWork()).length, 1);
 });

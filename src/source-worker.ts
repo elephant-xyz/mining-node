@@ -65,9 +65,7 @@ type StagedRecord = {
   archivePath: string;
   archive?: StorageArchiveRef;
 };
-type CommittedRecord = StagedRecord & {
-  archive: StorageArchiveRef;
-};
+type CommittedRecord = Required<StagedRecord>;
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
