@@ -271,6 +271,16 @@ async function stepDelayed(h: Harness, to: string, advanceMs: number) {
   await drainDispatch(h, { maxSteps: 200 });
 }
 
+function onCommitPage(fn: (run: number) => Promise<void> | void) {
+  let runs = 0;
+  return {
+    beforeRun: async (service: string, _key: string, name: string) => {
+      if (service === "DatasetAssembler" && name === "commit-page")
+        await fn(++runs);
+    },
+  };
+}
+
 async function fakeDuvalAssemble(
   args: string[],
   count: number,
@@ -1735,22 +1745,15 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  let commitPageRuns = 0;
   const { c, h } = await setupSharedNode(
     root,
     "duval",
     duvalBulkCounty(1000),
     fakeCli,
-    {
-      beforeRun: async (service, _key, name) => {
-        if (service === "DatasetAssembler" && name === "commit-page") {
-          commitPageRuns++;
-          // After page 1 commits (records 1..25), delete the entire scratch runDir before page 2!
-          if (commitPageRuns === 2)
-            await rm(lastRunDir, { recursive: true, force: true });
-        }
-      },
-    },
+    onCommitPage(async (run) => {
+      // After page 1 commits (records 1..25), delete the entire scratch runDir before page 2!
+      if (run === 2) await rm(lastRunDir, { recursive: true, force: true });
+    }),
   );
   await advance(h, c, plan, "county_roll");
 
@@ -1831,21 +1834,14 @@ test("mid-commit assembly rebuild fails closed on changed regenerated output wit
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  let commitPageRuns = 0;
   const { c, h } = await setupSharedNode(
     root,
     "duval",
     duvalBulkCounty(1000),
     fakeCli,
-    {
-      beforeRun: async (service, _key, name) => {
-        if (service === "DatasetAssembler" && name === "commit-page") {
-          commitPageRuns++;
-          if (commitPageRuns === 2)
-            await rm(lastRunDir, { recursive: true, force: true });
-        }
-      },
-    },
+    onCommitPage(async (run) => {
+      if (run === 2) await rm(lastRunDir, { recursive: true, force: true });
+    }),
   );
   await advance(h, c, plan, "county_roll");
   const dsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
@@ -1855,15 +1851,8 @@ test("mid-commit assembly rebuild fails closed on changed regenerated output wit
   assert.equal(assembleRuns, 1);
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
-  h.advanceClock(1000);
-  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
-  h.advanceClock(1000);
-  await h.invoke("DatasetAssembler", dsKey, "run", {
-    c,
-    plan,
-    datasetId: "parcel_roll",
-  });
-  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+  await stepDelayed(h, "DatasetAssembler", 1000);
+  await stepDelayed(h, "DatasetAssembler", 1000);
 
   assert.equal(assembleRuns, 2);
   const dsFailed = await trackerStatus(h, dsKey);
@@ -1906,7 +1895,6 @@ test("damaged assembly index rebuilds automatically while transient artifact put
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  let commitPageRuns = 0;
   const assembledDir = dirname(
     join(
       root,
@@ -1924,30 +1912,23 @@ test("damaged assembly index rebuilds automatically while transient artifact put
     "duval",
     duvalBulkCounty(1000),
     fakeCli,
-    {
-      beforeRun: async (service, _key, name) => {
-        if (service === "DatasetAssembler" && name === "commit-page") {
-          commitPageRuns++;
-          // Page 2 attempt 1: simulate transient artifact store write error (read-only dir).
-          if (commitPageRuns === 2) await chmod(assembledDir, 0o555);
-          // Page 2 attempt 2: restore storage writeability, then mutate line 26 in-place (same size!)
-          // so retry 1 trips archive_sha256 and retry 2 exercises the indexSha256 digest check.
-          if (commitPageRuns === 3) {
-            await chmod(assembledDir, 0o755);
-            const idxPath = join(savedOutDir, "index.jsonl");
-            const lines = (await readFile(idxPath, "utf8"))
-              .trimEnd()
-              .split("\n");
-            const rec = JSON.parse(lines[25]) as { archive_sha256: string };
-            const flipped =
-              (rec.archive_sha256[0] === "0" ? "1" : "0") +
-              rec.archive_sha256.slice(1);
-            lines[25] = lines[25].replace(rec.archive_sha256, flipped);
-            await writeFile(idxPath, lines.join("\n") + "\n");
-          }
-        }
-      },
-    },
+    onCommitPage(async (run) => {
+      // Page 2 attempt 1: simulate transient artifact store write error (read-only dir).
+      if (run === 2) await chmod(assembledDir, 0o555);
+      // Page 2 attempt 2: restore storage writeability, then mutate line 26 in-place (same size!)
+      // so retry 1 trips archive_sha256 and retry 2 exercises the indexSha256 digest check.
+      if (run === 3) {
+        await chmod(assembledDir, 0o755);
+        const idxPath = join(savedOutDir, "index.jsonl");
+        const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
+        const rec = JSON.parse(lines[25]) as { archive_sha256: string };
+        const flipped =
+          (rec.archive_sha256[0] === "0" ? "1" : "0") +
+          rec.archive_sha256.slice(1);
+        lines[25] = lines[25].replace(rec.archive_sha256, flipped);
+        await writeFile(idxPath, lines.join("\n") + "\n");
+      }
+    }),
   );
   t.after(() => chmod(assembledDir, 0o755).catch(() => {}));
 
@@ -1979,8 +1960,7 @@ test("damaged assembly index rebuilds automatically while transient artifact put
   );
 
   // Advance 1s -> automatically rebuilds and completes all 27 records!
-  h.advanceClock(1000);
-  await drainDispatch(h, { includeDelayed: true, maxSteps: 200 });
+  await stepDelayed(h, "DatasetAssembler", 1000);
   assert.equal(assembleRuns, 2);
   assert.equal((await trackerStatus(h, dsKey)).assembly?.status, "completed");
   assert.equal(
@@ -2024,7 +2004,6 @@ test("assembly passes per-dataset params and independent timeout without bleedin
   const seenAssembleCalls: Record<
     string,
     {
-      paramsFlag: boolean;
       params?: Record<string, unknown>;
       cliTimeoutMs: number;
       outerTimeoutMs?: number;
@@ -2041,14 +2020,12 @@ test("assembly passes per-dataset params and independent timeout without bleedin
     }
     if (args[0] === "prepare" && args[1] === "assemble") {
       const ds = cliFlag(args, "--dataset");
-      const paramsFlag = args.includes("--params");
-      const params = paramsFlag
+      const params = args.includes("--params")
         ? (JSON.parse(
             await readFile(cliFlag(args, "--params"), "utf8"),
           ) as Record<string, unknown>)
         : undefined;
       seenAssembleCalls[ds] = {
-        paramsFlag,
         params,
         cliTimeoutMs: Number(cliFlag(args, "--timeout-ms")),
         outerTimeoutMs,
@@ -2148,14 +2125,12 @@ test("assembly passes per-dataset params and independent timeout without bleedin
   });
   // parcels gets its own params + configured 1h timeout (and +60s outer grace), ignoring publish.timeoutMs (120s).
   assert.deepEqual(seenAssembleCalls.parcels, {
-    paramsFlag: true,
     params: { tax_year: 2026, sales_file_date: "2026-09-18" },
     cliTimeoutMs: 3600000,
     outerTimeoutMs: 3660000,
   });
   // sales_only gets NO params (no bleed from parcels!) and realistic independent default 30m timeout (+60s outer).
   assert.deepEqual(seenAssembleCalls.sales_only, {
-    paramsFlag: false,
     params: undefined,
     cliTimeoutMs: 1800000,
     outerTimeoutMs: 1860000,

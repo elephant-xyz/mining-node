@@ -1,9 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import {
+  hashStream,
+  inspectArtifactFile,
+  type ArtifactStore,
+} from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { resolveStateCounty } from "./fips.ts";
@@ -190,6 +194,9 @@ function assertCanonicalReportCounty(
     );
 }
 
+const errText = (e: unknown) =>
+  (e instanceof Error ? e.message : String(e)).slice(0, 300);
+
 async function guardedRun<T>(
   ctx: r.ObjectContext,
   name: string,
@@ -209,10 +216,7 @@ async function guardedRun<T>(
       return { outcome: "ok", value: await fn(checkOwner) };
     } catch (e) {
       if (e instanceof AssignmentAborted) return { outcome: "aborted" };
-      return {
-        outcome: "failed",
-        error: (e instanceof Error ? e.message : String(e)).slice(0, 300),
-      };
+      return { outcome: "failed", error: errText(e) };
     }
   });
 }
@@ -457,19 +461,6 @@ async function readIndexLinesPage(
   }
 }
 
-async function hashIndexFile(
-  indexPath: string,
-): Promise<{ sha256: string; bytes: number }> {
-  const hash = createHash("sha256");
-  let bytes = 0;
-  for await (const chunk of createReadStream(indexPath)) {
-    const buf = chunk as Buffer;
-    hash.update(buf);
-    bytes += buf.length;
-  }
-  return { sha256: hash.digest("hex"), bytes };
-}
-
 async function verifyAssembledIndex(
   outDir: string,
   declaredCount: number,
@@ -479,7 +470,7 @@ async function verifyAssembledIndex(
   const idxStat = await lstat(indexPath).catch(() => null);
   if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
     throw Error("Missing or unsafe assembly index.jsonl");
-  const indexIntegrity = await hashIndexFile(indexPath);
+  const indexIntegrity = await hashStream(createReadStream(indexPath));
 
   const seenKeys = new Set<string>();
   let offset = 0;
@@ -958,7 +949,9 @@ export function datasetAssembler(deps: {
                       `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
                     );
                   if (job!.scratchFailed && job!.indexSha256) {
-                    const actualIdx = await hashIndexFile(indexPath);
+                    const actualIdx = await hashStream(
+                      createReadStream(indexPath),
+                    );
                     if (actualIdx.sha256 !== job!.indexSha256)
                       throw Error(
                         "Assembly index.jsonl digest mismatch before commit",
@@ -991,12 +984,7 @@ export function datasetAssembler(deps: {
                     staged.push({ rec, abs, expected });
                   }
                 } catch (e) {
-                  return {
-                    scratchError: (e instanceof Error
-                      ? e.message
-                      : String(e)
-                    ).slice(0, 300),
-                  };
+                  return { scratchError: errText(e) };
                 }
 
                 const entries: {

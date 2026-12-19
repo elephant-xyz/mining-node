@@ -29,7 +29,7 @@ export type ArtifactIntegrity = {
   bytes: number;
 };
 
-async function hashStream(stream: Readable, maxBytes?: number) {
+export async function hashStream(stream: Readable, maxBytes?: number) {
   const hash = createHash("sha256");
   let bytes = 0;
   for await (const chunk of stream) {
