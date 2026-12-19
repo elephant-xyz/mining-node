@@ -17,6 +17,8 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
+// ponytail: per-advance cache avoids O(N) re-reads of rows.jsonl and
+// list-fetched.jsonl on each limit:1 streaming step for huge county CSVs.
 export type PrepareSession = {
   lines?: string[];
   fetched?: Set<string>;
@@ -307,10 +309,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       const line = row + "\n";
       await appendFile(fetchedPath, line);
       fetched.add(row);
-      if (o.session) {
-        o.session.fetchedSize =
-          (o.session.fetchedSize ?? 0) + Buffer.byteLength(line);
-      }
+      if (o.session) o.session.fetchedSize! += Buffer.byteLength(line);
     }
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
