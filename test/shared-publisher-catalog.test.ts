@@ -247,7 +247,6 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
     pageLength: 4,
     items: Array.from({ length: 4 }, (_, i) => ({
       idx: i,
-      eligible: true,
       slot: makeSyntheticWork(i, COMMIT_A, 1),
     })),
   });

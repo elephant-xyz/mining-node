@@ -1242,12 +1242,7 @@ export function sharedPublisher(deps: {
           title,
           body,
           cliVersion: version,
-          ...(reconciledMerged?.last
-            ? {
-                reconciledLast: reconciledMerged.last,
-                reconciledPublishedSlots: reconciledMerged.publishedSlots,
-              }
-            : {}),
+          reconciled: reconciledMerged,
         };
       });
     });
@@ -1283,10 +1278,9 @@ export function sharedPublisher(deps: {
       return succeed(ctx, s, buildStep.action, at);
     }
 
-    if (buildStep.reconciledLast) {
-      s.last = buildStep.reconciledLast;
-      s.counts.publishedSlots =
-        buildStep.reconciledPublishedSlots ?? s.counts.publishedSlots;
+    if (buildStep.reconciled?.last) {
+      s.last = buildStep.reconciled.last;
+      s.counts.publishedSlots = buildStep.reconciled.publishedSlots;
       ctx.set("status", s);
     }
 
@@ -1322,7 +1316,7 @@ export function sharedPublisher(deps: {
             await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
           },
         });
-        catalog.addCids([buildStep.cid]);
+        catalog.insertCid(buildStep.cid);
         return { ok: true as const };
       }),
     );

@@ -141,7 +141,6 @@ type CatalogOp =
     };
 
 type MetaRow = {
-  schema_version: number;
   active_pin: string | null;
   pin_cursor: number;
   ingested_works: number;
@@ -214,7 +213,6 @@ const SCHEMA_SQL = `
 
   CREATE TABLE IF NOT EXISTS works (
     work_id TEXT PRIMARY KEY,
-    slot_id TEXT NOT NULL,
     archive_sha256 TEXT NOT NULL,
     archive_bytes INTEGER NOT NULL,
     record_json TEXT NOT NULL
@@ -431,7 +429,7 @@ export class SharedPublisherCatalog {
   private rawMeta(): MetaRow {
     const row = this.db
       .prepare(
-        `SELECT schema_version, active_pin, pin_cursor, ingested_works, active_slots,
+        `SELECT active_pin, pin_cursor, ingested_works, active_slots,
                 legacy_adoption_json, pending_json, last_json, op_json
          FROM meta WHERE id = 1`,
       )
@@ -445,24 +443,16 @@ export class SharedPublisherCatalog {
 
   readMeta(): CatalogMeta {
     const row = this.rawMeta();
+    const parse = <T>(j: string | null): T | undefined =>
+      j ? (JSON.parse(j) as T) : undefined;
     return {
-      ...(row.active_pin !== null ? { activePin: row.active_pin } : {}),
+      activePin: row.active_pin ?? undefined,
       pinCursor: row.pin_cursor,
       ingestedWorks: row.ingested_works,
       activeSlots: row.active_slots,
-      ...(row.legacy_adoption_json
-        ? {
-            legacyAdoption: JSON.parse(
-              row.legacy_adoption_json,
-            ) as CatalogLegacyAdoption,
-          }
-        : {}),
-      ...(row.pending_json
-        ? { pending: JSON.parse(row.pending_json) as CatalogPendingMeta }
-        : {}),
-      ...(row.last_json
-        ? { last: JSON.parse(row.last_json) as CatalogLastMeta }
-        : {}),
+      legacyAdoption: parse<CatalogLegacyAdoption>(row.legacy_adoption_json),
+      pending: parse<CatalogPendingMeta>(row.pending_json),
+      last: parse<CatalogLastMeta>(row.last_json),
     };
   }
 
@@ -534,13 +524,22 @@ export class SharedPublisherCatalog {
       .run(op ? JSON.stringify(op) : null);
   }
 
+  private async startOp(op: CatalogOp) {
+    this.tx(() => this.setOp(op));
+    await this.runOp(op);
+  }
+
+  private async drain(step: () => number) {
+    while (this.tx(step) === MUTATE_CHUNK_SIZE) await yieldEventLoop();
+  }
+
   private syncActiveSlotsCount() {
     this.db.exec(
       "UPDATE meta SET active_slots = (SELECT COUNT(*) FROM slots) WHERE id = 1;",
     );
   }
 
-  private insertCid(cid: string) {
+  insertCid(cid: string) {
     this.db.prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)").run(cid);
   }
 
@@ -574,71 +573,44 @@ export class SharedPublisherCatalog {
          AND pending_work_id IS NULL
          AND staged_work_id IS NULL`,
     );
-    while (true) {
-      const processed = this.tx(() => {
-        const rows = selectChunk.all(...params, MUTATE_CHUNK_SIZE) as {
-          slot_id: string;
-          work_id: string;
-        }[];
-        if (!rows.length) return 0;
-        const displaced: string[] = [];
-        for (const row of rows) {
-          clearRow.run(row.slot_id);
-          deleteEmpty.run(row.slot_id);
-          displaced.push(row.work_id);
-        }
-        this.pruneWorkIds(displaced);
-        return rows.length;
-      });
-      if (processed < MUTATE_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
+    await this.drain(() => {
+      const rows = selectChunk.all(...params, MUTATE_CHUNK_SIZE) as {
+        slot_id: string;
+        work_id: string;
+      }[];
+      for (const row of rows) {
+        clearRow.run(row.slot_id);
+        deleteEmpty.run(row.slot_id);
+      }
+      this.pruneWorkIds(rows.map((r) => r.work_id));
+      return rows.length;
+    });
   }
 
-  private async clearAttemptSlots(options?: {
-    cid?: string;
-    exceptCid?: string;
-  }) {
+  private async clearAttempts(options?: { cid?: string; exceptCid?: string }) {
     const filter = options?.cid ?? options?.exceptCid ?? null;
+    const pred = options?.cid ? "cid = ?" : "cid IS NOT ?";
+    // Delete attempt metadata first so a crash mid-clear can never expose a truncated attempt.
+    this.tx(() => {
+      this.db.prepare(`DELETE FROM attempt_legacy WHERE ${pred}`).run(filter);
+      this.db.prepare(`DELETE FROM attempts WHERE ${pred}`).run(filter);
+    });
     const selectChunk = this.db.prepare(
-      options?.cid
-        ? "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid = ? LIMIT ?"
-        : "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid IS NOT ? LIMIT ?",
+      `SELECT cid, slot_id, work_id FROM attempt_slots WHERE ${pred} LIMIT ?`,
     );
     const delSlot = this.db.prepare(
       "DELETE FROM attempt_slots WHERE cid = ? AND slot_id = ?",
     );
-    while (true) {
-      const processed = this.tx(() => {
-        const rows = selectChunk.all(filter, MUTATE_CHUNK_SIZE) as {
-          cid: string;
-          slot_id: string;
-          work_id: string;
-        }[];
-        if (!rows.length) return 0;
-        const displaced: string[] = [];
-        for (const row of rows) {
-          delSlot.run(row.cid, row.slot_id);
-          displaced.push(row.work_id);
-        }
-        this.pruneWorkIds(displaced);
-        return rows.length;
-      });
-      if (processed < MUTATE_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
-  }
-
-  private async clearAllAttempts(exceptCid?: string) {
-    // Delete attempt metadata first so a crash mid-clear can never expose a truncated attempt.
-    this.tx(() => {
-      const filter = exceptCid ?? null;
-      this.db
-        .prepare("DELETE FROM attempt_legacy WHERE cid IS NOT ?")
-        .run(filter);
-      this.db.prepare("DELETE FROM attempts WHERE cid IS NOT ?").run(filter);
+    await this.drain(() => {
+      const rows = selectChunk.all(filter, MUTATE_CHUNK_SIZE) as {
+        cid: string;
+        slot_id: string;
+        work_id: string;
+      }[];
+      for (const row of rows) delSlot.run(row.cid, row.slot_id);
+      this.pruneWorkIds(rows.map((r) => r.work_id));
+      return rows.length;
     });
-    await this.clearAttemptSlots(exceptCid ? { exceptCid } : undefined);
   }
 
   private async pruneExcessAttempts() {
@@ -647,13 +619,7 @@ export class SharedPublisherCatalog {
         "SELECT cid FROM attempts ORDER BY created_at DESC LIMIT -1 OFFSET ?",
       )
       .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
-    for (const { cid } of old) {
-      this.tx(() => {
-        this.db.prepare("DELETE FROM attempt_legacy WHERE cid = ?").run(cid);
-        this.db.prepare("DELETE FROM attempts WHERE cid = ?").run(cid);
-      });
-      await this.clearAttemptSlots({ cid });
-    }
+    for (const { cid } of old) await this.clearAttempts({ cid });
   }
 
   private async copyAttemptSlotsToColumn(
@@ -759,7 +725,7 @@ export class SharedPublisherCatalog {
 
       case "clear-pending": {
         await this.clearColumnWhere("pending_work_id");
-        await this.clearAllAttempts();
+        await this.clearAttempts();
         this.tx(() => {
           this.db.exec("UPDATE legacy_records SET is_pending = 0;");
           this.db.exec(
@@ -790,33 +756,28 @@ export class SharedPublisherCatalog {
           const promote = this.db.prepare(
             "UPDATE slots SET published_work_id = ?, pending_work_id = NULL WHERE slot_id = ?",
           );
-          while (true) {
-            const processed = this.tx(() => {
-              const rows = sel.all(MUTATE_CHUNK_SIZE) as {
-                slot_id: string;
-                pending_work_id: string;
-                published_work_id: string | null;
-              }[];
-              if (!rows.length) return 0;
-              const displaced: string[] = [];
-              for (const row of rows) {
-                promote.run(row.pending_work_id, row.slot_id);
-                if (
-                  row.published_work_id &&
-                  row.published_work_id !== row.pending_work_id
-                )
-                  displaced.push(row.published_work_id);
-              }
-              if (displaced.length) this.pruneWorkIds(displaced);
-              return rows.length;
-            });
-            if (processed < MUTATE_CHUNK_SIZE) break;
-            await yieldEventLoop();
-          }
+          await this.drain(() => {
+            const rows = sel.all(MUTATE_CHUNK_SIZE) as {
+              slot_id: string;
+              pending_work_id: string;
+              published_work_id: string | null;
+            }[];
+            const displaced: string[] = [];
+            for (const row of rows) {
+              promote.run(row.pending_work_id, row.slot_id);
+              if (
+                row.published_work_id &&
+                row.published_work_id !== row.pending_work_id
+              )
+                displaced.push(row.published_work_id);
+            }
+            if (displaced.length) this.pruneWorkIds(displaced);
+            return rows.length;
+          });
           phase = 3;
           this.tx(() => this.setOp({ ...op, phase: 3 }));
         }
-        await this.clearAllAttempts(op.keepAttemptCid);
+        await this.clearAttempts({ exceptCid: op.keepAttemptCid });
         this.tx(() => {
           const pending = this.readMeta().pending;
           this.db.exec(
@@ -859,7 +820,7 @@ export class SharedPublisherCatalog {
             op.cid,
           );
           phase = 2;
-          this.tx(() => this.setOp({ ...op, phase: 2, afterSlot: "" }));
+          this.tx(() => this.setOp({ ...op, phase: 2 }));
         }
         if (phase === 2) {
           await this.copyAttemptSlotsToColumn(
@@ -902,7 +863,7 @@ export class SharedPublisherCatalog {
             this.db.exec("UPDATE meta SET pending_json = NULL WHERE id = 1;");
           }
         });
-        await this.clearAllAttempts(op.keepAttemptCid);
+        await this.clearAttempts({ exceptCid: op.keepAttemptCid });
         this.tx(() => {
           this.setOp(null);
           this.syncActiveSlotsCount();
@@ -976,7 +937,7 @@ export class SharedPublisherCatalog {
             op.cid,
           );
           phase = 2;
-          this.tx(() => this.setOp({ ...op, phase: 2, afterSlot: "" }));
+          this.tx(() => this.setOp({ ...op, phase: 2 }));
         }
         if (phase === 2) {
           await this.copyAttemptSlotsToColumn(
@@ -1015,7 +976,7 @@ export class SharedPublisherCatalog {
               .run(JSON.stringify(pending));
           }
         });
-        await this.clearAllAttempts();
+        await this.clearAttempts();
         this.tx(() => {
           this.setOp(null);
           this.syncActiveSlotsCount();
@@ -1058,7 +1019,7 @@ export class SharedPublisherCatalog {
           op.afterSlot ?? "",
           (afterSlot) => this.setOp({ ...op, afterSlot }),
         );
-        await this.clearAllAttempts();
+        await this.clearAttempts();
         this.tx(() => {
           this.db.exec(
             "UPDATE legacy_records SET is_published = 1, is_pending = 0;",
@@ -1088,12 +1049,6 @@ export class SharedPublisherCatalog {
     return Boolean(
       this.db.prepare("SELECT 1 FROM cids WHERE cid = ? LIMIT 1").get(cid),
     );
-  }
-
-  addCids(cids: readonly (string | undefined)[]) {
-    this.tx(() => {
-      for (const cid of cids) if (cid) this.insertCid(cid);
-    });
   }
 
   readAttempt(cid: string): AttemptMeta | null {
@@ -1170,9 +1125,7 @@ export class SharedPublisherCatalog {
   async switchPin(targetPin: string): Promise<CatalogMeta> {
     const current = this.readMeta();
     if (current.activePin === targetPin) return current;
-    const op: CatalogOp = { kind: "switch-pin", targetPin };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    await this.startOp({ kind: "switch-pin", targetPin });
     return this.readMeta();
   }
 
@@ -1198,8 +1151,8 @@ export class SharedPublisherCatalog {
       );
       const insWork = this.db.prepare(
         `INSERT OR REPLACE INTO works
-           (work_id, slot_id, archive_sha256, archive_bytes, record_json)
-         VALUES (?, ?, ?, ?, ?)`,
+           (work_id, archive_sha256, archive_bytes, record_json)
+         VALUES (?, ?, ?, ?)`,
       );
       const upsertSlot = this.db.prepare(
         `INSERT INTO slots (slot_id, staged_work_id) VALUES (?, ?)
@@ -1218,7 +1171,6 @@ export class SharedPublisherCatalog {
           | undefined;
         insWork.run(
           slot.workId,
-          slot.slotId,
           slot.archive.sha256,
           slot.archive.bytes,
           JSON.stringify(slot),
@@ -1384,20 +1336,8 @@ export class SharedPublisherCatalog {
   }
 
   async recordAttemptFromEffective(meta: AttemptMeta, createdAt: number) {
-    // Delete the attempt row first so a crash during slot cleanup can never expose a truncated attempt.
-    this.tx(() => {
-      this.db.prepare("DELETE FROM attempt_legacy WHERE cid = ?").run(meta.cid);
-      this.db.prepare("DELETE FROM attempts WHERE cid = ?").run(meta.cid);
-    });
-    await this.clearAttemptSlots({ cid: meta.cid });
-    const op: CatalogOp = {
-      kind: "snapshot-attempt",
-      meta,
-      createdAt,
-      afterSlot: "",
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    await this.clearAttempts({ cid: meta.cid });
+    await this.startOp({ kind: "snapshot-attempt", meta, createdAt });
   }
 
   async commitAttemptToPending(
@@ -1405,16 +1345,13 @@ export class SharedPublisherCatalog {
     pr: string,
     proposedAt: number,
   ): Promise<CatalogPendingMeta> {
-    const op: CatalogOp = {
+    await this.startOp({
       kind: "commit-attempt-pending",
       phase: 1,
       cid,
       pr,
       proposedAt,
-      afterSlot: "",
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    });
     const pending = this.readMeta().pending;
     if (!pending)
       throw new Blocked(`Missing attempt snapshot ${cid} when recording PR`);
@@ -1422,9 +1359,7 @@ export class SharedPublisherCatalog {
   }
 
   async clearPending(): Promise<void> {
-    const op: CatalogOp = { kind: "clear-pending" };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    await this.startOp({ kind: "clear-pending" });
   }
 
   async promotePendingToPublished(
@@ -1432,15 +1367,13 @@ export class SharedPublisherCatalog {
     pr?: string,
     keepAttemptCid?: string,
   ): Promise<{ last?: CatalogLastMeta; publishedSlots: number }> {
-    const op: CatalogOp = {
+    await this.startOp({
       kind: "promote-pending",
       phase: 1,
-      ...(pr ? { pr } : {}),
-      ...(keepAttemptCid ? { keepAttemptCid } : {}),
+      pr,
+      keepAttemptCid,
       publishedAt,
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    });
     return {
       last: this.readMeta().last,
       publishedSlots: this.publishedSlotsCount(),
@@ -1453,17 +1386,14 @@ export class SharedPublisherCatalog {
     pr?: string,
     keepAttemptCid?: string,
   ): Promise<{ last?: CatalogLastMeta; publishedSlots: number }> {
-    const op: CatalogOp = {
+    await this.startOp({
       kind: "promote-attempt",
       phase: 1,
       cid,
-      ...(pr ? { pr } : {}),
-      ...(keepAttemptCid ? { keepAttemptCid } : {}),
+      pr,
+      keepAttemptCid,
       publishedAt,
-      afterSlot: "",
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    });
     return {
       last: this.readMeta().last,
       publishedSlots: this.publishedSlotsCount(),
@@ -1475,15 +1405,12 @@ export class SharedPublisherCatalog {
     slotCount: number,
     changedCount: number,
   ): Promise<CatalogPendingMeta | undefined> {
-    const op: CatalogOp = {
+    await this.startOp({
       kind: "update-pending-effective",
       snapshotHash,
       slotCount,
       changedCount,
-      afterSlot: "",
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    });
     return this.readMeta().pending;
   }
 
@@ -1495,13 +1422,7 @@ export class SharedPublisherCatalog {
     slotCount: number;
     publishedAt: number;
   }): Promise<{ last: CatalogLastMeta; publishedSlots: number }> {
-    const op: CatalogOp = {
-      kind: "recover-published-effective",
-      ...input,
-      afterSlot: "",
-    };
-    this.tx(() => this.setOp(op));
-    await this.runOp(op);
+    await this.startOp({ kind: "recover-published-effective", ...input });
     return {
       last: this.readMeta().last!,
       publishedSlots: this.publishedSlotsCount(),
