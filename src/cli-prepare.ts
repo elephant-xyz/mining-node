@@ -18,7 +18,6 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 export type PrepareSession = {
-  runDir?: string;
   lines?: string[];
   fetched?: Set<string>;
   fetchedSize?: number;
@@ -168,12 +167,6 @@ export async function listRows(list: object[], completedDir: string) {
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!o.list) validateRange(o);
   if (o.session) {
-    if (o.session.runDir !== o.runDir) {
-      o.session.runDir = o.runDir;
-      delete o.session.lines;
-      delete o.session.fetched;
-      delete o.session.fetchedSize;
-    }
     o.session.initialFailed = 0;
     o.session.failedConsumed = 0;
   }
@@ -230,18 +223,16 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
   let fetched: Set<string> | undefined;
   if (o.list) {
-    const diskSize = o.session?.fetched
-      ? ((await stat(fetchedPath).catch(() => null))?.size ?? 0)
-      : -1;
-    if (o.session?.fetched && diskSize === o.session.fetchedSize) {
-      fetched = o.session.fetched;
+    const s = o.session;
+    if (
+      s?.fetched &&
+      s.fetchedSize === ((await stat(fetchedPath).catch(() => null))?.size ?? 0)
+    ) {
+      fetched = s.fetched;
     } else {
       const loaded = await loadFetched(fetchedPath);
       fetched = loaded.rows;
-      if (o.session) {
-        o.session.fetched = fetched;
-        o.session.fetchedSize = loaded.size;
-      }
+      if (s) Object.assign(s, { fetched, fetchedSize: loaded.size });
     }
   }
   let lines: string[];

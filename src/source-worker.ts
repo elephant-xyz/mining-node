@@ -350,18 +350,14 @@ export function sourceWorker(deps: {
             ): Promise<BatchOutcome> => {
               let remaining = resolved.batchSize ?? 10;
               let retryBudget: number | undefined;
-              let more = false;
-              let retryOnly = false;
-              let stopped: BatchStep["stopped"];
+              let out: BatchOutcome = { more: false, retryOnly: false };
               while (remaining > 0) {
                 const stepRun = await step("prepare", () =>
                   runStep(runId, date, loadRows),
                 );
                 await handoffDelivered(stepRun.delivered);
                 s.prepared = (s.prepared ?? 0) + stepRun.fetched;
-                more = stepRun.more;
-                retryOnly = stepRun.retryOnly;
-                stopped = stepRun.stopped;
+                out = stepRun;
                 if (stepRun.drainedPending) {
                   remaining -= stepRun.delivered.length;
                   continue;
@@ -370,10 +366,10 @@ export function sourceWorker(deps: {
                 retryBudget =
                   (retryBudget ?? stepRun.initialFailed) -
                   stepRun.failedConsumed;
-                if (stopped || !more || !stepRun.complete) break;
-                if (retryOnly && retryBudget <= 0) break;
+                if (out.stopped || !out.more || !stepRun.complete) break;
+                if (out.retryOnly && retryBudget <= 0) break;
               }
-              return { more, retryOnly, stopped };
+              return out;
             };
 
             const handoffRunComplete = async () => {
