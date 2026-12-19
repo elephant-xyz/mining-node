@@ -3,7 +3,7 @@ import { createServer } from "node:http2";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { readConfig } from "./config.ts";
-import { services } from "./services.ts";
+import { services, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
 
 export async function start({
@@ -12,16 +12,18 @@ export async function start({
   ingress,
   port,
   interval = 5000,
+  serviceOptions,
 }: {
   config: string;
   admin: string;
   ingress: string;
   port: number;
   interval?: number;
+  serviceOptions?: ServiceOptions;
 }) {
   const load = async () => readConfig(await readFile(config, "utf8"));
   const initial = await load();
-  const runtime = services(initial, ingress, load);
+  const runtime = services(initial, ingress, load, serviceOptions);
   const server = createServer(
     r.createEndpointHandler({ services: runtime.definitions }),
   );

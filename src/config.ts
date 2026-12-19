@@ -5,7 +5,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
-const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+export const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const logicalId = z.string().regex(logicalIdPattern);
 const dataGroupName = z
   .string()
@@ -225,7 +225,10 @@ const source = z
     if (publish?.enabled && (dataGroups || prepare))
       publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
     if (dataGroups) {
-      if (new Set(dataGroups).size !== dataGroups.length)
+      if (
+        new Set(dataGroups.map((g) => g.toLowerCase())).size !==
+        dataGroups.length
+      )
         ctx.addIssue({
           code: "custom",
           path: ["dataGroups"],
@@ -491,15 +494,17 @@ function validateBackfill(
     throw Error(label + " invalid backfill");
 }
 
-export function readConfig(yaml: string): Config {
-  const parsed = schema.parse(parse(yaml, { maxAliasCount: 0 }));
-  const counties: Record<string, CountyConfig> = {};
-  for (const [name, c] of Object.entries(parsed.counties))
-    counties[name] = "dataGroups" in c ? { ...c, site: c.site ?? name } : c;
-  const cfg: Config = { ...parsed, counties };
+export type InteractiveEndpoint = {
+  label: string;
+  target: Pick<
+    ResolvedSourceConfig,
+    "site" | "profileDir" | "interactiveBrowser"
+  >;
+};
+
+export function policyTracker() {
   const sites = new Map<string, string>();
   const groups = new Map<string, number>();
-  const enabledEndpoints: { label: string; target: AccessTarget }[] = [];
   const recordGroup = (group?: PacingPolicy["group"]) => {
     if (!group) return;
     if (groups.has(group.name) && groups.get(group.name) !== group.minGapMs)
@@ -513,6 +518,35 @@ export function readConfig(yaml: string): Config {
       throw Error("Inconsistent site policy for " + site);
     sites.set(site, settings);
   };
+  return { recordGroup, recordSite };
+}
+
+export function checkInteractiveIsolation(
+  endpoints: readonly InteractiveEndpoint[],
+  scope: readonly InteractiveEndpoint[] = endpoints,
+) {
+  const collides = (a: InteractiveEndpoint, b: InteractiveEndpoint) =>
+    a !== b &&
+    (a.target.site === b.target.site ||
+      (a.target.profileDir &&
+        b.target.profileDir &&
+        resolve(a.target.profileDir) === resolve(b.target.profileDir)));
+  for (const current of endpoints) {
+    if (!current.target.interactiveBrowser) continue;
+    const against = scope.includes(current) ? endpoints : scope;
+    if (against.some((other) => collides(current, other)))
+      throw Error(current.label + " needs a dedicated site and profile");
+  }
+}
+
+export function readConfig(yaml: string): Config {
+  const parsed = schema.parse(parse(yaml, { maxAliasCount: 0 }));
+  const counties: Record<string, CountyConfig> = {};
+  for (const [name, c] of Object.entries(parsed.counties))
+    counties[name] = "dataGroups" in c ? { ...c, site: c.site ?? name } : c;
+  const cfg: Config = { ...parsed, counties };
+  const { recordGroup, recordSite } = policyTracker();
+  const enabledEndpoints: InteractiveEndpoint[] = [];
   for (const [name, c] of Object.entries(cfg.counties)) {
     validateAccess(name, c, c.enabled);
     if (
@@ -556,19 +590,6 @@ export function readConfig(yaml: string): Config {
     recordSite(c.site, c.pacing);
     enabledEndpoints.push({ label: name, target: c });
   }
-  for (const current of enabledEndpoints) {
-    if (!current.target.interactiveBrowser) continue;
-    if (
-      enabledEndpoints.some(
-        (other) =>
-          other !== current &&
-          (other.target.site === current.target.site ||
-            (other.target.profileDir &&
-              resolve(other.target.profileDir) ===
-                resolve(current.target.profileDir!))),
-      )
-    )
-      throw Error(current.label + " needs a dedicated site and profile");
-  }
+  checkInteractiveIsolation(enabledEndpoints);
   return cfg;
 }

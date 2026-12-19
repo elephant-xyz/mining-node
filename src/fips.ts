@@ -3201,3 +3201,40 @@ export function resolveCounty(name: string, c: CountyInput) {
 export function countyFips(name: string, c: CountyInput): string | undefined {
   return resolveCounty(name, c).fips;
 }
+
+export function resolveStateCounty(
+  state: string,
+  countyName: string,
+): { county: string; fips: string } | null {
+  const r = resolveCounty(countyName, { state });
+  return r.fips ? { county: r.county, fips: r.fips } : null;
+}
+
+// Strict canonical identity check for shared-input counties: rejects unknown
+// counties and any mismatch between state, entry name, and explicit FIPS.
+export function canonicalCounty(
+  name: string,
+  c: { state: string; fips?: string },
+): { county: string; scriptCounty: string; fips: string } {
+  const fromName = resolveStateCounty(c.state, name);
+  const fromFips = c.fips
+    ? countyByFips.get(c.state + "/" + c.fips)
+    : undefined;
+  if (c.fips) {
+    if (!fromFips)
+      throw Error(`FIPS ${c.fips} does not match any county in ${c.state}`);
+    if (fromName && fromName.county !== fromFips)
+      throw Error(
+        `County ${name} (${fromName.fips}) conflicts with FIPS ${c.fips} (${fromFips})`,
+      );
+  }
+  const county = fromName?.county ?? fromFips;
+  const fips = c.fips ?? fromName?.fips;
+  if (!county || !fips)
+    throw Error(`Unknown canonical county ${name} in ${c.state}`);
+  return {
+    county,
+    scriptCounty: county.replaceAll("-", " "),
+    fips,
+  };
+}

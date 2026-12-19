@@ -68,8 +68,52 @@ export function report(
 
 import * as r from "@restatedev/restate-sdk";
 import { setTimeout as wait } from "node:timers/promises";
-import type { Config } from "./config.ts";
+import {
+  isSharedInputCounty,
+  resolveSourceConfig,
+  type Config,
+  type PacingPolicy,
+} from "./config.ts";
 import type { Gate } from "./runner.ts";
+
+export type PacingTarget = {
+  county: string;
+  sourceId?: string;
+  site: string;
+  pacing: PacingPolicy;
+};
+
+function resolvePacingTarget(
+  cfg: Config | null,
+  county: string,
+  sourceId?: string,
+) {
+  const c = cfg?.counties[county];
+  if (!c) return null;
+  if (sourceId !== undefined) {
+    if (!isSharedInputCounty(c)) return null;
+    try {
+      const source = resolveSourceConfig(c, sourceId);
+      return {
+        enabled: c.enabled,
+        site: source.site,
+        pacing: source.pacing,
+        leaseMs: Math.max(300000, source.timeoutMs + 120000),
+      };
+    } catch {
+      return null;
+    }
+  }
+  if (isSharedInputCounty(c)) return null;
+  return {
+    enabled: c.enabled,
+    site: c.site,
+    pacing: c.pacing,
+    leaseMs: c.prepare
+      ? Math.max(300000, c.prepare.timeoutMs + 120000)
+      : undefined,
+  };
+}
 // A provider can throttle several independent clerk sites together.
 // Never share their challenge clearances, ownership, or daily accounting.
 export const providerPacer = r.object({
@@ -95,22 +139,24 @@ export function sitePacer(load: () => Promise<Config>) {
   return r.object({
     name: "SitePacer",
     handlers: {
-      acquire: async (ctx: r.ObjectContext, { county }: { county: string }) => {
-        const c = await ctx.run("policy", async () => {
+      acquire: async (
+        ctx: r.ObjectContext,
+        { county, sourceId }: { county: string; sourceId?: string },
+      ) => {
+        const target = await ctx.run("policy", async () => {
           const cfg = await load().catch(() => null);
-          return cfg?.counties[county] ?? null;
+          return resolvePacingTarget(cfg, county, sourceId);
         });
-        if (!c?.enabled || c.site !== ctx.key) return { blocked: true };
+        if (!target?.enabled || target.site !== ctx.key)
+          return { blocked: true };
         const { state, ...decision } = permit(
           (await ctx.get<State>("site")) ?? undefined,
-          c.pacing,
+          target.pacing,
           await ctx.date.now(),
           ctx.rand.uuidv4(),
-          c.prepare
-            ? Math.max(300000, c.prepare.timeoutMs + 120000)
-            : undefined,
+          target.leaseMs,
         );
-        const group = c.pacing.group;
+        const group = target.pacing.group;
         if (decision.id && group) {
           const delay = await ctx
             .objectClient(providerPacer, group.name)
@@ -119,7 +165,7 @@ export function sitePacer(load: () => Promise<Config>) {
           (state.groups ??= {})[decision.id] = group.name;
         }
         ctx.set("site", state);
-        ctx.set("clear", c.pacing.clearChallenge);
+        ctx.set("clear", target.pacing.clearChallenge);
         return decision;
       },
       release: async (
@@ -143,7 +189,9 @@ export function sitePacer(load: () => Promise<Config>) {
       },
       challenge: async (
         ctx: r.ObjectContext,
-        request: { id: string } | { county: string; clear: number },
+        request:
+          | { id: string }
+          | { county: string; sourceId?: string; clear: number },
       ) => {
         let state = await ctx.get<State>("site");
         // A late challenge must never lower a newer hold.
@@ -155,13 +203,12 @@ export function sitePacer(load: () => Promise<Config>) {
           if (!state?.leases[request.id]) return false;
           state.challengedAt = clear;
         } else {
-          const c = await ctx.run(
-            "policy",
-            async () => (await load()).counties[request.county] ?? null,
+          const target = await ctx.run("policy", async () =>
+            resolvePacingTarget(await load(), request.county, request.sourceId),
           );
           if (
-            c?.site !== ctx.key ||
-            request.clear !== c.pacing.clearChallenge ||
+            target?.site !== ctx.key ||
+            request.clear !== target.pacing.clearChallenge ||
             request.clear < clear
           )
             return false;
@@ -181,10 +228,11 @@ export function sitePacer(load: () => Promise<Config>) {
 
 export function requestGate(
   ingress: string,
-  c: County,
+  c: PacingTarget,
   verify: () => Promise<void>,
   starts: Map<string, Promise<number>>,
 ): Gate & { blocked: boolean } {
+  const payload = { county: c.county, sourceId: c.sourceId };
   async function post<T>(method: string, body: object): Promise<T> {
     const res = await fetch(ingress + "/SitePacer/" + c.site + "/" + method, {
       method: "POST",
@@ -216,7 +264,7 @@ export function requestGate(
           await verify();
           const decision = await post<{ id?: string; wait?: number }>(
             "acquire",
-            { county: c.county },
+            payload,
           );
           if (decision.id) {
             next =
@@ -244,7 +292,7 @@ export function requestGate(
           "challenge",
           current
             ? { id: current }
-            : { county: c.county, clear: c.pacing.clearChallenge },
+            : { ...payload, clear: c.pacing.clearChallenge },
         ))
       )
         throw Error("Challenge could not be recorded");

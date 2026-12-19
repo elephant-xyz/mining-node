@@ -31,6 +31,11 @@ export type PrepareOptions = {
   timeoutMs: number;
   limit?: number; // fetch at most this many records in this batch
   receipt: string;
+  onDelivered?: (record: {
+    recordIndex: number;
+    row: string;
+    archivePath: string;
+  }) => Promise<void>;
   log?: (line: string) => void;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -253,12 +258,12 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!saved) await save();
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
   const deliver = async (n: number) => {
-    await rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip")).catch(
-      (e) => {
-        if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
-      },
-    );
+    const archivePath = join(o.runDir, "prepared", name(n) + ".zip");
+    await rename(staged(n), archivePath).catch((e) => {
+      if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
+    });
     const row = lines[n - 1];
+    await o.onDelivered?.({ recordIndex: n, row, archivePath });
     if (fetched && !fetched.has(row)) {
       await appendFile(fetchedPath, row + "\n");
       fetched.add(row);
@@ -266,7 +271,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
-  if (saved?.ready) await deliver(saved.ready);
+  if (saved?.ready) {
+    await deliver(saved.ready);
+    await save();
+  }
   // New rows first, then at most one attempt per outstanding failure.
   const total = lines.length - next + run.failed.length;
   let attempts = 0;
@@ -311,6 +319,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       log(`${o.county}: ${o.from} record ${n} failed: ${error}`);
     }
   }
+  await save();
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
   if (!run.more) {
