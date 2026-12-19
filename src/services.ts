@@ -3,7 +3,7 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
-import type { Config, County } from "./config.ts";
+import { isSharedInputCounty, type Config, type County } from "./config.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -62,6 +62,8 @@ export function services(
   const starts = new Map<string, Promise<number>>();
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
+    if (isSharedInputCounty(c))
+      throw Error(c.county + " uses dataGroups, not legacy document downloads");
     const access = gate(c);
     try {
       const t = Date.now();
@@ -387,7 +389,13 @@ export function services(
   async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
     const now = await ctx.date.now();
     for (const [name, c] of Object.entries(cfg.counties)) {
-      if (c.prepare || !c.publish?.enabled || c.owner !== cfg.nodeId) continue;
+      if (
+        c.prepare ||
+        isSharedInputCounty(c) ||
+        !c.publish?.enabled ||
+        c.owner !== cfg.nodeId
+      )
+        continue;
       const busy = await ctx.get<number>("publishing:" + name);
       // A run can take hours; a lost completion frees the county after a day.
       if (busy && now - busy < 86400000) continue;
@@ -515,6 +523,10 @@ export function services(
         for (const [name, c] of Object.entries(cfg.counties)) {
           if (!c.enabled) {
             counties[name] = "disabled";
+            continue;
+          }
+          if (isSharedInputCounty(c)) {
+            counties[name] = "unscheduled";
             continue;
           }
           const site = await ctx.objectClient(pacer, c.site).status();

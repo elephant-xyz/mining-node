@@ -1,0 +1,709 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  isSharedInputCounty,
+  readConfig,
+  requestedDataGroups,
+  resolveSourceConfig,
+} from "../src/config.ts";
+import { resolveCounty } from "../src/fips.ts";
+import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
+import { prepareCounty } from "../src/prepare-cli.ts";
+import { dryRunCounty } from "../src/publish-cli.ts";
+import { publishCounty } from "../src/publish-run.ts";
+import { services } from "../src/services.ts";
+
+const base = (counties: Record<string, unknown>) =>
+  readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      counties,
+    }),
+  );
+
+test("parses a multi-group county without legacy Mortgage fallback and round-trips cleanly", () => {
+  const cfg = base({
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      state: "AZ",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County", "Tax"],
+      sources: {
+        assessor: {
+          list: "/data/ids.csv",
+          pacing: { minGapMs: 1500, concurrency: 1 },
+        },
+      },
+      publish: { enabled: true, dryRun: false },
+    },
+  });
+  const c = cfg.counties.pinal;
+  assert.equal(isSharedInputCounty(c), true);
+  assert.equal(c.dataGroup, undefined);
+  assert.deepEqual(c.dataGroups, ["County", "Tax"]);
+  assert.deepEqual(requestedDataGroups(c), ["County", "Tax"]);
+  assert.equal(c.site, "pinal");
+  assert.equal(c.sources?.assessor?.list, "/data/ids.csv");
+  assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
+  assert.equal(c.publish?.dryRun, false);
+  // Serialized config must re-parse identically without injecting legacy fields.
+  assert.deepEqual(readConfig(JSON.stringify(cfg)), cfg);
+});
+
+test("validates dataGroups, logical source IDs, and rejects mixing legacy and shared-input modes", () => {
+  const shared = {
+    owner: "studio",
+    state: "CA",
+    hosts: ["services1.example.org"],
+    dataGroups: ["Property Improvement", "Sales History"],
+  };
+  const parsed = base({
+    sacramento: {
+      ...shared,
+      sources: {
+        a: {},
+        services1: {},
+        "parcel_detail-2": {},
+        ["a" + "b".repeat(63)]: {},
+      },
+    },
+  }).counties.sacramento;
+  assert.deepEqual(parsed.dataGroups, [
+    "Property Improvement",
+    "Sales History",
+  ]);
+
+  // Reject empty, duplicate, or malformed dataGroups.
+  assert.throws(() => base({ pinal: { ...shared, dataGroups: [] } }));
+  assert.throws(
+    () => base({ pinal: { ...shared, dataGroups: ["County", "County"] } }),
+    /duplicate/i,
+  );
+  for (const bad of ["county", "Sales  History", "", "County/Tax"])
+    assert.throws(() => base({ pinal: { ...shared, dataGroups: [bad] } }));
+
+  // Reject mixing dataGroups with legacy fields.
+  for (const mixed of [
+    { dataGroup: "Tax" },
+    { prepare: { source: "assessor.example.org" } },
+    { packagePath: "/tmp/h.zip", sha256: "a".repeat(64) },
+    { docTypes: ["MTG"] },
+  ])
+    assert.throws(
+      () => base({ pinal: { ...shared, ...mixed } }),
+      /cannot combine dataGroups/i,
+    );
+
+  // Reject sources without dataGroups.
+  assert.throws(
+    () =>
+      base({
+        duval: {
+          owner: "studio",
+          state: "FL",
+          site: "acclaim",
+          hosts: ["or.duvalclerk.com"],
+          docTypes: ["MTG"],
+          packagePath: "/tmp/duval.zip",
+          sha256: "a".repeat(64),
+          sources: { assessor: {} },
+        },
+      }),
+    /sources require dataGroups/i,
+  );
+
+  // Reject invalid logical source IDs (must start with lowercase letter, <= 64 chars).
+  for (const badId of [
+    "1assessor",
+    "-assessor",
+    "_assessor",
+    "Assessor",
+    "assessor.example.org",
+    "../assessor",
+    "a" + "b".repeat(64),
+  ])
+    assert.throws(() =>
+      base({ pinal: { ...shared, sources: { [badId]: {} } } }),
+    );
+
+  // Legacy counties still require site and keep their single dataGroup.
+  const legacy = base({
+    duval: {
+      owner: "studio",
+      state: "FL",
+      site: "acclaim",
+      hosts: ["or.duvalclerk.com"],
+      docTypes: ["MTG"],
+      packagePath: "/tmp/duval.zip",
+      sha256: "a".repeat(64),
+    },
+  }).counties.duval;
+  assert.equal(isSharedInputCounty(legacy), false);
+  assert.equal(legacy.dataGroup, "Mortgage");
+  assert.deepEqual(requestedDataGroups(legacy), ["Mortgage"]);
+  assert.throws(
+    () =>
+      base({
+        duval: {
+          owner: "studio",
+          state: "FL",
+          hosts: ["or.duvalclerk.com"],
+          docTypes: ["MTG"],
+          packagePath: "/tmp/duval.zip",
+          sha256: "a".repeat(64),
+        },
+      }),
+    /site/,
+  );
+});
+
+test("resolves per-source pacing, list, params, and defaults while isolating source pacing sites", () => {
+  const cfg = base({
+    sacramento: {
+      enabled: true,
+      owner: "studio",
+      state: "CA",
+      site: "sacramento",
+      hosts: ["services1.example.org", "services5.example.org"],
+      dataGroups: ["Property Improvement"],
+      params: { shared: "yes", layer: 0 },
+      pacing: {
+        minGapMs: 2000,
+        dailyCap: 5000,
+        concurrency: 1,
+        clearChallenge: 2,
+      },
+      backfill: { startFrom: "2026-12-01", through: "2026-01-01" },
+      sources: {
+        services1: {
+          list: "/data/s1.csv",
+          params: { layer: 1 },
+          batchSize: 25,
+          timeoutMs: 120000,
+          retryMs: 30000,
+          pacing: { minGapMs: 1500, concurrency: 3 },
+        },
+        services5: {
+          site: "sacramento-s5",
+          pacing: { minGapMs: 4000, concurrency: 1 },
+        },
+      },
+    },
+  });
+  const c = cfg.counties.sacramento;
+  assert.ok(isSharedInputCounty(c));
+
+  const s1 = resolveSourceConfig(c, "services1");
+  assert.equal(s1.sourceId, "services1");
+  assert.equal(s1.site, "sacramento:services1");
+  assert.equal(s1.list, "/data/s1.csv");
+  assert.equal(s1.backfill, undefined);
+  assert.equal(s1.recent, undefined);
+  assert.deepEqual(s1.params, { shared: "yes", layer: 1 });
+  assert.equal(s1.batchSize, 25);
+  assert.equal(s1.timeoutMs, 120000);
+  assert.equal(s1.retryMs, 30000);
+  assert.deepEqual(s1.pacing, {
+    minGapMs: 1500,
+    dailyCap: 5000,
+    concurrency: 3,
+    clearChallenge: 2,
+  });
+
+  const s5 = resolveSourceConfig(c, "services5");
+  assert.equal(s5.site, "sacramento-s5");
+  assert.equal(s5.list, undefined);
+  assert.deepEqual(s5.backfill, {
+    startFrom: "2026-12-01",
+    through: "2026-01-01",
+    pass: "initial",
+  });
+  assert.deepEqual(s5.pacing, {
+    minGapMs: 4000,
+    dailyCap: 5000,
+    concurrency: 1,
+    clearChallenge: 2,
+  });
+
+  // Unconfigured planned source inherits county defaults; prototype names stay safe.
+  const unlisted = resolveSourceConfig(c, "constructor");
+  assert.equal(unlisted.site, "sacramento:constructor");
+  assert.deepEqual(unlisted.params, { shared: "yes", layer: 0 });
+  assert.equal(unlisted.timeoutMs, 300000);
+  assert.deepEqual(unlisted.pacing, c.pacing);
+
+  // Invalid source IDs are rejected by resolveSourceConfig.
+  assert.throws(() => resolveSourceConfig(c, "Bad.Host"), /source/i);
+
+  // Reject bad pacing bounds and unknown keys on a source.
+  const withSource = (src: object) =>
+    base({
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        state: "AZ",
+        hosts: ["assessor.example.org"],
+        dataGroups: ["County"],
+        sources: { assessor: src },
+      },
+    });
+  assert.throws(() => withSource({ pacing: { minGapMs: 50 } }));
+  assert.throws(() => withSource({ pacing: { concurrency: 0 } }));
+  assert.throws(() => withSource({ pacing: { concurrency: 9 } }));
+  assert.throws(() => withSource({ pacing: { unknown: 1 } }));
+  assert.throws(() => withSource({ unknown: true }));
+
+  // Explicit shared source site enforces consistent pacing policy; group enforces consistent gap.
+  assert.throws(
+    () =>
+      base({
+        sacramento: {
+          enabled: true,
+          owner: "studio",
+          state: "CA",
+          hosts: ["services1.example.org"],
+          dataGroups: ["Property Improvement"],
+          sources: {
+            services1: { site: "shared", pacing: { minGapMs: 1500 } },
+            services5: { site: "shared", pacing: { minGapMs: 2500 } },
+          },
+        },
+      }),
+    /Inconsistent site policy for shared/,
+  );
+  assert.throws(
+    () =>
+      base({
+        sacramento: {
+          enabled: true,
+          owner: "studio",
+          state: "CA",
+          hosts: ["services1.example.org"],
+          dataGroups: ["Property Improvement"],
+          sources: {
+            services1: {
+              pacing: { group: { name: "arcgis", minGapMs: 1500 } },
+            },
+            services5: {
+              pacing: { group: { name: "arcgis", minGapMs: 2500 } },
+            },
+          },
+        },
+      }),
+    /Inconsistent group gap for arcgis/,
+  );
+});
+
+test("enforces per-source host consent, credentials, disclaimers, browser isolation, schedules, and owner auth", () => {
+  const county = (extra: object = {}) =>
+    base({
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        state: "AZ",
+        hosts: ["assessor.example.org", "clerk.example.org"],
+        dataGroups: ["County", "Tax"],
+        ...extra,
+      },
+    });
+
+  // Owner authorization applies to both enabled counties and enabled publish blocks.
+  assert.throws(() => county({ owner: "other" }), /owner mismatch/);
+  assert.throws(
+    () =>
+      county({
+        enabled: false,
+        owner: "other",
+        publish: { enabled: true, dryRun: false },
+      }),
+    /publish needs/,
+  );
+
+  // Source hosts can narrow county hosts, never expand beyond consented county hosts.
+  const narrowed = county({
+    sources: { assessor: { hosts: ["assessor.example.org"] } },
+  }).counties.pinal;
+  assert.ok(isSharedInputCounty(narrowed));
+  assert.deepEqual(resolveSourceConfig(narrowed, "assessor").hosts, [
+    "assessor.example.org",
+  ]);
+  assert.throws(
+    () =>
+      county({
+        sources: { assessor: { hosts: ["unapproved.example.org"] } },
+      }),
+    /not in county hosts/i,
+  );
+
+  // Disclaimers apply per source and cannot be bypassed by source params override.
+  assert.throws(
+    () => county({ sources: { assessor: { requiresDisclaimer: true } } }),
+    /disclaimer approval/,
+  );
+  assert.throws(
+    () =>
+      county({
+        requiresDisclaimer: true,
+        params: { disclaimerApproved: true },
+        sources: { assessor: { params: { disclaimerApproved: false } } },
+      }),
+    /disclaimer approval/,
+  );
+  const approved = county({
+    sources: {
+      assessor: {
+        requiresDisclaimer: true,
+        params: { disclaimerApproved: true },
+      },
+    },
+  }).counties.pinal;
+  assert.ok(isSharedInputCounty(approved));
+  assert.equal(
+    resolveSourceConfig(approved, "assessor").requiresDisclaimer,
+    true,
+  );
+
+  // Per-source SSM login enforces effective hosts, serial concurrency, and no browser.
+  const login = {
+    url: "https://assessor.example.org/signin",
+    deniedPath: "/denied",
+    region: "us-east-2",
+    username: "/pinal/user",
+    password: "/pinal/pass",
+  };
+  const withLogin = county({
+    sources: { assessor: { hosts: ["assessor.example.org"], login } },
+  }).counties.pinal;
+  assert.ok(isSharedInputCounty(withLogin));
+  assert.deepEqual(resolveSourceConfig(withLogin, "assessor").login, login);
+  // Login host must be in narrowed source hosts.
+  assert.throws(
+    () =>
+      county({
+        sources: { assessor: { hosts: ["clerk.example.org"], login } },
+      }),
+    /one session/,
+  );
+  // County login + source concurrency > 1 is rejected.
+  assert.throws(
+    () =>
+      county({
+        login,
+        sources: { assessor: { pacing: { concurrency: 2 } } },
+      }),
+    /one session/,
+  );
+  // Source login + source browser is rejected.
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: { login, browserPath: "/chrome", profileDir: "/prof" },
+        },
+      }),
+    /one session/,
+  );
+
+  // Per-source browser controls and interactiveBrowser isolation across sources.
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: {
+            browser: { engine: "camoucat", pythonPath: "/usr/bin/python3" },
+            browserPath: "/chrome",
+          },
+        },
+      }),
+    /camoucat/,
+  );
+  assert.throws(
+    () =>
+      county({
+        sources: { assessor: { browserPath: "/chrome" } },
+      }),
+    /browserPath and profileDir/,
+  );
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: {
+            operatorBrowser: true,
+            interactiveBrowser: true,
+            browserPath: "/chrome",
+            profileDir: "/prof/shared",
+          },
+          clerk: {
+            operatorBrowser: true,
+            interactiveBrowser: true,
+            browserPath: "/chrome",
+            profileDir: "/prof/shared",
+          },
+        },
+      }),
+    /dedicated site and profile/,
+  );
+  const isolated = county({
+    sources: {
+      assessor: {
+        operatorBrowser: true,
+        interactiveBrowser: true,
+        browserPath: "/chrome",
+        profileDir: "/prof/a",
+        browserSearchUrl: "https://assessor.example.org/search",
+      },
+      clerk: {
+        operatorBrowser: true,
+        interactiveBrowser: true,
+        browserPath: "/chrome",
+        profileDir: "/prof/b",
+      },
+    },
+  }).counties.pinal;
+  assert.ok(isSharedInputCounty(isolated));
+  assert.equal(resolveSourceConfig(isolated, "assessor").profileDir, "/prof/a");
+  assert.equal(resolveSourceConfig(isolated, "clerk").profileDir, "/prof/b");
+
+  // Source list cannot combine with source dates; source backfill validates range and prefix.
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: {
+            list: "/data/ids.csv",
+            backfill: { startFrom: "2026-12-01", through: "2026-01-01" },
+          },
+        },
+      }),
+    /list or dates/,
+  );
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: {
+            backfill: { startFrom: "2025-01-01", through: "2026-01-01" },
+          },
+        },
+      }),
+    /invalid backfill/,
+  );
+  assert.throws(
+    () =>
+      county({
+        sources: {
+          assessor: {
+            backfill: {
+              startFrom: "2026-12-01",
+              through: "2026-01-01",
+              importIndex: "indexes/other/run/",
+            },
+          },
+        },
+      }),
+    /invalid backfill/,
+  );
+});
+
+test("resolves canonical county identity for multi-group entries including FIPS fallback", () => {
+  const cfg = base({
+    pinal: {
+      owner: "studio",
+      state: "AZ",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County", "Tax"],
+    },
+    "san-diego-ca": {
+      owner: "studio",
+      state: "CA",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County"],
+    },
+    "pinal-pilot": {
+      owner: "studio",
+      state: "AZ",
+      fips: "04021",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County", "Tax"],
+    },
+    "bad-fips-pilot": {
+      owner: "studio",
+      state: "AZ",
+      fips: "06073",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County"],
+    },
+  });
+  assert.deepEqual(resolveCounty("pinal", cfg.counties.pinal), {
+    county: "pinal",
+    scriptCounty: "pinal",
+    fips: "04021",
+  });
+  assert.deepEqual(
+    resolveCounty("san-diego-ca", cfg.counties["san-diego-ca"]),
+    {
+      county: "san-diego",
+      scriptCounty: "san diego",
+      fips: "06073",
+    },
+  );
+  assert.deepEqual(resolveCounty("pinal-pilot", cfg.counties["pinal-pilot"]), {
+    county: "pinal",
+    scriptCounty: "pinal",
+    fips: "04021",
+  });
+  assert.deepEqual(
+    resolveCounty("bad-fips-pilot", cfg.counties["bad-fips-pilot"]),
+    {
+      county: "bad-fips-pilot",
+      scriptCounty: "bad fips pilot",
+      fips: "06073",
+    },
+  );
+});
+
+type Handlers = Record<
+  string,
+  (ctx: unknown, input?: unknown) => Promise<unknown>
+>;
+
+test("never schedules, publishes, or sends legacy Mortgage heartbeats for a multi-group county before 3.2", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shared-cfg-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const raw = JSON.stringify({
+    nodeId: "studio",
+    storage: { provider: "filesystem", root },
+    heartbeat: { url: "https://hb.example.org/send", ipAddress: "203.0.113.7" },
+    counties: {
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        state: "AZ",
+        hosts: ["assessor.example.org"],
+        dataGroups: ["County", "Tax"],
+        sources: {
+          assessor: {
+            list: "/data/ids.csv",
+            pacing: { minGapMs: 1500, concurrency: 1 },
+          },
+        },
+        publish: { enabled: true, dryRun: false },
+      },
+      duval: {
+        enabled: true,
+        owner: "studio",
+        state: "FL",
+        site: "duval-permits",
+        hosts: ["permits.example.org"],
+        dataGroup: "Permit",
+        backfill: { startFrom: "2026-12-01", through: "2026-01-01" },
+        prepare: { source: "permits.example.org" },
+        publish: { enabled: true },
+      },
+    },
+  });
+  const cfg = readConfig(raw);
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+
+  // Fleet reconcile leaves pinal unscheduled without touching legacy pipelines or claiming owner lock.
+  const state = new Map<string, unknown>();
+  const sent: { to: string; key: string; method: string }[] = [];
+  const called: string[] = [];
+  const client =
+    (record: boolean) => (definition: { name: string }, target: string) =>
+      new Proxy(
+        {},
+        {
+          get: (_t, method: string) => async () => {
+            if (record) sent.push({ to: definition.name, key: target, method });
+            else called.push(`${definition.name}/${target}/${method}`);
+            return null;
+          },
+        },
+      );
+  const now = Date.parse("2026-12-16T04:00:00Z");
+  const ctx = {
+    key: "studio",
+    get: async (k: string) => state.get(k) ?? null,
+    set: (k: string, v: unknown) => state.set(k, v),
+    clear: (k: string) => state.delete(k),
+    stateKeys: async () => [...state.keys()],
+    date: { now: async () => now },
+    run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    objectClient: client(false),
+    objectSendClient: client(true),
+  };
+  const fleet = (
+    runtime.definitions.find(
+      (d) => (d as { name: string }).name === "HarvestFleet",
+    ) as unknown as { object: Handlers }
+  ).object;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(
+    sent.map((s) => `${s.to}/${s.key}`),
+    [
+      "MiningWorker/duval-prepare",
+      "MiningWorker/duval-transform",
+      "MiningWorker/duval-publish",
+    ],
+  );
+  assert.ok(!called.some((c) => c.includes("pinal")));
+  assert.equal(existsSync(join(root, "progress/owners/pinal.json")), false);
+  const status = state.get("status") as { counties: Record<string, string> };
+  assert.equal(status.counties.pinal, "unscheduled");
+
+  // Heartbeat skips pinal cleanly and never falls back to Mortgage, while still reporting duval.
+  assert.equal(
+    heartbeatFor(
+      "203.0.113.7",
+      { ...cfg.counties.pinal, fips: "04021" },
+      "unscheduled",
+      null,
+      null,
+      now,
+    ),
+    null,
+  );
+  const posted: { county: string; data_group: string }[] = [];
+  const beat = heartbeats("http://ingress", async () => cfg, "key", (async (
+    url: string | URL,
+    init?: RequestInit,
+  ) => {
+    if (String(url) === "https://hb.example.org/send") {
+      const body = JSON.parse(String(init?.body)) as {
+        input: { county: string; data_group: string };
+      };
+      posted.push(body.input);
+    }
+    return new Response("{}");
+  }) as typeof fetch);
+  await beat();
+  assert.deepEqual(
+    posted.map((p) => [p.county, p.data_group]),
+    [["12031", "permit"]],
+  );
+
+  // Legacy manual commands refuse a multi-group county before touching network or CLI.
+  const configFile = join(root, "config.yaml");
+  await writeFile(configFile, raw);
+  await assert.rejects(dryRunCounty(configFile, "pinal"), /dataGroups|legacy/i);
+  await assert.rejects(
+    prepareCounty(configFile, "pinal", {
+      from: "2026-01-01",
+      to: "2026-01-01",
+    }),
+    /no prepare block/i,
+  );
+  await assert.rejects(
+    publishCounty(configFile, "pinal", true),
+    /needs prepare\.transform/i,
+  );
+});

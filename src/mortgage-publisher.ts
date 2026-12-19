@@ -7,7 +7,7 @@
 // publish stages.
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
-import type { Config, County } from "./config.ts";
+import type { Config, County, LegacyCounty } from "./config.ts";
 import { ensureElephantCli, type CliRelease } from "./elephant-cli.ts";
 import { countyFips } from "./fips.ts";
 import { due } from "./publish-schedule.ts";
@@ -63,7 +63,7 @@ export type PublisherStatus = {
   last?: Omit<Last, "keys" | "cids">; // the last publish opened as an Atlas PR
   lastBuild?: { docSetHash: string; cid: string; loans: number; at: number };
 };
-export type PublishCounty = County & {
+export type PublishCounty = LegacyCounty & {
   publish: NonNullable<County["publish"]>;
 };
 export type Clients = { cli: Cli; atlas: AtlasClient };
