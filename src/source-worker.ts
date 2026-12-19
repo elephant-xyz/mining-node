@@ -46,7 +46,6 @@ type SourceProgress = SourceWorkerStatus & {
   retried?: boolean;
   list?: string;
   listDone?: boolean;
-  bulkRun?: string;
   bulkDone?: boolean;
 };
 
@@ -302,17 +301,10 @@ export function sourceWorker(deps: {
             }
 
             if (planned.mode === "bulk") {
+              if (s.bulkDone) return void saveStatus(s);
               const bulkRun = "bulk-" + plan.configCommit;
-              if (s.bulkRun === bulkRun && s.bulkDone)
-                return void saveStatus(s);
-              if (s.bulkRun !== bulkRun) {
-                s.bulkRun = bulkRun;
-                s.bulkDone = false;
-                s.prepared = 0;
-                delete s.list;
-                delete s.listDone;
-              }
               s.expected = 1;
+              s.prepared = 0;
               return await runStatic(
                 bulkRun,
                 async () => [{ request_identifier: sourceId, run: bulkRun }],
@@ -354,11 +346,7 @@ export function sourceWorker(deps: {
                 ? retries.find((r) => r.due <= now)
                 : undefined;
             const date = retry?.date ?? fresh;
-            if (!date) {
-              if (retries.length)
-                s.error = "Waiting to retry failed preparation";
-              return void saveStatus(s);
-            }
+            if (!date) return void saveStatus(s);
             const runId =
               retry?.run ??
               date +

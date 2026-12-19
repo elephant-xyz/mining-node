@@ -1863,21 +1863,15 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const workerCtx = fakeCtx("pinal~assessor");
+  const advance = (plan: CountyPlan) =>
+    sourceWorker.advance(workerCtx, { c, plan, sourceId: "assessor" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
   const planC = makePlan(COMMIT_B);
 
   // 1. Complete full CSV list under pin A.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "assessor",
-  });
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "assessor",
-  });
+  await advance(planA);
+  await advance(planA);
   assert.deepEqual(
     deliveries.map((d) => [d.pin, d.parcel, d.archiveRef]),
     [
@@ -1886,21 +1880,13 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
     ],
   );
   // Re-running completed pin A does nothing.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "assessor",
-  });
+  await advance(planA);
   assert.equal(fetches.length, 2);
 
   // 2. Repin to pin B (sharing 12-char prefix) after A completed, with a sink crash on B's row 1
   // leaving a ready:1 checkpoint on disk and blockedUntil in B's worker state.
   failSinkOnce = true;
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "assessor",
-  });
+  await advance(planB);
   assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 1);
   assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 0);
   const bStatusBlocked = (await sourceWorker.status(workerCtx)) as {
@@ -1912,22 +1898,14 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   assert.ok((bStatusBlocked.blockedUntil ?? 0) > workerCtx.now());
 
   // 3. Pin C must NOT be blocked by B's blockedUntil or see B's stale ready checkpoint.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planC,
-    sourceId: "assessor",
-  });
+  await advance(planC);
   assert.deepEqual(
     deliveries.filter((d) => d.pin === COMMIT_B),
     [{ pin: COMMIT_B, parcel: "00001", archiveRef: COMMIT_B }],
   );
 
   // 4. Returning to pin B before blockedUntil expires stays blocked and mirrors B status.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "assessor",
-  });
+  await advance(planB);
   assert.equal(
     ((await sourceWorker.status(workerCtx)) as { configCommit?: string })
       .configCommit,
@@ -1938,11 +1916,7 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   // 5. After blockedUntil expires, same-pin retry on B recovers ready:1 WITHOUT re-fetching row 1,
   // clears ready, and fetches + delivers row 2.
   workerCtx.tick(61000);
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "assessor",
-  });
+  await advance(planB);
   assert.deepEqual(
     fetches.filter((f) => f.ref === SHARED_PREFIX_B).map((f) => f.parcel),
     ["00001", "00002"],
@@ -1955,11 +1929,7 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
     ],
   );
   // Next advance on completed pin B does zero fetches and zero duplicate deliveries.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "assessor",
-  });
+  await advance(planB);
   assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
   assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 2);
 });
@@ -2099,20 +2069,14 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const workerCtx = fakeCtx("sacramento~permits");
+  const advance = (plan: CountyPlan) =>
+    sourceWorker.advance(workerCtx, { c, plan, sourceId: "permits" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
   // 1. Complete recent window (2026-12-15) and backfill (2026-12-01) under pin A.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "permits",
-  });
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "permits",
-  });
+  await advance(planA);
+  await advance(planA);
   const aDeliveries = deliveries.filter((d) => d.pin === SHARED_PREFIX_A);
   assert.deepEqual(
     aDeliveries.map((d) => d.id),
@@ -2120,25 +2084,13 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
   );
   const aCallsAfterComplete = cliCalls.length;
   // Re-running completed pin A performs zero CLI calls.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "permits",
-  });
+  await advance(planA);
   assert.equal(cliCalls.length, aCallsAfterComplete);
 
   // 2. Repin to pin B (sharing 12-char prefix): must NOT skip recent or backfill,
   // and must re-run `prepare list` fresh under B (never reusing A's rows.jsonl or .completed receipts).
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "permits",
-  }); // recent 2026-12-15
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "permits",
-  }); // backfill 2026-12-01: rec 1 fails, rec 2 succeeds
+  await advance(planB); // recent 2026-12-15
+  await advance(planB); // backfill 2026-12-01: rec 1 fails, rec 2 succeeds
 
   assert.deepEqual(
     deliveries.filter((d) => d.pin === SHARED_PREFIX_B).map((d) => d.id),
@@ -2146,11 +2098,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
   );
   // Before retry backoff elapses, pin B waits without calling CLI.
   const callsBeforeWait = cliCalls.length;
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "permits",
-  });
+  await advance(planB);
   assert.equal(cliCalls.length, callsBeforeWait);
   assert.equal(
     ((await sourceWorker.status(workerCtx)) as { error?: string }).error,
@@ -2163,11 +2111,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
     (x) => x.op === "list" && x.ref === SHARED_PREFIX_B,
   ).length;
   workerCtx.tick(61000);
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "permits",
-  });
+  await advance(planB);
   assert.equal(
     cliCalls.filter((x) => x.op === "list" && x.ref === SHARED_PREFIX_B).length,
     bListCallsBeforeRetry,
@@ -2180,19 +2124,11 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
 
   // Re-running completed pin B performs zero CLI calls.
   const callsAfterBDone = cliCalls.length;
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "permits",
-  });
+  await advance(planB);
   assert.equal(cliCalls.length, callsAfterBDone);
 
   // Switching back to pin A preserves A's completed state and evidence without re-fetching.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "permits",
-  });
+  await advance(planA);
   assert.equal(cliCalls.length, callsAfterBDone);
   assert.equal(
     ((await sourceWorker.status(workerCtx)) as { configCommit?: string })
@@ -2295,21 +2231,15 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const workerCtx = fakeCtx("franklin~county_roll");
+  const advance = (plan: CountyPlan) =>
+    sourceWorker.advance(workerCtx, { c, plan, sourceId: "county_roll" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
   // Complete bulk acquisition under pin A.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "county_roll",
-  });
+  await advance(planA);
   // Re-running same pin A does zero extra fetches.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planA,
-    sourceId: "county_roll",
-  });
+  await advance(planA);
   assert.deepEqual(fetches, [SHARED_PREFIX_A]);
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
@@ -2317,26 +2247,14 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
   assert.equal(deliveries[0].runId, "bulk-" + SHARED_PREFIX_A);
 
   // Repin to pin B (same first 12 hex chars): attempt 1 fails, waits for backoff, then succeeds.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "county_roll",
-  });
+  await advance(planB);
   assert.equal(deliveries.length, 1);
   // Before retry backoff elapses, no retry attempt happens.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "county_roll",
-  });
+  await advance(planB);
   assert.deepEqual(fetches, [SHARED_PREFIX_A, SHARED_PREFIX_B]);
 
   workerCtx.tick(61000);
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "county_roll",
-  });
+  await advance(planB);
   assert.equal(deliveries.length, 2);
   assert.equal(deliveries[1].pin, SHARED_PREFIX_B);
   assert.equal(deliveries[1].archiveRef, SHARED_PREFIX_B);
@@ -2345,11 +2263,7 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
   assert.notEqual(deliveries[0].archivePath, deliveries[1].archivePath);
 
   // Re-running completed pin B does zero extra fetches.
-  await sourceWorker.advance(workerCtx, {
-    c,
-    plan: planB,
-    sourceId: "county_roll",
-  });
+  await advance(planB);
   assert.deepEqual(fetches, [
     SHARED_PREFIX_A,
     SHARED_PREFIX_B,
