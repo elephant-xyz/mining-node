@@ -31,6 +31,11 @@ export type PrepareOptions = {
   timeoutMs: number;
   limit?: number; // fetch at most this many records in this batch
   receipt: string;
+  onDelivered?: (record: {
+    recordIndex: number;
+    row: string;
+    archivePath: string;
+  }) => Promise<void>;
   log?: (line: string) => void;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -253,16 +258,16 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!saved) await save();
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
   const deliver = async (n: number) => {
-    await rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip")).catch(
-      (e) => {
-        if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
-      },
-    );
+    const archivePath = join(o.runDir, "prepared", name(n) + ".zip");
+    await rename(staged(n), archivePath).catch((e) => {
+      if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
+    });
     const row = lines[n - 1];
     if (fetched && !fetched.has(row)) {
       await appendFile(fetchedPath, row + "\n");
       fetched.add(row);
     }
+    await o.onDelivered?.({ recordIndex: n, row, archivePath });
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.

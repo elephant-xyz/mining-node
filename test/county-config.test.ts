@@ -595,7 +595,7 @@ type Handlers = Record<
   (ctx: unknown, input?: unknown) => Promise<unknown>
 >;
 
-test("never schedules, publishes, or sends legacy Mortgage heartbeats for a multi-group county before 3.2", async (t) => {
+test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats for a multi-group county", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-cfg-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const raw = JSON.stringify({
@@ -631,10 +631,18 @@ test("never schedules, publishes, or sends legacy Mortgage heartbeats for a mult
     },
   });
   const cfg = readConfig(raw);
-  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({
+      cli: async () => {
+        throw Error("unexpected argument '--plan'");
+      },
+      version: "2.10.0",
+    }),
+  });
   t.after(() => runtime.close());
 
-  // Fleet reconcile leaves pinal unscheduled without touching legacy pipelines or claiming owner lock.
+  // With an unsupported CLI, reconcile fails closed without touching legacy pipelines or claiming owner lock.
   const state = new Map<string, unknown>();
   const sent: { to: string; key: string; method: string }[] = [];
   const called: string[] = [];
@@ -679,14 +687,14 @@ test("never schedules, publishes, or sends legacy Mortgage heartbeats for a mult
   assert.ok(!called.some((c) => c.includes("pinal")));
   assert.equal(existsSync(join(root, "progress/owners/pinal.json")), false);
   const status = state.get("status") as { counties: Record<string, string> };
-  assert.equal(status.counties.pinal, "unscheduled");
+  assert.match(status.counties.pinal, /^plan error:/);
 
   // Heartbeat skips pinal cleanly and never falls back to Mortgage, while still reporting duval.
   assert.equal(
     heartbeatFor(
       "203.0.113.7",
       { ...cfg.counties.pinal, fips: "04021" },
-      "unscheduled",
+      status.counties.pinal,
       null,
       null,
       now,

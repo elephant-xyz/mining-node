@@ -3,15 +3,42 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createRunner } from "./runner.ts";
-import { isSharedInputCounty, type Config, type County } from "./config.ts";
+import {
+  isSharedInputCounty,
+  resolveSourceConfig,
+  type Config,
+  type County,
+} from "./config.ts";
+import {
+  planCounty,
+  planFingerprint,
+  sourceWorkerKey,
+  validatePlannedCounty,
+  type CountyPlan,
+  type PinnedCountyPlan,
+  type SourceAcquisitionSink,
+} from "./county-plan.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
-import { requestGate, sitePacer, providerPacer } from "./pacer.ts";
+import {
+  requestGate,
+  sitePacer,
+  providerPacer,
+  type PacingTarget,
+} from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 import { miningWorker, type Completion } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
+import { resolveCli } from "./prepare-cli.ts";
+import type { ResolveCli } from "./publish-run.ts";
+import type { Gate } from "./runner.ts";
+import {
+  sourceWorker,
+  type SharedCounty,
+  type SourceCompletion,
+} from "./source-worker.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -27,11 +54,20 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
+export type ServiceOptions = {
+  root?: string;
+  resolve?: ResolveCli;
+  gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
+  sink?: SourceAcquisitionSink;
+};
+
 export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
+  options?: ServiceOptions,
 ) {
+  const root = options?.root ?? "data";
   const archive = createArchive(initial.storage);
   const pageRoot =
     initial.storage.provider === "s3"
@@ -42,6 +78,23 @@ export function services(
   const ownerKey = (name: string) => "progress/owners/" + name + ".json";
   const owner = (c: Config["counties"][string]) =>
     Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
+  let cliRelease: ReturnType<typeof resolveCli> | undefined;
+  let cliRefreshAt = 0;
+  function resolveSharedCli() {
+    if (!cliRelease || Date.now() >= cliRefreshAt) {
+      cliRefreshAt = Date.now() + 900000;
+      const previous = cliRelease;
+      cliRelease = (options?.resolve?.() ?? resolveCli(root)).catch((e) => {
+        if (previous) {
+          console.warn("CLI refresh failed, keeping the last verified release");
+          return previous;
+        }
+        cliRelease = undefined;
+        throw e;
+      });
+    }
+    return cliRelease;
+  }
   async function verify(c: County) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -59,8 +112,30 @@ export function services(
     )
       throw Error("Assignment changed");
   }
+  async function verifySource(
+    c: SharedCounty,
+    plan: CountyPlan,
+    sourceId: string,
+  ) {
+    await verify(c);
+    const planned = Object.hasOwn(plan.sources, sourceId)
+      ? plan.sources[sourceId]
+      : undefined;
+    if (!planned) throw Error("Source not in pinned plan: " + sourceId);
+    const resolved = resolveSourceConfig(c, sourceId);
+    if (
+      !resolved.hosts.some(
+        (h) => h.toLowerCase() === planned.host.toLowerCase(),
+      )
+    )
+      throw Error("Host consent changed for " + sourceId);
+  }
   const starts = new Map<string, Promise<number>>();
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
+  const sourceGate = (target: PacingTarget, check: () => Promise<void>) =>
+    options?.gate
+      ? options.gate(target, check)
+      : requestGate(ingress, target, check, starts);
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
     if (isSharedInputCounty(c))
       throw Error(c.county + " uses dataGroups, not legacy document downloads");
@@ -422,15 +497,43 @@ export function services(
     }
   }
   const mining = miningWorker({
-    root: "data",
+    root,
     gate,
     verify,
+    resolve: options?.resolve,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
+  });
+  const sources = sourceWorker({
+    root,
+    gate: sourceGate,
+    verify: verifySource,
+    resolve: resolveSharedCli,
+    sink: options?.sink,
+    done: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
   const fleet = r.object({
     name: "HarvestFleet",
     handlers: {
+      sourceDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { name, sourceId, again }: SourceCompletion,
+        ): Promise<void> => {
+          const workerKey = sourceWorkerKey(name, sourceId);
+          ctx.clear("busy:cli:source:" + workerKey);
+          if (again) {
+            ctx.clear("after:source:" + workerKey);
+            ctx.objectSendClient(fleet, ctx.key).reconcile();
+          }
+        },
+      ),
+      plan: r.handlers.object.shared(
+        async (ctx: r.ObjectSharedContext, name: string) =>
+          (await ctx.get<PinnedCountyPlan>("plan:" + name))?.plan ?? null,
+      ),
       miningDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -526,7 +629,194 @@ export function services(
             continue;
           }
           if (isSharedInputCounty(c)) {
-            counties[name] = "unscheduled";
+            const now = await ctx.date.now();
+            const ownerCheck = await ctx.run(
+              "check-owner:" + name,
+              async () => {
+                try {
+                  const assigned = await archive.get(ownerKey(name));
+                  if (assigned && !assigned.equals(owner(c))) return "mismatch";
+                  return "ok";
+                } catch {
+                  return "error";
+                }
+              },
+            );
+            if (ownerCheck !== "ok") {
+              counties[name] =
+                ownerCheck === "mismatch"
+                  ? "owner mismatch"
+                  : "assignment error";
+              continue;
+            }
+
+            let fingerprint: string;
+            try {
+              fingerprint = planFingerprint(name, c);
+            } catch (e) {
+              counties[name] =
+                "plan error: " + (e instanceof Error ? e.message : String(e));
+              continue;
+            }
+
+            const existing = await ctx.get<PinnedCountyPlan>("plan:" + name);
+            let plan: CountyPlan | null =
+              existing?.fingerprint === fingerprint ? existing.plan : null;
+
+            if (!plan) {
+              // Never mix revisions: wait until any busy source worker finishes before re-planning.
+              const busyPrefix = "busy:cli:source:" + name + "~";
+              let hasBusySource = false;
+              for (const key of await ctx.stateKeys()) {
+                if (!key.startsWith(busyPrefix)) continue;
+                if (((await ctx.get<number>(key)) ?? 0) > now)
+                  hasBusySource = true;
+                else ctx.clear(key);
+              }
+              if (hasBusySource) {
+                counties[name] = "draining";
+                continue;
+              }
+              const configSnapshot = JSON.stringify(c);
+              const lastFailedConfig = await ctx.get<string>(
+                "planConfig:" + name,
+              );
+              const retryAfter =
+                (await ctx.get<number>("planAfter:" + name)) ?? 0;
+              if (lastFailedConfig === configSnapshot && retryAfter > now) {
+                counties[name] =
+                  (await ctx.get<string>("planError:" + name)) ?? "plan error";
+                continue;
+              }
+              const planned = await ctx.run("plan:" + name, async () => {
+                try {
+                  const { cli } = await resolveSharedCli();
+                  return {
+                    ok: true as const,
+                    plan: await planCounty(cli, name, c),
+                  };
+                } catch (e) {
+                  return {
+                    ok: false as const,
+                    error: e instanceof Error ? e.message : String(e),
+                  };
+                }
+              });
+              if (!planned.ok) {
+                const msg = "plan error: " + planned.error.slice(0, 200);
+                ctx.set("planAfter:" + name, now + c.retryMs);
+                ctx.set("planConfig:" + name, configSnapshot);
+                ctx.set("planError:" + name, msg);
+                counties[name] = msg;
+                continue;
+              }
+              plan = planned.plan;
+            }
+
+            const preflight = await ctx.run("validate:" + name, async () => {
+              try {
+                const resolved = await validatePlannedCounty(
+                  cfg,
+                  name,
+                  c,
+                  plan,
+                );
+                return { ok: true as const, sources: [...resolved.entries()] };
+              } catch (e) {
+                return {
+                  ok: false as const,
+                  error: e instanceof Error ? e.message : String(e),
+                };
+              }
+            });
+            if (!preflight.ok) {
+              counties[name] = "config error: " + preflight.error.slice(0, 200);
+              continue;
+            }
+
+            const claimed = await ctx.run("claim-owner:" + name, async () => {
+              try {
+                const assigned = await archive.get(ownerKey(name));
+                if (!assigned) await archive.put(ownerKey(name), owner(c));
+                else if (!assigned.equals(owner(c))) return "mismatch";
+                return "ok";
+              } catch {
+                return "error";
+              }
+            });
+            if (claimed !== "ok") {
+              counties[name] =
+                claimed === "mismatch" ? "owner mismatch" : "assignment error";
+              continue;
+            }
+
+            if (existing?.fingerprint !== fingerprint) {
+              ctx.set("plan:" + name, { plan, fingerprint });
+              ctx.clear("planAfter:" + name);
+              ctx.clear("planConfig:" + name);
+              ctx.clear("planError:" + name);
+              const afterPrefix = "after:source:" + name + "~";
+              for (const key of await ctx.stateKeys())
+                if (key.startsWith(afterPrefix)) ctx.clear(key);
+            }
+
+            const states: string[] = [];
+            for (const [sourceId, resolved] of preflight.sources) {
+              const site = await ctx
+                .objectClient(pacer, resolved.site)
+                .status();
+              const challenged =
+                site?.challengedAt !== undefined &&
+                site.challengedAt >= resolved.pacing.clearChallenge;
+              if (challenged) {
+                states.push("challenge");
+                continue;
+              }
+              const group = resolved.pacing.group;
+              const next = Math.max(
+                site?.next ?? 0,
+                group
+                  ? ((await ctx
+                      .objectClient(providerPacer, group.name)
+                      .status()) ?? 0)
+                  : 0,
+              );
+              const cooldown = next - now > 15000 ? next : undefined;
+              if (cooldown) {
+                states.push("cooldown");
+                continue;
+              }
+              const workerKey = sourceWorkerKey(name, sourceId);
+              if (
+                ((await ctx.get<number>("busy:cli:source:" + workerKey)) ?? 0) >
+                now
+              ) {
+                states.push("running");
+                continue;
+              }
+              if (
+                ((await ctx.get<number>("after:source:" + workerKey)) ?? 0) >
+                now
+              ) {
+                states.push("assigned");
+                continue;
+              }
+              ctx.set("busy:cli:source:" + workerKey, now + 86400000);
+              ctx.set("after:source:" + workerKey, now + 60000);
+              ctx.objectSendClient(sources, workerKey).advance({
+                c: { ...c, county: name },
+                plan,
+                sourceId,
+              });
+              states.push("assigned");
+            }
+            counties[name] = states.includes("assigned")
+              ? "assigned"
+              : states.includes("running")
+                ? "running"
+                : states.includes("cooldown")
+                  ? "cooldown"
+                  : "challenge";
             continue;
           }
           const site = await ctx.objectClient(pacer, c.site).status();
@@ -623,6 +913,7 @@ export function services(
       providerPacer,
       publisher,
       mining,
+      sources,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
