@@ -28,6 +28,7 @@ import {
   type DatasetTrackerStatus,
   type InputArchiveStatus,
   type SourceInputPage,
+  type TransformStatus,
   type TransformWorkPage,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
@@ -50,6 +51,11 @@ const openGate = () => ({
   release: async () => {},
   challenge: async () => {},
 });
+const txSpec = (
+  transformId: string,
+  publicationGroup: string,
+  datasetId = "parcel_detail",
+) => ({ kind: "transform" as const, datasetId, transformId, publicationGroup });
 
 function createRuntimeHarness(definitions: ServiceDef[], hooks?: HarnessHooks) {
   const byName = new Map(
@@ -220,7 +226,6 @@ function sacramentoPlan(configCommit = COMMIT_A): CountyPlan {
 function hillsboroughConfig(
   assessorList: string,
   permitsList: string,
-  includeSales = true,
   batchSize?: number,
 ) {
   return {
@@ -229,9 +234,7 @@ function hillsboroughConfig(
       "assessor.hillsborough.example.org",
       "permits.hillsborough.example.org",
     ],
-    dataGroups: includeSales
-      ? ["County", "Tax", "Sales History"]
-      : ["County", "Tax"],
+    dataGroups: ["County", "Tax", "Sales History"],
     sources: {
       assessor: {
         hosts: ["assessor.hillsborough.example.org"],
@@ -249,10 +252,7 @@ function hillsboroughConfig(
   };
 }
 
-function hillsboroughPlan(
-  configCommit = COMMIT_A,
-  includeSales = true,
-): CountyPlan {
+function hillsboroughPlan(configCommit = COMMIT_A): CountyPlan {
   return {
     version: 1,
     configCommit,
@@ -260,9 +260,7 @@ function hillsboroughPlan(
     county: "Hillsborough",
     scriptCounty: "hillsborough",
     fips: "12057",
-    dataGroups: includeSales
-      ? ["County", "Tax", "Sales History"]
-      : ["County", "Tax"],
+    dataGroups: ["County", "Tax", "Sales History"],
     sources: {
       assessor: { mode: "direct", host: "assessor.hillsborough.example.org" },
       permits: { mode: "direct", host: "permits.hillsborough.example.org" },
@@ -277,14 +275,12 @@ function hillsboroughPlan(
     transforms: {
       county: { dataset: "parcel_detail" },
       enriched_tax: { dataset: "parcel_enriched" },
-      ...(includeSales
-        ? { enriched_sales: { dataset: "parcel_enriched" } }
-        : {}),
+      enriched_sales: { dataset: "parcel_enriched" },
     },
     publications: {
       County: ["county"],
       Tax: ["enriched_tax"],
-      ...(includeSales ? { "Sales History": ["enriched_sales"] } : {}),
+      "Sales History": ["enriched_sales"],
     },
   };
 }
@@ -361,7 +357,33 @@ async function setupFixture(
       plan,
       sourceId,
     });
-  return { root, h, advance };
+  const dsStatus = (key: string) =>
+    h.invoke<DatasetTrackerStatus>("DatasetTracker", key, "status");
+  const archive = (id: string) =>
+    h.invoke<InputArchiveStatus>("InputArchive", id, "status");
+  const work = (
+    key: string,
+    transformId: string,
+    statuses?: TransformStatus[],
+  ) =>
+    h.invoke<TransformWorkPage>("DatasetTracker", key, "listTransformWork", {
+      transformId,
+      ...(statuses ? { statuses } : {}),
+    });
+  const setTx = (
+    key: string,
+    archiveId: string,
+    transformId: string,
+    status: TransformStatus,
+    error?: string,
+  ) =>
+    h.invoke("DatasetTracker", key, "setTransformStatus", {
+      archiveId,
+      transformId,
+      status,
+      ...(error !== undefined ? { error } : {}),
+    });
+  return { root, h, advance, dsStatus, archive, work, setTx };
 }
 
 test("one-source pass-through record becomes immediately ready before county completes and tracks three independent consumers through cleanup eligibility", async (t) => {
@@ -371,7 +393,7 @@ test("one-source pass-through record becomes immediately ready before county com
   await writeFile(listPath, "parcel_id\n00123-45\n00123-46\n");
 
   let fetches = 0;
-  const { h, advance } = await setupFixture(
+  const { advance, dsStatus, archive, work, setTx } = await setupFixture(
     t,
     "durable-handoff-",
     "pinal",
@@ -383,80 +405,51 @@ test("one-source pass-through record becomes immediately ready before county com
   assert.equal(fetches, 1);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const dsStatus = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
-  assert.equal(dsStatus.meta.configCommit, COMMIT_A);
-  assert.equal(dsStatus.meta.county.fips, "04021");
-  assert.equal(dsStatus.meta.county.county, "Pinal");
-  assert.equal(dsStatus.counts.readyRecords, 1);
-  assert.equal(dsStatus.counts.transforms.county.ready, 1);
-  assert.equal(dsStatus.counts.transforms.tax.ready, 1);
-  assert.equal(dsStatus.counts.transforms.sales_history.ready, 1);
+  const ds = await dsStatus(dsKey);
+  assert.equal(ds.meta.configCommit, COMMIT_A);
+  assert.equal(ds.meta.county.fips, "04021");
+  assert.equal(ds.meta.county.county, "Pinal");
+  assert.equal(ds.counts.readyRecords, 1);
+  assert.equal(ds.counts.transforms.county.ready, 1);
+  assert.equal(ds.counts.transforms.tax.ready, 1);
+  assert.equal(ds.counts.transforms.sales_history.ready, 1);
 
-  const work = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county", statuses: ["ready"], limit: 10 },
-  );
-  assert.equal(work.items.length, 1);
-  const archiveId = work.items[0].archiveId;
+  const readyWork = await work(dsKey, "county", ["ready"]);
+  assert.equal(readyWork.items.length, 1);
+  const archiveId = readyWork.items[0].archiveId;
 
-  const archive = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const arc = await archive(archiveId);
   assert.equal(
     archiveId,
     sourceArchiveKey({
       fips: "04021",
       configCommit: COMMIT_A,
       sourceId: "assessor",
-      runId: archive.runId,
+      runId: arc.runId,
       recordIndex: 1,
     }),
   );
-  assert.equal(archive.kind, "source");
-  assert.equal(archive.configCommit, COMMIT_A);
-  assert.equal(archive.sourceId, "assessor");
-  assert.equal(archive.recordIndex, 1);
+  assert.equal(arc.kind, "source");
+  assert.equal(arc.configCommit, COMMIT_A);
+  assert.equal(arc.sourceId, "assessor");
+  assert.equal(arc.recordIndex, 1);
   assert.equal(
-    (JSON.parse(archive.row!) as { parcel_id: string }).parcel_id,
+    (JSON.parse(arc.row!) as { parcel_id: string }).parcel_id,
     "00123-45",
   );
-  assert.equal(archive.archive.kind, "local");
-  assert.ok(archive.archive.location.endsWith("/prepared/0001.zip"));
-  assert.equal(archive.cleanupEligible, false);
-  assert.equal(archive.retainedBy.length, 3);
+  assert.equal(arc.archive.kind, "local");
+  assert.ok(arc.archive.location.endsWith("/prepared/0001.zip"));
+  assert.equal(arc.cleanupEligible, false);
+  assert.equal(arc.retainedBy.length, 3);
 
-  const setTx = (
-    transformId: string,
-    status: "ready" | "running" | "failed" | "completed",
-    error?: string,
-  ) =>
-    h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-      archiveId,
-      transformId,
-      status,
-      ...(error !== undefined ? { error } : {}),
-    });
+  await setTx(dsKey, archiveId, "county", "running");
+  await setTx(dsKey, archiveId, "county", "completed");
+  await setTx(dsKey, archiveId, "tax", "running");
+  await setTx(dsKey, archiveId, "tax", "failed", "transient schema mismatch");
+  await setTx(dsKey, archiveId, "sales_history", "running");
+  await setTx(dsKey, archiveId, "sales_history", "completed");
 
-  await setTx("county", "running");
-  await setTx("county", "completed");
-  await setTx("tax", "running");
-  await setTx("tax", "failed", "transient schema mismatch");
-  await setTx("sales_history", "running");
-  await setTx("sales_history", "completed");
-
-  const mid = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const mid = await archive(archiveId);
   assert.equal(mid.cleanupEligible, false);
   assert.deepEqual(mid.retainedBy, [
     transformConsumerId("parcel_detail", "tax"),
@@ -466,25 +459,15 @@ test("one-source pass-through record becomes immediately ready before county com
     "transient schema mismatch",
   );
 
-  const failedTax = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "tax", statuses: ["failed"], limit: 10 },
-  );
   assert.deepEqual(
-    failedTax.items.map((i) => i.archiveId),
+    (await work(dsKey, "tax", ["failed"])).items.map((i) => i.archiveId),
     [archiveId],
   );
-  await setTx("tax", "ready");
-  await setTx("tax", "running");
-  await setTx("tax", "completed");
+  await setTx(dsKey, archiveId, "tax", "ready");
+  await setTx(dsKey, archiveId, "tax", "running");
+  await setTx(dsKey, archiveId, "tax", "completed");
 
-  const done = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const done = await archive(archiveId);
   assert.equal(done.cleanupEligible, true);
   assert.deepEqual(done.retainedBy, []);
   assert.equal(
@@ -507,7 +490,7 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   let crashAfterPrepareOnce = true;
   let failDatasetNotifyOnce = true;
   const plan = pinalPlan(COMMIT_A);
-  const { h, advance } = await setupFixture(
+  const { h, advance, dsStatus, archive, work, setTx } = await setupFixture(
     t,
     "durable-crash-",
     "pinal",
@@ -537,7 +520,6 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     },
   );
 
-  // 1. Crash after staging + writing completion receipt, before ctx.run journals.
   await assert.rejects(
     () => advance("assessor", plan),
     /simulated crash after receipt/,
@@ -545,7 +527,7 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   assert.equal(fetches, 1);
   assert.equal(h.sent.length, 0);
 
-  // 2. Edit CSV list BEFORE retry succeeds; old pending record must still drain!
+  // Edit CSV list BEFORE retry succeeds; old pending record must still drain!
   await writeFile(listPath, "parcel_id\n00999-01\n00999-02\n");
   await assert.rejects(
     () => advance("assessor", plan),
@@ -555,25 +537,15 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   assert.equal(h.sent.length, 0);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  assert.equal(await h.invoke("DatasetTracker", dsKey, "status"), null);
+  assert.equal(await dsStatus(dsKey), null);
 
-  // 3. Replay drains orphaned pending record from list 1 without refetching it, then fetches row 2.
   await advance("assessor", plan);
   assert.equal(fetches, 1);
-  const ds1 = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
-  assert.equal(ds1.counts.readyRecords, 1);
+  assert.equal((await dsStatus(dsKey)).counts.readyRecords, 1);
 
   await advance("assessor", plan);
   assert.equal(fetches, 2);
-  const ds = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const ds = await dsStatus(dsKey);
   assert.equal(ds.counts.readyRecords, 2);
   const workerStatus = await h.invoke<{ prepared?: number; expected?: number }>(
     "SourceWorker",
@@ -583,31 +555,11 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   assert.equal(workerStatus.prepared, 2);
   assert.equal(workerStatus.expected, 2);
 
-  const { items } = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county" },
-  );
-  const archiveId = items[0].archiveId;
+  const archiveId = (await work(dsKey, "county")).items[0].archiveId;
+  await setTx(dsKey, archiveId, "county", "completed");
+  await setTx(dsKey, archiveId, "tax", "failed", "bad pdf");
 
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId,
-    transformId: "county",
-    status: "completed",
-  });
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId,
-    transformId: "tax",
-    status: "failed",
-    error: "bad pdf",
-  });
-
-  const before = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const before = await archive(archiveId);
   const dupReg = await h.invoke<{
     created: boolean;
     status: InputArchiveStatus;
@@ -622,24 +574,9 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     row: before.row,
     archive: before.archive,
     consumers: [
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "county",
-        publicationGroup: "County",
-      },
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "tax",
-        publicationGroup: "Tax",
-      },
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "sales_history",
-        publicationGroup: "Sales History",
-      },
+      txSpec("county", "County"),
+      txSpec("tax", "Tax"),
+      txSpec("sales_history", "Sales History"),
     ],
   });
   assert.equal(dupReg.created, false);
@@ -663,11 +600,7 @@ test("recovers from crash after receipt, partial notification failure, edited CS
   assert.equal(dupPass.created, false);
   assert.equal(dupPass.readyRecords, 2);
 
-  const dsAfter = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsAfter = await dsStatus(dsKey);
   assert.deepEqual(dsAfter.counts.transforms.county, {
     ready: 1,
     running: 0,
@@ -706,8 +639,7 @@ test("standalone permit feeds with identical local record ID and run stay distin
     throw Error("Unexpected CLI command: " + args.join(" "));
   };
   const plan = sacramentoPlan(COMMIT_A);
-
-  const { h, advance } = await setupFixture(
+  const { advance, archive, work, setTx } = await setupFixture(
     t,
     "durable-permits-",
     "sacramento",
@@ -720,30 +652,13 @@ test("standalone permit feeds with identical local record ID and run stay distin
 
   const ds1Key = datasetTrackerKey("06067", "permits_s1", COMMIT_A);
   const ds5Key = datasetTrackerKey("06067", "permits_s5", COMMIT_A);
-  const w1 = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    ds1Key,
-    "listTransformWork",
-    { transformId: "permits_s1" },
+  const a1 = await archive(
+    (await work(ds1Key, "permits_s1")).items[0].archiveId,
   );
-  const w5 = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    ds5Key,
-    "listTransformWork",
-    { transformId: "permits_s5" },
+  const a5 = await archive(
+    (await work(ds5Key, "permits_s5")).items[0].archiveId,
   );
-  assert.notEqual(w1.items[0].archiveId, w5.items[0].archiveId);
-
-  const a1 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    w1.items[0].archiveId,
-    "status",
-  );
-  const a5 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    w5.items[0].archiveId,
-    "status",
-  );
+  assert.notEqual(a1.archiveId, a5.archiveId);
   assert.equal(a1.runId, a5.runId);
   assert.equal(a1.recordIndex, a5.recordIndex);
   assert.equal(a1.row, sameRow);
@@ -757,21 +672,9 @@ test("standalone permit feeds with identical local record ID and run stay distin
   assert.equal(c5.publicationGroup, "Property Improvement");
   assert.notEqual(c1.consumerId, c5.consumerId);
 
-  await h.invoke("DatasetTracker", ds1Key, "setTransformStatus", {
-    archiveId: a1.archiveId,
-    transformId: "permits_s1",
-    status: "completed",
-  });
-  assert.equal(
-    (await h.invoke<InputArchiveStatus>("InputArchive", a1.archiveId, "status"))
-      .cleanupEligible,
-    true,
-  );
-  assert.equal(
-    (await h.invoke<InputArchiveStatus>("InputArchive", a5.archiveId, "status"))
-      .cleanupEligible,
-    false,
-  );
+  await setTx(ds1Key, a1.archiveId, "permits_s1", "completed");
+  assert.equal((await archive(a1.archiveId)).cleanupEligible, true);
+  assert.equal((await archive(a5.archiveId)).cleanupEligible, false);
 });
 
 test("assembled datasets track multi-source prerequisites in either order, share inputs with pass-through, register assembled records idempotently, and retain snapshot and late inputs conservatively", async (t) => {
@@ -786,102 +689,58 @@ test("assembled datasets track multi-source prerequisites in either order, share
     await writeFile(assessorCsv, "parcel_id\n00123-45\n00123-46\n");
     await writeFile(permitsCsv, "parcel_id\n00123-46\n00123-45\n");
 
-    const plan = hillsboroughPlan(commit, true);
-    const { root, h, advance } = await setupFixture(
-      t,
-      "durable-assemble-",
-      "hillsborough",
-      hillsboroughConfig(assessorCsv, permitsCsv, true, 1),
-      makeCopyFetchCli(),
-    );
+    const plan = hillsboroughPlan(commit);
+    const { root, h, advance, dsStatus, archive, work, setTx } =
+      await setupFixture(
+        t,
+        "durable-assemble-",
+        "hillsborough",
+        hillsboroughConfig(assessorCsv, permitsCsv, 1),
+        makeCopyFetchCli(),
+      );
 
     const passKey = datasetTrackerKey("12057", "parcel_detail", commit);
     const asmKey = datasetTrackerKey("12057", "parcel_enriched", commit);
+    const setAsm = (
+      status: "running" | "failed" | "completed",
+      error?: string,
+    ) =>
+      h.invoke("DatasetTracker", asmKey, "setAssemblyStatus", {
+        status,
+        ...(error !== undefined ? { error } : {}),
+      });
 
     if (order === "assessor-first") {
       await advance("assessor", plan);
-      const pass1 = await h.invoke<DatasetTrackerStatus>(
-        "DatasetTracker",
-        passKey,
-        "status",
-      );
-      assert.equal(pass1.counts.readyRecords, 1);
-      const asm1 = await h.invoke<DatasetTrackerStatus>(
-        "DatasetTracker",
-        asmKey,
-        "status",
-      );
+      assert.equal((await dsStatus(passKey)).counts.readyRecords, 1);
+      const asm1 = await dsStatus(asmKey);
       assert.equal(asm1.assemblyReady, false);
       assert.equal(asm1.assembly?.status, "waiting");
       assert.equal(asm1.counts.readyRecords, 0);
       assert.deepEqual(asm1.missingSources, ["assessor", "permits"]);
 
-      const passWork = await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        passKey,
-        "listTransformWork",
-        { transformId: "county" },
-      );
-      await h.invoke("DatasetTracker", passKey, "setTransformStatus", {
-        archiveId: passWork.items[0].archiveId,
-        transformId: "county",
-        status: "completed",
-      });
-      const sharedRec1 = await h.invoke<InputArchiveStatus>(
-        "InputArchive",
-        passWork.items[0].archiveId,
-        "status",
-      );
+      const rec1Id = (await work(passKey, "county")).items[0].archiveId;
+      await setTx(passKey, rec1Id, "county", "completed");
+      const sharedRec1 = await archive(rec1Id);
       assert.equal(sharedRec1.cleanupEligible, false);
       assert.deepEqual(sharedRec1.retainedBy, [
         assembleConsumerId("parcel_enriched"),
       ]);
 
       await advance("assessor", plan);
-      assert.deepEqual(
-        (
-          await h.invoke<DatasetTrackerStatus>(
-            "DatasetTracker",
-            asmKey,
-            "status",
-          )
-        ).missingSources,
-        ["permits"],
-      );
+      assert.deepEqual((await dsStatus(asmKey)).missingSources, ["permits"]);
       await advance("permits", plan);
-      assert.equal(
-        (
-          await h.invoke<DatasetTrackerStatus>(
-            "DatasetTracker",
-            asmKey,
-            "status",
-          )
-        ).assemblyReady,
-        false,
-      );
+      assert.equal((await dsStatus(asmKey)).assemblyReady, false);
       await advance("permits", plan);
     } else {
       await advance("permits", plan);
       await advance("permits", plan);
-      assert.deepEqual(
-        (
-          await h.invoke<DatasetTrackerStatus>(
-            "DatasetTracker",
-            asmKey,
-            "status",
-          )
-        ).missingSources,
-        ["assessor"],
-      );
+      assert.deepEqual((await dsStatus(asmKey)).missingSources, ["assessor"]);
       await advance("assessor", plan);
       await advance("assessor", plan);
     }
 
-    const asmReady = await h.invoke<DatasetTrackerStatus>(
-      "DatasetTracker",
-      asmKey,
-      "status",
-    );
+    const asmReady = await dsStatus(asmKey);
     assert.equal(asmReady.assemblyReady, true);
     assert.equal(asmReady.assembly?.status, "ready");
     assert.deepEqual(asmReady.missingSources, []);
@@ -899,9 +758,8 @@ test("assembled datasets track multi-source prerequisites in either order, share
     assert.equal(assessorPage1.sourceComplete, true);
 
     if (order === "assessor-first") {
-      // Cannot complete or register assembled records before startAssembly.
       await assert.rejects(
-        () => h.invoke("DatasetTracker", asmKey, "completeAssembly"),
+        () => setAsm("completed"),
         /Cannot complete assembly/,
       );
       await assert.rejects(
@@ -914,11 +772,8 @@ test("assembled datasets track multi-source prerequisites in either order, share
         /Cannot register assembled record/,
       );
 
-      // Failed assembly retains upstream source archives and blocks acknowledgement.
-      await h.invoke("DatasetTracker", asmKey, "startAssembly");
-      await h.invoke("DatasetTracker", asmKey, "failAssembly", {
-        error: "assembler crashed",
-      });
+      await setAsm("running");
+      await setAsm("failed", "assembler crashed");
       await assert.rejects(
         () =>
           h.invoke("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
@@ -929,8 +784,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
         /assembly.*completed/i,
       );
 
-      // Retry assembly, register assembled record idempotently (preserving string recordKey).
-      await h.invoke("DatasetTracker", asmKey, "startAssembly");
+      await setAsm("running");
       const regInput = {
         runId: "asm-run-1",
         recordKey: "00123-45",
@@ -961,18 +815,13 @@ test("assembled datasets track multi-source prerequisites in either order, share
         }),
       );
 
-      const asmArc = await h.invoke<InputArchiveStatus>(
-        "InputArchive",
-        reg1.archiveId,
-        "status",
-      );
+      const asmArc = await archive(reg1.archiveId);
       assert.equal(asmArc.kind, "assembled");
       assert.equal(asmArc.recordKey, "00123-45");
       assert.equal(asmArc.cleanupEligible, false);
       assert.equal(Object.keys(asmArc.consumers).length, 2);
 
-      // Complete assembly: replay of existing record stays idempotent, new record rejected.
-      await h.invoke("DatasetTracker", asmKey, "completeAssembly");
+      await setAsm("completed");
       const replayAfter = await h.invoke<{ created: boolean }>(
         "DatasetTracker",
         asmKey,
@@ -990,24 +839,14 @@ test("assembled datasets track multi-source prerequisites in either order, share
         /Cannot register new assembled record after assembly completed/,
       );
 
-      // Late source input arriving after startAssembly must NOT be acknowledged or released!
+      // Late source input arriving after assembly starts stays retained!
       await writeFile(assessorCsv, "parcel_id\n00123-45\n00123-46\n00123-99\n");
       await advance("assessor", plan);
-      const lateInputs = await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        passKey,
-        "listTransformWork",
-        { transformId: "county" },
-      );
+      const lateInputs = await work(passKey, "county");
       assert.equal(lateInputs.total, 3);
       const lateArchiveId = lateInputs.items[2].archiveId;
-      await h.invoke("DatasetTracker", passKey, "setTransformStatus", {
-        archiveId: lateArchiveId,
-        transformId: "county",
-        status: "completed",
-      });
+      await setTx(passKey, lateArchiveId, "county", "completed");
 
-      // Acknowledge snaps strictly to the 2 inputs present at startAssembly.
       assert.deepEqual(
         await h.invoke("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
           sourceId: "assessor",
@@ -1017,13 +856,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
         { acknowledged: 1, nextOffset: 1 },
       );
       assert.equal(
-        (
-          await h.invoke<InputArchiveStatus>(
-            "InputArchive",
-            assessorPage1.archiveIds[0],
-            "status",
-          )
-        ).cleanupEligible,
+        (await archive(assessorPage1.archiveIds[0])).cleanupEligible,
         true,
       );
       assert.deepEqual(
@@ -1034,11 +867,7 @@ test("assembled datasets track multi-source prerequisites in either order, share
         }),
         { acknowledged: 1, nextOffset: null },
       );
-      const lateStatus = await h.invoke<InputArchiveStatus>(
-        "InputArchive",
-        lateArchiveId,
-        "status",
-      );
+      const lateStatus = await archive(lateArchiveId);
       assert.equal(lateStatus.cleanupEligible, false);
       assert.deepEqual(lateStatus.retainedBy, [
         assembleConsumerId("parcel_enriched"),
@@ -1066,7 +895,7 @@ test("single-source bulk dataset with explicit assembler waits for bulk input in
     transforms: { county: { dataset: "roll_records" } },
     publications: { County: ["county"] },
   };
-  const { h, advance } = await setupFixture(
+  const { advance, dsStatus } = await setupFixture(
     t,
     "durable-bulk-asm-",
     "franklin",
@@ -1080,10 +909,8 @@ test("single-source bulk dataset with explicit assembler waits for bulk input in
   );
 
   await advance("bulk_roll", plan);
-  const ds = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
+  const ds = await dsStatus(
     datasetTrackerKey("39049", "roll_records", COMMIT_A),
-    "status",
   );
   assert.equal(ds.counts.readyRecords, 0);
   assert.equal(ds.assemblyReady, true);
@@ -1091,7 +918,7 @@ test("single-source bulk dataset with explicit assembler waits for bulk input in
   assert.equal(ds.sources?.bulk_roll.sourceComplete, true);
 });
 
-test("enforces strict 40-char revision separation across shared 12-char prefixes and fails closed on conflicting transforms or premature transitions", async (t) => {
+test("enforces strict 40-char revision separation, handles dataGroups expansion at unchanged commit without wedging, and fails closed on conflicts", async (t) => {
   const SHARED_A = "abcdef012345" + "1".repeat(28);
   const SHARED_B = "abcdef012345" + "2".repeat(28);
 
@@ -1127,7 +954,7 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
   const listPath = join(csvRoot, "pinal.csv");
   await writeFile(listPath, "parcel_id\n00123-45\n");
 
-  const { h, advance } = await setupFixture(
+  const { h, advance, dsStatus, archive, work, setTx } = await setupFixture(
     t,
     "durable-rev-",
     "pinal",
@@ -1135,82 +962,68 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
     makeCopyFetchCli(),
   );
 
+  // Start with 2 groups on SHARED_A, then expand to 3 groups on the SAME commit when row 2 arrives.
+  const twoGroupPlan: CountyPlan = {
+    ...pinalPlan(SHARED_A),
+    dataGroups: ["County", "Tax"],
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      tax: { dataset: "parcel_detail" },
+    },
+    publications: { County: ["county"], Tax: ["tax"] },
+  };
+  await advance("assessor", twoGroupPlan);
+  await writeFile(listPath, "parcel_id\n00123-45\n00123-46\n");
   await advance("assessor", pinalPlan(SHARED_A));
   await advance("assessor", pinalPlan(SHARED_B));
 
   const dsAKey = datasetTrackerKey("04021", "parcel_detail", SHARED_A);
   const dsBKey = datasetTrackerKey("04021", "parcel_detail", SHARED_B);
-  const arcA = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsAKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const arcB = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsBKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  assert.notEqual(arcA, arcB);
+  const dsA = await dsStatus(dsAKey);
+  assert.equal(dsA.counts.readyRecords, 2);
+  assert.equal(dsA.counts.transforms.county.ready, 2);
+  assert.equal(dsA.counts.transforms.sales_history.ready, 1);
 
-  for (const transformId of ["county", "tax", "sales_history"]) {
-    await h.invoke("DatasetTracker", dsAKey, "setTransformStatus", {
-      archiveId: arcA,
-      transformId,
-      status: "completed",
-    });
-  }
-  const statusA = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcA,
-    "status",
+  const [arcA1, arcA2] = (await work(dsAKey, "county")).items.map(
+    (i) => i.archiveId,
   );
-  const statusB = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcB,
-    "status",
+  assert.deepEqual(
+    (await work(dsAKey, "sales_history")).items.map((i) => i.archiveId),
+    [arcA2],
   );
+  const arcB = (await work(dsBKey, "county")).items[0].archiveId;
+  assert.notEqual(arcA1, arcB);
+
+  for (const transformId of ["county", "tax"])
+    await setTx(dsAKey, arcA1, transformId, "completed");
+  const statusA = await archive(arcA1);
+  const statusB = await archive(arcB);
   assert.equal(statusA.configCommit, SHARED_A);
   assert.equal(statusB.configCommit, SHARED_B);
   assert.equal(statusA.cleanupEligible, true);
   assert.equal(statusB.cleanupEligible, false);
 
   await assert.rejects(
-    () =>
-      h.invoke("DatasetTracker", dsAKey, "setTransformStatus", {
-        archiveId: arcA,
-        transformId: "county",
-        status: "failed",
-        error: "late failure",
-      }),
+    () => setTx(dsAKey, arcA1, "county", "failed", "late failure"),
     /Completed consumer.*cannot transition/,
   );
 
-  const dsA = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsAKey,
-    "status",
-  );
+  // Conflicting publicationGroup for an existing transform fails closed.
   await assert.rejects(
     () =>
       h.invoke("DatasetTracker", dsAKey, "recordPassThrough", {
         meta: {
           ...dsA.meta,
-          transforms: [{ transformId: "county", publicationGroup: "County" }],
+          transforms: [{ transformId: "county", publicationGroup: "Tax" }],
         },
-        archiveId: arcA,
+        archiveId: arcA1,
       }),
     /Conflicting dataset metadata/,
   );
 
   await assert.rejects(
     () =>
-      h.invoke("InputArchive", arcA, "register", {
+      h.invoke("InputArchive", arcA1, "register", {
         kind: "source",
         configCommit: SHARED_A,
         county: statusA.county,
@@ -1220,14 +1033,7 @@ test("enforces strict 40-char revision separation across shared 12-char prefixes
         recordKey: "1",
         row: statusA.row,
         archive: { kind: "local", location: "/different/path.zip" },
-        consumers: [
-          {
-            kind: "transform",
-            datasetId: "parcel_detail",
-            transformId: "county",
-            publicationGroup: "County",
-          },
-        ],
+        consumers: [txSpec("county", "County")],
       }),
     /Conflicting re-registration/,
   );
@@ -1323,7 +1129,7 @@ test(
     const planReports = {
       pinal: toCliPlanReport(pinalPlan(COMMIT_A)),
       sacramento: toCliPlanReport(sacramentoPlan(COMMIT_B)),
-      hillsborough: toCliPlanReport(hillsboroughPlan(COMMIT_C, false)),
+      hillsborough: toCliPlanReport(hillsboroughPlan(COMMIT_C)),
     };
     const fakeCliPath = join(root, "fake-cli.mjs");
     await writeFile(
@@ -1371,7 +1177,7 @@ process.exit(2);
           hillsborough: {
             enabled: true,
             owner: "testnode",
-            ...hillsboroughConfig(hillsAssessorCsv, hillsPermitsCsv, false),
+            ...hillsboroughConfig(hillsAssessorCsv, hillsPermitsCsv),
           },
         },
       }),
@@ -1402,6 +1208,19 @@ process.exit(2);
     };
     const drive = <T>(key: string, method: string, input?: unknown) =>
       postJson<T>("/TestDatasetDriver/call", { key, method, input });
+    const setTx = (
+      key: string,
+      archiveId: string,
+      transformId: string,
+      status: TransformStatus,
+      error?: string,
+    ) =>
+      drive(key, "setTransformStatus", {
+        archiveId,
+        transformId,
+        status,
+        ...(error !== undefined ? { error } : {}),
+      });
     const getArchive = (id: string) =>
       fetch(`${ingress}/InputArchive/${id}/status`).then(
         (res) => res.json() as Promise<InputArchiveStatus>,
@@ -1439,7 +1258,6 @@ process.exit(2);
       await wait(100);
     }
 
-    // 1. AZ/Pinal: 1 shared archive, 3 independent transforms, fail/retry/complete -> cleanup eligible.
     assert.equal(pinalDs?.counts.readyRecords, 1);
     const pinalArcId = (
       await postJson<TransformWorkPage>(
@@ -1447,41 +1265,25 @@ process.exit(2);
         { transformId: "county", statuses: ["ready"] },
       )
     ).items[0].archiveId;
-    await drive(pinalDsKey, "setTransformStatus", {
-      archiveId: pinalArcId,
-      transformId: "county",
-      status: "completed",
-    });
-    await drive(pinalDsKey, "setTransformStatus", {
-      archiveId: pinalArcId,
-      transformId: "tax",
-      status: "failed",
-      error: "transient parse error",
-    });
-    await drive(pinalDsKey, "setTransformStatus", {
-      archiveId: pinalArcId,
-      transformId: "sales_history",
-      status: "completed",
-    });
+    await setTx(pinalDsKey, pinalArcId, "county", "completed");
+    await setTx(
+      pinalDsKey,
+      pinalArcId,
+      "tax",
+      "failed",
+      "transient parse error",
+    );
+    await setTx(pinalDsKey, pinalArcId, "sales_history", "completed");
     const eligMid = await getArchive(pinalArcId);
     assert.equal(eligMid.cleanupEligible, false);
     assert.deepEqual(eligMid.retainedBy, [
       transformConsumerId("parcel_detail", "tax"),
     ]);
 
-    await drive(pinalDsKey, "setTransformStatus", {
-      archiveId: pinalArcId,
-      transformId: "tax",
-      status: "ready",
-    });
-    await drive(pinalDsKey, "setTransformStatus", {
-      archiveId: pinalArcId,
-      transformId: "tax",
-      status: "completed",
-    });
+    await setTx(pinalDsKey, pinalArcId, "tax", "ready");
+    await setTx(pinalDsKey, pinalArcId, "tax", "completed");
     assert.equal((await getArchive(pinalArcId)).cleanupEligible, true);
 
-    // 2. CA/Sacramento: two standalone feeds with identical local ID "00042" and run stay distinct.
     const s1Arc = await getArchive(
       (
         await postJson<TransformWorkPage>(
@@ -1503,7 +1305,6 @@ process.exit(2);
     assert.equal(s1Arc.row, s5Arc.row);
     assert.notEqual(s1Arc.sourceId, s5Arc.sourceId);
 
-    // 3. FL/Hillsborough: multi-source assembled dataset + shared input lifecycle.
     assert.equal(hillsAsm?.assemblyReady, true);
     const sharedAssessorArcId = (
       await postJson<SourceInputPage>(
@@ -1511,18 +1312,14 @@ process.exit(2);
         { sourceId: "assessor" },
       )
     ).archiveIds[0];
-    await drive(hillsPassKey, "setTransformStatus", {
-      archiveId: sharedAssessorArcId,
-      transformId: "county",
-      status: "completed",
-    });
+    await setTx(hillsPassKey, sharedAssessorArcId, "county", "completed");
     const beforeAsm = await getArchive(sharedAssessorArcId);
     assert.equal(beforeAsm.cleanupEligible, false);
     assert.deepEqual(beforeAsm.retainedBy, [
       assembleConsumerId("parcel_enriched"),
     ]);
 
-    await drive(hillsAsmKey, "startAssembly");
+    await drive(hillsAsmKey, "setAssemblyStatus", { status: "running" });
     const regInput = {
       runId: "asm-1",
       recordKey: "00501",
@@ -1542,7 +1339,7 @@ process.exit(2);
     assert.equal(regADup.created, false);
     assert.equal(regA.archiveId, regADup.archiveId);
 
-    await drive(hillsAsmKey, "completeAssembly");
+    await drive(hillsAsmKey, "setAssemblyStatus", { status: "completed" });
     await drive(hillsAsmKey, "acknowledgeSourceInputs", {
       sourceId: "assessor",
       offset: 0,

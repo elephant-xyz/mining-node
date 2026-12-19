@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
@@ -188,14 +188,10 @@ export function sourceWorker(deps: {
                 const receiptPath = join(completed, basename(dir) + ".json");
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 const limit = resolved.batchSize ?? 10;
-                const hasOtherRun = pending.some((p) => p.runId !== runId);
-                if (hasOtherRun || pending.length >= limit) {
-                  const receipt = hasOtherRun
-                    ? null
-                    : await readJson<object | null>(receiptPath, null);
+                if (pending.length >= limit) {
                   return {
                     fetched: 0,
-                    more: hasOtherRun || receipt === null,
+                    more: true,
                     retryOnly: false,
                     stopped: undefined,
                     delivered: pending,
@@ -264,16 +260,25 @@ export function sourceWorker(deps: {
                 const remaining = pending.filter(
                   (d) => !acked.has(stagedKey(d)),
                 );
-                if (remaining.length) await writeJson(pendingFile, remaining);
-                else await rm(pendingFile, { force: true });
+                await writeJson(pendingFile, remaining);
               } finally {
                 await release();
               }
             };
 
-            const affectedDatasets = datasetsForSource(plan, sourceId);
             const sourceConsumers = sourceConsumersFromPlan(plan, sourceId);
             const canonical = countyFromPlan(plan);
+            const trackers = datasetsForSource(plan, sourceId).map((meta) => ({
+              meta,
+              tracker: ctx.objectClient(
+                datasetTracker,
+                datasetTrackerKey(
+                  canonical.fips,
+                  meta.datasetId,
+                  plan.configCommit,
+                ),
+              ),
+            }));
 
             const handoffDelivered = async (
               delivered: readonly StagedRecord[],
@@ -299,38 +304,23 @@ export function sourceWorker(deps: {
                   archive: { kind: "local", location: d.archivePath },
                   consumers: sourceConsumers,
                 });
-                for (const meta of affectedDatasets) {
-                  const dsKey = datasetTrackerKey(
-                    canonical.fips,
-                    meta.datasetId,
-                    plan.configCommit,
-                  );
-                  if (meta.assemble) {
-                    await ctx
-                      .objectClient(datasetTracker, dsKey)
-                      .recordSourceInput({ meta, sourceId, archiveId });
-                  } else {
-                    await ctx
-                      .objectClient(datasetTracker, dsKey)
-                      .recordPassThrough({ meta, archiveId });
-                  }
+                for (const { meta, tracker } of trackers) {
+                  if (meta.assemble)
+                    await tracker.recordSourceInput({
+                      meta,
+                      sourceId,
+                      archiveId,
+                    });
+                  else await tracker.recordPassThrough({ meta, archiveId });
                 }
               }
               await step("ack-handoff", () => ackPendingHandoff(delivered));
             };
 
             const handoffRunComplete = async () => {
-              for (const meta of affectedDatasets) {
-                if (!meta.assemble) continue;
-                const dsKey = datasetTrackerKey(
-                  canonical.fips,
-                  meta.datasetId,
-                  plan.configCommit,
-                );
-                await ctx
-                  .objectClient(datasetTracker, dsKey)
-                  .markSourceComplete({ meta, sourceId });
-              }
+              for (const { meta, tracker } of trackers)
+                if (meta.assemble)
+                  await tracker.markSourceComplete({ meta, sourceId });
             };
 
             const applyOutcome = async (
