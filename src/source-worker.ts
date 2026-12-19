@@ -10,8 +10,17 @@ import {
   type SourceAcquisitionSink,
   type SourceMode,
 } from "./county-plan.ts";
+import {
+  countyFromPlan,
+  datasetsForSource,
+  datasetTracker,
+  datasetTrackerKey,
+  inputArchive,
+  sourceArchiveKey,
+  sourceConsumersFromPlan,
+} from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
-import { lock } from "./mortgage-publish.ts";
+import { lock, readJson, writeJson } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -39,6 +48,12 @@ export type SourceCompletion = {
   again?: boolean;
 };
 
+type StagedRecord = {
+  runId: string;
+  recordIndex: number;
+  row: string;
+  archivePath: string;
+};
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
   pass?: string;
@@ -97,6 +112,7 @@ export function sourceWorker(deps: {
             ctx.set("status", next);
           };
           let retryMs = c.retryMs;
+          let retryable = false;
           try {
             if (!c.enabled || !planned) return;
             if (!revKey)
@@ -154,6 +170,11 @@ export function sourceWorker(deps: {
               pacing: resolved.pacing,
             };
 
+            const pendingFile = join(sourceRoot, "pending-handoff.json");
+            const stagedKey = (
+              d: Pick<StagedRecord, "runId" | "recordIndex">,
+            ) => `${d.runId}\0${d.recordIndex}`;
+
             const runBatch = async (
               runId: string,
               date: string,
@@ -161,10 +182,21 @@ export function sourceWorker(deps: {
             ) => {
               const release = await lock(sourceRoot);
               try {
-                const list = loadRows ? await loadRows() : undefined;
                 const dir = join(sourceRoot, runId);
                 const completed = join(sourceRoot, ".completed");
                 await mkdir(completed, { recursive: true });
+                const pending = await readJson<StagedRecord[]>(pendingFile, []);
+                const limit = resolved.batchSize ?? 10;
+                if (pending.length >= limit) {
+                  return {
+                    fetched: 0,
+                    more: true,
+                    retryOnly: false,
+                    stopped: undefined,
+                    delivered: pending,
+                  };
+                }
+                const list = loadRows ? await loadRows() : undefined;
                 const { cli } = await deps.resolve();
                 const gatedCli = paced(
                   pinnedCli(cli, plan.configCommit),
@@ -183,23 +215,110 @@ export function sourceWorker(deps: {
                     : undefined,
                   minGapMs: 0,
                   timeoutMs: resolved.timeoutMs,
-                  limit: resolved.batchSize ?? 10,
+                  limit: limit - pending.length,
                   list,
                   receipt: join(completed, basename(dir) + ".json"),
-                  onDelivered: async (d) =>
-                    deps.sink?.onRecordPrepared?.({
+                  onDelivered: async (d) => {
+                    await deps.sink?.onRecordPrepared?.({
                       county: c.county,
                       sourceId,
                       runId,
                       plan,
                       ...d,
-                    }),
+                    });
+                    const entry: StagedRecord = { runId, ...d };
+                    if (
+                      !pending.some((p) => stagedKey(p) === stagedKey(entry))
+                    ) {
+                      pending.push(entry);
+                      await writeJson(pendingFile, pending);
+                    }
+                  },
                   log: console.warn,
                 });
-                return { fetched, more, retryOnly, stopped };
+                return {
+                  fetched,
+                  more,
+                  retryOnly,
+                  stopped,
+                  delivered: pending,
+                };
               } finally {
                 await release();
               }
+            };
+
+            const ackPendingHandoff = async (
+              delivered: readonly StagedRecord[],
+            ) => {
+              const release = await lock(sourceRoot);
+              try {
+                const pending = await readJson<StagedRecord[]>(pendingFile, []);
+                const acked = new Set(delivered.map(stagedKey));
+                const remaining = pending.filter(
+                  (d) => !acked.has(stagedKey(d)),
+                );
+                await writeJson(pendingFile, remaining);
+              } finally {
+                await release();
+              }
+            };
+
+            const sourceConsumers = sourceConsumersFromPlan(plan, sourceId);
+            const canonical = countyFromPlan(plan);
+            const trackers = datasetsForSource(plan, sourceId).map((meta) => ({
+              meta,
+              tracker: ctx.objectClient(
+                datasetTracker,
+                datasetTrackerKey(
+                  canonical.fips,
+                  meta.datasetId,
+                  plan.configCommit,
+                ),
+              ),
+            }));
+
+            const handoffDelivered = async (
+              delivered: readonly StagedRecord[],
+            ) => {
+              if (!delivered.length) return;
+              for (const d of delivered) {
+                const archiveId = sourceArchiveKey({
+                  fips: canonical.fips,
+                  configCommit: plan.configCommit,
+                  sourceId,
+                  runId: d.runId,
+                  recordIndex: d.recordIndex,
+                });
+                await ctx.objectClient(inputArchive, archiveId).register({
+                  kind: "source",
+                  configCommit: plan.configCommit,
+                  county: canonical,
+                  sourceId,
+                  runId: d.runId,
+                  recordIndex: d.recordIndex,
+                  recordKey: String(d.recordIndex),
+                  row: d.row,
+                  archive: { kind: "local", location: d.archivePath },
+                  consumers: sourceConsumers,
+                });
+                for (const { meta, tracker } of trackers) {
+                  if (meta.assemble)
+                    await tracker.recordSourceInput({
+                      meta,
+                      sourceId,
+                      archiveId,
+                    });
+                  else await tracker.recordPassThrough({ meta, archiveId });
+                }
+              }
+              await step("ack-handoff", () => ackPendingHandoff(delivered));
+            };
+
+            const handoffRunComplete = async () => {
+              for (const { meta, tracker } of trackers)
+                if (meta.assemble)
+                  await tracker.markSourceComplete({ meta, sourceId });
             };
 
             const applyOutcome = async (
@@ -251,6 +370,7 @@ export function sourceWorker(deps: {
               const run = await step("prepare", () =>
                 runBatch(runId, runId, loadRows),
               );
+              await handoffDelivered(run.delivered);
               const { stopped } = await applyOutcome(
                 retries,
                 retry,
@@ -259,6 +379,7 @@ export function sourceWorker(deps: {
                 run,
               );
               if (!stopped) {
+                if (!run.more) await handoffRunComplete();
                 s.retries = retries;
                 if (!run.more) onDone();
                 else if (!run.retryOnly) result.again = true;
@@ -352,6 +473,7 @@ export function sourceWorker(deps: {
               date +
                 (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
             const run = await step("prepare", () => runBatch(runId, date));
+            await handoffDelivered(run.delivered);
             const { end, stopped } = await applyOutcome(
               retries,
               retry,
@@ -360,28 +482,46 @@ export function sourceWorker(deps: {
               run,
             );
             if (!stopped) {
+              const advanceDate = !retry && (!run.more || run.retryOnly);
+              const nextCursor =
+                advanceDate && !recent ? day(date, -1) : s.cursor;
+              const nextRecent =
+                advanceDate && recent
+                  ? date > recent.from
+                    ? { ...recent, to: day(date, -1) }
+                    : undefined
+                  : s.recent;
+              const nextHistory =
+                resolved.backfill &&
+                nextCursor &&
+                nextCursor >= resolved.backfill.through;
+              const open = !!(resolved.recent && nextRecent) || !!nextHistory;
+              if (!run.more && !open && !retries.length)
+                await handoffRunComplete();
               s.retried = !!retry;
-              if (!retry && (!run.more || run.retryOnly)) {
-                if (!recent) s.cursor = day(date, -1);
-                else if (date > recent.from) recent.to = day(date, -1);
+              if (advanceDate) {
+                if (!recent) s.cursor = nextCursor;
+                else if (nextRecent) s.recent = nextRecent;
                 else {
                   s.lastRecent = recent.through;
                   delete s.recent;
                 }
               }
-              const open = !!(resolved.recent && s.recent) || !!history();
               result.again ||= open || retries.some((r) => r.due <= end);
               if (!open && retries.length)
                 s.error = "Waiting to retry failed preparation";
             }
             saveStatus(s);
           } catch (e) {
-            if (!(e instanceof r.TerminalError)) throw e;
+            if (!(e instanceof r.TerminalError)) {
+              retryable = true;
+              throw e;
+            }
             s.error = e.message;
             s.blockedUntil = (await ctx.date.now()) + retryMs;
             saveStatus(s);
           } finally {
-            deps.done(ctx, result);
+            if (!retryable) deps.done(ctx, result);
           }
         },
       ),
