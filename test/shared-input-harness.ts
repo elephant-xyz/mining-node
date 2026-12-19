@@ -270,6 +270,9 @@ export function fakeAssembleReport(params: {
   };
 }
 
+export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
+  writeFile(file, JSON.stringify({ nodeId, generation }));
+
 export async function setupSharedNode(
   root: string,
   countyName: string,
@@ -288,10 +291,7 @@ export async function setupSharedNode(
   );
   await mkdir(join(root, "progress", "owners"), { recursive: true });
   const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
-  await writeFile(
-    ownerFile,
-    JSON.stringify({ nodeId: "studio", generation: 1 }),
-  );
+  await writeOwner(ownerFile);
   const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
     root,
     gate: openGate,

@@ -542,6 +542,17 @@ async function loadStagedManifestMap(
   );
 }
 
+const backoff = (retryMs: number, attempt: number) =>
+  Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (attempt - 1));
+
+const isOwner = (ctx: r.ObjectContext, verify: () => Promise<void>) =>
+  ctx.run("verify-owner", () =>
+    verify().then(
+      () => true,
+      () => false,
+    ),
+  );
+
 function freshJob(
   attempts: number,
   extra?: Partial<AssemblyJobState>,
@@ -600,13 +611,7 @@ export function datasetAssembler(deps: {
           if (!plannedDataset?.assemble) return;
 
           const verifyOwner = () => deps.verify(c);
-          const owned = await ctx.run("verify-owner", () =>
-            verifyOwner().then(
-              () => true,
-              () => false,
-            ),
-          );
-          if (!owned) return;
+          if (!(await isOwner(ctx, verifyOwner))) return;
 
           const now = await ctx.date.now();
           let job = await ctx.get<AssemblyJobState>("job");
@@ -666,10 +671,7 @@ export function datasetAssembler(deps: {
               rm(runDir, { recursive: true, force: true }).catch(() => {}),
             );
             await tracker.setAssemblyStatus({ status: "failed", error });
-            const delay = Math.min(
-              MAX_BACKOFF_MS,
-              c.retryMs * 2 ** Math.max(0, job!.attempts - 1),
-            );
+            const delay = backoff(c.retryMs, job!.attempts);
             ctx.set(
               "job",
               freshJob(job!.attempts, {
@@ -692,10 +694,7 @@ export function datasetAssembler(deps: {
           const retryCommitPage = async (error: string) => {
             const at = await ctx.date.now();
             const attempt = (job!.commitRetries ?? 0) + 1;
-            const delay = Math.min(
-              MAX_BACKOFF_MS,
-              c.retryMs * 2 ** (attempt - 1),
-            );
+            const delay = backoff(c.retryMs, attempt);
             job!.commitRetries = attempt;
             job!.blockedUntil = at + delay;
             job!.lastError = error;
@@ -944,9 +943,6 @@ export function datasetAssembler(deps: {
               }
             }
 
-            delete job.commitRetries;
-            delete job.blockedUntil;
-            delete job.lastError;
             job.commitOffset = nextByteOffset;
             job.committedRecords += entries.length;
             if (eof) {
@@ -961,6 +957,9 @@ export function datasetAssembler(deps: {
               await tracker.setAssemblyStatus({ status: "completed" });
               job.phase = "ack";
             }
+            delete job.commitRetries;
+            delete job.blockedUntil;
+            delete job.lastError;
             return void (await next());
           }
 
@@ -1071,13 +1070,7 @@ export function transformWorker(deps: {
             );
 
           const verifyOwner = () => deps.verify(c);
-          const owned = await ctx.run("verify-owner", () =>
-            verifyOwner().then(
-              () => true,
-              () => false,
-            ),
-          );
-          if (!owned) return;
+          if (!(await isOwner(ctx, verifyOwner))) return;
 
           const now = await ctx.date.now();
           const state: TransformWorkerState =
@@ -1173,43 +1166,35 @@ export function transformWorker(deps: {
             }
           }
 
-          const scheduleNext = (atNow: number) => {
+          const finish = (at: number) => {
+            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
+            state.updatedAt = at;
+            const nextDue = earliestRetryDue(state.retries);
             if (
               hasMoreReady ||
               (state.retryOverflow &&
-                state.retries.length < MAX_TRACKED_RETRIES)
+                state.retries.length < MAX_TRACKED_RETRIES) ||
+              (nextDue !== undefined && nextDue <= at)
             ) {
               delete state.scheduledWakeAt;
               ctx.objectSendClient(self, ctx.key).wake(input);
-              return;
-            }
-            const nextDue = earliestRetryDue(state.retries);
-            if (nextDue === undefined) return;
-            if (nextDue <= atNow) {
-              delete state.scheduledWakeAt;
-              ctx.objectSendClient(self, ctx.key).wake(input);
-              return;
-            }
-            if (
-              state.scheduledWakeAt === undefined ||
-              nextDue < state.scheduledWakeAt
+            } else if (
+              nextDue !== undefined &&
+              (state.scheduledWakeAt === undefined ||
+                nextDue < state.scheduledWakeAt)
             ) {
               state.scheduledWakeAt = nextDue;
               ctx
                 .objectSendClient(self, ctx.key)
                 .wake(
                   input,
-                  r.rpc.sendOpts({ delay: Math.max(1, nextDue - atNow) }),
+                  r.rpc.sendOpts({ delay: Math.max(1, nextDue - at) }),
                 );
             }
+            ctx.set("state", state);
           };
 
-          if (!targetArchiveId) {
-            state.updatedAt = now;
-            scheduleNext(now);
-            ctx.set("state", state);
-            return;
-          }
+          if (!targetArchiveId) return finish(now);
 
           const archiveId = targetArchiveId;
           const record: InputArchiveStatus | null = await ctx
@@ -1243,12 +1228,13 @@ export function transformWorker(deps: {
           };
 
           if (consumer.status === "completed") {
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "completed",
+            });
             removeRetry();
-            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-            state.updatedAt = now;
-            scheduleNext(now);
-            ctx.set("state", state);
-            return;
+            return finish(now);
           }
 
           await tracker.setTransformStatus({
@@ -1358,26 +1344,18 @@ export function transformWorker(deps: {
               error: stepResult.error,
             });
             const attempt = (retryEntry?.attempt ?? 0) + 1;
-            const delay = Math.min(
-              MAX_BACKOFF_MS,
-              c.retryMs * 2 ** (attempt - 1),
-            );
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
                 archiveId,
                 attempt,
-                due: finishedAt + delay,
+                due: finishedAt + backoff(c.retryMs, attempt),
               });
             } else {
               state.retryOverflow = true;
             }
-            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
             state.lastError = stepResult.error;
-            state.updatedAt = finishedAt;
-            scheduleNext(finishedAt);
-            ctx.set("state", state);
-            return;
+            return finish(finishedAt);
           }
 
           const { archive, scriptPath, scriptSha256, cliVersion } =
@@ -1422,11 +1400,8 @@ export function transformWorker(deps: {
           });
 
           removeRetry();
-          if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
           delete state.lastError;
-          state.updatedAt = finishedAt;
-          scheduleNext(finishedAt);
-          ctx.set("state", state);
+          finish(finishedAt);
         },
       ),
     },
