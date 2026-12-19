@@ -197,12 +197,17 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const ctx = fakeCtx("studio");
 
-  // First reconcile plans once and schedules exactly ONE source worker for all three groups.
+  // First reconcile plans once and schedules ONE source worker plus three canonical group publishers.
   await fleet.reconcile(ctx);
   assert.equal(planCalls, 1);
   assert.deepEqual(
     ctx.sent.map((s) => [s.to, s.key, s.method]),
-    [["SourceWorker", "pinal~assessor", "advance"]],
+    [
+      ["SourceWorker", "pinal~assessor", "advance"],
+      ["SharedPublisher", "04021~county", "nudge"],
+      ["SharedPublisher", "04021~tax", "nudge"],
+      ["SharedPublisher", "04021~sales_history", "nudge"],
+    ],
   );
   const pinnedPlan = (await fleet.plan(ctx, "pinal")) as {
     configCommit: string;

@@ -51,6 +51,12 @@ import {
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
+import type { AtlasClient } from "./mortgage-publish.ts";
+import {
+  sharedPublisher,
+  sharedPublisherKey,
+  type SharedPublishCompletion,
+} from "./shared-publisher.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -71,6 +77,7 @@ export type ServiceOptions = {
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   sink?: SourceAcquisitionSink;
+  atlas?: AtlasClient;
 };
 
 export function services(
@@ -527,6 +534,20 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
+  const sharedPub = sharedPublisher({
+    root,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    artifacts,
+    load,
+    resolve: resolveSharedCli,
+    readPinnedPlan: (ctx, countyName) =>
+      ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName),
+    atlas: options?.atlas,
+    done: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
+  });
   async function siteState(
     ctx: r.ObjectContext,
     siteName: string,
@@ -582,6 +603,23 @@ export function services(
       plan: r.handlers.object.shared(
         async (ctx: r.ObjectSharedContext, name: string) =>
           (await ctx.get<PinnedCountyPlan>("plan:" + name))?.plan ?? null,
+      ),
+      pinnedPlan: r.handlers.object.shared(
+        async (ctx: r.ObjectSharedContext, name: string) =>
+          (await ctx.get<PinnedCountyPlan>("plan:" + name)) ?? null,
+      ),
+      sharedPublishDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { pubKey, again }: SharedPublishCompletion,
+        ): Promise<void> => {
+          ctx.clear("busy:cli:publish:" + pubKey);
+          if (again) {
+            ctx.clear("after:publish:" + pubKey);
+            ctx.objectSendClient(fleet, ctx.key).reconcile();
+          }
+        },
       ),
       miningDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
@@ -746,6 +784,10 @@ export function services(
               const afterPrefix = "after:source:" + name + "~";
               for (const key of await ctx.stateKeys())
                 if (key.startsWith(afterPrefix)) ctx.clear(key);
+              for (const group of Object.keys(plan.publications))
+                ctx.clear(
+                  "after:publish:" + sharedPublisherKey(plan.fips, group),
+                );
             }
 
             const preflightError = await ctx.run(
@@ -875,6 +917,26 @@ export function services(
                 }
               }
             }
+            if (c.publish?.enabled) {
+              for (const publicationGroup of Object.keys(plan.publications)) {
+                const pubKey = sharedPublisherKey(plan.fips, publicationGroup);
+                if (
+                  ((await ctx.get<number>("busy:cli:publish:" + pubKey)) ?? 0) >
+                    now ||
+                  ((await ctx.get<number>("after:publish:" + pubKey)) ?? 0) >
+                    now
+                )
+                  continue;
+                ctx.set("busy:cli:publish:" + pubKey, now + 86400000);
+                ctx.set("after:publish:" + pubKey, now + 60000);
+                ctx.objectSendClient(sharedPub, pubKey).nudge({
+                  expectedOwner: c.owner,
+                  expectedGeneration: c.generation,
+                  expectedConfigCommit: plan.configCommit,
+                  fromFleet: true,
+                });
+              }
+            }
             counties[name] = [
               "assigned",
               "running",
@@ -975,6 +1037,7 @@ export function services(
       assembler,
       transforms,
       publicationHandoff,
+      sharedPub,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
