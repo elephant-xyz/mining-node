@@ -1078,7 +1078,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
 
   // 8. Dry run: upload and publish are STOPPED; overall completes once prepare+transform complete.
   dryRun = true;
-  pub = pubStatus("County", "county", 10, {
+  const dryPub = pubStatus("County", "county", 10, {
     stage: "dry-run",
     activePin: COMMIT_B,
     pending: undefined,
@@ -1091,6 +1091,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
       legacyRecords: 0,
     },
   });
+  pub = dryPub;
   const dry = await runOnce();
   assert.equal(dry.beat.status, "COMPLETED");
   assert.equal(dry.beat.stages?.upload?.status, "STOPPED");
@@ -1108,19 +1109,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
 
   // 9. Flipping to live after dry-run or dry-run unchanged (no pending/last) -> RUNNING, NEVER COMPLETED!
   dryRun = false;
-  pub = pubStatus("County", "county", 10, {
-    stage: "dry-run",
-    activePin: COMMIT_B,
-    pending: undefined,
-    counts: {
-      ingestedWorks: 10,
-      activeSlots: 10,
-      publishedSlots: 0,
-      pendingSlots: 0,
-      uploadedSlots: 0,
-      legacyRecords: 0,
-    },
-  });
+  pub = dryPub;
   assert.equal((await runOnce()).beat.status, "RUNNING");
   pub = { ...pub, stage: "unchanged" };
   const afterDryUnchanged = await runOnce();
@@ -1621,29 +1610,35 @@ async function setupRealPublisherHeartbeat(
   const completedByCommit = new Map<string, number>();
 
   async function seedOutput(opts: {
-    configCommit?: string;
     runId: string;
     recordKey: string;
     recordIndex?: number;
     payload: string;
   }) {
-    const commit = opts.configCommit ?? activeCommit;
     await seedValidatedOutput({
       root,
       h,
-      configCommit: commit,
+      configCommit: activeCommit,
       generation,
-      runId: opts.runId,
-      recordKey: opts.recordKey,
-      recordIndex: opts.recordIndex,
-      payload: opts.payload,
+      ...opts,
     });
-    completedByCommit.set(commit, (completedByCommit.get(commit) ?? 0) + 1);
+    completedByCommit.set(
+      activeCommit,
+      (completedByCommit.get(activeCommit) ?? 0) + 1,
+    );
   }
 
   const reconcile = () => h.invoke("HarvestFleet", "studio", "reconcile");
   const runPublisher = () =>
     h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", {});
+  const nudgePublisher = async () => {
+    await h.invoke("SharedPublisher", pubKey, "nudge", {});
+    return h.invoke<SharedPublisherStatus | null>(
+      "SharedPublisher",
+      pubKey,
+      "status",
+    );
+  };
 
   async function repin(commit: string, nextGen: number) {
     await h.invoke("HarvestFleet", "studio", "sourceDone", {
@@ -1730,6 +1725,7 @@ async function setupRealPublisherHeartbeat(
     seedOutput,
     reconcile,
     runPublisher,
+    nudgePublisher,
     repin,
     beatOnce,
   };
@@ -1780,7 +1776,6 @@ test("real SharedPublisher + heartbeat: same-pin replacement through repeated dr
   //    uploads stay skipped (uploadedSlots === 0) and stage is "unchanged", yet CID/snapshot matches pending -> COMPLETED!
   await env.repin(COMMIT_B, 2);
   await env.seedOutput({
-    configCommit: COMMIT_B,
     runId: "r-b1",
     recordKey: "100",
     payload: "parcel-v2",
@@ -1921,7 +1916,6 @@ test("real SharedPublisher + heartbeat: stale pin failure is ignored, while pre-
   // 2. Repin to COMMIT_B (publisher still holds stale activePin = COMMIT_A, stage = "failed") -> NOT BLOCKED!
   await env.repin(COMMIT_B, 2);
   await env.seedOutput({
-    configCommit: COMMIT_B,
     runId: "r-b1",
     recordKey: "100",
     payload: "v1-b",
@@ -1946,7 +1940,7 @@ test("real SharedPublisher + heartbeat: stale pin failure is ignored, while pre-
   assert.equal(preSwitchBeat.stages?.publish?.status, "BLOCKED");
 
   // 4. Temporary fence block (ambiguous concurrent ownership) while activePin is still COMMIT_B ->
-  //    stays BLOCKED while fenced, and clearing the fence preserves errorPin so restored failed retry stays BLOCKED.
+  //    stays BLOCKED while fenced, and unfencing on a not-due nudge preserves errorPin so restored failed retry stays BLOCKED.
   env.setExtraCounties({
     "pinal-dup": {
       enabled: false,
@@ -1958,14 +1952,14 @@ test("real SharedPublisher + heartbeat: stale pin failure is ignored, while pre-
       publish: { enabled: true, dryRun: true },
     },
   });
-  const fenced = await env.runPublisher();
-  assert.equal(fenced.stage, "blocked");
-  assert.equal(fenced.fenceBlocked, true);
+  const fenced = await env.nudgePublisher();
+  assert.equal(fenced?.stage, "blocked");
+  assert.equal(fenced?.fenceBlocked, true);
   env.setExtraCounties({});
   assert.equal((await env.beatOnce()).status, "BLOCKED");
-  const unfenced = await env.runPublisher();
-  assert.equal(unfenced.stage, "failed");
-  assert.equal(unfenced.errorPin, COMMIT_A);
+  const unfenced = await env.nudgePublisher();
+  assert.equal(unfenced?.stage, "failed");
+  assert.equal(unfenced?.errorPin, COMMIT_A);
   assert.equal((await env.beatOnce()).status, "BLOCKED");
 });
 
@@ -1999,8 +1993,8 @@ test("README shared-mode YAML examples validate against readConfig and hcpa_sale
   assert.ok(isSharedInputCounty(hill));
   const sales = resolveSourceConfig(hill, "hcpa_sales");
   assert.deepEqual(Object.keys(sales.params), ["url"]);
-  const salesUrl = new URL(String(sales.params.url));
-  assert.equal(salesUrl.protocol, "https:");
-  assert.equal(salesUrl.hostname, "downloads.hcpafl.org");
-  assert.match(salesUrl.pathname, /allsales_.*\.zip$/i);
+  assert.match(
+    String(sales.params.url),
+    /^https:\/\/downloads\.hcpafl\.org\/allsales_.*\.zip$/i,
+  );
 });

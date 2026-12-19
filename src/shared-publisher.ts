@@ -448,12 +448,7 @@ export function sharedPublisher(deps: {
     expectations?: SharedPublishNudgeInput,
   ): Promise<
     | { ok: true; assignment: FencedAssignment }
-    | {
-        ok: false;
-        kind: "inactive" | "blocked";
-        reason: string;
-        configCommit?: string;
-      }
+    | { ok: false; kind: "inactive" | "blocked"; reason: string }
   > {
     const resolved = await ctx.run("fence-config:" + stepLabel, () =>
       resolveLiveConfig(fips, gKey),
@@ -481,7 +476,6 @@ export function sharedPublisher(deps: {
         ok: false,
         kind: "blocked",
         reason: `Active plan does not bind ${match.county.state}/${match.county.county} (${fips}) ${match.publicationGroup}`,
-        configCommit: plan.configCommit,
       };
     if (
       expectations?.expectedConfigCommit &&
@@ -605,7 +599,6 @@ export function sharedPublisher(deps: {
         s.stage = "blocked";
         s.fenceBlocked = true;
         s.error = fenced.reason.slice(0, 500);
-        if (fenced.configCommit) s.errorPin = fenced.configCommit;
         s.failingSince ??= now;
         s.updatedAt = now;
         ctx.set("status", s);

@@ -763,12 +763,11 @@ export function heartbeats(
       if (c.publish?.enabled) {
         const pub = publisherMap.get(group);
         const pubMatchesPin = pub?.activePin === plan.configCommit;
-        const errPin = pub?.errorPin ?? pub?.activePin;
         pubBlocked =
           (pub?.stage === "failed" || pub?.stage === "blocked") &&
           (pub.fenceBlocked === true ||
-            errPin === undefined ||
-            errPin === plan.configCommit);
+            (pub.errorPin ?? pub.activePin ?? plan.configCommit) ===
+              plan.configCommit);
         const pubBusy =
           pubMatchesPin &&
           (pub.stage === "ingesting" || pub.stage === "building");
