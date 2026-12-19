@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import {
   copyFile,
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rm,
   stat,
@@ -40,6 +38,7 @@ import {
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
+  fakePublishCli,
   fakeTransformReport,
   handleFakeFetch,
   openGate,
@@ -47,7 +46,6 @@ import {
   setupSharedNode,
   sha256,
   startRestate,
-  validateOk,
   writeOwner,
 } from "./shared-input-harness.ts";
 
@@ -62,73 +60,6 @@ const HOURLY_LIVE = {
   dryRun: false,
   schedule: { cron: "0 * * * *", timeZone: "UTC" },
 };
-
-function fakePublishCli(planReport: unknown) {
-  const uploads: string[] = [];
-  const cli: Cli = async (args) => {
-    if (args[0] === "prepare" && args.includes("--plan"))
-      return { ok: true, report: planReport };
-    if (args[0] === "hash") {
-      const dir = args[1];
-      const files = (await readdir(dir)).sort();
-      const contents: string[] = [];
-      for (const f of files)
-        contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
-      await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
-      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-      await writeFile(
-        cliFlag(args, "--output-csv"),
-        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-      );
-      return {
-        ok: true,
-        report: { command: "hash", ok: true, succeeded: files.length },
-      };
-    }
-    if (args[0] === "validate") return validateOk();
-    if (args[0] === "export-tables") {
-      const car = await readFile(args[1], "utf8");
-      const cid =
-        "bagu" + createHash("sha256").update(car).digest("hex").slice(0, 16);
-      const atlasPagePath = cliFlag(args, "--atlas-page");
-      let page: CountyPage;
-      try {
-        page = JSON.parse(await readFile(atlasPagePath, "utf8")) as CountyPage;
-      } catch {
-        page = {
-          county: cliFlag(args, "--county"),
-          state: cliFlag(args, "--state"),
-          fips: cliFlag(args, "--fips"),
-          groups: {},
-        };
-      }
-      const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
-      page.groups[groupName] = {
-        cid,
-        schema: "bafkschema" + groupName,
-        tables: "bafktables" + cid.slice(-8),
-      };
-      await mkdir(cliFlag(args, "--output"), { recursive: true });
-      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-      return { ok: true, report: { command: "export-tables", ok: true } };
-    }
-    if (args[0] === "upload") {
-      uploads.push(args[1]);
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      return { ok: true, report: { command: "upload", ok: true } };
-    }
-    throw Error("Unexpected CLI command: " + args.join(" "));
-  };
-  return { cli, uploads };
-}
 
 function fakeAtlas() {
   const pages = new Map<string, CountyPage>();
@@ -1248,6 +1179,7 @@ test("preserves unsuperseded open pending and published records across repins wh
   // Before B produces anything (or while B records are missing/failing), open PR #1 stays unchanged.
   const idleRepin = await tick(h, pubKey, 3600000);
   assert.equal(idleRepin.stage, "unchanged");
+  assert.equal(idleRepin.counts.uploadedSlots, 0);
   assert.equal(idleRepin.pending?.pr, pr1Status.pending!.pr);
   assert.equal(atlasObj.proposals.length, 1);
 

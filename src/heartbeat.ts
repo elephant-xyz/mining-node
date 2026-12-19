@@ -263,12 +263,10 @@ export function heartbeats(
     try {
       const res = await send(ingress + path, {
         method: "POST",
-        ...(body !== undefined
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
+        ...(body !== undefined && {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
         signal: AbortSignal.timeout(10000),
       });
       return res.ok ? ((await res.json()) as T) : null;
@@ -476,8 +474,8 @@ export function heartbeats(
       ),
     ];
     const datasetIds = Object.keys(plan.datasets);
-    const assembledDatasetIds = datasetIds.filter((id) =>
-      Boolean(plan.datasets[id].assemble),
+    const assembledDatasetIds = datasetIds.filter(
+      (id) => plan.datasets[id].assemble,
     );
     const transformIds = Object.keys(plan.transforms);
     const [
@@ -526,29 +524,18 @@ export function heartbeats(
             "/status",
         ),
       ),
-      c.publish?.enabled
-        ? fetchMap(c.dataGroups, (group) =>
-            read<SharedPublisherStatus>(
-              "/SharedPublisher/" +
-                sharedPublisherKey(plan.fips, group) +
-                "/status",
-            ),
-          )
-        : Promise.resolve(new Map<string, SharedPublisherStatus | null>()),
+      fetchMap(c.publish?.enabled ? c.dataGroups : [], (group) =>
+        read<SharedPublisherStatus>(
+          "/SharedPublisher/" +
+            sharedPublisherKey(plan.fips, group) +
+            "/status",
+        ),
+      ),
     ]);
 
     const validSource = (sourceId: string): SourceWorkerStatus | null => {
       const raw = sourceMap.get(sourceId) ?? null;
       return raw?.configCommit === plan.configCommit ? raw : null;
-    };
-    const validTracker = (datasetId: string): DatasetTrackerStatus | null => {
-      const raw = trackerMap.get(datasetId) ?? null;
-      return raw &&
-        raw.meta.configCommit === plan.configCommit &&
-        raw.meta.county.fips === plan.fips &&
-        raw.meta.datasetId === datasetId
-        ? raw
-        : null;
     };
 
     const out: { group: string; body: Heartbeat }[] = [];
@@ -582,8 +569,7 @@ export function heartbeats(
         const challenged =
           site?.challengedAt !== undefined &&
           site.challengedAt >= resolved.pacing.clearChallenge;
-        const cooldown =
-          Math.max(site?.next ?? 0, providerNext ?? 0) - now > 15000;
+        const cooldown = Math.max(site?.next ?? 0, providerNext) - now > 15000;
         const swBlocked =
           challenged ||
           cooldown ||
@@ -595,6 +581,7 @@ export function heartbeats(
         if (!isDateSource) allDateSources = false;
         if (resolved.recent) hasRecurring = true;
 
+        const idle = !!sw && !swBlocked && !sw.running && !sw.retries?.length;
         let sourceDone = false;
         if (isDateSource) {
           const prepared = sw?.prepared ?? 0;
@@ -612,13 +599,7 @@ export function heartbeats(
           const recentDone =
             !resolved.recent ||
             (resolved.backfill ? !sw?.recent : !sw?.recent && !!sw?.lastRecent);
-          sourceDone =
-            !!sw &&
-            !swBlocked &&
-            !sw.running &&
-            !sw.retries?.length &&
-            backfillDone &&
-            recentDone;
+          sourceDone = idle && backfillDone && recentDone;
 
           if (resolved.backfill) {
             dateTargets.push(resolved.backfill.through);
@@ -657,13 +638,7 @@ export function heartbeats(
             : Math.min(sw?.prepared ?? 0, expected);
           prepareExpected += expected;
           prepareDone += done;
-          sourceDone =
-            !!sw &&
-            !swBlocked &&
-            !sw.running &&
-            !sw.retries?.length &&
-            finishedFlag &&
-            expected > 0;
+          sourceDone = idle && finishedFlag && expected > 0;
         }
         sourceDoneById.set(sourceId, sourceDone);
         if (!sourceDone) allSourcesDone = false;
@@ -681,7 +656,7 @@ export function heartbeats(
           datasetReadyById.set(datasetId, depsDone);
           continue;
         }
-        const tracker = validTracker(datasetId);
+        const tracker = trackerMap.get(datasetId);
         const asmJob = assemblerMap.get(datasetId) ?? null;
         const blocked =
           tracker?.assembly?.status === "failed" ||
@@ -692,8 +667,7 @@ export function heartbeats(
         const asmDone =
           depsDone &&
           !blocked &&
-          tracker !== null &&
-          tracker.assemblyReady &&
+          !!tracker?.assemblyReady &&
           tracker.assembly?.status === "completed" &&
           asmJob?.phase === "done";
         if (!asmDone) allAssembliesDone = false;
@@ -735,37 +709,26 @@ export function heartbeats(
       for (const transformId of groupTransforms) {
         const datasetId = plan.transforms[transformId].dataset;
         const dataset = plan.datasets[datasetId];
-        const tracker = validTracker(datasetId);
-        const asmJob = dataset.assemble
-          ? (assemblerMap.get(datasetId) ?? null)
-          : null;
+        const tracker = trackerMap.get(datasetId);
         const tc = tracker?.counts.transforms[transformId];
         const tw = transformMap.get(transformId) ?? null;
         const tcTotal = tc
           ? tc.ready + tc.running + tc.failed + tc.completed
           : 0;
 
-        let expected: number;
-        if (dataset.assemble) {
-          expected = Math.max(
-            asmJob?.declaredCount ?? 0,
-            tracker?.counts.readyRecords ?? 0,
-            tcTotal,
-          );
-        } else {
+        let base = assemblerMap.get(datasetId)?.declaredCount ?? 0;
+        if (!dataset.assemble) {
           const sourceId = dataset.sources[0];
           const sw = validSource(sourceId);
           const isFiniteDirect = Boolean(resolvedSources.get(sourceId)!.list);
           if (!isFiniteDirect) allFiniteExpected = false;
-          const sourceBase = isFiniteDirect
-            ? (sw?.expected ?? 0)
-            : (sw?.prepared ?? 0);
-          expected = Math.max(
-            sourceBase,
-            tracker?.counts.readyRecords ?? 0,
-            tcTotal,
-          );
+          base = isFiniteDirect ? (sw?.expected ?? 0) : (sw?.prepared ?? 0);
         }
+        const expected = Math.max(
+          base,
+          tracker?.counts.readyRecords ?? 0,
+          tcTotal,
+        );
         const done = tc?.completed ?? 0;
         transformExpected += expected;
         transformDoneCount += done;
@@ -814,10 +777,7 @@ export function heartbeats(
         const baseExpected = allFiniteExpected
           ? transformExpected
           : transformDoneCount;
-        const remainingUpstream = Math.max(
-          0,
-          baseExpected - transformDoneCount,
-        );
+        const remainingUpstream = baseExpected - transformDoneCount;
         const unIngested = pubMatchesPin
           ? Math.max(0, transformDoneCount - pub.pinCursor)
           : 0;
@@ -830,18 +790,18 @@ export function heartbeats(
           stages.publish = countStage(publishExpected, 0, "STOPPED");
           pubDone = !pubBlocked && !pubBusy;
         } else {
-          const covers = (meta?: { configCommit?: string; cid: string }) =>
+          const covered = (meta?: {
+            configCommit?: string;
+            cid: string;
+            slotCount: number;
+          }) =>
             pubMatchesPin &&
-            !!meta &&
+            meta &&
             (meta.configCommit === plan.configCommit ||
-              (pub.stage === "unchanged" && meta.cid === pub.lastBuild?.cid));
-          const coveredSlots = !pubMatchesPin
-            ? 0
-            : covers(pub.pending)
-              ? pub.pending!.slotCount
-              : covers(pub.last)
-                ? pub.last!.slotCount
-                : 0;
+              (pub.stage === "unchanged" && meta.cid === pub.lastBuild?.cid))
+              ? meta.slotCount
+              : undefined;
+          const coveredSlots = covered(pub?.pending) ?? covered(pub?.last) ?? 0;
           const uploadedSlots = !pubMatchesPin
             ? 0
             : Math.max(pub.counts.uploadedSlots, coveredSlots);
@@ -886,13 +846,11 @@ export function heartbeats(
             coveredSlots,
             publishStatus,
           );
-          pubDone =
-            uploadStatus === "COMPLETED" && publishStatus === "COMPLETED";
+          pubDone = publishStatus === "COMPLETED";
         }
       }
 
       const overallStatus: Status =
-        fleetErr ||
         prepareStatus === "BLOCKED" ||
         transformStatus === "BLOCKED" ||
         pubBlocked

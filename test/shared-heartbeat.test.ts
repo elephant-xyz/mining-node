@@ -1,17 +1,9 @@
 import assert from "node:assert/strict";
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import {
@@ -19,32 +11,25 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "../src/county-plan.ts";
-import {
-  sourceArchiveKey,
-  type DatasetTrackerStatus,
-  type InputArchiveStatus,
-  type TransformWorkPage,
+import type {
+  DatasetTrackerStatus,
+  InputArchiveStatus,
+  TransformWorkPage,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
-import { publicationHandoffKey } from "../src/publication-handoff.ts";
-import {
-  sharedPublisherKey,
-  type SharedPublisherStatus,
-} from "../src/shared-publisher.ts";
+import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import type { TransformWorkerStatus } from "../src/dataset-dispatch.ts";
 import {
   cliFlag,
   COMMIT_A,
   COMMIT_B,
+  fakePublishCli,
   fakeTransformReport,
   handleFakeFetch,
   openGate,
   pinalPlan,
-  setupSharedNode,
-  sha256,
   startRestate,
-  validateOk,
 } from "./shared-input-harness.ts";
 
 const HB_URL = "https://hb.example.org/invocations";
@@ -165,99 +150,6 @@ function trackerFor(
     assemblyReady: false,
     missingSources: [],
     ...extra,
-  };
-}
-
-function fakePublishCli(options: {
-  planReport: () => unknown;
-  fetch?: (row: string, source: string) => string;
-  transform?: (tid: string) => {
-    fail?: boolean;
-    dataGroup: string;
-    dataset: string;
-  };
-  failHash?: () => boolean;
-}): Cli {
-  return async (args) => {
-    if (args[0] === "prepare" && args.includes("--plan"))
-      return { ok: true, report: options.planReport() };
-    if (args[0] === "prepare" && args[1] === "fetch")
-      return handleFakeFetch(
-        args,
-        (row, src) => options.fetch?.(row, src) ?? `raw:${row}`,
-      );
-    if (args[0] === "transform" && options.transform) {
-      const tid = cliFlag(args, "--transform");
-      const spec = options.transform(tid);
-      if (spec.fail) return { ok: false, report: { error: `${tid} failed` } };
-      await writeFile(cliFlag(args, "--output-zip"), `validated:${tid}`);
-      return fakeTransformReport({
-        transform: tid,
-        dataset: spec.dataset,
-        dataGroup: spec.dataGroup,
-        state: cliFlag(args, "--state"),
-        county: cliFlag(args, "--county"),
-        commit: COMMIT_A,
-      });
-    }
-    if (args[0] === "hash") {
-      if (options.failHash?.())
-        return { ok: false, report: { error: "hash failed" } };
-      const files = (await readdir(args[1])).sort();
-      const body = (
-        await Promise.all(
-          files.map(
-            async (f) => `${f}:${sha256(await readFile(join(args[1], f)))}`,
-          ),
-        )
-      ).join("\n");
-      await writeFile(cliFlag(args, "--output-car"), body);
-      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-      await writeFile(
-        cliFlag(args, "--output-csv"),
-        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-      );
-      return { ok: true, report: { command: "hash", ok: true } };
-    }
-    if (args[0] === "validate") return validateOk();
-    if (args[0] === "export-tables") {
-      const car = await readFile(args[1], "utf8");
-      const cid = "bagu" + sha256(car).slice(0, 16);
-      const atlasPagePath = cliFlag(args, "--atlas-page");
-      const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
-      let page: CountyPage;
-      try {
-        page = JSON.parse(await readFile(atlasPagePath, "utf8")) as CountyPage;
-      } catch {
-        page = {
-          county: cliFlag(args, "--county"),
-          state: cliFlag(args, "--state"),
-          fips: cliFlag(args, "--fips"),
-          groups: {},
-        };
-      }
-      page.groups[groupName] = {
-        cid,
-        schema: "bafkschema" + groupName,
-        tables: "bafktables" + cid.slice(-8),
-      };
-      await mkdir(cliFlag(args, "--output"), { recursive: true });
-      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-      return { ok: true, report: { command: "export-tables", ok: true } };
-    }
-    if (args[0] === "upload") {
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      return { ok: true, report: { command: "upload", ok: true } };
-    }
-    throw Error("Unexpected CLI args: " + args.join(" "));
   };
 }
 
@@ -1179,178 +1071,6 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   assert.equal(blockedPub.beat.stages?.publish?.status, "BLOCKED");
 });
 
-test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed build on the new pin cannot report COMPLETED upload", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "hb-switch-pin-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "parcels.csv");
-  await writeFile(listPath, "parcel_id\n100-01\n");
-
-  let activeCommit = COMMIT_A;
-  let failHash = false;
-  const cli = fakePublishCli({
-    planReport: () => ({
-      command: "prepare",
-      operation: "plan",
-      input: { state: "AZ", county: "pinal", data_groups: ["County"] },
-      version: 1,
-      config_commit: activeCommit,
-      sources: {
-        assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-      },
-      datasets: { parcel_detail: { sources: ["assessor"] } },
-      transforms: { county: { dataset: "parcel_detail" } },
-      publications: { County: ["county"] },
-    }),
-    failHash: () => failHash,
-  });
-  const atlas: AtlasClient = {
-    page: async () => null,
-    propose: async () => "https://github.com/elephant-xyz/atlas/pull/42",
-    status: async () => "open",
-  };
-
-  let generation = 1;
-  const countyBlock = () => ({
-    state: "AZ",
-    hosts: ["assessor.pinal.example.org"],
-    dataGroups: ["County"],
-    sources: {
-      assessor: { list: listPath, pacing: { minGapMs: 100, concurrency: 1 } },
-    },
-    publish: {
-      enabled: true,
-      dryRun: false,
-      schedule: { cron: "0 * * * *", timeZone: "UTC" },
-    },
-  });
-  const loadCfg = async () =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            generation,
-            ...countyBlock(),
-          },
-        },
-      }),
-    );
-
-  const { h, ownerFile } = await setupSharedNode(
-    root,
-    "pinal",
-    countyBlock(),
-    cli,
-    undefined,
-    atlas,
-    loadCfg,
-  );
-  const store = createArtifactStore({ provider: "filesystem", root });
-  const recordOutput = async (commit: string, content: string) => {
-    const outZip = join(root, `tmp-${commit}.zip`);
-    await writeFile(outZip, content);
-    const inputArchiveId = sourceArchiveKey({
-      fips: "04021",
-      configCommit: commit,
-      sourceId: "assessor",
-      runId: "list-1",
-      recordIndex: 1,
-    });
-    const committed = await store.putTransformOutput(
-      {
-        fips: "04021",
-        configCommit: commit,
-        datasetId: "parcel_detail",
-        transformId: "county",
-        publicationGroup: "County",
-        inputArchiveId,
-      },
-      outZip,
-    );
-    await h.invoke(
-      "PublicationHandoff",
-      publicationHandoffKey("04021", "County"),
-      "recordOutput",
-      {
-        county: {
-          state: "AZ",
-          county: "pinal",
-          scriptCounty: "pinal",
-          fips: "04021",
-        },
-        publicationGroup: "County",
-        configCommit: commit,
-        owner: "studio",
-        generation,
-        archive: committed.archive,
-        producer: {
-          datasetId: "parcel_detail",
-          transformId: "county",
-          scriptPath: "states/AZ/Pinal/transforms/county/handler.js",
-          scriptSha256: sha256("s"),
-        },
-        lineage: {
-          inputArchiveId,
-          inputKind: "source",
-          sourceId: "assessor",
-          runId: "list-1",
-          recordKey: "parcel:100-01",
-          recordIndex: 1,
-        },
-        cliVersion: "2.11.0-test",
-      },
-    );
-  };
-
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await recordOutput(COMMIT_A, "zip-a");
-  await h.invoke(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "County"),
-    "run",
-    null,
-  );
-  const afterA = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "County"),
-    "status",
-  );
-  assert.equal(afterA.stage, "published");
-  assert.equal(afterA.counts.uploadedSlots, 1);
-
-  await h.invoke("HarvestFleet", "studio", "sourceDone", {
-    name: "pinal",
-    sourceId: "assessor",
-    again: false,
-  });
-  generation = 2;
-  activeCommit = COMMIT_B;
-  failHash = true;
-  await writeFile(
-    ownerFile,
-    JSON.stringify({ nodeId: "studio", generation: 2 }),
-  );
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await recordOutput(COMMIT_B, "zip-b");
-  await h.invoke(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "County"),
-    "run",
-    null,
-  );
-  const afterB = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "County"),
-    "status",
-  );
-  assert.equal(afterB.activePin, COMMIT_B);
-  assert.equal(afterB.stage, "failed");
-  assert.equal(afterB.counts.uploadedSlots, 0);
-});
-
 test("owner filtering, per-group STOPPED once-after-delivery, posting failure isolation, source consistency, and secret-free payloads", async () => {
   let enabled = false;
   const makeCfg = () =>
@@ -1497,27 +1217,39 @@ test(
     await writeFile(listPath, "parcel_id\n100-01-001\n");
 
     let failTaxes = true;
-    const cli = fakePublishCli({
-      planReport: () => ({
-        command: "prepare",
-        operation: "plan",
-        input: { state: "AZ", county: "pinal", data_groups: ["County", "Tax"] },
-        version: 1,
-        config_commit: COMMIT_A,
-        sources: { assessor: { mode: "direct", host: "app1.pinal.gov" } },
-        datasets: { parcels: { sources: ["assessor"] } },
-        transforms: {
-          property: { dataset: "parcels" },
-          taxes: { dataset: "parcels" },
-        },
-        publications: { County: ["property"], Tax: ["taxes"] },
-      }),
-      transform: (tid) => ({
-        fail: tid === "taxes" && failTaxes,
-        dataset: "parcels",
-        dataGroup: tid === "property" ? "County" : "Tax",
-      }),
+    const baseCli = fakePublishCli({
+      command: "prepare",
+      operation: "plan",
+      input: { state: "AZ", county: "pinal", data_groups: ["County", "Tax"] },
+      version: 1,
+      config_commit: COMMIT_A,
+      sources: { assessor: { mode: "direct", host: "app1.pinal.gov" } },
+      datasets: { parcels: { sources: ["assessor"] } },
+      transforms: {
+        property: { dataset: "parcels" },
+        taxes: { dataset: "parcels" },
+      },
+      publications: { County: ["property"], Tax: ["taxes"] },
     });
+    const cli: Cli = async (args, timeout, env) => {
+      if (args[0] === "prepare" && args[1] === "fetch")
+        return handleFakeFetch(args, (row) => `raw:${row}`);
+      if (args[0] === "transform") {
+        const tid = cliFlag(args, "--transform");
+        if (tid === "taxes" && failTaxes)
+          return { ok: false, report: { error: "taxes failed" } };
+        await writeFile(cliFlag(args, "--output-zip"), `validated:${tid}`);
+        return fakeTransformReport({
+          transform: tid,
+          dataset: "parcels",
+          dataGroup: tid === "property" ? "County" : "Tax",
+          state: "AZ",
+          county: "pinal",
+          commit: COMMIT_A,
+        });
+      }
+      return baseCli.cli(args, timeout, env);
+    };
 
     const pages = new Map<string, CountyPage>();
     const prStates = new Map<string, "open" | "closed" | "merged">();

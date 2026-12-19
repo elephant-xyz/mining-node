@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomInt } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -12,7 +12,7 @@ import {
   type SharedInputCountyConfig,
 } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import type { AtlasClient, Cli } from "../src/mortgage-publish.ts";
+import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -368,6 +368,72 @@ export async function handleFakeFetch(
     ok: true as const,
     report: { command: "prepare", operation: "fetch" },
   };
+}
+
+export function fakePublishCli(planReport: unknown) {
+  const uploads: string[] = [];
+  const cli: Cli = async (args) => {
+    if (args[0] === "prepare" && args.includes("--plan"))
+      return { ok: true, report: planReport };
+    if (args[0] === "hash") {
+      const dir = args[1];
+      const files = (await readdir(dir)).sort();
+      const contents: string[] = [];
+      for (const f of files)
+        contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
+      await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
+      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
+      await writeFile(
+        cliFlag(args, "--output-csv"),
+        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
+      );
+      return {
+        ok: true,
+        report: { command: "hash", ok: true, succeeded: files.length },
+      };
+    }
+    if (args[0] === "validate") return validateOk();
+    if (args[0] === "export-tables") {
+      const car = await readFile(args[1], "utf8");
+      const cid = "bagu" + sha256(car).slice(0, 16);
+      const atlasPagePath = cliFlag(args, "--atlas-page");
+      let page: CountyPage;
+      try {
+        page = JSON.parse(await readFile(atlasPagePath, "utf8")) as CountyPage;
+      } catch {
+        page = {
+          county: cliFlag(args, "--county"),
+          state: cliFlag(args, "--state"),
+          fips: cliFlag(args, "--fips"),
+          groups: {},
+        };
+      }
+      const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
+      page.groups[groupName] = {
+        cid,
+        schema: "bafkschema" + groupName,
+        tables: "bafktables" + cid.slice(-8),
+      };
+      await mkdir(cliFlag(args, "--output"), { recursive: true });
+      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
+      return { ok: true, report: { command: "export-tables", ok: true } };
+    }
+    if (args[0] === "upload") {
+      uploads.push(args[1]);
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      return { ok: true, report: { command: "upload", ok: true } };
+    }
+    throw Error("Unexpected CLI command: " + args.join(" "));
+  };
+  return { cli, uploads };
 }
 
 export async function startRestate(
