@@ -265,7 +265,6 @@ function mockS3ForCleanup(
   bucket: string,
   objects: Map<string, Buffer>,
   options?: {
-    omitHeadChecksum?: boolean;
     onDelete?: (key: string) => Promise<void> | void;
   },
 ) {
@@ -306,13 +305,7 @@ function mockS3ForCleanup(
       }
       return {
         ContentLength: data.length,
-        ...(options?.omitHeadChecksum
-          ? {}
-          : {
-              ChecksumSHA256: Buffer.from(sha256(data), "hex").toString(
-                "base64",
-              ),
-            }),
+        ChecksumSHA256: Buffer.from(sha256(data), "hex").toString("base64"),
       };
     }
     if (cmd instanceof GetObjectCommand) {
@@ -347,17 +340,12 @@ function mockS3ForCleanup(
   return { calls };
 }
 
-test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or streamed fallback, deletes exact single key, handles NotFound, and refuses tampered or transform keys", async (t) => {
+test("mocked S3 deleteInputArchive verifies HeadObject integrity, deletes exact single key, handles NotFound, and refuses tampered or transform keys", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-store-s3-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const objects = new Map<string, Buffer>();
-  let omitHeadChecksum = false;
-  const s3 = mockS3ForCleanup(t, "test-bucket", objects, {
-    get omitHeadChecksum() {
-      return omitHeadChecksum;
-    },
-  });
+  const s3 = mockS3ForCleanup(t, "test-bucket", objects);
 
   const store = createArtifactStore({
     provider: "s3",
@@ -442,8 +430,7 @@ test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or
   assert.deepEqual(del2, { alreadyMissing: true });
   assert.deepEqual(s3.calls, ["head:" + srcCommitted.archive.location]);
 
-  // When HeadObject omits ChecksumSHA256, falls back to streamed GetObject verification before DeleteObject.
-  omitHeadChecksum = true;
+  // Deletes exact assembled archive via HeadObject ChecksumSHA256 + DeleteObject.
   s3.calls.length = 0;
   const delAsm = await store.deleteInputArchive(
     asmCommitted.archive,
@@ -453,7 +440,6 @@ test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or
   assert.equal(objects.has(asmCommitted.archive.location), false);
   assert.deepEqual(s3.calls, [
     "head:" + asmCommitted.archive.location,
-    "get:" + asmCommitted.archive.location,
     "delete:" + asmCommitted.archive.location,
   ]);
 

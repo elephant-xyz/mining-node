@@ -1,13 +1,5 @@
-import {
-  appendFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  rmdir,
-  unlink,
-} from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { appendFile, lstat, mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { pathFor } from "./archive.ts";
 import {
@@ -17,6 +9,7 @@ import {
 } from "./artifact-store.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import {
+  fetchedRows,
   listRows,
   localCdpUrl,
   prepareRun,
@@ -24,6 +17,7 @@ import {
   recordStem,
   type PrepareRun,
   type PrepareSession,
+  type Progress,
 } from "./cli-prepare.ts";
 import {
   FULL_COMMIT_SHA,
@@ -107,49 +101,6 @@ const KNOWN_RUN_FILES = new Set([
 ]);
 const KNOWN_RUN_ENTRIES = new Set([...KNOWN_RUN_FILES, "records", "prepared"]);
 
-type RunCheckpoint = {
-  list?: { count?: number };
-  next?: number;
-  ready?: number;
-  failed?: unknown[];
-};
-
-async function containedStagingPath(sourceRoot: string, rel: string) {
-  const target = await pathFor(sourceRoot, rel);
-  const resolvedRoot = resolve(sourceRoot);
-  if (!resolve(target).startsWith(resolvedRoot + sep))
-    throw Error("Staging path escapes source root: " + rel);
-  return target;
-}
-
-async function ensureListRowFetched(completedDir: string, row: string) {
-  const fetchedPath = join(completedDir, "list-fetched.jsonl");
-  const text = await readFile(fetchedPath, "utf8").catch((e) => {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return "";
-    throw e;
-  });
-  const lines = new Set(text.split("\n").filter(Boolean));
-  if (!lines.has(row)) {
-    await mkdir(completedDir, { recursive: true });
-    await appendFile(fetchedPath, row + "\n");
-  }
-}
-
-async function unlinkRegularIfExists(filePath: string) {
-  let st;
-  try {
-    st = await lstat(filePath);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw e;
-  }
-  if (st.isSymbolicLink() || !st.isFile())
-    throw Error("Refusing to unlink non-regular staging file: " + filePath);
-  await unlink(filePath).catch((e) => {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  });
-}
-
 async function reclaimStagedRecord(
   sourceRoot: string,
   completedDir: string,
@@ -165,7 +116,7 @@ async function reclaimStagedRecord(
       `Unsafe staging identity for ${record.runId}#${String(record.recordIndex)}`,
     );
   const stem = recordStem(record.recordIndex);
-  const expectedPrepared = await containedStagingPath(
+  const expectedPrepared = await pathFor(
     sourceRoot,
     join(record.runId, "prepared", stem + ".zip"),
   );
@@ -174,24 +125,26 @@ async function reclaimStagedRecord(
       `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${record.archivePath}`,
     );
 
-  const checkpoint = await containedStagingPath(
+  const checkpoint = await pathFor(
     sourceRoot,
     join(record.runId, "progress.json"),
   );
-  const progress = await readJson<RunCheckpoint | null>(checkpoint, null);
+  const progress = await readJson<Progress | null>(checkpoint, null);
   if (progress && progress.ready === record.recordIndex) {
-    if (isList) await ensureListRowFetched(completedDir, record.row);
+    if (isList) {
+      const fetchedPath = join(completedDir, "list-fetched.jsonl");
+      if (!(await fetchedRows(fetchedPath)).has(record.row))
+        await appendFile(fetchedPath, record.row + "\n");
+    }
     delete progress.ready;
     await writeJson(checkpoint, progress);
   }
 
-  await unlinkRegularIfExists(expectedPrepared);
-
-  const recordJson = await containedStagingPath(
-    sourceRoot,
-    join(record.runId, "records", stem + ".json"),
+  await rm(expectedPrepared, { force: true });
+  await rm(
+    await pathFor(sourceRoot, join(record.runId, "records", stem + ".json")),
+    { force: true },
   );
-  await unlinkRegularIfExists(recordJson);
 }
 
 async function reclaimFinishedRun(
@@ -208,7 +161,7 @@ async function reclaimFinishedRun(
   );
   if (!receipt || receipt.more || !receipt.complete) return;
 
-  const runDir = await containedStagingPath(sourceRoot, runId);
+  const runDir = await pathFor(sourceRoot, runId);
   let topEntries;
   try {
     topEntries = await readdir(runDir, { withFileTypes: true });
@@ -221,20 +174,22 @@ async function reclaimFinishedRun(
   const byName = new Map(topEntries.map((e) => [e.name, e]));
   const runJson = byName.get("run.json");
   if (!runJson || runJson.isSymbolicLink() || !runJson.isFile()) return;
+  for (const name of KNOWN_RUN_FILES) {
+    const entry = byName.get(name);
+    if (entry && (entry.isSymbolicLink() || !entry.isFile())) return;
+  }
 
-  const progress = await readJson<RunCheckpoint | null>(
+  const progress = await readJson<Progress | null>(
     join(runDir, "progress.json"),
     null,
   );
-  if (progress) {
-    if (
-      progress.ready !== undefined ||
-      (progress.failed?.length ?? 0) > 0 ||
-      (typeof progress.list?.count === "number" &&
-        (progress.next ?? 0) < progress.list.count)
-    )
-      return;
-  }
+  if (
+    progress &&
+    (progress.ready !== undefined ||
+      progress.failed.length > 0 ||
+      progress.next < progress.list.count)
+  )
+    return;
 
   const preparedEntry = byName.get("prepared");
   const preparedDir = join(runDir, "prepared");
@@ -259,11 +214,11 @@ async function reclaimFinishedRun(
     recordJsons = entries.map((e) => join(recordsDir, e.name));
   }
 
-  for (const file of recordJsons) await unlinkRegularIfExists(file);
+  for (const file of recordJsons) await rm(file, { force: true });
   if (recordsEntry) await rmdir(recordsDir).catch(() => {});
   if (preparedEntry) await rmdir(preparedDir).catch(() => {});
   for (const name of KNOWN_RUN_FILES)
-    await unlinkRegularIfExists(join(runDir, name));
+    await rm(join(runDir, name), { force: true });
   await rmdir(runDir).catch(() => {});
 }
 

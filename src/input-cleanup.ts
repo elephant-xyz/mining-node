@@ -30,6 +30,7 @@ export type InputCleanupOutcomeKind =
 export type InputCleanupOutcome = {
   outcome: InputCleanupOutcomeKind;
   attempt?: number;
+  retainedBy?: string[];
   nextRetryAt?: number;
   error?: string;
 };
@@ -88,13 +89,7 @@ export function inputCleanup(deps: {
           });
           if (claimed.outcome !== "claimed") {
             // ponytail: backoff relies on the retry armed with failCleanup; re-arm here if clocks can step back
-            return claimed.outcome === "backoff"
-              ? {
-                  outcome: "backoff",
-                  attempt: claimed.attempt,
-                  nextRetryAt: claimed.nextRetryAt,
-                }
-              : { outcome: claimed.outcome };
+            return claimed;
           }
 
           type DeleteRun =

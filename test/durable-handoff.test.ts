@@ -745,26 +745,37 @@ test("assembled datasets track multi-source prerequisites in either order, share
       const lateArchiveId = lateInputs.items[2].archiveId;
       await setTx(passKey, lateArchiveId, "county", "completed");
 
+      const ack1 = await h.invoke<{
+        acknowledged: number;
+        nextOffset: number | null;
+        eligible: { archiveId: string }[];
+      }>("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
+        sourceId: "assessor",
+        offset: 0,
+        limit: 1,
+      });
+      assert.equal(ack1.acknowledged, 1);
+      assert.equal(ack1.nextOffset, 1);
       assert.deepEqual(
-        await h.invoke("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
-          sourceId: "assessor",
-          offset: 0,
-          limit: 1,
-        }),
-        { acknowledged: 1, nextOffset: 1 },
+        ack1.eligible.map((e) => e.archiveId),
+        [assessorPage1.archiveIds[0]],
       );
       assert.equal(
         (await archive(assessorPage1.archiveIds[0])).cleanupEligible,
         true,
       );
-      assert.deepEqual(
-        await h.invoke("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
-          sourceId: "assessor",
-          offset: 1,
-          limit: 10,
-        }),
-        { acknowledged: 1, nextOffset: null },
-      );
+      const ack2 = await h.invoke<{
+        acknowledged: number;
+        nextOffset: number | null;
+        eligible: { archiveId: string }[];
+      }>("DatasetTracker", asmKey, "acknowledgeSourceInputs", {
+        sourceId: "assessor",
+        offset: 1,
+        limit: 10,
+      });
+      assert.equal(ack2.acknowledged, 1);
+      assert.equal(ack2.nextOffset, null);
+      assert.deepEqual(ack2.eligible, []);
       const lateStatus = await archive(lateArchiveId);
       assert.equal(lateStatus.cleanupEligible, false);
       assert.deepEqual(lateStatus.retainedBy, [

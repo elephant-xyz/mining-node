@@ -509,12 +509,9 @@ export function services(
       JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage)
     )
       return false;
-    const current = Object.hasOwn(cfg.counties, countyName)
-      ? cfg.counties[countyName]
-      : undefined;
+    const current = cfg.counties[countyName];
     if (
-      !current ||
-      !current.enabled ||
+      !current?.enabled ||
       !isSharedInputCounty(current) ||
       current.owner !== expectedOwner ||
       current.generation !== generation

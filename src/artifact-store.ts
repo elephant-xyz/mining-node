@@ -195,15 +195,6 @@ function filesystemBackend(root: string): StorageBackend {
   };
 }
 
-function isS3NotFound(e: unknown) {
-  const err = e as Partial<S3ServiceException> | undefined;
-  return (
-    err?.name === "NotFound" ||
-    err?.name === "NoSuchKey" ||
-    err?.$metadata?.httpStatusCode === 404
-  );
-}
-
 function s3Backend(bucket: string, region: string): StorageBackend {
   const client = new S3Client({ region });
 
@@ -262,7 +253,8 @@ function s3Backend(bucket: string, region: string): StorageBackend {
           }),
         );
       } catch (e) {
-        if (isS3NotFound(e)) return { alreadyMissing: true };
+        if ((e as S3ServiceException).$metadata?.httpStatusCode === 404)
+          return { alreadyMissing: true };
         throw e;
       }
       if (head.ContentLength !== expected.bytes)
@@ -272,35 +264,9 @@ function s3Backend(bucket: string, region: string): StorageBackend {
       const expectedB64 = Buffer.from(expected.sha256, "hex").toString(
         "base64",
       );
-      if (head.ChecksumSHA256) {
-        if (head.ChecksumSHA256 !== expectedB64)
-          throw Error("Artifact integrity mismatch before delete for " + key);
-      } else {
-        let obj;
-        try {
-          obj = await client.send(
-            new GetObjectCommand({ Bucket: bucket, Key: key }),
-          );
-        } catch (e) {
-          if (isS3NotFound(e)) return { alreadyMissing: true };
-          throw e;
-        }
-        if (!obj.Body) throw Error("Missing S3 response body for " + key);
-        const actual = await hashStream(obj.Body as Readable, expected.bytes);
-        if (
-          actual.bytes !== expected.bytes ||
-          actual.sha256 !== expected.sha256
-        )
-          throw Error("Artifact integrity mismatch before delete for " + key);
-      }
-      try {
-        await client.send(
-          new DeleteObjectCommand({ Bucket: bucket, Key: key }),
-        );
-      } catch (e) {
-        if (isS3NotFound(e)) return { alreadyMissing: true };
-        throw e;
-      }
+      if (head.ChecksumSHA256 !== expectedB64)
+        throw Error("Artifact integrity mismatch before delete for " + key);
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
       return { alreadyMissing: false };
     },
   };

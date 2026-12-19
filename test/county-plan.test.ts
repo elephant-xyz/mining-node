@@ -27,6 +27,18 @@ import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 
+const durableSourcePath = (root: string, record: AcquiredRecord) =>
+  join(
+    root,
+    sourceArtifactKey({
+      fips: record.plan.fips,
+      configCommit: record.plan.configCommit,
+      sourceId: record.sourceId,
+      runId: record.runId,
+      recordIndex: record.recordIndex,
+    }),
+  );
+
 type Handlers = Record<
   string,
   (ctx: unknown, input?: unknown) => Promise<unknown>
@@ -1572,17 +1584,7 @@ process.exit(2);
     "county_roll",
   );
   assert.equal(existsSync(preparedRecords[0].archivePath), false);
-  const durableBulkA = join(
-    root,
-    sourceArtifactKey({
-      fips: preparedRecords[0].plan.fips,
-      configCommit: preparedRecords[0].plan.configCommit,
-      sourceId: preparedRecords[0].sourceId,
-      runId: preparedRecords[0].runId,
-      recordIndex: preparedRecords[0].recordIndex,
-    }),
-  );
-  assert.equal(existsSync(durableBulkA), true);
+  assert.equal(existsSync(durableSourcePath(root, preparedRecords[0])), true);
 
   // Re-running SourceWorker on the same bulk run does NOT fetch a second time.
   await sourceWorker.advance(workerCtx, firstAdvance);
@@ -1721,16 +1723,7 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
             parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
             archivePin: payload.ref,
             archivePath: record.archivePath,
-            durablePath: join(
-              root,
-              sourceArtifactKey({
-                fips: record.plan.fips,
-                configCommit: record.plan.configCommit,
-                sourceId: record.sourceId,
-                runId: record.runId,
-                recordIndex: record.recordIndex,
-              }),
-            ),
+            durablePath: durableSourcePath(root, record),
           });
         },
       },
@@ -2111,16 +2104,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
             .request_identifier,
           archiveRef: payload.ref,
           archivePath: record.archivePath,
-          durablePath: join(
-            root,
-            sourceArtifactKey({
-              fips: record.plan.fips,
-              configCommit: record.plan.configCommit,
-              sourceId: record.sourceId,
-              runId: record.runId,
-              recordIndex: record.recordIndex,
-            }),
-          ),
+          durablePath: durableSourcePath(root, record),
         });
       },
     },
@@ -2285,16 +2269,7 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
           runId: record.runId,
           archiveRef: payload.ref,
           archivePath: record.archivePath,
-          durablePath: join(
-            root,
-            sourceArtifactKey({
-              fips: record.plan.fips,
-              configCommit: record.plan.configCommit,
-              sourceId: record.sourceId,
-              runId: record.runId,
-              recordIndex: record.recordIndex,
-            }),
-          ),
+          durablePath: durableSourcePath(root, record),
         });
       },
     },

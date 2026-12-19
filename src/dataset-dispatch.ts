@@ -600,7 +600,7 @@ export function datasetAssembler(deps: {
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
   dispatchTransform: (ctx: r.ObjectContext, msg: TransformWakeInput) => void;
-  dispatchCleanup?: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+  dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
 }) {
   const self: r.VirtualObjectDefinition<
     "DatasetAssembler",
@@ -1078,10 +1078,9 @@ export function datasetAssembler(deps: {
                 sourceId,
                 offset: job.ackOffset,
                 limit: PAGE_SIZE,
-                includeEligible: Boolean(deps.dispatchCleanup),
               });
-              for (const item of ack.eligible ?? []) {
-                deps.dispatchCleanup?.(
+              for (const item of ack.eligible) {
+                deps.dispatchCleanup(
                   ctx,
                   cleanupRequest(
                     c,
@@ -1145,7 +1144,7 @@ export function transformWorker(deps: {
   artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
-  dispatchCleanup?: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+  dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
 }) {
   const self: r.VirtualObjectDefinition<
     "TransformWorker",
@@ -1372,7 +1371,7 @@ export function transformWorker(deps: {
 
           const maybeDispatchCleanup = (updated: InputArchiveStatus) => {
             if (!isEligibleStorageArchive(updated)) return;
-            deps.dispatchCleanup?.(
+            deps.dispatchCleanup(
               ctx,
               cleanupRequest(
                 c,

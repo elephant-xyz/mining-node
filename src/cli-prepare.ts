@@ -102,7 +102,7 @@ function rateLimit(report: unknown): PrepareRun["stopped"] {
     };
 }
 
-type Progress = {
+export type Progress = {
   list: ListReport;
   next: number;
   ready?: number;
@@ -143,7 +143,7 @@ export async function readList(path: string) {
   };
 }
 
-async function fetchedRows(path: string) {
+export async function fetchedRows(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;
     return "";
