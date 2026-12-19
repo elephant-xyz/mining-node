@@ -374,6 +374,29 @@ async function seedValidatedOutput(params: {
   return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
 
+const statusOf = (h: ReturnType<typeof createRuntimeHarness>, pubKey: string) =>
+  h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "status");
+
+const pinalPage = (gKey: string, cid: string): CountyPage => ({
+  county: "pinal",
+  state: "AZ",
+  fips: "04021",
+  groups: {
+    [gKey]: { cid, schema: "bafkschema" + gKey, tables: "bafktables" + cid },
+  },
+});
+
+const post = <T = unknown>(ingress: string, path: string, body?: unknown) =>
+  fetch(`${ingress}/${path}`, {
+    method: "POST",
+    ...(body !== undefined
+      ? {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  }).then((r) => (r.ok ? (r.json() as Promise<T>) : null));
+
 async function tick(
   h: ReturnType<typeof createRuntimeHarness>,
   pubKey: string,
@@ -394,7 +417,7 @@ async function tick(
   );
   if (done)
     await h.invoke("HarvestFleet", "studio", "sharedPublishDone", done.input);
-  return h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "status");
+  return statusOf(h, pubKey);
 }
 
 function nodeCfg(root: string, counties: Record<string, unknown>): Config {
@@ -417,24 +440,23 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
     pinalPlanReport(COMMIT_A, ["Sales History"]),
   );
   const atlasObj = fakeAtlas();
-  const makeCounty = (dryRun: boolean) =>
-    pinalCountyCfg(
-      listPath,
-      { ...HOURLY_LIVE, dryRun },
-      { fips: "04021", dataGroups: ["Sales History"] },
-    );
-
-  let cfg = nodeCfg(root, {
-    "pinal-custom-slug": {
-      enabled: true,
-      owner: "studio",
-      ...makeCounty(true),
-    },
-  });
+  const cfgWith = (dryRun: boolean) =>
+    nodeCfg(root, {
+      "pinal-custom-slug": {
+        enabled: true,
+        owner: "studio",
+        ...pinalCountyCfg(
+          listPath,
+          { ...HOURLY_LIVE, dryRun },
+          { fips: "04021", dataGroups: ["Sales History"] },
+        ),
+      },
+    });
+  let cfg = cfgWith(true);
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal-custom-slug",
-    makeCounty(true),
+    cfg.counties["pinal-custom-slug"],
     cli,
     undefined,
     atlasObj.atlas,
@@ -461,13 +483,7 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   assert.equal(uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
 
-  cfg = nodeCfg(root, {
-    "pinal-custom-slug": {
-      enabled: true,
-      owner: "studio",
-      ...makeCounty(false),
-    },
-  });
+  cfg = cfgWith(false);
   const pending = await tick(h, pubKey, 3600000);
   assert.equal(pending.stage, "published");
   assert.equal(
@@ -562,18 +578,10 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
 
   const { cli } = fakePublishCli(pinalPlanReport());
   const atlasObj = fakeAtlas();
-  atlasObj.pages.set("counties/AZ/pinal.json", {
-    county: "pinal",
-    state: "AZ",
-    fips: "04021",
-    groups: {
-      county: {
-        cid: "bagulegacycid0001",
-        schema: "bafkschemacounty",
-        tables: "bafktableslegacy1",
-      },
-    },
-  });
+  atlasObj.pages.set(
+    "counties/AZ/pinal.json",
+    pinalPage("county", "bagulegacycid0001"),
+  );
   atlasObj.setPrStatus("https://github.com/elephant-xyz/atlas/pull/99", "open");
 
   const { h, runtime } = await setupSharedNode(
@@ -598,18 +606,10 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
     "https://github.com/elephant-xyz/atlas/pull/99",
     "merged",
   );
-  atlasObj.pages.set("counties/AZ/pinal.json", {
-    county: "pinal",
-    state: "AZ",
-    fips: "04021",
-    groups: {
-      county: {
-        cid: "bagulegacycid0002",
-        schema: "bafkschemacounty",
-        tables: "bafktableslegacy2",
-      },
-    },
-  });
+  atlasObj.pages.set(
+    "counties/AZ/pinal.json",
+    pinalPage("county", "bagulegacycid0002"),
+  );
   const afterMerge = await tick(h, pubKey, 3600000);
   assert.equal(afterMerge.pending, undefined);
   assert.equal(afterMerge.last?.cid, "bagulegacycid0002");
@@ -749,18 +749,10 @@ test("publishes three groups independently when one group fails and preserves un
     return baseCli.cli(args, timeout, env);
   };
   const atlasObj = fakeAtlas();
-  atlasObj.pages.set("counties/AZ/pinal.json", {
-    county: "pinal",
-    state: "AZ",
-    fips: "04021",
-    groups: {
-      mortgage: {
-        cid: "baguexistingmortgage",
-        schema: "bafkschemamortgage",
-        tables: "bafktablesmortgage",
-      },
-    },
-  });
+  atlasObj.pages.set(
+    "counties/AZ/pinal.json",
+    pinalPage("mortgage", "baguexistingmortgage"),
+  );
 
   const { h, runtime } = await setupSharedNode(
     root,
@@ -810,11 +802,7 @@ test("publishes three groups independently when one group fails and preserves un
     "nudge",
     byKey.get("04021~county"),
   );
-  const countySt = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~county",
-    "status",
-  );
+  const countySt = await statusOf(h, "04021~county");
   assert.equal(countySt.stage, "published");
   atlasObj.setPrStatus(countySt.pending!.pr, "merged");
 
@@ -824,11 +812,7 @@ test("publishes three groups independently when one group fails and preserves un
     "nudge",
     byKey.get("04021~tax"),
   );
-  const taxSt = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~tax",
-    "status",
-  );
+  const taxSt = await statusOf(h, "04021~tax");
   assert.equal(taxSt.stage, "failed");
   assert.match(taxSt.error ?? "", /simulated tax hash failure/);
 
@@ -838,11 +822,7 @@ test("publishes three groups independently when one group fails and preserves un
     "nudge",
     byKey.get("04021~sales_history"),
   );
-  const salesSt = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~sales_history",
-    "status",
-  );
+  const salesSt = await statusOf(h, "04021~sales_history");
   assert.equal(salesSt.stage, "published");
   atlasObj.setPrStatus(salesSt.pending!.pr, "merged");
 
@@ -1042,11 +1022,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   // Firing the delayed retry MUST still be dry-run (0 uploads, 0 proposals)!
   h.advanceClock(delayedRetry.delayMs!);
   await h.invoke("SharedPublisher", pubKey, "nudge", delayedRetry.input);
-  const dryRecovered = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "status",
-  );
+  const dryRecovered = await statusOf(h, pubKey);
   assert.equal(dryRecovered.stage, "dry-run");
   assert.equal(dryRecovered.pinCursor, 207);
   assert.equal(baseCli.uploads.length, 0);
@@ -1076,14 +1052,16 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
       : baseCli.cli(args, timeout, env);
   const atlasObj = fakeAtlas();
 
-  let cfg = nodeCfg(root, {
-    pinal: {
-      enabled: true,
-      owner: "studio",
-      generation: 1,
-      ...pinalCountyCfg(listPath),
-    },
-  });
+  const cfgAt = (generation: number) =>
+    nodeCfg(root, {
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        generation,
+        ...pinalCountyCfg(listPath),
+      },
+    });
+  let cfg = cfgAt(1);
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
@@ -1145,14 +1123,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   });
 
   activePlanReport = pinalPlanReport(COMMIT_B);
-  cfg = nodeCfg(root, {
-    pinal: {
-      enabled: true,
-      owner: "studio",
-      generation: 2,
-      ...pinalCountyCfg(listPath),
-    },
-  });
+  cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
 
   const wB1 = await seedValidatedOutput({
@@ -1213,14 +1184,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     again: false,
   });
   activePlanReport = pinalPlanReport(COMMIT_A);
-  cfg = nodeCfg(root, {
-    pinal: {
-      enabled: true,
-      owner: "studio",
-      generation: 3,
-      ...pinalCountyCfg(listPath),
-    },
-  });
+  cfg = cfgAt(3);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 3);
   const rolledBack = await tick(h, pubKey, 3600000);
   assert.equal(rolledBack.stage, "published");
@@ -1240,18 +1204,10 @@ test("blocks foreign CID across idle ticks unless allowReplace is set, while all
 
   const { cli, uploads } = fakePublishCli(pinalPlanReport());
   const atlasObj = fakeAtlas();
-  atlasObj.pages.set("counties/AZ/pinal.json", {
-    county: "pinal",
-    state: "AZ",
-    fips: "04021",
-    groups: {
-      county: {
-        cid: "baguforeignnodecid",
-        schema: "bafkschemacounty",
-        tables: "bafktablesforeign",
-      },
-    },
-  });
+  atlasObj.pages.set(
+    "counties/AZ/pinal.json",
+    pinalPage("county", "baguforeignnodecid"),
+  );
 
   const makeCfg = (dryRun: boolean, allowReplace: boolean) =>
     nodeCfg(root, {
@@ -1409,32 +1365,20 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   cfg = makeCfg({ generation: 1, legacyConflict: true });
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 1);
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
-  const legacyBlocked = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "status",
-  );
+  const legacyBlocked = await statusOf(h, pubKey);
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy.*pinal-legacy/i);
 
   cfg = makeCfg({ generation: 1, duplicateShared: true });
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
-  const dupBlocked = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "status",
-  );
+  const dupBlocked = await statusOf(h, pubKey);
   assert.equal(dupBlocked.stage, "blocked");
   assert.match(dupBlocked.error ?? "", /multiple county entries/i);
 
   // Fence-originated block clears once config conflict resolves.
   cfg = makeCfg({ generation: 1 });
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
-  const cleared = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "status",
-  );
+  const cleared = await statusOf(h, pubKey);
   assert.notEqual(cleared.stage, "blocked");
   assert.equal(cleared.error, undefined);
 });
@@ -1512,11 +1456,7 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   h.advanceClock(delayedRetry.delayMs!);
   const proposalsBefore = baseAtlas.proposals.length;
   await h.invoke("SharedPublisher", pubKey, "nudge", delayedRetry.input);
-  const recovered = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "status",
-  );
+  const recovered = await statusOf(h, pubKey);
   assert.equal(recovered.stage, "unchanged");
   assert.equal(recovered.pending, undefined);
   assert.equal(recovered.counts.publishedSlots, 2);
@@ -1751,24 +1691,24 @@ test(
     });
 
     for (let i = 0; i < 80; i++) {
-      const cStatus = await fetch(
-        `${ingress}/PublicationHandoff/04021~county/status`,
-        { method: "POST" },
-      ).then((r) => (r.ok ? r.json() : null));
-      const tStatus = await fetch(
-        `${ingress}/PublicationHandoff/04021~tax/status`,
-        { method: "POST" },
-      ).then((r) => (r.ok ? r.json() : null));
+      const cStatus = await post<{ slotCount: number }>(
+        ingress,
+        "PublicationHandoff/04021~county/status",
+      );
+      const tStatus = await post<{ slotCount: number }>(
+        ingress,
+        "PublicationHandoff/04021~tax/status",
+      );
       if (cStatus?.slotCount === 1 && tStatus?.slotCount === 1) break;
       await wait(150);
     }
 
     for (const k of ["04021~county", "04021~tax"]) {
-      const res = (await fetch(`${ingress}/SharedPublisher/${k}/run`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      }).then((r) => r.json())) as SharedPublisherStatus;
+      const res = (await post<SharedPublisherStatus>(
+        ingress,
+        `SharedPublisher/${k}/run`,
+        {},
+      ))!;
       assert.equal(res.stage, "published");
       setPrStatus(res.pending!.pr, "merged");
     }
@@ -1778,14 +1718,11 @@ test(
     assert.ok(finalPage.groups.tax?.cid);
     assert.equal(proposals.length, 2);
 
-    const retained = (await fetch(
-      `${ingress}/SharedPublisher/04021~county/listRetainedWorks`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      },
-    ).then((r) => r.json())) as { total: number };
+    const retained = (await post<{ total: number }>(
+      ingress,
+      "SharedPublisher/04021~county/listRetainedWorks",
+      {},
+    ))!;
     assert.equal(retained.total, 1);
   },
 );
@@ -1824,52 +1761,7 @@ test(
 
     const realCli = elephantCli(realCliBinary!);
     const uploads: string[] = [];
-    const fixtureMap: Record<
-      string,
-      {
-        file: string;
-        dataset: string;
-        group: string;
-        state: string;
-        county: string;
-      }
-    > = {
-      property: {
-        file: "property.zip",
-        dataset: "parcels",
-        group: "County",
-        state: "AZ",
-        county: "pinal",
-      },
-      taxes: {
-        file: "taxes.zip",
-        dataset: "parcels",
-        group: "Tax",
-        state: "AZ",
-        county: "pinal",
-      },
-      sales: {
-        file: "sales.zip",
-        dataset: "parcels",
-        group: "Sales History",
-        state: "AZ",
-        county: "pinal",
-      },
-      permits_services1: {
-        file: "permits_services1.zip",
-        dataset: "permits_s1",
-        group: "Property Improvement",
-        state: "CA",
-        county: "sacramento",
-      },
-      permits_services5: {
-        file: "permits_services5.zip",
-        dataset: "permits_s5",
-        group: "Property Improvement",
-        state: "CA",
-        county: "sacramento",
-      },
-    };
+    const smokePlans = [pinalPlan, sacPlan];
 
     const hybridCli: Cli = async (args, timeout, env) => {
       if (args[0] === "prepare" && args.includes("--plan"))
@@ -1884,18 +1776,24 @@ test(
         return handleFakeFetch(args, (row, src) => `raw:${src}:${row}`);
       if (args[0] === "transform") {
         const tid = cliFlag(args, "--transform");
-        const spec = fixtureMap[tid];
-        assert.ok(spec, "unexpected transform " + tid);
+        const ownerPlan = smokePlans.find((p) => tid in p.transforms);
+        assert.ok(ownerPlan, "unexpected transform " + tid);
+        const dataset =
+          ownerPlan.transforms[tid as keyof typeof ownerPlan.transforms]
+            .dataset;
+        const dataGroup = Object.entries(ownerPlan.publications).find(([, t]) =>
+          t.includes(tid),
+        )![0];
         await copyFile(
-          join(publishFixturesDir!, spec.file),
+          join(publishFixturesDir!, `${tid}.zip`),
           cliFlag(args, "--output-zip"),
         );
         return fakeTransformReport({
           transform: tid,
-          dataset: spec.dataset,
-          dataGroup: spec.group,
-          state: spec.state,
-          county: spec.county,
+          dataset,
+          dataGroup,
+          state: ownerPlan.input.state,
+          county: ownerPlan.input.county,
           commit: COMMIT_A,
         });
       }
@@ -1962,9 +1860,10 @@ test(
     for (let i = 0; i < 120; i++) {
       let ready = true;
       for (const [k, count] of expectedHandoffs) {
-        const st = await fetch(`${ingress}/PublicationHandoff/${k}/status`, {
-          method: "POST",
-        }).then((r) => (r.ok ? r.json() : null));
+        const st = await post<{ slotCount: number }>(
+          ingress,
+          `PublicationHandoff/${k}/status`,
+        );
         if (!st || st.slotCount < count) ready = false;
       }
       if (ready) break;
@@ -1972,11 +1871,11 @@ test(
     }
 
     for (const k of ["04021~county", "04021~tax", "04021~sales_history"]) {
-      const res = (await fetch(`${ingress}/SharedPublisher/${k}/run`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      }).then((r) => r.json())) as SharedPublisherStatus;
+      const res = (await post<SharedPublisherStatus>(
+        ingress,
+        `SharedPublisher/${k}/run`,
+        {},
+      ))!;
       assert.equal(res.stage, "published", `${k}: ${res.error}`);
       setPrStatus(res.pending!.pr, "merged");
     }
@@ -1987,14 +1886,11 @@ test(
       ),
     );
 
-    const sacRes = (await fetch(
-      `${ingress}/SharedPublisher/06067~property_improvement/run`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      },
-    ).then((r) => r.json())) as SharedPublisherStatus;
+    const sacRes = (await post<SharedPublisherStatus>(
+      ingress,
+      "SharedPublisher/06067~property_improvement/run",
+      {},
+    ))!;
     assert.equal(sacRes.stage, "published", sacRes.error);
     setPrStatus(sacRes.pending!.pr, "merged");
     assert.deepEqual(

@@ -173,11 +173,8 @@ type CatalogPending = SharedPublishPending & {
 };
 
 // ponytail: single JSON catalog holds deduplicated works + slot->workId refs (~500 bytes/work);
-// ceiling is ~500k active works per county/group before V8 string limits require a chunked/SQLite index.
+// ceiling is ~500k active works (V8 string limit) and quadratic per-page full-file rewrite cost on large initial ingests before a chunked/SQLite index is needed.
 type Catalog = {
-  version: 1;
-  fips: string;
-  groupKey: string;
   activePin?: string;
   pinCursor: number;
   ingestedWorks: number;
@@ -236,17 +233,14 @@ function pendingSummary({
 
 function parseKey(key: string): { fips: string; groupKey: string } {
   const parts = key.split("~");
-  if (parts.length !== 2 || !parts[1])
+  if (parts.length !== 2 || !/^[a-z0-9_]+$/.test(parts[1]))
     throw new r.TerminalError("Invalid SharedPublisher key: " + key);
   assertFips(parts[0]);
   return { fips: parts[0], groupKey: parts[1] };
 }
 
-function emptyCatalog(fips: string, gKey: string): Catalog {
+function emptyCatalog(): Catalog {
   return {
-    version: 1,
-    fips,
-    groupKey: gKey,
     pinCursor: 0,
     ingestedWorks: 0,
     works: {},
@@ -286,17 +280,12 @@ function pruneWorks(catalog: Catalog) {
 
 async function withCatalog<T>(
   work: string,
-  fips: string,
-  gKey: string,
   fn: (catalog: Catalog, save: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   const catalogPath = join(work, "catalog.json");
   const release = await lock(work);
   try {
-    const catalog = await readJson<Catalog>(
-      catalogPath,
-      emptyCatalog(fips, gKey),
-    );
+    const catalog = await readJson<Catalog>(catalogPath, emptyCatalog());
     return await fn(catalog, async () => {
       pruneWorks(catalog);
       const tmp = `${catalogPath}.${randomUUID()}.tmp`;
@@ -730,7 +719,7 @@ export function sharedPublisher(deps: {
     if (s.fenceBlocked) {
       delete s.fenceBlocked;
       if (s.stage === "blocked") {
-        s.stage = "idle";
+        s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
         delete s.error;
         delete s.failingSince;
       }
@@ -752,6 +741,7 @@ export function sharedPublisher(deps: {
           dirName: string;
           legacyDir: string;
           atlasMatches: boolean;
+          validatedNames: string[];
         }[] = [];
 
         for (const dirName of (await listDir(publishRunsRoot)).sort()) {
@@ -759,10 +749,10 @@ export function sharedPublisher(deps: {
           const hasState = await lstat(join(legacyDir, "state.json"))
             .then((st) => st.isFile())
             .catch(() => false);
-          const validatedFiles = (
-            await listDir(join(legacyDir, "validated"))
-          ).filter((f) => f.endsWith(".zip"));
-          if (!hasState && !validatedFiles.length) continue;
+          const validatedNames = (await listDir(join(legacyDir, "validated")))
+            .filter((f) => f.endsWith(".zip"))
+            .sort();
+          if (!hasState && !validatedNames.length) continue;
 
           const atlasPages = await readLegacyAtlasPages(legacyDir);
           const conflictingPage = atlasPages.find(
@@ -789,7 +779,12 @@ export function sharedPublisher(deps: {
             resolveCounty(dirName, { state: county.state }).fips ===
               county.fips;
           if (matchesByName || atlasMatches)
-            candidates.push({ dirName, legacyDir, atlasMatches });
+            candidates.push({
+              dirName,
+              legacyDir,
+              atlasMatches,
+              validatedNames,
+            });
         }
 
         if (candidates.length > 1)
@@ -797,7 +792,7 @@ export function sharedPublisher(deps: {
             `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
           );
 
-        return withCatalog(work, fips, gKey, async (catalog, save) => {
+        return withCatalog(work, async (catalog, save) => {
           const summary = () => ({
             ok: true as const,
             adoption: catalog.legacyAdoption!,
@@ -814,24 +809,18 @@ export function sharedPublisher(deps: {
             return summary();
           }
 
-          const [{ dirName, legacyDir, atlasMatches }] = candidates;
+          const [{ dirName, legacyDir, atlasMatches, validatedNames }] =
+            candidates;
           if (dirName !== assignment.entryName) {
-            const legacyOwnerBuf = await deps.archive.get(
+            const marker = await deps.archive.get(
               "progress/owners/" + dirName + ".json",
             );
-            let legacyOwnerMismatch = false;
-            if (legacyOwnerBuf) {
-              try {
-                const parsed = JSON.parse(legacyOwnerBuf.toString()) as {
-                  nodeId?: string;
-                };
-                if (parsed.nodeId && parsed.nodeId !== assignment.config.owner)
-                  legacyOwnerMismatch = true;
-              } catch {
-                legacyOwnerMismatch = true;
-              }
-            }
-            if (!atlasMatches || legacyOwnerMismatch)
+            let ownerOk = !marker;
+            try {
+              const id = marker && JSON.parse(String(marker)).nodeId;
+              ownerOk ||= !id || id === assignment.config.owner;
+            } catch {}
+            if (!atlasMatches || !ownerOk)
               throw new Blocked(
                 `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
               );
@@ -858,9 +847,6 @@ export function sharedPublisher(deps: {
           }
 
           const validatedDir = join(legacyDir, "validated");
-          const validatedNames = (await listDir(validatedDir))
-            .filter((f) => f.endsWith(".zip"))
-            .sort();
           const validatedSet = new Set(validatedNames);
 
           for (const name of [
@@ -894,15 +880,18 @@ export function sharedPublisher(deps: {
             legacyState.last?.cid,
             legacyState.pending?.cid,
           ]);
+          const legacyHash = (names: string[]) =>
+            computeSnapshotHash(
+              {},
+              {},
+              Object.fromEntries(names.map((n) => [n, legacyRecords[n]])),
+            );
 
           if (legacyState.last?.cid) {
-            const publishedSubset = Object.fromEntries(
-              catalog.publishedLegacyNames.map((n) => [n, legacyRecords[n]]),
-            );
             catalog.last = {
               pr: legacyState.last.pr,
               cid: legacyState.last.cid,
-              snapshotHash: computeSnapshotHash({}, {}, publishedSubset),
+              snapshotHash: legacyHash(catalog.publishedLegacyNames),
               slotCount: catalog.publishedLegacyNames.length,
               publishedAt: now,
             };
@@ -915,13 +904,10 @@ export function sharedPublisher(deps: {
                 ...legacyState.pending.names,
               ]),
             ].sort();
-            const pendingSubset = Object.fromEntries(
-              pendingLegacyNames.map((n) => [n, legacyRecords[n]]),
-            );
             catalog.pending = {
               pr: legacyState.pending.pr,
               cid: legacyState.pending.cid,
-              snapshotHash: computeSnapshotHash({}, {}, pendingSubset),
+              snapshotHash: legacyHash(pendingLegacyNames),
               slotCount: pendingLegacyNames.length,
               changedCount: legacyState.pending.names.length,
               proposedAt: now,
@@ -994,7 +980,7 @@ export function sharedPublisher(deps: {
         const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
         if (prStatus === "open")
           return { ok: true as const, outcome: "open" as const };
-        return withCatalog(work, fips, gKey, async (catalog, save) => {
+        return withCatalog(work, async (catalog, save) => {
           if (prStatus === "closed") {
             delete catalog.pending;
             await save();
@@ -1030,13 +1016,10 @@ export function sharedPublisher(deps: {
           updateAttempt: true,
           scheduleRetry: true,
         });
-      if (prCheck.outcome === "closed") {
+      if (prCheck.outcome !== "open") {
         delete s.pending;
         s.counts.pendingSlots = 0;
-      } else if (prCheck.outcome === "merged") {
-        delete s.pending;
-        s.counts.pendingSlots = 0;
-        if (prCheck.last) {
+        if (prCheck.outcome === "merged" && prCheck.last) {
           s.last = prCheck.last;
           s.counts.publishedSlots =
             prCheck.publishedSlots ?? s.counts.publishedSlots;
@@ -1048,7 +1031,7 @@ export function sharedPublisher(deps: {
     // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
     if (s.activePin !== plan.configCommit) {
       const switched = await step("switch-pin", () =>
-        withCatalog(work, fips, gKey, async (catalog, save) => {
+        withCatalog(work, async (catalog, save) => {
           if (catalog.activePin !== plan.configCommit) {
             catalog.activePin = plan.configCommit;
             catalog.pinCursor = 0;
@@ -1110,7 +1093,7 @@ export function sharedPublisher(deps: {
       }
       const pageOffset = cursor;
       const ingested = await step("ingest-page:" + pageOffset, () =>
-        withCatalog(work, fips, gKey, async (catalog, save) => {
+        withCatalog(work, async (catalog, save) => {
           const already = catalog.pinCursor;
           if (pageOffset > already)
             throw new Blocked(
@@ -1170,7 +1153,7 @@ export function sharedPublisher(deps: {
     const buildStep = await step("build-snapshot", async () => {
       await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
-      return withCatalog(work, fips, gKey, async (catalog, save) => {
+      return withCatalog(work, async (catalog, save) => {
         const effective = effectiveSlotsOf(catalog);
         const slotEntries = Object.entries(effective);
         const legacyEntries = Object.entries(catalog.legacyRecords);
@@ -1190,31 +1173,22 @@ export function sharedPublisher(deps: {
           catalog.publishedLegacyNames,
         );
 
-        if (!effectiveDryRun && catalog.pending?.snapshotHash === snapshotHash)
+        const same =
+          !effectiveDryRun && catalog.pending?.snapshotHash === snapshotHash
+            ? catalog.pending
+            : !changedCount && catalog.last?.snapshotHash === snapshotHash
+              ? catalog.last
+              : effectiveDryRun && s.lastBuild?.snapshotHash === snapshotHash
+                ? s.lastBuild
+                : null;
+        if (same)
           return {
             ok: true as const,
             action: "unchanged" as const,
             records: totalRecords,
             snapshotHash,
-            cid: catalog.pending.cid,
-            pr: catalog.pending.pr,
-          };
-        if (!changedCount && catalog.last?.snapshotHash === snapshotHash)
-          return {
-            ok: true as const,
-            action: "unchanged" as const,
-            records: totalRecords,
-            snapshotHash,
-            cid: catalog.last.cid,
-            pr: catalog.last.pr,
-          };
-        if (effectiveDryRun && s.lastBuild?.snapshotHash === snapshotHash)
-          return {
-            ok: true as const,
-            action: "unchanged" as const,
-            records: totalRecords,
-            snapshotHash,
-            cid: s.lastBuild.cid,
+            cid: same.cid,
+            ...("pr" in same && same.pr ? { pr: same.pr } : {}),
           };
 
         const atlasPath = `counties/${county.state}/${county.county}.json`;
@@ -1420,7 +1394,7 @@ export function sharedPublisher(deps: {
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
-      withCatalog(work, fips, gKey, async (catalog, save) => {
+      withCatalog(work, async (catalog, save) => {
         const { cli } = await deps.resolve();
         await uploadGroupArtifacts({
           cli: pinnedCli(cli, plan.configCommit),
@@ -1465,7 +1439,7 @@ export function sharedPublisher(deps: {
         title: buildStep.title,
         body: buildStep.body,
       });
-      return withCatalog(work, fips, gKey, async (catalog, save) => {
+      return withCatalog(work, async (catalog, save) => {
         catalog.pending = {
           pr,
           cid: buildStep.cid,
@@ -1527,23 +1501,21 @@ export function sharedPublisher(deps: {
           return ctx.run("list-retained-works", async () => {
             const catalog = await readJson<Catalog>(
               join(work, "catalog.json"),
-              emptyCatalog(fips, gKey),
+              emptyCatalog(),
             );
             const published = new Set(Object.values(catalog.publishedSlots));
             const pending = new Set(
               Object.values(catalog.pending?.slots ?? {}),
             );
             const staged = new Set(Object.values(catalog.stagedSlots));
-            const all = Object.values(catalog.works)
-              .sort((a, b) =>
-                a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0,
-              )
-              .map((w) => ({
-                ...w,
+            const all = Object.keys(catalog.works)
+              .sort()
+              .map((id) => ({
+                ...catalog.works[id],
                 states: [
-                  ...(published.has(w.workId) ? (["published"] as const) : []),
-                  ...(pending.has(w.workId) ? (["pending"] as const) : []),
-                  ...(staged.has(w.workId) ? (["staged"] as const) : []),
+                  ...(published.has(id) ? (["published"] as const) : []),
+                  ...(pending.has(id) ? (["pending"] as const) : []),
+                  ...(staged.has(id) ? (["staged"] as const) : []),
                 ],
               }));
             const end = Math.min(all.length, start + count);
