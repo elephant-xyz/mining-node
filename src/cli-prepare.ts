@@ -88,7 +88,7 @@ export async function localCdpUrl(profileDir: string) {
   return "ws://127.0.0.1:" + port + path;
 }
 
-const name = (n: number) => String(n).padStart(4, "0");
+export const recordStem = (n: number) => String(n).padStart(4, "0");
 
 function rateLimit(report: unknown): PrepareRun["stopped"] {
   const failure = report as {
@@ -274,9 +274,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     writeJson(checkpoint, { list, next, failed: run.failed, ready, skipped });
   if (!saved) await save();
   if (o.session) o.session.lines = lines;
-  const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
+  const staged = (n: number) =>
+    join(o.runDir, "records", recordStem(n) + ".zip");
   const deliver = async (n: number) => {
-    const archivePath = join(o.runDir, "prepared", name(n) + ".zip");
+    const archivePath = join(o.runDir, "prepared", recordStem(n) + ".zip");
     await rename(staged(n), archivePath).catch((e) => {
       if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
     });
@@ -312,7 +313,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     }
     if (attempts++ >= (o.limit ?? Infinity)) break;
     if (next && o.minGapMs) await wait(o.minGapMs);
-    const record = join(o.runDir, "records", name(n) + ".json");
+    const record = join(o.runDir, "records", recordStem(n) + ".json");
     await writeFile(record, lines[n - 1]);
     await rm(staged(n), { force: true });
     const result = await prepare(

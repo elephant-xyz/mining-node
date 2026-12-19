@@ -21,6 +21,7 @@ import {
   localCdpUrl,
   prepareRun,
   readList,
+  recordStem,
   type PrepareRun,
   type PrepareSession,
 } from "./cli-prepare.ts";
@@ -113,8 +114,6 @@ type RunCheckpoint = {
   failed?: unknown[];
 };
 
-const recordStem = (n: number) => String(n).padStart(4, "0");
-
 async function containedStagingPath(sourceRoot: string, rel: string) {
   const target = await pathFor(sourceRoot, rel);
   const resolvedRoot = resolve(sourceRoot);
@@ -186,37 +185,7 @@ async function reclaimStagedRecord(
     await writeJson(checkpoint, progress);
   }
 
-  let st;
-  try {
-    st = await lstat(expectedPrepared);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    st = null;
-  }
-  if (st) {
-    if (st.isSymbolicLink() || !st.isFile())
-      throw Error(
-        "Refusing to reclaim non-regular staging archive: " + expectedPrepared,
-      );
-    if (st.size !== record.archive.bytes)
-      throw Error(
-        "Staged archive size mismatch before reclaim: " + expectedPrepared,
-      );
-    const actual = await inspectArtifactFile(
-      expectedPrepared,
-      "staged archive",
-    );
-    if (
-      actual.bytes !== record.archive.bytes ||
-      actual.sha256 !== record.archive.sha256
-    )
-      throw Error(
-        "Staged archive digest mismatch before reclaim: " + expectedPrepared,
-      );
-    await unlink(expectedPrepared).catch((e) => {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    });
-  }
+  await unlinkRegularIfExists(expectedPrepared);
 
   const recordJson = await containedStagingPath(
     sourceRoot,
@@ -240,12 +209,18 @@ async function reclaimFinishedRun(
   if (!receipt || receipt.more || !receipt.complete) return;
 
   const runDir = await containedStagingPath(sourceRoot, runId);
-  const runStat = await lstat(runDir).catch(() => null);
-  if (!runStat || runStat.isSymbolicLink() || !runStat.isDirectory()) return;
-
-  const runJsonStat = await lstat(join(runDir, "run.json")).catch(() => null);
-  if (!runJsonStat || runJsonStat.isSymbolicLink() || !runJsonStat.isFile())
-    return;
+  let topEntries;
+  try {
+    topEntries = await readdir(runDir, { withFileTypes: true });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw e;
+  }
+  if (topEntries.some((e) => !KNOWN_RUN_ENTRIES.has(e.name))) return;
+  const byName = new Map(topEntries.map((e) => [e.name, e]));
+  const runJson = byName.get("run.json");
+  if (!runJson || runJson.isSymbolicLink() || !runJson.isFile()) return;
 
   const progress = await readJson<RunCheckpoint | null>(
     join(runDir, "progress.json"),
@@ -261,21 +236,18 @@ async function reclaimFinishedRun(
       return;
   }
 
-  const topEntries = await readdir(runDir, { withFileTypes: true });
-  if (topEntries.some((e) => !KNOWN_RUN_ENTRIES.has(e.name))) return;
-
+  const preparedEntry = byName.get("prepared");
   const preparedDir = join(runDir, "prepared");
-  const preparedStat = await lstat(preparedDir).catch(() => null);
-  if (preparedStat) {
-    if (preparedStat.isSymbolicLink() || !preparedStat.isDirectory()) return;
+  if (preparedEntry) {
+    if (preparedEntry.isSymbolicLink() || !preparedEntry.isDirectory()) return;
     if ((await readdir(preparedDir)).length > 0) return;
   }
 
+  const recordsEntry = byName.get("records");
   const recordsDir = join(runDir, "records");
-  const recordsStat = await lstat(recordsDir).catch(() => null);
   let recordJsons: string[] = [];
-  if (recordsStat) {
-    if (recordsStat.isSymbolicLink() || !recordsStat.isDirectory()) return;
+  if (recordsEntry) {
+    if (recordsEntry.isSymbolicLink() || !recordsEntry.isDirectory()) return;
     const entries = await readdir(recordsDir, { withFileTypes: true });
     if (
       entries.some(
@@ -288,8 +260,8 @@ async function reclaimFinishedRun(
   }
 
   for (const file of recordJsons) await unlinkRegularIfExists(file);
-  if (recordsStat) await rmdir(recordsDir).catch(() => {});
-  if (preparedStat) await rmdir(preparedDir).catch(() => {});
+  if (recordsEntry) await rmdir(recordsDir).catch(() => {});
+  if (preparedEntry) await rmdir(preparedDir).catch(() => {});
   for (const name of KNOWN_RUN_FILES)
     await unlinkRegularIfExists(join(runDir, name));
   await rmdir(runDir).catch(() => {});

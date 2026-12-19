@@ -44,7 +44,11 @@ import {
   inputArchive,
 } from "./input-state.ts";
 import { canonicalCounty } from "./fips.ts";
-import { inputCleanup, type InputCleanupRequest } from "./input-cleanup.ts";
+import {
+  inputCleanup,
+  type CleanupOwnerCheck,
+  type InputCleanupRequest,
+} from "./input-cleanup.ts";
 import {
   datasetAssembler,
   transformWorker,
@@ -497,14 +501,8 @@ export function services(
     owner: expectedOwner,
     generation,
     expectedFips,
-  }: {
-    countyName: string;
-    owner: string;
-    generation: number;
-    expectedFips?: string;
-  }) => {
-    const cfg = await load().catch(() => null);
-    if (!cfg) return false;
+  }: CleanupOwnerCheck) => {
+    const cfg = await load();
     if (
       cfg.nodeId !== initial.nodeId ||
       expectedOwner !== initial.nodeId ||

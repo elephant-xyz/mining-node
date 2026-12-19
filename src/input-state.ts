@@ -527,6 +527,16 @@ export function sourceConsumersFromPlan(
   );
 }
 
+export function isEligibleStorageArchive(
+  status: InputArchiveStatus,
+): status is InputArchiveStatus & { archive: StorageArchiveRef } {
+  return (
+    status.cleanupEligible &&
+    status.archive.kind === "storage" &&
+    status.cleanup.phase !== "deleted"
+  );
+}
+
 function withCleanup(record: InputArchiveRecord): InputArchiveStatus {
   const all = Object.values(record.consumers);
   const retainedBy = all
@@ -535,27 +545,8 @@ function withCleanup(record: InputArchiveRecord): InputArchiveStatus {
   const cleanupEligible = all.length > 0 && retainedBy.length === 0;
   let cleanup: InputArchiveCleanupStatus;
   if (record.cleanup) {
-    cleanup = {
-      phase: record.cleanup.status,
-      attempt: record.cleanup.attempt,
-      claimedAt: record.cleanup.claimedAt,
-      ...(record.cleanup.deletedAt !== undefined
-        ? { deletedAt: record.cleanup.deletedAt }
-        : {}),
-      ...(record.cleanup.deletedBytes !== undefined
-        ? { deletedBytes: record.cleanup.deletedBytes }
-        : {}),
-      ...(record.cleanup.alreadyMissing !== undefined
-        ? { alreadyMissing: record.cleanup.alreadyMissing }
-        : {}),
-      ...(record.cleanup.lastError !== undefined
-        ? { lastError: record.cleanup.lastError }
-        : {}),
-      ...(record.cleanup.nextRetryAt !== undefined
-        ? { nextRetryAt: record.cleanup.nextRetryAt }
-        : {}),
-      updatedAt: record.cleanup.updatedAt,
-    };
+    const { status: phase, ...cleanupRest } = record.cleanup;
+    cleanup = { phase, ...cleanupRest };
   } else {
     cleanup = {
       phase: !cleanupEligible
@@ -573,6 +564,31 @@ function withCleanup(record: InputArchiveRecord): InputArchiveStatus {
     retainedBy,
     cleanup,
   };
+}
+
+async function loadClaimedCleanup(
+  ctx: r.ObjectContext,
+  attempt: number,
+  label: string,
+): Promise<
+  | { done: true; status: InputArchiveStatus }
+  | {
+      done: false;
+      record: InputArchiveRecord;
+      cleanup: InputArchiveCleanupRecord;
+    }
+> {
+  const record = await ctx.get<InputArchiveRecord>("record");
+  if (!record) fail("Unknown InputArchive: " + ctx.key);
+  if (record.cleanup?.status === "deleted")
+    return { done: true, status: withCleanup(record) };
+  if (!record.cleanup || record.cleanup.status !== "deleting")
+    fail("InputArchive cleanup is not claimed: " + ctx.key);
+  if (record.cleanup.attempt !== attempt)
+    fail(
+      `Stale cleanup ${label} attempt ${attempt} on ${ctx.key} (expected ${record.cleanup.attempt})`,
+    );
+  return { done: false, record, cleanup: record.cleanup };
 }
 
 function expectedArchiveIdentity(
@@ -784,12 +800,8 @@ export const inputArchive = r.object({
           return { outcome: "reference_mismatch" };
         if (record.cleanup?.status === "deleted")
           return { outcome: "already_deleted" };
-        const all = Object.values(record.consumers);
-        const retainedBy = all
-          .filter((c) => c.status !== "completed")
-          .map((c) => c.consumerId);
-        if (!all.length || retainedBy.length)
-          return { outcome: "retained", retainedBy };
+        const { cleanupEligible, retainedBy } = withCleanup(record);
+        if (!cleanupEligible) return { outcome: "retained", retainedBy };
         const now = await ctx.date.now();
         if (
           record.cleanup?.status === "deleting" &&
@@ -827,20 +839,18 @@ export const inputArchive = r.object({
         ctx: r.ObjectContext,
         input: CompleteCleanupInput,
       ): Promise<InputArchiveStatus> => {
-        const record = await ctx.get<InputArchiveRecord>("record");
-        if (!record) fail("Unknown InputArchive: " + ctx.key);
-        if (record.cleanup?.status === "deleted") return withCleanup(record);
-        if (!record.cleanup || record.cleanup.status !== "deleting")
-          fail("InputArchive cleanup is not claimed: " + ctx.key);
-        if (record.cleanup.attempt !== input.attempt)
-          fail(
-            `Stale cleanup completion attempt ${input.attempt} on ${ctx.key} (expected ${record.cleanup.attempt})`,
-          );
+        const loaded = await loadClaimedCleanup(
+          ctx,
+          input.attempt,
+          "completion",
+        );
+        if (loaded.done) return loaded.status;
+        const { record, cleanup } = loaded;
         const now = await ctx.date.now();
         record.cleanup = {
           status: "deleted",
-          attempt: record.cleanup.attempt,
-          claimedAt: record.cleanup.claimedAt,
+          attempt: cleanup.attempt,
+          claimedAt: cleanup.claimedAt,
           deletedAt: now,
           deletedBytes: record.archive.bytes,
           alreadyMissing: input.alreadyMissing,
@@ -856,26 +866,18 @@ export const inputArchive = r.object({
         ctx: r.ObjectContext,
         input: FailCleanupInput,
       ): Promise<InputArchiveStatus> => {
-        const record = await ctx.get<InputArchiveRecord>("record");
-        if (!record) fail("Unknown InputArchive: " + ctx.key);
-        if (record.cleanup?.status === "deleted") return withCleanup(record);
-        if (!record.cleanup || record.cleanup.status !== "deleting")
-          fail("InputArchive cleanup is not claimed: " + ctx.key);
-        if (record.cleanup.attempt !== input.attempt)
-          fail(
-            `Stale cleanup failure attempt ${input.attempt} on ${ctx.key} (expected ${record.cleanup.attempt})`,
-          );
-        const now = await ctx.date.now();
+        const loaded = await loadClaimedCleanup(ctx, input.attempt, "failure");
+        if (loaded.done) return loaded.status;
+        const { record, cleanup } = loaded;
+        const { nextRetryAt: _prevNextRetryAt, ...base } = cleanup;
         record.cleanup = {
-          ...record.cleanup,
-          status: "deleting",
+          ...base,
           lastError: input.error.slice(0, 300),
           ...(input.nextRetryAt !== undefined
             ? { nextRetryAt: input.nextRetryAt }
             : {}),
-          updatedAt: now,
+          updatedAt: await ctx.date.now(),
         };
-        if (input.nextRetryAt === undefined) delete record.cleanup.nextRetryAt;
         ctx.set("record", record);
         return withCleanup(record);
       },
@@ -1208,8 +1210,17 @@ export const datasetTracker = r.object({
       { ingressPrivate: true },
       async (
         ctx: r.ObjectContext,
-        input: { sourceId: string; offset?: number; limit?: number },
-      ): Promise<{ acknowledged: number; nextOffset: number | null }> => {
+        input: {
+          sourceId: string;
+          offset?: number;
+          limit?: number;
+          includeEligible?: boolean;
+        },
+      ): Promise<{
+        acknowledged: number;
+        nextOffset: number | null;
+        eligible?: { archiveId: string; archive: StorageArchiveRef }[];
+      }> => {
         const { meta, assembly } = await requireAssembled(ctx);
         if (assembly.status !== "completed")
           fail("Cannot acknowledge source inputs before assembly is completed");
@@ -1223,14 +1234,19 @@ export const datasetTracker = r.object({
           input.limit,
         );
         const consumerId = assembleConsumerId(meta.datasetId);
+        const eligible: { archiveId: string; archive: StorageArchiveRef }[] =
+          [];
         for (const archiveId of page.archiveIds) {
-          await ctx
+          const updated = await ctx
             .objectClient(inputArchive, archiveId)
             .setConsumerStatus({ consumerId, status: "completed" });
+          if (input.includeEligible && isEligibleStorageArchive(updated))
+            eligible.push({ archiveId, archive: updated.archive });
         }
         return {
           acknowledged: page.archiveIds.length,
           nextOffset: page.nextOffset,
+          ...(input.includeEligible ? { eligible } : {}),
         };
       },
     ),

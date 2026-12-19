@@ -18,6 +18,7 @@ import {
   datasetTracker,
   datasetTrackerKey,
   inputArchive,
+  isEligibleStorageArchive,
   SHA256_HEX_RE,
   transformConsumerId,
   type ArchiveRef,
@@ -25,11 +26,7 @@ import {
   type InputArchiveStatus,
   type StorageArchiveRef,
 } from "./input-state.ts";
-import {
-  cleanupRequestForArchive,
-  isEligibleStorageArchive,
-  type InputCleanupRequest,
-} from "./input-cleanup.ts";
+import type { InputCleanupRequest } from "./input-cleanup.ts";
 import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import {
   publicationHandoff,
@@ -199,7 +196,7 @@ function assertCanonicalReportCounty(
     );
 }
 
-const errText = (e: unknown) =>
+export const errText = (e: unknown) =>
   (e instanceof Error ? e.message : String(e)).slice(0, 300);
 
 async function guardedRun<T>(
@@ -551,8 +548,27 @@ async function loadStagedManifestMap(
   );
 }
 
-const backoff = (retryMs: number, attempt: number) =>
+export const backoff = (retryMs: number, attempt: number) =>
   Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (attempt - 1));
+
+function cleanupRequest(
+  c: SharedCounty,
+  configCommit: string,
+  archiveId: string,
+  archive: StorageArchiveRef,
+): InputCleanupRequest {
+  return {
+    countyName: c.county,
+    owner: c.owner,
+    generation: c.generation,
+    configCommit,
+    archiveId,
+    expectedLocation: archive.location,
+    expectedSha256: archive.sha256,
+    expectedBytes: archive.bytes,
+    retryMs: c.retryMs,
+  };
+}
 
 const isOwner = (ctx: r.ObjectContext, verify: () => Promise<void>) =>
   ctx.run("verify-owner", () =>
@@ -1062,29 +1078,18 @@ export function datasetAssembler(deps: {
                 sourceId,
                 offset: job.ackOffset,
                 limit: PAGE_SIZE,
+                includeEligible: Boolean(deps.dispatchCleanup),
               });
-              if (deps.dispatchCleanup && ack.acknowledged > 0) {
-                const page = await tracker.listSourceInputs({
-                  sourceId,
-                  offset: job.ackOffset,
-                  limit: PAGE_SIZE,
-                });
-                for (const archiveId of page.archiveIds) {
-                  const arc = await ctx
-                    .objectClient(inputArchive, archiveId)
-                    .status();
-                  if (arc && isEligibleStorageArchive(arc)) {
-                    deps.dispatchCleanup(
-                      ctx,
-                      cleanupRequestForArchive(
-                        c,
-                        plan.configCommit,
-                        arc.archiveId,
-                        arc.archive,
-                      ),
-                    );
-                  }
-                }
+              for (const item of ack.eligible ?? []) {
+                deps.dispatchCleanup?.(
+                  ctx,
+                  cleanupRequest(
+                    c,
+                    plan.configCommit,
+                    item.archiveId,
+                    item.archive,
+                  ),
+                );
               }
               if (ack.nextOffset !== null) {
                 job.ackOffset = ack.nextOffset;
@@ -1369,7 +1374,7 @@ export function transformWorker(deps: {
             if (!isEligibleStorageArchive(updated)) return;
             deps.dispatchCleanup?.(
               ctx,
-              cleanupRequestForArchive(
+              cleanupRequest(
                 c,
                 plan.configCommit,
                 updated.archiveId,

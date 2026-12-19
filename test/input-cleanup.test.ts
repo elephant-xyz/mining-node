@@ -215,21 +215,21 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     srcCommitted.archive,
     sourceArtifactKey(srcParams),
   );
-  assert.deepEqual(del1, { deleted: true, alreadyMissing: false });
+  assert.deepEqual(del1, { alreadyMissing: false });
   assert.equal(await exists(srcStoredPath), false);
 
   const del2 = await store.deleteInputArchive(
     srcCommitted.archive,
     sourceArtifactKey(srcParams),
   );
-  assert.deepEqual(del2, { deleted: true, alreadyMissing: true });
+  assert.deepEqual(del2, { alreadyMissing: true });
 
   // Deletes exact owned assembled archive.
   const delAsm = await store.deleteInputArchive(
     asmCommitted.archive,
     assembledArtifactKey(asmParams),
   );
-  assert.deepEqual(delAsm, { deleted: true, alreadyMissing: false });
+  assert.deepEqual(delAsm, { alreadyMissing: false });
   assert.equal(
     await exists(join(storageRoot, asmCommitted.archive.location)),
     false,
@@ -426,7 +426,7 @@ test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or
     srcCommitted.archive,
     sourceArtifactKey(srcParams),
   );
-  assert.deepEqual(del1, { deleted: true, alreadyMissing: false });
+  assert.deepEqual(del1, { alreadyMissing: false });
   assert.equal(objects.has(srcCommitted.archive.location), false);
   assert.deepEqual(s3.calls, [
     "head:" + srcCommitted.archive.location,
@@ -439,7 +439,7 @@ test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or
     srcCommitted.archive,
     sourceArtifactKey(srcParams),
   );
-  assert.deepEqual(del2, { deleted: true, alreadyMissing: true });
+  assert.deepEqual(del2, { alreadyMissing: true });
   assert.deepEqual(s3.calls, ["head:" + srcCommitted.archive.location]);
 
   // When HeadObject omits ChecksumSHA256, falls back to streamed GetObject verification before DeleteObject.
@@ -449,7 +449,7 @@ test("mocked S3 deleteInputArchive verifies integrity via HeadObject checksum or
     asmCommitted.archive,
     assembledArtifactKey(asmParams),
   );
-  assert.deepEqual(delAsm, { deleted: true, alreadyMissing: false });
+  assert.deepEqual(delAsm, { alreadyMissing: false });
   assert.equal(objects.has(asmCommitted.archive.location), false);
   assert.deepEqual(s3.calls, [
     "head:" + asmCommitted.archive.location,
@@ -895,16 +895,8 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
   );
   assert.equal(after.cleanupEligible, true);
   assert.equal(after.cleanup.phase, "deleted");
+  assert.equal(after.cleanup.attempt, 1);
   assert.equal(after.cleanup.alreadyMissing, false);
-
-  const cleanerStatus = await h.invoke<{
-    archiveId: string;
-    outcome: string;
-    attempt: number;
-  }>("InputCleanup", arcId, "status");
-  assert.equal(cleanerStatus.archiveId, arcId);
-  assert.equal(cleanerStatus.outcome, "deleted");
-  assert.equal(cleanerStatus.attempt, 1);
 
   // All 3 validated transform outputs remain intact in storage and PublicationHandoff.
   for (const group of ["County", "Tax", "Sales History"]) {
@@ -2528,7 +2520,7 @@ process.exit(2);
       "all durable source and assembled input archives must be automatically deleted in Restate",
     );
 
-    // Confirm durable input files are physically gone and InputCleanup.status() reports deleted.
+    // Confirm durable input files are physically gone and InputArchive.status().cleanup reports deleted.
     for (const id of [
       pinalArcId,
       hillsAssessorArcId,
@@ -2539,12 +2531,9 @@ process.exit(2);
         `/InputArchive/${id}/status`,
       ))!;
       assert.equal(arc.cleanup.phase, "deleted");
+      assert.equal(arc.cleanup.attempt, 1);
+      assert.equal(arc.cleanup.alreadyMissing, false);
       assert.equal(await exists(join(root, arc.archive.location)), false);
-      const cleaner = (await getJson<{ outcome: string; archiveId: string }>(
-        `/InputCleanup/${id}/status`,
-      ))!;
-      assert.equal(cleaner.archiveId, id);
-      assert.equal(cleaner.outcome, "deleted");
     }
 
     // Confirm local staging run directories were reclaimed while .completed receipts remain.

@@ -33,7 +33,6 @@ export type ArtifactIntegrity = {
 };
 
 export type DeleteInputArchiveResult = {
-  deleted: true;
   alreadyMissing: boolean;
 };
 
@@ -165,41 +164,33 @@ function filesystemBackend(root: string): StorageBackend {
 
     async deleteFile(key, expected) {
       const target = await containedPath(key);
-      let st;
       try {
-        st = await lstat(target);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT")
-          return { deleted: true, alreadyMissing: true };
-        throw e;
-      }
-      if (st.isSymbolicLink() || !st.isFile())
-        throw Error("Refusing to delete non-regular artifact: " + key);
-      if (st.size !== expected.bytes)
-        throw Error(
-          `Artifact integrity mismatch before delete for ${key}: expected ${expected.bytes} bytes, got ${st.size}`,
+        const st = await lstat(target);
+        if (st.isSymbolicLink() || !st.isFile())
+          throw Error("Refusing to delete non-regular artifact: " + key);
+        if (st.size !== expected.bytes)
+          throw Error(
+            `Artifact integrity mismatch before delete for ${key}: expected ${expected.bytes} bytes, got ${st.size}`,
+          );
+        const actual = await hashStream(
+          createReadStream(target),
+          expected.bytes,
         );
-      let actual: ArtifactIntegrity;
-      try {
-        actual = await hashStream(createReadStream(target), expected.bytes);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT")
-          return { deleted: true, alreadyMissing: true };
-        throw e;
-      }
-      if (actual.bytes !== expected.bytes || actual.sha256 !== expected.sha256)
-        throw Error("Artifact integrity mismatch before delete for " + key);
-      try {
+        if (
+          actual.bytes !== expected.bytes ||
+          actual.sha256 !== expected.sha256
+        )
+          throw Error("Artifact integrity mismatch before delete for " + key);
         await unlink(target);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT")
-          return { deleted: true, alreadyMissing: true };
+          return { alreadyMissing: true };
         throw e;
       }
       await fsyncDir(dirname(target)).catch((e) => {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       });
-      return { deleted: true, alreadyMissing: false };
+      return { alreadyMissing: false };
     },
   };
 }
@@ -215,21 +206,6 @@ function isS3NotFound(e: unknown) {
 
 function s3Backend(bucket: string, region: string): StorageBackend {
   const client = new S3Client({ region });
-
-  async function readStream(key: string) {
-    let result;
-    try {
-      result = await client.send(
-        new GetObjectCommand({ Bucket: bucket, Key: key }),
-      );
-    } catch (e) {
-      if ((e as Error).name === "NoSuchKey")
-        throw Error("Missing artifact: " + key);
-      throw e;
-    }
-    if (!result.Body) throw Error("Missing S3 response body for " + key);
-    return result.Body as Readable;
-  }
 
   return {
     async putFile(key, localPath, expected) {
@@ -260,7 +236,20 @@ function s3Backend(bucket: string, region: string): StorageBackend {
       }
     },
 
-    readStream,
+    async readStream(key) {
+      let result;
+      try {
+        result = await client.send(
+          new GetObjectCommand({ Bucket: bucket, Key: key }),
+        );
+      } catch (e) {
+        if ((e as Error).name === "NoSuchKey")
+          throw Error("Missing artifact: " + key);
+        throw e;
+      }
+      if (!result.Body) throw Error("Missing S3 response body for " + key);
+      return result.Body as Readable;
+    },
 
     async deleteFile(key, expected) {
       let head;
@@ -273,7 +262,7 @@ function s3Backend(bucket: string, region: string): StorageBackend {
           }),
         );
       } catch (e) {
-        if (isS3NotFound(e)) return { deleted: true, alreadyMissing: true };
+        if (isS3NotFound(e)) return { alreadyMissing: true };
         throw e;
       }
       if (head.ContentLength !== expected.bytes)
@@ -287,18 +276,17 @@ function s3Backend(bucket: string, region: string): StorageBackend {
         if (head.ChecksumSHA256 !== expectedB64)
           throw Error("Artifact integrity mismatch before delete for " + key);
       } else {
-        let stream: Readable;
+        let obj;
         try {
-          stream = await readStream(key);
+          obj = await client.send(
+            new GetObjectCommand({ Bucket: bucket, Key: key }),
+          );
         } catch (e) {
-          if (
-            isS3NotFound(e) ||
-            (e instanceof Error && e.message === "Missing artifact: " + key)
-          )
-            return { deleted: true, alreadyMissing: true };
+          if (isS3NotFound(e)) return { alreadyMissing: true };
           throw e;
         }
-        const actual = await hashStream(stream, expected.bytes);
+        if (!obj.Body) throw Error("Missing S3 response body for " + key);
+        const actual = await hashStream(obj.Body as Readable, expected.bytes);
         if (
           actual.bytes !== expected.bytes ||
           actual.sha256 !== expected.sha256
@@ -310,10 +298,10 @@ function s3Backend(bucket: string, region: string): StorageBackend {
           new DeleteObjectCommand({ Bucket: bucket, Key: key }),
         );
       } catch (e) {
-        if (isS3NotFound(e)) return { deleted: true, alreadyMissing: true };
+        if (isS3NotFound(e)) return { alreadyMissing: true };
         throw e;
       }
-      return { deleted: true, alreadyMissing: false };
+      return { alreadyMissing: false };
     },
   };
 }
