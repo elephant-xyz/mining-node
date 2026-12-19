@@ -20,7 +20,11 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import { createArtifactStore } from "../src/artifact-store.ts";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import {
+  readConfig,
+  type Config,
+  type SharedInputCountyConfig,
+} from "../src/config.ts";
 import {
   assembledArchiveKey,
   assembledArtifactKey,
@@ -44,6 +48,7 @@ import {
   openGate,
   pinalConfig,
   pinalPlan,
+  type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -1232,85 +1237,87 @@ test("assembled registration via DatasetTracker and InputArchive binds storage r
   });
 });
 
-test("SourceWorker on filesystem recovers from lost put response with staging loss via verified read and fails closed on missing, corrupt, or unrecorded durable bytes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "sw-fs-lost-put-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const runCase = async (
-    name: string,
-    parcelId: string,
-    setup: (ctx: {
-      workRoot: string;
-      storageRoot: string;
-      store: ReturnType<typeof createArtifactStore>;
-    }) => {
-      artifacts: ReturnType<typeof createArtifactStore>;
-      afterRun?: (svc: string, key: string, stepName: string) => Promise<void>;
-    },
-  ) => {
-    const caseRoot = join(root, name);
-    const workRoot = join(caseRoot, "work");
-    const storageRoot = join(caseRoot, "durable");
-    const csvPath = join(caseRoot, "list.csv");
-    await mkdir(workRoot, { recursive: true });
-    await mkdir(storageRoot, { recursive: true });
-    await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
-    const cfg = readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root: storageRoot },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            retryMs: 1000,
-            ...pinalConfig(csvPath, 1),
-          },
+async function createSourceWorkerCase(
+  root: string,
+  name: string,
+  parcelId: string,
+  storage: Config["storage"],
+  setup?: (ctx: {
+    workRoot: string;
+    store: ReturnType<typeof createArtifactStore>;
+  }) => {
+    artifacts?: ReturnType<typeof createArtifactStore>;
+    hooks?: HarnessHooks;
+  },
+) {
+  const caseRoot = join(root, name);
+  const workRoot = join(caseRoot, "work");
+  const csvPath = join(caseRoot, "list.csv");
+  await mkdir(workRoot, { recursive: true });
+  if (storage.provider === "filesystem")
+    await mkdir(storage.root, { recursive: true });
+  await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage,
+      counties: {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          retryMs: 1000,
+          ...pinalConfig(csvPath, 1),
         },
-      }),
-    );
-    const county = {
-      ...(cfg.counties.pinal as SharedInputCountyConfig),
-      county: "pinal",
-    };
-    const store = createArtifactStore(cfg.storage);
-    const { artifacts, afterRun } = setup({ workRoot, storageRoot, store });
-    let fetches = 0;
-    const payload = `FSZIP:{"parcel_id":"${parcelId}"}`;
-    const worker = sourceWorker({
-      root: workRoot,
-      verify: async () => {},
-      artifacts,
-      gate: openGate,
-      done: () => {},
-      resolve: async () => ({
-        cli: async (args) => {
-          fetches++;
-          await writeFile(args[args.indexOf("--output-zip") + 1], payload);
-          return {
-            ok: true,
-            report: { command: "prepare", operation: "fetch" },
-          };
-        },
-        version: "test",
-      }),
-    });
-    const h = createRuntimeHarness(
-      [
-        worker as unknown as ServiceDef,
-        inputArchive as unknown as ServiceDef,
-        datasetTracker as unknown as ServiceDef,
-      ],
-      afterRun ? { afterRun } : undefined,
-    );
-    const advance = () =>
+      },
+    }),
+  );
+  const county = {
+    ...(cfg.counties.pinal as SharedInputCountyConfig),
+    county: "pinal",
+  };
+  const store = createArtifactStore(cfg.storage);
+  const extra = setup?.({ workRoot, store });
+  let fetches = 0;
+  const payload = `ZIP:${storage.provider}:{"parcel_id":"${parcelId}"}`;
+  const worker = sourceWorker({
+    root: workRoot,
+    verify: async () => {},
+    artifacts: extra?.artifacts ?? store,
+    gate: openGate,
+    done: () => {},
+    resolve: async () => ({
+      cli: async (args) => {
+        fetches++;
+        await writeFile(args[args.indexOf("--output-zip") + 1], payload);
+        return {
+          ok: true,
+          report: { command: "prepare", operation: "fetch" },
+        };
+      },
+      version: "test",
+    }),
+  });
+  const h = createRuntimeHarness(
+    [
+      worker as unknown as ServiceDef,
+      inputArchive as unknown as ServiceDef,
+      datasetTracker as unknown as ServiceDef,
+    ],
+    extra?.hooks,
+  );
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+  return {
+    workRoot,
+    store,
+    payload,
+    h,
+    advance: () =>
       h.invoke("SourceWorker", "pinal~assessor", "advance", {
         c: county,
         plan: pinalPlan(COMMIT_A),
         sourceId: "assessor",
-      });
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const readyWork = async () =>
+      }),
+    readyWork: async () =>
       (
         await h.invoke<TransformWorkPage>(
           "DatasetTracker",
@@ -1318,26 +1325,43 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
           "listTransformWork",
           { transformId: "county" },
         )
-      ).items;
-    const status = () =>
-      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status");
-    return {
-      workRoot,
-      storageRoot,
-      store,
-      payload,
-      h,
-      advance,
-      readyWork,
-      status,
-      getFetches: () => fetches,
-    };
+      ).items,
+    status: () =>
+      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status"),
+    getFetches: () => fetches,
+  };
+}
+
+test("SourceWorker on filesystem recovers from lost put response with staging loss via verified read and fails closed on missing, corrupt, or unrecorded durable bytes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sw-fs-lost-put-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const fsCase = (
+    name: string,
+    parcelId: string,
+    setup: (ctx: {
+      workRoot: string;
+      storageRoot: string;
+      store: ReturnType<typeof createArtifactStore>;
+    }) => {
+      artifacts?: ReturnType<typeof createArtifactStore>;
+      hooks?: HarnessHooks;
+    },
+  ) => {
+    const storageRoot = join(root, name, "durable");
+    return createSourceWorkerCase(
+      root,
+      name,
+      parcelId,
+      { provider: "filesystem", root: storageRoot },
+      ({ workRoot, store }) => setup({ workRoot, storageRoot, store }),
+    );
   };
 
   // 1. Durable write succeeds, response is lost, and staged file disappears -> retry recovers cleanly.
   let putCalls = 0;
   let storedLocation = "";
-  const ok = await runCase("recover-lost-put", "00001235", ({ store }) => ({
+  const ok = await fsCase("recover-lost-put", "00001235", ({ store }) => ({
     artifacts: {
       ...store,
       putSourceArchive: async (...args) => {
@@ -1377,7 +1401,7 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   assert.equal(await readFile(mat.path, "utf8"), ok.payload);
 
   // 2. Put fails BEFORE durable write and staged file disappears -> fails closed (Missing artifact).
-  const missing = await runCase("missing-durable", "00001236", ({ store }) => ({
+  const missing = await fsCase("missing-durable", "00001236", ({ store }) => ({
     artifacts: {
       ...store,
       putSourceArchive: async (_p, localPath) => {
@@ -1395,7 +1419,7 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
 
   // 3. Durable write is corrupted/oversized after lost put + staging loss -> fails closed without clobbering.
   let corruptPath = "";
-  const corrupt = await runCase(
+  const corrupt = await fsCase(
     "corrupt-durable",
     "00001237",
     ({ storageRoot, store }) => ({
@@ -1427,37 +1451,38 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
 
   // 4. Staged file disappears BEFORE expected digest is recorded, even if unrelated durable bytes exist -> fails closed.
   let unrelatedPath = "";
-  const unrecorded = await runCase(
+  const unrecorded = await fsCase(
     "unrecorded-expected",
     "00001238",
-    ({ workRoot, storageRoot, store }) => ({
-      artifacts: store,
-      afterRun: async (_svc, _key, stepName) => {
-        if (stepName !== "prepare") return;
-        const pendingPath = join(
-          workRoot,
-          "prepare-sources",
-          "pinal",
-          "assessor",
-          COMMIT_A,
-          "pending-handoff.json",
-        );
-        const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
-          runId: string;
-          recordIndex: number;
-          archivePath: string;
-        }[];
-        const key = sourceArtifactKey({
-          fips: "04021",
-          configCommit: COMMIT_A,
-          sourceId: "assessor",
-          runId: pending[0].runId,
-          recordIndex: pending[0].recordIndex,
-        });
-        unrelatedPath = join(storageRoot, key);
-        await mkdir(join(unrelatedPath, ".."), { recursive: true });
-        await writeFile(unrelatedPath, "UNRELATED-EXISTING-BYTES");
-        await rm(pending[0].archivePath);
+    ({ workRoot, storageRoot }) => ({
+      hooks: {
+        afterRun: async (_svc, _key, stepName) => {
+          if (stepName !== "prepare") return;
+          const pendingPath = join(
+            workRoot,
+            "prepare-sources",
+            "pinal",
+            "assessor",
+            COMMIT_A,
+            "pending-handoff.json",
+          );
+          const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
+            runId: string;
+            recordIndex: number;
+            archivePath: string;
+          }[];
+          const key = sourceArtifactKey({
+            fips: "04021",
+            configCommit: COMMIT_A,
+            sourceId: "assessor",
+            runId: pending[0].runId,
+            recordIndex: pending[0].recordIndex,
+          });
+          unrelatedPath = join(storageRoot, key);
+          await mkdir(join(unrelatedPath, ".."), { recursive: true });
+          await writeFile(unrelatedPath, "UNRELATED-EXISTING-BYTES");
+          await rm(pending[0].archivePath);
+        },
       },
     }),
   );
@@ -1480,12 +1505,6 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
 
   const bucket = "offline-s3-lost-put";
   const objects = new Map<string, Buffer>();
-  const ownerKey = "progress/owners/pinal.json";
-  objects.set(
-    ownerKey,
-    Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
-  );
-
   let putCalls = 0;
   let getCalls = 0;
   let mode: "normal" | "lost-put" | "fail-before-write" | "corrupt-oversize" =
@@ -1519,97 +1538,35 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
     },
   });
 
-  const makeWorker = async (name: string, parcelId: string) => {
-    const workRoot = join(root, name);
-    const csvPath = join(root, `${name}.csv`);
-    await mkdir(workRoot, { recursive: true });
-    await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
-    const cfg = readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "s3", bucket, region: "us-east-2" },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            retryMs: 1000,
-            ...pinalConfig(csvPath, 1),
+  const s3Case = (name: string, parcelId: string) =>
+    createSourceWorkerCase(
+      root,
+      name,
+      parcelId,
+      { provider: "s3", bucket, region: "us-east-2" },
+      ({ workRoot }) => ({
+        hooks: {
+          beforeRun: async (_svc, _key, stepName) => {
+            if (stepName !== "commit-artifact") return;
+            const pendingPath = join(
+              workRoot,
+              "prepare-sources",
+              "pinal",
+              "assessor",
+              COMMIT_A,
+              "pending-handoff.json",
+            );
+            const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
+              archivePath: string;
+            }[];
+            stagedToDrop = pending[0]?.archivePath ?? null;
           },
         },
       }),
     );
-    const county = {
-      ...(cfg.counties.pinal as SharedInputCountyConfig),
-      county: "pinal",
-    };
-    let fetches = 0;
-    const payload = `S3LOST:{"parcel_id":"${parcelId}"}`;
-    const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
-      root: workRoot,
-      resolve: async () => ({
-        cli: async (args) => {
-          fetches++;
-          const out = args[args.indexOf("--output-zip") + 1];
-          await writeFile(out, payload);
-          return {
-            ok: true,
-            report: { command: "prepare", operation: "fetch" },
-          };
-        },
-        version: "2.11.0-local",
-      }),
-      gate: openGate,
-    });
-    t.after(() => runtime.close());
-    const h = createRuntimeHarness(runtime.definitions as ServiceDef[], {
-      beforeRun: async (_svc, _key, stepName) => {
-        if (stepName !== "commit-artifact") return;
-        const pendingPath = join(
-          workRoot,
-          "prepare-sources",
-          "pinal",
-          "assessor",
-          COMMIT_A,
-          "pending-handoff.json",
-        );
-        const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
-          archivePath: string;
-        }[];
-        stagedToDrop = pending[0]?.archivePath ?? null;
-      },
-    });
-    const advance = () =>
-      h.invoke("SourceWorker", "pinal~assessor", "advance", {
-        c: county,
-        plan: pinalPlan(COMMIT_A),
-        sourceId: "assessor",
-      });
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const readyWork = async () =>
-      (
-        await h.invoke<TransformWorkPage>(
-          "DatasetTracker",
-          dsKey,
-          "listTransformWork",
-          { transformId: "county" },
-        )
-      ).items;
-    const status = () =>
-      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status");
-    return {
-      cfg,
-      workRoot,
-      payload,
-      h,
-      advance,
-      readyWork,
-      status,
-      getFetches: () => fetches,
-    };
-  };
 
   // 1. Normal path commits once with zero S3 GetObject readbacks.
-  const normal = await makeWorker("normal", "S3-0001");
+  const normal = await s3Case("normal", "S3-0001");
   await normal.advance();
   assert.equal(normal.getFetches(), 1);
   assert.equal(putCalls, 1);
@@ -1620,7 +1577,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
   putCalls = 0;
   getCalls = 0;
   mode = "lost-put";
-  const recovered = await makeWorker("lost-put", "S3-0002");
+  const recovered = await s3Case("lost-put", "S3-0002");
   await recovered.advance();
   assert.equal(recovered.getFetches(), 1);
   assert.equal(putCalls, 1);
@@ -1639,8 +1596,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
     items[0].archiveId,
     "status",
   );
-  const store = createArtifactStore(recovered.cfg.storage);
-  const mat = await store.materialize(
+  const mat = await recovered.store.materialize(
     rec.archive,
     join(recovered.workRoot, "readback.zip"),
   );
@@ -1648,7 +1604,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
 
   // 3. Failed put before S3 write + staging loss fails closed (Missing artifact).
   mode = "fail-before-write";
-  const missing = await makeWorker("missing-s3", "S3-0003");
+  const missing = await s3Case("missing-s3", "S3-0003");
   await missing.advance();
   missing.h.advanceClock(2000);
   await missing.advance();
@@ -1658,7 +1614,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
 
   // 4. Corrupt/oversize S3 object after lost put + staging loss fails closed and preserves object.
   mode = "corrupt-oversize";
-  const corrupt = await makeWorker("corrupt-s3", "S3-0004");
+  const corrupt = await s3Case("corrupt-s3", "S3-0004");
   await corrupt.advance();
   corrupt.h.advanceClock(2000);
   await corrupt.advance();
@@ -1681,7 +1637,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
   };
   await writeFile(tamperFile, "different-size-bytes");
   await assert.rejects(
-    store.putSourceArchive(tamperParams, tamperFile, {
+    recovered.store.putSourceArchive(tamperParams, tamperFile, {
       sha256: sha256("original-bytes"),
       bytes: Buffer.byteLength("original-bytes"),
     }),

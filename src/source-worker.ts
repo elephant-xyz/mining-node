@@ -1,7 +1,11 @@
 import { lstat, mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import {
+  inspectArtifactFile,
+  type ArtifactIntegrity,
+  type ArtifactStore,
+} from "./artifact-store.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import {
   listRows,
@@ -19,7 +23,6 @@ import {
   type SourceMode,
 } from "./county-plan.ts";
 import {
-  assertArchiveRef,
   countyFromPlan,
   datasetsForSource,
   datasetTracker,
@@ -65,7 +68,7 @@ type StagedRecord = {
   recordIndex: number;
   row: string;
   archivePath: string;
-  expected?: StorageArchiveRef;
+  expected?: ArtifactIntegrity;
   archive?: StorageArchiveRef;
 };
 type CommittedRecord = StagedRecord & { archive: StorageArchiveRef };
@@ -320,41 +323,29 @@ export function sourceWorker(deps: {
                       runId: d.runId,
                       recordIndex: d.recordIndex,
                     };
-                    const expectedLocation = sourceArtifactKey(params);
                     let expected = d.expected ?? entry?.expected;
-                    if (expected) {
-                      assertArchiveRef(expected, expectedLocation);
-                      if (expected.kind !== "storage")
-                        throw Error("Invalid storage archive reference");
-                      if (!(await lstat(d.archivePath).catch(() => null)))
-                        archive = await deps.artifacts.verifyArchive(expected);
-                    }
-                    if (!archive) {
-                      if (!expected) {
-                        const { sha256, bytes } = await inspectArtifactFile(
-                          d.archivePath,
-                        );
-                        expected = {
-                          kind: "storage",
-                          location: expectedLocation,
-                          sha256,
-                          bytes,
-                        };
-                        if (entry) {
-                          entry.expected = expected;
-                          await writeJson(pendingFile, pending);
-                        }
+                    if (!expected) {
+                      expected = await inspectArtifactFile(d.archivePath);
+                      if (entry) {
+                        entry.expected = expected;
+                        await writeJson(pendingFile, pending);
                       }
-                      const stored = await deps.artifacts.putSourceArchive(
-                        params,
-                        d.archivePath,
-                        expected,
-                      );
-                      archive = stored.archive;
                     }
+                    archive = (await lstat(d.archivePath).catch(() => null))
+                      ? (
+                          await deps.artifacts.putSourceArchive(
+                            params,
+                            d.archivePath,
+                            expected,
+                          )
+                        ).archive
+                      : await deps.artifacts.verifyArchive({
+                          kind: "storage",
+                          location: sourceArtifactKey(params),
+                          ...expected,
+                        });
                     if (entry) {
                       entry.archive = archive;
-                      delete entry.expected;
                       await writeJson(pendingFile, pending);
                     }
                   }
