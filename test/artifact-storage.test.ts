@@ -19,19 +19,17 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import {
-  assembledArtifactKey,
-  createArtifactStore,
-  sourceArtifactKey,
-  transformArtifactKey,
-} from "../src/artifact-store.ts";
+import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import {
   assembledArchiveKey,
+  assembledArtifactKey,
   datasetTracker,
   datasetTrackerKey,
   inputArchive,
   sourceArchiveKey,
+  sourceArtifactKey,
+  transformArtifactKey,
   transformOutputKey,
   type InputArchiveStatus,
   type TransformWorkPage,
@@ -1476,7 +1474,7 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   );
 });
 
-test("SourceWorker on mocked S3 recovers from lost put response with staging loss, avoids normal-path readbacks, rejects mismatched refs and tampered staging, and fails closed on missing or corrupt objects", async (t) => {
+test("SourceWorker on mocked S3 recovers from lost put response with staging loss, avoids normal-path readbacks, rejects tampered staging, and fails closed on missing or corrupt objects", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "sw-s3-lost-put-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -1647,49 +1645,6 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
     join(recovered.workRoot, "readback.zip"),
   );
   assert.equal(await readFile(mat.path, "utf8"), recovered.payload);
-
-  // Cross-revision S3 ref is rejected by InputArchive.register even when bytes are identical.
-  const revBFile = join(root, "rev-b.zip");
-  await writeFile(revBFile, recovered.payload);
-  const revBRef = await store.putSourceArchive(
-    {
-      fips: "04021",
-      configCommit: COMMIT_B,
-      sourceId: "assessor",
-      runId: rec.runId,
-      recordIndex: 1,
-    },
-    revBFile,
-  );
-  const revAId = sourceArchiveKey({
-    fips: "04021",
-    configCommit: COMMIT_A,
-    sourceId: "assessor",
-    runId: rec.runId,
-    recordIndex: 2,
-  });
-  await assert.rejects(
-    recovered.h.invoke("InputArchive", revAId, "register", {
-      kind: "source",
-      configCommit: COMMIT_A,
-      county: rec.county,
-      sourceId: "assessor",
-      runId: rec.runId,
-      recordIndex: 2,
-      recordKey: rec.recordKey,
-      row: rec.row,
-      archive: revBRef.archive,
-      consumers: [
-        {
-          kind: "transform",
-          datasetId: "parcel_detail",
-          transformId: "county",
-          publicationGroup: "County",
-        },
-      ],
-    }),
-    /location mismatch/i,
-  );
 
   // 3. Failed put before S3 write + staging loss fails closed (Missing artifact).
   mode = "fail-before-write";

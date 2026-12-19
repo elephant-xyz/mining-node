@@ -68,9 +68,7 @@ type StagedRecord = {
   expected?: StorageArchiveRef;
   archive?: StorageArchiveRef;
 };
-type CommittedRecord = Omit<StagedRecord, "archive"> & {
-  archive: StorageArchiveRef;
-};
+type CommittedRecord = StagedRecord & { archive: StorageArchiveRef };
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
@@ -328,17 +326,8 @@ export function sourceWorker(deps: {
                       assertArchiveRef(expected, expectedLocation);
                       if (expected.kind !== "storage")
                         throw Error("Invalid storage archive reference");
-                      let stagedMissing = false;
-                      try {
-                        await lstat(d.archivePath);
-                      } catch (e) {
-                        if ((e as NodeJS.ErrnoException).code === "ENOENT")
-                          stagedMissing = true;
-                        else throw e;
-                      }
-                      if (stagedMissing) {
+                      if (!(await lstat(d.archivePath).catch(() => null)))
                         archive = await deps.artifacts.verifyArchive(expected);
-                      }
                     }
                     if (!archive) {
                       if (!expected) {

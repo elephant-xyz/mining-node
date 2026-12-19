@@ -17,10 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import {
-  createArtifactStore,
-  sourceArtifactKey,
-} from "../src/artifact-store.ts";
+import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
@@ -29,6 +26,7 @@ import {
   datasetTracker,
   datasetTrackerKey,
   sourceArchiveKey,
+  sourceArtifactKey,
   transformConsumerId,
   type DatasetTrackerStatus,
   type InputArchiveStatus,
