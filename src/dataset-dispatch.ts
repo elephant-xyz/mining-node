@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
   hashStream,
@@ -314,44 +314,29 @@ export function validateAssemblyReport(
 
 async function resolveConfinedAssemblyFile(
   outDir: string,
-  relPath: string,
+  { record_key, archive }: AssemblyIndexRecord,
 ): Promise<string> {
-  if (
-    typeof relPath !== "string" ||
-    !relPath ||
-    relPath.startsWith("/") ||
-    relPath.includes("\\") ||
-    relPath.includes("\0")
-  )
-    throw Error("Unsafe assembly archive path: " + String(relPath));
-  const segments = relPath.split("/");
-  if (
-    segments.length < 2 ||
-    segments[0] !== "records" ||
-    segments.some((s) => !s || s === "." || s === "..")
-  )
-    throw Error("Assembly archive path escapes records/: " + relPath);
-  const base = resolve(outDir);
-  const full = resolve(base, ...segments);
-  if (!full.startsWith(base + sep))
-    throw Error("Assembly archive path escapes output directory: " + relPath);
-  const baseStat = await lstat(base);
+  const digest = createHash("sha256").update(record_key).digest("hex");
+  const segments = ["records", digest.slice(0, 2), digest + ".zip"];
+  if (archive !== segments.join("/"))
+    throw Error("Assembly archive path does not match record key: " + archive);
+  const baseStat = await lstat(outDir);
   if (baseStat.isSymbolicLink() || !baseStat.isDirectory())
     throw Error("Assembly output directory is not a regular directory");
-  let cur = base;
+  let cur = outDir;
   for (let i = 0; i < segments.length; i++) {
     cur = join(cur, segments[i]);
     const st = await lstat(cur);
     if (st.isSymbolicLink())
-      throw Error("Symlink rejected inside assembly output: " + relPath);
+      throw Error("Symlink rejected inside assembly output: " + archive);
     if (i < segments.length - 1) {
       if (!st.isDirectory())
-        throw Error("Non-directory segment in assembly output: " + relPath);
+        throw Error("Non-directory segment in assembly output: " + archive);
     } else if (!st.isFile() || st.size <= 0) {
-      throw Error("Missing or empty assembly archive file: " + relPath);
+      throw Error("Missing or empty assembly archive file: " + archive);
     }
   }
-  return full;
+  return cur;
 }
 
 function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
@@ -494,7 +479,7 @@ async function verifyAssembledIndex(
             `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
           );
       }
-      const abs = await resolveConfinedAssemblyFile(outDir, rec.archive);
+      const abs = await resolveConfinedAssemblyFile(outDir, rec);
       const actual = await inspectArtifactFile(abs);
       if (actual.sha256 !== rec.archive_sha256)
         throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
@@ -971,10 +956,7 @@ export function datasetAssembler(deps: {
                       `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
                     );
                   for (const rec of page.records) {
-                    const abs = await resolveConfinedAssemblyFile(
-                      outDir,
-                      rec.archive,
-                    );
+                    const abs = await resolveConfinedAssemblyFile(outDir, rec);
                     const expected = await inspectArtifactFile(abs);
                     if (expected.sha256 !== rec.archive_sha256)
                       throw Error(

@@ -146,30 +146,25 @@ async function readWorksPage(
 ): Promise<PublicationHandoffPage> {
   const { start, count } = clampPage(offset, limit);
   const end = Math.min(total, start + count);
-  const ids = await Promise.all(
-    Array.from({ length: end - start }, (_, i) =>
-      ctx.get<string>(prefix + (start + i)),
-    ),
+  // Queue the page together, but let only one await drive Restate progress at a time.
+  async function readPage<T>(keys: string[]) {
+    const values: T[] = [];
+    for (const read of keys.map((key) => ctx.get<T>(key))) {
+      const value = await read;
+      if (value === null) fail("Missing indexed output under " + prefix);
+      values.push(value);
+    }
+    return values;
+  }
+  const ids = await readPage<string>(
+    Array.from({ length: end - start }, (_, i) => prefix + (start + i)),
   );
   const workIds = resolveSlot
-    ? await Promise.all(
-        ids.map((slotId) =>
-          slotId ? ctx.get<string>("slot:" + slotId) : Promise.resolve(null),
-        ),
-      )
+    ? await readPage<string>(ids.map((id) => "slot:" + id))
     : ids;
-  const records = await Promise.all(
-    workIds.map((workId) =>
-      workId
-        ? ctx.get<ValidatedOutputRecord>("work:" + workId)
-        : Promise.resolve(null),
-    ),
+  const items = await readPage<ValidatedOutputRecord>(
+    workIds.map((id) => "work:" + id),
   );
-  const items: ValidatedOutputRecord[] = [];
-  for (const rec of records) {
-    if (!rec) fail("Missing indexed output under " + prefix);
-    items.push(rec);
-  }
   return { items, nextOffset: end < total ? end : null, total };
 }
 

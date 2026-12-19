@@ -1449,8 +1449,10 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
       const validSrc = indexSource(
         JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
       );
-      await mkdir(join(outDir, "records", "aa"), { recursive: true });
-      const recFile = join(outDir, "records", "aa", "rec.zip");
+      const digest = sha256("R-1");
+      const archive = `records/${digest.slice(0, 2)}/${digest}.zip`;
+      const recFile = join(outDir, archive);
+      await mkdir(dirname(recFile), { recursive: true });
       if (mode === "symlink_archive") {
         const outside = join(root, "outside.zip");
         await writeFile(outside, "escaped");
@@ -1459,7 +1461,7 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
           join(outDir, "index.jsonl"),
           JSON.stringify({
             record_key: "R-1",
-            archive: "records/aa/rec.zip",
+            archive,
             archive_sha256: sha256("escaped"),
             captures: 1,
             sources: [validSrc],
@@ -1483,7 +1485,7 @@ test("invalid assembly and transform CLI responses never release inputs, clean u
           join(outDir, "index.jsonl"),
           JSON.stringify({
             record_key: mode === "non_string_key" ? 12345 : "R-1",
-            archive: "records/aa/rec.zip",
+            archive,
             archive_sha256:
               mode === "sha_mismatch" ? "0".repeat(64) : sha256("valid-record"),
             captures: 1,
@@ -1915,17 +1917,12 @@ test("damaged assembly index rebuilds automatically while transient artifact put
     onCommitPage(async (run) => {
       // Page 2 attempt 1: simulate transient artifact store write error (read-only dir).
       if (run === 2) await chmod(assembledDir, 0o555);
-      // Page 2 attempt 2: restore storage writeability, then mutate line 26 in-place (same size!)
-      // so retry 1 trips archive_sha256 and retry 2 exercises the indexSha256 digest check.
+      // Change only the record key. The archive digest and index size still match.
       if (run === 3) {
         await chmod(assembledDir, 0o755);
         const idxPath = join(savedOutDir, "index.jsonl");
         const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
-        const rec = JSON.parse(lines[25]) as { archive_sha256: string };
-        const flipped =
-          (rec.archive_sha256[0] === "0" ? "1" : "0") +
-          rec.archive_sha256.slice(1);
-        lines[25] = lines[25].replace(rec.archive_sha256, flipped);
+        lines[25] = lines[25].replace("K-26", "K-99");
         await writeFile(idxPath, lines.join("\n") + "\n");
       }
     }),
@@ -2585,6 +2582,19 @@ process.exit(2);
       await wait(100);
     }
     assert.equal(allDone, true);
+
+    const slots = await fetch(
+      `${ingress}/PublicationHandoff/${publicationHandoffKey("04021", "County")}/listSlots`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    assert.equal(slots.status, 200);
+    const { items } = (await slots.json()) as PublicationHandoffPage;
+    assert.equal(new Set(items.map((item) => item.slotId)).size, 2);
 
     const hillsKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_B);
     for (const src of ["assessor", "permits"]) {
