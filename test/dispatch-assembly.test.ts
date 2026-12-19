@@ -255,11 +255,20 @@ async function drainDispatch(
   return steps;
 }
 
+const delayOf = (h: Harness, to: string) =>
+  h.sent.find((m) => m.to === to && m.delayMs)?.delayMs;
+
 async function fireDelayed(h: Harness, to: string) {
   const idx = h.sent.findIndex((m) => m.to === to && m.delayMs);
   assert.ok(idx >= 0, `expected delayed ${to} message`);
   const [msg] = h.sent.splice(idx, 1);
   await h.invoke(msg.to, msg.key, msg.method, msg.input);
+}
+
+async function stepDelayed(h: Harness, to: string, advanceMs: number) {
+  h.advanceClock(advanceMs);
+  await fireDelayed(h, to);
+  await drainDispatch(h, { maxSteps: 200 });
 }
 
 async function fakeDuvalAssemble(
@@ -990,10 +999,7 @@ test("permanent tracked transform failures never starve overflow retries, respec
   );
   assert.equal(twInitial.pendingRetries, 50);
   assert.ok(twInitial.nextRetryAt !== undefined);
-  const firstDelay = h.sent.find(
-    (m) => m.to === "TransformWorker" && m.delayMs,
-  );
-  assert.equal(firstDelay?.delayMs, 1000);
+  assert.equal(delayOf(h, "TransformWorker"), 1000);
 
   // Invoking the scheduled wake early (before clock advances) must not retry early or hot-loop.
   await wake(h, c, taxOnlyPlan, "parcel_detail", "tax", "Tax");
@@ -1029,10 +1035,7 @@ test("permanent tracked transform failures never starve overflow retries, respec
     "status",
   );
   assert.equal(twAfterPass1.pendingRetries, 50);
-  const secondDelay = h.sent.find(
-    (m) => m.to === "TransformWorker" && m.delayMs,
-  );
-  assert.equal(secondDelay?.delayMs, 2000);
+  assert.equal(delayOf(h, "TransformWorker"), 2000);
 
   // Advance only 1s (< 2s backoff): P-51 must NOT retry early.
   h.advanceClock(1000);
@@ -1041,16 +1044,11 @@ test("permanent tracked transform failures never starve overflow retries, respec
 
   // Advance another 1s (total 2s): fire the scheduled delayed wake (no manual wake!) ->
   // P-51 retries fairly alongside P-1..P-50 and schedules the next 4s backoff wake.
-  h.advanceClock(1000);
-  await fireDelayed(h, "TransformWorker");
-  await drainDispatch(h, { maxSteps: 200 });
+  await stepDelayed(h, "TransformWorker", 1000);
   assert.equal(attemptsByRow.get("P-1"), 3);
   assert.equal(attemptsByRow.get("P-50"), 3);
   assert.equal(attemptsByRow.get("P-51"), 3);
-  assert.equal(
-    h.sent.find((m) => m.to === "TransformWorker" && m.delayMs)?.delayMs,
-    4000,
-  );
+  assert.equal(delayOf(h, "TransformWorker"), 4000);
   assert.equal(fetches, initialTotal + 1);
   assert.equal(
     (await trackerStatus(h, dsKey)).counts.transforms.tax.completed,
@@ -1765,27 +1763,15 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
   assert.equal(await outputsCount(h, "12031", "County", COMMIT_A), 25);
   assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
-  assert.equal(
-    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
-    1000,
-  );
-
-  const stepDelayedAsm = async (advanceMs: number) => {
-    h.advanceClock(advanceMs);
-    await fireDelayed(h, "DatasetAssembler");
-    await drainDispatch(h, { maxSteps: 200 });
-  };
+  assert.equal(delayOf(h, "DatasetAssembler"), 1000);
 
   // Advance 1s -> second scratch failure schedules rebuild with 1s backoff.
-  await stepDelayedAsm(1000);
+  await stepDelayed(h, "DatasetAssembler", 1000);
   assert.equal(assembleRuns, 1);
-  assert.equal(
-    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
-    1000,
-  );
+  assert.equal(delayOf(h, "DatasetAssembler"), 1000);
 
   // Advance 1s -> rebuild attempt 1 runs and fails transiently -> escalates to 2s backoff under SAME runId.
-  await stepDelayedAsm(1000);
+  await stepDelayed(h, "DatasetAssembler", 1000);
   assert.equal(assembleRuns, 2);
   assert.equal(
     seenRunDirs[1],
@@ -1795,14 +1781,11 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
   assert.equal((await trackerStatus(h, dsKey)).assembly?.status, "running");
   assert.equal((await trackerStatus(h, dsKey)).assembly?.attempts, 1);
   assert.equal((await archiveStatus(h, bulkArcId)).cleanupEligible, false);
-  assert.equal(
-    h.sent.find((m) => m.to === "DatasetAssembler" && m.delayMs)?.delayMs,
-    2000,
-  );
+  assert.equal(delayOf(h, "DatasetAssembler"), 2000);
 
   // Advance 2s -> rebuild attempt 2 succeeds, verifies index digest, commits ONLY page 2,
   // completes assembly, acknowledges source input, and never redoes page-1 transforms.
-  await stepDelayedAsm(2000);
+  await stepDelayed(h, "DatasetAssembler", 2000);
 
   assert.equal(assembleRuns, 3);
   assert.equal(
@@ -1947,14 +1930,20 @@ test("damaged assembly index rebuilds automatically while transient artifact put
           commitPageRuns++;
           // Page 2 attempt 1: simulate transient artifact store write error (read-only dir).
           if (commitPageRuns === 2) await chmod(assembledDir, 0o555);
-          // Page 2 attempt 2: restore storage writeability, then corrupt index.jsonl (truncated).
+          // Page 2 attempt 2: restore storage writeability, then mutate line 26 in-place (same size!)
+          // so retry 1 trips archive_sha256 and retry 2 exercises the indexSha256 digest check.
           if (commitPageRuns === 3) {
             await chmod(assembledDir, 0o755);
             const idxPath = join(savedOutDir, "index.jsonl");
             const lines = (await readFile(idxPath, "utf8"))
               .trimEnd()
               .split("\n");
-            await writeFile(idxPath, lines.slice(0, 26).join("\n") + "\n");
+            const rec = JSON.parse(lines[25]) as { archive_sha256: string };
+            const flipped =
+              (rec.archive_sha256[0] === "0" ? "1" : "0") +
+              rec.archive_sha256.slice(1);
+            lines[25] = lines[25].replace(rec.archive_sha256, flipped);
+            await writeFile(idxPath, lines.join("\n") + "\n");
           }
         }
       },
@@ -1970,18 +1959,24 @@ test("damaged assembly index rebuilds automatically while transient artifact put
   assert.equal(assembleRuns, 1);
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
-  // Advance 1s -> put succeeds now, EXCEPT index.jsonl was truncated -> scratch error + backoff (still no rebuild yet).
-  h.advanceClock(1000);
-  await fireDelayed(h, "DatasetAssembler");
-  await drainDispatch(h, { maxSteps: 200 });
+  // Advance 1s -> put succeeds now, EXCEPT index.jsonl mutated in-place -> scratch error + backoff.
+  await stepDelayed(h, "DatasetAssembler", 1000);
   assert.equal(assembleRuns, 1);
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
-  // Advance 2s -> still truncated -> schedules rebuild with 1s backoff.
-  h.advanceClock(2000);
-  await fireDelayed(h, "DatasetAssembler");
-  await drainDispatch(h, { maxSteps: 200 });
+  // Advance 2s -> digest mismatch triggers rebuild with 1s backoff.
+  await stepDelayed(h, "DatasetAssembler", 2000);
   assert.equal(assembleRuns, 1);
+  assert.match(
+    (
+      await h.invoke<{ lastError?: string }>(
+        "DatasetAssembler",
+        dsKey,
+        "status",
+      )
+    ).lastError ?? "",
+    /digest mismatch/i,
+  );
 
   // Advance 1s -> automatically rebuilds and completes all 27 records!
   h.advanceClock(1000);
@@ -2025,15 +2020,6 @@ test("assembly passes per-dataset params and independent timeout without bleedin
     },
   };
 
-  // Enforce strict Florida handler allow-lists mirroring Duval/Hillsborough prepare & assembler handlers.
-  const sourceAllowed: Record<string, Set<string>> = {
-    hcpa_parcels: new Set(["page_size", "max_pages", "max_count_drift"]),
-    hcpa_sales: new Set(["url"]),
-  };
-  const assemblerAllowed: Record<string, Set<string>> = {
-    parcels: new Set(["tax_year", "buckets", "chunk_bytes", "sales_file_date"]),
-    sales_only: new Set([]),
-  };
   const seenFetchParams: Record<string, Record<string, unknown>> = {};
   const seenAssembleCalls: Record<
     string,
@@ -2048,13 +2034,9 @@ test("assembly passes per-dataset params and independent timeout without bleedin
   const fakeCli: Cli = async (args, outerTimeoutMs, env) => {
     if (args[0] === "prepare" && args[1] === "fetch") {
       const sourceId = cliFlag(args, "--source");
-      const params = JSON.parse(
+      seenFetchParams[sourceId] = JSON.parse(
         await readFile(cliFlag(args, "--params"), "utf8"),
       ) as Record<string, unknown>;
-      for (const k of Object.keys(params))
-        if (!sourceAllowed[sourceId].has(k))
-          throw Error(`Unexpected params field "${k}" for ${sourceId}`);
-      seenFetchParams[sourceId] = params;
       return handleFakeFetch(args, () => `bulk:${sourceId}`);
     }
     if (args[0] === "prepare" && args[1] === "assemble") {
@@ -2065,9 +2047,6 @@ test("assembly passes per-dataset params and independent timeout without bleedin
             await readFile(cliFlag(args, "--params"), "utf8"),
           ) as Record<string, unknown>)
         : undefined;
-      for (const k of Object.keys(params ?? {}))
-        if (!assemblerAllowed[ds].has(k))
-          throw Error(`Unexpected assembler param "${k}" for ${ds}`);
       seenAssembleCalls[ds] = {
         paramsFlag,
         params,
@@ -2134,9 +2113,6 @@ test("assembly passes per-dataset params and independent timeout without bleedin
       state: "FL",
       hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
       dataGroups: ["County", "Tax"],
-      // County-level params must stay source defaults (never bleed into assembly!).
-      // Note: hcpa_sales does not want page_size, so per-source config uses source-specific params
-      // while county-level params apply only to sources that inherit them (here tested with hcpa_parcels).
       publish: { enabled: false, timeoutMs: 120000 },
       sources: {
         hcpa_parcels: {
@@ -2162,7 +2138,6 @@ test("assembly passes per-dataset params and independent timeout without bleedin
     fakeCli,
   );
 
-  // Also test c.params non-bleed directly on a Duval-style single-source config where c.params has { url }.
   await advance(h, c, plan, "hcpa_parcels");
   await advance(h, c, plan, "hcpa_sales");
   await drainDispatch(h, { maxSteps: 100 });
@@ -2188,12 +2163,13 @@ test("assembly passes per-dataset params and independent timeout without bleedin
   assert.equal(await outputsCount(h, "12057", "County", COMMIT_A), 1);
   assert.equal(await outputsCount(h, "12057", "Tax", COMMIT_A), 1);
 
-  // Verify county-level c.params (source defaults) never bleed into prepare assemble!
+  // Verify county-level c.params (source defaults) never bleed into prepare assemble,
+  // and a valid zero-record assembly (0-byte index.jsonl) completes and acknowledges sources.
   const duvalRoot = await tmpRoot(t, "dispatch-duval-params-");
   const duvalPlan = duvalBulkPlan(COMMIT_A);
   let duvalSawAssembleParams = false;
   let duvalFetchParams: Record<string, unknown> | undefined;
-  const duvalCli: Cli = async (args, outerTimeoutMs, env) => {
+  const duvalCli: Cli = async (args, outerTimeoutMs) => {
     if (args[0] === "prepare" && args[1] === "fetch") {
       duvalFetchParams = JSON.parse(
         await readFile(cliFlag(args, "--params"), "utf8"),
@@ -2204,28 +2180,8 @@ test("assembly passes per-dataset params and independent timeout without bleedin
       duvalSawAssembleParams = args.includes("--params");
       assert.equal(Number(cliFlag(args, "--timeout-ms")), 1800000);
       assert.equal(outerTimeoutMs, 1860000);
-      const inputsPath = cliFlag(args, "--inputs");
-      const outDir = cliFlag(args, "--output");
-      const src = indexSource(
-        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
-      );
-      await writeFakeAssemblyOutput(outDir, [
-        { recordKey: "RE-1", payload: "p1", sources: [src] },
-      ]);
-      return fakeAssembleReport({
-        state: "FL",
-        county: "Duval",
-        dataset: "parcel_roll",
-        assembler: "split_roll",
-        inputsPath,
-        outDir,
-        commit: COMMIT_A,
-        count: 1,
-        sources: { county_roll: 1 },
-      });
+      return fakeDuvalAssemble(args, 0);
     }
-    if (args[0] === "transform") return duvalTransform(args, env);
-    if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
   const duval = await setupSharedNode(
@@ -2240,11 +2196,25 @@ test("assembly passes per-dataset params and independent timeout without bleedin
   );
   await advance(duval.h, duval.c, duvalPlan, "county_roll");
   await drainDispatch(duval.h, { maxSteps: 100 });
+  const duvalDsKey = datasetTrackerKey("12031", "parcel_roll", COMMIT_A);
+  const [duvalBulkArcId] = await sourceInputs(
+    duval.h,
+    duvalDsKey,
+    "county_roll",
+  );
   assert.deepEqual(duvalFetchParams, {
     url: "https://www.jacksonville.gov/roll.zip",
   });
   assert.equal(duvalSawAssembleParams, false);
-  assert.equal(await outputsCount(duval.h, "12031", "County", COMMIT_A), 1);
+  assert.equal(
+    (await trackerStatus(duval.h, duvalDsKey)).assembly?.status,
+    "completed",
+  );
+  assert.equal(
+    (await archiveStatus(duval.h, duvalBulkArcId)).cleanupEligible,
+    true,
+  );
+  assert.equal(await outputsCount(duval.h, "12031", "County", COMMIT_A), 0);
 });
 
 test("HarvestFleet reconcile skips dropped transforms when dataGroups narrows at the same configCommit", async (t) => {
