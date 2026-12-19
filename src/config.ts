@@ -364,10 +364,7 @@ type ResolvedSourceKeys =
   | "timeoutMs"
   | "retryMs"
   | "requiresDisclaimer";
-export type ResolvedSourceConfig = Omit<
-  SourceOverrideConfig,
-  ResolvedSourceKeys | "pacing"
-> &
+export type ResolvedSourceConfig = SourceOverrideConfig &
   Required<Pick<SourceOverrideConfig, ResolvedSourceKeys>> & {
     sourceId: string;
     pacing: PacingPolicy;
@@ -377,10 +374,6 @@ export function isSharedInputCounty<T extends CountyConfig>(
   c: T,
 ): c is Extract<T, SharedInputCountyConfig> {
   return c.dataGroups !== undefined;
-}
-
-export function requestedDataGroups(c: CountyConfig): readonly string[] {
-  return isSharedInputCounty(c) ? c.dataGroups : [c.dataGroup];
 }
 
 export function resolveSourceConfig(

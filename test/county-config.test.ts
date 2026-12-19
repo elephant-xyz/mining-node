@@ -7,7 +7,6 @@ import { join } from "node:path";
 import {
   isSharedInputCounty,
   readConfig,
-  requestedDataGroups,
   resolveSourceConfig,
 } from "../src/config.ts";
 import { resolveCounty } from "../src/fips.ts";
@@ -47,7 +46,6 @@ test("parses a multi-group county without legacy Mortgage fallback and round-tri
   assert.equal(isSharedInputCounty(c), true);
   assert.equal(c.dataGroup, undefined);
   assert.deepEqual(c.dataGroups, ["County", "Tax"]);
-  assert.deepEqual(requestedDataGroups(c), ["County", "Tax"]);
   assert.equal(c.site, "pinal");
   assert.equal(c.sources?.assessor?.list, "/data/ids.csv");
   assert.deepEqual(c.publish?.schedule, { cron: "0 * * * *", timeZone: "UTC" });
@@ -146,7 +144,6 @@ test("validates dataGroups, logical source IDs, and rejects mixing legacy and sh
   }).counties.duval;
   assert.equal(isSharedInputCounty(legacy), false);
   assert.equal(legacy.dataGroup, "Mortgage");
-  assert.deepEqual(requestedDataGroups(legacy), ["Mortgage"]);
   assert.throws(
     () =>
       base({
