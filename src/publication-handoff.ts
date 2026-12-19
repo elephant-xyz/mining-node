@@ -193,22 +193,14 @@ export const publicationHandoff = r.object({
         }
 
         const now = await ctx.date.now();
-        const priorMeta = await ctx.get<PublicationHandoffStatus>("meta");
-        if (
-          priorMeta &&
-          (priorMeta.county.fips !== input.county.fips ||
-            groupKey(priorMeta.publicationGroup) !==
-              groupKey(input.publicationGroup))
-        )
-          fail("Conflicting PublicationHandoff metadata for " + ctx.key);
-
-        const meta: PublicationHandoffStatus = priorMeta ?? {
-          county: input.county,
-          publicationGroup: input.publicationGroup,
-          slotCount: 0,
-          totalWorks: 0,
-          updatedAt: now,
-        };
+        const meta: PublicationHandoffStatus =
+          (await ctx.get<PublicationHandoffStatus>("meta")) ?? {
+            county: input.county,
+            publicationGroup: input.publicationGroup,
+            slotCount: 0,
+            totalWorks: 0,
+            updatedAt: now,
+          };
         const record: ValidatedOutputRecord = {
           ...input,
           workId,

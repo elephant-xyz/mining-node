@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { createHash, randomInt } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
@@ -302,4 +306,59 @@ export async function setupSharedNode(
     county: countyName,
   };
   return { cfg, c, h, ownerFile };
+}
+
+export const cliFlag = (args: string[], k: string) => args[args.indexOf(k) + 1];
+
+export async function handleFakeFetch(
+  args: string[],
+  payload: (row: string, source: string) => Promise<string> | string,
+) {
+  const row = await readFile(cliFlag(args, "--input"), "utf8");
+  await writeFile(
+    cliFlag(args, "--output-zip"),
+    await payload(row, cliFlag(args, "--source")),
+  );
+  return {
+    ok: true as const,
+    report: { command: "prepare", operation: "fetch" },
+  };
+}
+
+export async function startRestate(
+  t: TestContext,
+  binary: string,
+  root: string,
+) {
+  const port = randomInt(25000, 44000);
+  const ingress = "http://127.0.0.1:" + port;
+  const admin = "http://127.0.0.1:" + (port + 1);
+  const toml = (await readFile("deploy/restate.toml", "utf8"))
+    .replace("15122", String(port + 2))
+    .replace("18080", String(port))
+    .replace("19070", String(port + 1));
+  await writeFile(join(root, "server.toml"), toml);
+  const server = spawn(
+    binary,
+    ["-c", "server.toml", "--no-logo", "--log-filter", "error"],
+    { cwd: root, stdio: "inherit" },
+  );
+  t.after(async () => {
+    if (server.exitCode === null) {
+      const exit = once(server, "exit");
+      server.kill();
+      await exit;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  for (let i = 0; i < 150; i++) {
+    if (
+      await fetch(admin + "/health")
+        .then((res) => res.ok)
+        .catch(() => false)
+    )
+      break;
+    await wait(100);
+  }
+  return { port, ingress, admin };
 }

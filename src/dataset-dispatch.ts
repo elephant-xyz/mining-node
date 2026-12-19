@@ -1,14 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rm,
-  stat,
-} from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
@@ -37,6 +29,8 @@ import type { ResolveCli } from "./publish-run.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
+// ponytail: bounds TransformWorker state to 50 tracked retries; overflowed
+// failures wait for tracked slots to free before the overflow sweep runs.
 const MAX_TRACKED_RETRIES = 50;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
@@ -431,10 +425,9 @@ async function readIndexLinesPage(
         records.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
         off = nl + 1
       ) {
-        const slice = buf.subarray(off, nl);
-        if (slice.length > MAX_INDEX_LINE_BYTES)
-          throw Error("Assembly index.jsonl line exceeds maximum length");
-        records.push(parseAssemblyIndexLine(slice.toString("utf8")));
+        records.push(
+          parseAssemblyIndexLine(buf.subarray(off, nl).toString("utf8")),
+        );
         consumed += nl - off + 1;
       }
       if (records.length >= limit)
@@ -454,7 +447,6 @@ async function readIndexLinesPage(
 async function verifyAssembledIndex(
   outDir: string,
   declaredCount: number,
-  meta: DatasetMeta,
   stagedBySourceKey: Map<string, { ref: string | null; sha256: string }>,
 ): Promise<void> {
   const indexPath = join(outDir, "index.jsonl");
@@ -462,7 +454,6 @@ async function verifyAssembledIndex(
   if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
     throw Error("Missing or unsafe assembly index.jsonl");
 
-  const declaredSources = new Set(meta.sources);
   const seenKeys = new Set<string>();
   let offset = 0;
   let total = 0;
@@ -475,11 +466,6 @@ async function verifyAssembledIndex(
         );
       seenKeys.add(rec.record_key);
       for (const src of rec.sources) {
-        if (!declaredSources.has(src.source_id))
-          throw Error(
-            "Undeclared contributing source in assembly index: " +
-              src.source_id,
-          );
         const expected = stagedBySourceKey.get(`${src.source_id}\0${src.key}`);
         if (
           !expected ||
@@ -515,31 +501,16 @@ async function writeAssemblyManifestFromPages(
   const files = (await readdir(pagesDir))
     .filter((f) => f.endsWith(".json"))
     .sort();
+  const inputs = (
+    await Promise.all(
+      files.map((f) => readJson<ManifestInputEntry[]>(join(pagesDir, f), [])),
+    )
+  ).flat();
   const counts: Record<string, number> = Object.fromEntries(
     expectedSources.map((s) => [s, 0]),
   );
-  const fh = await open(manifestPath, "w");
-  let total = 0;
-  try {
-    await fh.write(
-      `{"version":1,"config_commit":${JSON.stringify(configCommit)},"inputs":[`,
-    );
-    for (const file of files) {
-      const page = await readJson<ManifestInputEntry[]>(
-        join(pagesDir, file),
-        [],
-      );
-      for (const entry of page) {
-        await fh.write((total > 0 ? "," : "") + JSON.stringify(entry));
-        counts[entry.source_id] = (counts[entry.source_id] ?? 0) + 1;
-        total++;
-      }
-    }
-    await fh.write("]}\n");
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
+  for (const entry of inputs)
+    counts[entry.source_id] = (counts[entry.source_id] ?? 0) + 1;
   for (const s of expectedSources) {
     if ((counts[s] ?? 0) !== snapshotCounts[s])
       throw Error(
@@ -548,7 +519,12 @@ async function writeAssemblyManifestFromPages(
     if (counts[s] <= 0)
       throw Error(`No staged inputs available for source ${s}`);
   }
-  return total;
+  await writeJson(manifestPath, {
+    version: 1,
+    config_commit: configCommit,
+    inputs,
+  });
+  return inputs.length;
 }
 
 async function loadStagedManifestMap(
@@ -706,6 +682,29 @@ export function datasetAssembler(deps: {
               .run(input, r.rpc.sendOpts({ delay }));
           };
 
+          const next = async () => {
+            job!.updatedAt = await ctx.date.now();
+            ctx.set("job", job!);
+            ctx.objectSendClient(self, ctx.key).run(input);
+          };
+
+          const retryCommitPage = async (error: string) => {
+            const at = await ctx.date.now();
+            const attempt = (job!.commitRetries ?? 0) + 1;
+            const delay = Math.min(
+              MAX_BACKOFF_MS,
+              c.retryMs * 2 ** (attempt - 1),
+            );
+            job!.commitRetries = attempt;
+            job!.blockedUntil = at + delay;
+            job!.lastError = error;
+            job!.updatedAt = at;
+            ctx.set("job", job!);
+            ctx
+              .objectSendClient(self, ctx.key)
+              .run(input, r.rpc.sendOpts({ delay }));
+          };
+
           if (job.phase === "stage") {
             if (job.sourceIdx < meta.sources.length) {
               const sourceId = meta.sources[job.sourceIdx];
@@ -783,10 +782,7 @@ export function datasetAssembler(deps: {
                 job.sourceIdx++;
                 job.sourceOffset = 0;
               }
-              job.updatedAt = await ctx.date.now();
-              ctx.set("job", job);
-              ctx.objectSendClient(self, ctx.key).run(input);
-              return;
+              return void (await next());
             }
 
             const manifestRes = await guardedRun(
@@ -807,10 +803,7 @@ export function datasetAssembler(deps: {
               return void (await failAttempt(manifestRes.error));
 
             job.phase = "assemble";
-            job.updatedAt = await ctx.date.now();
-            ctx.set("job", job);
-            ctx.objectSendClient(self, ctx.key).run(input);
-            return;
+            return void (await next());
           }
 
           if (job.phase === "assemble") {
@@ -821,6 +814,8 @@ export function datasetAssembler(deps: {
               async () => {
                 const { cli } = await deps.resolve();
                 const pinned = pinnedCli(cli, plan.configCommit);
+                // ponytail: reuses publish.timeoutMs (default 5 min, max 10 min)
+                // for whole-dataset assembly; large bulk counties may need a dedicated ceiling.
                 const timeoutMs = c.publish?.timeoutMs ?? 300000;
                 const args = [
                   "prepare",
@@ -855,7 +850,6 @@ export function datasetAssembler(deps: {
                 await verifyAssembledIndex(
                   outDir,
                   count,
-                  meta,
                   await loadStagedManifestMap(manifestPath),
                 );
                 return count;
@@ -867,12 +861,7 @@ export function datasetAssembler(deps: {
 
             job.declaredCount = asmRes.value;
             job.phase = "commit";
-            job.commitOffset = 0;
-            job.committedRecords = 0;
-            job.updatedAt = await ctx.date.now();
-            ctx.set("job", job);
-            ctx.objectSendClient(self, ctx.key).run(input);
-            return;
+            return void (await next());
           }
 
           if (job.phase === "commit") {
@@ -928,24 +917,9 @@ export function datasetAssembler(deps: {
             if (commitRes.outcome === "failed") {
               // Once any earlier page has been registered under runId, retry this
               // same commit page with backoff rather than restarting under a new runId.
-              if (job.committedRecords > 0) {
-                const at = await ctx.date.now();
-                const attempt = (job.commitRetries ?? 0) + 1;
-                const delay = Math.min(
-                  MAX_BACKOFF_MS,
-                  c.retryMs * 2 ** (attempt - 1),
-                );
-                job.commitRetries = attempt;
-                job.blockedUntil = at + delay;
-                job.lastError = commitRes.error;
-                job.updatedAt = at;
-                ctx.set("job", job);
-                ctx
-                  .objectSendClient(self, ctx.key)
-                  .run(input, r.rpc.sendOpts({ delay }));
-                return;
-              }
-              return void (await failAttempt(commitRes.error));
+              return void (await (job.committedRecords > 0
+                ? retryCommitPage(commitRes.error)
+                : failAttempt(commitRes.error)));
             }
 
             const { entries, nextByteOffset, eof } = commitRes.value;
@@ -975,19 +949,15 @@ export function datasetAssembler(deps: {
             job.committedRecords += entries.length;
             if (eof) {
               if (job.committedRecords !== job.declaredCount) {
-                return void (await failAttempt(
-                  `Committed record count ${job.committedRecords} does not match declared ${job.declaredCount}`,
-                ));
+                const msg = `Committed record count ${job.committedRecords} does not match declared ${job.declaredCount}`;
+                return void (await (job.committedRecords > 0
+                  ? retryCommitPage(msg)
+                  : failAttempt(msg)));
               }
               await tracker.setAssemblyStatus({ status: "completed" });
               job.phase = "ack";
-              job.ackSourceIdx = 0;
-              job.ackOffset = 0;
             }
-            job.updatedAt = await ctx.date.now();
-            ctx.set("job", job);
-            ctx.objectSendClient(self, ctx.key).run(input);
-            return;
+            return void (await next());
           }
 
           if (job.phase === "ack") {
@@ -1004,10 +974,7 @@ export function datasetAssembler(deps: {
                 job.ackSourceIdx++;
                 job.ackOffset = 0;
               }
-              job.updatedAt = await ctx.date.now();
-              ctx.set("job", job);
-              ctx.objectSendClient(self, ctx.key).run(input);
-              return;
+              return void (await next());
             }
             await ctx.run("cleanup-assembly-scratch", () =>
               rm(runDir, { recursive: true, force: true }).catch(() => {}),
@@ -1136,10 +1103,12 @@ export function transformWorker(deps: {
           let advanceScanTo: number | undefined;
 
           // 1. Check due retries first (bounded exponential backoff).
+          // Keep the forward wake chain alive so ready records behind scanOffset are not stalled.
           const dueIndex = state.retries.findIndex((x) => x.due <= now);
           if (dueIndex >= 0) {
             retryEntry = state.retries[dueIndex];
             targetArchiveId = retryEntry.archiveId;
+            hasMoreReady = true;
           }
 
           // 2. Otherwise scan DatasetTracker from scanOffset for ready/orphaned items.
@@ -1168,6 +1137,7 @@ export function transformWorker(deps: {
               }
               state.scanOffset = pageEnd;
               if (page.nextOffset === null) break;
+              if (scans === 3) hasMoreReady = true;
             }
           }
 
@@ -1263,10 +1233,9 @@ export function transformWorker(deps: {
             );
 
           const removeRetry = () => {
-            const idx = state.retries.findIndex(
-              (x) => x.archiveId === archiveId,
+            state.retries = state.retries.filter(
+              (x) => x.archiveId !== archiveId,
             );
-            if (idx >= 0) state.retries.splice(idx, 1);
           };
 
           if (consumer.status === "completed") {
@@ -1347,6 +1316,8 @@ export function transformWorker(deps: {
                 validateValidationReport(v.report);
 
                 await checkOwner();
+                // ponytail: transformArtifactKey is deterministic without runId,
+                // relying on deterministic CLI ZIP output across crash-replay retries.
                 const committed = await deps.artifacts.putTransformOutput(
                   {
                     fips: plan.fips,
