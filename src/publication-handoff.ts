@@ -104,7 +104,10 @@ export function publicationSlotKey(params: {
   );
 }
 
-function validateInput(key: string, input: RecordValidatedOutputInput) {
+export function validateHandoffInput(
+  key: string,
+  input: Omit<RecordValidatedOutputInput, "owner" | "generation">,
+) {
   assertCounty(input.county);
   const expectedKey = publicationHandoffKey(
     input.county.fips,
@@ -178,7 +181,7 @@ export const publicationHandoff = r.object({
         ctx: r.ObjectContext,
         input: RecordValidatedOutputInput,
       ): Promise<{ created: boolean; record: ValidatedOutputRecord }> => {
-        const { workId, slotId } = validateInput(ctx.key, input);
+        const { workId, slotId } = validateHandoffInput(ctx.key, input);
         const existing = await ctx.get<ValidatedOutputRecord>("work:" + workId);
         if (existing) {
           const { recordedAt: _recordedAt, ...prior } = existing;

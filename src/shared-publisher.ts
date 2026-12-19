@@ -13,6 +13,7 @@ import * as r from "@restatedev/restate-sdk";
 import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
 import {
   buildGroupCar,
+  formatGroupPr,
   listDir,
   uploadGroupArtifacts,
   type PublishState,
@@ -29,15 +30,7 @@ import {
   type PinnedCountyPlan,
 } from "./county-plan.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
-import {
-  assertArchiveRef,
-  assertFips,
-  clampPage,
-  transformArtifactKey,
-  transformOutputKey,
-  type CanonicalCounty,
-  type StorageArchiveRef,
-} from "./input-state.ts";
+import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
   Blocked,
   groupKey,
@@ -49,7 +42,7 @@ import {
 import {
   publicationHandoff,
   publicationHandoffKey,
-  publicationSlotKey,
+  validateHandoffInput,
   type ValidatedOutputProducer,
   type ValidatedOutputRecord,
 } from "./publication-handoff.ts";
@@ -143,14 +136,7 @@ export type SharedPublishCompletion = {
   again?: boolean;
 };
 
-export type RetainedWorkRef = {
-  slotId: string;
-  workId: string;
-  configCommit: string;
-  archive: StorageArchiveRef;
-  inputArchiveId: string;
-  producer: ValidatedOutputProducer;
-  recordKey: string;
+export type RetainedWorkRef = CatalogWork & {
   states: ("staged" | "pending" | "published")[];
 };
 
@@ -164,11 +150,12 @@ type InFlightIngest = {
   configCommit: string;
   targetOffset: number;
   reason: "schedule" | "manual";
-  forceDryRun?: boolean;
 };
 
 type PublisherState = SharedPublisherStatus & {
   inFlightIngest?: InFlightIngest;
+  forceDryRun?: boolean;
+  fenceBlocked?: boolean;
 };
 
 type CatalogWork = Omit<ValidatedOutputRecord, "owner" | "generation">;
@@ -354,20 +341,12 @@ function effectiveSlotsOf(catalog: Catalog): Record<string, string> {
 function countChanged(
   effective: Record<string, string>,
   published: Record<string, string>,
-  works: Record<string, CatalogWork>,
   legacyRecords: Record<string, CatalogLegacyRecord>,
   publishedLegacyNames: string[],
 ): number {
   let changed = 0;
-  for (const [slotId, workId] of Object.entries(effective)) {
-    const prevId = published[slotId];
-    if (
-      !prevId ||
-      prevId !== workId ||
-      works[prevId]?.archive.sha256 !== works[workId]?.archive.sha256
-    )
-      changed++;
-  }
+  for (const [slotId, workId] of Object.entries(effective))
+    if (published[slotId] !== workId) changed++;
   const pubLegacy = new Set(publishedLegacyNames);
   for (const name of Object.keys(legacyRecords))
     if (!pubLegacy.has(name)) changed++;
@@ -419,41 +398,29 @@ function ownerPayload(c: SharedInputCountyConfig) {
 }
 
 function verifySlotBinding(
+  key: string,
   entry: CatalogWork,
   expectedFips: string,
   expectedState: string,
   expectedCounty: string,
-  expectedGroupKey: string,
 ) {
   if (
     entry.county.fips !== expectedFips ||
     entry.county.state !== expectedState ||
-    entry.county.county !== expectedCounty ||
-    groupKey(entry.publicationGroup) !== expectedGroupKey
+    entry.county.county !== expectedCounty
   )
     throw new Blocked(
-      `Canonical binding mismatch for slot ${entry.slotId}: expected ${expectedState}/${expectedCounty} (${expectedFips}) ${expectedGroupKey}`,
+      `Canonical binding mismatch for slot ${entry.slotId}: expected ${expectedState}/${expectedCounty} (${expectedFips})`,
     );
-  const artifactParams = {
-    fips: entry.county.fips,
-    configCommit: entry.configCommit,
-    datasetId: entry.producer.datasetId,
-    transformId: entry.producer.transformId,
-    publicationGroup: entry.publicationGroup,
-    inputArchiveId: entry.lineage.inputArchiveId,
-  };
-  if (entry.workId !== transformOutputKey(artifactParams))
-    throw new Blocked(`Work ID mismatch for slot ${entry.slotId}`);
-  const expectedSlotId = publicationSlotKey({
-    fips: entry.county.fips,
-    publicationGroup: entry.publicationGroup,
-    datasetId: entry.producer.datasetId,
-    transformId: entry.producer.transformId,
-    recordKey: entry.lineage.recordKey,
-  });
-  if (entry.slotId !== expectedSlotId)
-    throw new Blocked(`Slot ID mismatch for work ${entry.workId}`);
-  assertArchiveRef(entry.archive, transformArtifactKey(artifactParams));
+  try {
+    const { workId, slotId } = validateHandoffInput(key, entry);
+    if (entry.workId !== workId)
+      throw Error(`Work ID mismatch for slot ${entry.slotId}`);
+    if (entry.slotId !== slotId)
+      throw Error(`Slot ID mismatch for work ${entry.workId}`);
+  } catch (e) {
+    throw new Blocked(e instanceof Error ? e.message : String(e));
+  }
 }
 
 function isPlannedProducer(
@@ -470,6 +437,8 @@ function isPlannedProducer(
 
 function publicStatus({
   inFlightIngest: _ignored,
+  forceDryRun: _dryRun,
+  fenceBlocked: _fenceBlocked,
   ...rest
 }: PublisherState): SharedPublisherStatus {
   return rest;
@@ -603,11 +572,7 @@ export function sharedPublisher(deps: {
     fips: string,
     gKey: string,
     stepLabel: string,
-    expectations?: {
-      expectedOwner?: string;
-      expectedGeneration?: number;
-      expectedConfigCommit?: string;
-    },
+    expectations?: SharedPublishNudgeInput,
   ): Promise<
     | { ok: true; assignment: FencedAssignment }
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
@@ -733,6 +698,7 @@ export function sharedPublisher(deps: {
     delete s.failingSince;
     delete s.retryAttempt;
     delete s.nextRetryAt;
+    delete s.forceDryRun;
     s.updatedAt = at;
     ctx.set("status", s);
     return { status: publicStatus(s), again: false };
@@ -749,20 +715,25 @@ export function sharedPublisher(deps: {
     const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
       ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
 
-    const fenced = await fence(ctx, fips, gKey, "start", {
-      expectedOwner: input.expectedOwner,
-      expectedGeneration: input.expectedGeneration,
-      expectedConfigCommit: input.expectedConfigCommit,
-    });
+    const fenced = await fence(ctx, fips, gKey, "start", input);
     if (!fenced.ok) {
       if (fenced.kind === "blocked") {
         s.stage = "blocked";
+        s.fenceBlocked = true;
         s.error = fenced.reason.slice(0, 500);
         s.failingSince ??= now;
         s.updatedAt = now;
         ctx.set("status", s);
       }
       return { status: publicStatus(s), again: false };
+    }
+    if (s.fenceBlocked) {
+      delete s.fenceBlocked;
+      if (s.stage === "blocked") {
+        s.stage = "idle";
+        delete s.error;
+        delete s.failingSince;
+      }
     }
     const assignment = fenced.assignment;
     const { plan, county, publicationGroup, publish } = assignment;
@@ -776,7 +747,6 @@ export function sharedPublisher(deps: {
     // Step 0: One-time safe legacy adoption from publish-runs/<config name>/<groupKey>.
     if (!s.legacyAdoption?.checked) {
       const adoption = await step("adopt-legacy", async () => {
-        const cfg = await deps.load();
         const publishRunsRoot = join(deps.root, "publish-runs");
         const candidates: {
           dirName: string;
@@ -814,24 +784,6 @@ export function sharedPublisher(deps: {
               p.state === county.state &&
               p.county === county.county,
           );
-
-          const configuredOther =
-            dirName !== assignment.entryName
-              ? cfg.counties[dirName]
-              : undefined;
-          if (configuredOther) {
-            const otherFips = isSharedInputCounty(configuredOther)
-              ? (() => {
-                  try {
-                    return canonicalCounty(dirName, configuredOther).fips;
-                  } catch {
-                    return undefined;
-                  }
-                })()
-              : resolveCounty(dirName, configuredOther).fips;
-            if (otherFips && otherFips !== county.fips) continue;
-          }
-
           const matchesByName =
             dirName === assignment.entryName ||
             resolveCounty(dirName, { state: county.state }).fips ===
@@ -1018,18 +970,17 @@ export function sharedPublisher(deps: {
             : null;
 
     if (!reason) {
-      if (s.stage === "blocked") {
-        s.stage = "idle";
-        delete s.error;
-        delete s.failingSince;
-      }
       ctx.set("status", s);
       return { status: publicStatus(s), again: false };
     }
 
-    const forceDryRun = Boolean(
-      manual?.forceDryRun || s.inFlightIngest?.forceDryRun,
-    );
+    const forceDryRun = manual
+      ? Boolean(manual.forceDryRun)
+      : s.inFlightIngest || isRetryDue
+        ? Boolean(s.forceDryRun)
+        : false;
+    if (forceDryRun) s.forceDryRun = true;
+    else delete s.forceDryRun;
     const effectiveDryRun = forceDryRun || publish.dryRun;
 
     // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
@@ -1059,9 +1010,7 @@ export function sharedPublisher(deps: {
               cid: mergedPending.cid,
               snapshotHash: mergedPending.snapshotHash,
               configCommit: mergedPending.configCommit,
-              slotCount:
-                Object.keys(mergedPending.slots).length +
-                catalog.publishedLegacyNames.length,
+              slotCount: mergedPending.slotCount,
               publishedAt: now,
             };
             delete catalog.pending;
@@ -1153,7 +1102,6 @@ export function sharedPublisher(deps: {
           configCommit: plan.configCommit,
           targetOffset,
           reason,
-          ...(forceDryRun ? { forceDryRun: true } : {}),
         };
       }
       if (!page.items.length) {
@@ -1164,6 +1112,10 @@ export function sharedPublisher(deps: {
       const ingested = await step("ingest-page:" + pageOffset, () =>
         withCatalog(work, fips, gKey, async (catalog, save) => {
           const already = catalog.pinCursor;
+          if (pageOffset > already)
+            throw new Blocked(
+              `Catalog cursor ${already} is behind Restate cursor ${pageOffset}; work directory may be missing or stale`,
+            );
           for (let i = 0; i < page.items.length; i++) {
             const idx = pageOffset + i;
             if (idx < already) continue;
@@ -1173,7 +1125,7 @@ export function sharedPublisher(deps: {
                 `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
               );
             const { owner: _o, generation: _g, ...slot } = rec;
-            verifySlotBinding(slot, fips, county.state, county.county, gKey);
+            verifySlotBinding(ctx.key, slot, fips, county.state, county.county);
             if (isPlannedProducer(plan, publicationGroup, rec.producer)) {
               catalog.works[slot.workId] = slot;
               catalog.stagedSlots[slot.slotId] = slot.workId;
@@ -1234,7 +1186,6 @@ export function sharedPublisher(deps: {
         const changedCount = countChanged(
           effective,
           catalog.publishedSlots,
-          catalog.works,
           catalog.legacyRecords,
           catalog.publishedLegacyNames,
         );
@@ -1269,13 +1220,10 @@ export function sharedPublisher(deps: {
         const atlasPath = `counties/${county.state}/${county.county}.json`;
         const page = await atlas.page(publish.atlasRepo, atlasPath);
         const publishedCid = page?.groups?.[gKey]?.cid;
-        const knownCids = new Set<string>([
-          ...catalog.cids,
-          ...(catalog.last?.cid ? [catalog.last.cid] : []),
-          ...(catalog.pending?.cid ? [catalog.pending.cid] : []),
-        ]);
         const foreign =
-          publishedCid && !knownCids.has(publishedCid) ? publishedCid : null;
+          publishedCid && !catalog.cids.includes(publishedCid)
+            ? publishedCid
+            : null;
         if (foreign && !publish.allowReplace && !effectiveDryRun)
           throw new Blocked(
             `${county.state}/${county.county} already publishes a ${gKey} group (${publishedCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
@@ -1290,9 +1238,7 @@ export function sharedPublisher(deps: {
 
         for (const [slotId, workId] of slotEntries) {
           const entry = catalog.works[workId];
-          if (!entry)
-            throw new Blocked(`Missing catalog work ${workId} for ${slotId}`);
-          verifySlotBinding(entry, fips, county.state, county.county, gKey);
+          verifySlotBinding(ctx.key, entry, fips, county.state, county.county);
           await deps.artifacts.materialize(
             entry.archive,
             join(groupDir, `${slotId}.zip`),
@@ -1326,31 +1272,25 @@ export function sharedPublisher(deps: {
           .sort()
           .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
           .join(", ");
-        const title = `${county.state}/${county.county}: ${gKey} group, ${totalRecords} records`;
-        const body = [
-          `${publicationGroup} group for ${county.county}, ${county.state} (FIPS ${county.fips}), published by the mining node from shared-input outputs.`,
-          "",
-          "| | |",
-          "| --- | --- |",
-          `| groups.${gKey} cid | \`${entry.cid}\` |`,
-          `| tables | \`${entry.tables}\` |`,
-          `| schema | \`${entry.schema}\` |`,
-          `| records | ${totalRecords} (${changedCount} added or updated) |`,
-          `| previous cid | ${catalog.last ? "`" + catalog.last.cid + "`" : "none"} |`,
-          ...(foreign
-            ? [
-                `| replaces | \`${foreign}\`, a ${gKey} group this node did not publish |`,
-              ]
-            : []),
-          `| config commit | \`${plan.configCommit}\` |`,
-          `| producers | \`${producers}\` |`,
-          `| elephant-cli | ${version} |`,
-          "",
-          "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
-          ...(effectiveDryRun
-            ? ["", "**Dry run**: nothing was uploaded; do not merge."]
-            : []),
-        ].join("\n");
+        const { title, body } = formatGroupPr({
+          state: county.state,
+          county: county.county,
+          fips: county.fips,
+          dataGroup: publicationGroup,
+          groupKey: gKey,
+          sourceLabel: "shared-input outputs",
+          entry,
+          totalRecords,
+          deltaNote: `${changedCount} added or updated`,
+          previousCid: catalog.last?.cid,
+          foreignCid: foreign,
+          metaRows: [
+            ["config commit", plan.configCommit],
+            ["producers", producers],
+          ],
+          cliVersion: version,
+          dryRun: effectiveDryRun,
+        });
         await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
 
         if (effectiveDryRun)
@@ -1589,42 +1529,23 @@ export function sharedPublisher(deps: {
               join(work, "catalog.json"),
               emptyCatalog(fips, gKey),
             );
-            const statesByWork = new Map<
-              string,
-              ("staged" | "pending" | "published")[]
-            >();
-            const mark = (
-              slots: Record<string, string> | undefined,
-              state: "staged" | "pending" | "published",
-            ) => {
-              for (const workId of Object.values(slots ?? {})) {
-                const list = statesByWork.get(workId) ?? [];
-                if (!list.includes(state)) list.push(state);
-                statesByWork.set(workId, list);
-              }
-            };
-            mark(catalog.publishedSlots, "published");
-            mark(catalog.pending?.slots, "pending");
-            mark(catalog.stagedSlots, "staged");
-            const all = [...statesByWork.entries()]
-              .sort(byKey)
-              .flatMap(([workId, states]) => {
-                const w = catalog.works[workId];
-                return w
-                  ? [
-                      {
-                        slotId: w.slotId,
-                        workId: w.workId,
-                        configCommit: w.configCommit,
-                        archive: w.archive,
-                        inputArchiveId: w.lineage.inputArchiveId,
-                        producer: w.producer,
-                        recordKey: w.lineage.recordKey,
-                        states,
-                      },
-                    ]
-                  : [];
-              });
+            const published = new Set(Object.values(catalog.publishedSlots));
+            const pending = new Set(
+              Object.values(catalog.pending?.slots ?? {}),
+            );
+            const staged = new Set(Object.values(catalog.stagedSlots));
+            const all = Object.values(catalog.works)
+              .sort((a, b) =>
+                a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0,
+              )
+              .map((w) => ({
+                ...w,
+                states: [
+                  ...(published.has(w.workId) ? (["published"] as const) : []),
+                  ...(pending.has(w.workId) ? (["pending"] as const) : []),
+                  ...(staged.has(w.workId) ? (["staged"] as const) : []),
+                ],
+              }));
             const end = Math.min(all.length, start + count);
             return {
               items: all.slice(start, end),

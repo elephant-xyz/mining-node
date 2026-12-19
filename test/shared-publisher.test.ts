@@ -31,7 +31,6 @@ import {
   type CountyPage,
 } from "../src/mortgage-publish.ts";
 import { publicationHandoffKey } from "../src/publication-handoff.ts";
-import { services } from "../src/services.ts";
 import {
   sharedPublisherKey,
   type SharedPublisherStatus,
@@ -50,7 +49,6 @@ import {
   startRestate,
   validateOk,
   writeOwner,
-  type ServiceDef,
 } from "./shared-input-harness.ts";
 
 const PINAL: CanonicalCounty = {
@@ -174,11 +172,7 @@ function fakeAtlas() {
   };
 }
 
-function pinalPlanReport(
-  configCommit = COMMIT_A,
-  groups = ["County"],
-  countyInput = "pinal",
-) {
+function pinalPlanReport(configCommit = COMMIT_A, groups = ["County"]) {
   const transforms: Record<string, { dataset: string }> = {};
   const publications: Record<string, string[]> = {};
   const map: Record<string, string> = {
@@ -193,7 +187,7 @@ function pinalPlanReport(
   return {
     command: "prepare",
     operation: "plan",
-    input: { state: "AZ", county: countyInput, data_groups: groups },
+    input: { state: "AZ", county: "pinal", data_groups: groups },
     version: 1,
     config_commit: configCommit,
     sources: {
@@ -205,14 +199,75 @@ function pinalPlanReport(
   };
 }
 
+function sacPlanReport(configCommit = COMMIT_A) {
+  return {
+    command: "prepare",
+    operation: "plan",
+    input: {
+      state: "CA",
+      county: "sacramento",
+      data_groups: ["Property Improvement"],
+    },
+    version: 1,
+    config_commit: configCommit,
+    sources: {
+      services1: { mode: "direct", host: "services1.arcgis.com" },
+      services5: { mode: "direct", host: "services5.arcgis.com" },
+    },
+    datasets: {
+      permits_s1: { sources: ["services1"] },
+      permits_s5: { sources: ["services5"] },
+    },
+    transforms: {
+      permits_services1: { dataset: "permits_s1" },
+      permits_services5: { dataset: "permits_s5" },
+    },
+    publications: {
+      "Property Improvement": ["permits_services1", "permits_services5"],
+    },
+  };
+}
+
+function pinalCountyCfg(
+  list: string,
+  publish: Record<string, unknown> = HOURLY_LIVE,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County"],
+    sources: { assessor: { list, pacing } },
+    publish,
+    ...extra,
+  };
+}
+
+function sacCountyCfg(
+  list1: string,
+  list5: string,
+  publish: Record<string, unknown> = HOURLY_LIVE,
+) {
+  return {
+    state: "CA",
+    hosts: ["services1.arcgis.com", "services5.arcgis.com"],
+    dataGroups: ["Property Improvement"],
+    sources: {
+      services1: { list: list1, pacing },
+      services5: { list: list5, pacing },
+    },
+    publish,
+  };
+}
+
 async function seedValidatedOutput(params: {
   root: string;
   h: ReturnType<typeof createRuntimeHarness>;
-  county: CanonicalCounty;
-  publicationGroup: string;
-  configCommit: string;
-  datasetId: string;
-  transformId: string;
+  county?: CanonicalCounty;
+  publicationGroup?: string;
+  configCommit?: string;
+  datasetId?: string;
+  transformId?: string;
   sourceId?: string;
   runId: string;
   recordKey: string;
@@ -222,17 +277,24 @@ async function seedValidatedOutput(params: {
   generation?: number;
   seedSourceArchive?: boolean;
 }) {
+  const county = params.county ?? PINAL;
+  const publicationGroup = params.publicationGroup ?? "County";
+  const configCommit = params.configCommit ?? COMMIT_A;
+  const datasetId = params.datasetId ?? "parcels";
+  const transformId = params.transformId ?? "property";
+  const sourceId = params.sourceId ?? "assessor";
+  const recordIndex = params.recordIndex ?? 1;
+
   const artifacts = createArtifactStore({
     provider: "filesystem",
     root: params.root,
   });
   const tmpDir = join(params.root, ".tmp-seed");
   await mkdir(tmpDir, { recursive: true });
-  const recordIndex = params.recordIndex ?? 1;
   const inputArchiveId = sourceArchiveKey({
-    fips: params.county.fips,
-    sourceId: params.sourceId ?? "assessor",
-    configCommit: params.configCommit,
+    fips: county.fips,
+    sourceId,
+    configCommit,
     runId: params.runId,
     recordIndex,
   });
@@ -242,9 +304,9 @@ async function seedValidatedOutput(params: {
     await writeFile(srcLocal, `raw-source:${params.recordKey}`);
     const src = await artifacts.putSourceArchive(
       {
-        fips: params.county.fips,
-        sourceId: params.sourceId ?? "assessor",
-        configCommit: params.configCommit,
+        fips: county.fips,
+        sourceId,
+        configCommit,
         runId: params.runId,
         recordIndex,
       },
@@ -253,9 +315,9 @@ async function seedValidatedOutput(params: {
     sourceArchivePath = join(
       params.root,
       sourceArtifactKey({
-        fips: params.county.fips,
-        sourceId: params.sourceId ?? "assessor",
-        configCommit: params.configCommit,
+        fips: county.fips,
+        sourceId,
+        configCommit,
         runId: params.runId,
         recordIndex,
       }),
@@ -264,52 +326,51 @@ async function seedValidatedOutput(params: {
   }
   const outLocal = join(
     tmpDir,
-    `out-${params.transformId}-${params.recordKey}-${sha256(params.payload).slice(0, 8)}.zip`,
+    `out-${transformId}-${params.recordKey}-${sha256(params.payload).slice(0, 8)}.zip`,
   );
   await writeFile(outLocal, params.payload);
   const committed = await artifacts.putTransformOutput(
     {
-      fips: params.county.fips,
-      configCommit: params.configCommit,
-      datasetId: params.datasetId,
-      transformId: params.transformId,
-      publicationGroup: params.publicationGroup,
+      fips: county.fips,
+      configCommit,
+      datasetId,
+      transformId,
+      publicationGroup,
       inputArchiveId,
     },
     outLocal,
   );
-  const handoffKey = publicationHandoffKey(
-    params.county.fips,
-    params.publicationGroup,
-  );
   const res = await params.h.invoke<{
     created: boolean;
     record: { workId: string; slotId: string };
-  }>("PublicationHandoff", handoffKey, "recordOutput", {
-    county: params.county,
-    publicationGroup: params.publicationGroup,
-    configCommit: params.configCommit,
-    owner: params.owner ?? "studio",
-    generation: params.generation ?? 1,
-    archive: committed.archive,
-    producer: {
-      datasetId: params.datasetId,
-      transformId: params.transformId,
-      scriptPath: `states/${params.county.state}/${params.county.scriptCounty}/transforms/${params.transformId}/handler.js`,
-      scriptSha256: sha256(`script:${params.transformId}`),
+  }>(
+    "PublicationHandoff",
+    publicationHandoffKey(county.fips, publicationGroup),
+    "recordOutput",
+    {
+      county,
+      publicationGroup,
+      configCommit,
+      owner: params.owner ?? "studio",
+      generation: params.generation ?? 1,
+      archive: committed.archive,
+      producer: {
+        datasetId,
+        transformId,
+        scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
+        scriptSha256: sha256(`script:${transformId}`),
+      },
+      lineage: {
+        inputArchiveId,
+        inputKind: "source",
+        sourceId,
+        runId: params.runId,
+        recordKey: params.recordKey,
+        recordIndex,
+      },
+      cliVersion: "2.11.0-test",
     },
-    lineage: {
-      inputArchiveId,
-      inputKind: "source",
-      sourceId: params.sourceId ?? "assessor",
-      runId: params.runId,
-      recordKey: params.recordKey,
-      ...(params.recordIndex !== undefined
-        ? { recordIndex: params.recordIndex }
-        : {}),
-    },
-    cliVersion: "2.11.0-test",
-  });
+  );
   return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
 
@@ -336,19 +397,14 @@ async function tick(
   return h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "status");
 }
 
-function pinalCountyCfg(
-  list: string,
-  publish: Record<string, unknown> = HOURLY_LIVE,
-  extra: Record<string, unknown> = {},
-) {
-  return {
-    state: "AZ",
-    hosts: ["assessor.pinal.example.org"],
-    dataGroups: ["County"],
-    sources: { assessor: { list, pacing } },
-    publish,
-    ...extra,
-  };
+function nodeCfg(root: string, counties: Record<string, unknown>): Config {
+  return readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties,
+    }),
+  );
 }
 
 test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR lifecycle, supports custom entry slugs, avoids idle GitHub polling, and never deletes source archives", async (t) => {
@@ -358,69 +414,60 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   await writeFile(listPath, "parcel_id\n100-01\n");
 
   const { cli, uploads } = fakePublishCli(
-    pinalPlanReport(COMMIT_A, ["Sales History"], "pinal"),
+    pinalPlanReport(COMMIT_A, ["Sales History"]),
   );
   const atlasObj = fakeAtlas();
-  const makeCfg = (dryRun: boolean): Config =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        counties: {
-          "pinal-custom-slug": {
-            enabled: true,
-            owner: "studio",
-            state: "AZ",
-            fips: "04021",
-            hosts: ["assessor.pinal.example.org"],
-            dataGroups: ["Sales History"],
-            sources: { assessor: { list: listPath, pacing } },
-            publish: { ...HOURLY_LIVE, dryRun },
-          },
-        },
-      }),
+  const makeCounty = (dryRun: boolean) =>
+    pinalCountyCfg(
+      listPath,
+      { ...HOURLY_LIVE, dryRun },
+      { fips: "04021", dataGroups: ["Sales History"] },
     );
 
-  let cfg = makeCfg(true);
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal-custom-slug.json"));
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-    root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas: atlasObj.atlas,
+  let cfg = nodeCfg(root, {
+    "pinal-custom-slug": {
+      enabled: true,
+      owner: "studio",
+      ...makeCounty(true),
+    },
   });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal-custom-slug",
+    makeCounty(true),
+    cli,
+    undefined,
+    atlasObj.atlas,
+    async () => cfg,
   );
+  t.after(() => runtime.close());
 
   const pubKey = sharedPublisherKey("04021", "Sales History");
   assert.equal(pubKey, "04021~sales_history");
   const seeded = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
     publicationGroup: "Sales History",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
     transformId: "sales",
     runId: "run-1",
     recordKey: "100-01",
-    recordIndex: 1,
     payload: "zip-sales-100-01",
     seedSourceArchive: true,
   });
 
-  // Arm at 10:00 -> not due yet; dry-run at 11:00 builds without upload/PR.
   await tick(h, pubKey);
   assert.equal(uploads.length, 0);
   assert.equal((await tick(h, pubKey, 3600000)).stage, "dry-run");
   assert.equal(uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
 
-  // Switch dryRun=false -> 12:00 opens PR #1.
-  cfg = makeCfg(false);
+  cfg = nodeCfg(root, {
+    "pinal-custom-slug": {
+      enabled: true,
+      owner: "studio",
+      ...makeCounty(false),
+    },
+  });
   const pending = await tick(h, pubKey, 3600000);
   assert.equal(pending.stage, "published");
   assert.equal(
@@ -444,7 +491,7 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   await tick(h, pubKey, 60000);
   assert.equal(atlasObj.statusCalls, statusCallsBeforeIdle);
 
-  // Due run while PR #1 is open -> polls once, returns unchanged, no duplicate PR.
+  // Due run polls once, returns unchanged, no duplicate PR.
   assert.equal((await tick(h, pubKey, 3480000)).stage, "unchanged");
   assert.equal(atlasObj.statusCalls, statusCallsBeforeIdle + 1);
   assert.equal(atlasObj.proposals.length, 1);
@@ -505,7 +552,6 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
     }),
   );
 
-  // Unrelated county legacy dir must never be imported.
   const unrelatedDir = join(root, "publish-runs", "duval", "county");
   await mkdir(join(unrelatedDir, "validated"), { recursive: true });
   await writeFile(join(unrelatedDir, "validated", "duval-0001.zip"), "duval");
@@ -514,7 +560,7 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
     JSON.stringify({ cids: ["baguduvalcid"], published: ["duval-0001.zip"] }),
   );
 
-  const { cli } = fakePublishCli(pinalPlanReport(COMMIT_A, ["County"]));
+  const { cli } = fakePublishCli(pinalPlanReport());
   const atlasObj = fakeAtlas();
   atlasObj.pages.set("counties/AZ/pinal.json", {
     county: "pinal",
@@ -530,7 +576,7 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   });
   atlasObj.setPrStatus("https://github.com/elephant-xyz/atlas/pull/99", "open");
 
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(listPath),
@@ -538,6 +584,7 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
     undefined,
     atlasObj.atlas,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
 
   const afterAdopt = await tick(h, pubKey);
@@ -547,7 +594,6 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   );
   assert.equal(afterAdopt.counts.legacyRecords, 2);
 
-  // Merge legacy PR #99 -> due tick promotes legacy records without touching originals.
   atlasObj.setPrStatus(
     "https://github.com/elephant-xyz/atlas/pull/99",
     "merged",
@@ -576,18 +622,11 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
     "legacy-2",
   );
 
-  // Add 1 shared output -> next publish includes all 3 records without foreign-CID block.
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-shared-1",
     recordKey: "100-01",
-    recordIndex: 1,
     payload: "shared-3",
   });
   await tick(h, pubKey, 3600000);
@@ -604,7 +643,6 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   assert.ok(carText.includes(sha256("shared-3")));
   assert.ok(!carText.includes(sha256("duval")));
 
-  // No fabricated business IDs for legacy files in listRetainedWorks.
   const retained = await h.invoke<{ total: number }>(
     "SharedPublisher",
     pubKey,
@@ -675,9 +713,9 @@ test("blocks unsafe or ambiguous legacy adoption with actionable error", async (
     const listPath = join(root, "ids.csv");
     await writeFile(listPath, "parcel_id\n100-01\n");
     await tc.setup(root);
-    const { cli } = fakePublishCli(pinalPlanReport(COMMIT_A, ["County"]));
+    const { cli } = fakePublishCli(pinalPlanReport());
     const { atlas, proposals } = fakeAtlas();
-    const { h } = await setupSharedNode(
+    const { h, runtime } = await setupSharedNode(
       root,
       tc.entryName,
       pinalCountyCfg(listPath, HOURLY_LIVE, { fips: "04021" }),
@@ -685,6 +723,7 @@ test("blocks unsafe or ambiguous legacy adoption with actionable error", async (
       undefined,
       atlas,
     );
+    t.after(() => runtime.close());
     const st = await tick(h, sharedPublisherKey("04021", "County"));
     assert.equal(st.stage, "blocked", tc.name);
     assert.match(st.error ?? "", tc.match, tc.name);
@@ -723,7 +762,7 @@ test("publishes three groups independently when one group fails and preserves un
     },
   });
 
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(listPath, HOURLY_LIVE, {
@@ -733,6 +772,7 @@ test("publishes three groups independently when one group fails and preserves un
     undefined,
     atlasObj.atlas,
   );
+  t.after(() => runtime.close());
   for (const [group, tid] of [
     ["County", "property"],
     ["Tax", "taxes"],
@@ -741,19 +781,14 @@ test("publishes three groups independently when one group fails and preserves un
     await seedValidatedOutput({
       root,
       h,
-      county: PINAL,
       publicationGroup: group,
-      configCommit: COMMIT_A,
-      datasetId: "parcels",
       transformId: tid,
       runId: "run-1",
       recordKey: "01234560A",
-      recordIndex: 1,
       payload: `payload-${tid}`,
     });
   }
 
-  // Arm all 3 publishers, advance past cron, run each independently.
   await h.invoke("HarvestFleet", "studio", "reconcile");
   for (const n of h.sent.filter((s) => s.to === "SharedPublisher"))
     await h.invoke("SharedPublisher", n.key, "nudge", n.input);
@@ -827,50 +862,17 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
   await writeFile(list1, "OBJECTID\n1001\n");
   await writeFile(list5, "OBJECTID\n1001\n");
 
-  const { cli } = fakePublishCli({
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: "CA",
-      county: "sacramento",
-      data_groups: ["Property Improvement"],
-    },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: {
-      services1: { mode: "direct", host: "services1.arcgis.com" },
-      services5: { mode: "direct", host: "services5.arcgis.com" },
-    },
-    datasets: {
-      permits_s1: { sources: ["services1"] },
-      permits_s5: { sources: ["services5"] },
-    },
-    transforms: {
-      permits_services1: { dataset: "permits_s1" },
-      permits_services5: { dataset: "permits_s5" },
-    },
-    publications: {
-      "Property Improvement": ["permits_services1", "permits_services5"],
-    },
-  });
+  const { cli } = fakePublishCli(sacPlanReport());
   const { atlas, proposals } = fakeAtlas();
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "sacramento",
-    {
-      state: "CA",
-      hosts: ["services1.arcgis.com", "services5.arcgis.com"],
-      dataGroups: ["Property Improvement"],
-      sources: {
-        services1: { list: list1, pacing },
-        services5: { list: list5, pacing },
-      },
-      publish: HOURLY_LIVE,
-    },
+    sacCountyCfg(list1, list5),
     cli,
     undefined,
     atlas,
   );
+  t.after(() => runtime.close());
 
   const sac: CanonicalCounty = {
     state: "CA",
@@ -883,13 +885,11 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
     h,
     county: sac,
     publicationGroup: "Property Improvement",
-    configCommit: COMMIT_A,
     datasetId: "permits_s1",
     transformId: "permits_services1",
     sourceId: "services1",
     runId: "run-1",
     recordKey: "1001",
-    recordIndex: 1,
     payload: "permit-BP-Alpha",
   });
   await seedValidatedOutput({
@@ -897,13 +897,11 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
     h,
     county: sac,
     publicationGroup: "Property Improvement",
-    configCommit: COMMIT_A,
     datasetId: "permits_s5",
     transformId: "permits_services5",
     sourceId: "services5",
     runId: "run-1",
     recordKey: "1001",
-    recordIndex: 1,
     payload: "permit-BP-Beta",
   });
   await seedValidatedOutput({
@@ -911,7 +909,6 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
     h,
     county: sac,
     publicationGroup: "Property Improvement",
-    configCommit: COMMIT_A,
     datasetId: "permits_s1",
     transformId: "unplanned_extra",
     sourceId: "services1",
@@ -949,19 +946,25 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
   assert.ok(!carText.includes(sha256("permit-UNPLANNED")));
 });
 
-test("ingests in bounded pages with frozen high-water mark, preserves dryRun across continuation turns, picks up later arrivals, and does not scan on idle nudges", async (t) => {
+test("ingests in bounded pages with frozen high-water mark, preserves dryRun across continuation and failed-retry turns, picks up later arrivals, and does not scan on idle nudges", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-pub-pages-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "ids.csv");
   await writeFile(listPath, "parcel_id\n1\n");
 
-  const { cli, uploads } = fakePublishCli(
-    pinalPlanReport(COMMIT_A, ["County"]),
-  );
+  const baseCli = fakePublishCli(pinalPlanReport());
+  let failHashOnce = true;
+  const cli: Cli = async (args, timeout, env) => {
+    if (args[0] === "hash" && failHashOnce) {
+      failHashOnce = false;
+      return { ok: false, report: { error: "transient hash blip" } };
+    }
+    return baseCli.cli(args, timeout, env);
+  };
   const atlasObj = fakeAtlas();
   let listOutputCalls = 0;
   let listSlotCalls = 0;
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(listPath),
@@ -976,17 +979,13 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     },
     atlasObj.atlas,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
 
   for (let i = 1; i <= 205; i++) {
     await seedValidatedOutput({
       root,
       h,
-      county: PINAL,
-      publicationGroup: "County",
-      configCommit: COMMIT_A,
-      datasetId: "parcels",
-      transformId: "property",
       runId: "run-1",
       recordKey: `parcel-${String(i).padStart(4, "0")}`,
       recordIndex: i,
@@ -999,7 +998,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   await tick(h, pubKey, 300000);
   assert.equal(listOutputCalls, 0);
 
-  // B2 regression: manual run({ dryRun: true }) with > 200 items must stay dry-run across continuation turns!
+  // Manual run({ dryRun: true }) with > 200 items must stay dry-run across continuation AND delayed retry after build failure!
   h.sent.length = 0;
   const dryTurn1 = await h.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1010,20 +1009,18 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   assert.equal(dryTurn1.stage, "ingesting");
   assert.equal(dryTurn1.pinCursor, 200);
   assert.equal(listOutputCalls, 4);
-  const dryDone1 = h.sent.find((s) => s.method === "sharedPublishDone");
-  assert.ok(dryDone1);
-  await h.invoke("HarvestFleet", "studio", "sharedPublishDone", dryDone1.input);
+  await h.invoke(
+    "HarvestFleet",
+    "studio",
+    "sharedPublishDone",
+    h.sent.find((s) => s.method === "sharedPublishDone")!.input,
+  );
 
-  // New arrivals #206 and #207 arrive MID-SNAPSHOT before Turn 2 finishes!
+  // Arrivals #206 and #207 land mid-snapshot before Turn 2 finishes.
   for (let i = 206; i <= 207; i++) {
     await seedValidatedOutput({
       root,
       h,
-      county: PINAL,
-      publicationGroup: "County",
-      configCommit: COMMIT_A,
-      datasetId: "parcels",
-      transformId: "property",
       runId: "run-2",
       recordKey: `parcel-${String(i).padStart(4, "0")}`,
       recordIndex: i,
@@ -1031,22 +1028,38 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     });
   }
 
-  // Fleet continuation finishes frozen high-water mark 205 strictly as dry-run (0 uploads, 0 proposals)!
-  const dryTurn2 = await tick(h, pubKey);
-  assert.equal(dryTurn2.stage, "dry-run");
-  assert.equal(dryTurn2.pinCursor, 205);
-  assert.equal(dryTurn2.lastBuild?.slots, 205);
-  assert.equal(uploads.length, 0);
+  // Turn 2 finishes frozen high-water mark 205, hits transient hash error, schedules delayed retry.
+  const dryFailed = await tick(h, pubKey);
+  assert.equal(dryFailed.stage, "failed");
+  assert.equal(dryFailed.pinCursor, 205);
+  assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
-  assert.equal(listOutputCalls, 5);
+  const delayedRetry = h.sent.find(
+    (s) => s.to === "SharedPublisher" && s.delayMs !== undefined,
+  );
+  assert.ok(delayedRetry);
+
+  // Firing the delayed retry MUST still be dry-run (0 uploads, 0 proposals)!
+  h.advanceClock(delayedRetry.delayMs!);
+  await h.invoke("SharedPublisher", pubKey, "nudge", delayedRetry.input);
+  const dryRecovered = await h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    pubKey,
+    "status",
+  );
+  assert.equal(dryRecovered.stage, "dry-run");
+  assert.equal(dryRecovered.pinCursor, 207);
+  assert.equal(baseCli.uploads.length, 0);
+  assert.equal(atlasObj.proposals.length, 0);
   assert.equal(listSlotCalls, 0);
 
-  // Next scheduled live pass picks up 206 & 207 starting from offset 205 (1 page call, no rescan)!
+  // Next scheduled live pass publishes live (only 1 empty tail check from cursor 207).
+  const callsBeforeLive = listOutputCalls;
   const live = await tick(h, pubKey, 3300000);
   assert.equal(live.stage, "published");
   assert.equal(atlasObj.proposals.length, 1);
   assert.match(atlasObj.proposals[0].title, /207 records/);
-  assert.equal(listOutputCalls, 6);
+  assert.equal(listOutputCalls, callsBeforeLive + 1);
 });
 
 test("replaces slots with unchanged counts, ignores late old-pin outputs, retains published slots across repin, recovers on A->B->A rollback, and tracks retained works for slice 3.7", async (t) => {
@@ -1055,7 +1068,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   const listPath = join(root, "ids.csv");
   await writeFile(listPath, "parcel_id\n100\n200\n");
 
-  let activePlanReport = pinalPlanReport(COMMIT_A, ["County"]);
+  let activePlanReport = pinalPlanReport(COMMIT_A);
   const baseCli = fakePublishCli(activePlanReport);
   const cli: Cli = async (args, timeout, env) =>
     args[0] === "prepare" && args.includes("--plan")
@@ -1063,58 +1076,36 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
       : baseCli.cli(args, timeout, env);
   const atlasObj = fakeAtlas();
 
-  const makeCfg = (generation: number) =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            generation,
-            ...pinalCountyCfg(listPath),
-          },
-        },
-      }),
-    );
-
-  let cfg = makeCfg(1);
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 1);
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-    root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas: atlasObj.atlas,
+  let cfg = nodeCfg(root, {
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      generation: 1,
+      ...pinalCountyCfg(listPath),
+    },
   });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    undefined,
+    atlasObj.atlas,
+    async () => cfg,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
 
   const wA1 = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-a1",
     recordKey: "100",
-    recordIndex: 1,
     payload: "parcel-100-v1",
   });
   const wA2 = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-a1",
     recordKey: "200",
     recordIndex: 2,
@@ -1125,18 +1116,11 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   await tick(h, pubKey, 3600000);
   assert.equal(atlasObj.proposals.length, 1);
 
-  // Replace parcel 100 while PR #1 is open (pending count stays 2).
   const wA1v2 = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-a2",
     recordKey: "100",
-    recordIndex: 1,
     payload: "parcel-100-v2",
   });
   assert.equal(wA1v2.slotId, wA1.slotId);
@@ -1149,7 +1133,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.ok(carV2.includes(sha256("parcel-100-v2")));
   assert.ok(!carV2.includes(sha256("parcel-100-v1")));
 
-  // Merge PR #1, drain source worker, shift COMMIT_A -> COMMIT_B.
   atlasObj.setPrStatus(
     "https://github.com/elephant-xyz/atlas/pull/1",
     "merged",
@@ -1161,38 +1144,32 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     again: false,
   });
 
-  activePlanReport = pinalPlanReport(COMMIT_B, ["County"]);
-  cfg = makeCfg(2);
+  activePlanReport = pinalPlanReport(COMMIT_B);
+  cfg = nodeCfg(root, {
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      generation: 2,
+      ...pinalCountyCfg(listPath),
+    },
+  });
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
 
   const wB1 = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
     configCommit: COMMIT_B,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-b1",
     recordKey: "100",
-    recordIndex: 1,
     payload: "parcel-100-v3-commitB",
     generation: 2,
   });
-  // Late old-pin output under COMMIT_A must NOT override COMMIT_B.
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-a-late",
     recordKey: "100",
-    recordIndex: 1,
     payload: "parcel-100-LATE-OLD-PIN",
-    generation: 1,
   });
 
   const repinStatus = await tick(h, pubKey, 3600000);
@@ -1206,7 +1183,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.ok(carB.includes(sha256("parcel-200-v1")));
   assert.ok(!carB.includes(sha256("parcel-100-LATE-OLD-PIN")));
 
-  // While PR #3 is pending, listRetainedWorks retains wA1v2 (published), wA2 (published+pending), wB1 (pending+staged).
   const retainedPending = await h.invoke<{
     items: { workId: string; states: string[] }[];
   }>("SharedPublisher", pubKey, "listRetainedWorks");
@@ -1218,7 +1194,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.deepEqual(byWork.get(wB1.workId), ["pending", "staged"]);
   assert.equal(byWork.has(wA1.workId), false);
 
-  // Merge PR #3 -> wA1v2 drops out of listRetainedWorks.
   atlasObj.setPrStatus(repinStatus.pending!.pr, "merged");
   await tick(h, pubKey, 3600000);
   const retainedMerged = await h.invoke<{ items: { workId: string }[] }>(
@@ -1231,14 +1206,21 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     new Set([wA2.workId, wB1.workId]),
   );
 
-  // B1 regression: pin rollback COMMIT_B -> COMMIT_A resets cursor and re-ingests COMMIT_A outputs (including run-a-late)!
+  // Pin rollback COMMIT_B -> COMMIT_A resets cursor and re-ingests COMMIT_A outputs (B1).
   await h.invoke("HarvestFleet", "studio", "sourceDone", {
     name: "pinal",
     sourceId: "assessor",
     again: false,
   });
-  activePlanReport = pinalPlanReport(COMMIT_A, ["County"]);
-  cfg = makeCfg(3);
+  activePlanReport = pinalPlanReport(COMMIT_A);
+  cfg = nodeCfg(root, {
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      generation: 3,
+      ...pinalCountyCfg(listPath),
+    },
+  });
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 3);
   const rolledBack = await tick(h, pubKey, 3600000);
   assert.equal(rolledBack.stage, "published");
@@ -1250,15 +1232,13 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.ok(carRollback.includes(sha256("parcel-200-v1")));
 });
 
-test("blocks foreign CID unless allowReplace is set, while allowing dry-run preview and own CIDs", async (t) => {
+test("blocks foreign CID across idle ticks unless allowReplace is set, while allowing dry-run preview", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-pub-foreign-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "ids.csv");
   await writeFile(listPath, "parcel_id\n100\n");
 
-  const { cli, uploads } = fakePublishCli(
-    pinalPlanReport(COMMIT_A, ["County"]),
-  );
+  const { cli, uploads } = fakePublishCli(pinalPlanReport());
   const atlasObj = fakeAtlas();
   atlasObj.pages.set("counties/AZ/pinal.json", {
     county: "pinal",
@@ -1274,49 +1254,30 @@ test("blocks foreign CID unless allowReplace is set, while allowing dry-run prev
   });
 
   const makeCfg = (dryRun: boolean, allowReplace: boolean) =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            ...pinalCountyCfg(listPath, {
-              ...HOURLY_LIVE,
-              dryRun,
-              allowReplace,
-            }),
-          },
-        },
-      }),
-    );
-
+    nodeCfg(root, {
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        ...pinalCountyCfg(listPath, { ...HOURLY_LIVE, dryRun, allowReplace }),
+      },
+    });
   let cfg = makeCfg(false, false);
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal.json"));
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  const { h, runtime } = await setupSharedNode(
     root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas: atlasObj.atlas,
-  });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    undefined,
+    atlasObj.atlas,
+    async () => cfg,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-1",
     recordKey: "100",
-    recordIndex: 1,
     payload: "zip-100",
   });
 
@@ -1327,8 +1288,13 @@ test("blocks foreign CID unless allowReplace is set, while allowing dry-run prev
   assert.equal(uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
 
+  // Idle nudge 60s later MUST preserve non-fence blocked status and error!
+  const stillBlocked = await tick(h, pubKey, 60000);
+  assert.equal(stillBlocked.stage, "blocked");
+  assert.match(stillBlocked.error ?? "", /baguforeignnodecid|allowReplace/);
+
   cfg = makeCfg(true, false);
-  assert.equal((await tick(h, pubKey, 3600000)).stage, "dry-run");
+  assert.equal((await tick(h, pubKey, 3540000)).stage, "dry-run");
   assert.match(
     await readFile(
       join(root, "publish-shared", "04021", "county", "out", "pr.md"),
@@ -1343,15 +1309,13 @@ test("blocks foreign CID unless allowReplace is set, while allowing dry-run prev
   assert.match(atlasObj.proposals[0].body, /replaces.*baguforeignnodecid/);
 });
 
-test("fences owner/generation/plan mid-flight and on delayed retries, rejects ambiguous concurrent ownership including legacy config, and clears stale blocked status once resolved", async (t) => {
+test("fences owner/generation/plan mid-flight and on delayed retries, rejects ambiguous concurrent ownership including legacy config, and clears fence-blocked status once resolved", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-pub-fence-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "ids.csv");
   await writeFile(listPath, "parcel_id\n100\n");
 
-  const { cli, uploads } = fakePublishCli(
-    pinalPlanReport(COMMIT_A, ["County"]),
-  );
+  const { cli, uploads } = fakePublishCli(pinalPlanReport());
   const { atlas, proposals } = fakeAtlas();
 
   const makeCfg = (opts?: {
@@ -1389,29 +1353,16 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
         ...pinalCountyCfg(listPath, HOURLY_LIVE, { fips: "04021" }),
       };
     }
-    return readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        counties,
-      }),
-    );
+    return nodeCfg(root, counties);
   };
 
   let cfg = makeCfg();
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 1);
-
   let mutateAfterBuild = false;
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  const { h, runtime } = await setupSharedNode(
     root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas,
-  });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
     {
       async afterRun(service, _key, name) {
         if (
@@ -1429,19 +1380,16 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
         }
       },
     },
+    atlas,
+    async () => cfg,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-1",
     recordKey: "100",
-    recordIndex: 1,
     payload: "zip-100",
   });
 
@@ -1451,7 +1399,6 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   assert.equal(uploads.length, 0);
   assert.equal(proposals.length, 0);
 
-  // Stale delayed retry with old generation 1 -> dropped cleanly.
   await h.invoke("SharedPublisher", pubKey, "nudge", {
     expectedOwner: "studio",
     expectedGeneration: 1,
@@ -1459,7 +1406,6 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   });
   assert.equal(uploads.length, 0);
 
-  // Ambiguous concurrent ownership with legacy config -> blocked!
   cfg = makeCfg({ generation: 1, legacyConflict: true });
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 1);
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
@@ -1471,7 +1417,6 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy.*pinal-legacy/i);
 
-  // Ambiguous duplicate shared entries -> blocked!
   cfg = makeCfg({ generation: 1, duplicateShared: true });
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
   const dupBlocked = await h.invoke<SharedPublisherStatus>(
@@ -1482,11 +1427,9 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   assert.equal(dupBlocked.stage, "blocked");
   assert.match(dupBlocked.error ?? "", /multiple county entries/i);
 
-  // B6 regression: once conflict resolves, next idle nudge clears stale blocked status!
+  // Fence-originated block clears once config conflict resolves.
   cfg = makeCfg({ generation: 1 });
-  // Advance past cron? No, first verify idle clear right after armedAt reset by advancing 1 min.
   await h.invoke("SharedPublisher", pubKey, "nudge", {});
-  // Note: 11:00 already passed while blocked so let's verify clean recovery when conflict resolves.
   const cleared = await h.invoke<SharedPublisherStatus>(
     "SharedPublisher",
     pubKey,
@@ -1502,7 +1445,7 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   const listPath = join(root, "ids.csv");
   await writeFile(listPath, "parcel_id\n100\n200\n");
 
-  const { cli } = fakePublishCli(pinalPlanReport(COMMIT_A, ["County"]));
+  const { cli } = fakePublishCli(pinalPlanReport());
   const baseAtlas = fakeAtlas();
   let dropNextProposalResponse = false;
   const droppedPages: { path: string; page: CountyPage }[] = [];
@@ -1522,7 +1465,7 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
     },
   };
 
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(listPath),
@@ -1530,18 +1473,13 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
     undefined,
     atlas,
   );
+  t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-1",
     recordKey: "100",
-    recordIndex: 1,
     payload: "zip-100",
   });
 
@@ -1552,11 +1490,6 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   const w2 = await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-2",
     recordKey: "200",
     recordIndex: 2,
@@ -1574,7 +1507,6 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   const droppedPage = droppedPages.at(-1)!;
   assert.ok(droppedPage);
 
-  // Merge PR #1 with the updated 2-record CID -> delayed retry recognizes own CID without foreign-CID block!
   baseAtlas.setPrStatus(pr1.pr, "merged");
   baseAtlas.pages.set(droppedPage.path, droppedPage.page);
   h.advanceClock(delayedRetry.delayMs!);
@@ -1591,16 +1523,10 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   assert.equal(recovered.last?.cid, droppedPage.page.groups.county.cid);
   assert.equal(baseAtlas.proposals.length, proposalsBefore);
 
-  // Corrupt stored artifact bytes -> fails integrity without advancing published state.
   await writeFile(join(root, w2.archive.location), "CORRUPTED");
   await seedValidatedOutput({
     root,
     h,
-    county: PINAL,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    datasetId: "parcels",
-    transformId: "property",
     runId: "run-3",
     recordKey: "300",
     recordIndex: 3,
@@ -1647,7 +1573,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     },
     publish: HOURLY_LIVE,
   };
-  const { h } = await setupSharedNode(
+  const { h, runtime } = await setupSharedNode(
     root,
     "duval",
     duvalCfg,
@@ -1655,6 +1581,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     undefined,
     atlas,
   );
+  t.after(() => runtime.close());
 
   const artifacts = createArtifactStore({ provider: "filesystem", root });
   const county: CanonicalCounty = {
@@ -1720,8 +1647,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
   assert.equal(proposals[0].path, "counties/FL/duval.json");
   assert.match(proposals[0].body, /dossier\/property/);
 
-  // Simulate replay from fresh Restate state against already-committed disk catalog.
-  const { h: h2 } = await setupSharedNode(
+  const { h: h2, runtime: r2 } = await setupSharedNode(
     root,
     "duval",
     duvalCfg,
@@ -1729,6 +1655,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     undefined,
     atlas,
   );
+  t.after(() => r2.close());
   await h2.invoke("PublicationHandoff", pubKey, "recordOutput", handoffPayload);
   await h2.invoke("HarvestFleet", "studio", "reconcile");
   const replayed = await h2.invoke<SharedPublisherStatus>(
@@ -1893,32 +1820,7 @@ test(
       "Tax",
       "Sales History",
     ]);
-    const sacPlan = {
-      command: "prepare",
-      operation: "plan",
-      input: {
-        state: "CA",
-        county: "sacramento",
-        data_groups: ["Property Improvement"],
-      },
-      version: 1,
-      config_commit: COMMIT_A,
-      sources: {
-        services1: { mode: "direct", host: "services1.arcgis.com" },
-        services5: { mode: "direct", host: "services5.arcgis.com" },
-      },
-      datasets: {
-        permits_s1: { sources: ["services1"] },
-        permits_s5: { sources: ["services5"] },
-      },
-      transforms: {
-        permits_services1: { dataset: "permits_s1" },
-        permits_services5: { dataset: "permits_s5" },
-      },
-      publications: {
-        "Property Improvement": ["permits_services1", "permits_services5"],
-      },
-    };
+    const sacPlan = sacPlanReport();
 
     const realCli = elephantCli(realCliBinary!);
     const uploads: string[] = [];
@@ -2031,14 +1933,7 @@ test(
           sacramento: {
             enabled: true,
             owner: "studio",
-            state: "CA",
-            hosts: ["services1.arcgis.com", "services5.arcgis.com"],
-            dataGroups: ["Property Improvement"],
-            sources: {
-              services1: { list: sacS1List, pacing },
-              services5: { list: sacS5List, pacing },
-            },
-            publish: manualSchedule,
+            ...sacCountyCfg(sacS1List, sacS5List, manualSchedule),
           },
         },
       }),

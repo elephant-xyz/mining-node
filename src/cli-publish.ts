@@ -164,6 +164,49 @@ export async function buildGroupCar(o: {
   return { car, tablesDir, updated, entry };
 }
 
+export function formatGroupPr(o: {
+  state: string;
+  county: string;
+  fips: string;
+  dataGroup: string;
+  groupKey: string;
+  sourceLabel: string;
+  entry: { cid: string; tables: string; schema: string };
+  totalRecords: number;
+  deltaNote: string;
+  previousCid?: string;
+  foreignCid?: string | null;
+  metaRows: [string, string][];
+  cliVersion: string;
+  dryRun: boolean;
+}) {
+  const title = `${o.state}/${o.county}: ${o.groupKey} group, ${o.totalRecords} records`;
+  const body = [
+    `${o.dataGroup} group for ${o.county}, ${o.state} (FIPS ${o.fips}), published by the mining node from ${o.sourceLabel}.`,
+    "",
+    "| | |",
+    "| --- | --- |",
+    `| groups.${o.groupKey} cid | \`${o.entry.cid}\` |`,
+    `| tables | \`${o.entry.tables}\` |`,
+    `| schema | \`${o.entry.schema}\` |`,
+    `| records | ${o.totalRecords} (${o.deltaNote}) |`,
+    `| previous cid | ${o.previousCid ? "`" + o.previousCid + "`" : "none"} |`,
+    ...(o.foreignCid
+      ? [
+          `| replaces | \`${o.foreignCid}\`, a ${o.groupKey} group this node did not publish |`,
+        ]
+      : []),
+    ...o.metaRows.map(([k, v]) => `| ${k} | \`${v}\` |`),
+    `| elephant-cli | ${o.cliVersion} |`,
+    "",
+    "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
+    ...(o.dryRun
+      ? ["", "**Dry run**: nothing was uploaded; do not merge."]
+      : []),
+  ].join("\n");
+  return { title, body };
+}
+
 export async function uploadGroupArtifacts(o: {
   cli: Cli;
   car: string;
@@ -375,30 +418,22 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   });
   result.cid = entry.cid;
 
-  const title = `${o.state}/${o.county}: ${key} group, ${result.records} records`;
-  const body = [
-    `${o.dataGroup} group for ${o.county}, ${o.state} (FIPS ${o.fips}), published by the mining node from elephant-cli prepare runs.`,
-    "",
-    "| | |",
-    "| --- | --- |",
-    `| groups.${key} cid | \`${entry.cid}\` |`,
-    `| tables | \`${entry.tables}\` |`,
-    `| schema | \`${entry.schema}\` |`,
-    `| records | ${result.records} (${names.length} newly validated) |`,
-    `| previous cid | ${state.last ? "`" + state.last.cid + "`" : "none"} |`,
-    ...(foreign
-      ? [
-          `| replaces | \`${foreign}\`, a ${key} group this node did not publish |`,
-        ]
-      : []),
-    `| transform | \`${o.transform}\` |`,
-    `| elephant-cli | ${o.cliVersion} |`,
-    "",
-    "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
-    ...(o.dryRun
-      ? ["", "**Dry run**: nothing was uploaded; do not merge."]
-      : []),
-  ].join("\n");
+  const { title, body } = formatGroupPr({
+    state: o.state,
+    county: o.county,
+    fips: o.fips,
+    dataGroup: o.dataGroup,
+    groupKey: key,
+    sourceLabel: "elephant-cli prepare runs",
+    entry,
+    totalRecords: result.records,
+    deltaNote: `${names.length} newly validated`,
+    previousCid: state.last?.cid,
+    foreignCid: foreign,
+    metaRows: [["transform", o.transform]],
+    cliVersion: o.cliVersion,
+    dryRun: o.dryRun,
+  });
   await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
 
   if (o.dryRun) return { ...result, outcome: "dry-run" };

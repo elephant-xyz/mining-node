@@ -6,7 +6,11 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import {
+  readConfig,
+  type Config,
+  type SharedInputCountyConfig,
+} from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import type { AtlasClient, Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
@@ -280,6 +284,7 @@ export async function setupSharedNode(
   cli: Cli,
   hooks?: HarnessHooks,
   atlas?: AtlasClient,
+  loadOverride?: () => Promise<Config>,
 ) {
   const cfg = readConfig(
     JSON.stringify({
@@ -293,12 +298,17 @@ export async function setupSharedNode(
   await mkdir(join(root, "progress", "owners"), { recursive: true });
   const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
   await writeOwner(ownerFile);
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-    root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas,
-  });
+  const runtime = services(
+    cfg,
+    "http://127.0.0.1:18080",
+    loadOverride ?? (async () => cfg),
+    {
+      root,
+      gate: openGate,
+      resolve: async () => ({ cli, version: "2.11.0-test" }),
+      atlas,
+    },
+  );
   const h = createRuntimeHarness(
     runtime.definitions as unknown as ServiceDef[],
     hooks,
@@ -307,7 +317,7 @@ export async function setupSharedNode(
     ...(cfg.counties[countyName] as SharedInputCountyConfig),
     county: countyName,
   };
-  return { cfg, c, h, ownerFile };
+  return { cfg, c, h, ownerFile, runtime };
 }
 
 export const cliFlag = (args: string[], k: string) => args[args.indexOf(k) + 1];
