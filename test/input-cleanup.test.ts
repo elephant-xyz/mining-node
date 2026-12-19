@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -255,15 +257,122 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
   assert.equal(existsSync(outsideFile), true);
 });
 
+test("filesystem deleteInputArchive guards inode identity, containment, and alreadyMissing when target changes after hashing before unlink", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cleanup-store-fs-race-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+
+  const origReadStream = fs.createReadStream;
+  let hook: ((target: string) => void) | undefined;
+  let hookedTarget = "";
+  fs.createReadStream = function (path, ...args) {
+    const stream = origReadStream(path, ...args);
+    if (String(path) === hookedTarget && hook) {
+      const fn = hook;
+      hook = undefined;
+      stream.once("end", () => fn(String(path)));
+    }
+    return stream;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fs.createReadStream = origReadStream;
+    syncBuiltinESMExports();
+  });
+
+  const staged = join(staging, "src.zip");
+  const original = "original";
+  const replacement = "replaced";
+  await writeFile(staged, original);
+  const params = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "list-race-1",
+    recordIndex: 1,
+  };
+  const { archive } = await store.putSourceArchive(params, staged);
+  const target = join(storageRoot, archive.location);
+  hookedTarget = target;
+
+  // 1. Atomic rename replacement after hashing finishes fails closed and leaves replacement intact.
+  let swapped = false;
+  hook = () => {
+    fs.writeFileSync(staged, replacement);
+    fs.renameSync(staged, target);
+    swapped = true;
+  };
+  await assert.rejects(
+    store.deleteInputArchive(archive, archive.location),
+    /changed|identity|integrity|mismatch/i,
+  );
+  assert.equal(swapped, true);
+  assert.equal(await readFile(target, "utf8"), replacement);
+
+  // 2. Replacing target with a symlink after hashing finishes fails closed without deleting target or symlink.
+  await writeFile(target, original);
+  const outsideFile = join(root, "outside-swap.zip");
+  await writeFile(outsideFile, original);
+  hook = () => {
+    fs.unlinkSync(target);
+    fs.symlinkSync(outsideFile, target);
+  };
+  await assert.rejects(
+    store.deleteInputArchive(archive, archive.location),
+    /symlink|changed/i,
+  );
+  assert.equal(existsSync(outsideFile), true);
+  assert.equal(fs.lstatSync(target).isSymbolicLink(), true);
+  await rm(target);
+
+  // 3. Replacing parent directory with a symlink after hashing finishes fails closed.
+  await writeFile(target, original);
+  const parentDir = dirname(target);
+  const savedParent = parentDir + ".saved";
+  const outsideDir = join(root, "outside-dir");
+  await mkdir(outsideDir, { recursive: true });
+  const outsideTarget = join(outsideDir, archive.location.split("/").at(-1)!);
+  await writeFile(outsideTarget, replacement);
+  hook = () => {
+    fs.renameSync(parentDir, savedParent);
+    fs.symlinkSync(outsideDir, parentDir);
+  };
+  await assert.rejects(
+    store.deleteInputArchive(archive, archive.location),
+    /symlink|changed/i,
+  );
+  assert.equal(await readFile(outsideTarget, "utf8"), replacement);
+  await rm(parentDir);
+  await rename(savedParent, parentDir);
+
+  // 4. Disappearing after hashing finishes returns alreadyMissing: true.
+  hook = () => {
+    fs.unlinkSync(target);
+  };
+  const gone = await store.deleteInputArchive(archive, archive.location);
+  assert.deepEqual(gone, { alreadyMissing: true });
+});
+
 function mockS3ForCleanup(
   t: TestContext,
   bucket: string,
   objects: Map<string, Buffer>,
   options?: {
-    onDelete?: (key: string) => Promise<void> | void;
+    onHead?: (key: string) => Promise<void> | void;
+    headEtag?: (key: string, data: Buffer) => string | undefined;
+    onDelete?: (key: string, ifMatch?: string) => Promise<void> | void;
   },
 ) {
   const calls: string[] = [];
+  const deleteIfMatches: (string | undefined)[] = [];
+  const etagFor = (data: Buffer) => `"${sha256(data)}"`;
   t.mock.method(S3Client.prototype, "send", async (cmd: unknown) => {
     if (cmd instanceof PutObjectCommand) {
       assert.equal(cmd.input.Bucket, bucket);
@@ -298,10 +407,13 @@ function mockS3ForCleanup(
           $metadata: { httpStatusCode: 404 },
         });
       }
-      return {
+      const res = {
+        ETag: options?.headEtag ? options.headEtag(key, data) : etagFor(data),
         ContentLength: data.length,
         ChecksumSHA256: Buffer.from(sha256(data), "hex").toString("base64"),
       };
+      await options?.onHead?.(key);
+      return res;
     }
     if (cmd instanceof GetObjectCommand) {
       assert.equal(cmd.input.Bucket, bucket);
@@ -323,7 +435,26 @@ function mockS3ForCleanup(
       assert.equal(cmd.input.Bucket, bucket);
       const key = cmd.input.Key!;
       calls.push("delete:" + key);
-      await options?.onDelete?.(key);
+      deleteIfMatches.push(cmd.input.IfMatch);
+      await options?.onDelete?.(key, cmd.input.IfMatch);
+      const current = objects.get(key);
+      if (cmd.input.IfMatch !== undefined) {
+        if (!current) {
+          throw Object.assign(new Error("NoSuchKey"), {
+            name: "NoSuchKey",
+            $metadata: { httpStatusCode: 404 },
+          });
+        }
+        if (
+          cmd.input.IfMatch !== "*" &&
+          cmd.input.IfMatch !== etagFor(current)
+        ) {
+          throw Object.assign(new Error("PreconditionFailed"), {
+            name: "PreconditionFailed",
+            $metadata: { httpStatusCode: 412 },
+          });
+        }
+      }
       objects.delete(key);
       return {};
     }
@@ -332,7 +463,7 @@ function mockS3ForCleanup(
         (cmd as { constructor?: { name?: string } })?.constructor?.name,
     );
   });
-  return { calls };
+  return { calls, deleteIfMatches };
 }
 
 test("mocked S3 deleteInputArchive verifies HeadObject integrity, deletes exact single key, handles NotFound, and refuses tampered or transform keys", async (t) => {
@@ -447,6 +578,99 @@ test("mocked S3 deleteInputArchive verifies HeadObject integrity, deletes exact 
     /input artifact key|refus|invalid/i,
   );
   assert.equal(objects.has(txCommitted.archive.location), true);
+});
+
+test("mocked S3 deleteInputArchive binds DeleteObject with concrete IfMatch ETag, fails closed on missing/invalid ETag or 412 race, and treats 404 on DeleteObject as alreadyMissing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cleanup-store-s3-etag-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const objects = new Map<string, Buffer>();
+  let badEtag: string | undefined;
+  let useBadEtag = false;
+  let onHeadAction: ((key: string) => void) | undefined;
+  const s3 = mockS3ForCleanup(t, "test-bucket", objects, {
+    headEtag: (_key, data) => (useBadEtag ? badEtag : `"${sha256(data)}"`),
+    onHead: (key) => {
+      const action = onHeadAction;
+      onHeadAction = undefined;
+      action?.(key);
+    },
+  });
+
+  const store = createArtifactStore({
+    provider: "s3",
+    bucket: "test-bucket",
+    region: "us-east-1",
+  });
+
+  const srcFile = join(root, "src.zip");
+  const original = Buffer.from("PK\x03\x04s3-etag-original");
+  const replacement = Buffer.from("PK\x03\x04s3-etag-replaced");
+  await writeFile(srcFile, original);
+
+  const srcParams = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "list-etag-1",
+    recordIndex: 1,
+  };
+  const { archive } = await store.putSourceArchive(srcParams, srcFile);
+
+  // Missing or invalid ETags fail closed without issuing DeleteObject.
+  for (const invalid of [
+    undefined,
+    "",
+    "   ",
+    "*",
+    '"*"',
+    '""',
+    'W/"weak-etag"',
+    "unquoted-etag",
+    '"a", "b"',
+  ]) {
+    useBadEtag = true;
+    badEtag = invalid;
+    s3.calls.length = 0;
+    await assert.rejects(
+      store.deleteInputArchive(archive, archive.location),
+      /etag/i,
+    );
+    assert.deepEqual(s3.calls, ["head:" + archive.location]);
+    assert.deepEqual(objects.get(archive.location), original);
+  }
+  useBadEtag = false;
+
+  // Replacement between HeadObject and DeleteObject triggers 412 via IfMatch and preserves replacement.
+  s3.calls.length = 0;
+  s3.deleteIfMatches.length = 0;
+  onHeadAction = (key) => {
+    objects.set(key, replacement);
+  };
+  await assert.rejects(
+    store.deleteInputArchive(archive, archive.location),
+    /precondition|changed|412/i,
+  );
+  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
+  assert.deepEqual(objects.get(archive.location), replacement);
+
+  // Disappearing between HeadObject and conditional DeleteObject (404) returns alreadyMissing: true.
+  objects.set(archive.location, original);
+  s3.deleteIfMatches.length = 0;
+  onHeadAction = (key) => {
+    objects.delete(key);
+  };
+  const gone = await store.deleteInputArchive(archive, archive.location);
+  assert.deepEqual(gone, { alreadyMissing: true });
+  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
+
+  // Valid matching ETag deletes with exact IfMatch header.
+  objects.set(archive.location, original);
+  s3.deleteIfMatches.length = 0;
+  const del = await store.deleteInputArchive(archive, archive.location);
+  assert.deepEqual(del, { alreadyMissing: false });
+  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
+  assert.equal(objects.has(archive.location), false);
 });
 
 test("InputArchive serializes cleanup claim with consumer registration, preserves exact idempotent replays, rejects new readers after claim/delete, and excludes local refs", async () => {
@@ -1452,6 +1676,312 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
   );
 });
 
+test("SourceWorker anchors staging validation at work root, rejects symlinked revision/.completed/ledger/lock/pending/receipt before touching them, preserves recovery on replay", async (t) => {
+  // 1. Revision root replaced with symlink to COMMIT_B before ack-handoff.
+  {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-stage-symroot-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const csvPath = join(root, "list.csv");
+    await writeFile(csvPath, "parcel_id\nP-001\nP-002\n");
+    const parent = join(root, "prepare-sources", "pinal", "assessor");
+    const a = join(parent, COMMIT_A);
+    const b = join(parent, COMMIT_B);
+    let otherZip = "";
+    let swapped = false;
+    let fetches = 0;
+
+    const { c, h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalConfig(csvPath, 1),
+      async (args) => {
+        if (args[0] === "prepare" && args[1] === "fetch") fetches++;
+        return handleFakeFetch(args, (row) => "capture:" + row);
+      },
+      {
+        beforeRun: async (_svc, _key, step) => {
+          if (step !== "ack-handoff" || swapped) return;
+          swapped = true;
+          const [p] = JSON.parse(
+            await readFile(join(a, "pending-handoff.json"), "utf8"),
+          ) as { runId: string }[];
+          await rename(a, a + ".saved");
+          await mkdir(join(b, p.runId, "prepared"), { recursive: true });
+          await symlink(b, a);
+          otherZip = join(b, p.runId, "prepared", "0001.zip");
+          await writeFile(otherZip, "other revision");
+        },
+      },
+    );
+    t.after(() => runtime.close());
+    const advance = () =>
+      h.invoke("SourceWorker", "pinal~assessor", "advance", {
+        c,
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      });
+
+    await advance();
+    assert.ok(otherZip);
+    assert.equal(await readFile(otherZip, "utf8"), "other revision");
+    assert.equal(existsSync(join(b, ".lock")), false);
+    const err1 = await h.invoke<{ error?: string }>(
+      "SourceWorker",
+      "pinal~assessor",
+      "status",
+    );
+    assert.match(err1.error ?? "", /symlink|unsafe|staging/i);
+
+    // Replay while still symlinked also fails closed without touching COMMIT_B.
+    const blocked1 = (
+      await h.invoke<{ blockedUntil?: number }>(
+        "SourceWorker",
+        "pinal~assessor",
+        "status",
+      )
+    ).blockedUntil!;
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    const status2 = await h.invoke<{ error?: string; blockedUntil?: number }>(
+      "SourceWorker",
+      "pinal~assessor",
+      "status",
+    );
+    assert.ok((status2.blockedUntil ?? 0) > blocked1);
+    assert.match(status2.error ?? "", /symlink|unsafe|staging/i);
+    assert.equal(await readFile(otherZip, "utf8"), "other revision");
+    assert.equal(existsSync(join(b, ".lock")), false);
+
+    // Restore valid revision directory; replay drains pending without refetching P-001.
+    await rm(a);
+    await rename(a + ".saved", a);
+    const [pendingSaved] = JSON.parse(
+      await readFile(join(a, "pending-handoff.json"), "utf8"),
+    ) as { runId: string; archivePath: string }[];
+    assert.equal(existsSync(pendingSaved.archivePath), true);
+    const fetchesBeforeRecovery = fetches;
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    assert.equal(
+      fetches,
+      fetchesBeforeRecovery,
+      "Recovery drains P-001 from pending-handoff without refetching it",
+    );
+    assert.equal(existsSync(pendingSaved.archivePath), false);
+    assert.equal(await readFile(otherZip, "utf8"), "other revision");
+    await advance();
+    assert.equal(fetches, fetchesBeforeRecovery + 1);
+  }
+
+  // 2. Ready checkpoint recovery with symlinked .completed leaves B's ledger intact and pending recoverable.
+  {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-stage-symcomp-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const csvPath = join(root, "list.csv");
+    await writeFile(csvPath, "parcel_id\nP-001\nP-002\n");
+    const parent = join(root, "prepare-sources", "pinal", "assessor");
+    const a = join(parent, COMMIT_A);
+    const b = join(parent, COMMIT_B);
+    let otherLedger = "";
+    let runId = "";
+    let swapped = false;
+    let fetches = 0;
+
+    const { c, h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalConfig(csvPath, 1),
+      async (args) => {
+        if (args[0] === "prepare" && args[1] === "fetch") fetches++;
+        return handleFakeFetch(args, (row) => "capture:" + row);
+      },
+      {
+        beforeRun: async (_svc, _key, step) => {
+          if (step !== "ack-handoff" || swapped) return;
+          swapped = true;
+          const [p] = JSON.parse(
+            await readFile(join(a, "pending-handoff.json"), "utf8"),
+          ) as { runId: string }[];
+          runId = p.runId;
+          const checkpoint = join(a, runId, "progress.json");
+          const progress = JSON.parse(await readFile(checkpoint, "utf8"));
+          await writeFile(
+            checkpoint,
+            JSON.stringify({ ...progress, ready: 1 }),
+          );
+          await rename(join(a, ".completed"), join(a, ".completed.saved"));
+          await mkdir(b, { recursive: true });
+          await symlink(b, join(a, ".completed"));
+          otherLedger = join(b, "list-fetched.jsonl");
+          await writeFile(otherLedger, '{"parcel_id":"P-003"}\n');
+        },
+      },
+    );
+    t.after(() => runtime.close());
+    const advance = () =>
+      h.invoke("SourceWorker", "pinal~assessor", "advance", {
+        c,
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      });
+
+    await advance();
+    assert.equal(
+      await readFile(otherLedger, "utf8"),
+      '{"parcel_id":"P-003"}\n',
+    );
+    // Pending handoff, ready checkpoint, and staged ZIP remain intact for recovery.
+    const pendingAfter = JSON.parse(
+      await readFile(join(a, "pending-handoff.json"), "utf8"),
+    ) as { runId: string; archivePath: string }[];
+    assert.equal(pendingAfter.length, 1);
+    assert.equal(existsSync(pendingAfter[0].archivePath), true);
+    const progressAfter = JSON.parse(
+      await readFile(join(a, runId, "progress.json"), "utf8"),
+    ) as { ready?: number };
+    assert.equal(progressAfter.ready, 1);
+
+    // Replay while still symlinked rejects cleanly without mutating B or A.
+    const blockedComp = (
+      await h.invoke<{ blockedUntil?: number }>(
+        "SourceWorker",
+        "pinal~assessor",
+        "status",
+      )
+    ).blockedUntil!;
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    const statusComp = await h.invoke<{
+      error?: string;
+      blockedUntil?: number;
+    }>("SourceWorker", "pinal~assessor", "status");
+    assert.ok((statusComp.blockedUntil ?? 0) > blockedComp);
+    assert.match(statusComp.error ?? "", /symlink|unsafe|staging/i);
+    assert.equal(
+      await readFile(otherLedger, "utf8"),
+      '{"parcel_id":"P-003"}\n',
+    );
+    assert.equal(existsSync(pendingAfter[0].archivePath), true);
+
+    // Restore valid .completed; replay completes recovery without refetching P-001.
+    await rm(join(a, ".completed"));
+    await rename(join(a, ".completed.saved"), join(a, ".completed"));
+    const fetchesBeforeRecovery = fetches;
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    assert.equal(fetches, fetchesBeforeRecovery);
+    assert.equal(
+      await readFile(otherLedger, "utf8"),
+      '{"parcel_id":"P-003"}\n',
+    );
+    assert.match(
+      await readFile(join(a, ".completed", "list-fetched.jsonl"), "utf8"),
+      /P-001/,
+    );
+    assert.equal(existsSync(pendingAfter[0].archivePath), false);
+    await advance();
+    assert.equal(fetches, fetchesBeforeRecovery + 1);
+  }
+
+  // 3. Symlinked ledger file, .lock, pending-handoff.json, and receipt fail closed without touching targets.
+  {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-stage-symfiles-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const csvPath = join(root, "list.csv");
+    await writeFile(csvPath, "parcel_id\nP-001\n");
+    const parent = join(root, "prepare-sources", "pinal", "assessor");
+    const a = join(parent, COMMIT_A);
+    const b = join(parent, COMMIT_B);
+    await mkdir(b, { recursive: true });
+    const bSentinel = join(b, "sentinel.txt");
+    await writeFile(bSentinel, "do-not-touch\n");
+
+    const { c, h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalConfig(csvPath, 1),
+      async (args) => handleFakeFetch(args, (row) => "capture:" + row),
+    );
+    t.after(() => runtime.close());
+    const advance = () =>
+      h.invoke("SourceWorker", "pinal~assessor", "advance", {
+        c,
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      });
+
+    // Symlinked .lock before lock acquisition
+    await mkdir(join(a, ".completed"), { recursive: true });
+    await symlink(bSentinel, join(a, ".lock"));
+    await advance();
+    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
+    assert.equal(fs.lstatSync(join(a, ".lock")).isSymbolicLink(), true);
+    assert.match(
+      (
+        await h.invoke<{ error?: string }>(
+          "SourceWorker",
+          "pinal~assessor",
+          "status",
+        )
+      ).error ?? "",
+      /symlink|unsafe/i,
+    );
+    await rm(join(a, ".lock"));
+
+    // Symlinked list-fetched.jsonl
+    await symlink(bSentinel, join(a, ".completed", "list-fetched.jsonl"));
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
+    assert.match(
+      (
+        await h.invoke<{ error?: string }>(
+          "SourceWorker",
+          "pinal~assessor",
+          "status",
+        )
+      ).error ?? "",
+      /symlink|unsafe/i,
+    );
+    await rm(join(a, ".completed", "list-fetched.jsonl"));
+
+    // Symlinked pending-handoff.json
+    await symlink(bSentinel, join(a, "pending-handoff.json"));
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
+    assert.match(
+      (
+        await h.invoke<{ error?: string }>(
+          "SourceWorker",
+          "pinal~assessor",
+          "status",
+        )
+      ).error ?? "",
+      /symlink|unsafe/i,
+    );
+    await rm(join(a, "pending-handoff.json"));
+
+    // Symlinked receipt .completed/<runId>.json
+    const listRunId = "list-" + sha256("parcel_id\nP-001\n").slice(0, 12);
+    await symlink(bSentinel, join(a, ".completed", listRunId + ".json"));
+    h.advanceClock(c.retryMs + 1);
+    await advance();
+    assert.equal(await readFile(bSentinel, "utf8"), "do-not-touch\n");
+    assert.match(
+      (
+        await h.invoke<{ error?: string }>(
+          "SourceWorker",
+          "pinal~assessor",
+          "status",
+        )
+      ).error ?? "",
+      /symlink|unsafe/i,
+    );
+    await rm(join(a, ".completed", listRunId + ".json"));
+  }
+});
+
 test("mocked S3 cleanup handles transient failures, exponential backoff, lost delete reply, and lost ack reply across crashes", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-s3-retry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1642,6 +2172,245 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
       { configCommit: COMMIT_A },
     );
     assert.equal(objects.has(page.items[0].archive.location), true);
+  }
+});
+
+test("InputCleanup re-verifies owner/generation immediately before destructive delete after S3 HeadObject and filesystem hashing, and retries S3 412", async (t) => {
+  // Part A: S3 backend — owner flips after HeadObject before DeleteObject, and 412 preserves retry.
+  {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-recheck-s3-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const csvPath = join(root, "parcels.csv");
+    await writeFile(csvPath, "parcel_id\nR-001\n");
+
+    const objects = new Map<string, Buffer>();
+    objects.set(
+      "progress/owners/pinal.json",
+      Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
+    );
+    let headAction: ((key: string) => void) | undefined;
+    const s3 = mockS3ForCleanup(t, "recheck-bucket", objects, {
+      onHead: (key) => {
+        const fn = headAction;
+        headAction = undefined;
+        fn?.(key);
+      },
+    });
+
+    const cfg = readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: {
+          provider: "s3",
+          bucket: "recheck-bucket",
+          region: "us-east-1",
+        },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            retryMs: 1000,
+            ...pinalConfig(csvPath, 1),
+          },
+        },
+      }),
+    );
+    const c = {
+      ...(cfg.counties.pinal as SharedInputCountyConfig),
+      county: "pinal",
+    };
+    const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+      root,
+      gate: openGate,
+      resolve: async () => ({
+        cli: pinalCli("S3R"),
+        version: "2.11.0-test",
+      }),
+    });
+    t.after(() => runtime.close());
+    const h = createRuntimeHarness(runtime.definitions as ServiceDef[]);
+
+    const plan = pinalPlan(COMMIT_A);
+    await h.invoke("SourceWorker", "pinal~assessor", "advance", {
+      c,
+      plan,
+      sourceId: "assessor",
+    });
+    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+    const arcId = (
+      await h.invoke<TransformWorkPage>(
+        "DatasetTracker",
+        dsKey,
+        "listTransformWork",
+        { transformId: "county" },
+      )
+    ).items[0].archiveId;
+    const arc0 = await h.invoke<InputArchiveStatus>(
+      "InputArchive",
+      arcId,
+      "status",
+    );
+
+    for (const [tx, group] of [
+      ["county", "County"],
+      ["tax", "Tax"],
+      ["sales_history", "Sales History"],
+    ] as const) {
+      await h.invoke(
+        "TransformWorker",
+        transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
+        "wake",
+        {
+          c,
+          plan,
+          datasetId: "parcel_detail",
+          transformId: tx,
+          publicationGroup: group,
+        },
+      );
+    }
+    const msg = h.sent.find((m) => m.to === "InputCleanup")!;
+    assert.ok(msg);
+
+    // Generation flips after HeadObject completes, right before DeleteObject.
+    s3.calls.length = 0;
+    headAction = () => {
+      objects.set(
+        "progress/owners/pinal.json",
+        Buffer.from(JSON.stringify({ nodeId: "studio", generation: 2 })),
+      );
+    };
+    const aborted = await h.invoke<{ outcome: string }>(
+      "InputCleanup",
+      msg.key,
+      "cleanup",
+      msg.input,
+    );
+    assert.equal(aborted.outcome, "owner_changed");
+    assert.equal(
+      s3.calls.filter((call) => call.startsWith("delete:")).length,
+      0,
+      "DeleteObject must not run after post-HEAD ownership change",
+    );
+    assert.equal(objects.has(arc0.archive.location), true);
+
+    // Restore ownership and trigger S3 412 race -> schedules bounded retry, preserves replacement.
+    objects.set(
+      "progress/owners/pinal.json",
+      Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
+    );
+    const replacement = Buffer.from("PK\x03\x04s3-replaced-midflight");
+    headAction = (key) => {
+      objects.set(key, replacement);
+    };
+    h.sent.length = 0;
+    const retried = await h.invoke<{ outcome: string; attempt: number }>(
+      "InputCleanup",
+      msg.key,
+      "cleanup",
+      msg.input,
+    );
+    assert.equal(retried.outcome, "retry_scheduled");
+    assert.deepEqual(objects.get(arc0.archive.location), replacement);
+    assert.equal(h.sent.length, 1);
+    assert.equal(
+      (await h.invoke<InputArchiveStatus>("InputArchive", arcId, "status"))
+        .cleanup.phase,
+      "deleting",
+    );
+  }
+
+  // Part B: Filesystem backend — generation flips after hashing completes, right before unlink.
+  {
+    const root = await mkdtemp(join(tmpdir(), "cleanup-recheck-fs-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const csvPath = join(root, "parcels.csv");
+    await writeFile(csvPath, "parcel_id\nRF-001\n");
+
+    const { c, h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalConfig(csvPath, 1),
+      pinalCli("FSR"),
+    );
+    t.after(() => runtime.close());
+    const plan = pinalPlan(COMMIT_A);
+    await h.invoke("SourceWorker", "pinal~assessor", "advance", {
+      c,
+      plan,
+      sourceId: "assessor",
+    });
+    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+    const arcId = (
+      await h.invoke<TransformWorkPage>(
+        "DatasetTracker",
+        dsKey,
+        "listTransformWork",
+        { transformId: "county" },
+      )
+    ).items[0].archiveId;
+    const arc0 = await h.invoke<InputArchiveStatus>(
+      "InputArchive",
+      arcId,
+      "status",
+    );
+    const storedPath = join(root, arc0.archive.location);
+
+    for (const [tx, group] of [
+      ["county", "County"],
+      ["tax", "Tax"],
+      ["sales_history", "Sales History"],
+    ] as const) {
+      await h.invoke(
+        "TransformWorker",
+        transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
+        "wake",
+        {
+          c,
+          plan,
+          datasetId: "parcel_detail",
+          transformId: tx,
+          publicationGroup: group,
+        },
+      );
+    }
+    const msg = h.sent.find((m) => m.to === "InputCleanup")!;
+    assert.ok(msg);
+
+    const origReadStream = fs.createReadStream;
+    let flipped = false;
+    fs.createReadStream = function (path, ...args) {
+      const stream = origReadStream(path, ...args);
+      if (String(path) === storedPath && !flipped) {
+        stream.once("end", () => {
+          flipped = true;
+          fs.writeFileSync(
+            join(root, "progress", "owners", "pinal.json"),
+            JSON.stringify({ nodeId: "studio", generation: 2 }),
+          );
+        });
+      }
+      return stream;
+    };
+    syncBuiltinESMExports();
+    try {
+      const aborted = await h.invoke<{ outcome: string }>(
+        "InputCleanup",
+        msg.key,
+        "cleanup",
+        msg.input,
+      );
+      assert.equal(flipped, true);
+      assert.equal(aborted.outcome, "owner_changed");
+      assert.equal(
+        existsSync(storedPath),
+        true,
+        "File must not be unlinked after post-checksum ownership change",
+      );
+    } finally {
+      fs.createReadStream = origReadStream;
+      syncBuiltinESMExports();
+    }
   }
 });
 

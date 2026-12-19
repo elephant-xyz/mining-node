@@ -95,19 +95,20 @@ test(
     catalog.saveLegacyAdoption({ adoption: { checked: true } });
     await catalog.switchPin(COMMIT_A);
 
-    const pageDurations: number[] = [];
+    const pageCpuMs: number[] = [];
     for (let offset = 0; offset < TOTAL; offset += PAGE) {
       const items = Array.from({ length: PAGE }, (_, i) => ({
         idx: offset + i,
         slot: makeSyntheticWork(offset + i, COMMIT_A, 1),
       }));
-      const t0 = performance.now();
+      const cpu0 = process.cpuUsage();
       const res = catalog.ingestPage({
         pageOffset: offset,
         pageLength: PAGE,
         items,
       });
-      pageDurations.push(performance.now() - t0);
+      const cpu = process.cpuUsage(cpu0);
+      pageCpuMs.push((cpu.user + cpu.system) / 1000);
       assert.equal(res.nextCursor, offset + PAGE);
       assert.equal(res.ingestedWorks, offset + PAGE);
       assert.equal(res.activeSlots, offset + PAGE);
@@ -126,17 +127,45 @@ test(
     assert.equal(replay.ingestedWorks, TOTAL);
     assert.equal(replay.activeSlots, TOTAL);
 
-    // No monolithic catalog.json; per-page ingest stays linear (last 50 pages stay bounded).
+    // No monolithic catalog.json; per-page ingest stays linear (synchronous CPU time
+    // avoids OS descheduling noise under parallel test load, and query plans verify
+    // indexed point lookups with no whole-catalog table scans).
     assert.equal(
       await stat(join(work, "catalog.json")).catch(() => null),
       null,
     );
-    const avgLast50Ms =
-      pageDurations.slice(-50).reduce((a, b) => a + b, 0) / 50;
+    const avgLast50CpuMs = pageCpuMs.slice(-50).reduce((a, b) => a + b, 0) / 50;
     assert.ok(
-      avgLast50Ms < 25,
-      `expected bounded per-page ingest (<25ms), got ${avgLast50Ms.toFixed(2)}ms`,
+      avgLast50CpuMs < 25,
+      `expected bounded per-page ingest CPU (<25ms), got ${avgLast50CpuMs.toFixed(2)}ms`,
     );
+    const inspectDb = new DatabaseSync(catalogDbPath(work), { readOnly: true });
+    try {
+      for (const sql of [
+        "SELECT staged_work_id FROM slots WHERE slot_id = ?",
+        `DELETE FROM works
+         WHERE work_id = ?
+           AND NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
+      ]) {
+        const plan = inspectDb.prepare("EXPLAIN QUERY PLAN " + sql).all() as {
+          detail: string;
+        }[];
+        assert.ok(
+          plan.some((row) => /\bSEARCH\b/.test(row.detail)),
+          `expected indexed SEARCH in plan: ${JSON.stringify(plan)}`,
+        );
+        assert.equal(
+          plan.some((row) => /\bSCAN\b/.test(row.detail)),
+          false,
+          `unexpected whole-table SCAN in plan: ${JSON.stringify(plan)}`,
+        );
+      }
+    } finally {
+      inspectDb.close();
+    }
 
     // Streaming snapshot summary yields to the event loop across 25,000 slots.
     const { result: summaryA, ticks: hashTicks } = await measureEventLoopTicks(

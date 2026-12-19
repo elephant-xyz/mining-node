@@ -41,6 +41,8 @@ export type CleanupOwnerCheck = {
   generation: number;
 };
 
+class CleanupAborted extends Error {}
+
 export function inputCleanup(deps: {
   artifacts: ArtifactStore;
   verifyOwner: (check: CleanupOwnerCheck) => Promise<boolean>;
@@ -99,9 +101,16 @@ export function inputCleanup(deps: {
                 const res = await deps.artifacts.deleteInputArchive(
                   claimed.archive,
                   req.expectedLocation,
+                  {
+                    beforeDelete: async () => {
+                      if (!(await deps.verifyOwner(req)))
+                        throw new CleanupAborted();
+                    },
+                  },
                 );
                 return { outcome: "ok", alreadyMissing: res.alreadyMissing };
               } catch (e) {
+                if (e instanceof CleanupAborted) return { outcome: "aborted" };
                 return { outcome: "failed", error: errText(e) };
               }
             },
