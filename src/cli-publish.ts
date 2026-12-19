@@ -22,6 +22,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   Blocked,
   groupKey,
@@ -78,13 +79,113 @@ export type Published = {
 };
 
 // Cleanup may remove a completed run while the transform worker scans it.
-async function list(dir: string) {
+export async function listDir(dir: string) {
   try {
     return await readdir(dir);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return [];
     throw e;
+  }
+}
+
+export async function buildGroupCar(o: {
+  cli: Cli;
+  groupDir: string;
+  outDir: string;
+  state: string;
+  county: string;
+  fips: string;
+  groupKey: string;
+  page: CountyPage | null;
+}) {
+  const run = async (step: string, args: string[]) => {
+    const res = await o.cli(args);
+    if (!res.ok) throw Error(`${step} failed: ` + short(res.report));
+    return res.report;
+  };
+  const car = join(o.outDir, `${o.county}-${o.groupKey}.car`);
+  const tablesDir = join(o.outDir, "tables");
+  await run("hash", [
+    "hash",
+    o.groupDir,
+    "--output-zip",
+    join(o.outDir, "hashed"),
+    "--output-csv",
+    join(o.outDir, "hash.csv"),
+    "--output-car",
+    car,
+  ]);
+  await run("validate", [
+    "validate",
+    car,
+    "--output-csv",
+    join(o.outDir, "car-validate.csv"),
+  ]);
+
+  const atlasPage = join(
+    o.outDir,
+    "atlas",
+    "counties",
+    o.state,
+    o.county + ".json",
+  );
+  await mkdir(join(o.outDir, "atlas", "counties", o.state), {
+    recursive: true,
+  });
+  if (o.page)
+    await writeFile(atlasPage, JSON.stringify(o.page, null, 2) + "\n");
+  await run("export-tables", [
+    "export-tables",
+    car,
+    "--output",
+    tablesDir,
+    "--output-json",
+    join(o.outDir, "tables-export.json"),
+    "--atlas-page",
+    atlasPage,
+    "--county",
+    o.county,
+    "--state",
+    o.state,
+    "--fips",
+    o.fips,
+  ]);
+  const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
+  if (o.page?.groups) {
+    for (const [otherKey, otherEntry] of Object.entries(o.page.groups)) {
+      if (otherKey === o.groupKey) continue;
+      if (!isDeepStrictEqual(updated.groups?.[otherKey], otherEntry))
+        throw Error(`export-tables altered unrelated Atlas group ${otherKey}`);
+    }
+  }
+  const entry = updated.groups?.[o.groupKey];
+  if (!entry?.cid) throw Error(`export-tables wrote no ${o.groupKey} group`);
+  return { car, tablesDir, updated, entry };
+}
+
+export async function uploadGroupArtifacts(o: {
+  cli: Cli;
+  car: string;
+  tablesDir: string;
+  outDir: string;
+  beforeUpload?: () => Promise<void>;
+}) {
+  // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
+  // node's environment.
+  for (const [kind, file] of [
+    ["car", o.car],
+    ["tables", o.tablesDir],
+  ]) {
+    await o.beforeUpload?.();
+    const res = await o.cli([
+      "upload",
+      file,
+      "--output-json",
+      join(o.outDir, `upload-${kind}.json`),
+    ]);
+    if (!res.ok)
+      throw Error(`upload of the ${kind} failed: ` + short(res.report));
   }
 }
 
@@ -105,9 +206,9 @@ export async function uploadedRecords(work: string): Promise<number> {
 // Every prepared.zip of every run of this county and group, oldest run first.
 export async function preparedZips(prepareRoot: string) {
   const zips: string[] = [];
-  for (const run of await list(prepareRoot)) {
+  for (const run of await listDir(prepareRoot)) {
     const dir = join(prepareRoot, run, "prepared");
-    for (const name of await list(dir))
+    for (const name of await listDir(dir))
       if (name.endsWith(".zip")) zips.push(join(dir, name));
   }
   return zips.sort();
@@ -124,7 +225,7 @@ function recordName(zip: string) {
 
 async function validatedRecords(work: string) {
   return new Set(
-    (await list(join(work, "validated"))).filter((name) =>
+    (await listDir(join(work, "validated"))).filter((name) =>
       name.endsWith(".zip"),
     ),
   );
@@ -262,51 +363,16 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   for (const name of ready)
     await link(join(o.work, "validated", name), join(group, name));
 
-  const run = async (step: string, args: string[]) => {
-    const r = await o.cli(args);
-    if (!r.ok) throw Error(`${step} failed: ` + short(r.report));
-    return r.report;
-  };
-  const car = join(out, `${o.county}-${key}.car`);
-  await run("hash", [
-    "hash",
-    group,
-    "--output-zip",
-    join(out, "hashed"),
-    "--output-csv",
-    join(out, "hash.csv"),
-    "--output-car",
-    car,
-  ]);
-  await run("validate", [
-    "validate",
-    car,
-    "--output-csv",
-    join(out, "car-validate.csv"),
-  ]);
-
-  const atlasPage = join(out, "atlas", "counties", o.state, o.county + ".json");
-  await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
-  if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
-  await run("export-tables", [
-    "export-tables",
-    car,
-    "--output",
-    join(out, "tables"),
-    "--output-json",
-    join(out, "tables-export.json"),
-    "--atlas-page",
-    atlasPage,
-    "--county",
-    o.county,
-    "--state",
-    o.state,
-    "--fips",
-    o.fips,
-  ]);
-  const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
-  const entry = updated.groups?.[key];
-  if (!entry?.cid) throw Error(`export-tables wrote no ${key} group`);
+  const { car, tablesDir, updated, entry } = await buildGroupCar({
+    cli: o.cli,
+    groupDir: group,
+    outDir: out,
+    state: o.state,
+    county: o.county,
+    fips: o.fips,
+    groupKey: key,
+    page,
+  });
   result.cid = entry.cid;
 
   const title = `${o.state}/${o.county}: ${key} group, ${result.records} records`;
@@ -352,20 +418,13 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     return { ...result, outcome: "unchanged", pr };
   }
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
-  // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
-  // node's environment.
-  for (const [kind, file] of [
-    ["car", car],
-    ["tables", join(out, "tables")],
-  ]) {
-    await o.beforeUpload?.();
-    await run(`upload of the ${kind}`, [
-      "upload",
-      file,
-      "--output-json",
-      join(out, `upload-${kind}.json`),
-    ]);
-  }
+  await uploadGroupArtifacts({
+    cli: o.cli,
+    car,
+    tablesDir,
+    outDir: out,
+    beforeUpload: o.beforeUpload,
+  });
   // GitHub can merge our commit even if its response never reaches us.
   if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);
   state.uploaded = result.records;
@@ -438,7 +497,7 @@ async function recordPublished(
     // prepare writes its summary last. An empty directory alone can mean
     // the next ZIP is still being fetched.
     if (!(await stat(join(run, "run.json")).catch(() => null))) continue;
-    const left = await list(join(run, "prepared"));
+    const left = await listDir(join(run, "prepared"));
     if (!left.some((n) => n.endsWith(".zip")))
       await rm(run, { recursive: true, force: true });
   }

@@ -1,20 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
 import {
   copyFile,
   lstat,
   mkdir,
-  readdir,
   readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
-import { hashStream, type ArtifactStore } from "./artifact-store.ts";
-import type { PublishState } from "./cli-publish.ts";
+import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import {
+  buildGroupCar,
+  listDir,
+  uploadGroupArtifacts,
+  type PublishState,
+} from "./cli-publish.ts";
 import {
   isSharedInputCounty,
   type Config,
@@ -38,12 +40,9 @@ import {
 } from "./input-state.ts";
 import {
   Blocked,
-  githubAtlas,
   groupKey,
   lock,
-  publicPage,
   readJson,
-  short,
   type AtlasClient,
   type CountyPage,
 } from "./mortgage-publish.ts";
@@ -51,21 +50,17 @@ import {
   publicationHandoff,
   publicationHandoffKey,
   publicationSlotKey,
-  type ValidatedOutputLineage,
   type ValidatedOutputProducer,
   type ValidatedOutputRecord,
 } from "./publication-handoff.ts";
-import type { ResolveCli } from "./publish-run.ts";
+import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 
 const INGEST_PAGE_SIZE = 50;
 const MAX_INGEST_PAGES_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
 
-export const sharedPublisherKey = (
-  fips: string,
-  publicationGroup: string,
-): string => publicationHandoffKey(fips, publicationGroup);
+export const sharedPublisherKey = publicationHandoffKey;
 
 export type SharedPublishStage =
   | "idle"
@@ -122,7 +117,7 @@ export type SharedPublisherStatus = DueState & {
   stage: SharedPublishStage;
   reason?: "schedule" | "manual";
   activePin?: string;
-  pinCursors: Record<string, number>;
+  pinCursor: number;
   cliVersion?: string;
   error?: string;
   failingSince?: number;
@@ -133,7 +128,6 @@ export type SharedPublisherStatus = DueState & {
   last?: SharedPublishLast;
   lastBuild?: { snapshotHash: string; cid: string; slots: number; at: number };
   legacyAdoption?: LegacyAdoptionSummary;
-  cids: string[];
   updatedAt?: number;
 };
 
@@ -170,25 +164,14 @@ type InFlightIngest = {
   configCommit: string;
   targetOffset: number;
   reason: "schedule" | "manual";
-  startedAt: number;
+  forceDryRun?: boolean;
 };
 
 type PublisherState = SharedPublisherStatus & {
   inFlightIngest?: InFlightIngest;
 };
 
-type CatalogSlot = {
-  slotId: string;
-  workId: string;
-  configCommit: string;
-  county: CanonicalCounty;
-  publicationGroup: string;
-  archive: StorageArchiveRef;
-  producer: ValidatedOutputProducer;
-  lineage: ValidatedOutputLineage;
-  cliVersion: string;
-  recordedAt: number;
-};
+type CatalogWork = Omit<ValidatedOutputRecord, "owner" | "generation">;
 
 type CatalogLegacyRecord = {
   name: string;
@@ -198,19 +181,22 @@ type CatalogLegacyRecord = {
 };
 
 type CatalogPending = SharedPublishPending & {
-  slots: Record<string, CatalogSlot>;
+  slots: Record<string, string>; // slotId -> workId
   legacyNames: string[];
 };
 
+// ponytail: single JSON catalog holds deduplicated works + slot->workId refs (~500 bytes/work);
+// ceiling is ~500k active works per county/group before V8 string limits require a chunked/SQLite index.
 type Catalog = {
   version: 1;
   fips: string;
   groupKey: string;
   activePin?: string;
-  pinCursors: Record<string, number>;
+  pinCursor: number;
   ingestedWorks: number;
-  stagedSlots: Record<string, CatalogSlot>;
-  publishedSlots: Record<string, CatalogSlot>;
+  works: Record<string, CatalogWork>;
+  stagedSlots: Record<string, string>; // slotId -> workId
+  publishedSlots: Record<string, string>; // slotId -> workId
   legacyRecords: Record<string, CatalogLegacyRecord>;
   publishedLegacyNames: string[];
   legacyAdoption?: LegacyAdoptionSummary;
@@ -238,6 +224,9 @@ type StepFailure = {
 
 class AssignmentAborted extends Error {}
 
+const byKey = ([a]: [string, unknown], [b]: [string, unknown]) =>
+  a < b ? -1 : a > b ? 1 : 0;
+
 function classifyStepError(e: unknown): StepFailure {
   if (e instanceof AssignmentAborted)
     return { ok: false, kind: "aborted", error: e.message };
@@ -250,16 +239,12 @@ function classifyStepError(e: unknown): StepFailure {
   };
 }
 
-function toPendingSummary(p: CatalogPending): SharedPublishPending {
-  return {
-    pr: p.pr,
-    cid: p.cid,
-    snapshotHash: p.snapshotHash,
-    configCommit: p.configCommit,
-    slotCount: p.slotCount,
-    changedCount: p.changedCount,
-    proposedAt: p.proposedAt,
-  };
+function pendingSummary({
+  slots: _slots,
+  legacyNames: _legacyNames,
+  ...summary
+}: CatalogPending): SharedPublishPending {
+  return summary;
 }
 
 function parseKey(key: string): { fips: string; groupKey: string } {
@@ -275,8 +260,9 @@ function emptyCatalog(fips: string, gKey: string): Catalog {
     version: 1,
     fips,
     groupKey: gKey,
-    pinCursors: {},
+    pinCursor: 0,
     ingestedWorks: 0,
+    works: {},
     stagedSlots: {},
     publishedSlots: {},
     legacyRecords: {},
@@ -285,30 +271,11 @@ function emptyCatalog(fips: string, gKey: string): Catalog {
   };
 }
 
-function normalizeCatalog(c: Catalog): Catalog {
-  return {
-    ...c,
-    ingestedWorks: c.ingestedWorks ?? 0,
-    legacyRecords: c.legacyRecords ?? {},
-    publishedLegacyNames: c.publishedLegacyNames ?? [],
-  };
-}
-
-async function listDirSafe(dir: string): Promise<string[]> {
-  try {
-    return await readdir(dir);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return [];
-    throw e;
-  }
-}
-
 function emptyStatus(gKey: string): PublisherState {
   return {
     groupKey: gKey,
     stage: "idle",
-    pinCursors: {},
+    pinCursor: 0,
     counts: {
       ingestedWorks: 0,
       activeSlots: 0,
@@ -317,14 +284,17 @@ function emptyStatus(gKey: string): PublisherState {
       uploadedSlots: 0,
       legacyRecords: 0,
     },
-    cids: [],
   };
 }
 
-async function writeJsonAtomic(path: string, value: unknown) {
-  const tmp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2) + "\n");
-  await rename(tmp, path);
+function pruneWorks(catalog: Catalog) {
+  const live = new Set<string>([
+    ...Object.values(catalog.publishedSlots),
+    ...Object.values(catalog.stagedSlots),
+    ...Object.values(catalog.pending?.slots ?? {}),
+  ]);
+  for (const workId of Object.keys(catalog.works))
+    if (!live.has(workId)) delete catalog.works[workId];
 }
 
 async function withCatalog<T>(
@@ -336,65 +306,71 @@ async function withCatalog<T>(
   const catalogPath = join(work, "catalog.json");
   const release = await lock(work);
   try {
-    const catalog = normalizeCatalog(
-      await readJson<Catalog>(catalogPath, emptyCatalog(fips, gKey)),
+    const catalog = await readJson<Catalog>(
+      catalogPath,
+      emptyCatalog(fips, gKey),
     );
-    return await fn(catalog, () => writeJsonAtomic(catalogPath, catalog));
+    return await fn(catalog, async () => {
+      pruneWorks(catalog);
+      const tmp = `${catalogPath}.${randomUUID()}.tmp`;
+      await writeFile(tmp, JSON.stringify(catalog));
+      await rename(tmp, catalogPath);
+    });
   } finally {
     await release();
   }
 }
 
 function computeSnapshotHash(
-  slots: Record<string, CatalogSlot>,
+  slots: Record<string, string>,
+  works: Record<string, CatalogWork>,
   legacyRecords: Record<string, CatalogLegacyRecord> = {},
 ): string {
   const hash = createHash("sha256");
-  for (const [slotId, entry] of Object.entries(slots).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  )) {
+  for (const [slotId, workId] of Object.entries(slots).sort(byKey)) {
+    const entry = works[workId];
+    if (!entry)
+      throw new Blocked(`Missing catalog work ${workId} for ${slotId}`);
     hash.update(
       JSON.stringify([
         "slot",
         slotId,
-        entry.workId,
+        workId,
         entry.archive.sha256,
         entry.archive.bytes,
       ]) + "\n",
     );
   }
-  for (const [name, rec] of Object.entries(legacyRecords).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  )) {
+  for (const [name, rec] of Object.entries(legacyRecords).sort(byKey)) {
     hash.update(JSON.stringify(["legacy", name, rec.sha256, rec.bytes]) + "\n");
   }
   return hash.digest("hex");
 }
 
-function effectiveSlotsOf(catalog: Catalog): Record<string, CatalogSlot> {
+function effectiveSlotsOf(catalog: Catalog): Record<string, string> {
   return { ...catalog.publishedSlots, ...catalog.stagedSlots };
 }
 
 function countChanged(
-  effective: Record<string, CatalogSlot>,
-  published: Record<string, CatalogSlot>,
+  effective: Record<string, string>,
+  published: Record<string, string>,
+  works: Record<string, CatalogWork>,
   legacyRecords: Record<string, CatalogLegacyRecord>,
   publishedLegacyNames: string[],
 ): number {
   let changed = 0;
-  for (const [slotId, entry] of Object.entries(effective)) {
-    const prev = published[slotId];
+  for (const [slotId, workId] of Object.entries(effective)) {
+    const prevId = published[slotId];
     if (
-      !prev ||
-      prev.workId !== entry.workId ||
-      prev.archive.sha256 !== entry.archive.sha256
+      !prevId ||
+      prevId !== workId ||
+      works[prevId]?.archive.sha256 !== works[workId]?.archive.sha256
     )
       changed++;
   }
   const pubLegacy = new Set(publishedLegacyNames);
-  for (const name of Object.keys(legacyRecords)) {
+  for (const name of Object.keys(legacyRecords))
     if (!pubLegacy.has(name)) changed++;
-  }
   return changed;
 }
 
@@ -403,8 +379,8 @@ async function readLegacyAtlasPages(
 ): Promise<{ state: string; county: string; fips: string }[]> {
   const pages: { state: string; county: string; fips: string }[] = [];
   const countiesDir = join(legacyDir, "out", "atlas", "counties");
-  for (const st of await listDirSafe(countiesDir)) {
-    for (const file of await listDirSafe(join(countiesDir, st))) {
+  for (const st of await listDir(countiesDir)) {
+    for (const file of await listDir(join(countiesDir, st))) {
       if (!file.endsWith(".json")) continue;
       const parsed = JSON.parse(
         await readFile(join(countiesDir, st, file), "utf8"),
@@ -424,29 +400,16 @@ async function readLegacyAtlasPages(
   return pages;
 }
 
-async function readRegularZipIntegrity(filePath: string) {
-  const st = await lstat(filePath).catch((e) => {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw e;
-  });
-  if (!st) throw new Blocked(`Missing legacy validated file: ${filePath}`);
-  if (!st.isFile() || st.size <= 0)
-    throw new Blocked(
-      `Legacy validated file must be a non-empty regular file: ${filePath}`,
-    );
-  return hashStream(createReadStream(filePath));
+async function inspectLegacyZip(filePath: string) {
+  try {
+    return await inspectArtifactFile(filePath, "legacy validated file");
+  } catch (e) {
+    throw new Blocked(e instanceof Error ? e.message : String(e));
+  }
 }
 
 function workDirFor(root: string, fips: string, gKey: string): string {
   return join(root, "publish-shared", fips, gKey);
-}
-
-function atlasClientFor(dryRun: boolean, override?: AtlasClient): AtlasClient {
-  if (override) return override;
-  if (dryRun) return { page: publicPage };
-  const token = process.env.ATLAS_GITHUB_TOKEN;
-  if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
-  return githubAtlas(token);
 }
 
 function ownerPayload(c: SharedInputCountyConfig) {
@@ -456,7 +419,7 @@ function ownerPayload(c: SharedInputCountyConfig) {
 }
 
 function verifySlotBinding(
-  entry: CatalogSlot,
+  entry: CatalogWork,
   expectedFips: string,
   expectedState: string,
   expectedCounty: string,
@@ -499,27 +462,16 @@ function isPlannedProducer(
   producer: ValidatedOutputProducer,
 ): boolean {
   const transforms = plan.publications[publicationGroup];
-  if (!transforms?.includes(producer.transformId)) return false;
-  return plan.transforms[producer.transformId]?.dataset === producer.datasetId;
+  return (
+    Boolean(transforms?.includes(producer.transformId)) &&
+    plan.transforms[producer.transformId]?.dataset === producer.datasetId
+  );
 }
 
-function toCatalogSlot(record: ValidatedOutputRecord): CatalogSlot {
-  return {
-    slotId: record.slotId,
-    workId: record.workId,
-    configCommit: record.configCommit,
-    county: record.county,
-    publicationGroup: record.publicationGroup,
-    archive: record.archive,
-    producer: record.producer,
-    lineage: record.lineage,
-    cliVersion: record.cliVersion,
-    recordedAt: record.recordedAt,
-  };
-}
-
-function publicStatus(s: PublisherState): SharedPublisherStatus {
-  const { inFlightIngest: _ignored, ...rest } = s;
+function publicStatus({
+  inFlightIngest: _ignored,
+  ...rest
+}: PublisherState): SharedPublisherStatus {
   return rest;
 }
 
@@ -546,10 +498,11 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
+  const getAtlas = (dryRun: boolean) => deps.atlas ?? atlasClient(dryRun);
+
   async function resolveLiveConfig(
     fips: string,
     gKey: string,
-    forceDryRun = false,
   ): Promise<
     | { ok: true; match: Omit<FencedAssignment, "plan"> }
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
@@ -639,7 +592,7 @@ export function sharedPublisher(deps: {
         publicationGroup,
         groupKey: gKey,
         config: c,
-        publish: forceDryRun ? { ...c.publish, dryRun: true } : c.publish,
+        publish: c.publish,
         fingerprint: planFingerprint(entryName, c),
       },
     };
@@ -654,14 +607,13 @@ export function sharedPublisher(deps: {
       expectedOwner?: string;
       expectedGeneration?: number;
       expectedConfigCommit?: string;
-      forceDryRun?: boolean;
     },
   ): Promise<
     | { ok: true; assignment: FencedAssignment }
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
   > {
     const resolved = await ctx.run("fence-config:" + stepLabel, () =>
-      resolveLiveConfig(fips, gKey, Boolean(expectations?.forceDryRun)),
+      resolveLiveConfig(fips, gKey),
     );
     if (!resolved.ok) return resolved;
     const { match } = resolved;
@@ -770,6 +722,22 @@ export function sharedPublisher(deps: {
     return { status: publicStatus(s), again: false };
   }
 
+  function succeed(
+    ctx: r.ObjectContext,
+    s: PublisherState,
+    stage: SharedPublishStage,
+    at: number,
+  ) {
+    s.stage = stage;
+    s.lastAttempt = at;
+    delete s.failingSince;
+    delete s.retryAttempt;
+    delete s.nextRetryAt;
+    s.updatedAt = at;
+    ctx.set("status", s);
+    return { status: publicStatus(s), again: false };
+  }
+
   async function execute(
     ctx: r.ObjectContext,
     input: SharedPublishNudgeInput,
@@ -778,12 +746,13 @@ export function sharedPublisher(deps: {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
     const now = await ctx.date.now();
+    const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
+      ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
 
     const fenced = await fence(ctx, fips, gKey, "start", {
       expectedOwner: input.expectedOwner,
       expectedGeneration: input.expectedGeneration,
       expectedConfigCommit: input.expectedConfigCommit,
-      forceDryRun: manual?.forceDryRun,
     });
     if (!fenced.ok) {
       if (fenced.kind === "blocked") {
@@ -806,340 +775,228 @@ export function sharedPublisher(deps: {
 
     // Step 0: One-time safe legacy adoption from publish-runs/<config name>/<groupKey>.
     if (!s.legacyAdoption?.checked) {
-      const adoption = await ctx.run("adopt-legacy", async () => {
-        try {
-          const cfg = await deps.load();
-          const publishRunsRoot = join(deps.root, "publish-runs");
-          const dirNames = (await listDirSafe(publishRunsRoot)).sort();
-          const candidates: {
-            dirName: string;
-            legacyDir: string;
-            atlasMatches: boolean;
-          }[] = [];
+      const adoption = await step("adopt-legacy", async () => {
+        const cfg = await deps.load();
+        const publishRunsRoot = join(deps.root, "publish-runs");
+        const candidates: {
+          dirName: string;
+          legacyDir: string;
+          atlasMatches: boolean;
+        }[] = [];
 
-          for (const dirName of dirNames) {
-            const legacyDir = join(publishRunsRoot, dirName, gKey);
-            const hasState = await lstat(join(legacyDir, "state.json"))
-              .then((st) => st.isFile())
-              .catch(() => false);
-            const validatedFiles = (
-              await listDirSafe(join(legacyDir, "validated"))
-            ).filter((f) => f.endsWith(".zip"));
-            if (!hasState && !validatedFiles.length) continue;
+        for (const dirName of (await listDir(publishRunsRoot)).sort()) {
+          const legacyDir = join(publishRunsRoot, dirName, gKey);
+          const hasState = await lstat(join(legacyDir, "state.json"))
+            .then((st) => st.isFile())
+            .catch(() => false);
+          const validatedFiles = (
+            await listDir(join(legacyDir, "validated"))
+          ).filter((f) => f.endsWith(".zip"));
+          if (!hasState && !validatedFiles.length) continue;
 
-            const atlasPages = await readLegacyAtlasPages(legacyDir);
-            const conflictingPage = atlasPages.find(
-              (p) =>
-                p.fips !== county.fips ||
-                p.state !== county.state ||
-                p.county !== county.county,
-            );
-            if (conflictingPage) {
-              if (dirName === assignment.entryName)
-                throw new Blocked(
-                  `Legacy directory publish-runs/${dirName}/${gKey} has Atlas county mismatch (${conflictingPage.state}/${conflictingPage.county} ${conflictingPage.fips} vs expected ${county.state}/${county.county} ${county.fips})`,
-                );
-              continue;
-            }
-            const atlasMatches = atlasPages.some(
-              (p) =>
-                p.fips === county.fips &&
-                p.state === county.state &&
-                p.county === county.county,
-            );
+          const atlasPages = await readLegacyAtlasPages(legacyDir);
+          const conflictingPage = atlasPages.find(
+            (p) =>
+              p.fips !== county.fips ||
+              p.state !== county.state ||
+              p.county !== county.county,
+          );
+          if (conflictingPage) {
+            if (dirName === assignment.entryName)
+              throw new Blocked(
+                `Legacy directory publish-runs/${dirName}/${gKey} has Atlas county mismatch (${conflictingPage.state}/${conflictingPage.county} ${conflictingPage.fips} vs expected ${county.state}/${county.county} ${county.fips})`,
+              );
+            continue;
+          }
+          const atlasMatches = atlasPages.some(
+            (p) =>
+              p.fips === county.fips &&
+              p.state === county.state &&
+              p.county === county.county,
+          );
 
-            const configuredOther =
-              dirName !== assignment.entryName
-                ? cfg.counties[dirName]
-                : undefined;
-            if (configuredOther) {
-              const otherFips = isSharedInputCounty(configuredOther)
-                ? (() => {
-                    try {
-                      return canonicalCounty(dirName, configuredOther).fips;
-                    } catch {
-                      return undefined;
-                    }
-                  })()
-                : resolveCounty(dirName, configuredOther).fips;
-              if (otherFips && otherFips !== county.fips) continue;
-            }
-
-            const matchesByName =
-              dirName === assignment.entryName ||
-              resolveCounty(dirName, { state: county.state }).fips ===
-                county.fips;
-            if (matchesByName || atlasMatches)
-              candidates.push({ dirName, legacyDir, atlasMatches });
+          const configuredOther =
+            dirName !== assignment.entryName
+              ? cfg.counties[dirName]
+              : undefined;
+          if (configuredOther) {
+            const otherFips = isSharedInputCounty(configuredOther)
+              ? (() => {
+                  try {
+                    return canonicalCounty(dirName, configuredOther).fips;
+                  } catch {
+                    return undefined;
+                  }
+                })()
+              : resolveCounty(dirName, configuredOther).fips;
+            if (otherFips && otherFips !== county.fips) continue;
           }
 
-          if (candidates.length > 1)
-            throw new Blocked(
-              `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
-            );
-
-          return await withCatalog(work, fips, gKey, async (catalog, save) => {
-            if (catalog.legacyAdoption?.checked) {
-              return {
-                ok: true as const,
-                adoption: catalog.legacyAdoption,
-                legacyCount: Object.keys(catalog.legacyRecords).length,
-                cids: catalog.cids,
-                last: catalog.last,
-                pending: catalog.pending
-                  ? toPendingSummary(catalog.pending)
-                  : undefined,
-              };
-            }
-
-            if (!candidates.length) {
-              catalog.legacyAdoption = { checked: true };
-              await save();
-              return {
-                ok: true as const,
-                adoption: catalog.legacyAdoption,
-                legacyCount: 0,
-                cids: catalog.cids,
-              };
-            }
-
-            const [{ dirName, legacyDir, atlasMatches }] = candidates;
-            if (dirName !== assignment.entryName) {
-              const legacyOwnerBuf = await deps.archive.get(
-                "progress/owners/" + dirName + ".json",
-              );
-              let legacyOwnerMismatch = false;
-              if (legacyOwnerBuf) {
-                try {
-                  const parsed = JSON.parse(legacyOwnerBuf.toString()) as {
-                    nodeId?: string;
-                  };
-                  if (
-                    parsed.nodeId &&
-                    parsed.nodeId !== assignment.config.owner
-                  )
-                    legacyOwnerMismatch = true;
-                } catch {
-                  legacyOwnerMismatch = true;
-                }
-              }
-              if (!atlasMatches || legacyOwnerMismatch)
-                throw new Blocked(
-                  `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
-                );
-            }
-
-            let legacyState: PublishState = { cids: [] };
-            const stateFile = join(legacyDir, "state.json");
-            const stateStat = await lstat(stateFile).catch((e) => {
-              if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-              throw e;
-            });
-            if (stateStat) {
-              if (!stateStat.isFile())
-                throw new Blocked(
-                  `Legacy state.json is not a regular file: ${stateFile}`,
-                );
-              try {
-                const parsed = JSON.parse(
-                  await readFile(stateFile, "utf8"),
-                ) as PublishState;
-                if (!parsed || typeof parsed !== "object")
-                  throw Error("not an object");
-                legacyState = {
-                  ...parsed,
-                  cids: Array.isArray(parsed.cids) ? parsed.cids : [],
-                };
-              } catch (e) {
-                throw new Blocked(
-                  `Unreadable legacy state.json at ${stateFile}: ${String(e)}`,
-                );
-              }
-            }
-
-            const validatedDir = join(legacyDir, "validated");
-            const validatedNames = (await listDirSafe(validatedDir))
-              .filter((f) => f.endsWith(".zip"))
-              .sort();
-            const validatedSet = new Set(validatedNames);
-
-            for (const name of [
-              ...(legacyState.published ?? []),
-              ...(legacyState.pending?.names ?? []),
-            ]) {
-              if (!validatedSet.has(name))
-                throw new Blocked(
-                  `Missing referenced validated file ${name} in publish-runs/${dirName}/${gKey}/validated; restore it before adopting`,
-                );
-            }
-
-            const destDir = join(work, "legacy-validated");
-            await mkdir(destDir, { recursive: true });
-            const legacyRecords: Record<string, CatalogLegacyRecord> = {};
-            for (let i = 0; i < validatedNames.length; i++) {
-              const name = validatedNames[i];
-              const srcPath = join(validatedDir, name);
-              const { sha256: fileSha, bytes } =
-                await readRegularZipIntegrity(srcPath);
-              const copiedFile = `l-${String(i).padStart(6, "0")}-${fileSha.slice(0, 16)}.zip`;
-              await copyFile(srcPath, join(destDir, copiedFile));
-              legacyRecords[name] = {
-                name,
-                sha256: fileSha,
-                bytes,
-                copiedFile,
-              };
-            }
-
-            catalog.legacyRecords = legacyRecords;
-            catalog.publishedLegacyNames = [
-              ...new Set(legacyState.published ?? []),
-            ].sort();
-            mergeCids(catalog.cids, [
-              ...legacyState.cids,
-              legacyState.last?.cid,
-              legacyState.pending?.cid,
-            ]);
-
-            if (legacyState.last?.cid) {
-              const publishedSubset = Object.fromEntries(
-                catalog.publishedLegacyNames
-                  .filter((name) => legacyRecords[name])
-                  .map((name) => [name, legacyRecords[name]]),
-              );
-              catalog.last = {
-                pr: legacyState.last.pr,
-                cid: legacyState.last.cid,
-                snapshotHash: computeSnapshotHash({}, publishedSubset),
-                slotCount: catalog.publishedLegacyNames.length,
-                publishedAt: now,
-              };
-            }
-
-            if (legacyState.pending) {
-              const pendingLegacyNames = [
-                ...new Set([
-                  ...catalog.publishedLegacyNames,
-                  ...legacyState.pending.names,
-                ]),
-              ].sort();
-              const pendingSubset = Object.fromEntries(
-                pendingLegacyNames
-                  .filter((name) => legacyRecords[name])
-                  .map((name) => [name, legacyRecords[name]]),
-              );
-              catalog.pending = {
-                pr: legacyState.pending.pr,
-                cid: legacyState.pending.cid,
-                snapshotHash: computeSnapshotHash({}, pendingSubset),
-                slotCount: pendingLegacyNames.length,
-                changedCount: legacyState.pending.names.length,
-                proposedAt: now,
-                slots: {},
-                legacyNames: pendingLegacyNames,
-              };
-            }
-
-            catalog.legacyAdoption = {
-              checked: true,
-              adopted: {
-                sourceWorkDir: legacyDir,
-                recordCount: validatedNames.length,
-                adoptedAt: now,
-              },
-            };
-            await save();
-            return {
-              ok: true as const,
-              adoption: catalog.legacyAdoption,
-              legacyCount: validatedNames.length,
-              cids: catalog.cids,
-              last: catalog.last,
-              pending: catalog.pending
-                ? toPendingSummary(catalog.pending)
-                : undefined,
-            };
-          });
-        } catch (e) {
-          return classifyStepError(e);
+          const matchesByName =
+            dirName === assignment.entryName ||
+            resolveCounty(dirName, { state: county.state }).fips ===
+              county.fips;
+          if (matchesByName || atlasMatches)
+            candidates.push({ dirName, legacyDir, atlasMatches });
         }
+
+        if (candidates.length > 1)
+          throw new Blocked(
+            `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
+          );
+
+        return withCatalog(work, fips, gKey, async (catalog, save) => {
+          const summary = () => ({
+            ok: true as const,
+            adoption: catalog.legacyAdoption!,
+            legacyCount: Object.keys(catalog.legacyRecords).length,
+            last: catalog.last,
+            pending: catalog.pending
+              ? pendingSummary(catalog.pending)
+              : undefined,
+          });
+          if (catalog.legacyAdoption?.checked) return summary();
+          if (!candidates.length) {
+            catalog.legacyAdoption = { checked: true };
+            await save();
+            return summary();
+          }
+
+          const [{ dirName, legacyDir, atlasMatches }] = candidates;
+          if (dirName !== assignment.entryName) {
+            const legacyOwnerBuf = await deps.archive.get(
+              "progress/owners/" + dirName + ".json",
+            );
+            let legacyOwnerMismatch = false;
+            if (legacyOwnerBuf) {
+              try {
+                const parsed = JSON.parse(legacyOwnerBuf.toString()) as {
+                  nodeId?: string;
+                };
+                if (parsed.nodeId && parsed.nodeId !== assignment.config.owner)
+                  legacyOwnerMismatch = true;
+              } catch {
+                legacyOwnerMismatch = true;
+              }
+            }
+            if (!atlasMatches || legacyOwnerMismatch)
+              throw new Blocked(
+                `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
+              );
+          }
+
+          const stateFile = join(legacyDir, "state.json");
+          let legacyState: PublishState = { cids: [] };
+          try {
+            const st = await lstat(stateFile).catch(() => null);
+            if (st && !st.isFile()) throw Error("not a regular file");
+            const parsed = await readJson<PublishState>(stateFile, {
+              cids: [],
+            });
+            if (!parsed || typeof parsed !== "object")
+              throw Error("not an object");
+            legacyState = {
+              ...parsed,
+              cids: Array.isArray(parsed.cids) ? parsed.cids : [],
+            };
+          } catch (e) {
+            throw new Blocked(
+              `Unreadable legacy state.json at ${stateFile}: ${String(e)}`,
+            );
+          }
+
+          const validatedDir = join(legacyDir, "validated");
+          const validatedNames = (await listDir(validatedDir))
+            .filter((f) => f.endsWith(".zip"))
+            .sort();
+          const validatedSet = new Set(validatedNames);
+
+          for (const name of [
+            ...(legacyState.published ?? []),
+            ...(legacyState.pending?.names ?? []),
+          ]) {
+            if (!validatedSet.has(name))
+              throw new Blocked(
+                `Missing referenced validated file ${name} in publish-runs/${dirName}/${gKey}/validated; restore it before adopting`,
+              );
+          }
+
+          const destDir = join(work, "legacy-validated");
+          await mkdir(destDir, { recursive: true });
+          const legacyRecords: Record<string, CatalogLegacyRecord> = {};
+          for (let i = 0; i < validatedNames.length; i++) {
+            const name = validatedNames[i];
+            const srcPath = join(validatedDir, name);
+            const { sha256: fileSha, bytes } = await inspectLegacyZip(srcPath);
+            const copiedFile = `l-${String(i).padStart(6, "0")}-${fileSha.slice(0, 16)}.zip`;
+            await copyFile(srcPath, join(destDir, copiedFile));
+            legacyRecords[name] = { name, sha256: fileSha, bytes, copiedFile };
+          }
+
+          catalog.legacyRecords = legacyRecords;
+          catalog.publishedLegacyNames = [
+            ...new Set(legacyState.published ?? []),
+          ].sort();
+          mergeCids(catalog.cids, [
+            ...legacyState.cids,
+            legacyState.last?.cid,
+            legacyState.pending?.cid,
+          ]);
+
+          if (legacyState.last?.cid) {
+            const publishedSubset = Object.fromEntries(
+              catalog.publishedLegacyNames.map((n) => [n, legacyRecords[n]]),
+            );
+            catalog.last = {
+              pr: legacyState.last.pr,
+              cid: legacyState.last.cid,
+              snapshotHash: computeSnapshotHash({}, {}, publishedSubset),
+              slotCount: catalog.publishedLegacyNames.length,
+              publishedAt: now,
+            };
+          }
+
+          if (legacyState.pending) {
+            const pendingLegacyNames = [
+              ...new Set([
+                ...catalog.publishedLegacyNames,
+                ...legacyState.pending.names,
+              ]),
+            ].sort();
+            const pendingSubset = Object.fromEntries(
+              pendingLegacyNames.map((n) => [n, legacyRecords[n]]),
+            );
+            catalog.pending = {
+              pr: legacyState.pending.pr,
+              cid: legacyState.pending.cid,
+              snapshotHash: computeSnapshotHash({}, {}, pendingSubset),
+              slotCount: pendingLegacyNames.length,
+              changedCount: legacyState.pending.names.length,
+              proposedAt: now,
+              slots: {},
+              legacyNames: pendingLegacyNames,
+            };
+          }
+
+          catalog.legacyAdoption = {
+            checked: true,
+            adopted: {
+              sourceWorkDir: legacyDir,
+              recordCount: validatedNames.length,
+              adoptedAt: now,
+            },
+          };
+          await save();
+          return summary();
+        });
       });
       if (!adoption.ok) return recordFailure(ctx, s, assignment, adoption, now);
       s.legacyAdoption = adoption.adoption;
       s.counts.legacyRecords = adoption.legacyCount;
-      mergeCids(s.cids, adoption.cids);
       if (adoption.last) s.last = adoption.last;
       if (adoption.pending) {
         s.pending = adoption.pending;
         s.counts.pendingSlots = adoption.pending.slotCount;
-      }
-      ctx.set("status", s);
-    }
-
-    // Step 1: Check pending PR status when not dry-run.
-    if (s.pending && !publish.dryRun) {
-      const prCheck = await ctx.run("check-pending-pr", async () => {
-        try {
-          const atlas = atlasClientFor(false, deps.atlas);
-          if (!atlas.status)
-            throw new Blocked(
-              "Checking a pull request needs a GitHub Atlas client",
-            );
-          const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
-          if (prStatus === "open")
-            return { ok: true as const, outcome: "open" as const };
-          return await withCatalog(work, fips, gKey, async (catalog, save) => {
-            if (prStatus === "closed") {
-              delete catalog.pending;
-              await save();
-              return { ok: true as const, outcome: "closed" as const };
-            }
-            const mergedPending = catalog.pending;
-            if (mergedPending) {
-              catalog.publishedSlots = { ...mergedPending.slots };
-              catalog.publishedLegacyNames = [
-                ...(mergedPending.legacyNames ?? []),
-              ];
-              mergeCids(catalog.cids, [mergedPending.cid]);
-              catalog.last = {
-                pr: mergedPending.pr,
-                cid: mergedPending.cid,
-                snapshotHash: mergedPending.snapshotHash,
-                configCommit: mergedPending.configCommit,
-                slotCount:
-                  Object.keys(mergedPending.slots).length +
-                  catalog.publishedLegacyNames.length,
-                publishedAt: now,
-              };
-              delete catalog.pending;
-              await save();
-              return {
-                ok: true as const,
-                outcome: "merged" as const,
-                last: catalog.last,
-                publishedSlots: Object.keys(catalog.publishedSlots).length,
-                cids: catalog.cids,
-              };
-            }
-            return { ok: true as const, outcome: "merged" as const };
-          });
-        } catch (e) {
-          return classifyStepError(e);
-        }
-      });
-      if (!prCheck.ok) return recordFailure(ctx, s, assignment, prCheck, now);
-      if (prCheck.outcome === "closed") {
-        delete s.pending;
-        s.counts.pendingSlots = 0;
-      } else if (prCheck.outcome === "merged") {
-        delete s.pending;
-        s.counts.pendingSlots = 0;
-        if (prCheck.last) {
-          s.last = prCheck.last;
-          s.counts.publishedSlots =
-            prCheck.publishedSlots ?? s.counts.publishedSlots;
-          mergeCids(s.cids, prCheck.cids ?? []);
-        }
       }
       ctx.set("status", s);
     }
@@ -1161,32 +1018,120 @@ export function sharedPublisher(deps: {
             : null;
 
     if (!reason) {
+      if (s.stage === "blocked") {
+        s.stage = "idle";
+        delete s.error;
+        delete s.failingSince;
+      }
       ctx.set("status", s);
       return { status: publicStatus(s), again: false };
     }
 
-    if (s.activePin && s.activePin !== plan.configCommit) {
-      const switched = await ctx.run("switch-pin", () =>
+    const forceDryRun = Boolean(
+      manual?.forceDryRun || s.inFlightIngest?.forceDryRun,
+    );
+    const effectiveDryRun = forceDryRun || publish.dryRun;
+
+    // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
+    if (s.pending && !effectiveDryRun) {
+      const prCheck = await step("check-pending-pr", async () => {
+        const atlas = getAtlas(false);
+        if (!atlas.status)
+          throw new Blocked(
+            "Checking a pull request needs a GitHub Atlas client",
+          );
+        const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
+        if (prStatus === "open")
+          return { ok: true as const, outcome: "open" as const };
+        return withCatalog(work, fips, gKey, async (catalog, save) => {
+          if (prStatus === "closed") {
+            delete catalog.pending;
+            await save();
+            return { ok: true as const, outcome: "closed" as const };
+          }
+          const mergedPending = catalog.pending;
+          if (mergedPending) {
+            catalog.publishedSlots = { ...mergedPending.slots };
+            catalog.publishedLegacyNames = [...mergedPending.legacyNames];
+            mergeCids(catalog.cids, [mergedPending.cid]);
+            catalog.last = {
+              pr: mergedPending.pr,
+              cid: mergedPending.cid,
+              snapshotHash: mergedPending.snapshotHash,
+              configCommit: mergedPending.configCommit,
+              slotCount:
+                Object.keys(mergedPending.slots).length +
+                catalog.publishedLegacyNames.length,
+              publishedAt: now,
+            };
+            delete catalog.pending;
+            await save();
+            return {
+              ok: true as const,
+              outcome: "merged" as const,
+              last: catalog.last,
+              publishedSlots: Object.keys(catalog.publishedSlots).length,
+            };
+          }
+          return { ok: true as const, outcome: "merged" as const };
+        });
+      });
+      if (!prCheck.ok)
+        return recordFailure(ctx, s, assignment, prCheck, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
+        });
+      if (prCheck.outcome === "closed") {
+        delete s.pending;
+        s.counts.pendingSlots = 0;
+      } else if (prCheck.outcome === "merged") {
+        delete s.pending;
+        s.counts.pendingSlots = 0;
+        if (prCheck.last) {
+          s.last = prCheck.last;
+          s.counts.publishedSlots =
+            prCheck.publishedSlots ?? s.counts.publishedSlots;
+        }
+      }
+      ctx.set("status", s);
+    }
+
+    // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
+    if (s.activePin !== plan.configCommit) {
+      const switched = await step("switch-pin", () =>
         withCatalog(work, fips, gKey, async (catalog, save) => {
           if (catalog.activePin !== plan.configCommit) {
             catalog.activePin = plan.configCommit;
+            catalog.pinCursor = 0;
             catalog.stagedSlots = {};
             await save();
           }
-          return { activeSlots: Object.keys(effectiveSlotsOf(catalog)).length };
+          return {
+            ok: true as const,
+            pinCursor: catalog.pinCursor,
+            ingestedWorks: catalog.ingestedWorks,
+            activeSlots: Object.keys(effectiveSlotsOf(catalog)).length,
+          };
         }),
       );
+      if (!switched.ok)
+        return recordFailure(ctx, s, assignment, switched, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
+        });
+      s.activePin = plan.configCommit;
+      s.pinCursor = switched.pinCursor;
+      s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
       delete s.retryAttempt;
       delete s.nextRetryAt;
     }
-    s.activePin = plan.configCommit;
     s.reason = reason;
     delete s.error;
     ctx.set("status", s);
 
     // Step 2: Bounded paged ingestion from PublicationHandoff.listOutputs for active pin only.
-    let cursor = s.pinCursors[plan.configCommit] ?? 0;
+    let cursor = s.pinCursor;
     let targetOffset = s.inFlightIngest?.targetOffset;
     let pagesRead = 0;
     while (pagesRead < MAX_INGEST_PAGES_PER_TURN) {
@@ -1208,7 +1153,7 @@ export function sharedPublisher(deps: {
           configCommit: plan.configCommit,
           targetOffset,
           reason,
-          startedAt: now,
+          ...(forceDryRun ? { forceDryRun: true } : {}),
         };
       }
       if (!page.items.length) {
@@ -1216,52 +1161,42 @@ export function sharedPublisher(deps: {
         break;
       }
       const pageOffset = cursor;
-      const ingested = await ctx.run("ingest-page:" + pageOffset, async () => {
-        try {
-          return await withCatalog(work, fips, gKey, async (catalog, save) => {
-            if (catalog.activePin !== plan.configCommit) {
-              catalog.activePin = plan.configCommit;
-              catalog.stagedSlots = {};
+      const ingested = await step("ingest-page:" + pageOffset, () =>
+        withCatalog(work, fips, gKey, async (catalog, save) => {
+          const already = catalog.pinCursor;
+          for (let i = 0; i < page.items.length; i++) {
+            const idx = pageOffset + i;
+            if (idx < already) continue;
+            const rec = page.items[i];
+            if (rec.configCommit !== plan.configCommit)
+              throw new Blocked(
+                `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
+              );
+            const { owner: _o, generation: _g, ...slot } = rec;
+            verifySlotBinding(slot, fips, county.state, county.county, gKey);
+            if (isPlannedProducer(plan, publicationGroup, rec.producer)) {
+              catalog.works[slot.workId] = slot;
+              catalog.stagedSlots[slot.slotId] = slot.workId;
+              catalog.ingestedWorks++;
             }
-            const already = catalog.pinCursors[plan.configCommit] ?? 0;
-            for (let i = 0; i < page.items.length; i++) {
-              const idx = pageOffset + i;
-              if (idx < already) continue;
-              const rec = page.items[i];
-              if (rec.configCommit !== plan.configCommit)
-                throw new Blocked(
-                  `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
-                );
-              const slot = toCatalogSlot(rec);
-              verifySlotBinding(slot, fips, county.state, county.county, gKey);
-              if (isPlannedProducer(plan, publicationGroup, rec.producer)) {
-                catalog.stagedSlots[slot.slotId] = slot;
-                catalog.ingestedWorks++;
-              }
-            }
-            const nextCursor = Math.max(
-              already,
-              pageOffset + page.items.length,
-            );
-            catalog.pinCursors[plan.configCommit] = nextCursor;
-            await save();
-            return {
-              ok: true as const,
-              nextCursor,
-              ingestedWorks: catalog.ingestedWorks,
-              activeSlots: Object.keys(effectiveSlotsOf(catalog)).length,
-            };
-          });
-        } catch (e) {
-          return classifyStepError(e);
-        }
-      });
+          }
+          const nextCursor = Math.max(already, pageOffset + page.items.length);
+          catalog.pinCursor = nextCursor;
+          await save();
+          return {
+            ok: true as const,
+            nextCursor,
+            ingestedWorks: catalog.ingestedWorks,
+            activeSlots: Object.keys(effectiveSlotsOf(catalog)).length,
+          };
+        }),
+      );
       if (!ingested.ok)
         return recordFailure(ctx, s, assignment, ingested, now, {
           updateAttempt: true,
         });
       cursor = ingested.nextCursor;
-      s.pinCursors[plan.configCommit] = cursor;
+      s.pinCursor = cursor;
       s.counts.ingestedWorks = ingested.ingestedWorks;
       s.counts.activeSlots = ingested.activeSlots;
       pagesRead++;
@@ -1280,292 +1215,221 @@ export function sharedPublisher(deps: {
     ctx.set("status", s);
 
     // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
-    const buildStep = await ctx.run("build-snapshot", async () => {
-      try {
-        await verifyBeforeSideEffect(assignment, !publish.dryRun);
-        const atlas = atlasClientFor(publish.dryRun, deps.atlas);
-        return await withCatalog(work, fips, gKey, async (catalog, save) => {
-          const effective = effectiveSlotsOf(catalog);
-          const slotEntries = Object.entries(effective).sort(([a], [b]) =>
-            a < b ? -1 : a > b ? 1 : 0,
-          );
-          const legacyEntries = Object.entries(catalog.legacyRecords).sort(
-            ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
-          );
-          const totalRecords = slotEntries.length + legacyEntries.length;
-          if (!totalRecords)
-            return { ok: true as const, action: "empty" as const, records: 0 };
+    const buildStep = await step("build-snapshot", async () => {
+      await verifyBeforeSideEffect(assignment, !effectiveDryRun);
+      const atlas = getAtlas(effectiveDryRun);
+      return withCatalog(work, fips, gKey, async (catalog, save) => {
+        const effective = effectiveSlotsOf(catalog);
+        const slotEntries = Object.entries(effective);
+        const legacyEntries = Object.entries(catalog.legacyRecords);
+        const totalRecords = slotEntries.length + legacyEntries.length;
+        if (!totalRecords)
+          return { ok: true as const, action: "empty" as const, records: 0 };
 
-          const snapshotHash = computeSnapshotHash(
-            effective,
-            catalog.legacyRecords,
-          );
-          const changedCount = countChanged(
-            effective,
-            catalog.publishedSlots,
-            catalog.legacyRecords,
-            catalog.publishedLegacyNames,
-          );
+        const snapshotHash = computeSnapshotHash(
+          effective,
+          catalog.works,
+          catalog.legacyRecords,
+        );
+        const changedCount = countChanged(
+          effective,
+          catalog.publishedSlots,
+          catalog.works,
+          catalog.legacyRecords,
+          catalog.publishedLegacyNames,
+        );
 
-          if (!publish.dryRun && catalog.pending?.snapshotHash === snapshotHash)
-            return {
-              ok: true as const,
-              action: "unchanged" as const,
-              records: totalRecords,
-              snapshotHash,
-              cid: catalog.pending.cid,
-              pr: catalog.pending.pr,
-            };
-          if (!changedCount && catalog.last?.snapshotHash === snapshotHash)
-            return {
-              ok: true as const,
-              action: "unchanged" as const,
-              records: totalRecords,
-              snapshotHash,
-              cid: catalog.last.cid,
-              pr: catalog.last.pr,
-            };
-          if (publish.dryRun && s.lastBuild?.snapshotHash === snapshotHash)
-            return {
-              ok: true as const,
-              action: "unchanged" as const,
-              records: totalRecords,
-              snapshotHash,
-              cid: s.lastBuild.cid,
-            };
-
-          const atlasPath = `counties/${county.state}/${county.county}.json`;
-          const page = await atlas.page(publish.atlasRepo, atlasPath);
-          const publishedCid = page?.groups?.[gKey]?.cid;
-          const knownCids = new Set<string>([
-            ...catalog.cids,
-            ...s.cids,
-            ...(catalog.last?.cid ? [catalog.last.cid] : []),
-            ...(catalog.pending?.cid ? [catalog.pending.cid] : []),
-          ]);
-          const foreign =
-            publishedCid && !knownCids.has(publishedCid) ? publishedCid : null;
-          if (foreign && !publish.allowReplace && !publish.dryRun)
-            throw new Blocked(
-              `${county.state}/${county.county} already publishes a ${gKey} group (${publishedCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
-            );
-
-          const out = join(work, "out");
-          const groupDir = join(work, "group");
-          await rm(out, { recursive: true, force: true });
-          await rm(groupDir, { recursive: true, force: true });
-          await mkdir(out, { recursive: true });
-          await mkdir(groupDir, { recursive: true });
-
-          for (const [slotId, entry] of slotEntries) {
-            verifySlotBinding(entry, fips, county.state, county.county, gKey);
-            if (
-              entry.configCommit === plan.configCommit &&
-              Object.hasOwn(catalog.stagedSlots, slotId) &&
-              !isPlannedProducer(plan, publicationGroup, entry.producer)
-            )
-              throw new Blocked(
-                `Unplanned producer ${entry.producer.datasetId}/${entry.producer.transformId} in slot ${slotId}`,
-              );
-            await deps.artifacts.materialize(
-              entry.archive,
-              join(groupDir, `${slotId}.zip`),
-            );
-          }
-
-          for (const [, rec] of legacyEntries) {
-            const legacySrc = join(work, "legacy-validated", rec.copiedFile);
-            const actual = await readRegularZipIntegrity(legacySrc);
-            if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
-              throw new Blocked(
-                `Adopted legacy archive corrupted: ${rec.name} (${rec.copiedFile})`,
-              );
-            await copyFile(legacySrc, join(groupDir, rec.copiedFile));
-          }
-
-          const { cli, version } = await deps.resolve();
-          const pinned = pinnedCli(cli, plan.configCommit);
-          const runCli = async (stepName: string, args: string[]) => {
-            const res = await pinned(args);
-            if (!res.ok)
-              throw Error(`${stepName} failed: ${short(res.report)}`);
-          };
-
-          const car = join(out, `${county.county}-${gKey}.car`);
-          await runCli("hash", [
-            "hash",
-            groupDir,
-            "--output-zip",
-            join(out, "hashed"),
-            "--output-csv",
-            join(out, "hash.csv"),
-            "--output-car",
-            car,
-          ]);
-          await runCli("validate", [
-            "validate",
-            car,
-            "--output-csv",
-            join(out, "car-validate.csv"),
-          ]);
-
-          const atlasPageFile = join(
-            out,
-            "atlas",
-            "counties",
-            county.state,
-            county.county + ".json",
-          );
-          await mkdir(join(out, "atlas", "counties", county.state), {
-            recursive: true,
-          });
-          if (page)
-            await writeFile(
-              atlasPageFile,
-              JSON.stringify(page, null, 2) + "\n",
-            );
-          await runCli("export-tables", [
-            "export-tables",
-            car,
-            "--output",
-            join(out, "tables"),
-            "--output-json",
-            join(out, "tables-export.json"),
-            "--atlas-page",
-            atlasPageFile,
-            "--county",
-            county.county,
-            "--state",
-            county.state,
-            "--fips",
-            county.fips,
-          ]);
-          const updated = JSON.parse(
-            await readFile(atlasPageFile, "utf8"),
-          ) as CountyPage;
-          if (page?.groups) {
-            for (const [otherKey, otherEntry] of Object.entries(page.groups)) {
-              if (otherKey === gKey) continue;
-              if (!isDeepStrictEqual(updated.groups?.[otherKey], otherEntry))
-                throw Error(
-                  `export-tables altered unrelated Atlas group ${otherKey}`,
-                );
-            }
-          }
-          const entry = updated.groups?.[gKey];
-          if (!entry?.cid) throw Error(`export-tables wrote no ${gKey} group`);
-
-          const producers = [...(plan.publications[publicationGroup] ?? [])]
-            .sort()
-            .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
-            .join(", ");
-          const title = `${county.state}/${county.county}: ${gKey} group, ${totalRecords} records`;
-          const body = [
-            `${publicationGroup} group for ${county.county}, ${county.state} (FIPS ${county.fips}), published by the mining node from shared-input outputs.`,
-            "",
-            "| | |",
-            "| --- | --- |",
-            `| groups.${gKey} cid | \`${entry.cid}\` |`,
-            `| tables | \`${entry.tables}\` |`,
-            `| schema | \`${entry.schema}\` |`,
-            `| records | ${totalRecords} (${changedCount} added or updated) |`,
-            `| previous cid | ${catalog.last ? "`" + catalog.last.cid + "`" : "none"} |`,
-            ...(foreign
-              ? [
-                  `| replaces | \`${foreign}\`, a ${gKey} group this node did not publish |`,
-                ]
-              : []),
-            `| config commit | \`${plan.configCommit}\` |`,
-            `| producers | \`${producers}\` |`,
-            `| elephant-cli | ${version} |`,
-            "",
-            "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
-            ...(publish.dryRun
-              ? ["", "**Dry run**: nothing was uploaded; do not merge."]
-              : []),
-          ].join("\n");
-          await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
-
-          if (publish.dryRun)
-            return {
-              ok: true as const,
-              action: "dry-run" as const,
-              records: totalRecords,
-              snapshotHash,
-              cid: entry.cid,
-              cliVersion: version,
-            };
-
-          const allLegacyNames = legacyEntries.map(([name]) => name);
-          if (catalog.pending?.cid === entry.cid) {
-            catalog.pending.snapshotHash = snapshotHash;
-            catalog.pending.slots = effective;
-            catalog.pending.legacyNames = allLegacyNames;
-            catalog.pending.slotCount = totalRecords;
-            catalog.pending.changedCount = changedCount;
-            await save();
-            return {
-              ok: true as const,
-              action: "unchanged" as const,
-              records: totalRecords,
-              snapshotHash,
-              cid: entry.cid,
-              pr: catalog.pending.pr,
-              cliVersion: version,
-            };
-          }
-
-          if (
-            !catalog.pending &&
-            !foreign &&
-            (publishedCid === entry.cid || catalog.last?.cid === entry.cid)
-          ) {
-            const pr =
-              catalog.last?.cid === entry.cid ? catalog.last.pr : undefined;
-            catalog.publishedSlots = effective;
-            catalog.publishedLegacyNames = allLegacyNames;
-            mergeCids(catalog.cids, [entry.cid]);
-            catalog.last = {
-              pr,
-              cid: entry.cid,
-              snapshotHash,
-              configCommit: plan.configCommit,
-              slotCount: totalRecords,
-              publishedAt: now,
-            };
-            await save();
-            return {
-              ok: true as const,
-              action: "recovered-published" as const,
-              records: totalRecords,
-              publishedSlots: slotEntries.length,
-              snapshotHash,
-              cid: entry.cid,
-              pr,
-              last: catalog.last,
-              cliVersion: version,
-            };
-          }
-
+        if (!effectiveDryRun && catalog.pending?.snapshotHash === snapshotHash)
           return {
             ok: true as const,
-            action: "ready-to-upload" as const,
+            action: "unchanged" as const,
             records: totalRecords,
-            changedCount,
+            snapshotHash,
+            cid: catalog.pending.cid,
+            pr: catalog.pending.pr,
+          };
+        if (!changedCount && catalog.last?.snapshotHash === snapshotHash)
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: totalRecords,
+            snapshotHash,
+            cid: catalog.last.cid,
+            pr: catalog.last.pr,
+          };
+        if (effectiveDryRun && s.lastBuild?.snapshotHash === snapshotHash)
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: totalRecords,
+            snapshotHash,
+            cid: s.lastBuild.cid,
+          };
+
+        const atlasPath = `counties/${county.state}/${county.county}.json`;
+        const page = await atlas.page(publish.atlasRepo, atlasPath);
+        const publishedCid = page?.groups?.[gKey]?.cid;
+        const knownCids = new Set<string>([
+          ...catalog.cids,
+          ...(catalog.last?.cid ? [catalog.last.cid] : []),
+          ...(catalog.pending?.cid ? [catalog.pending.cid] : []),
+        ]);
+        const foreign =
+          publishedCid && !knownCids.has(publishedCid) ? publishedCid : null;
+        if (foreign && !publish.allowReplace && !effectiveDryRun)
+          throw new Blocked(
+            `${county.state}/${county.county} already publishes a ${gKey} group (${publishedCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
+          );
+
+        const out = join(work, "out");
+        const groupDir = join(work, "group");
+        await rm(out, { recursive: true, force: true });
+        await rm(groupDir, { recursive: true, force: true });
+        await mkdir(out, { recursive: true });
+        await mkdir(groupDir, { recursive: true });
+
+        for (const [slotId, workId] of slotEntries) {
+          const entry = catalog.works[workId];
+          if (!entry)
+            throw new Blocked(`Missing catalog work ${workId} for ${slotId}`);
+          verifySlotBinding(entry, fips, county.state, county.county, gKey);
+          await deps.artifacts.materialize(
+            entry.archive,
+            join(groupDir, `${slotId}.zip`),
+          );
+        }
+
+        for (const [, rec] of legacyEntries) {
+          const legacySrc = join(work, "legacy-validated", rec.copiedFile);
+          const actual = await inspectLegacyZip(legacySrc);
+          if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
+            throw new Blocked(
+              `Adopted legacy archive corrupted: ${rec.name} (${rec.copiedFile})`,
+            );
+          await copyFile(legacySrc, join(groupDir, rec.copiedFile));
+        }
+
+        const { cli, version } = await deps.resolve();
+        const pinned = pinnedCli(cli, plan.configCommit);
+        const { car, tablesDir, updated, entry } = await buildGroupCar({
+          cli: pinned,
+          groupDir,
+          outDir: out,
+          state: county.state,
+          county: county.county,
+          fips: county.fips,
+          groupKey: gKey,
+          page,
+        });
+
+        const producers = [...(plan.publications[publicationGroup] ?? [])]
+          .sort()
+          .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
+          .join(", ");
+        const title = `${county.state}/${county.county}: ${gKey} group, ${totalRecords} records`;
+        const body = [
+          `${publicationGroup} group for ${county.county}, ${county.state} (FIPS ${county.fips}), published by the mining node from shared-input outputs.`,
+          "",
+          "| | |",
+          "| --- | --- |",
+          `| groups.${gKey} cid | \`${entry.cid}\` |`,
+          `| tables | \`${entry.tables}\` |`,
+          `| schema | \`${entry.schema}\` |`,
+          `| records | ${totalRecords} (${changedCount} added or updated) |`,
+          `| previous cid | ${catalog.last ? "`" + catalog.last.cid + "`" : "none"} |`,
+          ...(foreign
+            ? [
+                `| replaces | \`${foreign}\`, a ${gKey} group this node did not publish |`,
+              ]
+            : []),
+          `| config commit | \`${plan.configCommit}\` |`,
+          `| producers | \`${producers}\` |`,
+          `| elephant-cli | ${version} |`,
+          "",
+          "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
+          ...(effectiveDryRun
+            ? ["", "**Dry run**: nothing was uploaded; do not merge."]
+            : []),
+        ].join("\n");
+        await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
+
+        if (effectiveDryRun)
+          return {
+            ok: true as const,
+            action: "dry-run" as const,
+            records: totalRecords,
             snapshotHash,
             cid: entry.cid,
-            car,
-            tablesDir: join(out, "tables"),
-            atlasPath,
-            updatedContent: JSON.stringify(updated, null, 2) + "\n",
-            title,
-            body,
             cliVersion: version,
           };
-        });
-      } catch (e) {
-        return classifyStepError(e);
-      }
+
+        const allLegacyNames = legacyEntries.map(([name]) => name).sort();
+        if (catalog.pending?.cid === entry.cid) {
+          catalog.pending.snapshotHash = snapshotHash;
+          catalog.pending.slots = effective;
+          catalog.pending.legacyNames = allLegacyNames;
+          catalog.pending.slotCount = totalRecords;
+          catalog.pending.changedCount = changedCount;
+          await save();
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: totalRecords,
+            snapshotHash,
+            cid: entry.cid,
+            pr: catalog.pending.pr,
+            cliVersion: version,
+          };
+        }
+
+        if (
+          !catalog.pending &&
+          !foreign &&
+          (publishedCid === entry.cid || catalog.last?.cid === entry.cid)
+        ) {
+          const pr =
+            catalog.last?.cid === entry.cid ? catalog.last.pr : undefined;
+          catalog.publishedSlots = effective;
+          catalog.publishedLegacyNames = allLegacyNames;
+          mergeCids(catalog.cids, [entry.cid]);
+          catalog.last = {
+            pr,
+            cid: entry.cid,
+            snapshotHash,
+            configCommit: plan.configCommit,
+            slotCount: totalRecords,
+            publishedAt: now,
+          };
+          await save();
+          return {
+            ok: true as const,
+            action: "recovered-published" as const,
+            records: totalRecords,
+            publishedSlots: slotEntries.length,
+            snapshotHash,
+            cid: entry.cid,
+            pr,
+            last: catalog.last,
+            cliVersion: version,
+          };
+        }
+
+        return {
+          ok: true as const,
+          action: "ready-to-upload" as const,
+          records: totalRecords,
+          changedCount,
+          snapshotHash,
+          cid: entry.cid,
+          car,
+          tablesDir,
+          atlasPath,
+          updatedContent: JSON.stringify(updated, null, 2) + "\n",
+          title,
+          body,
+          cliVersion: version,
+        };
+      });
     });
 
     const at = await ctx.date.now();
@@ -1590,21 +1454,11 @@ export function sharedPublisher(deps: {
       if (buildStep.action === "recovered-published") {
         s.last = buildStep.last;
         s.counts.publishedSlots = buildStep.publishedSlots;
-        mergeCids(s.cids, [buildStep.cid]);
-        s.stage = "unchanged";
-      } else {
-        s.stage = buildStep.action;
+        return succeed(ctx, s, "unchanged", at);
       }
-      s.lastAttempt = at;
-      delete s.failingSince;
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
-      s.updatedAt = at;
-      ctx.set("status", s);
-      return { status: publicStatus(s), again: false };
+      return succeed(ctx, s, buildStep.action, at);
     }
 
-    // Step 4: Re-fence active plan before uploading & proposing.
     const refenceLive = async (label: string) => {
       const check = await fence(ctx, fips, gKey, label, {
         expectedOwner: assignment.config.owner,
@@ -1612,19 +1466,11 @@ export function sharedPublisher(deps: {
         expectedConfigCommit: plan.configCommit,
       });
       if (!check.ok || check.assignment.publish.dryRun) {
-        const failAt = await ctx.date.now();
-        if (!check.ok && check.kind === "blocked")
-          return recordFailure(
-            ctx,
-            s,
-            assignment,
-            { ok: false, kind: "blocked", error: check.reason },
-            failAt,
-          );
-        s.stage = "idle";
-        s.updatedAt = failAt;
-        ctx.set("status", s);
-        return { status: publicStatus(s), again: false };
+        const failure: StepFailure =
+          !check.ok && check.kind === "blocked"
+            ? { ok: false, kind: "blocked", error: check.reason }
+            : { ok: false, kind: "aborted", error: "Assignment changed" };
+        return recordFailure(ctx, s, assignment, failure, await ctx.date.now());
       }
       return null;
     };
@@ -1633,34 +1479,21 @@ export function sharedPublisher(deps: {
     if (abortedPreUpload) return abortedPreUpload;
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
-    const uploadStep = await ctx.run("upload-artifacts", async () => {
-      try {
-        return await withCatalog(work, fips, gKey, async (catalog, save) => {
-          const { cli } = await deps.resolve();
-          const pinned = pinnedCli(cli, plan.configCommit);
-          const out = join(work, "out");
-          for (const [kind, file] of [
-            ["car", buildStep.car],
-            ["tables", buildStep.tablesDir],
-          ]) {
-            await verifyBeforeSideEffect(assignment, true);
-            const res = await pinned([
-              "upload",
-              file,
-              "--output-json",
-              join(out, `upload-${kind}.json`),
-            ]);
-            if (!res.ok)
-              throw Error(`upload of the ${kind} failed: ${short(res.report)}`);
-          }
-          mergeCids(catalog.cids, [buildStep.cid]);
-          await save();
-          return { ok: true as const };
+    const uploadStep = await step("upload-artifacts", () =>
+      withCatalog(work, fips, gKey, async (catalog, save) => {
+        const { cli } = await deps.resolve();
+        await uploadGroupArtifacts({
+          cli: pinnedCli(cli, plan.configCommit),
+          car: buildStep.car,
+          tablesDir: buildStep.tablesDir,
+          outDir: join(work, "out"),
+          beforeUpload: () => verifyBeforeSideEffect(assignment, true),
         });
-      } catch (e) {
-        return classifyStepError(e);
-      }
-    });
+        mergeCids(catalog.cids, [buildStep.cid]);
+        await save();
+        return { ok: true as const };
+      }),
+    );
 
     if (!uploadStep.ok)
       return recordFailure(
@@ -1669,13 +1502,9 @@ export function sharedPublisher(deps: {
         assignment,
         uploadStep,
         await ctx.date.now(),
-        {
-          updateAttempt: true,
-          scheduleRetry: true,
-        },
+        { updateAttempt: true, scheduleRetry: true },
       );
 
-    mergeCids(s.cids, [buildStep.cid]);
     s.counts.uploadedSlots = buildStep.records;
     ctx.set("status", s);
 
@@ -1683,39 +1512,35 @@ export function sharedPublisher(deps: {
     const abortedPrePropose = await refenceLive("pre-propose");
     if (abortedPrePropose) return abortedPrePropose;
 
-    const proposeStep = await ctx.run("propose-pr", async () => {
-      try {
-        await verifyBeforeSideEffect(assignment, true);
-        const atlas = atlasClientFor(false, deps.atlas);
-        if (!atlas.propose)
-          throw new Blocked("Publishing needs a GitHub Atlas client");
-        const pr = await atlas.propose({
-          repo: publish.atlasRepo,
-          branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
-          path: buildStep.atlasPath,
-          content: buildStep.updatedContent,
-          title: buildStep.title,
-          body: buildStep.body,
-        });
-        return await withCatalog(work, fips, gKey, async (catalog, save) => {
-          catalog.pending = {
-            pr,
-            cid: buildStep.cid,
-            snapshotHash: buildStep.snapshotHash,
-            configCommit: plan.configCommit,
-            slotCount: buildStep.records,
-            changedCount: buildStep.changedCount,
-            proposedAt: now,
-            slots: effectiveSlotsOf(catalog),
-            legacyNames: Object.keys(catalog.legacyRecords).sort(),
-          };
-          mergeCids(catalog.cids, [buildStep.cid]);
-          await save();
-          return { ok: true as const, pr };
-        });
-      } catch (e) {
-        return classifyStepError(e);
-      }
+    const proposeStep = await step("propose-pr", async () => {
+      await verifyBeforeSideEffect(assignment, true);
+      const atlas = getAtlas(false);
+      if (!atlas.propose)
+        throw new Blocked("Publishing needs a GitHub Atlas client");
+      const pr = await atlas.propose({
+        repo: publish.atlasRepo,
+        branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
+        path: buildStep.atlasPath,
+        content: buildStep.updatedContent,
+        title: buildStep.title,
+        body: buildStep.body,
+      });
+      return withCatalog(work, fips, gKey, async (catalog, save) => {
+        catalog.pending = {
+          pr,
+          cid: buildStep.cid,
+          snapshotHash: buildStep.snapshotHash,
+          configCommit: plan.configCommit,
+          slotCount: buildStep.records,
+          changedCount: buildStep.changedCount,
+          proposedAt: now,
+          slots: effectiveSlotsOf(catalog),
+          legacyNames: Object.keys(catalog.legacyRecords).sort(),
+        };
+        mergeCids(catalog.cids, [buildStep.cid]);
+        await save();
+        return { ok: true as const, pending: pendingSummary(catalog.pending) };
+      });
     });
 
     const doneAt = await ctx.date.now();
@@ -1731,24 +1556,9 @@ export function sharedPublisher(deps: {
       slots: buildStep.records,
       at: doneAt,
     };
-    s.pending = {
-      pr: proposeStep.pr,
-      cid: buildStep.cid,
-      snapshotHash: buildStep.snapshotHash,
-      configCommit: plan.configCommit,
-      slotCount: buildStep.records,
-      changedCount: buildStep.changedCount,
-      proposedAt: doneAt,
-    };
+    s.pending = { ...proposeStep.pending, proposedAt: doneAt };
     s.counts.pendingSlots = buildStep.records;
-    s.stage = "published";
-    s.lastAttempt = doneAt;
-    delete s.failingSince;
-    delete s.retryAttempt;
-    delete s.nextRetryAt;
-    s.updatedAt = doneAt;
-    ctx.set("status", s);
-    return { status: publicStatus(s), again: false };
+    return succeed(ctx, s, "published", doneAt);
   }
 
   const self = r.object({
@@ -1775,43 +1585,46 @@ export function sharedPublisher(deps: {
           const work = workDirFor(deps.root, fips, gKey);
           const { start, count } = clampPage(input?.offset, input?.limit);
           return ctx.run("list-retained-works", async () => {
-            const catalog = normalizeCatalog(
-              await readJson<Catalog>(
-                join(work, "catalog.json"),
-                emptyCatalog(fips, gKey),
-              ),
+            const catalog = await readJson<Catalog>(
+              join(work, "catalog.json"),
+              emptyCatalog(fips, gKey),
             );
-            const byWork = new Map<string, RetainedWorkRef>();
-            const add = (
-              slot: CatalogSlot,
+            const statesByWork = new Map<
+              string,
+              ("staged" | "pending" | "published")[]
+            >();
+            const mark = (
+              slots: Record<string, string> | undefined,
               state: "staged" | "pending" | "published",
             ) => {
-              const existing = byWork.get(slot.workId);
-              if (existing) {
-                if (!existing.states.includes(state))
-                  existing.states.push(state);
-                return;
+              for (const workId of Object.values(slots ?? {})) {
+                const list = statesByWork.get(workId) ?? [];
+                if (!list.includes(state)) list.push(state);
+                statesByWork.set(workId, list);
               }
-              byWork.set(slot.workId, {
-                slotId: slot.slotId,
-                workId: slot.workId,
-                configCommit: slot.configCommit,
-                archive: slot.archive,
-                inputArchiveId: slot.lineage.inputArchiveId,
-                producer: slot.producer,
-                recordKey: slot.lineage.recordKey,
-                states: [state],
-              });
             };
-            for (const slot of Object.values(catalog.publishedSlots))
-              add(slot, "published");
-            for (const slot of Object.values(catalog.pending?.slots ?? {}))
-              add(slot, "pending");
-            for (const slot of Object.values(catalog.stagedSlots))
-              add(slot, "staged");
-            const all = [...byWork.values()].sort((a, b) =>
-              a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0,
-            );
+            mark(catalog.publishedSlots, "published");
+            mark(catalog.pending?.slots, "pending");
+            mark(catalog.stagedSlots, "staged");
+            const all = [...statesByWork.entries()]
+              .sort(byKey)
+              .flatMap(([workId, states]) => {
+                const w = catalog.works[workId];
+                return w
+                  ? [
+                      {
+                        slotId: w.slotId,
+                        workId: w.workId,
+                        configCommit: w.configCommit,
+                        archive: w.archive,
+                        inputArchiveId: w.lineage.inputArchiveId,
+                        producer: w.producer,
+                        recordKey: w.lineage.recordKey,
+                        states,
+                      },
+                    ]
+                  : [];
+              });
             const end = Math.min(all.length, start + count);
             return {
               items: all.slice(start, end),
@@ -1832,9 +1645,8 @@ export function sharedPublisher(deps: {
             const result = await execute(ctx, input ?? {});
             again = result.again;
           } finally {
-            if (input?.fromFleet || again) {
+            if (input?.fromFleet || again)
               deps.done?.(ctx, { pubKey: ctx.key, again });
-            }
           }
         },
       ),
@@ -1848,9 +1660,7 @@ export function sharedPublisher(deps: {
             {},
             { forceDryRun: Boolean(request?.dryRun) },
           );
-          if (result.again) {
-            deps.done?.(ctx, { pubKey: ctx.key, again: true });
-          }
+          if (result.again) deps.done?.(ctx, { pubKey: ctx.key, again: true });
           return result.status;
         },
       ),

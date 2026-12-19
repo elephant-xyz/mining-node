@@ -75,7 +75,7 @@ export async function transformBatch(
   }
 }
 
-function atlasClient(dryRun: boolean): AtlasClient {
+export function atlasClient(dryRun: boolean): AtlasClient {
   if (dryRun) return { page: publicPage };
   const token = process.env.ATLAS_GITHUB_TOKEN;
   if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");

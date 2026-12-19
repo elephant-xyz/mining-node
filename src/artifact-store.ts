@@ -89,8 +89,9 @@ async function assertRegularFile(filePath: string, label: string) {
 
 export async function inspectArtifactFile(
   localPath: string,
+  label = "staged artifact",
 ): Promise<ArtifactIntegrity> {
-  await assertRegularFile(localPath, "staged artifact");
+  await assertRegularFile(localPath, label);
   return hashStream(createReadStream(localPath));
 }
 

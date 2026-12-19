@@ -8,7 +8,7 @@ import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import type { Cli } from "../src/mortgage-publish.ts";
+import type { AtlasClient, Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -279,6 +279,7 @@ export async function setupSharedNode(
   countyConfig: Record<string, unknown>,
   cli: Cli,
   hooks?: HarnessHooks,
+  atlas?: AtlasClient,
 ) {
   const cfg = readConfig(
     JSON.stringify({
@@ -296,6 +297,7 @@ export async function setupSharedNode(
     root,
     gate: openGate,
     resolve: async () => ({ cli, version: "2.11.0-test" }),
+    atlas,
   });
   const h = createRuntimeHarness(
     runtime.definitions as unknown as ServiceDef[],
