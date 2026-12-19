@@ -533,7 +533,6 @@ export function sharedPublisher(deps: {
   ): { status: SharedPublisherStatus; again: boolean } {
     if (failure.kind === "aborted") {
       s.stage = "idle";
-      delete s.errorPin;
       s.updatedAt = at;
       ctx.set("status", s);
       return { status: publicStatus(s), again: false };
@@ -572,7 +571,6 @@ export function sharedPublisher(deps: {
   ) {
     s.stage = stage;
     s.lastAttempt = at;
-    delete s.errorPin;
     delete s.failingSince;
     delete s.retryAttempt;
     delete s.nextRetryAt;
