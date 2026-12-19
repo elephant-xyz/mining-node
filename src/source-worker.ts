@@ -50,6 +50,7 @@ import type { Gate } from "./runner.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type SharedCounty = SharedInputCountyConfig & { county: string };
+type Retry = { date: string; run: string; due: number; attempt: number };
 
 export type SourceWorkerStatus = {
   sourceId?: string;
@@ -59,7 +60,7 @@ export type SourceWorkerStatus = {
   cursor?: string;
   recent?: Window & { through: string };
   lastRecent?: string;
-  retries?: { date: string; run: string; due: number; attempt: number }[];
+  retries?: Retry[];
   listDone?: boolean;
   bulkDone?: boolean;
   blockedUntil?: number;
@@ -85,14 +86,9 @@ type StagedRecord = {
 };
 type CommittedRecord = StagedRecord & { archive: StorageArchiveRef };
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
-type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
-  pass?: string;
-  retries?: Retry[];
   retried?: boolean;
   list?: string;
-  listDone?: boolean;
-  bulkDone?: boolean;
 };
 
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;

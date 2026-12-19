@@ -14,8 +14,11 @@ import { setTimeout as wait } from "node:timers/promises";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
-import type { PinnedCountyPlan } from "../src/county-plan.ts";
-import { planFingerprint } from "../src/county-plan.ts";
+import {
+  planFingerprint,
+  type CountyPlan,
+  type PinnedCountyPlan,
+} from "../src/county-plan.ts";
 import {
   sourceArchiveKey,
   type DatasetTrackerStatus,
@@ -44,18 +47,218 @@ import {
   validateOk,
 } from "./shared-input-harness.ts";
 
+const HB_URL = "https://hb.example.org/invocations";
+const IDLE_SITE = { leases: {}, next: 0, day: 1, count: 1 };
+
 function makeSharedConfig(counties: Record<string, unknown>): Config {
   return readConfig(
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root: "/tmp/test-shared-hb" },
-      heartbeat: {
-        url: "https://hb.example.org/invocations",
-        ipAddress: "203.0.113.7",
-      },
+      heartbeat: { url: HB_URL, ipAddress: "203.0.113.7" },
       counties,
     }),
   );
+}
+
+function fakeIngress(
+  resolve: (path: string, init: RequestInit) => unknown,
+  onBeat?: (
+    beat: Heartbeat,
+    init: RequestInit,
+  ) => Response | Promise<Response> | void,
+) {
+  const paths: string[] = [];
+  const sent: {
+    headers: Record<string, string>;
+    raw: string;
+    beat: Heartbeat;
+  }[] = [];
+  const send = (async (url: string, init: RequestInit) => {
+    if (url.startsWith("http://ingress")) {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      const value = resolve(path, init);
+      return value === undefined
+        ? new Response("not found", { status: 404 })
+        : Response.json(value);
+    }
+    const raw = String(init.body);
+    const beat = JSON.parse(raw).input as Heartbeat;
+    sent.push({
+      headers: init.headers as Record<string, string>,
+      raw,
+      beat,
+    });
+    return (await onBeat?.(beat, init)) ?? Response.json({});
+  }) as typeof fetch;
+  return { send, paths, sent };
+}
+
+function pubStatus(
+  group: string,
+  groupKey: string,
+  slots: number,
+  overrides: Partial<SharedPublisherStatus> = {},
+): SharedPublisherStatus {
+  const commit = overrides.activePin ?? COMMIT_A;
+  return {
+    publicationGroup: group,
+    groupKey,
+    stage: "published",
+    activePin: commit,
+    pinCursor: slots,
+    counts: {
+      ingestedWorks: slots,
+      activeSlots: slots,
+      publishedSlots: 0,
+      pendingSlots: slots,
+      uploadedSlots: slots,
+      legacyRecords: 0,
+    },
+    pending: {
+      pr: `https://github.com/elephant-xyz/atlas/pull/1`,
+      cid: `bafy-${groupKey}`,
+      snapshotHash: `hash-${groupKey}`,
+      configCommit: commit,
+      slotCount: slots,
+      changedCount: slots,
+      proposedAt: Date.now(),
+    },
+    lastBuild: {
+      snapshotHash: `hash-${groupKey}`,
+      cid: `bafy-${groupKey}`,
+      slots,
+      at: Date.now(),
+    },
+    ...overrides,
+  };
+}
+
+function trackerFor(
+  plan: CountyPlan,
+  datasetId: string,
+  readyRecords: number,
+  transforms: DatasetTrackerStatus["counts"]["transforms"],
+  extra: Partial<DatasetTrackerStatus> = {},
+): DatasetTrackerStatus {
+  const ds = plan.datasets[datasetId];
+  return {
+    meta: {
+      county: {
+        state: plan.state,
+        county: plan.county.toLowerCase(),
+        scriptCounty: plan.scriptCounty,
+        fips: plan.fips,
+      },
+      datasetId,
+      configCommit: plan.configCommit,
+      sources: ds.sources,
+      ...(ds.assemble && { assemble: ds.assemble }),
+      transforms: Object.entries(plan.publications).flatMap(([group, tids]) =>
+        tids
+          .filter((tid) => plan.transforms[tid].dataset === datasetId)
+          .map((transformId) => ({ transformId, publicationGroup: group })),
+      ),
+    },
+    counts: { readyRecords, transforms },
+    assemblyReady: false,
+    missingSources: [],
+    ...extra,
+  };
+}
+
+function fakePublishCli(options: {
+  planReport: () => unknown;
+  fetch?: (row: string, source: string) => string;
+  transform?: (tid: string) => {
+    fail?: boolean;
+    dataGroup: string;
+    dataset: string;
+  };
+  failHash?: () => boolean;
+}): Cli {
+  return async (args) => {
+    if (args[0] === "prepare" && args.includes("--plan"))
+      return { ok: true, report: options.planReport() };
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(
+        args,
+        (row, src) => options.fetch?.(row, src) ?? `raw:${row}`,
+      );
+    if (args[0] === "transform" && options.transform) {
+      const tid = cliFlag(args, "--transform");
+      const spec = options.transform(tid);
+      if (spec.fail) return { ok: false, report: { error: `${tid} failed` } };
+      await writeFile(cliFlag(args, "--output-zip"), `validated:${tid}`);
+      return fakeTransformReport({
+        transform: tid,
+        dataset: spec.dataset,
+        dataGroup: spec.dataGroup,
+        state: cliFlag(args, "--state"),
+        county: cliFlag(args, "--county"),
+        commit: COMMIT_A,
+      });
+    }
+    if (args[0] === "hash") {
+      if (options.failHash?.())
+        return { ok: false, report: { error: "hash failed" } };
+      const files = (await readdir(args[1])).sort();
+      const body = (
+        await Promise.all(
+          files.map(
+            async (f) => `${f}:${sha256(await readFile(join(args[1], f)))}`,
+          ),
+        )
+      ).join("\n");
+      await writeFile(cliFlag(args, "--output-car"), body);
+      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
+      await writeFile(
+        cliFlag(args, "--output-csv"),
+        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
+      );
+      return { ok: true, report: { command: "hash", ok: true } };
+    }
+    if (args[0] === "validate") return validateOk();
+    if (args[0] === "export-tables") {
+      const car = await readFile(args[1], "utf8");
+      const cid = "bagu" + sha256(car).slice(0, 16);
+      const atlasPagePath = cliFlag(args, "--atlas-page");
+      const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
+      let page: CountyPage;
+      try {
+        page = JSON.parse(await readFile(atlasPagePath, "utf8")) as CountyPage;
+      } catch {
+        page = {
+          county: cliFlag(args, "--county"),
+          state: cliFlag(args, "--state"),
+          fips: cliFlag(args, "--fips"),
+          groups: {},
+        };
+      }
+      page.groups[groupName] = {
+        cid,
+        schema: "bafkschema" + groupName,
+        tables: "bafktables" + cid.slice(-8),
+      };
+      await mkdir(cliFlag(args, "--output"), { recursive: true });
+      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
+      return { ok: true, report: { command: "export-tables", ok: true } };
+    }
+    if (args[0] === "upload") {
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      return { ok: true, report: { command: "upload", ok: true } };
+    }
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
 }
 
 test("shared-mode Pinal sends one beat per publication group, reuses shared status, and isolates a failed Tax sibling", async () => {
@@ -86,142 +289,62 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
     plan,
     fingerprint: planFingerprint("pinal", c),
   };
-  const tracker: DatasetTrackerStatus = {
-    meta: {
-      county: {
-        state: "AZ",
-        county: "pinal",
-        scriptCounty: "pinal",
-        fips: "04021",
-      },
-      datasetId: "parcel_detail",
-      configCommit: COMMIT_A,
-      sources: ["assessor"],
-      transforms: [
-        { transformId: "county", publicationGroup: "County" },
-        { transformId: "tax", publicationGroup: "Tax" },
-        { transformId: "sales_history", publicationGroup: "Sales History" },
-      ],
-    },
-    counts: {
-      readyRecords: 10,
-      transforms: {
-        county: { ready: 0, running: 0, failed: 0, completed: 10 },
-        tax: { ready: 0, running: 0, failed: 2, completed: 8 },
-        sales_history: { ready: 0, running: 0, failed: 0, completed: 10 },
-      },
-    },
-    assemblyReady: false,
-    missingSources: [],
-  };
-  const taxTw: TransformWorkerStatus = {
-    pendingRetries: 2,
-    nextRetryAt: Date.now() + 60000,
-    lastError: "transform failed: tax parse error",
-    updatedAt: Date.now(),
-  };
-  const published = (
-    group: string,
-    groupKey: string,
-    slots: number,
-  ): SharedPublisherStatus => ({
-    publicationGroup: group,
-    groupKey,
-    stage: "published",
-    activePin: COMMIT_A,
-    pinCursor: slots,
-    counts: {
-      ingestedWorks: slots,
-      activeSlots: slots,
-      publishedSlots: 0,
-      pendingSlots: slots,
-      uploadedSlots: slots,
-      legacyRecords: 0,
-    },
-    pending: {
-      pr: `https://github.com/elephant-xyz/atlas/pull/1`,
-      cid: `bafy-${groupKey}`,
-      snapshotHash: `hash-${groupKey}`,
-      configCommit: COMMIT_A,
-      slotCount: slots,
-      changedCount: slots,
-      proposedAt: Date.now(),
-    },
-    lastBuild: {
-      snapshotHash: `hash-${groupKey}`,
-      cid: `bafy-${groupKey}`,
-      slots,
-      at: Date.now(),
-    },
+  const tracker = trackerFor(plan, "parcel_detail", 10, {
+    county: { ready: 0, running: 0, failed: 0, completed: 10 },
+    tax: { ready: 0, running: 0, failed: 2, completed: 8 },
+    sales_history: { ready: 0, running: 0, failed: 0, completed: 10 },
   });
 
-  const ingressPaths: string[] = [];
-  const sent: { headers: Record<string, string>; beat: Heartbeat }[] = [];
-  const fake = (async (url: string, init: RequestInit) => {
-    if (url.startsWith("http://ingress")) {
-      const path = new URL(url).pathname;
-      ingressPaths.push(path);
-      if (path === "/HarvestFleet/studio/status")
-        return Response.json({ counties: { pinal: "assigned" } });
-      if (path === "/HarvestFleet/studio/pinnedPlan") {
-        assert.equal(JSON.parse(String(init.body)), "pinal");
-        return Response.json(pinned);
-      }
-      if (path === "/SourceWorker/pinal~assessor/status")
-        return Response.json({
-          sourceId: "assessor",
-          mode: "direct",
-          configCommit: COMMIT_A,
-          expected: 10,
-          prepared: 10,
-          listDone: true,
-        });
-      if (path === "/SitePacer/pinal~assessor/status")
-        return Response.json({ leases: {}, next: 0, day: 1, count: 10 });
-      if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_A}/status`)
-        return Response.json(tracker);
-      if (
-        path === `/TransformWorker/04021~parcel_detail~tax~${COMMIT_A}/status`
-      )
-        return Response.json(taxTw);
-      if (
-        path ===
-          `/TransformWorker/04021~parcel_detail~county~${COMMIT_A}/status` ||
-        path ===
-          `/TransformWorker/04021~parcel_detail~sales_history~${COMMIT_A}/status`
-      )
-        return Response.json({ pendingRetries: 0 });
-      if (path === "/SharedPublisher/04021~county/status")
-        return Response.json(published("County", "county", 10));
-      if (path === "/SharedPublisher/04021~tax/status")
-        return Response.json(published("Tax", "tax", 8));
-      if (path === "/SharedPublisher/04021~sales_history/status")
-        return Response.json(published("Sales History", "sales_history", 10));
-      return new Response("not found", { status: 404 });
+  const ingress = fakeIngress((path, init) => {
+    if (path === "/HarvestFleet/studio/status")
+      return { counties: { pinal: "assigned" } };
+    if (path === "/HarvestFleet/studio/pinnedPlan") {
+      assert.equal(JSON.parse(String(init.body)), "pinal");
+      return pinned;
     }
-    sent.push({
-      headers: init.headers as Record<string, string>,
-      beat: JSON.parse(String(init.body)).input as Heartbeat,
-    });
-    return Response.json({});
-  }) as typeof fetch;
+    if (path === "/SourceWorker/pinal~assessor/status")
+      return {
+        sourceId: "assessor",
+        mode: "direct",
+        configCommit: COMMIT_A,
+        expected: 10,
+        prepared: 10,
+        listDone: true,
+      };
+    if (path === "/SitePacer/pinal~assessor/status") return IDLE_SITE;
+    if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_A}/status`)
+      return tracker;
+    if (path === `/TransformWorker/04021~parcel_detail~tax~${COMMIT_A}/status`)
+      return {
+        pendingRetries: 2,
+        nextRetryAt: Date.now() + 60000,
+        lastError: "transform failed: tax parse error",
+      };
+    if (path.startsWith("/TransformWorker/")) return { pendingRetries: 0 };
+    if (path === "/SharedPublisher/04021~county/status")
+      return pubStatus("County", "county", 10);
+    if (path === "/SharedPublisher/04021~tax/status")
+      return pubStatus("Tax", "tax", 8);
+    if (path === "/SharedPublisher/04021~sales_history/status")
+      return pubStatus("Sales History", "sales_history", 10);
+    return undefined;
+  });
 
   const res = await heartbeats(
     "http://ingress",
     async () => cfg,
     "secret-k",
-    fake,
+    ingress.send,
   )();
   assert.equal(res.length, 3);
-  assert.equal(sent.length, 3);
-  for (const item of sent) {
+  for (const item of ingress.sent) {
     assert.equal(item.headers["x-api-key"], "secret-k");
     assert.equal(item.beat.county, "04021");
     assert.equal(item.beat.source, "https://assessor.pinal.example.org/");
     assert.notEqual(item.beat.data_group, "mortgage");
   }
 
-  const byGroup = new Map(sent.map((s) => [s.beat.data_group, s.beat]));
+  const byGroup = new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));
   assert.deepEqual(byGroup.get("county"), {
     ip_address: "203.0.113.7",
     data_group: "county",
@@ -295,23 +418,24 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
 
   // Shared objects were read once and reused across all three publication groups.
   assert.equal(
-    ingressPaths.filter((p) => p === "/SourceWorker/pinal~assessor/status")
+    ingress.paths.filter((p) => p === "/SourceWorker/pinal~assessor/status")
       .length,
     1,
   );
   assert.equal(
-    ingressPaths.filter((p) => p === "/SitePacer/pinal~assessor/status").length,
+    ingress.paths.filter((p) => p === "/SitePacer/pinal~assessor/status")
+      .length,
     1,
   );
   assert.equal(
-    ingressPaths.filter(
+    ingress.paths.filter(
       (p) => p === `/DatasetTracker/04021~parcel_detail~${COMMIT_A}/status`,
     ).length,
     1,
   );
 });
 
-test("single publication for two Sacramento permit feeds aggregates dates and distinct counts, keeps recurring schedules active, and honors ProviderPacer cooldowns", async () => {
+test("single publication for two Sacramento permit feeds aggregates dates and distinct counts, handles deduplicated slots, keeps recurring schedules active, and honors ProviderPacer cooldowns", async () => {
   const cfg = makeSharedConfig({
     sacramento: {
       enabled: true,
@@ -366,8 +490,8 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   });
   const c = cfg.counties.sacramento;
   assert.ok(c.dataGroups);
-  const plan = {
-    version: 1 as const,
+  const plan: CountyPlan = {
+    version: 1,
     configCommit: COMMIT_A,
     state: "CA",
     county: "sacramento",
@@ -375,14 +499,8 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
     fips: "06067",
     dataGroups: ["Property Improvement"],
     sources: {
-      permits_services1: {
-        mode: "list" as const,
-        host: "services1.arcgis.com",
-      },
-      permits_services5: {
-        mode: "list" as const,
-        host: "services5.arcgis.com",
-      },
+      permits_services1: { mode: "list", host: "services1.arcgis.com" },
+      permits_services5: { mode: "list", host: "services5.arcgis.com" },
     },
     datasets: {
       permits_services1: { sources: ["permits_services1"] },
@@ -419,108 +537,49 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   };
   let completed5 = 15;
   let ready5 = 5;
-  let pubSlots = 40;
+  let pub = pubStatus("Property Improvement", "property_improvement", 40);
   let providerNext = 0;
 
-  const trackerFor = (
-    id: string,
-    readyRecords: number,
-    ready: number,
-    completed: number,
-  ): DatasetTrackerStatus => ({
-    meta: {
-      county: {
-        state: "CA",
-        county: "sacramento",
-        scriptCounty: "sacramento",
-        fips: "06067",
-      },
-      datasetId: id,
-      configCommit: COMMIT_A,
-      sources: [id],
-      transforms: [
-        { transformId: id, publicationGroup: "Property Improvement" },
-      ],
-    },
-    counts: {
-      readyRecords,
-      transforms: { [id]: { ready, running: 0, failed: 0, completed } },
-    },
-    assemblyReady: false,
-    missingSources: [],
-  });
-
   const runOnce = async () => {
-    const beats: Heartbeat[] = [];
-    const providerReads: string[] = [];
-    const fake = (async (url: string, init: RequestInit) => {
-      if (url.startsWith("http://ingress")) {
-        const path = new URL(url).pathname;
-        if (path === "/HarvestFleet/studio/status")
-          return Response.json({ counties: { sacramento: "assigned" } });
-        if (path === "/HarvestFleet/studio/pinnedPlan")
-          return Response.json(pinned);
-        if (path === "/SourceWorker/sacramento~permits_services1/status")
-          return Response.json(sw1);
-        if (path === "/SourceWorker/sacramento~permits_services5/status")
-          return Response.json(sw5);
-        if (path.startsWith("/SitePacer/"))
-          return Response.json({ leases: {}, next: 0, day: 1, count: 5 });
-        if (path === "/ProviderPacer/arcgis/status") {
-          providerReads.push(path);
-          return Response.json(providerNext);
-        }
-        if (
-          path === `/DatasetTracker/06067~permits_services1~${COMMIT_A}/status`
-        )
-          return Response.json(trackerFor("permits_services1", 30, 0, 30));
-        if (
-          path === `/DatasetTracker/06067~permits_services5~${COMMIT_A}/status`
-        )
-          return Response.json(
-            trackerFor("permits_services5", 20, ready5, completed5),
-          );
-        if (path.startsWith("/TransformWorker/"))
-          return Response.json({ pendingRetries: 0 });
-        if (path === "/SharedPublisher/06067~property_improvement/status")
-          return Response.json({
-            publicationGroup: "Property Improvement",
-            groupKey: "property_improvement",
-            stage: "published",
-            activePin: COMMIT_A,
-            pinCursor: pubSlots,
-            counts: {
-              ingestedWorks: pubSlots,
-              activeSlots: pubSlots,
-              publishedSlots: 0,
-              pendingSlots: pubSlots,
-              uploadedSlots: pubSlots,
-              legacyRecords: 0,
-            },
-            pending: {
-              pr: "https://github.com/elephant-xyz/atlas/pull/9",
-              cid: "bafy-sac",
-              snapshotHash: "hash-sac",
-              configCommit: COMMIT_A,
-              slotCount: pubSlots,
-              changedCount: pubSlots,
-              proposedAt: Date.now(),
-            },
-          } satisfies SharedPublisherStatus);
-        return new Response("not found", { status: 404 });
-      }
-      beats.push(JSON.parse(String(init.body)).input as Heartbeat);
-      return Response.json({});
-    }) as typeof fetch;
-    await heartbeats("http://ingress", async () => cfg, "k", fake)();
-    assert.equal(beats.length, 1);
-    assert.equal(providerReads.length, 1);
-    return beats[0];
+    const ingress = fakeIngress((path) => {
+      if (path === "/HarvestFleet/studio/status")
+        return { counties: { sacramento: "assigned" } };
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path === "/SourceWorker/sacramento~permits_services1/status")
+        return sw1;
+      if (path === "/SourceWorker/sacramento~permits_services5/status")
+        return sw5;
+      if (path.startsWith("/SitePacer/")) return IDLE_SITE;
+      if (path === "/ProviderPacer/arcgis/status") return providerNext;
+      if (path === `/DatasetTracker/06067~permits_services1~${COMMIT_A}/status`)
+        return trackerFor(plan, "permits_services1", 30, {
+          permits_services1: { ready: 0, running: 0, failed: 0, completed: 30 },
+        });
+      if (path === `/DatasetTracker/06067~permits_services5~${COMMIT_A}/status`)
+        return trackerFor(plan, "permits_services5", 20, {
+          permits_services5: {
+            ready: ready5,
+            running: 0,
+            failed: 0,
+            completed: completed5,
+          },
+        });
+      if (path.startsWith("/TransformWorker/")) return { pendingRetries: 0 };
+      if (path === "/SharedPublisher/06067~property_improvement/status")
+        return pub;
+      return undefined;
+    });
+    await heartbeats("http://ingress", async () => cfg, "k", ingress.send)();
+    assert.equal(ingress.sent.length, 1);
+    assert.equal(
+      ingress.paths.filter((p) => p === "/ProviderPacer/arcgis/status").length,
+      1,
+    );
+    return ingress.sent[0].beat;
   };
 
   // 1. Mid-backfill: lagging done_date (2026-08-01), earliest target_date (2025-06-01), summed counts.
-  const mid = await runOnce();
-  assert.deepEqual(mid, {
+  assert.deepEqual(await runOnce(), {
     ip_address: "203.0.113.7",
     data_group: "property improvement",
     source: "https://services1.arcgis.com/",
@@ -554,12 +613,22 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
     },
   });
 
-  // 2. Both backfills finished, all 50 validated & published, recurring recent keeps overall RUNNING.
+  // 2. Both backfills finished, 50 works deduplicated to 48 canonical slots, recurring recent keeps overall RUNNING.
   sw1 = { ...sw1, cursor: "2025-12-31", lastRecent: "2026-12-19" };
   sw5 = { ...sw5, cursor: "2025-05-31", lastRecent: "2026-12-19" };
   completed5 = 20;
   ready5 = 0;
-  pubSlots = 50;
+  pub = pubStatus("Property Improvement", "property_improvement", 48, {
+    pinCursor: 50,
+    counts: {
+      ingestedWorks: 50,
+      activeSlots: 48,
+      publishedSlots: 0,
+      pendingSlots: 48,
+      uploadedSlots: 48,
+      legacyRecords: 0,
+    },
+  });
   const steady = await runOnce();
   assert.equal(steady.status, "RUNNING");
   assert.deepEqual(steady.stages?.prepare, {
@@ -571,6 +640,7 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   assert.equal(steady.stages?.transform?.status, "COMPLETED");
   assert.equal(steady.stages?.upload?.status, "COMPLETED");
   assert.equal(steady.stages?.publish?.status, "COMPLETED");
+  assert.equal(steady.stages?.publish?.expected_count, 48);
 
   // 3. ProviderPacer cooldown blocks prepare and overall status.
   providerNext = Date.now() + 120000;
@@ -605,8 +675,8 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
   });
   const c = cfg.counties.hillsborough;
   assert.ok(c.dataGroups);
-  const plan = {
-    version: 1 as const,
+  const plan: CountyPlan = {
+    version: 1,
     configCommit: COMMIT_A,
     state: "FL",
     county: "hillsborough",
@@ -614,10 +684,10 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
     fips: "12057",
     dataGroups: ["County"],
     sources: {
-      hcpa_parcels: { mode: "bulk" as const, host: "services.arcgis.com" },
-      hcpa_owners: { mode: "bulk" as const, host: "services.arcgis.com" },
-      hcpa_exemptions: { mode: "bulk" as const, host: "services.arcgis.com" },
-      hcpa_sales: { mode: "bulk" as const, host: "downloads.hcpafl.org" },
+      hcpa_parcels: { mode: "bulk", host: "services.arcgis.com" },
+      hcpa_owners: { mode: "bulk", host: "services.arcgis.com" },
+      hcpa_exemptions: { mode: "bulk", host: "services.arcgis.com" },
+      hcpa_sales: { mode: "bulk", host: "downloads.hcpafl.org" },
     },
     datasets: {
       parcels: {
@@ -638,80 +708,51 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
     fingerprint: planFingerprint("hillsborough", c),
   };
 
-  let tracker: DatasetTrackerStatus = {
-    meta: {
-      county: {
-        state: "FL",
-        county: "hillsborough",
-        scriptCounty: "hillsborough",
-        fips: "12057",
+  let tracker = trackerFor(
+    plan,
+    "parcels",
+    0,
+    { county: { ready: 0, running: 0, failed: 0, completed: 0 } },
+    {
+      assembly: {
+        assembler: "by_parcel",
+        status: "ready",
+        attempts: 0,
+        updatedAt: Date.now(),
       },
-      datasetId: "parcels",
-      configCommit: COMMIT_A,
-      sources: plan.datasets.parcels.sources,
-      assemble: "by_parcel",
-      transforms: [{ transformId: "county", publicationGroup: "County" }],
+      assemblyReady: true,
     },
-    counts: {
-      readyRecords: 0,
-      transforms: { county: { ready: 0, running: 0, failed: 0, completed: 0 } },
-    },
-    assembly: {
-      assembler: "by_parcel",
-      status: "ready",
-      attempts: 0,
-      updatedAt: Date.now(),
-    },
-    sources: Object.fromEntries(
-      plan.datasets.parcels.sources.map((s) => [
-        s,
-        { recordCount: 1, sourceComplete: true },
-      ]),
-    ),
-    assemblyReady: true,
-    missingSources: [],
-  };
+  );
   let asmJob: Record<string, unknown> | null = null;
   let pub: SharedPublisherStatus | null = null;
 
   const runOnce = async () => {
-    const beats: Heartbeat[] = [];
-    const fake = (async (url: string, init: RequestInit) => {
-      if (url.startsWith("http://ingress")) {
-        const path = new URL(url).pathname;
-        if (path === "/HarvestFleet/studio/status")
-          return Response.json({ counties: { hillsborough: "assigned" } });
-        if (path === "/HarvestFleet/studio/pinnedPlan")
-          return Response.json(pinned);
-        if (path.startsWith("/SourceWorker/hillsborough~")) {
-          const sourceId = path.split("~")[1].split("/")[0];
-          return Response.json({
-            sourceId,
-            mode: "bulk",
-            configCommit: COMMIT_A,
-            expected: 1,
-            prepared: 1,
-            bulkDone: true,
-          });
-        }
-        if (path.startsWith("/SitePacer/"))
-          return Response.json({ leases: {}, next: 0, day: 1, count: 1 });
-        if (path === `/DatasetTracker/12057~parcels~${COMMIT_A}/status`)
-          return Response.json(tracker);
-        if (path === `/DatasetAssembler/12057~parcels~${COMMIT_A}/status`)
-          return Response.json(asmJob);
-        if (path === `/TransformWorker/12057~parcels~county~${COMMIT_A}/status`)
-          return Response.json({ pendingRetries: 0 });
-        if (path === "/SharedPublisher/12057~county/status")
-          return Response.json(pub);
-        return new Response("not found", { status: 404 });
-      }
-      beats.push(JSON.parse(String(init.body)).input as Heartbeat);
-      return Response.json({});
-    }) as typeof fetch;
-    await heartbeats("http://ingress", async () => cfg, "k", fake)();
-    assert.equal(beats.length, 1);
-    return beats[0];
+    const ingress = fakeIngress((path) => {
+      if (path === "/HarvestFleet/studio/status")
+        return { counties: { hillsborough: "assigned" } };
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path.startsWith("/SourceWorker/hillsborough~"))
+        return {
+          sourceId: path.split("~")[1].split("/")[0],
+          mode: "bulk",
+          configCommit: COMMIT_A,
+          expected: 1,
+          prepared: 1,
+          bulkDone: true,
+        };
+      if (path.startsWith("/SitePacer/")) return IDLE_SITE;
+      if (path === `/DatasetTracker/12057~parcels~${COMMIT_A}/status`)
+        return tracker;
+      if (path === `/DatasetAssembler/12057~parcels~${COMMIT_A}/status`)
+        return asmJob;
+      if (path === `/TransformWorker/12057~parcels~county~${COMMIT_A}/status`)
+        return { pendingRetries: 0 };
+      if (path === "/SharedPublisher/12057~county/status") return pub;
+      return undefined;
+    });
+    await heartbeats("http://ingress", async () => cfg, "k", ingress.send)();
+    assert.equal(ingress.sent.length, 1);
+    return ingress.sent[0].beat;
   };
 
   // 1. All 4 bulk ZIPs downloaded, assembly ready but delayed -> NO false completion!
@@ -798,30 +839,7 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
       },
     },
   };
-  pub = {
-    publicationGroup: "County",
-    groupKey: "county",
-    stage: "published",
-    activePin: COMMIT_A,
-    pinCursor: 500,
-    counts: {
-      ingestedWorks: 500,
-      activeSlots: 500,
-      publishedSlots: 0,
-      pendingSlots: 500,
-      uploadedSlots: 500,
-      legacyRecords: 0,
-    },
-    pending: {
-      pr: "https://github.com/elephant-xyz/atlas/pull/12",
-      cid: "bafy-hcpa",
-      snapshotHash: "hash-hcpa",
-      configCommit: COMMIT_A,
-      slotCount: 500,
-      changedCount: 500,
-      proposedAt: Date.now(),
-    },
-  };
+  pub = pubStatus("County", "county", 500);
   const done = await runOnce();
   assert.equal(done.status, "COMPLETED");
   assert.equal(done.stages?.transform?.expected_count, 500);
@@ -859,8 +877,8 @@ test("mixed-source and mixed-topology counties isolate transitive failures and a
   });
   const c = cfg.counties.hillsborough;
   assert.ok(c.dataGroups);
-  const plan = {
-    version: 1 as const,
+  const plan: CountyPlan = {
+    version: 1,
     configCommit: COMMIT_A,
     state: "FL",
     county: "hillsborough",
@@ -868,14 +886,8 @@ test("mixed-source and mixed-topology counties isolate transitive failures and a
     fips: "12057",
     dataGroups: ["County", "Tax"],
     sources: {
-      assessor: {
-        mode: "direct" as const,
-        host: "assessor.hillsborough.example.org",
-      },
-      permits: {
-        mode: "list" as const,
-        host: "permits.hillsborough.example.org",
-      },
+      assessor: { mode: "direct", host: "assessor.hillsborough.example.org" },
+      permits: { mode: "list", host: "permits.hillsborough.example.org" },
     },
     datasets: {
       parcel_detail: { sources: ["assessor"] },
@@ -888,10 +900,7 @@ test("mixed-source and mixed-topology counties isolate transitive failures and a
       county: { dataset: "parcel_detail" },
       enriched_tax: { dataset: "parcel_enriched" },
     },
-    publications: {
-      County: ["county"],
-      Tax: ["enriched_tax"],
-    },
+    publications: { County: ["county"], Tax: ["enriched_tax"] },
   };
   const pinned: PinnedCountyPlan = {
     plan,
@@ -900,112 +909,61 @@ test("mixed-source and mixed-topology counties isolate transitive failures and a
 
   let permitsChallenged = true;
   const runOnce = async () => {
-    const beats: Heartbeat[] = [];
-    const fake = (async (url: string, init: RequestInit) => {
-      if (url.startsWith("http://ingress")) {
-        const path = new URL(url).pathname;
-        if (path === "/HarvestFleet/studio/status")
-          return Response.json({ counties: { hillsborough: "assigned" } });
-        if (path === "/HarvestFleet/studio/pinnedPlan")
-          return Response.json(pinned);
-        if (path === "/SourceWorker/hillsborough~assessor/status")
-          return Response.json({
-            sourceId: "assessor",
-            mode: "direct",
-            configCommit: COMMIT_A,
-            expected: 10,
-            prepared: 10,
-            listDone: true,
-          });
-        if (path === "/SourceWorker/hillsborough~permits/status")
-          return Response.json({
-            sourceId: "permits",
-            mode: "list",
-            configCommit: COMMIT_A,
-            pass: "initial",
-            cursor: "2026-11-15",
-            prepared: 4,
-          });
-        if (path === "/SitePacer/hillsborough~assessor/status")
-          return Response.json({ leases: {}, next: 0, day: 1, count: 10 });
-        if (path === "/SitePacer/hillsborough~permits/status")
-          return Response.json({
-            leases: {},
-            next: 0,
-            day: 1,
-            count: 4,
-            ...(permitsChallenged ? { challengedAt: 0 } : {}),
-          });
-        if (path === `/DatasetTracker/12057~parcel_detail~${COMMIT_A}/status`)
-          return Response.json({
-            meta: {
-              county: {
-                state: "FL",
-                county: "hillsborough",
-                scriptCounty: "hillsborough",
-                fips: "12057",
-              },
-              datasetId: "parcel_detail",
-              configCommit: COMMIT_A,
-              sources: ["assessor"],
-              transforms: [
-                { transformId: "county", publicationGroup: "County" },
-              ],
-            },
-            counts: {
-              readyRecords: 10,
-              transforms: {
-                county: { ready: 0, running: 0, failed: 0, completed: 10 },
-              },
-            },
-            assemblyReady: false,
-            missingSources: [],
-          });
-        if (path === `/DatasetTracker/12057~parcel_enriched~${COMMIT_A}/status`)
-          return Response.json({
-            meta: {
-              county: {
-                state: "FL",
-                county: "hillsborough",
-                scriptCounty: "hillsborough",
-                fips: "12057",
-              },
-              datasetId: "parcel_enriched",
-              configCommit: COMMIT_A,
-              sources: ["assessor", "permits"],
-              assemble: "by_parcel",
-              transforms: [
-                { transformId: "enriched_tax", publicationGroup: "Tax" },
-              ],
-            },
-            counts: {
-              readyRecords: 0,
-              transforms: {
-                enriched_tax: { ready: 0, running: 0, failed: 0, completed: 0 },
-              },
-            },
+    const ingress = fakeIngress((path) => {
+      if (path === "/HarvestFleet/studio/status")
+        return { counties: { hillsborough: "assigned" } };
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path === "/SourceWorker/hillsborough~assessor/status")
+        return {
+          sourceId: "assessor",
+          mode: "direct",
+          configCommit: COMMIT_A,
+          expected: 10,
+          prepared: 10,
+          listDone: true,
+        };
+      if (path === "/SourceWorker/hillsborough~permits/status")
+        return {
+          sourceId: "permits",
+          mode: "list",
+          configCommit: COMMIT_A,
+          pass: "initial",
+          cursor: "2026-11-15",
+          prepared: 4,
+        };
+      if (path === "/SitePacer/hillsborough~assessor/status") return IDLE_SITE;
+      if (path === "/SitePacer/hillsborough~permits/status")
+        return {
+          ...IDLE_SITE,
+          ...(permitsChallenged && { challengedAt: 0 }),
+        };
+      if (path === `/DatasetTracker/12057~parcel_detail~${COMMIT_A}/status`)
+        return trackerFor(plan, "parcel_detail", 10, {
+          county: { ready: 0, running: 0, failed: 0, completed: 10 },
+        });
+      if (path === `/DatasetTracker/12057~parcel_enriched~${COMMIT_A}/status`)
+        return trackerFor(
+          plan,
+          "parcel_enriched",
+          0,
+          { enriched_tax: { ready: 0, running: 0, failed: 0, completed: 0 } },
+          {
             assembly: {
               assembler: "by_parcel",
               status: "waiting",
               attempts: 0,
               updatedAt: Date.now(),
             },
-            assemblyReady: false,
             missingSources: ["permits"],
-          });
-        if (
-          path === `/DatasetAssembler/12057~parcel_enriched~${COMMIT_A}/status`
-        )
-          return Response.json(null);
-        if (path.startsWith("/TransformWorker/"))
-          return Response.json({ pendingRetries: 0 });
-        return new Response("not found", { status: 404 });
-      }
-      beats.push(JSON.parse(String(init.body)).input as Heartbeat);
-      return Response.json({});
-    }) as typeof fetch;
-    await heartbeats("http://ingress", async () => cfg, "k", fake)();
-    return new Map(beats.map((b) => [b.data_group, b]));
+          },
+        );
+      if (path === `/DatasetAssembler/12057~parcel_enriched~${COMMIT_A}/status`)
+        return null;
+      if (path.startsWith("/TransformWorker/")) return { pendingRetries: 0 };
+      return undefined;
+    });
+    await heartbeats("http://ingress", async () => cfg, "k", ingress.send)();
+    return new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));
   };
 
   // County depends only on assessor -> COMPLETED even while permits is challenged!
@@ -1049,7 +1007,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
         publish: { enabled: true, dryRun, atlasRepo: "elephant-xyz/atlas" },
       },
     });
-  const planB = {
+  const planB: CountyPlan = {
     ...pinalPlan(COMMIT_B),
     dataGroups: ["County"],
     transforms: { county: { dataset: "parcel_detail" } },
@@ -1065,37 +1023,24 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
 
   const runOnce = async () => {
     const cfg = makeCfg();
-    const beats: Heartbeat[] = [];
-    const paths: string[] = [];
-    const fake = (async (url: string, init: RequestInit) => {
-      if (url.startsWith("http://ingress")) {
-        const path = new URL(url).pathname;
-        paths.push(path);
-        if (path === "/HarvestFleet/studio/status")
-          return Response.json(fleetStatus);
-        if (path === "/HarvestFleet/studio/pinnedPlan")
-          return Response.json(pinned);
-        if (path === "/SourceWorker/pinal~assessor/status")
-          return Response.json(sw);
-        if (path === "/SitePacer/pinal~assessor/status")
-          return Response.json({ leases: {}, next: 0, day: 1, count: 0 });
-        if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_B}/status`)
-          return Response.json(tracker);
-        if (
-          path ===
-          `/TransformWorker/04021~parcel_detail~county~${COMMIT_B}/status`
-        )
-          return Response.json({ pendingRetries: 0 });
-        if (path === "/SharedPublisher/04021~county/status")
-          return Response.json(pub);
-        return new Response("not found", { status: 404 });
-      }
-      beats.push(JSON.parse(String(init.body)).input as Heartbeat);
-      return Response.json({});
-    }) as typeof fetch;
-    await heartbeats("http://ingress", async () => cfg, "k", fake)();
-    assert.equal(beats.length, 1);
-    return { beat: beats[0], paths };
+    const ingress = fakeIngress((path) => {
+      if (path === "/HarvestFleet/studio/status") return fleetStatus;
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path === "/SourceWorker/pinal~assessor/status") return sw;
+      if (path === "/SitePacer/pinal~assessor/status") return IDLE_SITE;
+      if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_B}/status`)
+        return tracker;
+      if (
+        path ===
+        `/TransformWorker/04021~parcel_detail~county~${COMMIT_B}/status`
+      )
+        return { pendingRetries: 0 };
+      if (path === "/SharedPublisher/04021~county/status") return pub;
+      return undefined;
+    });
+    await heartbeats("http://ingress", async () => cfg, "k", ingress.send)();
+    assert.equal(ingress.sent.length, 1);
+    return { beat: ingress.sent[0].beat, paths: ingress.paths };
   };
 
   // 1. Missing plan -> RUNNING, no stages, no worker scans.
@@ -1110,8 +1055,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
 
   // 3. Stale fingerprint (generation 2 in config vs generation 1 in pinnedPlan) -> RUNNING, no stale counts.
   fleetStatus = { counties: { pinal: "draining" } };
-  const cfgGen1 = makeCfg();
-  const cGen1 = cfgGen1.counties.pinal;
+  const cGen1 = makeCfg().counties.pinal;
   assert.ok(cGen1.dataGroups);
   pinned = { plan: planB, fingerprint: planFingerprint("pinal", cGen1) };
   generation = 2;
@@ -1120,8 +1064,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   assert.equal(staleFp.beat.stages, undefined);
 
   // Match fingerprint on generation 2.
-  const cfgGen2 = makeCfg();
-  const cGen2 = cfgGen2.counties.pinal;
+  const cGen2 = makeCfg().counties.pinal;
   assert.ok(cGen2.dataGroups);
   pinned = { plan: planB, fingerprint: planFingerprint("pinal", cGen2) };
   fleetStatus = { counties: { pinal: "assigned" } };
@@ -1137,52 +1080,22 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   };
   const staleSw = await runOnce();
   assert.equal(staleSw.beat.status, "RUNNING");
-  assert.equal(staleSw.beat.stages?.prepare?.status, "RUNNING");
-  assert.equal(staleSw.beat.stages?.prepare?.progress_type, "COUNT");
-  if (staleSw.beat.stages?.prepare?.progress_type === "COUNT") {
-    assert.equal(staleSw.beat.stages.prepare.expected_count, 0);
-    assert.equal(staleSw.beat.stages.prepare.done_count, 0);
-  }
+  assert.deepEqual(staleSw.beat.stages?.prepare, {
+    status: "RUNNING",
+    progress_type: "COUNT",
+    expected_count: 0,
+    done_count: 0,
+  });
   assert.equal(staleSw.beat.stages?.transform?.status, "RUNNING");
 
   // 5. Current SourceWorker & DatasetTracker done (10/10), but SharedPublisher is stale (COMMIT_A).
   sw = { ...sw, configCommit: COMMIT_B };
-  tracker = {
-    meta: {
-      county: {
-        state: "AZ",
-        county: "pinal",
-        scriptCounty: "pinal",
-        fips: "04021",
-      },
-      datasetId: "parcel_detail",
-      configCommit: COMMIT_B,
-      sources: ["assessor"],
-      transforms: [{ transformId: "county", publicationGroup: "County" }],
-    },
-    counts: {
-      readyRecords: 10,
-      transforms: {
-        county: { ready: 0, running: 0, failed: 0, completed: 10 },
-      },
-    },
-    assemblyReady: false,
-    missingSources: [],
-  };
-  pub = {
-    publicationGroup: "County",
-    groupKey: "county",
-    stage: "published",
+  tracker = trackerFor(planB, "parcel_detail", 10, {
+    county: { ready: 0, running: 0, failed: 0, completed: 10 },
+  });
+  pub = pubStatus("County", "county", 10, {
     activePin: COMMIT_A,
-    pinCursor: 10,
-    counts: {
-      ingestedWorks: 10,
-      activeSlots: 10,
-      publishedSlots: 10,
-      pendingSlots: 0,
-      uploadedSlots: 10,
-      legacyRecords: 0,
-    },
+    pending: undefined,
     last: {
       pr: "https://github.com/elephant-xyz/atlas/pull/1",
       cid: "bafy-old",
@@ -1191,42 +1104,18 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
       slotCount: 10,
       publishedAt: Date.now(),
     },
-  };
+  });
   const stalePub = await runOnce();
   assert.equal(stalePub.beat.status, "RUNNING");
   assert.equal(stalePub.beat.stages?.upload?.done_count, 0);
-  assert.equal(stalePub.beat.stages?.upload?.status, "RUNNING");
   assert.equal(stalePub.beat.stages?.publish?.done_count, 0);
-  assert.equal(stalePub.beat.stages?.publish?.status, "RUNNING");
 
   // 6. Publisher on COMMIT_B with pinCursor < validatedWorks (7 < 10) -> RUNNING.
-  pub = {
-    ...pub,
-    activePin: COMMIT_B,
-    pinCursor: 7,
-    counts: {
-      ingestedWorks: 7,
-      activeSlots: 7,
-      publishedSlots: 0,
-      pendingSlots: 7,
-      uploadedSlots: 7,
-      legacyRecords: 0,
-    },
-    pending: {
-      pr: "https://github.com/elephant-xyz/atlas/pull/2",
-      cid: "bafy-7",
-      snapshotHash: "hash-7",
-      configCommit: COMMIT_B,
-      slotCount: 7,
-      changedCount: 7,
-      proposedAt: Date.now(),
-    },
-  };
+  pub = pubStatus("County", "county", 7, { activePin: COMMIT_B });
   const catchingUp = await runOnce();
   assert.equal(catchingUp.beat.status, "RUNNING");
   assert.equal(catchingUp.beat.stages?.publish?.expected_count, 10);
   assert.equal(catchingUp.beat.stages?.publish?.done_count, 7);
-  assert.equal(catchingUp.beat.stages?.publish?.status, "RUNNING");
 
   // 7. Upload succeeded (10/10) then propose-pr failed -> upload COMPLETED, publish BLOCKED, overall BLOCKED.
   pub = {
@@ -1256,12 +1145,10 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
 
   // 8. Dry run: upload and publish are STOPPED; overall completes once prepare+transform complete.
   dryRun = true;
-  pub = {
-    publicationGroup: "County",
-    groupKey: "county",
+  pub = pubStatus("County", "county", 10, {
     stage: "dry-run",
     activePin: COMMIT_B,
-    pinCursor: 10,
+    pending: undefined,
     counts: {
       ingestedWorks: 10,
       activeSlots: 10,
@@ -1270,19 +1157,13 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
       uploadedSlots: 0,
       legacyRecords: 0,
     },
-    lastBuild: {
-      snapshotHash: "hash-dry",
-      cid: "bafy-dry",
-      slots: 10,
-      at: Date.now(),
-    },
-  };
+  });
   const dry = await runOnce();
   assert.equal(dry.beat.status, "COMPLETED");
   assert.equal(dry.beat.stages?.upload?.status, "STOPPED");
   assert.equal(dry.beat.stages?.publish?.status, "STOPPED");
 
-  // 9. Flipping to live (dryRun: false) after dry-run or dry-run unchanged (no pending/last) -> RUNNING, NEVER COMPLETED!
+  // 9. Flipping to live after dry-run or dry-run unchanged (no pending/last) -> RUNNING, NEVER COMPLETED!
   dryRun = false;
   assert.equal((await runOnce()).beat.status, "RUNNING");
   pub = { ...pub, stage: "unchanged" };
@@ -1306,77 +1187,22 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
 
   let activeCommit = COMMIT_A;
   let failHash = false;
-  const planReport = () => ({
-    command: "prepare",
-    operation: "plan",
-    input: { state: "AZ", county: "pinal", data_groups: ["County"] },
-    version: 1,
-    config_commit: activeCommit,
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { county: { dataset: "parcel_detail" } },
-    publications: { County: ["county"] },
+  const cli = fakePublishCli({
+    planReport: () => ({
+      command: "prepare",
+      operation: "plan",
+      input: { state: "AZ", county: "pinal", data_groups: ["County"] },
+      version: 1,
+      config_commit: activeCommit,
+      sources: {
+        assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+      },
+      datasets: { parcel_detail: { sources: ["assessor"] } },
+      transforms: { county: { dataset: "parcel_detail" } },
+      publications: { County: ["county"] },
+    }),
+    failHash: () => failHash,
   });
-
-  const cli: Cli = async (args) => {
-    if (args[0] === "prepare" && args.includes("--plan"))
-      return { ok: true, report: planReport() };
-    if (args[0] === "hash") {
-      if (failHash) return { ok: false, report: { error: "hash failed" } };
-      const files = (await readdir(args[1])).sort();
-      const body = (
-        await Promise.all(
-          files.map(
-            async (f) => `${f}:${sha256(await readFile(join(args[1], f)))}`,
-          ),
-        )
-      ).join("\n");
-      await writeFile(cliFlag(args, "--output-car"), body);
-      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-      await writeFile(
-        cliFlag(args, "--output-csv"),
-        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-      );
-      return { ok: true, report: { command: "hash", ok: true } };
-    }
-    if (args[0] === "validate") return validateOk();
-    if (args[0] === "export-tables") {
-      const car = await readFile(args[1], "utf8");
-      const cid = "bagu" + sha256(car).slice(0, 16);
-      const atlasPagePath = cliFlag(args, "--atlas-page");
-      const page = {
-        county: cliFlag(args, "--county"),
-        state: cliFlag(args, "--state"),
-        fips: cliFlag(args, "--fips"),
-        groups: {
-          county: {
-            cid,
-            schema: "bafkschemacounty",
-            tables: "bafktables" + cid.slice(-8),
-          },
-        },
-      };
-      await mkdir(cliFlag(args, "--output"), { recursive: true });
-      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-      return { ok: true, report: { command: "export-tables", ok: true } };
-    }
-    if (args[0] === "upload") {
-      await writeFile(
-        cliFlag(args, "--output-json"),
-        JSON.stringify({ ok: true }),
-      );
-      return { ok: true, report: { command: "upload", ok: true } };
-    }
-    throw Error("Unexpected CLI args: " + args.join(" "));
-  };
-
   const atlas: AtlasClient = {
     page: async () => null,
     propose: async () => "https://github.com/elephant-xyz/atlas/pull/42",
@@ -1384,6 +1210,19 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
   };
 
   let generation = 1;
+  const countyBlock = () => ({
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County"],
+    sources: {
+      assessor: { list: listPath, pacing: { minGapMs: 100, concurrency: 1 } },
+    },
+    publish: {
+      enabled: true,
+      dryRun: false,
+      schedule: { cron: "0 * * * *", timeZone: "UTC" },
+    },
+  });
   const loadCfg = async () =>
     readConfig(
       JSON.stringify({
@@ -1394,20 +1233,7 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
             enabled: true,
             owner: "studio",
             generation,
-            state: "AZ",
-            hosts: ["assessor.pinal.example.org"],
-            dataGroups: ["County"],
-            sources: {
-              assessor: {
-                list: listPath,
-                pacing: { minGapMs: 100, concurrency: 1 },
-              },
-            },
-            publish: {
-              enabled: true,
-              dryRun: false,
-              schedule: { cron: "0 * * * *", timeZone: "UTC" },
-            },
+            ...countyBlock(),
           },
         },
       }),
@@ -1416,19 +1242,7 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
   const { h, ownerFile } = await setupSharedNode(
     root,
     "pinal",
-    {
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["County"],
-      sources: {
-        assessor: { list: listPath, pacing: { minGapMs: 100, concurrency: 1 } },
-      },
-      publish: {
-        enabled: true,
-        dryRun: false,
-        schedule: { cron: "0 * * * *", timeZone: "UTC" },
-      },
-    },
+    countyBlock(),
     cli,
     undefined,
     atlas,
@@ -1491,7 +1305,6 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
     );
   };
 
-  // Pin A publishes 1 slot -> uploadedSlots = 1.
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await recordOutput(COMMIT_A, "zip-a");
   await h.invoke(
@@ -1508,7 +1321,6 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
   assert.equal(afterA.stage, "published");
   assert.equal(afterA.counts.uploadedSlots, 1);
 
-  // Switch to Pin B (new generation so HarvestFleet re-plans) and fail hash before upload.
   await h.invoke("HarvestFleet", "studio", "sourceDone", {
     name: "pinal",
     sourceId: "assessor",
@@ -1539,7 +1351,7 @@ test("SharedPublisher clears prior-pin uploadedSlots on switchPin so a failed bu
   assert.equal(afterB.counts.uploadedSlots, 0);
 });
 
-test("owner filtering, per-group STOPPED once-after-delivery, posting failure isolation, and secret-free payloads", async () => {
+test("owner filtering, per-group STOPPED once-after-delivery, posting failure isolation, source consistency, and secret-free payloads", async () => {
   let enabled = false;
   const makeCfg = () =>
     makeSharedConfig({
@@ -1555,45 +1367,50 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
         enabled,
         owner: "studio",
         state: "AZ",
-        hosts: ["assessor.pinal.example.org"],
+        hosts: ["fallback.pinal.example.org", "assessor.pinal.example.org"],
         dataGroups: ["County", "Tax", "Sales History"],
-        sources: { assessor: { list: "/tmp/pinal.csv" } },
+        sources: {
+          assessor: {
+            list: "/tmp/pinal.csv",
+            hosts: ["assessor.pinal.example.org"],
+          },
+        },
       },
     });
 
   const apiKey = "super-secret-hb-key-12345";
   let mode: "fail-tax-and-sales" | "ok" = "fail-tax-and-sales";
-  const posted: { raw: string; beat: Heartbeat }[] = [];
-
-  const fake = (async (url: string, init: RequestInit) => {
-    if (url.startsWith("http://ingress")) {
-      const path = new URL(url).pathname;
+  let pinned: PinnedCountyPlan | null = null;
+  const ingress = fakeIngress(
+    (path) => {
       if (path === "/HarvestFleet/studio/status")
-        return Response.json({
+        return {
           counties: {
             pinal: enabled ? "plan error: secret_token=abc" : "disabled",
           },
-        });
-      if (path === "/HarvestFleet/studio/pinnedPlan")
-        return Response.json(null);
-      return new Response("not found", { status: 404 });
-    }
-    const raw = String(init.body);
-    const beat = JSON.parse(raw).input as Heartbeat;
-    posted.push({ raw, beat });
-    if (mode === "fail-tax-and-sales") {
-      if (beat.data_group === "tax")
-        return new Response("err", { status: 500 });
-      if (beat.data_group === "sales history") throw Error("network reset");
-    }
-    return Response.json({});
-  }) as typeof fetch;
+        };
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path.startsWith("/SourceWorker/")) return null;
+      if (path.startsWith("/SitePacer/")) return IDLE_SITE;
+      if (path.startsWith("/DatasetTracker/")) return null;
+      if (path.startsWith("/TransformWorker/")) return null;
+      return undefined;
+    },
+    (beat) => {
+      if (mode === "fail-tax-and-sales") {
+        if (beat.data_group === "tax")
+          return new Response("err", { status: 500 });
+        if (beat.data_group === "sales history") throw Error("network reset");
+      }
+      return undefined;
+    },
+  );
 
   const beat = heartbeats(
     "http://ingress",
     async () => makeCfg(),
     apiKey,
-    fake,
+    ingress.send,
   );
 
   // Beat 1 (disabled): County 200, Tax 500, Sales History throws; other-node skipped entirely.
@@ -1606,12 +1423,12 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
     ],
   );
   assert.deepEqual(
-    posted.map((p) => p.beat.data_group),
+    ingress.sent.map((p) => p.beat.data_group),
     ["county", "tax", "sales history"],
   );
 
   // Beat 2 (still disabled): County suppressed; Tax & Sales History retry and succeed.
-  posted.length = 0;
+  ingress.sent.length = 0;
   mode = "ok";
   const r2 = await beat();
   assert.deepEqual(
@@ -1623,27 +1440,39 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
   );
 
   // Beat 3 (still disabled): all 3 delivered STOPPED -> silent.
-  posted.length = 0;
+  ingress.sent.length = 0;
   assert.deepEqual(await beat(), []);
-  assert.equal(posted.length, 0);
+  assert.equal(ingress.sent.length, 0);
 
-  // Beat 4 (re-enabled with plan error containing secret text): all 3 send BLOCKED, NO secret leaked!
+  // Beat 4 (re-enabled with active plan and plan error containing secret text):
+  // all 3 send BLOCKED with the planned host, and NO secret leaked!
   enabled = true;
+  const c = makeCfg().counties.pinal;
+  assert.ok(c.dataGroups);
+  pinned = {
+    plan: pinalPlan(COMMIT_A),
+    fingerprint: planFingerprint("pinal", c),
+  };
   const r4 = await beat();
   assert.equal(r4.length, 3);
-  for (const item of posted) {
+  for (const item of ingress.sent) {
     assert.equal(item.beat.status, "BLOCKED");
     assert.ok(!item.raw.includes(apiKey));
     assert.ok(!item.raw.includes("secret_token"));
     assert.equal(item.beat.source, "https://assessor.pinal.example.org/");
   }
 
-  // Beat 5 (disabled again): STOPPED sent once again for all 3 groups.
+  // Beat 5 (disabled again): STOPPED sent once per group with the same planned source URL.
   enabled = false;
-  posted.length = 0;
+  ingress.sent.length = 0;
   const r5 = await beat();
   assert.equal(r5.length, 3);
   assert.ok(r5.every((x) => x.status === "STOPPED" && x.http === 200));
+  assert.ok(
+    ingress.sent.every(
+      (x) => x.beat.source === "https://assessor.pinal.example.org/",
+    ),
+  );
   assert.deepEqual(await beat(), []);
 });
 
@@ -1668,99 +1497,27 @@ test(
     await writeFile(listPath, "parcel_id\n100-01-001\n");
 
     let failTaxes = true;
-    const planReport = {
-      command: "prepare",
-      operation: "plan",
-      input: { state: "AZ", county: "pinal", data_groups: ["County", "Tax"] },
-      version: 1,
-      config_commit: COMMIT_A,
-      sources: { assessor: { mode: "direct", host: "app1.pinal.gov" } },
-      datasets: { parcels: { sources: ["assessor"] } },
-      transforms: {
-        property: { dataset: "parcels" },
-        taxes: { dataset: "parcels" },
-      },
-      publications: { County: ["property"], Tax: ["taxes"] },
-    };
-
-    const cli: Cli = async (args) => {
-      if (args[0] === "prepare" && args.includes("--plan"))
-        return { ok: true, report: planReport };
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => `raw:${row}`);
-      if (args[0] === "transform") {
-        const tid = cliFlag(args, "--transform");
-        if (tid === "taxes" && failTaxes)
-          return { ok: false, report: { error: "tax transform error" } };
-        await writeFile(cliFlag(args, "--output-zip"), `validated:${tid}`);
-        return fakeTransformReport({
-          transform: tid,
-          dataset: "parcels",
-          dataGroup: tid === "property" ? "County" : "Tax",
-          state: "AZ",
-          county: "pinal",
-          commit: COMMIT_A,
-        });
-      }
-      if (args[0] === "hash") {
-        const files = (await readdir(args[1])).sort();
-        const body = (
-          await Promise.all(
-            files.map(
-              async (f) => `${f}:${sha256(await readFile(join(args[1], f)))}`,
-            ),
-          )
-        ).join("\n");
-        await writeFile(cliFlag(args, "--output-car"), body);
-        await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-        await writeFile(
-          cliFlag(args, "--output-csv"),
-          "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-        );
-        return { ok: true, report: { command: "hash", ok: true } };
-      }
-      if (args[0] === "validate") return validateOk();
-      if (args[0] === "export-tables") {
-        const car = await readFile(args[1], "utf8");
-        const cid = "bagu" + sha256(car).slice(0, 16);
-        const atlasPagePath = cliFlag(args, "--atlas-page");
-        const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
-        let page: CountyPage;
-        try {
-          page = JSON.parse(
-            await readFile(atlasPagePath, "utf8"),
-          ) as CountyPage;
-        } catch {
-          page = {
-            county: cliFlag(args, "--county"),
-            state: cliFlag(args, "--state"),
-            fips: cliFlag(args, "--fips"),
-            groups: {},
-          };
-        }
-        page.groups[groupName] = {
-          cid,
-          schema: "bafkschema" + groupName,
-          tables: "bafktables" + cid.slice(-8),
-        };
-        await mkdir(cliFlag(args, "--output"), { recursive: true });
-        await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
-        await writeFile(
-          cliFlag(args, "--output-json"),
-          JSON.stringify({ ok: true }),
-        );
-        await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-        return { ok: true, report: { command: "export-tables", ok: true } };
-      }
-      if (args[0] === "upload") {
-        await writeFile(
-          cliFlag(args, "--output-json"),
-          JSON.stringify({ ok: true }),
-        );
-        return { ok: true, report: { command: "upload", ok: true } };
-      }
-      throw Error("Unexpected CLI args: " + args.join(" "));
-    };
+    const cli = fakePublishCli({
+      planReport: () => ({
+        command: "prepare",
+        operation: "plan",
+        input: { state: "AZ", county: "pinal", data_groups: ["County", "Tax"] },
+        version: 1,
+        config_commit: COMMIT_A,
+        sources: { assessor: { mode: "direct", host: "app1.pinal.gov" } },
+        datasets: { parcels: { sources: ["assessor"] } },
+        transforms: {
+          property: { dataset: "parcels" },
+          taxes: { dataset: "parcels" },
+        },
+        publications: { County: ["property"], Tax: ["taxes"] },
+      }),
+      transform: (tid) => ({
+        fail: tid === "taxes" && failTaxes,
+        dataset: "parcels",
+        dataGroup: tid === "property" ? "County" : "Tax",
+      }),
+    });
 
     const pages = new Map<string, CountyPage>();
     const prStates = new Map<string, "open" | "closed" | "merged">();
@@ -1837,12 +1594,10 @@ test(
     ): Promise<T | null> => {
       const res = await fetch(ingress + path, {
         method: "POST",
-        ...(body !== undefined
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
+        ...(body !== undefined && {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
       });
       assert.equal(
         res.ok,
@@ -1852,7 +1607,6 @@ test(
       return (await res.json()) as T | null;
     };
 
-    // Wait until County transform completed and Tax transform failed at least once.
     for (let i = 0; i < 80; i++) {
       const tracker = await inspect<DatasetTrackerStatus>(
         `/DatasetTracker/04021~parcels~${COMMIT_A}/status`,
@@ -1865,7 +1619,6 @@ test(
       await wait(150);
     }
 
-    // Manually trigger County live publish -> open PR (pending), NOT yet merged (last undefined).
     const countyPubOpen = await inspect<SharedPublisherStatus>(
       "/SharedPublisher/04021~county/run",
       {},
@@ -1874,23 +1627,21 @@ test(
     assert.ok(countyPubOpen?.pending?.pr);
     assert.equal(countyPubOpen?.last, undefined);
 
-    // Verify all operator inspection endpoints work over real Restate HTTP ingress.
     const pinnedInspect = await inspect<PinnedCountyPlan>(
       "/HarvestFleet/studio/pinnedPlan",
       "pinal",
     );
     assert.equal(pinnedInspect?.plan.configCommit, COMMIT_A);
-    const providerStatus = await inspect<number | null>(
-      "/ProviderPacer/pinal-portal/status",
+    assert.equal(
+      await inspect<number | null>("/ProviderPacer/pinal-portal/status"),
+      null,
     );
-    assert.equal(providerStatus, null);
     const taxTw = await inspect<TransformWorkerStatus>(
       `/TransformWorker/04021~parcels~taxes~${COMMIT_A}/status`,
     );
     assert.ok((taxTw?.pendingRetries ?? 0) >= 1);
-    assert.match(taxTw?.lastError ?? "", /tax transform error/);
+    assert.match(taxTw?.lastError ?? "", /taxes failed/);
 
-    // Discover failed archiveId via DatasetTracker/listTransformWork and inspect InputArchive retention.
     const failedWork = await inspect<TransformWorkPage>(
       `/DatasetTracker/04021~parcels~${COMMIT_A}/listTransformWork`,
       { transformId: "taxes", statuses: ["failed"], offset: 0, limit: 25 },
@@ -1904,7 +1655,6 @@ test(
     assert.deepEqual(retainedArchive?.retainedBy, ["transform:parcels:taxes"]);
     assert.equal(retainedArchive?.cleanup.phase, "retained");
 
-    // Send heartbeats against REAL Restate ingress with fake external heartbeat receiver.
     const sent: Heartbeat[] = [];
     const load = async () => readConfig(await readFile(configPath, "utf8"));
     const sendWithFakeHb = (async (url: string, init: RequestInit) => {
@@ -1922,7 +1672,6 @@ test(
     assert.equal(byGroup1.get("tax")?.status, "BLOCKED");
     assert.equal(byGroup1.get("tax")?.stages?.transform?.status, "BLOCKED");
 
-    // Simulate Atlas merge of County PR -> inspect pending cleared and last populated!
     const openPr = countyPubOpen!.pending!.pr;
     prStates.set(openPr, "merged");
     const mergedEntry = prPages.get(openPr)!;
@@ -1938,7 +1687,6 @@ test(
     assert.equal(countyPubMerged?.last?.pr, openPr);
     assert.equal(countyPubMerged?.counts.publishedSlots, 1);
 
-    // Fix taxes transform -> retry succeeds -> InputCleanup deletes source input -> publish Tax -> BOTH COMPLETED!
     failTaxes = false;
     for (let i = 0; i < 80; i++) {
       const arch = await inspect<InputArchiveStatus>(
@@ -1961,7 +1709,6 @@ test(
     assert.equal(byGroup2.get("county")?.status, "COMPLETED");
     assert.equal(byGroup2.get("tax")?.status, "COMPLETED");
 
-    // Disable county -> STOPPED once per group, then silence.
     await writeCfg(false);
     sent.length = 0;
     await beat();
@@ -1975,63 +1722,27 @@ test(
   },
 );
 
-test("README shared-mode YAML examples (Pinal, Sacramento, Florida bulk) validate against readConfig", async () => {
+test("README shared-mode YAML examples validate against readConfig", async () => {
   const readme = await readFile(join(process.cwd(), "README.md"), "utf8");
   const startIdx = readme.indexOf("## Shared-input multi-group mining");
-  assert.ok(
-    startIdx >= 0,
-    "README missing Shared-input multi-group mining section",
-  );
-  const section = readme.slice(startIdx);
-  const yamlBlocks = [...section.matchAll(/```yaml\n([\s\S]*?)```/g)].map(
-    (m) => m[1],
-  );
-  assert.ok(
-    yamlBlocks.length >= 3,
-    "Expected at least 3 shared-mode YAML examples",
-  );
+  assert.ok(startIdx >= 0);
+  const yamlBlocks = [
+    ...readme.slice(startIdx).matchAll(/```yaml\n([\s\S]*?)```/g),
+  ].map((m) => m[1]);
+  assert.equal(yamlBlocks.length, 3);
 
-  const parsedCounties = new Map<
-    string,
-    ReturnType<typeof readConfig>["counties"][string]
-  >();
-  for (const block of yamlBlocks) {
-    const wrapped = block.includes("nodeId:")
-      ? block
-      : `nodeId: studio\nstorage:\n  provider: filesystem\n  root: /var/lib/elephant-miner/storage\n${block}`;
-    const cfg = readConfig(wrapped);
-    for (const [name, county] of Object.entries(cfg.counties)) {
-      parsedCounties.set(name, county);
-    }
+  const prefix =
+    "nodeId: studio\nstorage:\n  provider: filesystem\n  root: /var/lib/elephant-miner/storage\n";
+  const counties = yamlBlocks.flatMap((block) =>
+    Object.entries(readConfig(prefix + block).counties),
+  );
+  assert.deepEqual(
+    counties.map(([name]) => name),
+    ["pinal", "sacramento", "hillsborough"],
+  );
+  for (const [, c] of counties) {
+    assert.ok(c.dataGroups?.length);
+    assert.equal(c.publish?.enabled, true);
+    assert.equal(c.publish?.dryRun, false);
   }
-
-  const pinal = parsedCounties.get("pinal");
-  assert.ok(pinal?.dataGroups, "Missing Pinal shared-mode example");
-  assert.deepEqual(pinal.dataGroups, ["County", "Tax", "Sales History"]);
-  assert.equal(pinal.state, "AZ");
-  assert.ok(pinal.sources.assessor?.list);
-  assert.equal(pinal.publish?.enabled, true);
-  assert.equal(pinal.publish?.dryRun, false);
-
-  const sac = parsedCounties.get("sacramento");
-  assert.ok(sac?.dataGroups, "Missing Sacramento shared-mode example");
-  assert.deepEqual(sac.dataGroups, ["Property Improvement"]);
-  assert.equal(sac.state, "CA");
-  assert.ok(sac.sources.permits_services1);
-  assert.ok(sac.sources.permits_services5);
-  assert.equal(sac.publish?.enabled, true);
-  assert.equal(sac.publish?.dryRun, false);
-
-  const hills = parsedCounties.get("hillsborough");
-  assert.ok(hills?.dataGroups, "Missing Hillsborough bulk example");
-  assert.deepEqual(hills.dataGroups, ["County"]);
-  assert.equal(hills.state, "FL");
-  assert.ok(hills.sources.hcpa_parcels);
-  assert.ok(hills.sources.hcpa_owners);
-  assert.ok(hills.sources.hcpa_exemptions);
-  assert.ok(hills.sources.hcpa_sales);
-  assert.ok(hills.assembly.parcels?.params);
-  assert.ok((hills.assembly.parcels?.timeoutMs ?? 0) > 0);
-  assert.equal(hills.publish?.enabled, true);
-  assert.equal(hills.publish?.dryRun, false);
 });

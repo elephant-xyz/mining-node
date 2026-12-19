@@ -223,7 +223,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -481,7 +481,7 @@ counties:
   - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted by `InputCleanup`).
 - **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, built CAR/table/Atlas outputs under `out/`, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
 - **Temporary local staging:** `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`, `data/assembly-work/`, and `data/transform-work/` hold transient working files and are reclaimed automatically after durable handoff or completion.
-- **S3 permissions:** Shared-mode S3 workers need `s3:PutObject`, `s3:GetObject`, `s3:HeadObject`, and `s3:DeleteObject` on `artifacts/v1/<fips>/*` (for input creation, verified materialization, and automatic cleanup of `sources/` and `datasets/` inputs) plus `s3:GetObject`/`s3:PutObject` on `progress/owners/<county>.json`.
+- **S3 permissions:** Shared-mode S3 workers need `s3:PutObject`, `s3:GetObject` (which also authorizes `HeadObject`), and `s3:DeleteObject` on `artifacts/v1/<fips>/*` (for input creation, verified materialization, and automatic cleanup of `sources/` and `datasets/` inputs), `s3:GetObject`/`s3:PutObject` on `progress/owners/<county>.json`, and `s3:ListBucket` on the bucket so absent keys return 404/`NoSuchKey` rather than 403 during owner claims and cleanup checks.
 - **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
 - **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
 - **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
@@ -531,11 +531,9 @@ curl -sS -X POST "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/status"
 curl -sS -X POST "$INGRESS/DatasetAssembler/12057~parcels~<configCommit>/status"
 curl -sS -X POST "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/status"
 
-# 4. Canonical publisher status (pending = open PR, last = merged PR) and manual trigger
+# 4. Canonical publisher status (pending = open PR, last = merged PR)
 curl -sS -X POST "$INGRESS/SharedPublisher/04021~county/status"
 curl -sS -X POST "$INGRESS/PublicationHandoff/04021~county/status"
-curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
-  "$INGRESS/SharedPublisher/04021~county/run"
 
 # 5. Discover archiveIds (failed transforms, source inputs, or handoff outputs) and inspect cleanup
 curl -sS -X POST -H 'content-type: application/json' \
@@ -548,4 +546,11 @@ curl -sS -X POST -H 'content-type: application/json' \
   -d '{"configCommit":"<configCommit>","offset":0,"limit":25}' \
   "$INGRESS/PublicationHandoff/04021~county/listOutputs"
 curl -sS -X POST "$INGRESS/InputArchive/<archiveId>/status"
+```
+
+To trigger a publisher pass manually (note: mutates publisher state, and `{"dryRun":true}` leaves `stage` at `dry-run` until the next live pass):
+
+```bash
+curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
+  "$INGRESS/SharedPublisher/04021~county/run"
 ```

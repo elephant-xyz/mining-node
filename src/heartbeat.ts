@@ -1,7 +1,7 @@
 import { day } from "./schedule.ts";
 import { uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
-import { canonicalCounty, countyFips, resolveStateCounty } from "./fips.ts";
+import { canonicalCounty, countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import {
   isSharedInputCounty,
@@ -10,10 +10,8 @@ import {
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
-  FULL_COMMIT_SHA,
   planFingerprint,
   sourceWorkerKey,
-  type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
 import { datasetTrackerKey, type DatasetTrackerStatus } from "./input-state.ts";
@@ -248,19 +246,6 @@ async function fetchMap<K, V>(
   );
 }
 
-function cachedRead<T>(
-  cache: Map<string, Promise<T | null>>,
-  key: string,
-  loader: () => Promise<T | null>,
-): Promise<T | null> {
-  let pending = cache.get(key);
-  if (!pending) {
-    pending = loader();
-    cache.set(key, pending);
-  }
-  return pending;
-}
-
 export function heartbeats(
   ingress: string,
   load: () => Promise<Config>,
@@ -273,6 +258,7 @@ export function heartbeats(
   // A county (or shared publication group) disabled since the last beat gets
   // one STOPPED, then silence.
   const stopped = new Set<string>();
+  const lastSource = new Map<string, string>();
   async function read<T>(path: string, body?: unknown): Promise<T | null> {
     try {
       const res = await send(ingress + path, {
@@ -421,9 +407,7 @@ export function heartbeats(
     name: string,
     c: SharedInputCountyConfig,
     fleet: FleetStatus,
-    siteCache: Map<string, Promise<SiteStatus>>,
-    providerCache: Map<string, Promise<number | null>>,
-  ): Promise<{ group: string; stopKey: string; body: Heartbeat }[]> {
+  ): Promise<{ group: string; body: Heartbeat }[]> {
     let canonical: ReturnType<typeof canonicalCounty>;
     try {
       canonical = canonicalCounty(name, c);
@@ -432,20 +416,32 @@ export function heartbeats(
     }
     const stopKeyFor = (group: string) => `${name}\0${group.toLowerCase()}`;
     const fallbackSource = "https://" + c.hosts[0] + "/";
+    const makeBeat = (
+      group: string,
+      status: Status,
+      source = fallbackSource,
+      stages?: Heartbeat["stages"],
+    ): { group: string; body: Heartbeat } => ({
+      group,
+      body: {
+        ip_address: ip,
+        data_group: group.toLowerCase(),
+        source,
+        county: canonical.fips,
+        status,
+        ...(stages && { stages }),
+      },
+    });
     if (!c.enabled) {
       return c.dataGroups
         .filter((group) => !stopped.has(stopKeyFor(group)))
-        .map((group) => ({
-          group,
-          stopKey: stopKeyFor(group),
-          body: {
-            ip_address: ip,
-            data_group: group.toLowerCase(),
-            source: fallbackSource,
-            county: canonical.fips,
-            status: "STOPPED",
-          },
-        }));
+        .map((group) =>
+          makeBeat(
+            group,
+            "STOPPED",
+            lastSource.get(stopKeyFor(group)) ?? fallbackSource,
+          ),
+        );
     }
 
     const fleetErr = isFleetError(fleet, name);
@@ -454,33 +450,31 @@ export function heartbeats(
       "/HarvestFleet/" + nodeId + "/pinnedPlan",
       name,
     );
-    const plan: CountyPlan | null =
-      pinned?.plan &&
-      pinned.fingerprint === expectedFingerprint &&
-      pinned.plan.fips === canonical.fips &&
-      pinned.plan.state === c.state &&
-      resolveStateCounty(pinned.plan.state, pinned.plan.county)?.county ===
-        canonical.county &&
-      FULL_COMMIT_SHA.test(pinned.plan.configCommit)
+    const plan =
+      pinned?.plan && pinned.fingerprint === expectedFingerprint
         ? pinned.plan
         : null;
 
-    if (!plan) {
-      return c.dataGroups.map((group) => ({
-        group,
-        stopKey: stopKeyFor(group),
-        body: {
-          ip_address: ip,
-          data_group: group.toLowerCase(),
-          source: fallbackSource,
-          county: canonical.fips,
-          status: fleetErr ? "BLOCKED" : "RUNNING",
-        },
-      }));
-    }
+    if (!plan)
+      return c.dataGroups.map((group) =>
+        makeBeat(group, fleetErr ? "BLOCKED" : "RUNNING"),
+      );
 
     const now = Date.now();
     const sourceIds = Object.keys(plan.sources);
+    const resolvedSources = new Map(
+      sourceIds.map((id) => [id, resolveSourceConfig(c, id)]),
+    );
+    const uniqueSites = [
+      ...new Set(sourceIds.map((id) => resolvedSources.get(id)!.site)),
+    ];
+    const uniqueProviderGroups = [
+      ...new Set(
+        sourceIds
+          .map((id) => resolvedSources.get(id)!.pacing.group?.name)
+          .filter((g): g is string => g !== undefined),
+      ),
+    ];
     const datasetIds = Object.keys(plan.datasets);
     const assembledDatasetIds = datasetIds.filter((id) =>
       Boolean(plan.datasets[id].assemble),
@@ -500,20 +494,12 @@ export function heartbeats(
           "/SourceWorker/" + sourceWorkerKey(name, sourceId) + "/status",
         ),
       ),
-      fetchMap(sourceIds, (sourceId) => {
-        const site = resolveSourceConfig(c, sourceId).site;
-        return cachedRead(siteCache, site, () =>
-          read<SiteStatus>("/SitePacer/" + site + "/status"),
-        );
-      }),
-      fetchMap(sourceIds, (sourceId) => {
-        const groupName = resolveSourceConfig(c, sourceId).pacing.group?.name;
-        return groupName
-          ? cachedRead(providerCache, groupName, () =>
-              read<number>("/ProviderPacer/" + groupName + "/status"),
-            )
-          : Promise.resolve(null);
-      }),
+      fetchMap(uniqueSites, (site) =>
+        read<SiteStatus>("/SitePacer/" + site + "/status"),
+      ),
+      fetchMap(uniqueProviderGroups, (groupName) =>
+        read<number>("/ProviderPacer/" + groupName + "/status"),
+      ),
       fetchMap(datasetIds, (datasetId) =>
         read<DatasetTrackerStatus>(
           "/DatasetTracker/" +
@@ -551,6 +537,10 @@ export function heartbeats(
         : Promise.resolve(new Map<string, SharedPublisherStatus | null>()),
     ]);
 
+    const validSource = (sourceId: string): SourceWorkerStatus | null => {
+      const raw = sourceMap.get(sourceId) ?? null;
+      return raw?.configCommit === plan.configCommit ? raw : null;
+    };
     const validTracker = (datasetId: string): DatasetTrackerStatus | null => {
       const raw = trackerMap.get(datasetId) ?? null;
       return raw &&
@@ -561,24 +551,9 @@ export function heartbeats(
         : null;
     };
 
-    const out: { group: string; stopKey: string; body: Heartbeat }[] = [];
+    const out: { group: string; body: Heartbeat }[] = [];
     for (const group of c.dataGroups) {
       const groupTransforms = plan.publications[group];
-      if (!groupTransforms?.length) {
-        out.push({
-          group,
-          stopKey: stopKeyFor(group),
-          body: {
-            ip_address: ip,
-            data_group: group.toLowerCase(),
-            source: fallbackSource,
-            county: plan.fips,
-            status: fleetErr ? "BLOCKED" : "RUNNING",
-          },
-        });
-        continue;
-      }
-
       const groupDatasets = [
         ...new Set(groupTransforms.map((tid) => plan.transforms[tid].dataset)),
       ];
@@ -597,17 +572,13 @@ export function heartbeats(
       const sourceDoneById = new Map<string, boolean>();
 
       for (const sourceId of groupSources) {
-        const resolved = resolveSourceConfig(c, sourceId);
+        const resolved = resolvedSources.get(sourceId)!;
         const planned = plan.sources[sourceId];
-        const rawSw = sourceMap.get(sourceId) ?? null;
-        const sw =
-          rawSw &&
-          rawSw.configCommit === plan.configCommit &&
-          (!rawSw.mode || rawSw.mode === planned.mode)
-            ? rawSw
-            : null;
-        const site = siteMap.get(sourceId) ?? null;
-        const providerNext = providerMap.get(sourceId) ?? 0;
+        const sw = validSource(sourceId);
+        const site = siteMap.get(resolved.site) ?? null;
+        const providerNext = resolved.pacing.group
+          ? (providerMap.get(resolved.pacing.group.name) ?? 0)
+          : 0;
         const challenged =
           site?.challengedAt !== undefined &&
           site.challengedAt >= resolved.pacing.clearChallenge;
@@ -631,9 +602,7 @@ export function heartbeats(
           prepareDone += prepared;
 
           const passMatch =
-            !resolved.backfill ||
-            sw?.pass === undefined ||
-            sw.pass === resolved.backfill.pass;
+            !resolved.backfill || sw?.pass === resolved.backfill.pass;
           const backfillDone =
             !resolved.backfill ||
             (!!sw &&
@@ -694,8 +663,7 @@ export function heartbeats(
             !sw.running &&
             !sw.retries?.length &&
             finishedFlag &&
-            expected > 0 &&
-            done >= expected;
+            expected > 0;
         }
         sourceDoneById.set(sourceId, sourceDone);
         if (!sourceDone) allSourcesDone = false;
@@ -786,11 +754,8 @@ export function heartbeats(
           );
         } else {
           const sourceId = dataset.sources[0];
-          const resolved = resolveSourceConfig(c, sourceId);
-          const rawSw = sourceMap.get(sourceId) ?? null;
-          const sw =
-            rawSw && rawSw.configCommit === plan.configCommit ? rawSw : null;
-          const isFiniteDirect = Boolean(resolved.list);
+          const sw = validSource(sourceId);
+          const isFiniteDirect = Boolean(resolvedSources.get(sourceId)!.list);
           if (!isFiniteDirect) allFiniteExpected = false;
           const sourceBase = isFiniteDirect
             ? (sw?.expected ?? 0)
@@ -812,14 +777,12 @@ export function heartbeats(
           (tw?.nextRetryAt ?? 0) > now;
         if (blocked) transformBlocked = true;
 
-        const datasetReady = datasetReadyById.get(datasetId) === true;
         const doneHere =
-          datasetReady &&
+          datasetReadyById.get(datasetId) === true &&
           !blocked &&
           (tc?.ready ?? 0) === 0 &&
           (tc?.running ?? 0) === 0 &&
-          done >= expected &&
-          (expected > 0 ? tracker !== null && tc !== undefined : true);
+          done >= expected;
         if (!doneHere) allTransformsDone = false;
       }
 
@@ -859,10 +822,7 @@ export function heartbeats(
           ? Math.max(0, transformDoneCount - pub.pinCursor)
           : 0;
         const publishExpected = pubMatchesPin
-          ? Math.max(
-              baseExpected,
-              pub.counts.activeSlots + unIngested + remainingUpstream,
-            )
+          ? pub.counts.activeSlots + unIngested + remainingUpstream
           : baseExpected;
 
         if (dry) {
@@ -874,8 +834,7 @@ export function heartbeats(
             pubMatchesPin &&
             !!meta &&
             (meta.configCommit === plan.configCommit ||
-              (pub.stage === "unchanged" &&
-                (!pub.lastBuild || meta.cid === pub.lastBuild.cid)));
+              (pub.stage === "unchanged" && meta.cid === pub.lastBuild?.cid));
           const coveredSlots = !pubMatchesPin
             ? 0
             : covers(pub.pending)
@@ -900,25 +859,22 @@ export function heartbeats(
 
           const publishStatus: Status = pubBlocked
             ? "BLOCKED"
-            : !readyForCommit
-              ? "RUNNING"
-              : emptyComplete ||
+            : readyForCommit &&
+                (emptyComplete ||
                   (publishExpected > 0 &&
                     coveredSlots >= publishExpected &&
-                    (pub.stage === "published" || pub.stage === "unchanged"))
-                ? "COMPLETED"
-                : "RUNNING";
+                    (pub.stage === "published" || pub.stage === "unchanged")))
+              ? "COMPLETED"
+              : "RUNNING";
 
           const uploadStatus: Status =
             readyForCommit &&
-            publishExpected > 0 &&
-            uploadedSlots >= publishExpected
+            (emptyComplete ||
+              (publishExpected > 0 && uploadedSlots >= publishExpected))
               ? "COMPLETED"
               : pubBlocked
                 ? "BLOCKED"
-                : readyForCommit && emptyComplete
-                  ? "COMPLETED"
-                  : "RUNNING";
+                : "RUNNING";
 
           stages.upload = countStage(
             publishExpected,
@@ -950,18 +906,9 @@ export function heartbeats(
               : "RUNNING";
 
       const sourceHost = plan.sources[groupSources[0]]?.host ?? c.hosts[0];
-      out.push({
-        group,
-        stopKey: stopKeyFor(group),
-        body: {
-          ip_address: ip,
-          data_group: group.toLowerCase(),
-          source: "https://" + sourceHost + "/",
-          county: plan.fips,
-          status: overallStatus,
-          stages,
-        },
-      });
+      const sourceUrl = "https://" + sourceHost + "/";
+      lastSource.set(stopKeyFor(group), sourceUrl);
+      out.push(makeBeat(group, overallStatus, sourceUrl, stages));
     }
     return out;
   }
@@ -975,8 +922,6 @@ export function heartbeats(
     const fleet = await read<FleetStatus>(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     );
-    const siteCache = new Map<string, Promise<SiteStatus>>();
-    const providerCache = new Map<string, Promise<number | null>>();
     const results: BeatResult[] = [];
 
     const postBeat = async (
@@ -994,11 +939,12 @@ export function heartbeats(
           body: JSON.stringify({ input: body }),
           signal: AbortSignal.timeout(30000),
         });
-        results.push(
-          dataGroup
-            ? { county: name, dataGroup, status: body.status, http: res.status }
-            : { county: name, status: body.status, http: res.status },
-        );
+        results.push({
+          county: name,
+          ...(dataGroup && { dataGroup }),
+          status: body.status,
+          http: res.status,
+        });
         if (!res.ok) console.warn("Heartbeat refused for", label, res.status);
         else if (!enabled) stopped.add(stopKey);
         else stopped.delete(stopKey);
@@ -1016,16 +962,14 @@ export function heartbeats(
           name,
           configured,
           fleet,
-          siteCache,
-          providerCache,
         );
-        for (const item of beats)
+        for (const { group, body } of beats)
           await postBeat(
             name,
             configured.enabled,
-            item.stopKey,
-            item.body,
-            item.group,
+            `${name}\0${body.data_group}`,
+            body,
+            group,
           );
         continue;
       }
