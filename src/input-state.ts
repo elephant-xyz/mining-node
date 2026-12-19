@@ -102,7 +102,6 @@ export type InputArchiveCleanupStatus = {
   attempt: number;
   claimedAt?: number;
   deletedAt?: number;
-  deletedBytes?: number;
   alreadyMissing?: boolean;
   lastError?: string;
   nextRetryAt?: number;
@@ -696,7 +695,7 @@ export const inputArchive = r.object({
             existing.archive.bytes !== input.archive.bytes
           )
             fail("Conflicting re-registration for archive " + ctx.key);
-          const toAdd: [string, ArchiveConsumer][] = [];
+          let changed = false;
           for (const [id, consumer] of Object.entries(consumers)) {
             const prior = existing.consumers[id];
             if (!prior) {
@@ -704,16 +703,13 @@ export const inputArchive = r.object({
                 fail(
                   `Cannot add consumer ${id} to archive ${ctx.key}: input archive is ${existing.cleanup.phase}`,
                 );
-              toAdd.push([id, consumer]);
+              existing.consumers[id] = consumer;
+              changed = true;
             } else if (consumerDetail(prior) !== consumerDetail(consumer)) {
               fail("Conflicting re-registration for archive " + ctx.key);
             }
           }
-          if (toAdd.length) {
-            for (const [id, consumer] of toAdd)
-              existing.consumers[id] = consumer;
-            ctx.set("record", existing);
-          }
+          if (changed) ctx.set("record", existing);
           return { created: false, status: withCleanup(existing) };
         }
         const { consumers: _specs, ...identity } = input;
@@ -836,7 +832,6 @@ export const inputArchive = r.object({
           attempt: cleanup.attempt,
           claimedAt: cleanup.claimedAt,
           deletedAt: now,
-          deletedBytes: record.archive.bytes,
           alreadyMissing: input.alreadyMissing,
           updatedAt: now,
         };

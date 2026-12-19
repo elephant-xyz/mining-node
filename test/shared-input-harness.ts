@@ -192,6 +192,39 @@ export function pinalPlan(configCommit = COMMIT_A): CountyPlan {
   };
 }
 
+export function hillsboroughPlan(configCommit = COMMIT_A): CountyPlan {
+  return {
+    version: 1,
+    configCommit,
+    state: "FL",
+    county: "Hillsborough",
+    scriptCounty: "hillsborough",
+    fips: "12057",
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: { mode: "direct", host: "assessor.hillsborough.example.org" },
+      permits: { mode: "direct", host: "permits.hillsborough.example.org" },
+    },
+    datasets: {
+      parcel_detail: { sources: ["assessor"] },
+      parcel_enriched: {
+        sources: ["assessor", "permits"],
+        assemble: "by_parcel",
+      },
+    },
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      enriched_tax: { dataset: "parcel_enriched" },
+      enriched_sales: { dataset: "parcel_enriched" },
+    },
+    publications: {
+      County: ["county"],
+      Tax: ["enriched_tax"],
+      "Sales History": ["enriched_sales"],
+    },
+  };
+}
+
 export const sha256 = (data: string | Uint8Array) =>
   createHash("sha256").update(data).digest("hex");
 

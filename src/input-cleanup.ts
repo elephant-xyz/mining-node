@@ -81,12 +81,7 @@ export function inputCleanup(deps: {
           if (!ownerOk) return { outcome: "owner_changed" };
 
           const archiveClient = ctx.objectClient(inputArchive, ctx.key);
-          const claimed = await archiveClient.claimCleanup({
-            configCommit: req.configCommit,
-            expectedLocation: req.expectedLocation,
-            expectedSha256: req.expectedSha256,
-            expectedBytes: req.expectedBytes,
-          });
+          const claimed = await archiveClient.claimCleanup(req);
           if (claimed.outcome !== "claimed") {
             // ponytail: backoff relies on the retry armed with failCleanup; re-arm here if clocks can step back
             return claimed;

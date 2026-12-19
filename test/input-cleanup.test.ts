@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import {
-  access,
   chmod,
   mkdir,
   mkdtemp,
@@ -61,6 +61,7 @@ import {
   fakeAssembleReport,
   fakeTransformReport,
   handleFakeFetch,
+  hillsboroughPlan,
   openGate,
   pacing,
   pinalConfig,
@@ -72,13 +73,6 @@ import {
   writeOwner,
   type ServiceDef,
 } from "./shared-input-harness.ts";
-
-async function exists(path: string) {
-  return access(path).then(
-    () => true,
-    () => false,
-  );
-}
 
 test("filesystem deleteInputArchive deletes only exact verified source/assembled keys, handles already-missing, and rejects transform/legacy/malformed/tampered/symlink targets", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-store-fs-"));
@@ -147,7 +141,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     /input artifact key|refus|invalid/i,
   );
   assert.equal(
-    await exists(join(storageRoot, txCommitted.archive.location)),
+    existsSync(join(storageRoot, txCommitted.archive.location)),
     true,
   );
 
@@ -163,7 +157,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     ),
     /input artifact key|invalid/i,
   );
-  assert.equal(await exists(legacyPath), true);
+  assert.equal(existsSync(legacyPath), true);
 
   await assert.rejects(
     store.deleteInputArchive(
@@ -194,7 +188,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     ),
     /storage|invalid/i,
   );
-  assert.equal(await exists(srcFile), true);
+  assert.equal(existsSync(srcFile), true);
 
   // Rejects integrity mismatch (tampered bytes) without deleting.
   const srcStoredPath = join(storageRoot, srcCommitted.archive.location);
@@ -207,7 +201,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     ),
     /integrity|mismatch/i,
   );
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
   await writeFile(srcStoredPath, originalSrc);
 
   // Deletes exact owned source archive, then handles already-missing idempotently.
@@ -216,7 +210,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     sourceArtifactKey(srcParams),
   );
   assert.deepEqual(del1, { alreadyMissing: false });
-  assert.equal(await exists(srcStoredPath), false);
+  assert.equal(existsSync(srcStoredPath), false);
 
   const del2 = await store.deleteInputArchive(
     srcCommitted.archive,
@@ -231,20 +225,20 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
   );
   assert.deepEqual(delAsm, { alreadyMissing: false });
   assert.equal(
-    await exists(join(storageRoot, asmCommitted.archive.location)),
+    existsSync(join(storageRoot, asmCommitted.archive.location)),
     false,
   );
 
   // Unrelated revision, transform output, and legacy document remain untouched.
   assert.equal(
-    await exists(join(storageRoot, revBCommitted.archive.location)),
+    existsSync(join(storageRoot, revBCommitted.archive.location)),
     true,
   );
   assert.equal(
-    await exists(join(storageRoot, txCommitted.archive.location)),
+    existsSync(join(storageRoot, txCommitted.archive.location)),
     true,
   );
-  assert.equal(await exists(legacyPath), true);
+  assert.equal(existsSync(legacyPath), true);
 
   // Rejects symlink replacement at target key without unlinking target or link.
   const outsideFile = join(root, "outside.zip");
@@ -257,7 +251,7 @@ test("filesystem deleteInputArchive deletes only exact verified source/assembled
     ),
     /symlink/i,
   );
-  assert.equal(await exists(outsideFile), true);
+  assert.equal(existsSync(outsideFile), true);
 });
 
 function mockS3ForCleanup(
@@ -673,7 +667,6 @@ test("InputArchive serializes cleanup claim with consumer registration, preserve
     { attempt: 2, alreadyMissing: false },
   );
   assert.equal(done.cleanup.phase, "deleted");
-  assert.equal(done.cleanup.deletedBytes, 9);
   assert.equal(done.cleanup.alreadyMissing, false);
 
   const claimAfterDelete = await h.invoke<ClaimCleanupResult>(
@@ -816,7 +809,7 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
   );
   assert.equal(arc0.archive.kind, "storage");
   const srcStoredPath = join(root, arc0.archive.location);
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
 
   const wakeTx = (transformId: string, publicationGroup: string) =>
     h.invoke(
@@ -830,19 +823,19 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
   h.sent.length = 0;
   await wakeTx("county", "County");
   assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
 
   // 2. Sales History completes -> source still retained by Tax.
   h.sent.length = 0;
   await wakeTx("sales_history", "Sales History");
   assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
 
   // 3. Tax fails -> source MUST stay intact while Tax is failed/retrying.
   h.sent.length = 0;
   await wakeTx("tax", "Tax");
   assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
   const mid = await h.invoke<InputArchiveStatus>(
     "InputArchive",
     arcId,
@@ -862,7 +855,7 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
   assert.equal(cleanupMsgs[0].key, arcId);
   assert.equal(cleanupMsgs[0].method, "cleanup");
   // Non-blocking: source file not yet deleted until InputCleanup executes.
-  assert.equal(await exists(srcStoredPath), true);
+  assert.equal(existsSync(srcStoredPath), true);
 
   // Execute InputCleanup -> deletes exact source archive and records deleted status.
   const outcome = await h.invoke<{ outcome: string }>(
@@ -872,7 +865,7 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
     cleanupMsgs[0].input,
   );
   assert.equal(outcome.outcome, "deleted");
-  assert.equal(await exists(srcStoredPath), false);
+  assert.equal(existsSync(srcStoredPath), false);
 
   const after = await h.invoke<InputArchiveStatus>(
     "InputArchive",
@@ -893,45 +886,9 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
       { configCommit: COMMIT_A },
     );
     assert.equal(page.items.length, 1);
-    assert.equal(
-      await exists(join(root, page.items[0].archive.location)),
-      true,
-    );
+    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
   }
 });
-
-function hillsboroughPlan(configCommit = COMMIT_A): CountyPlan {
-  return {
-    version: 1,
-    configCommit,
-    state: "FL",
-    county: "Hillsborough",
-    scriptCounty: "hillsborough",
-    fips: "12057",
-    dataGroups: ["County", "Tax", "Sales History"],
-    sources: {
-      assessor: { mode: "direct", host: "assessor.hillsborough.example.org" },
-      permits: { mode: "direct", host: "permits.hillsborough.example.org" },
-    },
-    datasets: {
-      parcel_detail: { sources: ["assessor"] },
-      parcel_enriched: {
-        sources: ["assessor", "permits"],
-        assemble: "by_parcel",
-      },
-    },
-    transforms: {
-      county: { dataset: "parcel_detail" },
-      enriched_tax: { dataset: "parcel_enriched" },
-      enriched_sales: { dataset: "parcel_enriched" },
-    },
-    publications: {
-      County: ["county"],
-      Tax: ["enriched_tax"],
-      "Sales History": ["enriched_sales"],
-    },
-  };
-}
 
 async function pumpQueue(
   h: ReturnType<typeof createRuntimeHarness>,
@@ -1085,7 +1042,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       "status",
     );
     const assessorPath = join(root, assessorArc.archive.location);
-    assert.equal(await exists(assessorPath), true);
+    assert.equal(existsSync(assessorPath), true);
 
     const runCountyTx = () =>
       h.invoke(
@@ -1106,7 +1063,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       h.sent.length = 0;
       await runCountyTx();
       assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-      assert.equal(await exists(assessorPath), true);
+      assert.equal(existsSync(assessorPath), true);
       const mid = await h.invoke<InputArchiveStatus>(
         "InputArchive",
         assessorArcId,
@@ -1135,7 +1092,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       "status",
     );
     const permitsPath = join(root, permitsArc.archive.location);
-    assert.equal(await exists(permitsPath), true);
+    assert.equal(existsSync(permitsPath), true);
 
     // Pump DatasetAssembler through stage -> assemble -> commit -> ack -> done.
     await pumpQueue(h, (m) => m.to === "DatasetAssembler");
@@ -1150,7 +1107,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
     await pumpQueue(h, (m) => m.to === "InputCleanup");
 
     // Permits fed only the assembler -> deleted immediately after assembler ack.
-    assert.equal(await exists(permitsPath), false);
+    assert.equal(existsSync(permitsPath), false);
     assert.equal(
       (
         await h.invoke<InputArchiveStatus>(
@@ -1164,7 +1121,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
 
     if (passThroughFirst) {
       // Assessor had both county and assembler complete -> deleted after assembler ack.
-      assert.equal(await exists(assessorPath), false);
+      assert.equal(existsSync(assessorPath), false);
       assert.equal(
         (
           await h.invoke<InputArchiveStatus>(
@@ -1177,7 +1134,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       );
     } else {
       // Assembler finished BEFORE county pass-through -> assessor MUST STAY INTACT!
-      assert.equal(await exists(assessorPath), true);
+      assert.equal(existsSync(assessorPath), true);
       const mid = await h.invoke<InputArchiveStatus>(
         "InputArchive",
         assessorArcId,
@@ -1189,7 +1146,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       // Now county completes -> assessor becomes eligible and gets deleted.
       await runCountyTx();
       await pumpQueue(h, (m) => m.to === "InputCleanup");
-      assert.equal(await exists(assessorPath), false);
+      assert.equal(existsSync(assessorPath), false);
       assert.equal(
         (
           await h.invoke<InputArchiveStatus>(
@@ -1217,7 +1174,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       "status",
     );
     const asmPath = join(root, asmArc.archive.location);
-    assert.equal(await exists(asmPath), true);
+    assert.equal(existsSync(asmPath), true);
 
     await h.invoke(
       "TransformWorker",
@@ -1232,7 +1189,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       },
     );
     await pumpQueue(h, (m) => m.to === "InputCleanup");
-    assert.equal(await exists(asmPath), true);
+    assert.equal(existsSync(asmPath), true);
 
     await h.invoke(
       "TransformWorker",
@@ -1252,7 +1209,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       },
     );
     await pumpQueue(h, (m) => m.to === "InputCleanup");
-    assert.equal(await exists(asmPath), false);
+    assert.equal(existsSync(asmPath), false);
     assert.equal(
       (await h.invoke<InputArchiveStatus>("InputArchive", asmArcId, "status"))
         .cleanup.phase,
@@ -1269,7 +1226,7 @@ test("mixed pass-through and explicit assembler retains shared source during slo
       );
       assert.equal(page.items.length, 1);
       assert.equal(
-        await exists(join(root, page.items[0].archive.location)),
+        existsSync(join(root, page.items[0].archive.location)),
         true,
       );
     }
@@ -1352,12 +1309,12 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
   assert.equal(runDirs1.length, 1);
   const runId = runDirs1[0];
   const runDir = join(sourceRootA, runId);
-  assert.equal(await exists(join(runDir, "prepared", "0001.zip")), false);
-  assert.equal(await exists(join(runDir, "records", "0001.json")), false);
-  assert.equal(await exists(join(runDir, "rows.jsonl")), true);
-  assert.equal(await exists(join(runDir, "progress.json")), true);
+  assert.equal(existsSync(join(runDir, "prepared", "0001.zip")), false);
+  assert.equal(existsSync(join(runDir, "records", "0001.json")), false);
+  assert.equal(existsSync(join(runDir, "rows.jsonl")), true);
+  assert.equal(existsSync(join(runDir, "progress.json")), true);
   assert.equal(
-    await exists(join(sourceRootA, ".completed", "list-fetched.jsonl")),
+    existsSync(join(sourceRootA, ".completed", "list-fetched.jsonl")),
     true,
   );
   // Durable source archive exists in ArtifactStore even though staging copy was reclaimed.
@@ -1372,11 +1329,11 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
     }),
     "status",
   );
-  assert.equal(await exists(join(root, arc1.archive.location)), true);
+  assert.equal(existsSync(join(root, arc1.archive.location)), true);
 
   // Batch 2: row 2 fails -> retry state in progress.json & rows.jsonl MUST stay intact.
   await advance();
-  assert.equal(await exists(join(runDir, "rows.jsonl")), true);
+  assert.equal(existsSync(join(runDir, "rows.jsonl")), true);
   const progAfterFail = JSON.parse(
     await readFile(join(runDir, "progress.json"), "utf8"),
   ) as { next: number; failed: { record: number }[] };
@@ -1423,9 +1380,9 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
 
   // Finished runDir is reclaimed, while .completed receipt, row ledger, unrelated folders,
   // other revision, and legacy prepare/ remain intact.
-  assert.equal(await exists(runDir), false);
+  assert.equal(existsSync(runDir), false);
   assert.equal(
-    await exists(join(sourceRootA, ".completed", `${runId}.json`)),
+    existsSync(join(sourceRootA, ".completed", `${runId}.json`)),
     true,
   );
   const fetchedLedger = await readFile(
@@ -1434,9 +1391,9 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
   );
   assert.ok(fetchedLedger.includes("P-001"));
   assert.ok(fetchedLedger.includes("P-002"));
-  assert.equal(await exists(join(unrelatedDir, "notes.txt")), true);
-  assert.equal(await exists(join(sourceRootB, "other-rev.zip")), true);
-  assert.equal(await exists(join(legacyDir, "0001.zip")), true);
+  assert.equal(existsSync(join(unrelatedDir, "notes.txt")), true);
+  assert.equal(existsSync(join(sourceRootB, "other-rev.zip")), true);
+  assert.equal(existsSync(join(legacyDir, "0001.zip")), true);
   const arc2 = await h.invoke<InputArchiveStatus>(
     "InputArchive",
     sourceArchiveKey({
@@ -1448,7 +1405,7 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
     }),
     "status",
   );
-  assert.equal(await exists(join(root, arc2.archive.location)), true);
+  assert.equal(existsSync(join(root, arc2.archive.location)), true);
 
   // Tampered pending-handoff archivePath outside sourceRoot fails closed and never deletes outside file.
   await writeFile(csvPath, "parcel_id\nP-001\nP-002\nP-003\n");
@@ -1467,7 +1424,7 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
     ]),
   );
   await advance();
-  assert.equal(await exists(outsideFile), true);
+  assert.equal(existsSync(outsideFile), true);
   const swStatus = await h.invoke<{ error?: string }>(
     "SourceWorker",
     "pinal~assessor",
@@ -1850,7 +1807,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     msgA.input,
   );
   assert.equal(resOwner.outcome, "owner_changed");
-  assert.equal(await exists(pathA), true);
+  assert.equal(existsSync(pathA), true);
   assert.equal(
     (await h.invoke<InputArchiveStatus>("InputArchive", arcIdA, "status"))
       .cleanup.phase,
@@ -1868,7 +1825,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     msgA.input,
   );
   assert.equal(resGen.outcome, "owner_changed");
-  assert.equal(await exists(pathA), true);
+  assert.equal(existsSync(pathA), true);
 
   // Restore owner/generation 1.
   currentGeneration = 1;
@@ -1882,7 +1839,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     { ...(msgA.input as Record<string, unknown>), configCommit: COMMIT_B },
   );
   assert.equal(resRef.outcome, "reference_mismatch");
-  assert.equal(await exists(pathA), true);
+  assert.equal(existsSync(pathA), true);
 
   // 4. Race: new consumer registered BEFORE InputCleanup claims -> harmless retained, bytes stay!
   await h.invoke("InputArchive", arcIdA, "register", {
@@ -1929,7 +1886,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     msgA.input,
   );
   assert.equal(resRace.outcome, "retained");
-  assert.equal(await exists(pathA), true);
+  assert.equal(existsSync(pathA), true);
 
   // Complete newly added consumer.
   await h.invoke("InputArchive", arcIdA, "setConsumerStatus", {
@@ -1946,7 +1903,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     msgA.input,
   );
   assert.equal(resMidFlip.outcome, "owner_changed");
-  assert.equal(await exists(pathA), true);
+  assert.equal(existsSync(pathA), true);
 
   // 6. Now cleanup runs under the valid generation 2 -> deletes ONLY COMMIT_A, leaving COMMIT_B intact!
   const resGen2 = await h.invoke<{ outcome: string }>(
@@ -1956,8 +1913,8 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     { ...(msgA.input as Record<string, unknown>), generation: 2 },
   );
   assert.equal(resGen2.outcome, "deleted");
-  assert.equal(await exists(pathA), false);
-  assert.equal(await exists(pathB), true);
+  assert.equal(existsSync(pathA), false);
+  assert.equal(existsSync(pathB), true);
   assert.equal(
     (await h.invoke<InputArchiveStatus>("InputArchive", arcIdB, "status"))
       .cleanup.phase,
@@ -2169,7 +2126,7 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
   assert.equal(pubStatus.counts.publishedSlots, 1);
 
   // County PR merged, yet shared source archive MUST STAY INTACT because Tax & Sales History remain!
-  assert.equal(await exists(srcPath), true);
+  assert.equal(existsSync(srcPath), true);
 
   // Complete Tax and Sales History -> InputCleanup deletes ONLY the source archive.
   h.advanceClock(1000);
@@ -2198,7 +2155,7 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
     },
   );
   await pumpQueue(h, (m) => m.to === "InputCleanup");
-  assert.equal(await exists(srcPath), false);
+  assert.equal(existsSync(srcPath), false);
 
   // Validated County, Tax, and Sales History outputs MUST ALL STAY INTACT!
   for (const group of ["County", "Tax", "Sales History"]) {
@@ -2209,10 +2166,7 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
       { configCommit: COMMIT_A },
     );
     assert.equal(page.items.length, 1);
-    assert.equal(
-      await exists(join(root, page.items[0].archive.location)),
-      true,
-    );
+    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
   }
 });
 
@@ -2519,7 +2473,7 @@ process.exit(2);
       assert.equal(arc.cleanup.phase, "deleted");
       assert.equal(arc.cleanup.attempt, 1);
       assert.equal(arc.cleanup.alreadyMissing, false);
-      assert.equal(await exists(join(root, arc.archive.location)), false);
+      assert.equal(existsSync(join(root, arc.archive.location)), false);
     }
 
     // Confirm local staging run directories were reclaimed while .completed receipts remain.
@@ -2538,7 +2492,7 @@ process.exit(2);
     );
     assert.ok(pinalEntries.includes(".completed"));
     assert.equal(
-      await exists(join(pinalSourceDir, ".completed", "list-fetched.jsonl")),
+      existsSync(join(pinalSourceDir, ".completed", "list-fetched.jsonl")),
       true,
     );
 
@@ -2556,7 +2510,7 @@ process.exit(2);
       ))!;
       assert.equal(page.items.length, 1);
       assert.equal(
-        await exists(join(root, page.items[0].archive.location)),
+        existsSync(join(root, page.items[0].archive.location)),
         true,
       );
     }
