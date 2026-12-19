@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, readFile, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
@@ -27,8 +36,7 @@ import {
 import type { ResolveCli } from "./publish-run.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
-const TRANSFORM_PAGE_SIZE = 25;
-const ASSEMBLY_PAGE_SIZE = 25;
+const PAGE_SIZE = 25;
 const MAX_TRACKED_RETRIES = 50;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
@@ -42,32 +50,20 @@ export type AssemblyRunInput = {
 
 export type AssemblyJobPhase = "stage" | "assemble" | "commit" | "ack" | "done";
 
-export type AssemblyWorkerStatus = {
-  runId?: string;
-  phase?: AssemblyJobPhase;
-  attempts: number;
-  declaredCount?: number;
-  committedRecords?: number;
-  blockedUntil?: number;
-  lastError?: string;
-  updatedAt?: number;
-};
-
-type AssemblyJobState = {
+export type AssemblyJobState = {
   runId?: string;
   phase?: AssemblyJobPhase;
   attempts: number;
   sourceIdx: number;
   sourceOffset: number;
-  stagedCounts: Record<string, number>;
   snapshotCounts?: Record<string, number>;
   declaredCount?: number;
   commitOffset: number;
   committedRecords: number;
+  commitRetries?: number;
   ackSourceIdx: number;
   ackOffset: number;
   blockedUntil?: number;
-  scheduledWakeAt?: number;
   lastError?: string;
   updatedAt?: number;
 };
@@ -105,7 +101,6 @@ type TransformRetry = {
   archiveId: string;
   attempt: number;
   due: number;
-  lastError: string;
 };
 
 type TransformWorkerState = {
@@ -114,15 +109,11 @@ type TransformWorkerState = {
   retryOverflow?: boolean;
   retrySweepOffset?: number;
   scheduledWakeAt?: number;
-  processed: number;
-  failed: number;
   lastError?: string;
   updatedAt?: number;
 };
 
 export type TransformWorkerStatus = {
-  processed: number;
-  failed: number;
   pendingRetries: number;
   nextRetryAt?: number;
   lastError?: string;
@@ -130,6 +121,11 @@ export type TransformWorkerStatus = {
 };
 
 class AssignmentAborted extends Error {}
+
+type GuardedOutcome<T> =
+  | { outcome: "ok"; value: T }
+  | { outcome: "aborted" }
+  | { outcome: "failed"; error: string };
 
 export function transformWorkerKey(
   fips: string,
@@ -142,6 +138,13 @@ export function transformWorkerKey(
   assertLogicalId(transformId, "transformId");
   assertFullCommit(configCommit);
   return `${fips}~${datasetId}~${transformId}~${configCommit}`;
+}
+
+function eq(label: string, got: unknown, want: unknown) {
+  if (got !== want)
+    throw Error(
+      `${label} mismatch: expected ${String(want)}, got ${String(got)}`,
+    );
 }
 
 function asRecord(value: unknown, label: string): Record<string, unknown> {
@@ -180,6 +183,33 @@ function assertCanonicalReportCounty(
     );
 }
 
+async function guardedRun<T>(
+  ctx: r.ObjectContext,
+  name: string,
+  verify: () => Promise<void>,
+  fn: (checkOwner: () => Promise<void>) => Promise<T>,
+): Promise<GuardedOutcome<T>> {
+  return ctx.run<GuardedOutcome<T>>(name, async () => {
+    const checkOwner = async () => {
+      try {
+        await verify();
+      } catch {
+        throw new AssignmentAborted("Assignment changed");
+      }
+    };
+    try {
+      await checkOwner();
+      return { outcome: "ok", value: await fn(checkOwner) };
+    } catch (e) {
+      if (e instanceof AssignmentAborted) return { outcome: "aborted" };
+      return {
+        outcome: "failed",
+        error: (e instanceof Error ? e.message : String(e)).slice(0, 300),
+      };
+    }
+  });
+}
+
 export function validateTransformReport(
   raw: unknown,
   plan: CountyPlan,
@@ -189,29 +219,13 @@ export function validateTransformReport(
 ): { scriptPath: string; scriptSha256: string } {
   const report = asRecord(raw, "transform report");
   checkNoReportError(report, "transform");
-  if (report.command !== "transform")
-    throw Error(
-      "Unexpected transform report command: " + String(report.command),
-    );
+  eq("transform report command", report.command, "transform");
   const script = asRecord(report.script, "transform report script");
-  if (script.commit !== plan.configCommit)
-    throw Error(
-      `Transform provenance commit mismatch: expected ${plan.configCommit}, got ${String(script.commit)}`,
-    );
-  if (script.transform !== transformId)
-    throw Error(
-      `Transform provenance id mismatch: expected ${transformId}, got ${String(script.transform)}`,
-    );
-  if (script.dataset !== datasetId)
-    throw Error(
-      `Transform provenance dataset mismatch: expected ${datasetId}, got ${String(script.dataset)}`,
-    );
-  if (script.data_group !== publicationGroup)
-    throw Error(
-      `Transform provenance data_group mismatch: expected ${publicationGroup}, got ${String(script.data_group)}`,
-    );
-  if (script.step !== "transform")
-    throw Error("Unexpected transform script step: " + String(script.step));
+  eq("transform provenance commit", script.commit, plan.configCommit);
+  eq("transform provenance id", script.transform, transformId);
+  eq("transform provenance dataset", script.dataset, datasetId);
+  eq("transform provenance data_group", script.data_group, publicationGroup);
+  eq("transform script step", script.step, "transform");
   assertCanonicalReportCounty(
     script.state,
     script.county,
@@ -228,13 +242,9 @@ export function validateTransformReport(
 export function validateValidationReport(raw: unknown): void {
   const report = asRecord(raw, "validate report");
   checkNoReportError(report, "validate");
-  if (report.command !== "validate")
-    throw Error(
-      "Unexpected validate report command: " + String(report.command),
-    );
-  if (report.valid !== true) throw Error("Validation failed: " + short(report));
-  if (report.error_count !== 0)
-    throw Error("Validation reported errors: " + short(report));
+  eq("validate report command", report.command, "validate");
+  if (report.valid !== true || report.error_count !== 0)
+    throw Error("Validation failed: " + short(report));
   if (
     typeof report.data_groups !== "number" ||
     !Number.isInteger(report.data_groups) ||
@@ -251,19 +261,11 @@ export function validateAssemblyReport(
 ): { count: number } {
   const report = asRecord(raw, "prepare assemble report");
   checkNoReportError(report, "prepare assemble");
-  if (report.command !== "prepare" || report.operation !== "assemble")
-    throw Error(
-      `Unexpected assembly report command/operation: ${String(report.command)}/${String(report.operation)}`,
-    );
-  if (report.config_commit !== plan.configCommit)
-    throw Error(
-      `Assembly report config_commit mismatch: expected ${plan.configCommit}, got ${String(report.config_commit)}`,
-    );
+  eq("assembly report command", report.command, "prepare");
+  eq("assembly report operation", report.operation, "assemble");
+  eq("assembly report config_commit", report.config_commit, plan.configCommit);
   const input = asRecord(report.input, "assembly report input");
-  if (input.dataset !== meta.datasetId)
-    throw Error(
-      `Assembly report dataset mismatch: expected ${meta.datasetId}, got ${String(input.dataset)}`,
-    );
+  eq("assembly report dataset", input.dataset, meta.datasetId);
   assertCanonicalReportCounty(
     input.state,
     input.county,
@@ -271,16 +273,9 @@ export function validateAssemblyReport(
     "assembly input",
   );
   const script = asRecord(report.script, "assembly report script");
-  if (script.assembler !== meta.assemble)
-    throw Error(
-      `Assembly report assembler mismatch: expected ${meta.assemble}, got ${String(script.assembler)}`,
-    );
-  if (script.step !== "assemble")
-    throw Error("Unexpected assembly script step: " + String(script.step));
-  if (script.commit !== plan.configCommit)
-    throw Error(
-      `Assembly script commit mismatch: expected ${plan.configCommit}, got ${String(script.commit)}`,
-    );
+  eq("assembly report assembler", script.assembler, meta.assemble);
+  eq("assembly script step", script.step, "assemble");
+  eq("assembly script commit", script.commit, plan.configCommit);
   assertCanonicalReportCounty(
     script.state,
     script.county,
@@ -294,9 +289,8 @@ export function validateAssemblyReport(
   )
     throw Error("Invalid assembly report count: " + String(report.count));
   const reportedSources = asRecord(report.sources, "assembly report sources");
-  const reportedKeys = Object.keys(reportedSources);
   if (
-    reportedKeys.length !== meta.sources.length ||
+    Object.keys(reportedSources).length !== meta.sources.length ||
     meta.sources.some(
       (s) =>
         !Object.hasOwn(reportedSources, s) ||
@@ -414,71 +408,46 @@ function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
 
 async function readIndexLinesPage(
   indexPath: string,
-  startByteOffset: number,
+  start: number,
   limit: number,
 ): Promise<{
   records: AssemblyIndexRecord[];
   nextByteOffset: number;
   eof: boolean;
 }> {
-  const fh = await open(indexPath, "r");
+  const { size } = await stat(indexPath);
+  if (start >= size) return { records: [], nextByteOffset: size, eof: true };
+  const records: AssemblyIndexRecord[] = [];
+  let consumed = start;
+  let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  const stream = createReadStream(indexPath, { start });
   try {
-    const stat = await fh.stat();
-    if (startByteOffset >= stat.size)
-      return { records: [], nextByteOffset: stat.size, eof: true };
-    const records: AssemblyIndexRecord[] = [];
-    let pos = startByteOffset;
-    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-    const chunkBuf = Buffer.allocUnsafe(65536);
-    while (records.length < limit) {
-      const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, pos);
-      if (bytesRead === 0) break;
-      const chunk = chunkBuf.subarray(0, bytesRead);
-      const combined = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-      let lineStart = 0;
-      let consumedInCombined = 0;
-      for (let i = 0; i < combined.length; i++) {
-        if (combined[i] === 0x0a) {
-          const lineBytes = combined.subarray(lineStart, i);
-          const trimmed =
-            lineBytes.length > 0 && lineBytes[lineBytes.length - 1] === 0x0d
-              ? lineBytes.subarray(0, -1)
-              : lineBytes;
-          if (trimmed.length === 0)
-            throw Error("Empty line in assembly index.jsonl");
-          records.push(parseAssemblyIndexLine(trimmed.toString("utf8")));
-          lineStart = i + 1;
-          consumedInCombined = lineStart;
-          if (records.length >= limit) break;
-        }
+    for await (const raw of stream) {
+      const chunk = raw as Buffer;
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      let off = 0;
+      for (
+        let nl: number;
+        records.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
+        off = nl + 1
+      ) {
+        const slice = buf.subarray(off, nl);
+        if (slice.length > MAX_INDEX_LINE_BYTES)
+          throw Error("Assembly index.jsonl line exceeds maximum length");
+        records.push(parseAssemblyIndexLine(slice.toString("utf8")));
+        consumed += nl - off + 1;
       }
-      const nextPos = pos - carry.length + consumedInCombined;
-      if (records.length >= limit) {
-        return {
-          records,
-          nextByteOffset: nextPos,
-          eof: nextPos >= stat.size,
-        };
-      }
-      pos += bytesRead;
-      carry =
-        lineStart < combined.length
-          ? Buffer.from(combined.subarray(lineStart))
-          : Buffer.alloc(0);
+      if (records.length >= limit)
+        return { records, nextByteOffset: consumed, eof: consumed >= size };
+      carry = Buffer.from(buf.subarray(off));
       if (carry.length > MAX_INDEX_LINE_BYTES)
         throw Error("Assembly index.jsonl line exceeds maximum length");
     }
-    if (carry.length > 0) {
-      const trimmed =
-        carry[carry.length - 1] === 0x0d ? carry.subarray(0, -1) : carry;
-      if (trimmed.length === 0)
-        throw Error("Empty trailing line in assembly index.jsonl");
-      records.push(parseAssemblyIndexLine(trimmed.toString("utf8")));
-      pos = stat.size;
-    }
-    return { records, nextByteOffset: pos, eof: pos >= stat.size };
+    if (carry.length)
+      records.push(parseAssemblyIndexLine(carry.toString("utf8")));
+    return { records, nextByteOffset: size, eof: true };
   } finally {
-    await fh.close();
+    stream.destroy();
   }
 }
 
@@ -588,33 +557,27 @@ async function loadStagedManifestMap(
   const raw = JSON.parse(await readFile(manifestPath, "utf8")) as {
     inputs: ManifestInputEntry[];
   };
-  const map = new Map<string, { ref: string | null; sha256: string }>();
-  for (const item of raw.inputs) {
-    map.set(`${item.source_id}\0${item.key}`, {
-      ref: item.ref ?? null,
-      sha256: item.sha256,
-    });
-  }
-  return map;
+  return new Map(
+    raw.inputs.map((item) => [
+      `${item.source_id}\0${item.key}`,
+      { ref: item.ref ?? null, sha256: item.sha256 },
+    ]),
+  );
 }
 
-function summarizeAssemblyStatus(
-  job: AssemblyJobState | null,
-): AssemblyWorkerStatus | null {
-  if (!job) return null;
+function freshJob(
+  attempts: number,
+  extra?: Partial<AssemblyJobState>,
+): AssemblyJobState {
   return {
-    ...(job.runId ? { runId: job.runId } : {}),
-    ...(job.phase ? { phase: job.phase } : {}),
-    attempts: job.attempts,
-    ...(job.declaredCount !== undefined
-      ? { declaredCount: job.declaredCount }
-      : {}),
-    committedRecords: job.committedRecords,
-    ...(job.blockedUntil !== undefined
-      ? { blockedUntil: job.blockedUntil }
-      : {}),
-    ...(job.lastError ? { lastError: job.lastError } : {}),
-    ...(job.updatedAt !== undefined ? { updatedAt: job.updatedAt } : {}),
+    attempts,
+    sourceIdx: 0,
+    sourceOffset: 0,
+    commitOffset: 0,
+    committedRecords: 0,
+    ackSourceIdx: 0,
+    ackOffset: 0,
+    ...extra,
   };
 }
 
@@ -628,9 +591,7 @@ export function datasetAssembler(deps: {
   const self: r.VirtualObjectDefinition<
     "DatasetAssembler",
     {
-      status: (
-        ctx: r.ObjectSharedContext,
-      ) => Promise<AssemblyWorkerStatus | null>;
+      status: (ctx: r.ObjectSharedContext) => Promise<AssemblyJobState | null>;
       run: (ctx: r.ObjectContext, input: AssemblyRunInput) => Promise<void>;
     }
   > = r.object({
@@ -638,7 +599,7 @@ export function datasetAssembler(deps: {
     options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
     handlers: {
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
-        summarizeAssemblyStatus(await ctx.get<AssemblyJobState>("job")),
+        ctx.get<AssemblyJobState>("job"),
       ),
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
@@ -647,7 +608,6 @@ export function datasetAssembler(deps: {
           input: AssemblyRunInput,
         ): Promise<void> => {
           const { c, plan, datasetId } = input;
-          if (!c.enabled) return;
           const expectedKey = datasetTrackerKey(
             plan.fips,
             datasetId,
@@ -662,8 +622,9 @@ export function datasetAssembler(deps: {
             : undefined;
           if (!plannedDataset?.assemble) return;
 
+          const verifyOwner = () => deps.verify(c);
           const owned = await ctx.run("verify-owner", () =>
-            deps.verify(c).then(
+            verifyOwner().then(
               () => true,
               () => false,
             ),
@@ -673,22 +634,7 @@ export function datasetAssembler(deps: {
           const now = await ctx.date.now();
           let job = await ctx.get<AssemblyJobState>("job");
           if (job?.phase === "done") return;
-          if (job?.blockedUntil !== undefined && job.blockedUntil > now) {
-            if (
-              job.scheduledWakeAt === undefined ||
-              job.blockedUntil < job.scheduledWakeAt
-            ) {
-              job.scheduledWakeAt = job.blockedUntil;
-              ctx.set("job", job);
-              ctx.objectSendClient(self, ctx.key).run(
-                input,
-                r.rpc.sendOpts({
-                  delay: Math.max(1, job.blockedUntil - now),
-                }),
-              );
-            }
-            return;
-          }
+          if ((job?.blockedUntil ?? 0) > now) return;
 
           const tracker = ctx.objectClient(datasetTracker, ctx.key);
           const status = await tracker.status();
@@ -704,34 +650,19 @@ export function datasetAssembler(deps: {
           if (!status.assemblyReady) return;
           if (status.assembly?.status === "completed") {
             if (!job) return;
-            // Resume pending ack phase if assembly completed before ack finished.
-            if (job.phase !== "ack") {
-              job.phase = "ack";
-              job.ackSourceIdx = 0;
-              job.ackOffset = 0;
-            }
           } else if (
-            !job ||
-            !job.phase ||
+            !job?.phase ||
             !job.runId ||
             status.assembly?.status === "ready" ||
             status.assembly?.status === "failed"
           ) {
             const asm = await tracker.setAssemblyStatus({ status: "running" });
-            job = {
+            job = freshJob(asm.attempts, {
               runId: "asm-" + asm.attempts,
               phase: "stage",
-              attempts: asm.attempts,
-              sourceIdx: 0,
-              sourceOffset: 0,
-              stagedCounts: {},
               snapshotCounts: asm.snapshotCounts,
-              commitOffset: 0,
-              committedRecords: 0,
-              ackSourceIdx: 0,
-              ackOffset: 0,
               updatedAt: now,
-            };
+            });
           }
 
           const meta = status.meta;
@@ -754,37 +685,25 @@ export function datasetAssembler(deps: {
 
           const failAttempt = async (error: string) => {
             const at = await ctx.date.now();
+            await ctx.run("cleanup-failed-assembly", () =>
+              rm(runDir, { recursive: true, force: true }).catch(() => {}),
+            );
             await tracker.setAssemblyStatus({ status: "failed", error });
             const delay = Math.min(
               MAX_BACKOFF_MS,
               c.retryMs * 2 ** Math.max(0, job!.attempts - 1),
             );
-            const nextJob: AssemblyJobState = {
-              attempts: job!.attempts,
-              sourceIdx: 0,
-              sourceOffset: 0,
-              stagedCounts: {},
-              commitOffset: 0,
-              committedRecords: 0,
-              ackSourceIdx: 0,
-              ackOffset: 0,
-              blockedUntil: at + delay,
-              scheduledWakeAt: at + delay,
-              lastError: error,
-              updatedAt: at,
-            };
-            ctx.set("job", nextJob);
+            ctx.set(
+              "job",
+              freshJob(job!.attempts, {
+                blockedUntil: at + delay,
+                lastError: error,
+                updatedAt: at,
+              }),
+            );
             ctx
               .objectSendClient(self, ctx.key)
               .run(input, r.rpc.sendOpts({ delay }));
-          };
-
-          const checkOwnerInsideRun = async () => {
-            try {
-              await deps.verify(c);
-            } catch {
-              throw new AssignmentAborted("Assignment changed");
-            }
           };
 
           if (job.phase === "stage") {
@@ -793,7 +712,7 @@ export function datasetAssembler(deps: {
               const page = await tracker.listSourceInputs({
                 sourceId,
                 offset: job.sourceOffset,
-                limit: ASSEMBLY_PAGE_SIZE,
+                limit: PAGE_SIZE,
               });
               const stageItems: {
                 archiveId: string;
@@ -824,21 +743,18 @@ export function datasetAssembler(deps: {
                 });
               }
 
-              const stageRes = await ctx.run<
-                | { outcome: "ok" }
-                | { outcome: "aborted" }
-                | { outcome: "failed"; error: string }
-              >("stage-page", async () => {
-                try {
-                  await checkOwnerInsideRun();
+              const stageRes = await guardedRun(
+                ctx,
+                "stage-page",
+                verifyOwner,
+                async () => {
                   await mkdir(pagesDir, { recursive: true });
                   const entries: ManifestInputEntry[] = [];
                   for (const item of stageItems) {
                     const relArchive = `inputs/${sourceId}/${item.archiveId}.zip`;
-                    const localPath = join(runDir, relArchive);
                     const mat = await deps.artifacts.materialize(
                       item.archive,
-                      localPath,
+                      join(runDir, relArchive),
                     );
                     entries.push({
                       source_id: sourceId,
@@ -848,31 +764,19 @@ export function datasetAssembler(deps: {
                       sha256: mat.sha256,
                     });
                   }
-                  const pageFile = join(
-                    pagesDir,
-                    `${String(job!.sourceIdx).padStart(4, "0")}-${String(job!.sourceOffset).padStart(9, "0")}.json`,
-                  );
-                  await writeJson(pageFile, entries);
-                  return { outcome: "ok" };
-                } catch (e) {
-                  if (e instanceof AssignmentAborted)
-                    return { outcome: "aborted" };
-                  return {
-                    outcome: "failed",
-                    error: (e instanceof Error ? e.message : String(e)).slice(
-                      0,
-                      300,
+                  await writeJson(
+                    join(
+                      pagesDir,
+                      `${String(job!.sourceIdx).padStart(4, "0")}-${String(job!.sourceOffset).padStart(9, "0")}.json`,
                     ),
-                  };
-                }
-              });
-
+                    entries,
+                  );
+                },
+              );
               if (stageRes.outcome === "aborted") return;
               if (stageRes.outcome === "failed")
                 return void (await failAttempt(stageRes.error));
 
-              job.stagedCounts[sourceId] =
-                (job.stagedCounts[sourceId] ?? 0) + stageItems.length;
               if (page.nextOffset !== null) {
                 job.sourceOffset = page.nextOffset;
               } else {
@@ -885,33 +789,19 @@ export function datasetAssembler(deps: {
               return;
             }
 
-            const manifestRes = await ctx.run<
-              | { outcome: "ok"; total: number }
-              | { outcome: "aborted" }
-              | { outcome: "failed"; error: string }
-            >("write-manifest", async () => {
-              try {
-                await checkOwnerInsideRun();
-                const total = await writeAssemblyManifestFromPages(
+            const manifestRes = await guardedRun(
+              ctx,
+              "write-manifest",
+              verifyOwner,
+              () =>
+                writeAssemblyManifestFromPages(
                   pagesDir,
                   manifestPath,
                   plan.configCommit,
                   meta.sources,
                   snapshotCounts,
-                );
-                return { outcome: "ok", total };
-              } catch (e) {
-                if (e instanceof AssignmentAborted)
-                  return { outcome: "aborted" };
-                return {
-                  outcome: "failed",
-                  error: (e instanceof Error ? e.message : String(e)).slice(
-                    0,
-                    300,
-                  ),
-                };
-              }
-            });
+                ),
+            );
             if (manifestRes.outcome === "aborted") return;
             if (manifestRes.outcome === "failed")
               return void (await failAttempt(manifestRes.error));
@@ -924,13 +814,11 @@ export function datasetAssembler(deps: {
           }
 
           if (job.phase === "assemble") {
-            const asmRes = await ctx.run<
-              | { outcome: "ok"; count: number }
-              | { outcome: "aborted" }
-              | { outcome: "failed"; error: string }
-            >("prepare-assemble", async () => {
-              try {
-                await checkOwnerInsideRun();
+            const asmRes = await guardedRun(
+              ctx,
+              "prepare-assemble",
+              verifyOwner,
+              async () => {
                 const { cli } = await deps.resolve();
                 const pinned = pinnedCli(cli, plan.configCommit);
                 const timeoutMs = c.publish?.timeoutMs ?? 300000;
@@ -957,36 +845,27 @@ export function datasetAssembler(deps: {
                 }
                 const res = await pinned(args, timeoutMs);
                 if (!res.ok)
-                  return {
-                    outcome: "failed",
-                    error: "prepare assemble failed: " + short(res.report),
-                  };
+                  throw Error("prepare assemble failed: " + short(res.report));
                 const { count } = validateAssemblyReport(
                   res.report,
                   plan,
                   meta,
                   snapshotCounts,
                 );
-                const stagedMap = await loadStagedManifestMap(manifestPath);
-                await verifyAssembledIndex(outDir, count, meta, stagedMap);
-                return { outcome: "ok", count };
-              } catch (e) {
-                if (e instanceof AssignmentAborted)
-                  return { outcome: "aborted" };
-                return {
-                  outcome: "failed",
-                  error: (e instanceof Error ? e.message : String(e)).slice(
-                    0,
-                    300,
-                  ),
-                };
-              }
-            });
+                await verifyAssembledIndex(
+                  outDir,
+                  count,
+                  meta,
+                  await loadStagedManifestMap(manifestPath),
+                );
+                return count;
+              },
+            );
             if (asmRes.outcome === "aborted") return;
             if (asmRes.outcome === "failed")
               return void (await failAttempt(asmRes.error));
 
-            job.declaredCount = asmRes.count;
+            job.declaredCount = asmRes.value;
             job.phase = "commit";
             job.commitOffset = 0;
             job.committedRecords = 0;
@@ -997,22 +876,15 @@ export function datasetAssembler(deps: {
           }
 
           if (job.phase === "commit") {
-            const commitRes = await ctx.run<
-              | {
-                  outcome: "ok";
-                  entries: { recordKey: string; archive: StorageArchiveRef }[];
-                  nextByteOffset: number;
-                  eof: boolean;
-                }
-              | { outcome: "aborted" }
-              | { outcome: "failed"; error: string }
-            >("commit-page", async () => {
-              try {
-                await checkOwnerInsideRun();
+            const commitRes = await guardedRun(
+              ctx,
+              "commit-page",
+              verifyOwner,
+              async (checkOwner) => {
                 const page = await readIndexLinesPage(
                   join(outDir, "index.jsonl"),
                   job!.commitOffset,
-                  ASSEMBLY_PAGE_SIZE,
+                  PAGE_SIZE,
                 );
                 const entries: {
                   recordKey: string;
@@ -1028,7 +900,7 @@ export function datasetAssembler(deps: {
                     throw Error(
                       "Assembly archive changed before commit: " + rec.archive,
                     );
-                  await checkOwnerInsideRun();
+                  await checkOwner();
                   const committed = await deps.artifacts.putAssembledArchive(
                     {
                       fips: plan.fips,
@@ -1046,35 +918,45 @@ export function datasetAssembler(deps: {
                   });
                 }
                 return {
-                  outcome: "ok",
                   entries,
                   nextByteOffset: page.nextByteOffset,
                   eof: page.eof,
                 };
-              } catch (e) {
-                if (e instanceof AssignmentAborted)
-                  return { outcome: "aborted" };
-                return {
-                  outcome: "failed",
-                  error: (e instanceof Error ? e.message : String(e)).slice(
-                    0,
-                    300,
-                  ),
-                };
-              }
-            });
+              },
+            );
             if (commitRes.outcome === "aborted") return;
-            if (commitRes.outcome === "failed")
+            if (commitRes.outcome === "failed") {
+              // Once any earlier page has been registered under runId, retry this
+              // same commit page with backoff rather than restarting under a new runId.
+              if (job.committedRecords > 0) {
+                const at = await ctx.date.now();
+                const attempt = (job.commitRetries ?? 0) + 1;
+                const delay = Math.min(
+                  MAX_BACKOFF_MS,
+                  c.retryMs * 2 ** (attempt - 1),
+                );
+                job.commitRetries = attempt;
+                job.blockedUntil = at + delay;
+                job.lastError = commitRes.error;
+                job.updatedAt = at;
+                ctx.set("job", job);
+                ctx
+                  .objectSendClient(self, ctx.key)
+                  .run(input, r.rpc.sendOpts({ delay }));
+                return;
+              }
               return void (await failAttempt(commitRes.error));
+            }
 
-            for (const entry of commitRes.entries) {
+            const { entries, nextByteOffset, eof } = commitRes.value;
+            for (const entry of entries) {
               await tracker.registerAssembledRecord({
                 runId,
                 recordKey: entry.recordKey,
                 archive: entry.archive,
               });
             }
-            if (commitRes.entries.length > 0) {
+            if (entries.length > 0) {
               for (const t of meta.transforms) {
                 deps.dispatchTransform(ctx, {
                   c,
@@ -1086,9 +968,12 @@ export function datasetAssembler(deps: {
               }
             }
 
-            job.commitOffset = commitRes.nextByteOffset;
-            job.committedRecords += commitRes.entries.length;
-            if (commitRes.eof) {
+            delete job.commitRetries;
+            delete job.blockedUntil;
+            delete job.lastError;
+            job.commitOffset = nextByteOffset;
+            job.committedRecords += entries.length;
+            if (eof) {
               if (job.committedRecords !== job.declaredCount) {
                 return void (await failAttempt(
                   `Committed record count ${job.committedRecords} does not match declared ${job.declaredCount}`,
@@ -1111,7 +996,7 @@ export function datasetAssembler(deps: {
               const ack = await tracker.acknowledgeSourceInputs({
                 sourceId,
                 offset: job.ackOffset,
-                limit: ASSEMBLY_PAGE_SIZE,
+                limit: PAGE_SIZE,
               });
               if (ack.nextOffset !== null) {
                 job.ackOffset = ack.nextOffset;
@@ -1130,7 +1015,6 @@ export function datasetAssembler(deps: {
             job.phase = "done";
             delete job.lastError;
             delete job.blockedUntil;
-            delete job.scheduledWakeAt;
             job.updatedAt = await ctx.date.now();
             ctx.set("job", job);
           }
@@ -1141,23 +1025,8 @@ export function datasetAssembler(deps: {
   return self;
 }
 
-function summarizeTransformStatus(
-  state: TransformWorkerState | null,
-): TransformWorkerStatus | null {
-  if (!state) return null;
-  let nextRetryAt: number | undefined;
-  for (const item of state.retries)
-    nextRetryAt =
-      nextRetryAt === undefined ? item.due : Math.min(nextRetryAt, item.due);
-  return {
-    processed: state.processed,
-    failed: state.failed,
-    pendingRetries: state.retries.length,
-    ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
-    ...(state.lastError ? { lastError: state.lastError } : {}),
-    ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
-  };
-}
+const earliestRetryDue = (retries: readonly TransformRetry[]) =>
+  retries.length ? Math.min(...retries.map((x) => x.due)) : undefined;
 
 function planMatchesBranch(
   plan: CountyPlan,
@@ -1178,17 +1047,6 @@ function planMatchesBranch(
   );
 }
 
-type TransformStepResult =
-  | {
-      outcome: "ok";
-      archive: StorageArchiveRef;
-      scriptPath: string;
-      scriptSha256: string;
-      cliVersion: string;
-    }
-  | { outcome: "aborted" }
-  | { outcome: "failed"; error: string };
-
 export function transformWorker(deps: {
   root: string;
   artifacts: ArtifactStore;
@@ -1207,9 +1065,16 @@ export function transformWorker(deps: {
     name: "TransformWorker",
     options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
     handlers: {
-      status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
-        summarizeTransformStatus(await ctx.get<TransformWorkerState>("state")),
-      ),
+      status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
+        const state = await ctx.get<TransformWorkerState>("state");
+        if (!state) return null;
+        return {
+          pendingRetries: state.retries.length,
+          nextRetryAt: earliestRetryDue(state.retries),
+          lastError: state.lastError,
+          updatedAt: state.updatedAt,
+        };
+      }),
       wake: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -1217,7 +1082,6 @@ export function transformWorker(deps: {
           input: TransformWakeInput,
         ): Promise<void> => {
           const { c, plan, datasetId, transformId, publicationGroup } = input;
-          if (!c.enabled) return;
           const expectedKey = transformWorkerKey(
             plan.fips,
             datasetId,
@@ -1235,8 +1099,9 @@ export function transformWorker(deps: {
               `Transform branch ${datasetId}/${transformId}/${publicationGroup} not in plan`,
             );
 
+          const verifyOwner = () => deps.verify(c);
           const owned = await ctx.run("verify-owner", () =>
-            deps.verify(c).then(
+            verifyOwner().then(
               () => true,
               () => false,
             ),
@@ -1248,8 +1113,6 @@ export function transformWorker(deps: {
             (await ctx.get<TransformWorkerState>("state")) ?? {
               scanOffset: 0,
               retries: [],
-              processed: 0,
-              failed: 0,
             };
           if (
             state.scheduledWakeAt !== undefined &&
@@ -1280,16 +1143,19 @@ export function transformWorker(deps: {
           }
 
           // 2. Otherwise scan DatasetTracker from scanOffset for ready/orphaned items.
+          // Failed items are owned by state.retries and the overflow sweep so they
+          // never spin in a hot loop without backoff.
           if (!targetArchiveId) {
             for (let scans = 0; scans < 4; scans++) {
               const page = await tracker.listTransformWork({
                 transformId,
                 offset: state.scanOffset,
-                limit: TRANSFORM_PAGE_SIZE,
+                limit: PAGE_SIZE,
               });
               const actionable = page.items.filter(
                 (item) =>
                   item.status !== "completed" &&
+                  item.status !== "failed" &&
                   !trackedRetryIds.has(item.archiveId),
               );
               const pageEnd = page.nextOffset ?? page.total;
@@ -1316,7 +1182,7 @@ export function transformWorker(deps: {
               transformId,
               statuses: ["failed"],
               offset: sweepOffset,
-              limit: TRANSFORM_PAGE_SIZE,
+              limit: PAGE_SIZE,
             });
             const candidate = page.items.find(
               (item) => !trackedRetryIds.has(item.archiveId),
@@ -1334,13 +1200,17 @@ export function transformWorker(deps: {
           }
 
           const scheduleNext = (atNow: number) => {
-            if (hasMoreReady) {
+            if (
+              hasMoreReady ||
+              (state.retryOverflow &&
+                state.retries.length < MAX_TRACKED_RETRIES)
+            ) {
               delete state.scheduledWakeAt;
               ctx.objectSendClient(self, ctx.key).wake(input);
               return;
             }
-            if (!state.retries.length) return;
-            const nextDue = Math.min(...state.retries.map((x) => x.due));
+            const nextDue = earliestRetryDue(state.retries);
+            if (nextDue === undefined) return;
             if (nextDue <= atNow) {
               delete state.scheduledWakeAt;
               ctx.objectSendClient(self, ctx.key).wake(input);
@@ -1414,16 +1284,11 @@ export function transformWorker(deps: {
             status: "running",
           });
 
-          const stepResult = await ctx.run<TransformStepResult>(
+          const stepResult = await guardedRun(
+            ctx,
             "transform-validate-commit",
-            async () => {
-              const checkOwner = async () => {
-                try {
-                  await deps.verify(c);
-                } catch {
-                  throw new AssignmentAborted("Assignment changed");
-                }
-              };
+            verifyOwner,
+            async (checkOwner) => {
               const workDir = join(
                 deps.root,
                 "transform-work",
@@ -1434,7 +1299,6 @@ export function transformWorker(deps: {
                 archiveId + "-" + randomUUID(),
               );
               try {
-                await checkOwner();
                 await mkdir(workDir, { recursive: true });
                 const inputZip = join(workDir, "input.zip");
                 const outputZip = join(workDir, "output.zip");
@@ -1463,11 +1327,7 @@ export function transformWorker(deps: {
                   ],
                   timeoutMs,
                 );
-                if (!t.ok)
-                  return {
-                    outcome: "failed",
-                    error: "transform failed: " + short(t.report),
-                  };
+                if (!t.ok) throw Error("transform failed: " + short(t.report));
                 const { scriptPath, scriptSha256 } = validateTransformReport(
                   t.report,
                   plan,
@@ -1477,20 +1337,13 @@ export function transformWorker(deps: {
                 );
                 const st = await lstat(outputZip).catch(() => null);
                 if (!st?.isFile() || st.size <= 0)
-                  return {
-                    outcome: "failed",
-                    error: "transform produced missing or empty output zip",
-                  };
+                  throw Error("transform produced missing or empty output zip");
 
                 const v = await pinned(
                   ["validate", outputZip, "--output-csv", validateCsv],
                   timeoutMs,
                 );
-                if (!v.ok)
-                  return {
-                    outcome: "failed",
-                    error: "validate failed: " + short(v.report),
-                  };
+                if (!v.ok) throw Error("validate failed: " + short(v.report));
                 validateValidationReport(v.report);
 
                 await checkOwner();
@@ -1506,21 +1359,10 @@ export function transformWorker(deps: {
                   outputZip,
                 );
                 return {
-                  outcome: "ok",
                   archive: committed.archive,
                   scriptPath,
                   scriptSha256,
                   cliVersion: version,
-                };
-              } catch (e) {
-                if (e instanceof AssignmentAborted)
-                  return { outcome: "aborted" };
-                return {
-                  outcome: "failed",
-                  error: (e instanceof Error ? e.message : String(e)).slice(
-                    0,
-                    300,
-                  ),
                 };
               } finally {
                 await rm(workDir, { recursive: true, force: true }).catch(
@@ -1545,20 +1387,17 @@ export function transformWorker(deps: {
               MAX_BACKOFF_MS,
               c.retryMs * 2 ** (attempt - 1),
             );
-            const nextRetry: TransformRetry = {
-              archiveId,
-              attempt,
-              due: finishedAt + delay,
-              lastError: stepResult.error,
-            };
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
-              state.retries.push(nextRetry);
+              state.retries.push({
+                archiveId,
+                attempt,
+                due: finishedAt + delay,
+              });
             } else {
               state.retryOverflow = true;
             }
             if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-            state.failed++;
             state.lastError = stepResult.error;
             state.updatedAt = finishedAt;
             scheduleNext(finishedAt);
@@ -1566,6 +1405,8 @@ export function transformWorker(deps: {
             return;
           }
 
+          const { archive, scriptPath, scriptSha256, cliVersion } =
+            stepResult.value;
           // Durable handoff to slice 3.6 MUST succeed before marking transform completed!
           const handoffKey = publicationHandoffKey(plan.fips, publicationGroup);
           const assembler = plan.datasets[datasetId]?.assemble;
@@ -1575,12 +1416,12 @@ export function transformWorker(deps: {
             configCommit: plan.configCommit,
             owner: c.owner,
             generation: c.generation,
-            archive: stepResult.archive,
+            archive,
             producer: {
               datasetId,
               transformId,
-              scriptPath: stepResult.scriptPath,
-              scriptSha256: stepResult.scriptSha256,
+              scriptPath,
+              scriptSha256,
             },
             lineage: {
               inputArchiveId: archiveId,
@@ -1596,7 +1437,7 @@ export function transformWorker(deps: {
                 ? { inputSha256: record.archive.sha256 }
                 : {}),
             },
-            cliVersion: stepResult.cliVersion,
+            cliVersion,
           });
 
           await tracker.setTransformStatus({
@@ -1607,7 +1448,6 @@ export function transformWorker(deps: {
 
           removeRetry();
           if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-          state.processed++;
           delete state.lastError;
           state.updatedAt = finishedAt;
           scheduleNext(finishedAt);

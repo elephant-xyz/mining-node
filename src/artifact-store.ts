@@ -247,11 +247,8 @@ export function createArtifactStore(config: Config["storage"]) {
       expected?: ArtifactIntegrity,
     ) => commitStorage(assembledArtifactKey(p), localPath, expected),
 
-    putTransformOutput: async (
-      p: TransformArtifactParams,
-      localPath: string,
-      expected?: ArtifactIntegrity,
-    ) => commitStorage(transformArtifactKey(p), localPath, expected),
+    putTransformOutput: async (p: TransformArtifactParams, localPath: string) =>
+      commitStorage(transformArtifactKey(p), localPath),
 
     async verifyArchive(ref: StorageArchiveRef) {
       await verifyStored(

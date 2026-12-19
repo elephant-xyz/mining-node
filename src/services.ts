@@ -816,6 +816,9 @@ export function services(
               ((await ctx.get<number>("after:dispatch:" + name)) ?? 0) <= now
             ) {
               ctx.set("after:dispatch:" + name, now + 60000);
+              const plannedGroups = new Map<string, string>();
+              for (const [group, ids] of Object.entries(plan.publications))
+                for (const id of ids) plannedGroups.set(id, group);
               for (const [datasetId, dataset] of Object.entries(
                 plan.datasets,
               )) {
@@ -832,40 +835,41 @@ export function services(
                   const asmStatus = await ctx
                     .objectClient(assembler, tKey)
                     .status();
-                  const blocked =
-                    asmStatus?.blockedUntil !== undefined &&
-                    asmStatus.blockedUntil > now;
-                  if (asmStatus?.phase !== "done" && !blocked) {
+                  if (
+                    asmStatus?.phase !== "done" &&
+                    (asmStatus?.blockedUntil ?? 0) <= now
+                  )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
-                  }
                 }
-                for (const t of trackerStatus.meta.transforms) {
-                  const tc = trackerStatus.counts.transforms[t.transformId];
-                  if (!tc) continue;
+                for (const [transformId, tx] of Object.entries(
+                  plan.transforms,
+                )) {
+                  if (tx.dataset !== datasetId) continue;
+                  const publicationGroup = plannedGroups.get(transformId);
+                  const tc = trackerStatus.counts.transforms[transformId];
+                  if (!publicationGroup || !tc) continue;
                   const active = tc.ready + tc.running;
                   if (active === 0 && tc.failed === 0) continue;
-                  const bKey = transformWorkerKey(
-                    plan.fips,
-                    datasetId,
-                    t.transformId,
-                    plan.configCommit,
-                  );
                   if (active === 0) {
                     const twStatus = await ctx
-                      .objectClient(transforms, bKey)
+                      .objectClient(
+                        transforms,
+                        transformWorkerKey(
+                          plan.fips,
+                          datasetId,
+                          transformId,
+                          plan.configCommit,
+                        ),
+                      )
                       .status();
-                    if (
-                      twStatus?.nextRetryAt !== undefined &&
-                      twStatus.nextRetryAt > now
-                    )
-                      continue;
+                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
                   }
                   dispatchTransform(ctx, {
                     c: sharedCounty,
                     plan,
                     datasetId,
-                    transformId: t.transformId,
-                    publicationGroup: t.publicationGroup,
+                    transformId,
+                    publicationGroup,
                   });
                 }
               }

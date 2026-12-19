@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import {
   assertArchiveRef,
@@ -6,9 +7,7 @@ import {
   assertFullCommit,
   assertLogicalId,
   assertNonEmptyString,
-  assertPositiveInt,
   clampPage,
-  SHA256_HEX_RE,
   sha256Hex,
   transformArtifactKey,
   transformOutputKey,
@@ -107,53 +106,14 @@ export function publicationSlotKey(params: {
 
 function validateInput(key: string, input: RecordValidatedOutputInput) {
   assertCounty(input.county);
-  assertNonEmptyString(input.publicationGroup, "publicationGroup");
-  assertFullCommit(input.configCommit);
-  assertNonEmptyString(input.owner, "owner");
-  assertPositiveInt(input.generation, "generation");
-  assertNonEmptyString(input.cliVersion, "cliVersion");
-  const expectedHandoffKey = publicationHandoffKey(
+  const expectedKey = publicationHandoffKey(
     input.county.fips,
     input.publicationGroup,
   );
-  if (key !== expectedHandoffKey)
+  if (key !== expectedKey)
     fail(
-      `PublicationHandoff key mismatch: expected ${expectedHandoffKey}, got ${key}`,
+      `PublicationHandoff key mismatch: expected ${expectedKey}, got ${key}`,
     );
-
-  if (!input.producer || typeof input.producer !== "object")
-    fail("Missing output producer");
-  assertLogicalId(input.producer.datasetId, "producer.datasetId");
-  assertLogicalId(input.producer.transformId, "producer.transformId");
-  assertNonEmptyString(input.producer.scriptPath, "producer.scriptPath");
-  if (
-    typeof input.producer.scriptSha256 !== "string" ||
-    !SHA256_HEX_RE.test(input.producer.scriptSha256)
-  )
-    fail("Invalid producer.scriptSha256");
-
-  if (!input.lineage || typeof input.lineage !== "object")
-    fail("Missing output lineage");
-  if (
-    input.lineage.inputKind !== "source" &&
-    input.lineage.inputKind !== "assembled"
-  )
-    fail("Invalid lineage.inputKind: " + String(input.lineage.inputKind));
-  if (input.lineage.inputKind === "source") {
-    assertLogicalId(input.lineage.sourceId ?? "", "lineage.sourceId");
-    assertPositiveInt(input.lineage.recordIndex, "lineage.recordIndex");
-  } else {
-    assertLogicalId(input.lineage.assembler ?? "", "lineage.assembler");
-  }
-  assertNonEmptyString(input.lineage.runId, "lineage.runId");
-  assertNonEmptyString(input.lineage.recordKey, "lineage.recordKey");
-  if (
-    input.lineage.inputSha256 !== undefined &&
-    (typeof input.lineage.inputSha256 !== "string" ||
-      !SHA256_HEX_RE.test(input.lineage.inputSha256))
-  )
-    fail("Invalid lineage.inputSha256");
-
   if (input.archive?.kind !== "storage")
     fail("Validated output handoff requires a durable storage archive");
   const artifactParams = {
@@ -176,25 +136,6 @@ function validateInput(key: string, input: RecordValidatedOutputInput) {
   return { workId, slotId };
 }
 
-function sameOutput(
-  a: ValidatedOutputRecord,
-  b: RecordValidatedOutputInput & { workId: string; slotId: string },
-) {
-  return (
-    a.workId === b.workId &&
-    a.slotId === b.slotId &&
-    a.configCommit === b.configCommit &&
-    a.publicationGroup === b.publicationGroup &&
-    a.owner === b.owner &&
-    a.generation === b.generation &&
-    a.cliVersion === b.cliVersion &&
-    JSON.stringify(a.county) === JSON.stringify(b.county) &&
-    JSON.stringify(a.archive) === JSON.stringify(b.archive) &&
-    JSON.stringify(a.producer) === JSON.stringify(b.producer) &&
-    JSON.stringify(a.lineage) === JSON.stringify(b.lineage)
-  );
-}
-
 async function readWorksPage(
   ctx: r.ObjectSharedContext,
   prefix: string,
@@ -205,9 +146,11 @@ async function readWorksPage(
 ): Promise<PublicationHandoffPage> {
   const { start, count } = clampPage(offset, limit);
   const end = Math.min(total, start + count);
-  const keyReads: Promise<string | null>[] = [];
-  for (let i = start; i < end; i++) keyReads.push(ctx.get<string>(prefix + i));
-  const ids = await Promise.all(keyReads);
+  const ids = await Promise.all(
+    Array.from({ length: end - start }, (_, i) =>
+      ctx.get<string>(prefix + (start + i)),
+    ),
+  );
   const workIds = resolveSlot
     ? await Promise.all(
         ids.map((slotId) =>
@@ -243,7 +186,8 @@ export const publicationHandoff = r.object({
         const { workId, slotId } = validateInput(ctx.key, input);
         const existing = await ctx.get<ValidatedOutputRecord>("work:" + workId);
         if (existing) {
-          if (!sameOutput(existing, { ...input, workId, slotId }))
+          const { recordedAt: _recordedAt, ...prior } = existing;
+          if (!isDeepStrictEqual(prior, { ...input, workId, slotId }))
             fail("Conflicting transform output for " + workId);
           return { created: false, record: existing };
         }
@@ -287,22 +231,6 @@ export const publicationHandoff = r.object({
         meta.updatedAt = now;
         ctx.set("meta", meta);
         return { created: true, record };
-      },
-    ),
-    getWork: r.handlers.object.shared(
-      async (
-        ctx: r.ObjectSharedContext,
-        workId: string,
-      ): Promise<ValidatedOutputRecord | null> =>
-        ctx.get<ValidatedOutputRecord>("work:" + workId),
-    ),
-    getSlot: r.handlers.object.shared(
-      async (
-        ctx: r.ObjectSharedContext,
-        slotId: string,
-      ): Promise<ValidatedOutputRecord | null> => {
-        const workId = await ctx.get<string>("slot:" + slotId);
-        return workId ? ctx.get<ValidatedOutputRecord>("work:" + workId) : null;
       },
     ),
     listSlots: r.handlers.object.shared(

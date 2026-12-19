@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
+import type { Cli } from "../src/mortgage-publish.ts";
+import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
 export type ServiceDef = { name: string; object?: Record<string, HandlerFn> };
@@ -62,32 +68,15 @@ export function createRuntimeHarness(
               async (input: unknown, opts?: unknown) => {
                 guard(record ? "objectSendClient" : "objectClient");
                 if (record) {
-                  const rawOpts =
-                    opts &&
-                    typeof opts === "object" &&
-                    "getOpts" in opts &&
-                    typeof (opts as { getOpts?: unknown }).getOpts ===
-                      "function"
-                      ? (
-                          opts as {
-                            getOpts: () => {
-                              delay?: number | { milliseconds?: number };
-                            };
-                          }
-                        ).getOpts()
-                      : (opts as
-                          | { delay?: number | { milliseconds?: number } }
-                          | undefined);
-                  const delayMs =
-                    typeof rawOpts?.delay === "number"
-                      ? rawOpts.delay
-                      : rawOpts?.delay?.milliseconds;
+                  const delayMs = (
+                    opts as { getOpts?: () => { delay?: number } } | undefined
+                  )?.getOpts?.().delay;
                   sent.push({
                     to: def.name,
                     key: target,
                     method,
                     input,
-                    ...(delayMs !== undefined ? { delayMs } : {}),
+                    ...(typeof delayMs === "number" ? { delayMs } : {}),
                   });
                   return null;
                 }
@@ -108,6 +97,10 @@ export function createRuntimeHarness(
       clear: (k: string) => {
         guard("clear");
         state.delete(k);
+      },
+      stateKeys: async () => {
+        guard("stateKeys");
+        return [...state.keys()];
       },
       date: {
         now: async () => {
@@ -189,4 +182,124 @@ export function pinalPlan(configCommit = COMMIT_A): CountyPlan {
       "Sales History": ["sales_history"],
     },
   };
+}
+
+export const sha256 = (data: string | Uint8Array) =>
+  createHash("sha256").update(data).digest("hex");
+
+export const validateOk = () => ({
+  ok: true as const,
+  report: {
+    command: "validate",
+    valid: true,
+    error_count: 0,
+    data_groups: 1,
+  },
+});
+
+export function fakeTransformReport(params: {
+  transform: string;
+  dataset: string;
+  dataGroup: string;
+  state: string;
+  county: string;
+  commit?: string;
+}) {
+  return {
+    ok: true as const,
+    report: {
+      command: "transform",
+      mode: "handler",
+      script: {
+        transform: params.transform,
+        dataset: params.dataset,
+        data_group: params.dataGroup,
+        step: "transform",
+        state: params.state,
+        county: params.county,
+        commit: params.commit,
+        path: `states/${params.state}/${params.county}/transforms/${params.transform}/handler.js`,
+        sha256: sha256(`script:${params.transform}`),
+      },
+    },
+  };
+}
+
+export function fakeAssembleReport(params: {
+  state: string;
+  county: string;
+  dataset: string;
+  assembler: string;
+  inputsPath: string;
+  outDir: string;
+  commit: string;
+  count: number;
+  sources: Record<string, number>;
+}) {
+  return {
+    ok: true as const,
+    report: {
+      command: "prepare",
+      operation: "assemble",
+      input: {
+        state: params.state,
+        county: params.county,
+        dataset: params.dataset,
+        inputs: params.inputsPath,
+      },
+      config_commit: params.commit,
+      script: {
+        assembler: params.assembler,
+        step: "assemble",
+        state: params.state,
+        county: params.county,
+        repository: "elephant-xyz/cli-configurations",
+        commit: params.commit,
+        path: `states/${params.state}/${params.county}/assemblers/${params.assembler}/handler.js`,
+        sha256: sha256(`assembler:${params.assembler}`),
+      },
+      output_dir: params.outDir,
+      index: join(params.outDir, "index.jsonl"),
+      count: params.count,
+      sources: params.sources,
+    },
+  };
+}
+
+export async function setupSharedNode(
+  root: string,
+  countyName: string,
+  countyConfig: Record<string, unknown>,
+  cli: Cli,
+  hooks?: HarnessHooks,
+) {
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        [countyName]: { enabled: true, owner: "studio", ...countyConfig },
+      },
+    }),
+  );
+  await mkdir(join(root, "progress", "owners"), { recursive: true });
+  const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
+  await writeFile(
+    ownerFile,
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+    root,
+    gate: openGate,
+    resolve: async () => ({ cli, version: "2.11.0-test" }),
+  });
+  const h = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+    hooks,
+  );
+  const c = {
+    ...(cfg.counties[countyName] as SharedInputCountyConfig),
+    county: countyName,
+  };
+  return { cfg, c, h, ownerFile };
 }
