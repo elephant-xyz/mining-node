@@ -37,6 +37,7 @@ import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
+import { datasetTracker, inputArchive } from "./input-state.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -855,6 +856,8 @@ export function services(
       publisher,
       mining,
       sources,
+      inputArchive,
+      datasetTracker,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };
