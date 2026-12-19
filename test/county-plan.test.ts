@@ -22,6 +22,7 @@ import {
   type AcquiredRecord,
   type CountyPlan,
 } from "../src/county-plan.ts";
+import { sourceArtifactKey } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
@@ -1570,7 +1571,18 @@ process.exit(2);
       .request_identifier,
     "county_roll",
   );
-  assert.equal(existsSync(preparedRecords[0].archivePath), true);
+  assert.equal(existsSync(preparedRecords[0].archivePath), false);
+  const durableBulkA = join(
+    root,
+    sourceArtifactKey({
+      fips: preparedRecords[0].plan.fips,
+      configCommit: preparedRecords[0].plan.configCommit,
+      sourceId: preparedRecords[0].sourceId,
+      runId: preparedRecords[0].runId,
+      recordIndex: preparedRecords[0].recordIndex,
+    }),
+  );
+  assert.equal(existsSync(durableBulkA), true);
 
   // Re-running SourceWorker on the same bulk run does NOT fetch a second time.
   await sourceWorker.advance(workerCtx, firstAdvance);
@@ -1652,6 +1664,7 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
     parcel: string;
     archivePin: string;
     archivePath: string;
+    durablePath: string;
   }[] = [];
 
   const cli: Cli = async (args, _timeout, env) => {
@@ -1708,6 +1721,16 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
             parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
             archivePin: payload.ref,
             archivePath: record.archivePath,
+            durablePath: join(
+              root,
+              sourceArtifactKey({
+                fips: record.plan.fips,
+                configCommit: record.plan.configCommit,
+                sourceId: record.sourceId,
+                runId: record.runId,
+                recordIndex: record.recordIndex,
+              }),
+            ),
           });
         },
       },
@@ -1763,8 +1786,10 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
     ["00001", "00002"],
   );
   assert.notEqual(bDeliveries[0].archivePath, archiveA1);
-  assert.equal(existsSync(archiveA1), true);
-  assert.deepEqual(JSON.parse(await readFile(archiveA1, "utf8")), {
+  assert.equal(existsSync(archiveA1), false);
+  const durableA1 = deliveries[0].durablePath;
+  assert.equal(existsSync(durableA1), true);
+  assert.deepEqual(JSON.parse(await readFile(durableA1, "utf8")), {
     ref: SHARED_PREFIX_A,
     parcel: "00001",
   });
@@ -2017,6 +2042,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
     id: string;
     archiveRef: string;
     archivePath: string;
+    durablePath: string;
   }[] = [];
   let failFirstBFetch = true;
   const cli: Cli = async (args, _timeout, env) => {
@@ -2085,6 +2111,16 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
             .request_identifier,
           archiveRef: payload.ref,
           archivePath: record.archivePath,
+          durablePath: join(
+            root,
+            sourceArtifactKey({
+              fips: record.plan.fips,
+              configCommit: record.plan.configCommit,
+              sourceId: record.sourceId,
+              runId: record.runId,
+              recordIndex: record.recordIndex,
+            }),
+          ),
         });
       },
     },
@@ -2160,9 +2196,10 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
     SHARED_PREFIX_A,
   );
   for (const d of aDeliveries) {
-    assert.equal(existsSync(d.archivePath), true);
+    assert.equal(existsSync(d.archivePath), false);
+    assert.equal(existsSync(d.durablePath), true);
     assert.equal(
-      (JSON.parse(await readFile(d.archivePath, "utf8")) as { ref: string })
+      (JSON.parse(await readFile(d.durablePath, "utf8")) as { ref: string })
         .ref,
       SHARED_PREFIX_A,
     );
@@ -2220,6 +2257,7 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
     runId: string;
     archiveRef: string;
     archivePath: string;
+    durablePath: string;
   }[] = [];
   const cli: Cli = async (args, _timeout, env) => {
     const flag = (k: string) => args[args.indexOf(k) + 1];
@@ -2247,6 +2285,16 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
           runId: record.runId,
           archiveRef: payload.ref,
           archivePath: record.archivePath,
+          durablePath: join(
+            root,
+            sourceArtifactKey({
+              fips: record.plan.fips,
+              configCommit: record.plan.configCommit,
+              sourceId: record.sourceId,
+              runId: record.runId,
+              recordIndex: record.recordIndex,
+            }),
+          ),
         });
       },
     },
@@ -2294,10 +2342,11 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
     SHARED_PREFIX_B,
   ]);
 
-  // Earlier pin A archive remains intact on disk.
-  assert.equal(existsSync(deliveries[0].archivePath), true);
+  // Earlier pin A durable archive remains intact while its local staging copy was reclaimed.
+  assert.equal(existsSync(deliveries[0].archivePath), false);
+  assert.equal(existsSync(deliveries[0].durablePath), true);
   assert.deepEqual(
-    JSON.parse(await readFile(deliveries[0].archivePath, "utf8")),
+    JSON.parse(await readFile(deliveries[0].durablePath, "utf8")),
     { ref: SHARED_PREFIX_A },
   );
 });

@@ -1,6 +1,15 @@
-import { lstat, mkdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import {
+  appendFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
+import { basename, join, resolve, sep } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { pathFor } from "./archive.ts";
 import {
   inspectArtifactFile,
   type ArtifactIntegrity,
@@ -86,6 +95,205 @@ type SourceProgress = SourceWorkerStatus & {
   listDone?: boolean;
   bulkDone?: boolean;
 };
+
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RECORD_JSON_RE = /^\d{4,}\.json$/;
+const KNOWN_RUN_FILES = new Set([
+  "params.json",
+  "rows.jsonl",
+  "progress.json",
+  "run.json",
+]);
+const KNOWN_RUN_ENTRIES = new Set([...KNOWN_RUN_FILES, "records", "prepared"]);
+
+type RunCheckpoint = {
+  list?: { count?: number };
+  next?: number;
+  ready?: number;
+  failed?: unknown[];
+};
+
+const recordStem = (n: number) => String(n).padStart(4, "0");
+
+async function containedStagingPath(sourceRoot: string, rel: string) {
+  const target = await pathFor(sourceRoot, rel);
+  const resolvedRoot = resolve(sourceRoot);
+  if (!resolve(target).startsWith(resolvedRoot + sep))
+    throw Error("Staging path escapes source root: " + rel);
+  return target;
+}
+
+async function ensureListRowFetched(completedDir: string, row: string) {
+  const fetchedPath = join(completedDir, "list-fetched.jsonl");
+  const text = await readFile(fetchedPath, "utf8").catch((e) => {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw e;
+  });
+  const lines = new Set(text.split("\n").filter(Boolean));
+  if (!lines.has(row)) {
+    await mkdir(completedDir, { recursive: true });
+    await appendFile(fetchedPath, row + "\n");
+  }
+}
+
+async function unlinkRegularIfExists(filePath: string) {
+  let st;
+  try {
+    st = await lstat(filePath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile())
+    throw Error("Refusing to unlink non-regular staging file: " + filePath);
+  await unlink(filePath).catch((e) => {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  });
+}
+
+async function reclaimStagedRecord(
+  sourceRoot: string,
+  completedDir: string,
+  record: CommittedRecord,
+  isList: boolean,
+) {
+  if (
+    !SAFE_RUN_ID_RE.test(record.runId) ||
+    !Number.isInteger(record.recordIndex) ||
+    record.recordIndex < 1
+  )
+    throw Error(
+      `Unsafe staging identity for ${record.runId}#${String(record.recordIndex)}`,
+    );
+  const stem = recordStem(record.recordIndex);
+  const expectedPrepared = await containedStagingPath(
+    sourceRoot,
+    join(record.runId, "prepared", stem + ".zip"),
+  );
+  if (record.archivePath !== expectedPrepared)
+    throw Error(
+      `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${record.archivePath}`,
+    );
+
+  const checkpoint = await containedStagingPath(
+    sourceRoot,
+    join(record.runId, "progress.json"),
+  );
+  const progress = await readJson<RunCheckpoint | null>(checkpoint, null);
+  if (progress && progress.ready === record.recordIndex) {
+    if (isList) await ensureListRowFetched(completedDir, record.row);
+    delete progress.ready;
+    await writeJson(checkpoint, progress);
+  }
+
+  let st;
+  try {
+    st = await lstat(expectedPrepared);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    st = null;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isFile())
+      throw Error(
+        "Refusing to reclaim non-regular staging archive: " + expectedPrepared,
+      );
+    if (st.size !== record.archive.bytes)
+      throw Error(
+        "Staged archive size mismatch before reclaim: " + expectedPrepared,
+      );
+    const actual = await inspectArtifactFile(
+      expectedPrepared,
+      "staged archive",
+    );
+    if (
+      actual.bytes !== record.archive.bytes ||
+      actual.sha256 !== record.archive.sha256
+    )
+      throw Error(
+        "Staged archive digest mismatch before reclaim: " + expectedPrepared,
+      );
+    await unlink(expectedPrepared).catch((e) => {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    });
+  }
+
+  const recordJson = await containedStagingPath(
+    sourceRoot,
+    join(record.runId, "records", stem + ".json"),
+  );
+  await unlinkRegularIfExists(recordJson);
+}
+
+async function reclaimFinishedRun(
+  sourceRoot: string,
+  completedDir: string,
+  runId: string,
+  remainingPending: readonly StagedRecord[],
+) {
+  if (!SAFE_RUN_ID_RE.test(runId)) return;
+  if (remainingPending.some((p) => p.runId === runId)) return;
+  const receipt = await readJson<PrepareRun | null>(
+    join(completedDir, runId + ".json"),
+    null,
+  );
+  if (!receipt || receipt.more || !receipt.complete) return;
+
+  const runDir = await containedStagingPath(sourceRoot, runId);
+  const runStat = await lstat(runDir).catch(() => null);
+  if (!runStat || runStat.isSymbolicLink() || !runStat.isDirectory()) return;
+
+  const runJsonStat = await lstat(join(runDir, "run.json")).catch(() => null);
+  if (!runJsonStat || runJsonStat.isSymbolicLink() || !runJsonStat.isFile())
+    return;
+
+  const progress = await readJson<RunCheckpoint | null>(
+    join(runDir, "progress.json"),
+    null,
+  );
+  if (progress) {
+    if (
+      progress.ready !== undefined ||
+      (progress.failed?.length ?? 0) > 0 ||
+      (typeof progress.list?.count === "number" &&
+        (progress.next ?? 0) < progress.list.count)
+    )
+      return;
+  }
+
+  const topEntries = await readdir(runDir, { withFileTypes: true });
+  if (topEntries.some((e) => !KNOWN_RUN_ENTRIES.has(e.name))) return;
+
+  const preparedDir = join(runDir, "prepared");
+  const preparedStat = await lstat(preparedDir).catch(() => null);
+  if (preparedStat) {
+    if (preparedStat.isSymbolicLink() || !preparedStat.isDirectory()) return;
+    if ((await readdir(preparedDir)).length > 0) return;
+  }
+
+  const recordsDir = join(runDir, "records");
+  const recordsStat = await lstat(recordsDir).catch(() => null);
+  let recordJsons: string[] = [];
+  if (recordsStat) {
+    if (recordsStat.isSymbolicLink() || !recordsStat.isDirectory()) return;
+    const entries = await readdir(recordsDir, { withFileTypes: true });
+    if (
+      entries.some(
+        (e) =>
+          e.isSymbolicLink() || !e.isFile() || !RECORD_JSON_RE.test(e.name),
+      )
+    )
+      return;
+    recordJsons = entries.map((e) => join(recordsDir, e.name));
+  }
+
+  for (const file of recordJsons) await unlinkRegularIfExists(file);
+  if (recordsStat) await rmdir(recordsDir).catch(() => {});
+  if (preparedStat) await rmdir(preparedDir).catch(() => {});
+  for (const name of KNOWN_RUN_FILES)
+    await unlinkRegularIfExists(join(runDir, name));
+  await rmdir(runDir).catch(() => {});
+}
 
 export function sourceWorker(deps: {
   root: string;
@@ -266,6 +474,8 @@ export function sourceWorker(deps: {
                   },
                   log: console.warn,
                 });
+                if (!more && !pending.length)
+                  await reclaimFinishedRun(sourceRoot, completed, runId, []);
                 return {
                   fetched,
                   more,
@@ -281,16 +491,34 @@ export function sourceWorker(deps: {
             };
 
             const ackPendingHandoff = async (
-              delivered: readonly StagedRecord[],
+              committed: readonly CommittedRecord[],
             ) => {
               const release = await lock(sourceRoot);
               try {
+                const completedDir = join(sourceRoot, ".completed");
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
-                const acked = new Set(delivered.map(stagedKey));
+                for (const d of committed) {
+                  await reclaimStagedRecord(
+                    sourceRoot,
+                    completedDir,
+                    d,
+                    Boolean(resolved.list),
+                  );
+                }
+                const acked = new Set(committed.map(stagedKey));
                 const remaining = pending.filter(
                   (d) => !acked.has(stagedKey(d)),
                 );
                 await writeJson(pendingFile, remaining);
+                const runIds = new Set(committed.map((d) => d.runId));
+                for (const runId of runIds) {
+                  await reclaimFinishedRun(
+                    sourceRoot,
+                    completedDir,
+                    runId,
+                    remaining,
+                  );
+                }
               } finally {
                 await release();
               }
@@ -410,7 +638,7 @@ export function sourceWorker(deps: {
                   }
                 }
               }
-              await step("ack-handoff", () => ackPendingHandoff(delivered));
+              await step("ack-handoff", () => ackPendingHandoff(committed));
             };
 
             const prepareAndHandoff = async (

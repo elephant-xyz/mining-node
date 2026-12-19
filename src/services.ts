@@ -43,6 +43,8 @@ import {
   datasetTrackerKey,
   inputArchive,
 } from "./input-state.ts";
+import { canonicalCounty } from "./fips.ts";
+import { inputCleanup, type InputCleanupRequest } from "./input-cleanup.ts";
 import {
   datasetAssembler,
   transformWorker,
@@ -490,11 +492,59 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
+  const verifyCleanupOwner = async ({
+    countyName,
+    owner: expectedOwner,
+    generation,
+    expectedFips,
+  }: {
+    countyName: string;
+    owner: string;
+    generation: number;
+    expectedFips?: string;
+  }) => {
+    const cfg = await load().catch(() => null);
+    if (!cfg) return false;
+    if (
+      cfg.nodeId !== initial.nodeId ||
+      expectedOwner !== initial.nodeId ||
+      JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage)
+    )
+      return false;
+    const current = Object.hasOwn(cfg.counties, countyName)
+      ? cfg.counties[countyName]
+      : undefined;
+    if (
+      !current ||
+      !current.enabled ||
+      !isSharedInputCounty(current) ||
+      current.owner !== expectedOwner ||
+      current.generation !== generation
+    )
+      return false;
+    if (expectedFips) {
+      try {
+        if (canonicalCounty(countyName, current).fips !== expectedFips)
+          return false;
+      } catch {
+        return false;
+      }
+    }
+    const marker = await archive.get(ownerKey(countyName));
+    return Boolean(marker?.equals(ownerMarker(current)));
+  };
+  const cleaner = inputCleanup({
+    artifacts,
+    verifyOwner: verifyCleanupOwner,
+  });
+  const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
+    ctx.objectSendClient(cleaner, msg.archiveId).cleanup(msg);
   const transforms = transformWorker({
     root,
     artifacts,
     verify,
     resolve: resolveSharedCli,
+    dispatchCleanup,
   });
   const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
     ctx
@@ -514,6 +564,7 @@ export function services(
     verify,
     resolve: resolveSharedCli,
     dispatchTransform,
+    dispatchCleanup,
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -1036,6 +1087,7 @@ export function services(
       datasetTracker,
       assembler,
       transforms,
+      cleaner,
       publicationHandoff,
       sharedPub,
     ],

@@ -25,6 +25,11 @@ import {
   type InputArchiveStatus,
   type StorageArchiveRef,
 } from "./input-state.ts";
+import {
+  cleanupRequestForArchive,
+  isEligibleStorageArchive,
+  type InputCleanupRequest,
+} from "./input-cleanup.ts";
 import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import {
   publicationHandoff,
@@ -579,6 +584,7 @@ export function datasetAssembler(deps: {
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
   dispatchTransform: (ctx: r.ObjectContext, msg: TransformWakeInput) => void;
+  dispatchCleanup?: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
 }) {
   const self: r.VirtualObjectDefinition<
     "DatasetAssembler",
@@ -1057,6 +1063,29 @@ export function datasetAssembler(deps: {
                 offset: job.ackOffset,
                 limit: PAGE_SIZE,
               });
+              if (deps.dispatchCleanup && ack.acknowledged > 0) {
+                const page = await tracker.listSourceInputs({
+                  sourceId,
+                  offset: job.ackOffset,
+                  limit: PAGE_SIZE,
+                });
+                for (const archiveId of page.archiveIds) {
+                  const arc = await ctx
+                    .objectClient(inputArchive, archiveId)
+                    .status();
+                  if (arc && isEligibleStorageArchive(arc)) {
+                    deps.dispatchCleanup(
+                      ctx,
+                      cleanupRequestForArchive(
+                        c,
+                        plan.configCommit,
+                        arc.archiveId,
+                        arc.archive,
+                      ),
+                    );
+                  }
+                }
+              }
               if (ack.nextOffset !== null) {
                 job.ackOffset = ack.nextOffset;
               } else {
@@ -1111,6 +1140,7 @@ export function transformWorker(deps: {
   artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
+  dispatchCleanup?: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
 }) {
   const self: r.VirtualObjectDefinition<
     "TransformWorker",
@@ -1335,12 +1365,26 @@ export function transformWorker(deps: {
             );
           };
 
+          const maybeDispatchCleanup = (updated: InputArchiveStatus) => {
+            if (!isEligibleStorageArchive(updated)) return;
+            deps.dispatchCleanup?.(
+              ctx,
+              cleanupRequestForArchive(
+                c,
+                plan.configCommit,
+                updated.archiveId,
+                updated.archive,
+              ),
+            );
+          };
+
           if (consumer.status === "completed") {
-            await tracker.setTransformStatus({
+            const updated = await tracker.setTransformStatus({
               archiveId,
               transformId,
               status: "completed",
             });
+            maybeDispatchCleanup(updated);
             removeRetry();
             return finish(now);
           }
@@ -1509,11 +1553,12 @@ export function transformWorker(deps: {
             cliVersion,
           });
 
-          await tracker.setTransformStatus({
+          const updated = await tracker.setTransformStatus({
             archiveId,
             transformId,
             status: "completed",
           });
+          maybeDispatchCleanup(updated);
 
           removeRetry();
           delete state.lastError;
