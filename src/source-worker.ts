@@ -1,7 +1,7 @@
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import type { ArtifactStore } from "./artifact-store.ts";
+import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import {
   listRows,
@@ -19,12 +19,14 @@ import {
   type SourceMode,
 } from "./county-plan.ts";
 import {
+  assertArchiveRef,
   countyFromPlan,
   datasetsForSource,
   datasetTracker,
   datasetTrackerKey,
   inputArchive,
   sourceArchiveKey,
+  sourceArtifactKey,
   sourceConsumersFromPlan,
   sourceRecordKey,
   type StorageArchiveRef,
@@ -63,9 +65,12 @@ type StagedRecord = {
   recordIndex: number;
   row: string;
   archivePath: string;
+  expected?: StorageArchiveRef;
   archive?: StorageArchiveRef;
 };
-type CommittedRecord = Required<StagedRecord>;
+type CommittedRecord = Omit<StagedRecord, "archive"> & {
+  archive: StorageArchiveRef;
+};
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
@@ -310,19 +315,57 @@ export function sourceWorker(deps: {
                   const entry = byKey.get(stagedKey(d));
                   let archive = d.archive ?? entry?.archive;
                   if (!archive) {
-                    const stored = await deps.artifacts.putSourceArchive(
-                      {
-                        fips: canonical.fips,
-                        configCommit: plan.configCommit,
-                        sourceId,
-                        runId: d.runId,
-                        recordIndex: d.recordIndex,
-                      },
-                      d.archivePath,
-                    );
-                    archive = stored.archive;
+                    const params = {
+                      fips: canonical.fips,
+                      configCommit: plan.configCommit,
+                      sourceId,
+                      runId: d.runId,
+                      recordIndex: d.recordIndex,
+                    };
+                    const expectedLocation = sourceArtifactKey(params);
+                    let expected = d.expected ?? entry?.expected;
+                    if (expected) {
+                      assertArchiveRef(expected, expectedLocation);
+                      if (expected.kind !== "storage")
+                        throw Error("Invalid storage archive reference");
+                      let stagedMissing = false;
+                      try {
+                        await lstat(d.archivePath);
+                      } catch (e) {
+                        if ((e as NodeJS.ErrnoException).code === "ENOENT")
+                          stagedMissing = true;
+                        else throw e;
+                      }
+                      if (stagedMissing) {
+                        archive = await deps.artifacts.verifyArchive(expected);
+                      }
+                    }
+                    if (!archive) {
+                      if (!expected) {
+                        const { sha256, bytes } = await inspectArtifactFile(
+                          d.archivePath,
+                        );
+                        expected = {
+                          kind: "storage",
+                          location: expectedLocation,
+                          sha256,
+                          bytes,
+                        };
+                        if (entry) {
+                          entry.expected = expected;
+                          await writeJson(pendingFile, pending);
+                        }
+                      }
+                      const stored = await deps.artifacts.putSourceArchive(
+                        params,
+                        d.archivePath,
+                        expected,
+                      );
+                      archive = stored.archive;
+                    }
                     if (entry) {
                       entry.archive = archive;
+                      delete entry.expected;
                       await writeJson(pendingFile, pending);
                     }
                   }

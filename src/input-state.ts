@@ -216,7 +216,10 @@ function assertCounty(county: CanonicalCounty) {
   assertFips(county.fips);
 }
 
-export function assertArchiveRef(archive: ArchiveRef) {
+export function assertArchiveRef(
+  archive: ArchiveRef,
+  expectedLocation?: string,
+) {
   if (!archive || typeof archive !== "object")
     fail("Invalid archive reference");
   if (archive.kind === "storage") {
@@ -228,6 +231,10 @@ export function assertArchiveRef(archive: ArchiveRef) {
       archive.bytes <= 0
     )
       fail("Invalid storage archive reference");
+    if (expectedLocation !== undefined && archive.location !== expectedLocation)
+      fail(
+        `Storage archive location mismatch: expected ${expectedLocation}, got ${archive.location}`,
+      );
     return;
   }
   if (archive.kind === "local") {
@@ -356,6 +363,19 @@ export function transformOutputKey(params: {
   );
 }
 
+export type SourceArtifactParams = Parameters<typeof sourceArchiveKey>[0];
+export type AssembledArtifactParams = Parameters<typeof assembledArchiveKey>[0];
+export type TransformArtifactParams = Parameters<typeof transformOutputKey>[0];
+
+export const sourceArtifactKey = (p: SourceArtifactParams) =>
+  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/sources/${p.sourceId}/${sourceArchiveKey(p)}.zip`;
+
+export const assembledArtifactKey = (p: AssembledArtifactParams) =>
+  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/datasets/${p.datasetId}/${assembledArchiveKey(p)}.zip`;
+
+export const transformArtifactKey = (p: TransformArtifactParams) =>
+  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/transforms/${p.datasetId}/${p.transformId}/${transformOutputKey(p)}.zip`;
+
 export function transformConsumerId(datasetId: string, transformId: string) {
   return `transform:${datasetId}:${transformId}`;
 }
@@ -473,7 +493,6 @@ export const inputArchive = r.object({
       ): Promise<{ created: boolean; status: InputArchiveStatus }> => {
         assertCounty(input.county);
         assertNonEmptyString(input.recordKey, "recordKey");
-        assertArchiveRef(input.archive);
         if (!Array.isArray(input.consumers) || !input.consumers.length)
           fail("Archive registration requires at least one consumer");
         if (input.kind === "source") {
@@ -487,26 +506,34 @@ export const inputArchive = r.object({
         } else {
           fail("Invalid archive kind: " + String(input.kind));
         }
-        const expectedKey =
-          input.kind === "source"
-            ? sourceArchiveKey({
-                fips: input.county.fips,
-                configCommit: input.configCommit,
-                sourceId: input.sourceId!,
-                runId: input.runId,
-                recordIndex: input.recordIndex!,
-              })
-            : assembledArchiveKey({
-                fips: input.county.fips,
-                configCommit: input.configCommit,
-                datasetId: input.datasetId!,
-                runId: input.runId,
-                recordKey: input.recordKey,
-              });
+        let expectedKey: string;
+        let expectedLocation: string;
+        if (input.kind === "source") {
+          const params = {
+            fips: input.county.fips,
+            configCommit: input.configCommit,
+            sourceId: input.sourceId!,
+            runId: input.runId,
+            recordIndex: input.recordIndex!,
+          };
+          expectedKey = sourceArchiveKey(params);
+          expectedLocation = sourceArtifactKey(params);
+        } else {
+          const params = {
+            fips: input.county.fips,
+            configCommit: input.configCommit,
+            datasetId: input.datasetId!,
+            runId: input.runId,
+            recordKey: input.recordKey,
+          };
+          expectedKey = assembledArchiveKey(params);
+          expectedLocation = assembledArtifactKey(params);
+        }
         if (ctx.key !== expectedKey)
           fail(
             `InputArchive key mismatch: expected ${expectedKey}, got ${ctx.key}`,
           );
+        assertArchiveRef(input.archive, expectedLocation);
         const now = await ctx.date.now();
         const consumers: Record<string, ArchiveConsumer> = {};
         for (const spec of input.consumers) {
@@ -868,14 +895,15 @@ export const datasetTracker = r.object({
           fail(
             `Cannot register assembled record while assembly is ${assembly.status}`,
           );
-        assertArchiveRef(input.archive);
-        const archiveId = assembledArchiveKey({
+        const archiveParams = {
           fips: meta.county.fips,
           configCommit: meta.configCommit,
           datasetId: meta.datasetId,
           runId: input.runId,
           recordKey: input.recordKey,
-        });
+        };
+        const archiveId = assembledArchiveKey(archiveParams);
+        assertArchiveRef(input.archive, assembledArtifactKey(archiveParams));
         const existing = await ctx.get<Record<string, TransformStatus>>(
           "recState:" + archiveId,
         );

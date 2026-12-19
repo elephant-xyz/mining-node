@@ -13,37 +13,49 @@ import { pipeline } from "node:stream/promises";
 import { pathFor } from "./archive.ts";
 import type { Config } from "./config.ts";
 import {
-  ARTIFACT_STORAGE_PREFIX,
-  assembledArchiveKey,
+  assembledArtifactKey,
   assertArchiveRef,
-  sourceArchiveKey,
-  transformOutputKey,
+  sourceArtifactKey,
+  transformArtifactKey,
   type ArchiveRef,
+  type AssembledArtifactParams,
+  type SourceArtifactParams,
   type StorageArchiveRef,
+  type TransformArtifactParams,
 } from "./input-state.ts";
 
-export type SourceArtifactParams = Parameters<typeof sourceArchiveKey>[0];
-export type AssembledArtifactParams = Parameters<typeof assembledArchiveKey>[0];
-export type TransformArtifactParams = Parameters<typeof transformOutputKey>[0];
+export {
+  assembledArtifactKey,
+  sourceArtifactKey,
+  transformArtifactKey,
+  type AssembledArtifactParams,
+  type SourceArtifactParams,
+  type TransformArtifactParams,
+};
 
-export const sourceArtifactKey = (p: SourceArtifactParams) =>
-  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/sources/${p.sourceId}/${sourceArchiveKey(p)}.zip`;
+export type ArtifactIntegrity = {
+  sha256: string;
+  bytes: number;
+};
 
-export const assembledArtifactKey = (p: AssembledArtifactParams) =>
-  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/datasets/${p.datasetId}/${assembledArchiveKey(p)}.zip`;
+class SizeLimitError extends Error {}
 
-export const transformArtifactKey = (p: TransformArtifactParams) =>
-  `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/transforms/${p.datasetId}/${p.transformId}/${transformOutputKey(p)}.zip`;
-
-async function hashStream(stream: Readable) {
+async function hashStream(stream: Readable, maxBytes?: number) {
   const hash = createHash("sha256");
   let bytes = 0;
-  for await (const chunk of stream) {
-    const part = chunk as Uint8Array;
-    bytes += part.length;
-    hash.update(part);
+  try {
+    for await (const chunk of stream) {
+      const part = chunk as Uint8Array;
+      bytes += part.length;
+      if (maxBytes !== undefined && bytes > maxBytes)
+        throw new SizeLimitError("Corrupt artifact size mismatch");
+      hash.update(part);
+    }
+    return { sha256: hash.digest("hex"), bytes };
+  } catch (e) {
+    stream.destroy();
+    throw e;
   }
-  return { sha256: hash.digest("hex"), bytes };
 }
 
 async function streamToTemp(
@@ -59,7 +71,7 @@ async function streamToTemp(
       for await (const chunk of chunks) {
         bytes += chunk.length;
         if (maxBytes !== undefined && bytes > maxBytes)
-          throw Error("Corrupt artifact size mismatch");
+          throw new SizeLimitError("Corrupt artifact size mismatch");
         hash.update(chunk);
         yield chunk;
       }
@@ -89,29 +101,51 @@ async function assertRegularFile(filePath: string, label: string) {
   }
   if (!st.isFile()) throw Error(`${label} must be a regular file: ${filePath}`);
   if (st.size <= 0) throw Error(`${label} is empty: ${filePath}`);
+  return st;
+}
+
+export async function inspectArtifactFile(
+  localPath: string,
+): Promise<ArtifactIntegrity> {
+  await assertRegularFile(localPath, "staged artifact");
+  return hashStream(createReadStream(localPath));
 }
 
 type StorageBackend = {
   putFile(
     key: string,
     localPath: string,
+    expected?: ArtifactIntegrity,
   ): Promise<{ sha256: string; bytes: number; created: boolean }>;
   readStream(key: string): Promise<Readable>;
 };
 
 function filesystemBackend(root: string): StorageBackend {
   return {
-    async putFile(key, localPath) {
+    async putFile(key, localPath, expected) {
       const target = await pathFor(root, key);
       const dir = dirname(target);
       await mkdir(dir, { recursive: true });
       const temp = join(dir, ".artifact-" + randomUUID());
       try {
-        const { sha256, bytes } = await streamToTemp(
-          createReadStream(localPath),
-          temp,
-          { flush: true },
-        );
+        let sha256: string;
+        let bytes: number;
+        try {
+          ({ sha256, bytes } = await streamToTemp(
+            createReadStream(localPath),
+            temp,
+            { flush: true, maxBytes: expected?.bytes },
+          ));
+        } catch (e) {
+          if (e instanceof SizeLimitError)
+            throw Error("Staged artifact changed before commit: " + localPath);
+          throw e;
+        }
+        if (
+          expected &&
+          (bytes !== expected.bytes || sha256 !== expected.sha256)
+        )
+          throw Error("Staged artifact changed before commit: " + localPath);
         let created = true;
         try {
           await link(temp, target);
@@ -138,8 +172,9 @@ function s3Backend(bucket: string, region: string): StorageBackend {
   const client = new S3Client({ region });
 
   return {
-    async putFile(key, localPath) {
-      const { sha256, bytes } = await hashStream(createReadStream(localPath));
+    async putFile(key, localPath, expected) {
+      const { sha256, bytes } =
+        expected ?? (await hashStream(createReadStream(localPath)));
 
       // ponytail: single PutObject, 5 GiB ceiling; multipart when an archive exceeds it
       const body = createReadStream(localPath);
@@ -188,13 +223,47 @@ export function createArtifactStore(config: Config["storage"]) {
       ? filesystemBackend(config.root)
       : s3Backend(config.bucket, config.region);
 
-  async function commitStorage(key: string, localPath: string) {
-    await assertRegularFile(localPath, "staged artifact");
-    const { sha256, bytes, created } = await backend.putFile(key, localPath);
+  async function verifyStored(
+    key: string,
+    sha256: string,
+    bytes: number,
+    mismatchMessage: string,
+  ) {
+    const stream = await backend.readStream(key);
+    let actual;
+    try {
+      actual = await hashStream(stream, bytes);
+    } catch (e) {
+      if (e instanceof SizeLimitError) throw Error(mismatchMessage);
+      throw e;
+    }
+    if (actual.bytes !== bytes || actual.sha256 !== sha256)
+      throw Error(mismatchMessage);
+  }
+
+  async function commitStorage(
+    key: string,
+    localPath: string,
+    expected?: ArtifactIntegrity,
+  ) {
+    if (expected) {
+      assertArchiveRef({
+        kind: "storage",
+        location: key,
+        sha256: expected.sha256,
+        bytes: expected.bytes,
+      });
+    }
+    const st = await assertRegularFile(localPath, "staged artifact");
+    if (expected && st.size !== expected.bytes)
+      throw Error("Staged artifact changed before commit: " + localPath);
+    const { sha256, bytes, created } = await backend.putFile(
+      key,
+      localPath,
+      expected,
+    );
     if (!created) {
-      const actual = await hashStream(await backend.readStream(key));
-      if (actual.bytes !== bytes || actual.sha256 !== sha256)
-        throw Error("Artifact conflict at " + key);
+      await verifyStored(key, sha256, bytes, "Artifact conflict at " + key);
     }
     const archive: StorageArchiveRef = {
       kind: "storage",
@@ -206,16 +275,36 @@ export function createArtifactStore(config: Config["storage"]) {
   }
 
   return {
-    putSourceArchive: async (p: SourceArtifactParams, localPath: string) =>
-      commitStorage(sourceArtifactKey(p), localPath),
+    putSourceArchive: async (
+      p: SourceArtifactParams,
+      localPath: string,
+      expected?: ArtifactIntegrity,
+    ) => commitStorage(sourceArtifactKey(p), localPath, expected),
 
     putAssembledArchive: async (
       p: AssembledArtifactParams,
       localPath: string,
-    ) => commitStorage(assembledArtifactKey(p), localPath),
+      expected?: ArtifactIntegrity,
+    ) => commitStorage(assembledArtifactKey(p), localPath, expected),
 
-    putTransformOutput: async (p: TransformArtifactParams, localPath: string) =>
-      commitStorage(transformArtifactKey(p), localPath),
+    putTransformOutput: async (
+      p: TransformArtifactParams,
+      localPath: string,
+      expected?: ArtifactIntegrity,
+    ) => commitStorage(transformArtifactKey(p), localPath, expected),
+
+    async verifyArchive(ref: StorageArchiveRef) {
+      assertArchiveRef(ref);
+      if (ref.kind !== "storage")
+        throw Error("Invalid storage archive reference");
+      await verifyStored(
+        ref.location,
+        ref.sha256,
+        ref.bytes,
+        "Corrupt artifact integrity mismatch for " + ref.location,
+      );
+      return ref;
+    },
 
     async materialize(ref: ArchiveRef, destPath: string) {
       assertArchiveRef(ref);

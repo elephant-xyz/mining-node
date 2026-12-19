@@ -28,6 +28,7 @@ import {
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import {
   assembledArchiveKey,
+  datasetTracker,
   datasetTrackerKey,
   inputArchive,
   sourceArchiveKey,
@@ -37,6 +38,7 @@ import {
 } from "../src/input-state.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
+import { sourceWorker, type SourceWorkerStatus } from "../src/source-worker.ts";
 import {
   COMMIT_A,
   COMMIT_B,
@@ -74,8 +76,9 @@ function mockS3(
   bucket: string,
   objects: Map<string, Buffer>,
   hooks?: {
-    onArtifactPut?: (key: string, body: Readable) => void;
-    afterArtifactWrite?: (key: string) => void;
+    onArtifactPut?: (key: string, body: Readable) => Promise<void> | void;
+    afterArtifactWrite?: (key: string) => Promise<void> | void;
+    onArtifactGet?: (key: string) => void;
   },
 ) {
   const uploadBodies: Readable[] = [];
@@ -93,7 +96,7 @@ function mockS3(
           "Artifact S3 upload must stream from a Readable, not buffer",
         );
         uploadBodies.push(cmd.input.Body);
-        hooks?.onArtifactPut?.(key, cmd.input.Body);
+        await hooks?.onArtifactPut?.(key, cmd.input.Body);
         if (objects.has(key)) throw preconditionFailed();
         const chunks: Buffer[] = [];
         for await (const chunk of cmd.input.Body)
@@ -110,12 +113,13 @@ function mockS3(
           throw preconditionFailed();
       }
       objects.set(key, data);
-      if (isArtifact) hooks?.afterArtifactWrite?.(key);
+      if (isArtifact) await hooks?.afterArtifactWrite?.(key);
       return {};
     }
     if (cmd instanceof GetObjectCommand) {
       assert.equal(cmd.input.Bucket, bucket);
       const key = cmd.input.Key!;
+      if (key.startsWith("artifacts/")) hooks?.onArtifactGet?.(key);
       const existing = objects.get(key);
       if (!existing) {
         throw Object.assign(new Error("NoSuchKey"), {
@@ -966,4 +970,783 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   assert.equal(fetches, 2);
   assert.deepEqual(objects.get(r2Key), conflictingBytes);
   assert.equal((await countyWork()).length, 1);
+});
+
+test("InputArchive.register binds source storage refs strictly to the canonical artifact key while keeping local refs compatible", async () => {
+  const h = createRuntimeHarness([inputArchive as unknown as ServiceDef]);
+  const params = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "list-qa",
+    recordIndex: 1,
+  };
+  const archiveId = sourceArchiveKey(params);
+  const validLocation = sourceArtifactKey(params);
+  const digest = sha256("identical-bytes");
+  const bytes = Buffer.byteLength("identical-bytes");
+  const baseReg = {
+    kind: "source",
+    configCommit: COMMIT_A,
+    county: {
+      state: "AZ",
+      county: "Pinal",
+      scriptCounty: "pinal",
+      fips: "04021",
+    },
+    sourceId: "assessor",
+    runId: "list-qa",
+    recordIndex: 1,
+    recordKey: "r-" + "1".repeat(64),
+    row: '{"parcel_id":"001"}',
+    consumers: [
+      {
+        kind: "transform",
+        datasetId: "parcel_detail",
+        transformId: "county",
+        publicationGroup: "County",
+      },
+    ],
+  };
+
+  const wrongLocations = [
+    sourceArtifactKey({ ...params, configCommit: COMMIT_B }),
+    sourceArtifactKey({ ...params, fips: "06067" }),
+    sourceArtifactKey({ ...params, sourceId: "permits" }),
+    sourceArtifactKey({ ...params, recordIndex: 2 }),
+    sourceArtifactKey({ ...params, runId: "list-other" }),
+    assembledArtifactKey({
+      fips: "04021",
+      configCommit: COMMIT_A,
+      datasetId: "parcel_detail",
+      runId: "list-qa",
+      recordKey: baseReg.recordKey,
+    }),
+    transformArtifactKey({
+      fips: "04021",
+      configCommit: COMMIT_A,
+      datasetId: "parcel_detail",
+      transformId: "county",
+      publicationGroup: "County",
+      inputArchiveId: archiveId,
+    }),
+  ];
+
+  for (const location of wrongLocations) {
+    await assert.rejects(
+      h.invoke("InputArchive", archiveId, "register", {
+        ...baseReg,
+        archive: { kind: "storage", location, sha256: digest, bytes },
+      }),
+      /location mismatch/i,
+    );
+  }
+  assert.equal(await h.invoke("InputArchive", archiveId, "status"), null);
+
+  await h.invoke("InputArchive", archiveId, "register", {
+    ...baseReg,
+    archive: {
+      kind: "storage",
+      location: validLocation,
+      sha256: digest,
+      bytes,
+    },
+  });
+  const stored = await h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    archiveId,
+    "status",
+  );
+  assert.equal(stored.archive.location, validLocation);
+
+  // Local refs remain compatible for a distinct source archive.
+  const localParams = { ...params, recordIndex: 2 };
+  const localId = sourceArchiveKey(localParams);
+  await h.invoke("InputArchive", localId, "register", {
+    ...baseReg,
+    recordIndex: 2,
+    archive: { kind: "local", location: "/tmp/legacy-source.zip" },
+  });
+  const localStored = await h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    localId,
+    "status",
+  );
+  assert.deepEqual(localStored.archive, {
+    kind: "local",
+    location: "/tmp/legacy-source.zip",
+  });
+});
+
+test("assembled registration via DatasetTracker and InputArchive binds storage refs strictly to the canonical assembled key while keeping local refs compatible", async () => {
+  const h = createRuntimeHarness([
+    datasetTracker as unknown as ServiceDef,
+    inputArchive as unknown as ServiceDef,
+  ]);
+  const county = {
+    state: "FL",
+    county: "Hillsborough",
+    scriptCounty: "hillsborough",
+    fips: "12057",
+  };
+  const meta = {
+    county,
+    datasetId: "parcel_enriched",
+    configCommit: COMMIT_A,
+    sources: ["parcels", "permits"],
+    assemble: "by_parcel",
+    transforms: [{ transformId: "tax", publicationGroup: "Tax" }],
+  };
+  const dsKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_A);
+  for (const sourceId of meta.sources)
+    await h.invoke("DatasetTracker", dsKey, "markSourceComplete", {
+      meta,
+      sourceId,
+    });
+  await h.invoke("DatasetTracker", dsKey, "setAssemblyStatus", {
+    status: "running",
+  });
+
+  const asmParams = {
+    fips: "12057",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_enriched",
+    runId: "asm-run-1",
+    recordKey: "00501",
+  };
+  const asmId = assembledArchiveKey(asmParams);
+  const validLocation = assembledArtifactKey(asmParams);
+  const digest = sha256("assembled-bytes");
+  const bytes = Buffer.byteLength("assembled-bytes");
+
+  const wrongLocations = [
+    assembledArtifactKey({ ...asmParams, configCommit: COMMIT_B }),
+    assembledArtifactKey({ ...asmParams, fips: "04021" }),
+    assembledArtifactKey({ ...asmParams, datasetId: "other_dataset" }),
+    assembledArtifactKey({ ...asmParams, recordKey: "00502" }),
+    assembledArtifactKey({ ...asmParams, runId: "asm-run-2" }),
+    sourceArtifactKey({
+      fips: "12057",
+      configCommit: COMMIT_A,
+      sourceId: "parcels",
+      runId: "asm-run-1",
+      recordIndex: 1,
+    }),
+    transformArtifactKey({
+      fips: "12057",
+      configCommit: COMMIT_A,
+      datasetId: "parcel_enriched",
+      transformId: "tax",
+      publicationGroup: "Tax",
+      inputArchiveId: asmId,
+    }),
+  ];
+
+  for (const location of wrongLocations) {
+    const ref = { kind: "storage", location, sha256: digest, bytes };
+    await assert.rejects(
+      h.invoke("DatasetTracker", dsKey, "registerAssembledRecord", {
+        runId: asmParams.runId,
+        recordKey: asmParams.recordKey,
+        archive: ref,
+      }),
+      /location mismatch/i,
+    );
+    await assert.rejects(
+      h.invoke("InputArchive", asmId, "register", {
+        kind: "assembled",
+        configCommit: COMMIT_A,
+        county,
+        datasetId: "parcel_enriched",
+        runId: asmParams.runId,
+        recordKey: asmParams.recordKey,
+        archive: ref,
+        consumers: [
+          {
+            kind: "transform",
+            datasetId: "parcel_enriched",
+            transformId: "tax",
+            publicationGroup: "Tax",
+          },
+        ],
+      }),
+      /location mismatch/i,
+    );
+  }
+  assert.equal(await h.invoke("InputArchive", asmId, "status"), null);
+  assert.equal(
+    (
+      await h.invoke<TransformWorkPage>(
+        "DatasetTracker",
+        dsKey,
+        "listTransformWork",
+        { transformId: "tax" },
+      )
+    ).items.length,
+    0,
+  );
+
+  // Canonical storage ref succeeds through DatasetTracker.
+  const reg = await h.invoke<{ archiveId: string; created: boolean }>(
+    "DatasetTracker",
+    dsKey,
+    "registerAssembledRecord",
+    {
+      runId: asmParams.runId,
+      recordKey: asmParams.recordKey,
+      archive: {
+        kind: "storage",
+        location: validLocation,
+        sha256: digest,
+        bytes,
+      },
+    },
+  );
+  assert.equal(reg.archiveId, asmId);
+  assert.equal(reg.created, true);
+  const stored = await h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    asmId,
+    "status",
+  );
+  assert.equal(stored.archive.location, validLocation);
+
+  // Local ref remains compatible for assembled records.
+  const localReg = await h.invoke<{ archiveId: string; created: boolean }>(
+    "DatasetTracker",
+    dsKey,
+    "registerAssembledRecord",
+    {
+      runId: asmParams.runId,
+      recordKey: "00502",
+      archive: { kind: "local", location: "/tmp/assembled-00502.zip" },
+    },
+  );
+  assert.equal(localReg.created, true);
+  const localStored = await h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    localReg.archiveId,
+    "status",
+  );
+  assert.deepEqual(localStored.archive, {
+    kind: "local",
+    location: "/tmp/assembled-00502.zip",
+  });
+});
+
+test("SourceWorker on filesystem recovers from lost put response with staging loss via verified read and fails closed on missing, corrupt, or unrecorded durable bytes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sw-fs-lost-put-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const runCase = async (
+    name: string,
+    parcelId: string,
+    setup: (ctx: {
+      workRoot: string;
+      storageRoot: string;
+      store: ReturnType<typeof createArtifactStore>;
+    }) => {
+      artifacts: ReturnType<typeof createArtifactStore>;
+      afterRun?: (svc: string, key: string, stepName: string) => Promise<void>;
+    },
+  ) => {
+    const caseRoot = join(root, name);
+    const workRoot = join(caseRoot, "work");
+    const storageRoot = join(caseRoot, "durable");
+    const csvPath = join(caseRoot, "list.csv");
+    await mkdir(workRoot, { recursive: true });
+    await mkdir(storageRoot, { recursive: true });
+    await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
+    const cfg = readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: storageRoot },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            retryMs: 1000,
+            ...pinalConfig(csvPath, 1),
+          },
+        },
+      }),
+    );
+    const county = {
+      ...(cfg.counties.pinal as SharedInputCountyConfig),
+      county: "pinal",
+    };
+    const store = createArtifactStore(cfg.storage);
+    const { artifacts, afterRun } = setup({ workRoot, storageRoot, store });
+    let fetches = 0;
+    const payload = `FSZIP:{"parcel_id":"${parcelId}"}`;
+    const worker = sourceWorker({
+      root: workRoot,
+      verify: async () => {},
+      artifacts,
+      gate: openGate,
+      done: () => {},
+      resolve: async () => ({
+        cli: async (args) => {
+          fetches++;
+          await writeFile(args[args.indexOf("--output-zip") + 1], payload);
+          return {
+            ok: true,
+            report: { command: "prepare", operation: "fetch" },
+          };
+        },
+        version: "test",
+      }),
+    });
+    const h = createRuntimeHarness(
+      [
+        worker as unknown as ServiceDef,
+        inputArchive as unknown as ServiceDef,
+        datasetTracker as unknown as ServiceDef,
+      ],
+      afterRun ? { afterRun } : undefined,
+    );
+    const advance = () =>
+      h.invoke("SourceWorker", "pinal~assessor", "advance", {
+        c: county,
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      });
+    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+    const readyWork = async () =>
+      (
+        await h.invoke<TransformWorkPage>(
+          "DatasetTracker",
+          dsKey,
+          "listTransformWork",
+          { transformId: "county" },
+        )
+      ).items;
+    const status = () =>
+      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status");
+    return {
+      workRoot,
+      storageRoot,
+      store,
+      payload,
+      h,
+      advance,
+      readyWork,
+      status,
+      getFetches: () => fetches,
+    };
+  };
+
+  // 1. Durable write succeeds, response is lost, and staged file disappears -> retry recovers cleanly.
+  let putCalls = 0;
+  let storedLocation = "";
+  const ok = await runCase("recover-lost-put", "00001235", ({ store }) => ({
+    artifacts: {
+      ...store,
+      putSourceArchive: async (...args) => {
+        putCalls++;
+        const res = await store.putSourceArchive(...args);
+        storedLocation = res.archive.location;
+        assert.equal(res.created, true);
+        if (putCalls === 1) {
+          await rm(args[1]);
+          throw Error("response lost after durable put with staging removed");
+        }
+        return res;
+      },
+    },
+  }));
+  await ok.advance();
+  assert.equal(ok.getFetches(), 1);
+  assert.equal(putCalls, 1);
+  assert.equal((await ok.readyWork()).length, 0);
+  ok.h.advanceClock(2000);
+  await ok.advance();
+  assert.equal(ok.getFetches(), 1);
+  assert.equal(putCalls, 1);
+  assert.equal((await ok.status()).error, undefined);
+  const items = await ok.readyWork();
+  assert.equal(items.length, 1);
+  const rec = await ok.h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    items[0].archiveId,
+    "status",
+  );
+  assert.equal(rec.archive.location, storedLocation);
+  const mat = await ok.store.materialize(
+    rec.archive,
+    join(ok.workRoot, "readback.zip"),
+  );
+  assert.equal(await readFile(mat.path, "utf8"), ok.payload);
+
+  // 2. Put fails BEFORE durable write and staged file disappears -> fails closed (Missing artifact).
+  const missing = await runCase("missing-durable", "00001236", ({ store }) => ({
+    artifacts: {
+      ...store,
+      putSourceArchive: async (_p, localPath) => {
+        await rm(localPath);
+        throw Error("failed before durable write");
+      },
+    },
+  }));
+  await missing.advance();
+  missing.h.advanceClock(2000);
+  await missing.advance();
+  assert.equal(missing.getFetches(), 1);
+  assert.equal((await missing.readyWork()).length, 0);
+  assert.match((await missing.status()).error ?? "", /missing artifact/i);
+
+  // 3. Durable write is corrupted/oversized after lost put + staging loss -> fails closed without clobbering.
+  let corruptPath = "";
+  const corrupt = await runCase(
+    "corrupt-durable",
+    "00001237",
+    ({ storageRoot, store }) => ({
+      artifacts: {
+        ...store,
+        putSourceArchive: async (...args) => {
+          const res = await store.putSourceArchive(...args);
+          corruptPath = join(storageRoot, res.archive.location);
+          await writeFile(corruptPath, "CORRUPTED-OVERSIZE-PAYLOAD-".repeat(4));
+          await rm(args[1]);
+          throw Error("response lost after durable put");
+        },
+      },
+    }),
+  );
+  await corrupt.advance();
+  corrupt.h.advanceClock(2000);
+  await corrupt.advance();
+  assert.equal(corrupt.getFetches(), 1);
+  assert.equal((await corrupt.readyWork()).length, 0);
+  assert.match(
+    (await corrupt.status()).error ?? "",
+    /corrupt|integrity|mismatch/i,
+  );
+  assert.equal(
+    await readFile(corruptPath, "utf8"),
+    "CORRUPTED-OVERSIZE-PAYLOAD-".repeat(4),
+  );
+
+  // 4. Staged file disappears BEFORE expected digest is recorded, even if unrelated durable bytes exist -> fails closed.
+  let unrelatedPath = "";
+  const unrecorded = await runCase(
+    "unrecorded-expected",
+    "00001238",
+    ({ workRoot, storageRoot, store }) => ({
+      artifacts: store,
+      afterRun: async (_svc, _key, stepName) => {
+        if (stepName !== "prepare") return;
+        const pendingPath = join(
+          workRoot,
+          "prepare-sources",
+          "pinal",
+          "assessor",
+          COMMIT_A,
+          "pending-handoff.json",
+        );
+        const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
+          runId: string;
+          recordIndex: number;
+          archivePath: string;
+        }[];
+        const key = sourceArtifactKey({
+          fips: "04021",
+          configCommit: COMMIT_A,
+          sourceId: "assessor",
+          runId: pending[0].runId,
+          recordIndex: pending[0].recordIndex,
+        });
+        unrelatedPath = join(storageRoot, key);
+        await mkdir(join(unrelatedPath, ".."), { recursive: true });
+        await writeFile(unrelatedPath, "UNRELATED-EXISTING-BYTES");
+        await rm(pending[0].archivePath);
+      },
+    }),
+  );
+  await unrecorded.advance();
+  assert.equal(unrecorded.getFetches(), 1);
+  assert.equal((await unrecorded.readyWork()).length, 0);
+  assert.match(
+    (await unrecorded.status()).error ?? "",
+    /missing staged artifact/i,
+  );
+  assert.equal(
+    await readFile(unrelatedPath, "utf8"),
+    "UNRELATED-EXISTING-BYTES",
+  );
+});
+
+test("SourceWorker on mocked S3 recovers from lost put response with staging loss, avoids normal-path readbacks, rejects mismatched refs and tampered staging, and fails closed on missing or corrupt objects", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sw-s3-lost-put-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const bucket = "offline-s3-lost-put";
+  const objects = new Map<string, Buffer>();
+  const ownerKey = "progress/owners/pinal.json";
+  objects.set(
+    ownerKey,
+    Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
+  );
+
+  let putCalls = 0;
+  let getCalls = 0;
+  let mode: "normal" | "lost-put" | "fail-before-write" | "corrupt-oversize" =
+    "normal";
+  let stagedToDrop: string | null = null;
+
+  mockS3(t, bucket, objects, {
+    onArtifactPut: async () => {
+      putCalls++;
+      if (mode === "fail-before-write") {
+        mode = "normal";
+        if (stagedToDrop) await rm(stagedToDrop);
+        throw Error("network failure before S3 stored object");
+      }
+    },
+    afterArtifactWrite: async (key) => {
+      if (mode === "lost-put") {
+        mode = "normal";
+        if (stagedToDrop) await rm(stagedToDrop);
+        throw Error("response lost after S3 committed bytes");
+      }
+      if (mode === "corrupt-oversize") {
+        mode = "normal";
+        objects.set(key, Buffer.alloc(16 * 1024, 0x78));
+        if (stagedToDrop) await rm(stagedToDrop);
+        throw Error("response lost after S3 write (corrupted)");
+      }
+    },
+    onArtifactGet: () => {
+      getCalls++;
+    },
+  });
+
+  const makeWorker = async (name: string, parcelId: string) => {
+    const workRoot = join(root, name);
+    const csvPath = join(root, `${name}.csv`);
+    await mkdir(workRoot, { recursive: true });
+    await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
+    const cfg = readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "s3", bucket, region: "us-east-2" },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            retryMs: 1000,
+            ...pinalConfig(csvPath, 1),
+          },
+        },
+      }),
+    );
+    const county = {
+      ...(cfg.counties.pinal as SharedInputCountyConfig),
+      county: "pinal",
+    };
+    let fetches = 0;
+    const payload = `S3LOST:{"parcel_id":"${parcelId}"}`;
+    const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+      root: workRoot,
+      resolve: async () => ({
+        cli: async (args) => {
+          fetches++;
+          const out = args[args.indexOf("--output-zip") + 1];
+          await writeFile(out, payload);
+          return {
+            ok: true,
+            report: { command: "prepare", operation: "fetch" },
+          };
+        },
+        version: "2.11.0-local",
+      }),
+      gate: openGate,
+    });
+    t.after(() => runtime.close());
+    const h = createRuntimeHarness(runtime.definitions as ServiceDef[], {
+      beforeRun: async (_svc, _key, stepName) => {
+        if (stepName !== "commit-artifact") return;
+        const pendingPath = join(
+          workRoot,
+          "prepare-sources",
+          "pinal",
+          "assessor",
+          COMMIT_A,
+          "pending-handoff.json",
+        );
+        const pending = JSON.parse(await readFile(pendingPath, "utf8")) as {
+          archivePath: string;
+        }[];
+        stagedToDrop = pending[0]?.archivePath ?? null;
+      },
+    });
+    const advance = () =>
+      h.invoke("SourceWorker", "pinal~assessor", "advance", {
+        c: county,
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      });
+    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+    const readyWork = async () =>
+      (
+        await h.invoke<TransformWorkPage>(
+          "DatasetTracker",
+          dsKey,
+          "listTransformWork",
+          { transformId: "county" },
+        )
+      ).items;
+    const status = () =>
+      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status");
+    return {
+      cfg,
+      workRoot,
+      payload,
+      h,
+      advance,
+      readyWork,
+      status,
+      getFetches: () => fetches,
+    };
+  };
+
+  // 1. Normal path commits once with zero S3 GetObject readbacks.
+  const normal = await makeWorker("normal", "S3-0001");
+  await normal.advance();
+  assert.equal(normal.getFetches(), 1);
+  assert.equal(putCalls, 1);
+  assert.equal(getCalls, 0);
+  assert.equal((await normal.readyWork()).length, 1);
+
+  // 2. Lost S3 put response + staging loss recovers via verified streamed GetObject without re-putting or refetching.
+  putCalls = 0;
+  getCalls = 0;
+  mode = "lost-put";
+  const recovered = await makeWorker("lost-put", "S3-0002");
+  await recovered.advance();
+  assert.equal(recovered.getFetches(), 1);
+  assert.equal(putCalls, 1);
+  assert.equal(getCalls, 0);
+  assert.equal((await recovered.readyWork()).length, 0);
+  recovered.h.advanceClock(2000);
+  await recovered.advance();
+  assert.equal(recovered.getFetches(), 1);
+  assert.equal(putCalls, 1);
+  assert.equal(getCalls, 1);
+  assert.equal((await recovered.status()).error, undefined);
+  const items = await recovered.readyWork();
+  assert.equal(items.length, 1);
+  const rec = await recovered.h.invoke<InputArchiveStatus>(
+    "InputArchive",
+    items[0].archiveId,
+    "status",
+  );
+  const store = createArtifactStore(recovered.cfg.storage);
+  const mat = await store.materialize(
+    rec.archive,
+    join(recovered.workRoot, "readback.zip"),
+  );
+  assert.equal(await readFile(mat.path, "utf8"), recovered.payload);
+
+  // Cross-revision S3 ref is rejected by InputArchive.register even when bytes are identical.
+  const revBFile = join(root, "rev-b.zip");
+  await writeFile(revBFile, recovered.payload);
+  const revBRef = await store.putSourceArchive(
+    {
+      fips: "04021",
+      configCommit: COMMIT_B,
+      sourceId: "assessor",
+      runId: rec.runId,
+      recordIndex: 1,
+    },
+    revBFile,
+  );
+  const revAId = sourceArchiveKey({
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: rec.runId,
+    recordIndex: 2,
+  });
+  await assert.rejects(
+    recovered.h.invoke("InputArchive", revAId, "register", {
+      kind: "source",
+      configCommit: COMMIT_A,
+      county: rec.county,
+      sourceId: "assessor",
+      runId: rec.runId,
+      recordIndex: 2,
+      recordKey: rec.recordKey,
+      row: rec.row,
+      archive: revBRef.archive,
+      consumers: [
+        {
+          kind: "transform",
+          datasetId: "parcel_detail",
+          transformId: "county",
+          publicationGroup: "County",
+        },
+      ],
+    }),
+    /location mismatch/i,
+  );
+
+  // 3. Failed put before S3 write + staging loss fails closed (Missing artifact).
+  mode = "fail-before-write";
+  const missing = await makeWorker("missing-s3", "S3-0003");
+  await missing.advance();
+  missing.h.advanceClock(2000);
+  await missing.advance();
+  assert.equal(missing.getFetches(), 1);
+  assert.equal((await missing.readyWork()).length, 0);
+  assert.match((await missing.status()).error ?? "", /missing artifact/i);
+
+  // 4. Corrupt/oversize S3 object after lost put + staging loss fails closed and preserves object.
+  mode = "corrupt-oversize";
+  const corrupt = await makeWorker("corrupt-s3", "S3-0004");
+  await corrupt.advance();
+  corrupt.h.advanceClock(2000);
+  await corrupt.advance();
+  assert.equal(corrupt.getFetches(), 1);
+  assert.equal((await corrupt.readyWork()).length, 0);
+  assert.match(
+    (await corrupt.status()).error ?? "",
+    /corrupt|integrity|mismatch/i,
+  );
+
+  // 5. Staged file tampering after expected integrity is captured fails closed before commit on both FS and S3.
+  const tamperFile = join(root, "tamper.zip");
+  await writeFile(tamperFile, "original-bytes");
+  const tamperParams = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "tamper-run",
+    recordIndex: 1,
+  };
+  await writeFile(tamperFile, "different-size-bytes");
+  await assert.rejects(
+    store.putSourceArchive(tamperParams, tamperFile, {
+      sha256: sha256("original-bytes"),
+      bytes: Buffer.byteLength("original-bytes"),
+    }),
+    /changed before commit/i,
+  );
+  assert.equal(objects.has(sourceArtifactKey(tamperParams)), false);
+
+  const fsStore = createArtifactStore({
+    provider: "filesystem",
+    root: join(root, "tamper-fs"),
+  });
+  await writeFile(tamperFile, "XXXXXXXXXXXXXX");
+  await assert.rejects(
+    fsStore.putSourceArchive(tamperParams, tamperFile, {
+      sha256: sha256("original-bytes"),
+      bytes: Buffer.byteLength("original-bytes"),
+    }),
+    /changed before commit/i,
+  );
+  await assert.rejects(
+    access(join(root, "tamper-fs", sourceArtifactKey(tamperParams))),
+  );
 });
