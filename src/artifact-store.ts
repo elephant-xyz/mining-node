@@ -117,10 +117,12 @@ type StorageBackend = {
 
 function filesystemBackend(root: string): StorageBackend {
   const resolvedRoot = resolve(root);
+  const rootPrefix = resolvedRoot.endsWith(sep)
+    ? resolvedRoot
+    : resolvedRoot + sep;
   async function containedPath(key: string) {
     const target = await pathFor(root, key);
-    const resolvedTarget = resolve(target);
-    if (!resolvedTarget.startsWith(resolvedRoot + sep))
+    if (!resolve(target).startsWith(rootPrefix))
       throw Error("Artifact key escapes storage root: " + key);
     return target;
   }
@@ -168,10 +170,6 @@ function filesystemBackend(root: string): StorageBackend {
         const st = await lstat(target);
         if (st.isSymbolicLink() || !st.isFile())
           throw Error("Refusing to delete non-regular artifact: " + key);
-        if (st.size !== expected.bytes)
-          throw Error(
-            `Artifact integrity mismatch before delete for ${key}: expected ${expected.bytes} bytes, got ${st.size}`,
-          );
         const actual = await hashStream(
           createReadStream(target),
           expected.bytes,

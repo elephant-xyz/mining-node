@@ -39,7 +39,6 @@ export type CleanupOwnerCheck = {
   countyName: string;
   owner: string;
   generation: number;
-  expectedFips?: string;
 };
 
 export function inputCleanup(deps: {
@@ -95,15 +94,11 @@ export function inputCleanup(deps: {
           const delRes = await ctx.run<DeleteRun>(
             "delete-input-archive",
             async () => {
-              const stillOwner = await deps.verifyOwner({
-                ...req,
-                expectedFips: claimed.county.fips,
-              });
-              if (!stillOwner) return { outcome: "aborted" };
+              if (!(await deps.verifyOwner(req))) return { outcome: "aborted" };
               try {
                 const res = await deps.artifacts.deleteInputArchive(
                   claimed.archive,
-                  claimed.expectedLocation,
+                  req.expectedLocation,
                 );
                 return { outcome: "ok", alreadyMissing: res.alreadyMissing };
               } catch (e) {

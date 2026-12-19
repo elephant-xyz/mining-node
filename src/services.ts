@@ -43,7 +43,6 @@ import {
   datasetTrackerKey,
   inputArchive,
 } from "./input-state.ts";
-import { canonicalCounty } from "./fips.ts";
 import {
   inputCleanup,
   type CleanupOwnerCheck,
@@ -500,7 +499,6 @@ export function services(
     countyName,
     owner: expectedOwner,
     generation,
-    expectedFips,
   }: CleanupOwnerCheck) => {
     const cfg = await load();
     if (
@@ -517,14 +515,6 @@ export function services(
       current.generation !== generation
     )
       return false;
-    if (expectedFips) {
-      try {
-        if (canonicalCounty(countyName, current).fips !== expectedFips)
-          return false;
-      } catch {
-        return false;
-      }
-    }
     const marker = await archive.get(ownerKey(countyName));
     return Boolean(marker?.equals(ownerMarker(current)));
   };

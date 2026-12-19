@@ -100,8 +100,6 @@ export type InputArchiveCleanupPhase =
 export type InputArchiveCleanupStatus = {
   phase: InputArchiveCleanupPhase;
   attempt: number;
-  claimedAt?: number;
-  deletedAt?: number;
   alreadyMissing?: boolean;
   lastError?: string;
   nextRetryAt?: number;
@@ -110,7 +108,6 @@ export type InputArchiveCleanupStatus = {
 
 export type InputArchiveCleanupRecord = InputArchiveCleanupStatus & {
   phase: "deleting" | "deleted";
-  claimedAt: number;
   updatedAt: number;
 };
 
@@ -125,9 +122,7 @@ export type ClaimCleanupResult =
   | {
       outcome: "claimed";
       attempt: number;
-      county: CanonicalCounty;
       archive: StorageArchiveRef;
-      expectedLocation: string;
     }
   | { outcome: "retained"; retainedBy: string[] }
   | { outcome: "backoff"; attempt: number; nextRetryAt: number }
@@ -797,7 +792,6 @@ export const inputArchive = r.object({
         record.cleanup = {
           phase: "deleting",
           attempt,
-          claimedAt: record.cleanup?.claimedAt ?? now,
           updatedAt: now,
           ...(record.cleanup?.lastError !== undefined
             ? { lastError: record.cleanup.lastError }
@@ -807,9 +801,7 @@ export const inputArchive = r.object({
         return {
           outcome: "claimed",
           attempt,
-          county: record.county,
           archive: record.archive,
-          expectedLocation,
         };
       },
     ),
@@ -826,14 +818,11 @@ export const inputArchive = r.object({
         );
         if (loaded.done) return loaded.status;
         const { record, cleanup } = loaded;
-        const now = await ctx.date.now();
         record.cleanup = {
           phase: "deleted",
           attempt: cleanup.attempt,
-          claimedAt: cleanup.claimedAt,
-          deletedAt: now,
           alreadyMissing: input.alreadyMissing,
-          updatedAt: now,
+          updatedAt: await ctx.date.now(),
         };
         ctx.set("record", record);
         return withCleanup(record);

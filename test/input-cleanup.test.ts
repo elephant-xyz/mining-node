@@ -49,6 +49,7 @@ import { start } from "../src/main.ts";
 import {
   elephantCli,
   type AtlasClient,
+  type Cli,
   type CountyPage,
 } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
@@ -744,6 +745,41 @@ test("InputArchive serializes cleanup claim with consumer registration, preserve
   assert.equal(claimLocal.outcome, "not_storage");
 });
 
+function pinalCli(
+  prefix: string,
+  options?: {
+    onTransform?: (tx: string) => { ok: false; report: unknown } | undefined;
+    extra?: Cli;
+  },
+): Cli {
+  return async (args, timeoutMs, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(args, (row) => `${prefix}-RAW:${row}`);
+    if (args[0] === "transform") {
+      const tx = cliFlag(args, "--transform");
+      const failRes = options?.onTransform?.(tx);
+      if (failRes) return failRes;
+      const inputBytes = await readFile(cliFlag(args, "--input-zip"), "utf8");
+      await writeFile(
+        cliFlag(args, "--output-zip"),
+        `${prefix}-TX:${tx}:${inputBytes}`,
+      );
+      return fakeTransformReport({
+        transform: tx,
+        dataset: "parcel_detail",
+        dataGroup:
+          tx === "county" ? "County" : tx === "tax" ? "Tax" : "Sales History",
+        state: "AZ",
+        county: "Pinal",
+        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? COMMIT_A,
+      });
+    }
+    if (args[0] === "validate") return validateOk();
+    if (options?.extra) return options.extra(args, timeoutMs, env);
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+}
+
 test("shared-mode automatic cleanup retains one source across three consumers while Tax fails and retries, deletes exact source archive once all complete, and keeps all validated outputs intact", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-pinal-3c-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -755,34 +791,14 @@ test("shared-mode automatic cleanup retains one source across three consumers wh
     root,
     "pinal",
     { retryMs: 1000, ...pinalConfig(csvPath, 1) },
-    async (args) => {
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => "RAW-SRC:" + row);
-      if (args[0] === "transform") {
-        const tx = cliFlag(args, "--transform");
+    pinalCli("VALIDATED", {
+      onTransform: (tx) => {
         if (tx === "tax" && failTaxOnce) {
           failTaxOnce = false;
           return { ok: false, report: { error: "transient tax parse error" } };
         }
-        const inputBytes = await readFile(cliFlag(args, "--input-zip"), "utf8");
-        await writeFile(
-          cliFlag(args, "--output-zip"),
-          `VALIDATED:${tx}:${inputBytes}`,
-        );
-        const group =
-          tx === "county" ? "County" : tx === "tax" ? "Tax" : "Sales History";
-        return fakeTransformReport({
-          transform: tx,
-          dataset: "parcel_detail",
-          dataGroup: group,
-          state: "AZ",
-          county: "Pinal",
-          commit: COMMIT_A,
-        });
-      }
-      if (args[0] === "validate") return validateOk();
-      throw Error("Unexpected CLI args: " + args.join(" "));
-    },
+      },
+    }),
   );
   t.after(() => runtime.close());
 
@@ -1489,29 +1505,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
     root,
     gate: openGate,
     resolve: async () => ({
-      cli: async (args) => {
-        if (args[0] === "prepare" && args[1] === "fetch")
-          return handleFakeFetch(args, (row) => "S3-RAW:" + row);
-        if (args[0] === "transform") {
-          const tx = cliFlag(args, "--transform");
-          await writeFile(cliFlag(args, "--output-zip"), "S3-TX:" + tx);
-          return fakeTransformReport({
-            transform: tx,
-            dataset: "parcel_detail",
-            dataGroup:
-              tx === "county"
-                ? "County"
-                : tx === "tax"
-                  ? "Tax"
-                  : "Sales History",
-            state: "AZ",
-            county: "Pinal",
-            commit: COMMIT_A,
-          });
-        }
-        if (args[0] === "validate") return validateOk();
-        throw Error("Unexpected CLI args: " + args.join(" "));
-      },
+      cli: pinalCli("S3"),
       version: "2.11.0-test",
     }),
   });
@@ -1682,25 +1676,7 @@ test("queued stale cleanup actions check owner, generation, mid-flight owner fli
     root,
     "pinal",
     { retryMs: 1000, ...pinalConfig(csvPath, 1) },
-    async (args) => {
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => "GUARD-RAW:" + row);
-      if (args[0] === "transform") {
-        const tx = cliFlag(args, "--transform");
-        await writeFile(cliFlag(args, "--output-zip"), "GUARD-TX:" + tx);
-        return fakeTransformReport({
-          transform: tx,
-          dataset: "parcel_detail",
-          dataGroup:
-            tx === "county" ? "County" : tx === "tax" ? "Tax" : "Sales History",
-          state: "AZ",
-          county: "Pinal",
-          commit: args.includes(COMMIT_B) ? COMMIT_B : COMMIT_A,
-        });
-      }
-      if (args[0] === "validate") return validateOk();
-      throw Error("Unexpected CLI args: " + args.join(" "));
-    },
+    pinalCli("GUARD"),
     {
       beforeRun: async (svc, _key, name) => {
         if (
@@ -1970,73 +1946,61 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
         schedule: { cron: "0 * * * *", timeZone: "UTC" },
       },
     },
-    async (args) => {
-      if (args[0] === "prepare" && args.includes("--plan"))
-        return { ok: true, report: planReport };
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => "PUB-RAW:" + row);
-      if (args[0] === "transform") {
-        const tx = cliFlag(args, "--transform");
+    pinalCli("PUB", {
+      onTransform: (tx) => {
         if (tx === "tax" && failTaxOnce) {
           failTaxOnce = false;
           return { ok: false, report: { error: "tax still failing" } };
         }
-        await writeFile(cliFlag(args, "--output-zip"), "PUB-TX:" + tx);
-        return fakeTransformReport({
-          transform: tx,
-          dataset: "parcel_detail",
-          dataGroup:
-            tx === "county" ? "County" : tx === "tax" ? "Tax" : "Sales History",
-          state: "AZ",
-          county: "Pinal",
-          commit: COMMIT_A,
-        });
-      }
-      if (args[0] === "hash") {
-        const dir = args[1];
-        const files = (await readdir(dir)).sort();
-        const contents: string[] = [];
-        for (const f of files)
-          contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
-        await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
-        await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-        await writeFile(
-          cliFlag(args, "--output-csv"),
-          "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-        );
-        return { ok: true, report: { command: "hash", ok: true } };
-      }
-      if (args[0] === "validate") return validateOk();
-      if (args[0] === "export-tables") {
-        const car = await readFile(args[1], "utf8");
-        const cid = "bagu" + sha256(car).slice(0, 16);
-        const atlasPagePath = cliFlag(args, "--atlas-page");
-        const page: CountyPage = {
-          county: cliFlag(args, "--county"),
-          state: cliFlag(args, "--state"),
-          fips: cliFlag(args, "--fips"),
-          groups: {
-            county: { cid, schema: "bafkschema", tables: "bafktables" },
-          },
-        };
-        await mkdir(cliFlag(args, "--output"), { recursive: true });
-        await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
-        await writeFile(
-          cliFlag(args, "--output-json"),
-          JSON.stringify({ ok: true }),
-        );
-        await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-        return { ok: true, report: { command: "export-tables", ok: true } };
-      }
-      if (args[0] === "upload") {
-        await writeFile(
-          cliFlag(args, "--output-json"),
-          JSON.stringify({ ok: true }),
-        );
-        return { ok: true, report: { command: "upload", ok: true } };
-      }
-      throw Error("Unexpected CLI args: " + args.join(" "));
-    },
+      },
+      extra: async (args) => {
+        if (args[0] === "prepare" && args.includes("--plan"))
+          return { ok: true, report: planReport };
+        if (args[0] === "hash") {
+          const dir = args[1];
+          const files = (await readdir(dir)).sort();
+          const contents: string[] = [];
+          for (const f of files)
+            contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
+          await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
+          await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
+          await writeFile(
+            cliFlag(args, "--output-csv"),
+            "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
+          );
+          return { ok: true, report: { command: "hash", ok: true } };
+        }
+        if (args[0] === "export-tables") {
+          const car = await readFile(args[1], "utf8");
+          const cid = "bagu" + sha256(car).slice(0, 16);
+          const atlasPagePath = cliFlag(args, "--atlas-page");
+          const page: CountyPage = {
+            county: cliFlag(args, "--county"),
+            state: cliFlag(args, "--state"),
+            fips: cliFlag(args, "--fips"),
+            groups: {
+              county: { cid, schema: "bafkschema", tables: "bafktables" },
+            },
+          };
+          await mkdir(cliFlag(args, "--output"), { recursive: true });
+          await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
+          await writeFile(
+            cliFlag(args, "--output-json"),
+            JSON.stringify({ ok: true }),
+          );
+          await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
+          return { ok: true, report: { command: "export-tables", ok: true } };
+        }
+        if (args[0] === "upload") {
+          await writeFile(
+            cliFlag(args, "--output-json"),
+            JSON.stringify({ ok: true }),
+          );
+          return { ok: true, report: { command: "upload", ok: true } };
+        }
+        throw Error("Unexpected CLI args: " + args.join(" "));
+      },
+    }),
     undefined,
     atlas,
   );
