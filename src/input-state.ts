@@ -40,7 +40,6 @@ export type ArchiveConsumerSpec = TransformConsumerSpec | AssembleConsumerSpec;
 
 export type TransformConsumer = TransformConsumerSpec & {
   consumerId: string;
-  workId: string;
   status: TransformStatus;
   attempts: number;
   lastError?: string;
@@ -80,24 +79,10 @@ export type InputArchiveStatus = InputArchiveRecord & {
   retainedBy: string[];
 };
 
-export type CleanupEligibility = {
-  archiveId: string;
-  eligible: boolean;
-  retainedBy: string[];
-  archive: ArchiveRef;
-};
-
-export type RegisterArchiveInput = {
-  kind: "source" | "assembled";
-  configCommit: string;
-  county: CanonicalCounty;
-  sourceId?: string;
-  datasetId?: string;
-  runId: string;
-  recordIndex?: number;
-  recordKey: string;
-  row?: string;
-  archive: ArchiveRef;
+export type RegisterArchiveInput = Omit<
+  InputArchiveRecord,
+  "archiveId" | "consumers" | "registeredAt"
+> & {
   consumers: ArchiveConsumerSpec[];
 };
 
@@ -136,9 +121,7 @@ export type DatasetCounts = {
 export type SourcePrerequisiteState = {
   sourceId: string;
   recordCount: number;
-  completedRunCount: number;
   sourceComplete: boolean;
-  latestRunId?: string;
   completedAt?: number;
 };
 
@@ -155,6 +138,7 @@ export type AssemblyState = {
   attempts: number;
   lastError?: string;
   assembledCount: number;
+  snapshotCounts?: Record<string, number>;
   updatedAt: number;
   completedAt?: number;
 };
@@ -329,14 +313,6 @@ export function assembleConsumerId(datasetId: string) {
   return `assemble:${datasetId}`;
 }
 
-export function transformWorkId(
-  archiveId: string,
-  datasetId: string,
-  transformId: string,
-) {
-  return `${archiveId}~${datasetId}~${transformId}`;
-}
-
 export function countyFromPlan(plan: CountyPlan): CanonicalCounty {
   return {
     state: plan.state,
@@ -426,7 +402,6 @@ function withCleanup(record: InputArchiveRecord): InputArchiveStatus {
 }
 
 function buildConsumer(
-  archiveId: string,
   spec: ArchiveConsumerSpec,
   now: number,
 ): ArchiveConsumer {
@@ -434,11 +409,9 @@ function buildConsumer(
     assertLogicalId(spec.datasetId, "datasetId");
     assertLogicalId(spec.transformId, "transformId");
     assertNonEmptyString(spec.publicationGroup, "publicationGroup");
-    const consumerId = transformConsumerId(spec.datasetId, spec.transformId);
     return {
       ...spec,
-      consumerId,
-      workId: transformWorkId(archiveId, spec.datasetId, spec.transformId),
+      consumerId: transformConsumerId(spec.datasetId, spec.transformId),
       status: "ready",
       attempts: 0,
       updatedAt: now,
@@ -478,6 +451,35 @@ function sameIdentity(a: InputArchiveRecord, b: RegisterArchiveInput) {
     a.archive.kind === b.archive.kind &&
     a.archive.location === b.archive.location
   );
+}
+
+function sameConsumerSet(
+  existing: Record<string, ArchiveConsumer>,
+  incoming: Record<string, ArchiveConsumer>,
+) {
+  const existingKeys = Object.keys(existing).sort();
+  const incomingKeys = Object.keys(incoming).sort();
+  if (JSON.stringify(existingKeys) !== JSON.stringify(incomingKeys))
+    return false;
+  for (const id of existingKeys) {
+    const a = existing[id];
+    const b = incoming[id];
+    if (a.kind !== b.kind || a.datasetId !== b.datasetId) return false;
+    if (
+      a.kind === "transform" &&
+      b.kind === "transform" &&
+      (a.transformId !== b.transformId ||
+        a.publicationGroup !== b.publicationGroup)
+    )
+      return false;
+    if (
+      a.kind === "assemble" &&
+      b.kind === "assemble" &&
+      a.assembler !== b.assembler
+    )
+      return false;
+  }
+  return true;
 }
 
 export const inputArchive = r.object({
@@ -528,40 +530,24 @@ export const inputArchive = r.object({
             `InputArchive key mismatch: expected ${expectedKey}, got ${ctx.key}`,
           );
         const now = await ctx.date.now();
-        const existing = await ctx.get<InputArchiveRecord>("record");
-        if (existing) {
-          if (!sameIdentity(existing, input))
-            fail("Conflicting re-registration for archive " + ctx.key);
-          let changed = false;
-          for (const spec of input.consumers) {
-            const consumer = buildConsumer(ctx.key, spec, now);
-            if (!Object.hasOwn(existing.consumers, consumer.consumerId)) {
-              existing.consumers[consumer.consumerId] = consumer;
-              changed = true;
-            }
-          }
-          if (changed) ctx.set("record", existing);
-          return { created: false, status: withCleanup(existing) };
-        }
         const consumers: Record<string, ArchiveConsumer> = {};
         for (const spec of input.consumers) {
-          const consumer = buildConsumer(ctx.key, spec, now);
+          const consumer = buildConsumer(spec, now);
           consumers[consumer.consumerId] = consumer;
         }
+        const existing = await ctx.get<InputArchiveRecord>("record");
+        if (existing) {
+          if (
+            !sameIdentity(existing, input) ||
+            !sameConsumerSet(existing.consumers, consumers)
+          )
+            fail("Conflicting re-registration for archive " + ctx.key);
+          return { created: false, status: withCleanup(existing) };
+        }
+        const { consumers: _specs, ...identity } = input;
         const record: InputArchiveRecord = {
+          ...identity,
           archiveId: ctx.key,
-          kind: input.kind,
-          configCommit: input.configCommit,
-          county: input.county,
-          ...(input.sourceId ? { sourceId: input.sourceId } : {}),
-          ...(input.datasetId ? { datasetId: input.datasetId } : {}),
-          runId: input.runId,
-          ...(input.recordIndex !== undefined
-            ? { recordIndex: input.recordIndex }
-            : {}),
-          recordKey: input.recordKey,
-          ...(input.row !== undefined ? { row: input.row } : {}),
-          archive: input.archive,
           consumers,
           registeredAt: now,
         };
@@ -620,21 +606,6 @@ export const inputArchive = r.object({
         return record ? withCleanup(record) : null;
       },
     ),
-    cleanupEligibility: r.handlers.object.shared(
-      async (
-        ctx: r.ObjectSharedContext,
-      ): Promise<CleanupEligibility | null> => {
-        const record = await ctx.get<InputArchiveRecord>("record");
-        if (!record) return null;
-        const status = withCleanup(record);
-        return {
-          archiveId: status.archiveId,
-          eligible: status.cleanupEligible,
-          retainedBy: status.retainedBy,
-          archive: status.archive,
-        };
-      },
-    ),
   },
 });
 
@@ -644,6 +615,15 @@ const emptyTransformCounts = (): TransformCounts => ({
   failed: 0,
   completed: 0,
 });
+
+const emptySourceState = (sourceId: string): SourcePrerequisiteState => ({
+  sourceId,
+  recordCount: 0,
+  sourceComplete: false,
+});
+
+const sortedTransforms = (transforms: readonly PlannedTransformTarget[]) =>
+  [...transforms].sort((a, b) => a.transformId.localeCompare(b.transformId));
 
 function validateMeta(key: string, meta: DatasetMeta) {
   assertCounty(meta.county);
@@ -691,24 +671,16 @@ async function ensureDatasetMeta(
     ctx.set("meta", incoming);
     ctx.set("counts", counts);
     if (incoming.assemble) {
-      const now = await ctx.date.now();
       const assembly: AssemblyState = {
         assembler: incoming.assemble,
         status: "waiting",
         attempts: 0,
         assembledCount: 0,
-        updatedAt: now,
+        updatedAt: await ctx.date.now(),
       };
       ctx.set("assembly", assembly);
-      for (const sourceId of incoming.sources) {
-        const src: SourcePrerequisiteState = {
-          sourceId,
-          recordCount: 0,
-          completedRunCount: 0,
-          sourceComplete: false,
-        };
-        ctx.set("src:" + sourceId, src);
-      }
+      for (const sourceId of incoming.sources)
+        ctx.set("src:" + sourceId, emptySourceState(sourceId));
     }
     return { meta: incoming, counts };
   }
@@ -718,21 +690,11 @@ async function ensureDatasetMeta(
     existing.datasetId !== incoming.datasetId ||
     existing.configCommit !== incoming.configCommit ||
     existing.assemble !== incoming.assemble ||
-    JSON.stringify(existing.sources) !== JSON.stringify(incoming.sources)
+    JSON.stringify(existing.sources) !== JSON.stringify(incoming.sources) ||
+    JSON.stringify(sortedTransforms(existing.transforms)) !==
+      JSON.stringify(sortedTransforms(incoming.transforms))
   )
     fail("Conflicting dataset metadata for " + ctx.key);
-  let changed = false;
-  for (const t of incoming.transforms) {
-    if (!existing.transforms.some((x) => x.transformId === t.transformId)) {
-      existing.transforms.push(t);
-      counts.transforms[t.transformId] ??= emptyTransformCounts();
-      changed = true;
-    }
-  }
-  if (changed) {
-    ctx.set("meta", existing);
-    ctx.set("counts", counts);
-  }
   return { meta: existing, counts };
 }
 
@@ -744,15 +706,7 @@ async function readSourceStates(
     ctx.get<SourcePrerequisiteState>("src:" + sourceId),
   );
   const out: Record<string, SourcePrerequisiteState> = {};
-  for (let i = 0; i < sources.length; i++) {
-    const sourceId = sources[i];
-    out[sourceId] = (await reads[i]) ?? {
-      sourceId,
-      recordCount: 0,
-      completedRunCount: 0,
-      sourceComplete: false,
-    };
-  }
+  for (let i = 0; i < sources.length; i++) out[sources[i]] = (await reads[i])!;
   return out;
 }
 
@@ -806,6 +760,10 @@ async function readIndexed(
   };
 }
 
+// ponytail: per-dataset transform transitions serialize on the dataset key and
+// perform one nested leaf call to InputArchive (acyclic: SourceWorker ->
+// {InputArchive, DatasetTracker} -> InputArchive). If high-throughput parallel
+// transform writes per dataset ever bottleneck, slice 3.5 can batch or shard.
 async function transitionTransform(
   ctx: r.ObjectContext,
   input: {
@@ -847,6 +805,7 @@ async function transitionTransform(
 
 export const datasetTracker = r.object({
   name: "DatasetTracker",
+  options: { state: { preload: ["meta", "counts", "assembly"] } },
   handlers: {
     recordPassThrough: r.handlers.object.exclusive(
       { ingressPrivate: true },
@@ -899,29 +858,21 @@ export const datasetTracker = r.object({
         input: {
           meta: DatasetMeta;
           sourceId: string;
-          runId: string;
           sourceComplete: boolean;
         },
       ): Promise<{ assemblyReady: boolean; missingSources: string[] }> => {
         if (!input.meta.assemble)
           fail("markSourceComplete requires an explicitly assembled dataset");
-        assertNonEmptyString(input.runId, "runId");
         const { meta } = await ensureDatasetMeta(ctx, input.meta);
         assertSourceInMeta(meta, input.sourceId);
         const now = await ctx.date.now();
         const srcKey = "src:" + input.sourceId;
         const src = (await ctx.get<SourcePrerequisiteState>(srcKey))!;
-        const runDedupeKey = `srcRun:${input.sourceId}:${sha256Hex([input.runId])}`;
-        if (!(await ctx.get<boolean>(runDedupeKey))) {
-          ctx.set(runDedupeKey, true);
-          src.completedRunCount++;
-          src.latestRunId = input.runId;
-        }
         if (input.sourceComplete) {
           src.sourceComplete = true;
           src.completedAt ??= now;
+          ctx.set(srcKey, src);
         }
-        ctx.set(srcKey, src);
         const sources = await readSourceStates(ctx, meta.sources);
         sources[input.sourceId] = src;
         const missingSources = meta.sources.filter(
@@ -940,13 +891,19 @@ export const datasetTracker = r.object({
     startAssembly: r.handlers.object.exclusive(
       { ingressPrivate: true },
       async (ctx: r.ObjectContext): Promise<AssemblyState> => {
-        const { assembly } = await requireAssembled(ctx);
+        const { meta, assembly } = await requireAssembled(ctx);
         if (assembly.status === "waiting")
           fail("Assembly prerequisites are not complete yet");
         if (assembly.status === "completed")
           fail("Completed assembly cannot be restarted");
         const now = await ctx.date.now();
-        if (assembly.status !== "running") assembly.attempts++;
+        if (assembly.status !== "running") {
+          assembly.attempts++;
+          const sources = await readSourceStates(ctx, meta.sources);
+          assembly.snapshotCounts = Object.fromEntries(
+            meta.sources.map((id) => [id, sources[id].recordCount]),
+          );
+        }
         assembly.status = "running";
         delete assembly.lastError;
         assembly.updatedAt = now;
@@ -981,7 +938,7 @@ export const datasetTracker = r.object({
         recordKey: string;
       }> => {
         const { meta, counts, assembly } = await requireAssembled(ctx);
-        if (assembly.status === "waiting" || assembly.status === "failed")
+        if (assembly.status !== "running" && assembly.status !== "completed")
           fail(
             `Cannot register assembled record while assembly is ${assembly.status}`,
           );
@@ -995,6 +952,11 @@ export const datasetTracker = r.object({
           runId: input.runId,
           recordKey: input.recordKey,
         });
+        const existing = await ctx.get<Record<string, TransformStatus>>(
+          "recState:" + archiveId,
+        );
+        if (assembly.status === "completed" && !existing)
+          fail("Cannot register new assembled record after assembly completed");
         await ctx.objectClient(inputArchive, archiveId).register({
           kind: "assembled",
           configCommit: meta.configCommit,
@@ -1010,9 +972,6 @@ export const datasetTracker = r.object({
             publicationGroup: t.publicationGroup,
           })),
         });
-        const existing = await ctx.get<Record<string, TransformStatus>>(
-          "recState:" + archiveId,
-        );
         if (existing)
           return { archiveId, created: false, recordKey: input.recordKey };
         indexReadyRecord(ctx, meta, counts, archiveId);
@@ -1026,17 +985,21 @@ export const datasetTracker = r.object({
       { ingressPrivate: true },
       async (ctx: r.ObjectContext): Promise<AssemblyState> => {
         const { assembly } = await requireAssembled(ctx);
-        if (assembly.status === "waiting" || assembly.status === "failed")
+        if (assembly.status === "completed") return assembly;
+        if (assembly.status !== "running")
           fail(`Cannot complete assembly while status is ${assembly.status}`);
         const now = await ctx.date.now();
         assembly.status = "completed";
-        assembly.completedAt ??= now;
+        assembly.completedAt = now;
         delete assembly.lastError;
         assembly.updatedAt = now;
         ctx.set("assembly", assembly);
         return assembly;
       },
     ),
+    // ponytail: bounded by snapshotCounts taken at startAssembly; late source
+    // inputs arriving after assembly starts stay retained with no incremental
+    // re-assembly path in slice 3.3.
     acknowledgeSourceInputs: r.handlers.object.exclusive(
       { ingressPrivate: true },
       async (
@@ -1051,13 +1014,11 @@ export const datasetTracker = r.object({
         if (assembly.status !== "completed")
           fail("Cannot acknowledge source inputs before assembly is completed");
         assertSourceInMeta(meta, input.sourceId);
-        const src = (await ctx.get<SourcePrerequisiteState>(
-          "src:" + input.sourceId,
-        ))!;
+        const bound = assembly.snapshotCounts?.[input.sourceId] ?? 0;
         const page = await readIndexed(
           ctx,
           `srcRef:${input.sourceId}:`,
-          src.recordCount,
+          bound,
           input.offset,
           input.limit,
         );
@@ -1096,6 +1057,7 @@ export const datasetTracker = r.object({
       ) => transitionTransform(ctx, { ...input, status: "completed" }),
     ),
     retryTransform: r.handlers.object.exclusive(
+      { ingressPrivate: true },
       async (
         ctx: r.ObjectContext,
         input: { archiveId: string; transformId: string },
@@ -1149,22 +1111,22 @@ export const datasetTracker = r.object({
         if (!meta?.assemble)
           fail("listSourceInputs requires an explicitly assembled dataset");
         assertSourceInMeta(meta, input.sourceId);
-        const src = (await ctx.get<SourcePrerequisiteState>(
-          "src:" + input.sourceId,
-        )) ?? {
-          sourceId: input.sourceId,
-          recordCount: 0,
-          completedRunCount: 0,
-          sourceComplete: false,
-        };
+        const [src, assembly] = await Promise.all([
+          ctx.get<SourcePrerequisiteState>("src:" + input.sourceId),
+          ctx.get<AssemblyState>("assembly"),
+        ]);
+        const bound =
+          assembly?.status === "running" || assembly?.status === "completed"
+            ? (assembly.snapshotCounts?.[input.sourceId] ?? src!.recordCount)
+            : src!.recordCount;
         const page = await readIndexed(
           ctx,
           `srcRef:${input.sourceId}:`,
-          src.recordCount,
+          bound,
           input.offset,
           input.limit,
         );
-        return { ...page, sourceComplete: src.sourceComplete };
+        return { ...page, sourceComplete: src!.sourceComplete };
       },
     ),
     listRecords: r.handlers.object.shared(
@@ -1183,6 +1145,9 @@ export const datasetTracker = r.object({
         );
       },
     ),
+    // ponytail: filters by status after bounded offset/limit paging; if large
+    // counties need O(1) seek for ready/failed transform items, slice 3.5 can
+    // maintain per-transform work queues.
     listTransformWork: r.handlers.object.shared(
       async (
         ctx: r.ObjectSharedContext,
