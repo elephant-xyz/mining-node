@@ -55,9 +55,13 @@ export type SourceWorkerStatus = {
   sourceId?: string;
   mode?: SourceMode;
   configCommit?: string;
+  pass?: string;
   cursor?: string;
   recent?: Window & { through: string };
   lastRecent?: string;
+  retries?: { date: string; run: string; due: number; attempt: number }[];
+  listDone?: boolean;
+  bulkDone?: boolean;
   blockedUntil?: number;
   error?: string;
   running?: boolean;

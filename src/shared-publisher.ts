@@ -959,6 +959,7 @@ export function sharedPublisher(deps: {
       s.pinCursor = switched.pinCursor;
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
+      s.counts.uploadedSlots = 0;
       delete s.retryAttempt;
       delete s.nextRetryAt;
     }

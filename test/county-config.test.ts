@@ -692,7 +692,8 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
   const status = state.get("status") as { counties: Record<string, string> };
   assert.match(status.counties.pinal, /^plan error:/);
 
-  // Heartbeat skips pinal cleanly and never falls back to Mortgage, while still reporting duval.
+  // Legacy heartbeatFor skips pinal cleanly; heartbeats() reports each selected group
+  // (never Mortgage and never calling legacy workers for pinal) while still reporting duval.
   assert.equal(
     heartbeatFor(
       "203.0.113.7",
@@ -704,23 +705,41 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
     ),
     null,
   );
-  const posted: { county: string; data_group: string }[] = [];
+  const posted: { county: string; data_group: string; status: string }[] = [];
+  const hbIngressPaths: string[] = [];
   const beat = heartbeats("http://ingress", async () => cfg, "key", (async (
     url: string | URL,
     init?: RequestInit,
   ) => {
-    if (String(url) === "https://hb.example.org/send") {
+    const rawUrl = String(url);
+    if (rawUrl === "https://hb.example.org/send") {
       const body = JSON.parse(String(init?.body)) as {
-        input: { county: string; data_group: string };
+        input: { county: string; data_group: string; status: string };
       };
       posted.push(body.input);
+      return new Response("{}");
     }
+    const path = new URL(rawUrl).pathname;
+    hbIngressPaths.push(path);
+    if (path === "/HarvestFleet/studio/status") return Response.json(status);
+    if (path === "/HarvestFleet/studio/pinnedPlan") return Response.json(null);
     return new Response("{}");
   }) as typeof fetch);
   await beat();
   assert.deepEqual(
-    posted.map((p) => [p.county, p.data_group]),
-    [["12031", "permit"]],
+    posted.map((p) => [p.county, p.data_group, p.status]),
+    [
+      ["04021", "county", "BLOCKED"],
+      ["04021", "tax", "BLOCKED"],
+      ["12031", "permit", "RUNNING"],
+    ],
+  );
+  assert.ok(
+    !hbIngressPaths.some((p) =>
+      /^\/(HarvestCounty|DocumentLedger|MortgagePublisher|MiningWorker)\/pinal/.test(
+        p,
+      ),
+    ),
   );
 
   // Legacy manual commands refuse a multi-group county before touching network or CLI.

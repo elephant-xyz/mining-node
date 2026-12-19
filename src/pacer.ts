@@ -118,18 +118,23 @@ function resolvePacingTarget(
 // Never share their challenge clearances, ownership, or daily accounting.
 export const providerPacer = r.object({
   name: "ProviderPacer",
-  options: { ingressPrivate: true },
   handlers: {
-    reserve: async (ctx: r.ObjectContext, gap: number) => {
-      const now = await ctx.date.now();
-      const next = (await ctx.get<number>("next")) ?? 0;
-      if (next > now) return next - now;
-      ctx.set("next", now + gap);
-      return 0;
-    },
-    extend: async (ctx: r.ObjectContext, until: number) => {
-      ctx.set("next", Math.max(until, (await ctx.get<number>("next")) ?? 0));
-    },
+    reserve: r.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (ctx: r.ObjectContext, gap: number) => {
+        const now = await ctx.date.now();
+        const next = (await ctx.get<number>("next")) ?? 0;
+        if (next > now) return next - now;
+        ctx.set("next", now + gap);
+        return 0;
+      },
+    ),
+    extend: r.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (ctx: r.ObjectContext, until: number) => {
+        ctx.set("next", Math.max(until, (await ctx.get<number>("next")) ?? 0));
+      },
+    ),
     status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
       ctx.get<number>("next"),
     ),

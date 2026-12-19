@@ -1,9 +1,32 @@
 import { day } from "./schedule.ts";
 import { uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
-import { countyFips } from "./fips.ts";
+import { canonicalCounty, countyFips, resolveStateCounty } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
-import { isSharedInputCounty, type Config } from "./config.ts";
+import {
+  isSharedInputCounty,
+  resolveSourceConfig,
+  type Config,
+  type SharedInputCountyConfig,
+} from "./config.ts";
+import {
+  FULL_COMMIT_SHA,
+  planFingerprint,
+  sourceWorkerKey,
+  type CountyPlan,
+  type PinnedCountyPlan,
+} from "./county-plan.ts";
+import { datasetTrackerKey, type DatasetTrackerStatus } from "./input-state.ts";
+import {
+  transformWorkerKey,
+  type AssemblyJobState,
+  type TransformWorkerStatus,
+} from "./dataset-dispatch.ts";
+import type { SourceWorkerStatus } from "./source-worker.ts";
+import {
+  sharedPublisherKey,
+  type SharedPublisherStatus,
+} from "./shared-publisher.ts";
 import type { PublisherStatus } from "./mortgage-publisher.ts";
 import type { Stage, WorkerStatus } from "./mining-worker.ts";
 
@@ -185,6 +208,59 @@ export function publicIp(
   };
 }
 
+type SiteStatus = {
+  next?: number;
+  challengedAt?: number;
+} | null;
+
+type FleetStatus = {
+  counties?: Record<string, string>;
+  error?: string;
+} | null;
+
+export type BeatResult = {
+  county: string;
+  dataGroup?: string;
+  status: Status;
+  http: number;
+};
+
+function isFleetError(fleet: FleetStatus, name: string): boolean {
+  if (fleet?.error) return true;
+  const s = fleet?.counties?.[name];
+  return (
+    s !== undefined &&
+    (s.startsWith("plan error:") ||
+      s.startsWith("config error:") ||
+      s === "owner mismatch" ||
+      s === "assignment error")
+  );
+}
+
+async function fetchMap<K, V>(
+  keys: readonly K[],
+  readValue: (key: K) => Promise<V>,
+): Promise<Map<K, V>> {
+  return new Map(
+    await Promise.all(
+      keys.map(async (key): Promise<[K, V]> => [key, await readValue(key)]),
+    ),
+  );
+}
+
+function cachedRead<T>(
+  cache: Map<string, Promise<T | null>>,
+  key: string,
+  loader: () => Promise<T | null>,
+): Promise<T | null> {
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = loader();
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
 export function heartbeats(
   ingress: string,
   load: () => Promise<Config>,
@@ -194,12 +270,19 @@ export function heartbeats(
   merges = mergeLog("data/merge"),
   uploads = uploadedRecords,
 ) {
-  // A county disabled since the last beat gets one STOPPED, then silence.
+  // A county (or shared publication group) disabled since the last beat gets
+  // one STOPPED, then silence.
   const stopped = new Set<string>();
-  async function read<T>(path: string): Promise<T | null> {
+  async function read<T>(path: string, body?: unknown): Promise<T | null> {
     try {
       const res = await send(ingress + path, {
         method: "POST",
+        ...(body !== undefined
+          ? {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            }
+          : {}),
         signal: AbortSignal.timeout(10000),
       });
       return res.ok ? ((await res.json()) as T) : null;
@@ -332,18 +415,620 @@ export function heartbeats(
       beat.status = "RUNNING";
     return beat;
   }
+  async function sharedBeats(
+    ip: string,
+    nodeId: string,
+    name: string,
+    c: SharedInputCountyConfig,
+    fleet: FleetStatus,
+    siteCache: Map<string, Promise<SiteStatus>>,
+    providerCache: Map<string, Promise<number | null>>,
+  ): Promise<{ group: string; stopKey: string; body: Heartbeat }[]> {
+    let canonical: ReturnType<typeof canonicalCounty>;
+    try {
+      canonical = canonicalCounty(name, c);
+    } catch {
+      return [];
+    }
+    const stopKeyFor = (group: string) => `${name}\0${group.toLowerCase()}`;
+    const fallbackSource = "https://" + c.hosts[0] + "/";
+    if (!c.enabled) {
+      return c.dataGroups
+        .filter((group) => !stopped.has(stopKeyFor(group)))
+        .map((group) => ({
+          group,
+          stopKey: stopKeyFor(group),
+          body: {
+            ip_address: ip,
+            data_group: group.toLowerCase(),
+            source: fallbackSource,
+            county: canonical.fips,
+            status: "STOPPED",
+          },
+        }));
+    }
+
+    const fleetErr = isFleetError(fleet, name);
+    const expectedFingerprint = planFingerprint(name, c);
+    const pinned = await read<PinnedCountyPlan>(
+      "/HarvestFleet/" + nodeId + "/pinnedPlan",
+      name,
+    );
+    const plan: CountyPlan | null =
+      pinned?.plan &&
+      pinned.fingerprint === expectedFingerprint &&
+      pinned.plan.fips === canonical.fips &&
+      pinned.plan.state === c.state &&
+      resolveStateCounty(pinned.plan.state, pinned.plan.county)?.county ===
+        canonical.county &&
+      FULL_COMMIT_SHA.test(pinned.plan.configCommit)
+        ? pinned.plan
+        : null;
+
+    if (!plan) {
+      return c.dataGroups.map((group) => ({
+        group,
+        stopKey: stopKeyFor(group),
+        body: {
+          ip_address: ip,
+          data_group: group.toLowerCase(),
+          source: fallbackSource,
+          county: canonical.fips,
+          status: fleetErr ? "BLOCKED" : "RUNNING",
+        },
+      }));
+    }
+
+    const now = Date.now();
+    const sourceIds = Object.keys(plan.sources);
+    const datasetIds = Object.keys(plan.datasets);
+    const assembledDatasetIds = datasetIds.filter((id) =>
+      Boolean(plan.datasets[id].assemble),
+    );
+    const transformIds = Object.keys(plan.transforms);
+    const [
+      sourceMap,
+      siteMap,
+      providerMap,
+      trackerMap,
+      assemblerMap,
+      transformMap,
+      publisherMap,
+    ] = await Promise.all([
+      fetchMap(sourceIds, (sourceId) =>
+        read<SourceWorkerStatus>(
+          "/SourceWorker/" + sourceWorkerKey(name, sourceId) + "/status",
+        ),
+      ),
+      fetchMap(sourceIds, (sourceId) => {
+        const site = resolveSourceConfig(c, sourceId).site;
+        return cachedRead(siteCache, site, () =>
+          read<SiteStatus>("/SitePacer/" + site + "/status"),
+        );
+      }),
+      fetchMap(sourceIds, (sourceId) => {
+        const groupName = resolveSourceConfig(c, sourceId).pacing.group?.name;
+        return groupName
+          ? cachedRead(providerCache, groupName, () =>
+              read<number>("/ProviderPacer/" + groupName + "/status"),
+            )
+          : Promise.resolve(null);
+      }),
+      fetchMap(datasetIds, (datasetId) =>
+        read<DatasetTrackerStatus>(
+          "/DatasetTracker/" +
+            datasetTrackerKey(plan.fips, datasetId, plan.configCommit) +
+            "/status",
+        ),
+      ),
+      fetchMap(assembledDatasetIds, (datasetId) =>
+        read<AssemblyJobState>(
+          "/DatasetAssembler/" +
+            datasetTrackerKey(plan.fips, datasetId, plan.configCommit) +
+            "/status",
+        ),
+      ),
+      fetchMap(transformIds, (transformId) =>
+        read<TransformWorkerStatus>(
+          "/TransformWorker/" +
+            transformWorkerKey(
+              plan.fips,
+              plan.transforms[transformId].dataset,
+              transformId,
+              plan.configCommit,
+            ) +
+            "/status",
+        ),
+      ),
+      c.publish?.enabled
+        ? fetchMap(c.dataGroups, (group) =>
+            read<SharedPublisherStatus>(
+              "/SharedPublisher/" +
+                sharedPublisherKey(plan.fips, group) +
+                "/status",
+            ),
+          )
+        : Promise.resolve(new Map<string, SharedPublisherStatus | null>()),
+    ]);
+
+    const validTracker = (datasetId: string): DatasetTrackerStatus | null => {
+      const raw = trackerMap.get(datasetId) ?? null;
+      return raw &&
+        raw.meta.configCommit === plan.configCommit &&
+        raw.meta.county.fips === plan.fips &&
+        raw.meta.datasetId === datasetId
+        ? raw
+        : null;
+    };
+
+    const out: { group: string; stopKey: string; body: Heartbeat }[] = [];
+    for (const group of c.dataGroups) {
+      const groupTransforms = plan.publications[group];
+      if (!groupTransforms?.length) {
+        out.push({
+          group,
+          stopKey: stopKeyFor(group),
+          body: {
+            ip_address: ip,
+            data_group: group.toLowerCase(),
+            source: fallbackSource,
+            county: plan.fips,
+            status: fleetErr ? "BLOCKED" : "RUNNING",
+          },
+        });
+        continue;
+      }
+
+      const groupDatasets = [
+        ...new Set(groupTransforms.map((tid) => plan.transforms[tid].dataset)),
+      ];
+      const groupSources = [
+        ...new Set(groupDatasets.flatMap((did) => plan.datasets[did].sources)),
+      ];
+
+      let prepareExpected = 0;
+      let prepareDone = 0;
+      let prepareBlocked = false;
+      let allSourcesDone = true;
+      let allDateSources = true;
+      let hasRecurring = false;
+      const dateTargets: string[] = [];
+      const dateDones: (string | undefined)[] = [];
+      const sourceDoneById = new Map<string, boolean>();
+
+      for (const sourceId of groupSources) {
+        const resolved = resolveSourceConfig(c, sourceId);
+        const planned = plan.sources[sourceId];
+        const rawSw = sourceMap.get(sourceId) ?? null;
+        const sw =
+          rawSw &&
+          rawSw.configCommit === plan.configCommit &&
+          (!rawSw.mode || rawSw.mode === planned.mode)
+            ? rawSw
+            : null;
+        const site = siteMap.get(sourceId) ?? null;
+        const providerNext = providerMap.get(sourceId) ?? 0;
+        const challenged =
+          site?.challengedAt !== undefined &&
+          site.challengedAt >= resolved.pacing.clearChallenge;
+        const cooldown =
+          Math.max(site?.next ?? 0, providerNext ?? 0) - now > 15000;
+        const swBlocked =
+          challenged ||
+          cooldown ||
+          !!sw?.error ||
+          (sw?.blockedUntil ?? 0) > now;
+        if (swBlocked) prepareBlocked = true;
+
+        const isDateSource = planned.mode === "list" && !resolved.list;
+        if (!isDateSource) allDateSources = false;
+        if (resolved.recent) hasRecurring = true;
+
+        let sourceDone = false;
+        if (isDateSource) {
+          const prepared = sw?.prepared ?? 0;
+          prepareExpected += prepared;
+          prepareDone += prepared;
+
+          const passMatch =
+            !resolved.backfill ||
+            sw?.pass === undefined ||
+            sw.pass === resolved.backfill.pass;
+          const backfillDone =
+            !resolved.backfill ||
+            (!!sw &&
+              passMatch &&
+              !!sw.cursor &&
+              sw.cursor < resolved.backfill.through);
+          const recentDone =
+            !resolved.recent ||
+            (resolved.backfill ? !sw?.recent : !sw?.recent && !!sw?.lastRecent);
+          sourceDone =
+            !!sw &&
+            !swBlocked &&
+            !sw.running &&
+            !sw.retries?.length &&
+            backfillDone &&
+            recentDone;
+
+          if (resolved.backfill) {
+            dateTargets.push(resolved.backfill.through);
+            const reached = backfillDone
+              ? resolved.backfill.through
+              : passMatch
+                ? sw?.cursor
+                : undefined;
+            dateDones.push(
+              reached && reached <= resolved.backfill.startFrom
+                ? reached
+                : undefined,
+            );
+          } else if (resolved.recent) {
+            const recent = sw?.recent;
+            const last = sw?.lastRecent;
+            const today = new Date(now).toLocaleDateString("sv-SE", {
+              timeZone: resolved.recent.timeZone,
+            });
+            const done = recent ? day(recent.to, 1) : last && day(last, -1);
+            dateTargets.push(
+              recent?.from ?? done ?? day(today, -resolved.recent.lookbackDays),
+            );
+            dateDones.push(
+              done && (!recent || done < recent.through) ? done : undefined,
+            );
+          }
+        } else {
+          const isStaticBulk = planned.mode === "bulk" && !resolved.list;
+          const expected = sw?.expected ?? (isStaticBulk ? 1 : 0);
+          const finishedFlag = isStaticBulk
+            ? sw?.bulkDone === true
+            : sw?.listDone === true;
+          const done = finishedFlag
+            ? expected
+            : Math.min(sw?.prepared ?? 0, expected);
+          prepareExpected += expected;
+          prepareDone += done;
+          sourceDone =
+            !!sw &&
+            !swBlocked &&
+            !sw.running &&
+            !sw.retries?.length &&
+            finishedFlag &&
+            expected > 0 &&
+            done >= expected;
+        }
+        sourceDoneById.set(sourceId, sourceDone);
+        if (!sourceDone) allSourcesDone = false;
+      }
+
+      let assemblyBlocked = false;
+      let allAssembliesDone = true;
+      const datasetReadyById = new Map<string, boolean>();
+      for (const datasetId of groupDatasets) {
+        const dataset = plan.datasets[datasetId];
+        const depsDone = dataset.sources.every(
+          (sid) => sourceDoneById.get(sid) === true,
+        );
+        if (!dataset.assemble) {
+          datasetReadyById.set(datasetId, depsDone);
+          continue;
+        }
+        const tracker = validTracker(datasetId);
+        const asmJob = assemblerMap.get(datasetId) ?? null;
+        const blocked =
+          tracker?.assembly?.status === "failed" ||
+          asmJob?.phase === "failed" ||
+          !!asmJob?.lastError ||
+          (asmJob?.blockedUntil ?? 0) > now;
+        if (blocked) assemblyBlocked = true;
+        const asmDone =
+          depsDone &&
+          !blocked &&
+          tracker !== null &&
+          tracker.assemblyReady &&
+          tracker.assembly?.status === "completed" &&
+          asmJob?.phase === "done";
+        if (!asmDone) allAssembliesDone = false;
+        datasetReadyById.set(datasetId, asmDone);
+      }
+
+      const upstreamDone = allSourcesDone && allAssembliesDone;
+      const prepareStatus: Status =
+        prepareBlocked || assemblyBlocked || fleetErr
+          ? "BLOCKED"
+          : upstreamDone
+            ? "COMPLETED"
+            : "RUNNING";
+      let prepareStage: DateStage | CountStage;
+      if (allDateSources && dateTargets.length) {
+        const target = dateTargets.reduce((a, b) => (a < b ? a : b));
+        const stage: DateStage = {
+          status: prepareStatus,
+          progress_type: "DATE",
+          target_date: midnight(target),
+        };
+        if (prepareStatus === "COMPLETED") {
+          stage.done_date = midnight(target);
+        } else if (dateDones.every((d): d is string => d !== undefined)) {
+          const lagging = dateDones.reduce((a, b) => (a > b ? a : b));
+          stage.done_date = midnight(lagging);
+        }
+        prepareStage = stage;
+      } else {
+        prepareStage = countStage(prepareExpected, prepareDone, prepareStatus);
+      }
+
+      let transformExpected = 0;
+      let transformDoneCount = 0;
+      let transformBlocked = false;
+      let allTransformsDone = true;
+      let allFiniteExpected = true;
+
+      for (const transformId of groupTransforms) {
+        const datasetId = plan.transforms[transformId].dataset;
+        const dataset = plan.datasets[datasetId];
+        const tracker = validTracker(datasetId);
+        const asmJob = dataset.assemble
+          ? (assemblerMap.get(datasetId) ?? null)
+          : null;
+        const tc = tracker?.counts.transforms[transformId];
+        const tw = transformMap.get(transformId) ?? null;
+        const tcTotal = tc
+          ? tc.ready + tc.running + tc.failed + tc.completed
+          : 0;
+
+        let expected: number;
+        if (dataset.assemble) {
+          expected = Math.max(
+            asmJob?.declaredCount ?? 0,
+            tracker?.counts.readyRecords ?? 0,
+            tcTotal,
+          );
+        } else {
+          const sourceId = dataset.sources[0];
+          const resolved = resolveSourceConfig(c, sourceId);
+          const rawSw = sourceMap.get(sourceId) ?? null;
+          const sw =
+            rawSw && rawSw.configCommit === plan.configCommit ? rawSw : null;
+          const isFiniteDirect = Boolean(resolved.list);
+          if (!isFiniteDirect) allFiniteExpected = false;
+          const sourceBase = isFiniteDirect
+            ? (sw?.expected ?? 0)
+            : (sw?.prepared ?? 0);
+          expected = Math.max(
+            sourceBase,
+            tracker?.counts.readyRecords ?? 0,
+            tcTotal,
+          );
+        }
+        const done = tc?.completed ?? 0;
+        transformExpected += expected;
+        transformDoneCount += done;
+
+        const blocked =
+          (tc?.failed ?? 0) > 0 ||
+          (tw?.pendingRetries ?? 0) > 0 ||
+          !!tw?.lastError ||
+          (tw?.nextRetryAt ?? 0) > now;
+        if (blocked) transformBlocked = true;
+
+        const datasetReady = datasetReadyById.get(datasetId) === true;
+        const doneHere =
+          datasetReady &&
+          !blocked &&
+          (tc?.ready ?? 0) === 0 &&
+          (tc?.running ?? 0) === 0 &&
+          done >= expected &&
+          (expected > 0 ? tracker !== null && tc !== undefined : true);
+        if (!doneHere) allTransformsDone = false;
+      }
+
+      const transformStatus: Status = transformBlocked
+        ? "BLOCKED"
+        : allTransformsDone
+          ? "COMPLETED"
+          : "RUNNING";
+      const transformStage = countStage(
+        transformExpected,
+        transformDoneCount,
+        transformStatus,
+      );
+
+      const stages: NonNullable<Heartbeat["stages"]> = {
+        prepare: prepareStage,
+        transform: transformStage,
+      };
+
+      let pubBlocked = false;
+      let pubDone = true;
+      if (c.publish?.enabled) {
+        const dry = Boolean(c.publish.dryRun);
+        const pub = publisherMap.get(group) ?? null;
+        const pubMatchesPin =
+          pub !== null && pub.activePin === plan.configCommit;
+        pubBlocked = pub?.stage === "failed" || pub?.stage === "blocked";
+        const pubBusy = pub?.stage === "ingesting" || pub?.stage === "building";
+        const baseExpected = allFiniteExpected
+          ? transformExpected
+          : transformDoneCount;
+        const remainingUpstream = Math.max(
+          0,
+          baseExpected - transformDoneCount,
+        );
+        const unIngested = pubMatchesPin
+          ? Math.max(0, transformDoneCount - pub.pinCursor)
+          : 0;
+        const publishExpected = pubMatchesPin
+          ? Math.max(
+              baseExpected,
+              pub.counts.activeSlots + unIngested + remainingUpstream,
+            )
+          : baseExpected;
+
+        if (dry) {
+          stages.upload = countStage(publishExpected, 0, "STOPPED");
+          stages.publish = countStage(publishExpected, 0, "STOPPED");
+          pubDone = !pubBlocked && !pubBusy;
+        } else {
+          const covers = (meta?: { configCommit?: string; cid: string }) =>
+            pubMatchesPin &&
+            !!meta &&
+            (meta.configCommit === plan.configCommit ||
+              (pub.stage === "unchanged" &&
+                (!pub.lastBuild || meta.cid === pub.lastBuild.cid)));
+          const coveredSlots = !pubMatchesPin
+            ? 0
+            : covers(pub.pending)
+              ? pub.pending!.slotCount
+              : covers(pub.last)
+                ? pub.last!.slotCount
+                : 0;
+          const uploadedSlots = !pubMatchesPin
+            ? 0
+            : Math.max(pub.counts.uploadedSlots, coveredSlots);
+          const readyForCommit =
+            pubMatchesPin &&
+            !pubBusy &&
+            pub.stage !== "idle" &&
+            pub.stage !== "dry-run" &&
+            pub.pinCursor >= transformDoneCount;
+          const emptyComplete =
+            publishExpected === 0 &&
+            upstreamDone &&
+            allTransformsDone &&
+            pub?.stage === "empty";
+
+          const publishStatus: Status = pubBlocked
+            ? "BLOCKED"
+            : !readyForCommit
+              ? "RUNNING"
+              : emptyComplete ||
+                  (publishExpected > 0 &&
+                    coveredSlots >= publishExpected &&
+                    (pub.stage === "published" || pub.stage === "unchanged"))
+                ? "COMPLETED"
+                : "RUNNING";
+
+          const uploadStatus: Status =
+            readyForCommit &&
+            publishExpected > 0 &&
+            uploadedSlots >= publishExpected
+              ? "COMPLETED"
+              : pubBlocked
+                ? "BLOCKED"
+                : readyForCommit && emptyComplete
+                  ? "COMPLETED"
+                  : "RUNNING";
+
+          stages.upload = countStage(
+            publishExpected,
+            uploadedSlots,
+            uploadStatus,
+          );
+          stages.publish = countStage(
+            publishExpected,
+            coveredSlots,
+            publishStatus,
+          );
+          pubDone =
+            uploadStatus === "COMPLETED" && publishStatus === "COMPLETED";
+        }
+      }
+
+      const overallStatus: Status =
+        fleetErr ||
+        prepareStatus === "BLOCKED" ||
+        transformStatus === "BLOCKED" ||
+        pubBlocked
+          ? "BLOCKED"
+          : hasRecurring
+            ? "RUNNING"
+            : prepareStatus === "COMPLETED" &&
+                transformStatus === "COMPLETED" &&
+                pubDone
+              ? "COMPLETED"
+              : "RUNNING";
+
+      const sourceHost = plan.sources[groupSources[0]]?.host ?? c.hosts[0];
+      out.push({
+        group,
+        stopKey: stopKeyFor(group),
+        body: {
+          ip_address: ip,
+          data_group: group.toLowerCase(),
+          source: "https://" + sourceHost + "/",
+          county: plan.fips,
+          status: overallStatus,
+          stages,
+        },
+      });
+    }
+    return out;
+  }
+
   return async function beat() {
     const cfg = await load();
     const hb = cfg.heartbeat;
     if (!hb || !key) return [];
     const ip = hb.ipAddress ?? (await detect());
     if (!ip) return [];
-    const fleet = await read<{ counties?: Record<string, string> }>(
+    const fleet = await read<FleetStatus>(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     );
-    const results: { county: string; status: Status; http: number }[] = [];
+    const siteCache = new Map<string, Promise<SiteStatus>>();
+    const providerCache = new Map<string, Promise<number | null>>();
+    const results: BeatResult[] = [];
+
+    const postBeat = async (
+      name: string,
+      enabled: boolean,
+      stopKey: string,
+      body: Heartbeat,
+      dataGroup?: string,
+    ) => {
+      const label = dataGroup ? `${name} (${dataGroup})` : name;
+      try {
+        const res = await send(hb.url, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": key },
+          body: JSON.stringify({ input: body }),
+          signal: AbortSignal.timeout(30000),
+        });
+        results.push(
+          dataGroup
+            ? { county: name, dataGroup, status: body.status, http: res.status }
+            : { county: name, status: body.status, http: res.status },
+        );
+        if (!res.ok) console.warn("Heartbeat refused for", label, res.status);
+        else if (!enabled) stopped.add(stopKey);
+        else stopped.delete(stopKey);
+      } catch (e) {
+        console.warn("Heartbeat failed for", label, String(e));
+      }
+    };
+
     for (const [name, configured] of Object.entries(cfg.counties)) {
-      if (isSharedInputCounty(configured)) continue;
+      if (isSharedInputCounty(configured)) {
+        if (configured.owner !== cfg.nodeId) continue;
+        const beats = await sharedBeats(
+          ip,
+          cfg.nodeId,
+          name,
+          configured,
+          fleet,
+          siteCache,
+          providerCache,
+        );
+        for (const item of beats)
+          await postBeat(
+            name,
+            configured.enabled,
+            item.stopKey,
+            item.body,
+            item.group,
+          );
+        continue;
+      }
       const c = { ...configured, fips: countyFips(name, configured) };
       if (c.owner !== cfg.nodeId || !c.fips) continue;
       if (!c.enabled && stopped.has(name)) continue;
@@ -352,20 +1037,7 @@ export function heartbeats(
           ? await workerBeat(ip, name, c, fleet?.counties?.[name])
           : await archiveBeat(ip, name, c, fleet?.counties?.[name]);
       if (!body) continue;
-      try {
-        const res = await send(hb.url, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-api-key": key },
-          body: JSON.stringify({ input: body }),
-          signal: AbortSignal.timeout(30000),
-        });
-        results.push({ county: name, status: body.status, http: res.status });
-        if (!res.ok) console.warn("Heartbeat refused for", name, res.status);
-        else if (!c.enabled) stopped.add(name);
-        else stopped.delete(name);
-      } catch (e) {
-        console.warn("Heartbeat failed for", name, String(e));
-      }
+      await postBeat(name, c.enabled, name, body);
     }
     return results;
   };

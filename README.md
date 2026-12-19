@@ -223,7 +223,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -330,7 +330,7 @@ Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/sta
 
 A list starts `RUNNING` while the node reads the CSV. The county reports `BLOCKED` during a hold or worker failure. A finite run reports `COMPLETED` once every enabled stage finishes. A recurring schedule stays active between runs.
 
-Keep both directories on persistent local storage and transfer them with the county. There is no S3 copy of CLI outputs.
+For legacy single-group `prepare:` CLI workflows, keep both directories on persistent local storage and transfer them with the county (there is no S3 copy of legacy single-group CLI outputs; see [Shared-input multi-group mining](#shared-input-multi-group-mining) for `dataGroups` storage and S3 retention):
 
 - `data/prepare/<entry>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
 - `data/publish-runs/<entry>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
@@ -342,4 +342,210 @@ From the node's working directory, use the same configuration for a bounded prep
 ```bash
 npm run prepare-run -- duval --from 2026-12-01 --to 2026-12-01 --limit 5
 npm run publish-run -- duval --dry-run
+```
+
+## Shared-input multi-group mining
+
+Opt into shared-input multi-group mode by setting `dataGroups` on a county entry instead of legacy `dataGroup`, `prepare`, `packagePath`, `sha256`, or `docTypes`. One county entry can acquire shared sources once, assemble offline datasets when declared in a county manifest, run independent transforms, and publish one canonical Atlas PR per `(FIPS, publication group)`. Legacy archive and single-group `prepare:` workflows remain unchanged.
+
+### Prerequisites and credentials
+
+- Shared-input mode requires an `elephant-cli` build and county `manifest.yaml` definitions that support `prepare --plan`, `prepare list`/`fetch --source`, `prepare assemble --dataset`, and `transform --transform` pinned by `ELEPHANT_CLI_CONFIGURATIONS_REF`. Do not assume this CLI capability has shipped in a public release or that live county runs have been verified; when testing unreleased binaries or local manifests, set `ELEPHANT_CLI_BIN` and `ELEPHANT_CLI_CONFIGURATIONS` in the node environment (never in YAML).
+- Provide upload, Atlas, heartbeat, and storage credentials strictly via existing environment variables: `FILEBASE_ACCESS_KEY`/`FILEBASE_SECRET_KEY`/`FILEBASE_BUCKET` (or `IPFS_API`/`IPFS_API_TOKEN`), `ATLAS_GITHUB_TOKEN`, `HEARTBEAT_API_KEY`, and the AWS SDK credential chain when `storage.provider: s3`. Keep secrets out of `config.yaml`.
+- The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; keep `enabled: false` (or `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
+
+### Configuration examples
+
+**1. Shared direct CSV (`AZ/Pinal` -> `County`, `Tax`, `Sales History`):** One `assessor` source fetches each parcel CSV row once and fans out to three transforms and three canonical publications.
+
+```yaml
+counties:
+  pinal:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: AZ
+    hosts: [app1.pinal.gov]
+    dataGroups: [County, Tax, Sales History]
+    sources:
+      assessor:
+        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+        batchSize: 10
+        timeoutMs: 300000
+        pacing: { minGapMs: 1500, concurrency: 1, dailyCap: 10000 }
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+      schedule: { cron: "0 * * * *", timeZone: UTC }
+```
+
+**2. Two independent date-list feeds into one publication (`CA/Sacramento` -> `Property Improvement`):** `permits_services1` and `permits_services5` run independent source workers and transforms that both hand off to one canonical `Property Improvement` publisher.
+
+```yaml
+counties:
+  sacramento:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: CA
+    hosts: [services1.arcgis.com, services5.arcgis.com]
+    dataGroups: [Property Improvement]
+    sources:
+      permits_services1:
+        hosts: [services1.arcgis.com]
+        backfill:
+          pass: initial
+          startFrom: "2026-12-01"
+          through: "2026-01-01"
+        recent:
+          timeZone: America/Los_Angeles
+          runAt: "02:00"
+          lookbackDays: 7
+        pacing:
+          minGapMs: 1500
+          concurrency: 1
+          group: { name: arcgis-sacramento, minGapMs: 1500 }
+      permits_services5:
+        hosts: [services5.arcgis.com]
+        backfill:
+          pass: initial
+          startFrom: "2026-12-01"
+          through: "2026-01-01"
+        recent:
+          timeZone: America/Los_Angeles
+          runAt: "02:00"
+          lookbackDays: 7
+        pacing:
+          minGapMs: 1500
+          concurrency: 1
+          group: { name: arcgis-sacramento, minGapMs: 1500 }
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+```
+
+**3. Bulk feeds with offline assembly (`FL/Hillsborough` -> `County`):** Four bulk sources download into durable storage, then `DatasetAssembler` runs the manifest's `by_parcel` assembler offline using separate `assembly.<dataset>.params` and `assembly.<dataset>.timeoutMs`.
+
+```yaml
+counties:
+  hillsborough:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: FL
+    hosts: [services.arcgis.com, downloads.hcpafl.org]
+    dataGroups: [County]
+    sources:
+      hcpa_parcels:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_owners:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_exemptions:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_sales:
+        hosts: [downloads.hcpafl.org]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+    assembly:
+      parcels:
+        params:
+          tax_year: 2026
+          buckets: 64
+        timeoutMs: 3600000
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+```
+
+### Identity, per-source policies, assembly parameters, and schedules
+
+- **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one enabled shared-mode entry may claim a canonical FIPS, and it cannot overlap an enabled legacy entry on the same `(FIPS, dataGroup)`.
+- **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency`, `clearChallenge`, `group`), `requiresDisclaimer`, and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, and shared `profileDir` across planned sources.
+- **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
+- **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
+
+### Storage, S3 access, cleanup, and ownership transfer
+
+- **Durable artifact storage (`storage.provider`: `filesystem` or `s3`):**
+  - `artifacts/v1/<fips>/<configCommit>/sources/<sourceId>/s-<hash>.zip` — raw source input archives (automatically deleted by `InputCleanup` once every registered reader completes).
+  - `artifacts/v1/<fips>/<configCommit>/datasets/<datasetId>/a-<hash>.zip` — assembled dataset archives (automatically deleted by `InputCleanup` once every downstream transform completes).
+  - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted by `InputCleanup`).
+- **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, built CAR/table/Atlas outputs under `out/`, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
+- **Temporary local staging:** `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`, `data/assembly-work/`, and `data/transform-work/` hold transient working files and are reclaimed automatically after durable handoff or completion.
+- **S3 permissions:** Shared-mode S3 workers need `s3:PutObject`, `s3:GetObject`, `s3:HeadObject`, and `s3:DeleteObject` on `artifacts/v1/<fips>/*` (for input creation, verified materialization, and automatic cleanup of `sources/` and `datasets/` inputs) plus `s3:GetObject`/`s3:PutObject` on `progress/owners/<county>.json`.
+- **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
+- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
+- **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
+
+### Shared-mode heartbeats
+
+`heartbeats()` emits one beat per canonical five-digit FIPS and selected publication group (`data_group` lowercased with spaces preserved, e.g. `sales history` or `property improvement`; never falls back to `mortgage`). Multiple producers for one group aggregate into one beat, shared inputs are counted once per dependent group, and failures stay isolated to dependent groups. Disabling a county sends one `STOPPED` per group after successful HTTP delivery without suppressing sibling groups.
+
+- **Prepare stage:** All-`direct`/`bulk` groups report `COUNT`; all-`list` groups report `DATE` (earliest `target_date`, lagging `done_date` once every source has progressed); mixed `direct`/`bulk` + `list` groups report `COUNT` combining finite totals with discovered date-list counts while keeping status governed by every source and assembly. For bulk assembly, `prepare` tracks source archive acquisition and stays `RUNNING` (or `BLOCKED` on assembly failure/backoff) until assembly completes, while `transform`, `upload`, and `publish` scale to the assembled record count.
+- **Completion and dry-run guards:** Missing or stale `HarvestFleet` plans, `0/0` uninitialized state, delayed or failed assembly, queued/retrying transforms, stale `SourceWorker`/`SharedPublisher` pins, `pinCursor` lag, site/provider holds, and `dryRun -> live` transitions never report false `COMPLETED`. Recurring `recent` schedules keep overall status `RUNNING`. When `publish.dryRun: true`, `upload` and `publish` report `STOPPED`.
+
+### Operator inspection and recovery
+
+All shared-mode state is inspectable read-only over loopback Restate ingress (`http://127.0.0.1:18080`) using the exact Restate object keys (`groupKey` lowercases spaces to `_`, e.g. `sales_history`, `property_improvement`):
+
+| Path                                                                      | Body        | Information                                                                                                                                                   |
+| ------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                        |
+| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                      |
+| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                     |
+| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                            |
+| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                             |
+| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed }` counts |
+| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                        |
+| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Validation retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                                                       |
+| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                              |
+| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `error`, `nextRetryAt`, `legacyAdoption`      |
+| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`)                                              |
+
+Example inspection flow (discover `configCommit` and IDs from `pinnedPlan`, then inspect workers, open vs merged PRs, and archive cleanup):
+
+```bash
+INGRESS=http://127.0.0.1:18080
+
+# 1. Plan, pinned configCommit, and county errors
+curl -sS -X POST "$INGRESS/HarvestFleet/studio/status"
+curl -sS -X POST -H 'content-type: application/json' -d '"pinal"' \
+  "$INGRESS/HarvestFleet/studio/pinnedPlan"
+
+# 2. Source progress, site holds, and shared provider waits
+curl -sS -X POST "$INGRESS/SourceWorker/pinal~assessor/status"
+curl -sS -X POST "$INGRESS/SitePacer/pinal~assessor/status"
+curl -sS -X POST "$INGRESS/ProviderPacer/arcgis-sacramento/status"
+
+# 3. Dataset dependencies, assembly progress, and transform failures/backoff
+curl -sS -X POST "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/status"
+curl -sS -X POST "$INGRESS/DatasetAssembler/12057~parcels~<configCommit>/status"
+curl -sS -X POST "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/status"
+
+# 4. Canonical publisher status (pending = open PR, last = merged PR) and manual trigger
+curl -sS -X POST "$INGRESS/SharedPublisher/04021~county/status"
+curl -sS -X POST "$INGRESS/PublicationHandoff/04021~county/status"
+curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
+  "$INGRESS/SharedPublisher/04021~county/run"
+
+# 5. Discover archiveIds (failed transforms, source inputs, or handoff outputs) and inspect cleanup
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"transformId":"taxes","statuses":["failed"],"offset":0,"limit":25}' \
+  "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/listTransformWork"
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"sourceId":"hcpa_parcels","offset":0,"limit":25}' \
+  "$INGRESS/DatasetTracker/12057~parcels~<configCommit>/listSourceInputs"
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"configCommit":"<configCommit>","offset":0,"limit":25}' \
+  "$INGRESS/PublicationHandoff/04021~county/listOutputs"
+curl -sS -X POST "$INGRESS/InputArchive/<archiveId>/status"
 ```
