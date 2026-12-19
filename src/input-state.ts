@@ -228,6 +228,15 @@ export function datasetTrackerKey(
   return `${fips}~${datasetId}~${configCommit}`;
 }
 
+export function sourceRecordKey(params: {
+  sourceId: string;
+  row: string;
+}): string {
+  assertLogicalId(params.sourceId, "sourceId");
+  assertNonEmptyString(params.row, "row");
+  return "r-" + sha256Hex(["source-record", params.sourceId, params.row]);
+}
+
 export function sourceArchiveKey(params: {
   fips: string;
   configCommit: string;

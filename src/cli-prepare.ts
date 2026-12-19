@@ -17,13 +17,24 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
+export type PrepareSession = {
+  runDir?: string;
+  lines?: string[];
+  fetched?: Set<string>;
+  fetchedSize?: number;
+  preparedDirs?: boolean;
+  initialFailed?: number;
+  failedConsumed?: number;
+};
+
 export type PrepareOptions = {
   county: string;
   script: string[]; // the flags that name the workflow: a verified ZIP, or a built-in source
   params: Record<string, unknown>;
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
-  list?: object[]; // the records to fetch, instead of listing the dates
+  list?: object[] | (() => Promise<object[]>); // the records to fetch, instead of listing the dates
+  session?: PrepareSession;
   runDir: string;
   cli: Cli;
   cdpUrl?: string;
@@ -133,12 +144,15 @@ export async function readList(path: string) {
   };
 }
 
-async function fetchedRows(path: string) {
+async function loadFetched(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;
     return "";
   });
-  return new Set(text.split("\n").filter(Boolean));
+  return {
+    rows: new Set(text.split("\n").filter(Boolean)),
+    size: Buffer.byteLength(text),
+  };
 }
 
 const uniqueRows = (list: object[]) =>
@@ -146,12 +160,25 @@ const uniqueRows = (list: object[]) =>
 
 export async function listRows(list: object[], completedDir: string) {
   const rows = uniqueRows(list);
-  const fetched = await fetchedRows(join(completedDir, "list-fetched.jsonl"));
+  const { rows: fetched } = await loadFetched(
+    join(completedDir, "list-fetched.jsonl"),
+  );
   return { rows, fetched };
 }
 
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!o.list) validateRange(o);
+  if (o.session) {
+    if (o.session.runDir !== o.runDir) {
+      o.session.runDir = o.runDir;
+      delete o.session.lines;
+      delete o.session.fetched;
+      delete o.session.fetchedSize;
+      delete o.session.preparedDirs;
+    }
+    o.session.initialFailed = 0;
+    o.session.failedConsumed = 0;
+  }
   const summaryPath = join(o.runDir, "run.json");
   // The publisher may remove a finished run before the scheduler journals
   // its cursor. Keep a durable receipt outside that run, and link it last.
@@ -167,10 +194,13 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   }
   const log = o.log ?? (() => {});
   const wait = o.wait ?? sleep;
-  await mkdir(join(o.runDir, "records"), { recursive: true });
-  await mkdir(join(o.runDir, "prepared"), { recursive: true });
   const paramsPath = join(o.runDir, "params.json");
-  await writeFile(paramsPath, JSON.stringify(o.params));
+  if (!o.session?.preparedDirs) {
+    await mkdir(join(o.runDir, "records"), { recursive: true });
+    await mkdir(join(o.runDir, "prepared"), { recursive: true });
+    await writeFile(paramsPath, JSON.stringify(o.params));
+    if (o.session) o.session.preparedDirs = true;
+  }
   const common = [
     ...o.script,
     "--params",
@@ -203,40 +233,63 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
-  const fetched = o.list && (await fetchedRows(fetchedPath));
+  let fetched: Set<string> | undefined;
+  if (o.list) {
+    const diskSize = o.session?.fetched
+      ? ((await stat(fetchedPath).catch(() => null))?.size ?? 0)
+      : -1;
+    if (o.session?.fetched && diskSize === o.session.fetchedSize) {
+      fetched = o.session.fetched;
+    } else {
+      const loaded = await loadFetched(fetchedPath);
+      fetched = loaded.rows;
+      if (o.session) {
+        o.session.fetched = fetched;
+        o.session.fetchedSize = loaded.size;
+      }
+    }
+  }
+  let lines: string[];
   if (!saved && o.list && fetched) {
-    const fresh = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
+    const items = typeof o.list === "function" ? await o.list() : o.list;
+    const fresh = [...uniqueRows(items)].filter((row) => !fetched.has(row));
     await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
     run.list.count = fresh.length;
-  } else if (!saved) {
-    const listed = await prepare(
-      "list",
-      "--from",
-      o.from,
-      "--to",
-      o.to,
-      "--output-jsonl",
-      rowsPath,
-    );
-    if (!listed.ok) {
-      run.stopped = rateLimit(listed.report);
-      log(
-        `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
+    lines = fresh;
+  } else {
+    if (!saved) {
+      const listed = await prepare(
+        "list",
+        "--from",
+        o.from,
+        "--to",
+        o.to,
+        "--output-jsonl",
+        rowsPath,
       );
-      return run;
+      if (!listed.ok) {
+        run.stopped = rateLimit(listed.report);
+        log(
+          `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
+        );
+        return run;
+      }
+      const report = listed.report as Partial<ListReport>;
+      run.list = {
+        count: report.count ?? 0,
+        portal_total: report.portal_total ?? null,
+        listed_count: report.listed_count ?? null,
+        truncated: report.truncated ?? false,
+        gaps: report.gaps ?? [],
+      };
     }
-    const report = listed.report as Partial<ListReport>;
-    run.list = {
-      count: report.count ?? 0,
-      portal_total: report.portal_total ?? null,
-      listed_count: report.listed_count ?? null,
-      truncated: report.truncated ?? false,
-      gaps: report.gaps ?? [],
-    };
+    lines =
+      saved && o.session?.lines
+        ? o.session.lines
+        : (await readFile(rowsPath, "utf8"))
+            .split("\n")
+            .filter((line) => line.trim());
   }
-  const lines = (await readFile(rowsPath, "utf8"))
-    .split("\n")
-    .filter((line) => line.trim());
 
   const { list } = run;
   run.complete =
@@ -256,6 +309,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const save = (ready?: number) =>
     writeJson(checkpoint, { list, next, failed: run.failed, ready, skipped });
   if (!saved) await save();
+  if (o.session) o.session.lines = lines;
   const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
   const deliver = async (n: number) => {
     const archivePath = join(o.runDir, "prepared", name(n) + ".zip");
@@ -265,8 +319,13 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     const row = lines[n - 1];
     await o.onDelivered?.({ recordIndex: n, row, archivePath });
     if (fetched && !fetched.has(row)) {
-      await appendFile(fetchedPath, row + "\n");
+      const line = row + "\n";
+      await appendFile(fetchedPath, line);
       fetched.add(row);
+      if (o.session?.fetched === fetched) {
+        o.session.fetchedSize =
+          (o.session.fetchedSize ?? 0) + Buffer.byteLength(line);
+      }
     }
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
@@ -276,6 +335,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     await save();
   }
   // New rows first, then at most one attempt per outstanding failure.
+  if (o.session) {
+    o.session.initialFailed = run.failed.length;
+    o.session.failedConsumed = 0;
+  }
   const total = lines.length - next + run.failed.length;
   let attempts = 0;
   for (let i = 0; i < total; i++) {
@@ -284,7 +347,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     // Another list may have delivered this row while this run was paused.
     if (fetched?.has(lines[n - 1])) {
       if (fresh) next++;
-      else run.failed.shift();
+      else {
+        run.failed.shift();
+        if (o.session) o.session.failedConsumed!++;
+      }
       skipped++;
       continue;
     }
@@ -306,7 +372,10 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       break;
     }
     if (fresh) next++;
-    else run.failed.shift();
+    else {
+      run.failed.shift();
+      if (o.session) o.session.failedConsumed!++;
+    }
     if (result.ok) {
       await stat(staged(n));
       await save(n);

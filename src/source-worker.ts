@@ -2,7 +2,13 @@ import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
-import { listRows, localCdpUrl, prepareRun, readList } from "./cli-prepare.ts";
+import {
+  listRows,
+  localCdpUrl,
+  prepareRun,
+  readList,
+  type PrepareSession,
+} from "./cli-prepare.ts";
 import {
   FULL_COMMIT_SHA,
   pinnedCli,
@@ -18,9 +24,10 @@ import {
   inputArchive,
   sourceArchiveKey,
   sourceConsumersFromPlan,
+  sourceRecordKey,
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
-import { lock, readJson, writeJson } from "./mortgage-publish.ts";
+import { lock, readJson, writeJson, type Cli } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -54,6 +61,18 @@ type StagedRecord = {
   row: string;
   archivePath: string;
 };
+type BatchStep = {
+  fetched: number;
+  more: boolean;
+  retryOnly: boolean;
+  complete: boolean;
+  stopped?: { reason: "rate_limited"; retryAfterSeconds?: number };
+  delivered: StagedRecord[];
+  drainedPending?: boolean;
+  initialFailed: number;
+  failedConsumed: number;
+};
+type BatchOutcome = Pick<BatchStep, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
   pass?: string;
@@ -175,73 +194,95 @@ export function sourceWorker(deps: {
               d: Pick<StagedRecord, "runId" | "recordIndex">,
             ) => `${d.runId}\0${d.recordIndex}`;
 
-            const runBatch = async (
+            let cachedCli: Cli | undefined;
+            let cachedCdp: string | undefined;
+            let cdpResolved = false;
+            let completedReady = false;
+            const session: PrepareSession = {};
+
+            const runStep = async (
               runId: string,
               date: string,
               loadRows?: () => Promise<object[]>,
-            ) => {
+            ): Promise<BatchStep> => {
               const release = await lock(sourceRoot);
               try {
-                const dir = join(sourceRoot, runId);
-                const completed = join(sourceRoot, ".completed");
-                await mkdir(completed, { recursive: true });
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
-                const limit = resolved.batchSize ?? 10;
-                if (pending.length >= limit) {
+                if (pending.length) {
                   return {
                     fetched: 0,
                     more: true,
                     retryOnly: false,
+                    complete: true,
                     stopped: undefined,
                     delivered: pending,
+                    drainedPending: true,
+                    initialFailed: 0,
+                    failedConsumed: 0,
                   };
                 }
-                const list = loadRows ? await loadRows() : undefined;
-                const { cli } = await deps.resolve();
-                const gatedCli = paced(
-                  pinnedCli(cli, plan.configCommit),
-                  deps.gate(target, verify),
-                );
-                const { fetched, more, retryOnly, stopped } = await prepareRun({
-                  county: `${c.county}.${sourceId}`,
-                  script,
-                  params: resolved.params,
-                  from: date,
-                  to: date,
-                  runDir: dir,
-                  cli: gatedCli,
-                  cdpUrl: resolved.profileDir
+                const dir = join(sourceRoot, runId);
+                const completed = join(sourceRoot, ".completed");
+                if (!completedReady) {
+                  await mkdir(completed, { recursive: true });
+                  completedReady = true;
+                }
+                if (!cachedCli) {
+                  const { cli } = await deps.resolve();
+                  cachedCli = paced(
+                    pinnedCli(cli, plan.configCommit),
+                    deps.gate(target, verify),
+                  );
+                }
+                if (!cdpResolved) {
+                  cachedCdp = resolved.profileDir
                     ? await localCdpUrl(resolved.profileDir)
-                    : undefined,
-                  minGapMs: 0,
-                  timeoutMs: resolved.timeoutMs,
-                  limit: limit - pending.length,
-                  list,
-                  receipt: join(completed, basename(dir) + ".json"),
-                  onDelivered: async (d) => {
-                    await deps.sink?.onRecordPrepared?.({
-                      county: c.county,
-                      sourceId,
-                      runId,
-                      plan,
-                      ...d,
-                    });
-                    const entry: StagedRecord = { runId, ...d };
-                    if (
-                      !pending.some((p) => stagedKey(p) === stagedKey(entry))
-                    ) {
-                      pending.push(entry);
-                      await writeJson(pendingFile, pending);
-                    }
-                  },
-                  log: console.warn,
-                });
+                    : undefined;
+                  cdpResolved = true;
+                }
+                const { fetched, more, retryOnly, complete, stopped } =
+                  await prepareRun({
+                    county: `${c.county}.${sourceId}`,
+                    script,
+                    params: resolved.params,
+                    from: date,
+                    to: date,
+                    runDir: dir,
+                    cli: cachedCli,
+                    cdpUrl: cachedCdp,
+                    minGapMs: 0,
+                    timeoutMs: resolved.timeoutMs,
+                    limit: 1,
+                    list: loadRows,
+                    session,
+                    receipt: join(completed, basename(dir) + ".json"),
+                    onDelivered: async (d) => {
+                      await deps.sink?.onRecordPrepared?.({
+                        county: c.county,
+                        sourceId,
+                        runId,
+                        plan,
+                        ...d,
+                      });
+                      const entry: StagedRecord = { runId, ...d };
+                      if (
+                        !pending.some((p) => stagedKey(p) === stagedKey(entry))
+                      ) {
+                        pending.push(entry);
+                        await writeJson(pendingFile, pending);
+                      }
+                    },
+                    log: console.warn,
+                  });
                 return {
                   fetched,
                   more,
                   retryOnly,
+                  complete,
                   stopped,
                   delivered: pending,
+                  initialFailed: session.initialFailed ?? 0,
+                  failedConsumed: session.failedConsumed ?? 0,
                 };
               } finally {
                 await release();
@@ -297,7 +338,7 @@ export function sourceWorker(deps: {
                   sourceId,
                   runId: d.runId,
                   recordIndex: d.recordIndex,
-                  recordKey: String(d.recordIndex),
+                  recordKey: sourceRecordKey({ sourceId, row: d.row }),
                   row: d.row,
                   archive: { kind: "local", location: d.archivePath },
                   consumers: sourceConsumers,
@@ -315,6 +356,39 @@ export function sourceWorker(deps: {
               await step("ack-handoff", () => ackPendingHandoff(delivered));
             };
 
+            const prepareAndHandoff = async (
+              runId: string,
+              date: string,
+              loadRows?: () => Promise<object[]>,
+            ): Promise<BatchOutcome> => {
+              let remaining = resolved.batchSize ?? 10;
+              let retryBudget: number | undefined;
+              let more = false;
+              let retryOnly = false;
+              let stopped: BatchStep["stopped"];
+              while (remaining > 0) {
+                const stepRun = await step("prepare", () =>
+                  runStep(runId, date, loadRows),
+                );
+                await handoffDelivered(stepRun.delivered);
+                s.prepared = (s.prepared ?? 0) + stepRun.fetched;
+                more = stepRun.more;
+                retryOnly = stepRun.retryOnly;
+                stopped = stepRun.stopped;
+                if (stepRun.drainedPending) {
+                  remaining -= stepRun.delivered.length;
+                  continue;
+                }
+                remaining--;
+                retryBudget =
+                  (retryBudget ?? stepRun.initialFailed) -
+                  stepRun.failedConsumed;
+                if (stopped || !more || !stepRun.complete) break;
+                if (retryOnly && retryBudget <= 0) break;
+              }
+              return { more, retryOnly, stopped };
+            };
+
             const handoffRunComplete = async () => {
               for (const { meta, tracker } of trackers)
                 if (meta.assemble)
@@ -326,9 +400,8 @@ export function sourceWorker(deps: {
               retry: Retry | undefined,
               date: string,
               runId: string,
-              run: Awaited<ReturnType<typeof runBatch>>,
+              run: BatchOutcome,
             ) => {
-              s.prepared = (s.prepared ?? 0) + run.fetched;
               const end = await ctx.date.now();
               if (run.stopped) {
                 s.blockedUntil =
@@ -367,10 +440,7 @@ export function sourceWorker(deps: {
                 s.error = "Waiting to retry failed preparation";
                 return void saveStatus(s);
               }
-              const run = await step("prepare", () =>
-                runBatch(runId, runId, loadRows),
-              );
-              await handoffDelivered(run.delivered);
+              const run = await prepareAndHandoff(runId, runId, loadRows);
               const { stopped } = await applyOutcome(
                 retries,
                 retry,
@@ -472,8 +542,7 @@ export function sourceWorker(deps: {
               retry?.run ??
               date +
                 (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
-            const run = await step("prepare", () => runBatch(runId, date));
-            await handoffDelivered(run.delivered);
+            const run = await prepareAndHandoff(runId, date);
             const { end, stopped } = await applyOutcome(
               retries,
               retry,

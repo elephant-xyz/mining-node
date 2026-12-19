@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type ServerHttp2Session } from "node:http2";
 import {
   chmod,
@@ -566,7 +567,7 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     sourceId: "assessor",
     runId: before.runId,
     recordIndex: 1,
-    recordKey: "1",
+    recordKey: before.recordKey,
     row: before.row,
     archive: before.archive,
     consumers: [
@@ -657,6 +658,7 @@ test("standalone permit feeds with identical local record ID and run stay distin
   assert.notEqual(a1.archiveId, a5.archiveId);
   assert.equal(a1.runId, a5.runId);
   assert.equal(a1.recordIndex, a5.recordIndex);
+  assert.notEqual(a1.recordKey, a5.recordKey);
   assert.equal(a1.row, sameRow);
   assert.equal(a5.row, sameRow);
   assert.notEqual(a1.sourceId, a5.sourceId);
@@ -1015,7 +1017,7 @@ test("enforces strict 40-char revision separation, handles dataGroups expansion 
     sourceId: "assessor",
     runId: statusA.runId,
     recordIndex: 1,
-    recordKey: "1",
+    recordKey: statusA.recordKey,
     row: statusA.row,
     archive: statusA.archive,
     consumers: [
@@ -1065,13 +1067,376 @@ test("enforces strict 40-char revision separation, handles dataGroups expansion 
         sourceId: "assessor",
         runId: statusA.runId,
         recordIndex: 1,
-        recordKey: "1",
+        recordKey: statusA.recordKey,
         row: statusA.row,
         archive: { kind: "local", location: "/different/path.zip" },
         consumers: [txSpec("county", "County")],
       }),
     /Conflicting re-registration/,
   );
+});
+
+test("stable source-scoped record keys stay distinct across CSV edits, leading zeros, extra fields, and list dates while surviving retries", async (t) => {
+  const csvRoot = await mkdtemp(join(tmpdir(), "keys-csv-"));
+  t.after(() => rm(csvRoot, { recursive: true, force: true }));
+  const listPath = join(csvRoot, "pinal.csv");
+  await writeFile(listPath, "parcel_id,suffix\n00001-A,01\n");
+
+  let fetches = 0;
+  let crashOnce = true;
+  const plan = pinalPlan(COMMIT_A);
+  const { advance, archive, work } = await setupFixture(
+    t,
+    "durable-keys-",
+    "pinal",
+    pinalConfig(listPath, 10),
+    makeCopyFetchCli(() => fetches++),
+    {
+      beforeInvoke: (service, _key, method) => {
+        if (
+          service === "DatasetTracker" &&
+          method === "recordPassThrough" &&
+          crashOnce
+        ) {
+          crashOnce = false;
+          throw Error("transient tracker failure");
+        }
+      },
+    },
+  );
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+
+  // Crash during registration then recover without refetching; first row key must stay stable.
+  await assert.rejects(
+    () => advance("assessor", plan),
+    /transient tracker failure/,
+  );
+  await advance("assessor", plan);
+  assert.equal(fetches, 1);
+  const firstId = (await work(dsKey, "county")).items[0].archiveId;
+  const firstBefore = await archive(firstId);
+
+  // Edit CSV to add new rows: different parcel, same parcel with different suffix,
+  // and leading-zero vs non-leading-zero numeric strings (all start a new list run at recordIndex 1).
+  await writeFile(
+    listPath,
+    [
+      "parcel_id,suffix",
+      "00001-A,01",
+      "00002-B,01",
+      "00001-A,02",
+      "00042,01",
+      "42,01",
+      "",
+    ].join("\n"),
+  );
+  await advance("assessor", plan);
+  assert.equal(fetches, 5);
+
+  const items = (await work(dsKey, "county")).items;
+  assert.equal(items.length, 5);
+  const records = await Promise.all(items.map((i) => archive(i.archiveId)));
+  assert.equal(records[0].recordKey, firstBefore.recordKey);
+  assert.equal(new Set(records.map((r) => r.recordKey)).size, 5);
+  assert.equal(new Set(records.map((r) => r.archiveId)).size, 5);
+  // Both list runs produced recordIndex 1, yet their dataset recordKeys stay distinct and opaque.
+  assert.equal(records[0].recordIndex, 1);
+  assert.equal(records[1].recordIndex, 1);
+  assert.notEqual(records[0].recordKey, records[1].recordKey);
+  assert.notEqual(records[0].recordKey, "1");
+  assert.deepEqual(
+    records.map((r) => r.row),
+    [
+      '{"parcel_id":"00001-A","suffix":"01"}',
+      '{"parcel_id":"00002-B","suffix":"01"}',
+      '{"parcel_id":"00001-A","suffix":"02"}',
+      '{"parcel_id":"00042","suffix":"01"}',
+      '{"parcel_id":"42","suffix":"01"}',
+    ],
+  );
+
+  // List mode across two different dates: each date starts at recordIndex 1, distinct rows get distinct recordKeys.
+  const dateRows: Record<string, string> = {
+    "2026-12-02": JSON.stringify({
+      request_identifier: "0009007199254740993",
+      issued: "2026-12-02",
+    }),
+    "2026-12-01": JSON.stringify({
+      request_identifier: "0009007199254740992",
+      issued: "2026-12-01",
+    }),
+  };
+  const dateCli: Cli = async (args) => {
+    if (args[0] === "prepare" && args[1] === "list") {
+      const from = args[args.indexOf("--from") + 1];
+      await writeFile(
+        args[args.indexOf("--output-jsonl") + 1],
+        dateRows[from] + "\n",
+      );
+      return {
+        ok: true,
+        report: { count: 1, portal_total: 1, listed_count: 1 },
+      };
+    }
+    return makeCopyFetchCli()(args);
+  };
+  const sacCfg = sacramentoConfig();
+  sacCfg.sources.permits_services1.backfill = {
+    startFrom: "2026-12-02",
+    through: "2026-12-01",
+  };
+  const sacPlan = sacramentoPlan(COMMIT_A);
+  const sac = await setupFixture(
+    t,
+    "durable-dates-",
+    "sacramento",
+    sacCfg,
+    dateCli,
+  );
+  await sac.advance("permits_services1", sacPlan);
+  await sac.advance("permits_services1", sacPlan);
+  const sacDsKey = datasetTrackerKey("06067", "permits_s1", COMMIT_A);
+  const sacItems = (await sac.work(sacDsKey, "permits_s1")).items;
+  assert.equal(sacItems.length, 2);
+  const [d1, d2] = await Promise.all(
+    sacItems.map((i) => sac.archive(i.archiveId)),
+  );
+  assert.equal(d1.recordIndex, 1);
+  assert.equal(d2.recordIndex, 1);
+  assert.notEqual(d1.recordKey, d2.recordKey);
+  assert.equal(d1.row, dateRows["2026-12-02"]);
+  assert.equal(d2.row, dateRows["2026-12-01"]);
+});
+
+test("streams each prepared record immediately while subsequent fetches stall in multi-row batches without re-listing or breaking batch bounds", async (t) => {
+  // 1) CSV direct mode with default batchSize (10) and genuinely held second fetch
+  const csvRoot = await mkdtemp(join(tmpdir(), "stream-csv-"));
+  t.after(() => rm(csvRoot, { recursive: true, force: true }));
+  const listPath = join(csvRoot, "pinal.csv");
+  await writeFile(listPath, "parcel_id\n00001-A\n00002-B\n00003-C\n");
+
+  let fetches = 0;
+  const secondStarted = Promise.withResolvers<void>();
+  const releaseSecond = Promise.withResolvers<void>();
+  const copyFetch = makeCopyFetchCli();
+  const { advance, archive, work } = await setupFixture(
+    t,
+    "durable-stream-",
+    "pinal",
+    pinalConfig(listPath), // default batchSize (10), NOT 1
+    async (args, timeout, env) => {
+      if (++fetches === 2) {
+        secondStarted.resolve();
+        await releaseSecond.promise;
+      }
+      return await copyFetch(args, timeout, env);
+    },
+  );
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+  const inflight = advance("assessor", pinalPlan(COMMIT_A));
+  await secondStarted.promise;
+
+  // Record 1 is already durably ready while fetch 2 is still stalled.
+  const whileStalled = await work(dsKey, "county", ["ready"]);
+  assert.equal(whileStalled.items.length, 1);
+  assert.equal(
+    (await archive(whileStalled.items[0].archiveId)).row,
+    '{"parcel_id":"00001-A"}',
+  );
+
+  releaseSecond.resolve();
+  await inflight;
+  assert.equal(fetches, 3);
+  assert.equal((await work(dsKey, "county", ["ready"])).items.length, 3);
+
+  // 2) Bounded batchSize (2 on 3 rows) stops at batchSize and resumes remaining work on next advance
+  const boundedCsv = join(csvRoot, "bounded.csv");
+  await writeFile(boundedCsv, "parcel_id\n00101\n00102\n00103\n");
+  let boundedFetches = 0;
+  const bounded = await setupFixture(
+    t,
+    "durable-bounded-",
+    "pinal",
+    pinalConfig(boundedCsv, 2),
+    makeCopyFetchCli(() => boundedFetches++),
+  );
+  await bounded.advance("assessor", pinalPlan(COMMIT_A));
+  assert.equal(boundedFetches, 2);
+  assert.equal((await bounded.work(dsKey, "county")).items.length, 2);
+  assert.equal(bounded.h.sent.at(-1)?.method, "sourceDone");
+  assert.equal(
+    (bounded.h.sent.at(-1)?.input as { again?: boolean } | undefined)?.again,
+    true,
+  );
+  await bounded.advance("assessor", pinalPlan(COMMIT_A));
+  assert.equal(boundedFetches, 3);
+  assert.equal((await bounded.work(dsKey, "county")).items.length, 3);
+  assert.equal(
+    (bounded.h.sent.at(-1)?.input as { again?: boolean } | undefined)?.again,
+    false,
+  );
+
+  // 3) Date-window list mode streams across multi-row batch while calling `prepare list` only once
+  let listCalls = 0;
+  let listFetches = 0;
+  const listSecondStarted = Promise.withResolvers<void>();
+  const listReleaseSecond = Promise.withResolvers<void>();
+  const listCli: Cli = async (args, timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "list") {
+      listCalls++;
+      await writeFile(
+        args[args.indexOf("--output-jsonl") + 1],
+        [
+          JSON.stringify({ request_identifier: "0001" }),
+          JSON.stringify({ request_identifier: "0002" }),
+          JSON.stringify({ request_identifier: "0003" }),
+        ].join("\n") + "\n",
+      );
+      return {
+        ok: true,
+        report: { count: 3, portal_total: 3, listed_count: 3 },
+      };
+    }
+    if (++listFetches === 2) {
+      listSecondStarted.resolve();
+      await listReleaseSecond.promise;
+    }
+    return await copyFetch(args, timeout, env);
+  };
+  const sac = await setupFixture(
+    t,
+    "durable-list-stream-",
+    "sacramento",
+    sacramentoConfig(),
+    listCli,
+  );
+  const sacDsKey = datasetTrackerKey("06067", "permits_s1", COMMIT_A);
+  const listInflight = sac.advance(
+    "permits_services1",
+    sacramentoPlan(COMMIT_A),
+  );
+  await listSecondStarted.promise;
+  assert.equal(
+    (await sac.work(sacDsKey, "permits_s1", ["ready"])).items.length,
+    1,
+  );
+  listReleaseSecond.resolve();
+  await listInflight;
+  assert.equal(listCalls, 1);
+  assert.equal(listFetches, 3);
+  assert.equal(
+    (await sac.work(sacDsKey, "permits_s1", ["ready"])).items.length,
+    3,
+  );
+});
+
+test("streaming multi-row batches preserve failure retry cooldown, rate-limit stop, and mid-batch crash recovery without refetching", async (t) => {
+  const csvRoot = await mkdtemp(join(tmpdir(), "stream-edge-"));
+  t.after(() => rm(csvRoot, { recursive: true, force: true }));
+  const copyFetch = makeCopyFetchCli();
+  const plan = pinalPlan(COMMIT_A);
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
+
+  // 1) Row 1 fails, rows 2 & 3 succeed and stream; row 1 is NOT retried in the same batch.
+  const failCsv = join(csvRoot, "fail.csv");
+  await writeFile(failCsv, "parcel_id\n00001-A\n00002-B\n00003-C\n");
+  let failAttempts = 0;
+  const failFix = await setupFixture(
+    t,
+    "durable-fail-",
+    "pinal",
+    pinalConfig(failCsv, 10),
+    async (args, timeout, env) => {
+      failAttempts++;
+      if (failAttempts === 1)
+        return { ok: false, report: { error: "temporary 503" } };
+      return await copyFetch(args, timeout, env);
+    },
+  );
+  await failFix.advance("assessor", plan);
+  assert.equal(failAttempts, 3);
+  assert.equal(
+    (await failFix.work(dsKey, "county", ["ready"])).items.length,
+    2,
+  );
+  const failStatus = await failFix.h.invoke<{ error?: string }>(
+    "SourceWorker",
+    "pinal~assessor",
+    "status",
+  );
+  assert.equal(failStatus.error, "Waiting to retry failed preparation");
+
+  // 2) Rate-limit on row 2 stops batch immediately while row 1 is already ready.
+  const rlCsv = join(csvRoot, "rl.csv");
+  await writeFile(rlCsv, "parcel_id\n00011-A\n00012-B\n00013-C\n");
+  let rlAttempts = 0;
+  const rlFix = await setupFixture(
+    t,
+    "durable-rl-",
+    "pinal",
+    pinalConfig(rlCsv, 10),
+    async (args, timeout, env) => {
+      rlAttempts++;
+      if (rlAttempts === 2)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", retry_after_seconds: 120 },
+        };
+      return await copyFetch(args, timeout, env);
+    },
+  );
+  await rlFix.advance("assessor", plan);
+  assert.equal(rlAttempts, 2);
+  assert.equal((await rlFix.work(dsKey, "county", ["ready"])).items.length, 1);
+  const rlStatus = await rlFix.h.invoke<{ blockedUntil?: number }>(
+    "SourceWorker",
+    "pinal~assessor",
+    "status",
+  );
+  assert.ok((rlStatus.blockedUntil ?? 0) > 0);
+
+  // 3) Crash mid-batch during row 2 registration after row 1 was already handed off:
+  // retry drains row 2 and finishes row 3 in one advance with zero refetches and 3 distinct keys.
+  const crashCsv = join(csvRoot, "crash.csv");
+  await writeFile(crashCsv, "parcel_id\n00021-A\n00022-B\n00023-C\n");
+  let crashFetches = 0;
+  let passCalls = 0;
+  const crashFix = await setupFixture(
+    t,
+    "durable-midcrash-",
+    "pinal",
+    pinalConfig(crashCsv, 10),
+    makeCopyFetchCli(() => crashFetches++),
+    {
+      beforeInvoke: (service, _key, method) => {
+        if (
+          service === "DatasetTracker" &&
+          method === "recordPassThrough" &&
+          ++passCalls === 2
+        ) {
+          throw Error("mid-batch tracker crash");
+        }
+      },
+    },
+  );
+  await assert.rejects(
+    () => crashFix.advance("assessor", plan),
+    /mid-batch tracker crash/,
+  );
+  assert.equal(crashFetches, 2);
+  assert.equal(
+    (await crashFix.work(dsKey, "county", ["ready"])).items.length,
+    1,
+  );
+
+  await crashFix.advance("assessor", plan);
+  assert.equal(crashFetches, 3);
+  const finalItems = (await crashFix.work(dsKey, "county", ["ready"])).items;
+  assert.equal(finalItems.length, 3);
+  const finalArcs = await Promise.all(
+    finalItems.map((i) => crashFix.archive(i.archiveId)),
+  );
+  assert.equal(new Set(finalArcs.map((a) => a.recordKey)).size, 3);
 });
 
 const restateBinary = process.env.RESTATE_SERVER;
@@ -1100,16 +1465,20 @@ test(
         call: async (
           ctx: r.Context,
           {
+            service,
             key,
             method,
             input,
-          }: { key: string; method: string; input?: unknown },
+          }: { service?: string; key: string; method: string; input?: unknown },
         ) => {
-          const client = ctx.objectClient(datasetTracker, key) as Record<
+          const target = service
+            ? ({ name: service } as unknown as typeof datasetTracker)
+            : datasetTracker;
+          const client = ctx.objectClient(target, key) as Record<
             string,
             (arg?: unknown) => Promise<unknown>
           >;
-          return client[method](input);
+          return (await client[method](input)) ?? null;
         },
       },
     });
@@ -1154,10 +1523,27 @@ test(
     });
     assert.ok(regDriver.ok, "Failed to register test driver service");
 
+    const secondFetchStarted = Promise.withResolvers<void>();
+    const releaseSecondFetch = Promise.withResolvers<void>();
+    const gateServer = createHttpServer((_req, res) => {
+      secondFetchStarted.resolve();
+      void releaseSecondFetch.promise.then(() => {
+        res.writeHead(200);
+        res.end("ok");
+      });
+    });
+    gateServer.listen(0, "127.0.0.1");
+    await once(gateServer, "listening");
+    const gatePort = (gateServer.address() as { port: number }).port;
+    t.after(() => {
+      releaseSecondFetch.resolve();
+      gateServer.close();
+    });
+
     const pinalCsv = join(root, "pinal.csv");
     const hillsAssessorCsv = join(root, "hills-assessor.csv");
     const hillsPermitsCsv = join(root, "hills-permits.csv");
-    await writeFile(pinalCsv, "parcel_id\n00101-A\n");
+    await writeFile(pinalCsv, "parcel_id\n00101-A\n00102-B\n");
     await writeFile(hillsAssessorCsv, "parcel_id\n00501\n");
     await writeFile(hillsPermitsCsv, "parcel_id\n00501\n");
 
@@ -1187,7 +1573,9 @@ if (args[1] === "prepare" && args[2] === "list") {
   process.exit(0);
 }
 if (args[1] === "prepare" && args[2] === "fetch") {
-  writeFileSync(flag("--output-zip"), readFileSync(flag("--input")));
+  const raw = readFileSync(flag("--input"), "utf8");
+  if (raw.includes("00102-B")) await fetch("http://127.0.0.1:${gatePort}/");
+  writeFileSync(flag("--output-zip"), raw);
   process.stdout.write(JSON.stringify({ command: "prepare", operation: "fetch" }));
   process.exit(0);
 }
@@ -1267,6 +1655,19 @@ process.exit(2);
     const hillsPassKey = datasetTrackerKey("12057", "parcel_detail", COMMIT_C);
     const hillsAsmKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_C);
 
+    // Wait until Pinal's 2nd fetch (00102-B) is genuinely stalled in the default batch (10),
+    // and assert 1st record (00101-A) is ALREADY ready in real Restate DatasetTracker.
+    await secondFetchStarted.promise;
+    const stalledPage = await postJson<TransformWorkPage>(
+      `/DatasetTracker/${pinalDsKey}/listTransformWork`,
+      { transformId: "county", statuses: ["ready"] },
+    );
+    assert.equal(stalledPage.items.length, 1);
+    const firstPinalArc = await getArchive(stalledPage.items[0].archiveId);
+    assert.equal(firstPinalArc.row, '{"parcel_id":"00101-A"}');
+    assert.notEqual(firstPinalArc.recordKey, "1");
+    releaseSecondFetch.resolve();
+
     let pinalDs: DatasetTrackerStatus | null = null;
     let sac1Ds: DatasetTrackerStatus | null = null;
     let sac5Ds: DatasetTrackerStatus | null = null;
@@ -1284,7 +1685,7 @@ process.exit(2);
         ),
       );
       if (
-        pinalDs?.counts.readyRecords === 1 &&
+        pinalDs?.counts.readyRecords === 2 &&
         sac1Ds?.counts.readyRecords === 1 &&
         sac5Ds?.counts.readyRecords === 1 &&
         hillsAsm?.assemblyReady === true
@@ -1293,13 +1694,41 @@ process.exit(2);
       await wait(100);
     }
 
-    assert.equal(pinalDs?.counts.readyRecords, 1);
-    const pinalArcId = (
+    assert.equal(pinalDs?.counts.readyRecords, 2);
+
+    // Edit Pinal CSV to add a 3rd row (new list run starting at recordIndex 1) and verify
+    // all 3 archives keep distinct stable recordKeys on real Restate.
+    await writeFile(pinalCsv, "parcel_id\n00101-A\n00102-B\n00103-C\n");
+    const parsedCfg = readConfig(await readFile(configPath, "utf8"));
+    await postJson("/TestDatasetDriver/call", {
+      service: "SourceWorker",
+      key: "pinal~assessor",
+      method: "advance",
+      input: {
+        c: { ...parsedCfg.counties.pinal, county: "pinal" },
+        plan: pinalPlan(COMMIT_A),
+        sourceId: "assessor",
+      },
+    });
+    pinalDs = await fetch(
+      `${ingress}/DatasetTracker/${pinalDsKey}/status`,
+    ).then((res) => res.json() as Promise<DatasetTrackerStatus | null>);
+    assert.equal(pinalDs?.counts.readyRecords, 3);
+    const pinalItems = (
       await postJson<TransformWorkPage>(
         `/DatasetTracker/${pinalDsKey}/listTransformWork`,
         { transformId: "county", statuses: ["ready"] },
       )
-    ).items[0].archiveId;
+    ).items;
+    assert.equal(pinalItems.length, 3);
+    const pinalArcs = await Promise.all(
+      pinalItems.map((i) => getArchive(i.archiveId)),
+    );
+    assert.equal(pinalArcs[0].recordIndex, 1);
+    assert.equal(pinalArcs[2].recordIndex, 1);
+    assert.equal(new Set(pinalArcs.map((a) => a.recordKey)).size, 3);
+
+    const pinalArcId = pinalItems[0].archiveId;
     await setTx(pinalDsKey, pinalArcId, "county", "completed");
     await setTx(
       pinalDsKey,
@@ -1337,6 +1766,7 @@ process.exit(2);
     );
     assert.notEqual(s1Arc.archiveId, s5Arc.archiveId);
     assert.equal(s1Arc.runId, s5Arc.runId);
+    assert.notEqual(s1Arc.recordKey, s5Arc.recordKey);
     assert.equal(s1Arc.row, s5Arc.row);
     assert.notEqual(s1Arc.sourceId, s5Arc.sourceId);
 

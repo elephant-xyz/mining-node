@@ -16,6 +16,7 @@ import {
   localCdpUrl,
   prepareRun,
   readList,
+  type PrepareSession,
 } from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
 import {
@@ -659,4 +660,28 @@ test("list progress counts distinct inputs and deliveries across edits", async (
   const { result } = await run(fakeCli([]).cli, { runDir, list });
   assert.equal(result.fetched, 1);
   assert.equal((await listRows(list, runDir)).fetched.size, 3);
+});
+
+test("PrepareSession loads lazy list once and streams limit:1 steps without re-reading rows or list", async () => {
+  const runDir = await mkdtemp(join(tmpdir(), "session-"));
+  const { cli } = fakeCli([]);
+  const session: PrepareSession = {};
+  let loads = 0;
+  const loadList = async () => {
+    loads++;
+    if (loads > 1)
+      throw Error("list should not be reloaded after progress.json");
+    return rows;
+  };
+  const step1 = await run(cli, { runDir, list: loadList, limit: 1, session });
+  const step2 = await run(cli, { runDir, list: loadList, limit: 1, session });
+  const step3 = await run(cli, { runDir, list: loadList, limit: 1, session });
+  assert.equal(loads, 1);
+  assert.equal(step1.result.fetched, 1);
+  assert.equal(step1.result.more, true);
+  assert.equal(step2.result.fetched, 1);
+  assert.equal(step2.result.more, true);
+  assert.equal(step3.result.fetched, 1);
+  assert.equal(step3.result.more, false);
+  assert.equal((await listRows(rows, runDir)).fetched.size, 3);
 });
