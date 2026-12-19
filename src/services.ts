@@ -53,6 +53,8 @@ import {
 import { publicationHandoff } from "./publication-handoff.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
+  ownerKey,
+  ownerMarker,
   sharedPublisher,
   sharedPublisherKey,
   type SharedPublishCompletion,
@@ -95,9 +97,7 @@ export function services(
       : join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
-  const ownerKey = (name: string) => "progress/owners/" + name + ".json";
-  const owner = (c: Config["counties"][string]) =>
-    Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
+  const owner = ownerMarker;
   const resolveSharedCli = sharedCli(root, options?.resolve);
   async function verify(c: County) {
     const cfg = await load();

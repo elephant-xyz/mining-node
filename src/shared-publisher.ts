@@ -161,10 +161,8 @@ type PublisherState = SharedPublisherStatus & {
 type CatalogWork = Omit<ValidatedOutputRecord, "owner" | "generation">;
 
 type CatalogLegacyRecord = {
-  name: string;
   sha256: string;
   bytes: number;
-  copiedFile: string;
 };
 
 type CatalogPending = SharedPublishPending & {
@@ -342,10 +340,8 @@ function countChanged(
   return changed;
 }
 
-async function readLegacyAtlasPages(
-  legacyDir: string,
-): Promise<{ state: string; county: string; fips: string }[]> {
-  const pages: { state: string; county: string; fips: string }[] = [];
+async function readLegacyAtlasPages(legacyDir: string) {
+  const pages: CountyPage[] = [];
   const countiesDir = join(legacyDir, "out", "atlas", "counties");
   for (const st of await listDir(countiesDir)) {
     for (const file of await listDir(join(countiesDir, st))) {
@@ -358,11 +354,7 @@ async function readLegacyAtlasPages(
         typeof parsed.county === "string" &&
         typeof parsed.fips === "string"
       )
-        pages.push({
-          state: parsed.state,
-          county: parsed.county,
-          fips: parsed.fips,
-        });
+        pages.push(parsed as CountyPage);
     }
   }
   return pages;
@@ -380,26 +372,22 @@ function workDirFor(root: string, fips: string, gKey: string): string {
   return join(root, "publish-shared", fips, gKey);
 }
 
-function ownerPayload(c: SharedInputCountyConfig) {
-  return Buffer.from(
-    JSON.stringify({ nodeId: c.owner, generation: c.generation }),
-  );
-}
+export const ownerKey = (name: string) => "progress/owners/" + name + ".json";
+
+export const ownerMarker = (c: { owner: string; generation: number }) =>
+  Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
 
 function verifySlotBinding(
   key: string,
   entry: CatalogWork,
-  expectedFips: string,
-  expectedState: string,
-  expectedCounty: string,
+  county: CanonicalCounty,
 ) {
   if (
-    entry.county.fips !== expectedFips ||
-    entry.county.state !== expectedState ||
-    entry.county.county !== expectedCounty
+    entry.county.state !== county.state ||
+    entry.county.county !== county.county
   )
     throw new Blocked(
-      `Canonical binding mismatch for slot ${entry.slotId}: expected ${expectedState}/${expectedCounty} (${expectedFips})`,
+      `Canonical binding mismatch for slot ${entry.slotId}: expected ${county.state}/${county.county} (${county.fips})`,
     );
   try {
     const { workId, slotId } = validateHandoffInput(key, entry);
@@ -457,6 +445,8 @@ export function sharedPublisher(deps: {
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
   const getAtlas = (dryRun: boolean) => deps.atlas ?? atlasClient(dryRun);
+  const inactive = (reason: string) =>
+    ({ ok: false, kind: "inactive", reason }) as const;
 
   async function resolveLiveConfig(
     fips: string,
@@ -470,11 +460,7 @@ export function sharedPublisher(deps: {
       cfg.nodeId !== deps.nodeId ||
       JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
     )
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Node identity or storage changed",
-      };
+      return inactive("Node identity or storage changed");
 
     const sharedMatches: {
       entryName: string;
@@ -521,27 +507,15 @@ export function sharedPublisher(deps: {
         kind: "blocked",
         reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: multiple county entries (${sharedMatches.map((m) => m.entryName).join(", ")})`,
       };
-    if (!sharedMatches.length)
-      return { ok: false, kind: "inactive", reason: "County/group not active" };
+    if (!sharedMatches.length) return inactive("County/group not active");
 
     const [{ entryName, c, canonical, publicationGroup }] = sharedMatches;
     if (!c.enabled || !c.publish?.enabled)
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Publishing is not enabled",
-      };
-    if (c.owner !== cfg.nodeId)
-      return { ok: false, kind: "inactive", reason: "Owner mismatch" };
-    const storedOwner = await deps.archive.get(
-      "progress/owners/" + entryName + ".json",
-    );
-    if (!storedOwner?.equals(ownerPayload(c)))
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Storage ownership marker mismatch",
-      };
+      return inactive("Publishing is not enabled");
+    if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
+    const storedOwner = await deps.archive.get(ownerKey(entryName));
+    if (!storedOwner?.equals(ownerMarker(c)))
+      return inactive("Storage ownership marker mismatch");
     return {
       ok: true,
       match: {
@@ -577,18 +551,10 @@ export function sharedPublisher(deps: {
       (expectations?.expectedGeneration !== undefined &&
         match.config.generation !== expectations.expectedGeneration)
     )
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Stale owner or generation fence",
-      };
+      return inactive("Stale owner or generation fence");
     const pinned = await deps.readPinnedPlan(ctx, match.entryName);
     if (!pinned || pinned.fingerprint !== match.fingerprint)
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Active plan missing or superseded",
-      };
+      return inactive("Active plan missing or superseded");
     const { plan } = pinned;
     if (
       plan.fips !== fips ||
@@ -605,11 +571,7 @@ export function sharedPublisher(deps: {
       expectations?.expectedConfigCommit &&
       plan.configCommit !== expectations.expectedConfigCommit
     )
-      return {
-        ok: false,
-        kind: "inactive",
-        reason: "Stale config commit fence",
-      };
+      return inactive("Stale config commit fence");
     return { ok: true, assignment: { ...match, plan } };
   }
 
@@ -768,12 +730,7 @@ export function sharedPublisher(deps: {
               );
             continue;
           }
-          const atlasMatches = atlasPages.some(
-            (p) =>
-              p.fips === county.fips &&
-              p.state === county.state &&
-              p.county === county.county,
-          );
+          const atlasMatches = atlasPages.length > 0;
           const matchesByName =
             dirName === assignment.entryName ||
             resolveCounty(dirName, { state: county.state }).fips ===
@@ -812,9 +769,7 @@ export function sharedPublisher(deps: {
           const [{ dirName, legacyDir, atlasMatches, validatedNames }] =
             candidates;
           if (dirName !== assignment.entryName) {
-            const marker = await deps.archive.get(
-              "progress/owners/" + dirName + ".json",
-            );
+            const marker = await deps.archive.get(ownerKey(dirName));
             let ownerOk = !marker;
             try {
               const id = marker && JSON.parse(String(marker)).nodeId;
@@ -862,13 +817,11 @@ export function sharedPublisher(deps: {
           const destDir = join(work, "legacy-validated");
           await mkdir(destDir, { recursive: true });
           const legacyRecords: Record<string, CatalogLegacyRecord> = {};
-          for (let i = 0; i < validatedNames.length; i++) {
-            const name = validatedNames[i];
+          for (const name of validatedNames) {
             const srcPath = join(validatedDir, name);
             const { sha256: fileSha, bytes } = await inspectLegacyZip(srcPath);
-            const copiedFile = `l-${String(i).padStart(6, "0")}-${fileSha.slice(0, 16)}.zip`;
-            await copyFile(srcPath, join(destDir, copiedFile));
-            legacyRecords[name] = { name, sha256: fileSha, bytes, copiedFile };
+            await copyFile(srcPath, join(destDir, name));
+            legacyRecords[name] = { sha256: fileSha, bytes };
           }
 
           catalog.legacyRecords = legacyRecords;
@@ -1108,7 +1061,7 @@ export function sharedPublisher(deps: {
                 `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
               );
             const { owner: _o, generation: _g, ...slot } = rec;
-            verifySlotBinding(ctx.key, slot, fips, county.state, county.county);
+            verifySlotBinding(ctx.key, slot, county);
             if (isPlannedProducer(plan, publicationGroup, rec.producer)) {
               catalog.works[slot.workId] = slot;
               catalog.stagedSlots[slot.slotId] = slot.workId;
@@ -1212,21 +1165,19 @@ export function sharedPublisher(deps: {
 
         for (const [slotId, workId] of slotEntries) {
           const entry = catalog.works[workId];
-          verifySlotBinding(ctx.key, entry, fips, county.state, county.county);
+          verifySlotBinding(ctx.key, entry, county);
           await deps.artifacts.materialize(
             entry.archive,
             join(groupDir, `${slotId}.zip`),
           );
         }
 
-        for (const [, rec] of legacyEntries) {
-          const legacySrc = join(work, "legacy-validated", rec.copiedFile);
+        for (const [name, rec] of legacyEntries) {
+          const legacySrc = join(work, "legacy-validated", name);
           const actual = await inspectLegacyZip(legacySrc);
           if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
-            throw new Blocked(
-              `Adopted legacy archive corrupted: ${rec.name} (${rec.copiedFile})`,
-            );
-          await copyFile(legacySrc, join(groupDir, rec.copiedFile));
+            throw new Blocked(`Adopted legacy archive corrupted: ${name}`);
+          await copyFile(legacySrc, join(groupDir, `l-${name}`));
         }
 
         const { cli, version } = await deps.resolve();
@@ -1292,6 +1243,7 @@ export function sharedPublisher(deps: {
             snapshotHash,
             cid: entry.cid,
             pr: catalog.pending.pr,
+            pending: pendingSummary(catalog.pending),
             cliVersion: version,
           };
         }
@@ -1369,6 +1321,10 @@ export function sharedPublisher(deps: {
         s.last = buildStep.last;
         s.counts.publishedSlots = buildStep.publishedSlots;
         return succeed(ctx, s, "unchanged", at);
+      }
+      if ("pending" in buildStep && buildStep.pending) {
+        s.pending = buildStep.pending;
+        s.counts.pendingSlots = buildStep.pending.slotCount;
       }
       return succeed(ctx, s, buildStep.action, at);
     }

@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type Config } from "../src/config.ts";
@@ -199,7 +199,7 @@ function pinalPlanReport(configCommit = COMMIT_A, groups = ["County"]) {
   };
 }
 
-function sacPlanReport(configCommit = COMMIT_A) {
+function sacPlanReport() {
   return {
     command: "prepare",
     operation: "plan",
@@ -209,7 +209,7 @@ function sacPlanReport(configCommit = COMMIT_A) {
       data_groups: ["Property Improvement"],
     },
     version: 1,
-    config_commit: configCommit,
+    config_commit: COMMIT_A,
     sources: {
       services1: { mode: "direct", host: "services1.arcgis.com" },
       services5: { mode: "direct", host: "services5.arcgis.com" },
@@ -269,11 +269,11 @@ async function seedValidatedOutput(params: {
   datasetId?: string;
   transformId?: string;
   sourceId?: string;
+  assembler?: string;
   runId: string;
   recordKey: string;
   recordIndex?: number;
   payload: string;
-  owner?: string;
   generation?: number;
   seedSourceArchive?: boolean;
 }) {
@@ -291,13 +291,21 @@ async function seedValidatedOutput(params: {
   });
   const tmpDir = join(params.root, ".tmp-seed");
   await mkdir(tmpDir, { recursive: true });
-  const inputArchiveId = sourceArchiveKey({
-    fips: county.fips,
-    sourceId,
-    configCommit,
-    runId: params.runId,
-    recordIndex,
-  });
+  const inputArchiveId = params.assembler
+    ? assembledArchiveKey({
+        fips: county.fips,
+        configCommit,
+        datasetId,
+        runId: params.runId,
+        recordKey: params.recordKey,
+      })
+    : sourceArchiveKey({
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      });
   let sourceArchivePath: string | undefined;
   if (params.seedSourceArchive) {
     const srcLocal = join(tmpDir, `src-${inputArchiveId}.zip`);
@@ -351,7 +359,7 @@ async function seedValidatedOutput(params: {
       county,
       publicationGroup,
       configCommit,
-      owner: params.owner ?? "studio",
+      owner: "studio",
       generation: params.generation ?? 1,
       archive: committed.archive,
       producer: {
@@ -360,19 +368,41 @@ async function seedValidatedOutput(params: {
         scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
         scriptSha256: sha256(`script:${transformId}`),
       },
-      lineage: {
-        inputArchiveId,
-        inputKind: "source",
-        sourceId,
-        runId: params.runId,
-        recordKey: params.recordKey,
-        recordIndex,
-      },
+      lineage: params.assembler
+        ? {
+            inputArchiveId,
+            inputKind: "assembled",
+            assembler: params.assembler,
+            runId: params.runId,
+            recordKey: params.recordKey,
+          }
+        : {
+            inputArchiveId,
+            inputKind: "source",
+            sourceId,
+            runId: params.runId,
+            recordKey: params.recordKey,
+            recordIndex,
+          },
       cliVersion: "2.11.0-test",
     },
   );
   return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
+
+async function tmpRoot(t: TestContext, tag: string, csv = "parcel_id\n100\n") {
+  const root = await mkdtemp(join(tmpdir(), `shared-pub-${tag}-`));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listPath = join(root, "ids.csv");
+  await writeFile(listPath, csv);
+  return { root, listPath };
+}
+
+const readCar = (root: string, fips: string, gKey: string, county = "pinal") =>
+  readFile(
+    join(root, "publish-shared", fips, gKey, "out", `${county}-${gKey}.car`),
+    "utf8",
+  );
 
 const statusOf = (h: ReturnType<typeof createRuntimeHarness>, pubKey: string) =>
   h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "status");
@@ -431,10 +461,7 @@ function nodeCfg(root: string, counties: Record<string, unknown>): Config {
 }
 
 test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR lifecycle, supports custom entry slugs, avoids idle GitHub polling, and never deletes source archives", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-basic-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100-01\n");
+  const { root, listPath } = await tmpRoot(t, "basic", "parcel_id\n100-01\n");
 
   const { cli, uploads } = fakePublishCli(
     pinalPlanReport(COMMIT_A, ["Sales History"]),
@@ -542,10 +569,7 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
 });
 
 test("adopts unambiguous legacy publish-runs preserving validated files, CID history, and pending PR without touching originals or importing unrelated counties", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-adopt-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100-01\n");
+  const { root, listPath } = await tmpRoot(t, "adopt", "parcel_id\n100-01\n");
 
   const legacyDir = join(root, "publish-runs", "pinal", "county");
   await mkdir(join(legacyDir, "validated"), { recursive: true });
@@ -633,10 +657,7 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   assert.equal(atlasObj.proposals.length, 1);
   assert.match(atlasObj.proposals[0].title, /3 records/);
   assert.match(atlasObj.proposals[0].body, /3 \(1 added or updated\)/);
-  const carText = await readFile(
-    join(root, "publish-shared", "04021", "county", "out", "pinal-county.car"),
-    "utf8",
-  );
+  const carText = await readCar(root, "04021", "county");
   assert.equal(carText.trim().split("\n").length, 3);
   assert.ok(carText.includes(sha256("legacy-1")));
   assert.ok(carText.includes(sha256("legacy-2")));
@@ -708,10 +729,11 @@ test("blocks unsafe or ambiguous legacy adoption with actionable error", async (
   ];
 
   for (const tc of cases) {
-    const root = await mkdtemp(join(tmpdir(), "shared-pub-adopt-bad-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const listPath = join(root, "ids.csv");
-    await writeFile(listPath, "parcel_id\n100-01\n");
+    const { root, listPath } = await tmpRoot(
+      t,
+      "adopt-bad",
+      "parcel_id\n100-01\n",
+    );
     await tc.setup(root);
     const { cli } = fakePublishCli(pinalPlanReport());
     const { atlas, proposals } = fakeAtlas();
@@ -732,10 +754,7 @@ test("blocks unsafe or ambiguous legacy adoption with actionable error", async (
 });
 
 test("publishes three groups independently when one group fails and preserves unrelated Atlas groups", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-3grp-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n01234560A\n");
+  const { root, listPath } = await tmpRoot(t, "3grp", "parcel_id\n01234560A\n");
 
   const baseCli = fakePublishCli(
     pinalPlanReport(COMMIT_A, ["County", "Tax", "Sales History"]),
@@ -796,35 +815,16 @@ test("publishes three groups independently when one group fails and preserves un
       .map((n) => [n.key, n.input]),
   );
 
-  await h.invoke(
-    "SharedPublisher",
-    "04021~county",
-    "nudge",
-    byKey.get("04021~county"),
-  );
-  const countySt = await statusOf(h, "04021~county");
-  assert.equal(countySt.stage, "published");
-  atlasObj.setPrStatus(countySt.pending!.pr, "merged");
-
-  await h.invoke(
-    "SharedPublisher",
-    "04021~tax",
-    "nudge",
-    byKey.get("04021~tax"),
-  );
-  const taxSt = await statusOf(h, "04021~tax");
-  assert.equal(taxSt.stage, "failed");
-  assert.match(taxSt.error ?? "", /simulated tax hash failure/);
-
-  await h.invoke(
-    "SharedPublisher",
-    "04021~sales_history",
-    "nudge",
-    byKey.get("04021~sales_history"),
-  );
-  const salesSt = await statusOf(h, "04021~sales_history");
-  assert.equal(salesSt.stage, "published");
-  atlasObj.setPrStatus(salesSt.pending!.pr, "merged");
+  const st: Record<string, SharedPublisherStatus> = {};
+  for (const key of ["04021~county", "04021~tax", "04021~sales_history"]) {
+    await h.invoke("SharedPublisher", key, "nudge", byKey.get(key));
+    st[key] = await statusOf(h, key);
+    if (st[key].pending) atlasObj.setPrStatus(st[key].pending.pr, "merged");
+  }
+  assert.equal(st["04021~county"].stage, "published");
+  assert.equal(st["04021~tax"].stage, "failed");
+  assert.match(st["04021~tax"].error ?? "", /simulated tax hash failure/);
+  assert.equal(st["04021~sales_history"].stage, "published");
 
   assert.equal(atlasObj.proposals.length, 2);
   const finalPage = atlasObj.pages.get("counties/AZ/pinal.json")!;
@@ -909,16 +909,11 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
     "mining-node/property_improvement-ca-sacramento",
   );
   assert.match(proposals[0].title, /2 records/);
-  const carText = await readFile(
-    join(
-      root,
-      "publish-shared",
-      "06067",
-      "property_improvement",
-      "out",
-      "sacramento-property_improvement.car",
-    ),
-    "utf8",
+  const carText = await readCar(
+    root,
+    "06067",
+    "property_improvement",
+    "sacramento",
   );
   assert.equal(carText.trim().split("\n").length, 2);
   assert.ok(carText.includes(sha256("permit-BP-Alpha")));
@@ -927,10 +922,7 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
 });
 
 test("ingests in bounded pages with frozen high-water mark, preserves dryRun across continuation and failed-retry turns, picks up later arrivals, and does not scan on idle nudges", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-pages-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n1\n");
+  const { root, listPath } = await tmpRoot(t, "pages", "parcel_id\n1\n");
 
   const baseCli = fakePublishCli(pinalPlanReport());
   let failHashOnce = true;
@@ -1039,10 +1031,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
 });
 
 test("replaces slots with unchanged counts, ignores late old-pin outputs, retains published slots across repin, recovers on A->B->A rollback, and tracks retained works for slice 3.7", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-repin-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100\n200\n");
+  const { root, listPath } = await tmpRoot(t, "repin", "parcel_id\n100\n200\n");
 
   let activePlanReport = pinalPlanReport(COMMIT_A);
   const baseCli = fakePublishCli(activePlanReport);
@@ -1104,10 +1093,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.equal(wA1v2.slotId, wA1.slotId);
   await tick(h, pubKey, 3600000);
   assert.equal(atlasObj.proposals.length, 2);
-  const carV2 = await readFile(
-    join(root, "publish-shared", "04021", "county", "out", "pinal-county.car"),
-    "utf8",
-  );
+  const carV2 = await readCar(root, "04021", "county");
   assert.ok(carV2.includes(sha256("parcel-100-v2")));
   assert.ok(!carV2.includes(sha256("parcel-100-v1")));
 
@@ -1146,10 +1132,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   const repinStatus = await tick(h, pubKey, 3600000);
   assert.equal(repinStatus.stage, "published");
   assert.equal(atlasObj.proposals.length, 3);
-  const carB = await readFile(
-    join(root, "publish-shared", "04021", "county", "out", "pinal-county.car"),
-    "utf8",
-  );
+  const carB = await readCar(root, "04021", "county");
   assert.ok(carB.includes(sha256("parcel-100-v3-commitB")));
   assert.ok(carB.includes(sha256("parcel-200-v1")));
   assert.ok(!carB.includes(sha256("parcel-100-LATE-OLD-PIN")));
@@ -1188,19 +1171,13 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 3);
   const rolledBack = await tick(h, pubKey, 3600000);
   assert.equal(rolledBack.stage, "published");
-  const carRollback = await readFile(
-    join(root, "publish-shared", "04021", "county", "out", "pinal-county.car"),
-    "utf8",
-  );
+  const carRollback = await readCar(root, "04021", "county");
   assert.ok(carRollback.includes(sha256("parcel-100-LATE-OLD-PIN")));
   assert.ok(carRollback.includes(sha256("parcel-200-v1")));
 });
 
 test("blocks foreign CID across idle ticks unless allowReplace is set, while allowing dry-run preview", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-foreign-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100\n");
+  const { root, listPath } = await tmpRoot(t, "foreign");
 
   const { cli, uploads } = fakePublishCli(pinalPlanReport());
   const atlasObj = fakeAtlas();
@@ -1266,10 +1243,7 @@ test("blocks foreign CID across idle ticks unless allowReplace is set, while all
 });
 
 test("fences owner/generation/plan mid-flight and on delayed retries, rejects ambiguous concurrent ownership including legacy config, and clears fence-blocked status once resolved", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-fence-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100\n");
+  const { root, listPath } = await tmpRoot(t, "fence");
 
   const { cli, uploads } = fakePublishCli(pinalPlanReport());
   const { atlas, proposals } = fakeAtlas();
@@ -1384,10 +1358,11 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
 });
 
 test("preserves pending PR on partial failure, schedules fenced delayed retry, recovers after lost proposal response, and fails on corrupt artifact", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "shared-pub-recover-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const listPath = join(root, "ids.csv");
-  await writeFile(listPath, "parcel_id\n100\n200\n");
+  const { root, listPath } = await tmpRoot(
+    t,
+    "recover",
+    "parcel_id\n100\n200\n",
+  );
 
   const { cli } = fakePublishCli(pinalPlanReport());
   const baseAtlas = fakeAtlas();
@@ -1523,57 +1498,25 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
   );
   t.after(() => runtime.close());
 
-  const artifacts = createArtifactStore({ provider: "filesystem", root });
-  const county: CanonicalCounty = {
+  const duval: CanonicalCounty = {
     state: "FL",
     county: "duval",
     scriptCounty: "duval",
     fips: "12031",
   };
-  const inputArchiveId = assembledArchiveKey({
-    fips: "12031",
-    configCommit: COMMIT_A,
-    datasetId: "dossier",
-    runId: "asm-run-1",
-    recordKey: "P-1",
-  });
-  const tmpOut = join(root, "asm-out.zip");
-  await writeFile(tmpOut, "assembled-property-P-1");
-  const committed = await artifacts.putTransformOutput(
-    {
-      fips: "12031",
-      configCommit: COMMIT_A,
+  const seedDuval = (harness: ReturnType<typeof createRuntimeHarness>) =>
+    seedValidatedOutput({
+      root,
+      h: harness,
+      county: duval,
       datasetId: "dossier",
-      transformId: "property",
-      publicationGroup: "County",
-      inputArchiveId,
-    },
-    tmpOut,
-  );
-  const pubKey = sharedPublisherKey("12031", "County");
-  const handoffPayload = {
-    county,
-    publicationGroup: "County",
-    configCommit: COMMIT_A,
-    owner: "studio",
-    generation: 1,
-    archive: committed.archive,
-    producer: {
-      datasetId: "dossier",
-      transformId: "property",
-      scriptPath: "states/FL/duval/transforms/property/handler.js",
-      scriptSha256: sha256("script:property"),
-    },
-    lineage: {
-      inputArchiveId,
-      inputKind: "assembled" as const,
       assembler: "by_parcel",
       runId: "asm-run-1",
       recordKey: "P-1",
-    },
-    cliVersion: "2.11.0-test",
-  };
-  await h.invoke("PublicationHandoff", pubKey, "recordOutput", handoffPayload);
+      payload: "assembled-property-P-1",
+    });
+  const pubKey = sharedPublisherKey("12031", "County");
+  await seedDuval(h);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const status1 = await h.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1596,7 +1539,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     atlas,
   );
   t.after(() => r2.close());
-  await h2.invoke("PublicationHandoff", pubKey, "recordOutput", handoffPayload);
+  await seedDuval(h2);
   await h2.invoke("HarvestFleet", "studio", "reconcile");
   const replayed = await h2.invoke<SharedPublisherStatus>(
     "SharedPublisher",
