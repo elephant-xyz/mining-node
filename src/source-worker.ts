@@ -101,6 +101,8 @@ const KNOWN_RUN_FILES = new Set([
 ]);
 const KNOWN_RUN_ENTRIES = new Set([...KNOWN_RUN_FILES, "records", "prepared"]);
 
+type StagingPath = (...segments: string[]) => Promise<string>;
+
 async function safeStagingPath(
   workRoot: string,
   segments: readonly string[],
@@ -112,71 +114,36 @@ async function safeStagingPath(
   return pathFor(workRoot, segments.join("/"));
 }
 
-async function acquireStagingLock(
-  workRoot: string,
-  sourceRel: readonly string[],
-) {
-  const sourceRoot = await safeStagingPath(workRoot, sourceRel);
-  await safeStagingPath(workRoot, [...sourceRel, ".lock"]);
+async function acquireStagingLock(at: StagingPath) {
+  const sourceRoot = await at();
+  await at(".lock");
   return lock(sourceRoot);
 }
 
-async function validatePendingFiles(
-  workRoot: string,
-  sourceRel: readonly string[],
-) {
-  const pendingFile = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    "pending-handoff.json",
-  ]);
-  await safeStagingPath(workRoot, [...sourceRel, "pending-handoff.json.tmp"]);
+async function validatePendingFiles(at: StagingPath) {
+  const pendingFile = await at("pending-handoff.json");
+  await at("pending-handoff.json.tmp");
   return pendingFile;
 }
 
-async function validateCompletedDir(
-  workRoot: string,
-  sourceRel: readonly string[],
-) {
-  const completedDir = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-  ]);
-  const fetchedPath = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-    "list-fetched.jsonl",
-  ]);
+async function validateCompletedDir(at: StagingPath) {
+  const completedDir = await at(".completed");
+  const fetchedPath = await at(".completed", "list-fetched.jsonl");
   return { completedDir, fetchedPath };
 }
 
-async function validateRunStaging(
-  workRoot: string,
-  sourceRel: readonly string[],
-  runId: string,
-) {
+async function validateRunStaging(at: StagingPath, runId: string) {
   if (!SAFE_RUN_ID_RE.test(runId))
     throw Error(`Unsafe staging run id: ${runId}`);
-  const receipt = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-    runId + ".json",
-  ]);
-  await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-    runId + ".json.tmp",
-  ]);
-  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId]);
-  await safeStagingPath(workRoot, [...sourceRel, runId, "prepared"]);
-  await safeStagingPath(workRoot, [...sourceRel, runId, "records"]);
-  for (const name of [...KNOWN_RUN_FILES, "progress.json.tmp"])
-    await safeStagingPath(workRoot, [...sourceRel, runId, name]);
-  return { runDir, receipt };
+  const receipt = await at(".completed", runId + ".json");
+  await at(".completed", runId + ".json.tmp");
+  for (const name of [...KNOWN_RUN_ENTRIES, "progress.json.tmp"])
+    await at(runId, name);
+  return { runDir: await at(runId), receipt };
 }
 
 async function validatePreparedPath(
-  workRoot: string,
-  sourceRel: readonly string[],
+  at: StagingPath,
   record: Pick<StagedRecord, "runId" | "recordIndex" | "archivePath">,
 ) {
   if (
@@ -188,12 +155,7 @@ async function validatePreparedPath(
       `Unsafe staging identity for ${record.runId}#${String(record.recordIndex)}`,
     );
   const stem = recordStem(record.recordIndex);
-  const expectedPrepared = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    record.runId,
-    "prepared",
-    stem + ".zip",
-  ]);
+  const expectedPrepared = await at(record.runId, "prepared", stem + ".zip");
   if (record.archivePath !== expectedPrepared)
     throw Error(
       `Unsafe staging path mismatch: expected ${expectedPrepared}, got ${record.archivePath}`,
@@ -209,36 +171,14 @@ type ValidatedStagedRecord = {
 };
 
 async function validateStagedRecord(
-  workRoot: string,
-  sourceRel: readonly string[],
+  at: StagingPath,
   record: CommittedRecord,
 ): Promise<ValidatedStagedRecord> {
-  const { stem, expectedPrepared } = await validatePreparedPath(
-    workRoot,
-    sourceRel,
-    record,
-  );
-  const checkpoint = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    record.runId,
-    "progress.json",
-  ]);
-  await safeStagingPath(workRoot, [
-    ...sourceRel,
-    record.runId,
-    "progress.json.tmp",
-  ]);
-  const recordJson = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    record.runId,
-    "records",
-    stem + ".json",
-  ]);
-  await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-    record.runId + ".json",
-  ]);
+  const { stem, expectedPrepared } = await validatePreparedPath(at, record);
+  const checkpoint = await at(record.runId, "progress.json");
+  await at(record.runId, "progress.json.tmp");
+  const recordJson = await at(record.runId, "records", stem + ".json");
+  await at(".completed", record.runId + ".json");
   return { record, expectedPrepared, checkpoint, recordJson };
 }
 
@@ -263,22 +203,19 @@ async function reclaimStagedRecord(
 }
 
 async function reclaimFinishedRun(
-  workRoot: string,
-  sourceRel: readonly string[],
+  at: StagingPath,
   runId: string,
   remainingPending: readonly StagedRecord[],
 ) {
   if (!SAFE_RUN_ID_RE.test(runId)) return;
   if (remainingPending.some((p) => p.runId === runId)) return;
-  const receiptPath = await safeStagingPath(workRoot, [
-    ...sourceRel,
-    ".completed",
-    runId + ".json",
-  ]);
-  const receipt = await readJson<PrepareRun | null>(receiptPath, null);
+  const receipt = await readJson<PrepareRun | null>(
+    await at(".completed", runId + ".json"),
+    null,
+  );
   if (!receipt || receipt.more || !receipt.complete) return;
 
-  const runDir = await safeStagingPath(workRoot, [...sourceRel, runId]);
+  const runDir = await at(runId);
   let topEntries;
   try {
     topEntries = await readdir(runDir, { withFileTypes: true });
@@ -432,6 +369,8 @@ export function sourceWorker(deps: {
               sourceId,
               plan.configCommit,
             ];
+            const at: StagingPath = (...segs) =>
+              safeStagingPath(deps.root, [...sourceRel, ...segs]);
             const script = [
               "--state",
               c.state,
@@ -458,12 +397,9 @@ export function sourceWorker(deps: {
               date: string,
               loadRows?: () => Promise<object[]>,
             ) => {
-              const release = await acquireStagingLock(deps.root, sourceRel);
+              const release = await acquireStagingLock(at);
               try {
-                const pendingFile = await validatePendingFiles(
-                  deps.root,
-                  sourceRel,
-                );
+                const pendingFile = await validatePendingFiles(at);
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 if (pending.length) {
                   return {
@@ -476,15 +412,8 @@ export function sourceWorker(deps: {
                     failedConsumed: 0,
                   };
                 }
-                const { completedDir } = await validateCompletedDir(
-                  deps.root,
-                  sourceRel,
-                );
-                const { runDir, receipt } = await validateRunStaging(
-                  deps.root,
-                  sourceRel,
-                  runId,
-                );
+                const { completedDir } = await validateCompletedDir(at);
+                const { runDir, receipt } = await validateRunStaging(at, runId);
                 await mkdir(completedDir, { recursive: true });
                 const list = await loadRows?.();
                 const { cli } = await deps.resolve();
@@ -528,7 +457,7 @@ export function sourceWorker(deps: {
                   log: console.warn,
                 });
                 if (!more && !pending.length)
-                  await reclaimFinishedRun(deps.root, sourceRel, runId, []);
+                  await reclaimFinishedRun(at, runId, []);
                 return {
                   fetched,
                   more,
@@ -546,21 +475,13 @@ export function sourceWorker(deps: {
             const ackPendingHandoff = async (
               committed: readonly CommittedRecord[],
             ) => {
-              const release = await acquireStagingLock(deps.root, sourceRel);
+              const release = await acquireStagingLock(at);
               try {
-                const pendingFile = await validatePendingFiles(
-                  deps.root,
-                  sourceRel,
-                );
-                const { fetchedPath } = await validateCompletedDir(
-                  deps.root,
-                  sourceRel,
-                );
+                const pendingFile = await validatePendingFiles(at);
+                const { fetchedPath } = await validateCompletedDir(at);
                 const validated: ValidatedStagedRecord[] = [];
                 for (const d of committed)
-                  validated.push(
-                    await validateStagedRecord(deps.root, sourceRel, d),
-                  );
+                  validated.push(await validateStagedRecord(at, d));
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 for (const item of validated) {
                   await reclaimStagedRecord(
@@ -575,14 +496,8 @@ export function sourceWorker(deps: {
                 );
                 await writeJson(pendingFile, remaining);
                 const runIds = new Set(committed.map((d) => d.runId));
-                for (const runId of runIds) {
-                  await reclaimFinishedRun(
-                    deps.root,
-                    sourceRel,
-                    runId,
-                    remaining,
-                  );
-                }
+                for (const runId of runIds)
+                  await reclaimFinishedRun(at, runId, remaining);
               } finally {
                 await release();
               }
@@ -605,12 +520,9 @@ export function sourceWorker(deps: {
             const commitDelivered = async (
               delivered: readonly StagedRecord[],
             ): Promise<CommittedRecord[]> => {
-              const release = await acquireStagingLock(deps.root, sourceRel);
+              const release = await acquireStagingLock(at);
               try {
-                const pendingFile = await validatePendingFiles(
-                  deps.root,
-                  sourceRel,
-                );
+                const pendingFile = await validatePendingFiles(at);
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);
                 const byKey = new Map(pending.map((p) => [stagedKey(p), p]));
                 const committed: CommittedRecord[] = [];
@@ -619,8 +531,7 @@ export function sourceWorker(deps: {
                   let archive = d.archive ?? entry?.archive;
                   if (!archive) {
                     const { expectedPrepared } = await validatePreparedPath(
-                      deps.root,
-                      sourceRel,
+                      at,
                       d,
                     );
                     const params = {
@@ -830,10 +741,7 @@ export function sourceWorker(deps: {
               const progress = await step("list-progress", async () => {
                 input = await readList(listPath);
                 if (input.id === s.list && s.listDone) return null;
-                const { completedDir } = await validateCompletedDir(
-                  deps.root,
-                  sourceRel,
-                );
+                const { completedDir } = await validateCompletedDir(at);
                 const { rows, fetched } = await listRows(
                   input.rows,
                   completedDir,

@@ -188,13 +188,11 @@ function filesystemBackend(root: string): StorageBackend {
           target,
           fsConstants.O_RDONLY |
             fsConstants.O_NOFOLLOW |
-            (fsConstants.O_NONBLOCK ?? 0),
+            fsConstants.O_NONBLOCK,
         );
       } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") return { alreadyMissing: true };
-        if (code === "ELOOP")
-          throw Error("Refusing to delete symlink artifact: " + key);
+        if ((e as NodeJS.ErrnoException).code === "ENOENT")
+          return { alreadyMissing: true };
         throw e;
       }
       let stBefore: BigIntStats;
@@ -203,7 +201,7 @@ function filesystemBackend(root: string): StorageBackend {
         if (!stBefore.isFile())
           throw Error("Refusing to delete non-regular artifact: " + key);
         const actual = await hashStream(
-          createReadStream(target, { fd: fh.fd, autoClose: false }),
+          createReadStream(target, { fd: fh, autoClose: false }),
           expected.bytes,
         );
         if (
@@ -221,8 +219,6 @@ function filesystemBackend(root: string): StorageBackend {
       const checkedTarget = await containedPath(key);
       try {
         const stNow = await lstat(checkedTarget, { bigint: true });
-        if (stNow.isSymbolicLink() || !stNow.isFile())
-          throw Error("Refusing to delete non-regular artifact: " + key);
         if (!sameFileIdentity(stBefore, stNow))
           throw Error("Artifact changed before delete for " + key);
         await unlink(checkedTarget);
@@ -239,22 +235,10 @@ function filesystemBackend(root: string): StorageBackend {
   };
 }
 
-const STRONG_ETAG_RE = /^"[^\s"\\,\p{Cc}]+"$/u;
+const STRONG_ETAG_RE = /^"[^\s"\\,*\p{Cc}]+"$/u;
 
-function concreteEtag(etag: unknown): string | null {
-  return typeof etag === "string" && STRONG_ETAG_RE.test(etag) && etag !== '"*"'
-    ? etag
-    : null;
-}
-
-function isS3NotFound(e: unknown): boolean {
-  const err = e as S3ServiceException;
-  return (
-    err?.$metadata?.httpStatusCode === 404 ||
-    err?.name === "NoSuchKey" ||
-    err?.name === "NotFound"
-  );
-}
+const isS3NotFound = (e: unknown) =>
+  (e as S3ServiceException).$metadata?.httpStatusCode === 404;
 
 function s3Backend(bucket: string, region: string): StorageBackend {
   const client = new S3Client({ region });
@@ -326,8 +310,7 @@ function s3Backend(bucket: string, region: string): StorageBackend {
       );
       if (head.ChecksumSHA256 !== expectedB64)
         throw Error("Artifact integrity mismatch before delete for " + key);
-      const etag = concreteEtag(head.ETag);
-      if (!etag)
+      if (!head.ETag || !STRONG_ETAG_RE.test(head.ETag))
         throw Error("Missing or invalid S3 ETag before delete for " + key);
       await beforeDelete?.();
       try {
@@ -335,7 +318,7 @@ function s3Backend(bucket: string, region: string): StorageBackend {
           new DeleteObjectCommand({
             Bucket: bucket,
             Key: key,
-            IfMatch: etag,
+            IfMatch: head.ETag,
           }),
         );
       } catch (e) {

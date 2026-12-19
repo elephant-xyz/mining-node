@@ -358,7 +358,16 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   await rm(parentDir);
   await rename(savedParent, parentDir);
 
-  // 4. Disappearing after hashing finishes returns alreadyMissing: true.
+  // 4. Oversized file breaks out of hashStream early without double-closing fd.
+  await writeFile(target, Buffer.alloc(128 * 1024, 65));
+  await assert.rejects(
+    store.deleteInputArchive(archive, archive.location),
+    /integrity|mismatch/i,
+  );
+  assert.equal(existsSync(target), true);
+
+  // 5. Disappearing after hashing finishes returns alreadyMissing: true.
+  await writeFile(target, original);
   onStreamEnd(target, () => {
     fs.unlinkSync(target);
   });
@@ -1682,6 +1691,16 @@ test("SourceWorker reclaims local staging copies safely while coordinating ready
   );
 });
 
+const advancePinal = (
+  h: ReturnType<typeof createRuntimeHarness>,
+  c: SharedInputCountyConfig & { county: string },
+) =>
+  h.invoke("SourceWorker", "pinal~assessor", "advance", {
+    c,
+    plan: pinalPlan(COMMIT_A),
+    sourceId: "assessor",
+  });
+
 test("SourceWorker anchors staging validation at work root, rejects symlinked revision/.completed/ledger/lock/pending/receipt before touching them, preserves recovery on replay", async (t) => {
   // 1. Revision root replaced with symlink to COMMIT_B before ack-handoff.
   {
@@ -1720,12 +1739,7 @@ test("SourceWorker anchors staging validation at work root, rejects symlinked re
       },
     );
     t.after(() => runtime.close());
-    const advance = () =>
-      h.invoke("SourceWorker", "pinal~assessor", "advance", {
-        c,
-        plan: pinalPlan(COMMIT_A),
-        sourceId: "assessor",
-      });
+    const advance = () => advancePinal(h, c);
 
     await advance();
     assert.ok(otherZip);
@@ -1824,12 +1838,7 @@ test("SourceWorker anchors staging validation at work root, rejects symlinked re
       },
     );
     t.after(() => runtime.close());
-    const advance = () =>
-      h.invoke("SourceWorker", "pinal~assessor", "advance", {
-        c,
-        plan: pinalPlan(COMMIT_A),
-        sourceId: "assessor",
-      });
+    const advance = () => advancePinal(h, c);
 
     await advance();
     assert.equal(
@@ -1909,12 +1918,7 @@ test("SourceWorker anchors staging validation at work root, rejects symlinked re
       async (args) => handleFakeFetch(args, (row) => "capture:" + row),
     );
     t.after(() => runtime.close());
-    const advance = () =>
-      h.invoke("SourceWorker", "pinal~assessor", "advance", {
-        c,
-        plan: pinalPlan(COMMIT_A),
-        sourceId: "assessor",
-      });
+    const advance = () => advancePinal(h, c);
 
     await mkdir(join(a, ".completed"), { recursive: true });
     const listRunId = "list-" + sha256("parcel_id\nP-001\n").slice(0, 12);
