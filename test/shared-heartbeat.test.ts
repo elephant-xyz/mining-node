@@ -1,24 +1,36 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { readConfig, type Config } from "../src/config.ts";
+import { createArtifactStore } from "../src/artifact-store.ts";
+import {
+  isSharedInputCounty,
+  readConfig,
+  resolveAssemblyConfig,
+  resolveSourceConfig,
+  type Config,
+} from "../src/config.ts";
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import {
   planFingerprint,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "../src/county-plan.ts";
-import type {
-  DatasetTrackerStatus,
-  InputArchiveStatus,
-  TransformWorkPage,
+import {
+  sourceArchiveKey,
+  type DatasetTrackerStatus,
+  type InputArchiveStatus,
+  type TransformWorkPage,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
-import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
+import { publicationHandoffKey } from "../src/publication-handoff.ts";
+import {
+  sharedPublisherKey,
+  type SharedPublisherStatus,
+} from "../src/shared-publisher.ts";
 import type { TransformWorkerStatus } from "../src/dataset-dispatch.ts";
 import {
   cliFlag,
@@ -29,7 +41,10 @@ import {
   handleFakeFetch,
   openGate,
   pinalPlan,
+  setupSharedNode,
+  sha256,
   startRestate,
+  writeOwner,
 } from "./shared-input-harness.ts";
 
 const HB_URL = "https://hb.example.org/invocations";
@@ -1006,17 +1021,47 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   assert.equal(catchingUp.beat.stages?.publish?.expected_count, 10);
   assert.equal(catchingUp.beat.stages?.publish?.done_count, 7);
 
-  // 7. Upload succeeded (10/10) then propose-pr failed -> upload COMPLETED, publish BLOCKED, overall BLOCKED.
+  // 7a. Count-only uploadedSlots without lastUpload proof does NOT claim upload COMPLETED.
   pub = {
     ...pub,
     stage: "failed",
-    error: "Atlas API 500",
+    error: "CAR upload failed",
     pinCursor: 10,
     counts: {
       ...pub.counts,
       ingestedWorks: 10,
       activeSlots: 10,
       uploadedSlots: 10,
+    },
+    lastBuild: {
+      snapshotHash: "hash-county-10",
+      cid: "bafy-county-10",
+      slots: 10,
+      at: Date.now(),
+      configCommit: COMMIT_B,
+      pinCursor: 10,
+    },
+  };
+  const uploadFailedWithoutProof = await runOnce();
+  assert.equal(uploadFailedWithoutProof.beat.status, "BLOCKED");
+  assert.equal(uploadFailedWithoutProof.beat.stages?.upload?.status, "BLOCKED");
+  assert.equal(
+    uploadFailedWithoutProof.beat.stages?.publish?.status,
+    "BLOCKED",
+  );
+  assert.equal(uploadFailedWithoutProof.beat.stages?.publish?.done_count, 7);
+
+  // 7b. Upload succeeded (10/10 with lastUpload proof) then propose-pr failed -> upload COMPLETED, publish BLOCKED, overall BLOCKED.
+  pub = {
+    ...pub,
+    error: "Atlas API 500",
+    lastUpload: {
+      snapshotHash: "hash-county-10",
+      cid: "bafy-county-10",
+      slots: 10,
+      at: Date.now(),
+      configCommit: COMMIT_B,
+      pinCursor: 10,
     },
   };
   const uploadDoneProposalFailed = await runOnce();
@@ -1371,10 +1416,15 @@ test(
     assert.ok((taxTw?.pendingRetries ?? 0) >= 1);
     assert.match(taxTw?.lastError ?? "", /taxes failed/);
 
-    const failedWork = await inspect<TransformWorkPage>(
-      `/DatasetTracker/04021~parcels~${COMMIT_A}/listTransformWork`,
-      { transformId: "taxes", statuses: ["failed"], offset: 0, limit: 25 },
-    );
+    let failedWork: TransformWorkPage | null = null;
+    for (let i = 0; i < 20; i++) {
+      failedWork = await inspect<TransformWorkPage>(
+        `/DatasetTracker/04021~parcels~${COMMIT_A}/listTransformWork`,
+        { transformId: "taxes", statuses: ["failed"], offset: 0, limit: 25 },
+      );
+      if (failedWork?.items.length === 1) break;
+      await wait(50);
+    }
     assert.equal(failedWork?.items.length, 1);
     const archiveId = failedWork!.items[0].archiveId;
     const retainedArchive = await inspect<InputArchiveStatus>(
@@ -1451,27 +1501,705 @@ test(
   },
 );
 
-test("README shared-mode YAML examples validate against readConfig", async () => {
+async function setupRealPublisherHeartbeat(
+  t: TestContext,
+  options?: {
+    cliWrapper?: (
+      base: ReturnType<typeof fakePublishCli>,
+      planCommit: () => string,
+    ) => Cli;
+    atlas?: AtlasClient;
+  },
+) {
+  const root = await mkdtemp(join(tmpdir(), "shared-hb-pub-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const listPath = join(root, "pinal.csv");
+  await writeFile(listPath, "parcel_id\n100\n");
+
+  let dryRun = false;
+  let generation = 1;
+  let activeCommit = COMMIT_A;
+  const planReport = (commit: string) => ({
+    command: "prepare",
+    operation: "plan",
+    input: { state: "AZ", county: "pinal", data_groups: ["County"] },
+    version: 1,
+    config_commit: commit,
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms: { property: { dataset: "parcels" } },
+    publications: { County: ["property"] },
+  });
+
+  const baseCli = fakePublishCli(planReport(COMMIT_A));
+  const defaultCli: Cli = async (args, timeout, env) => {
+    if (args[0] === "prepare" && args.includes("--plan"))
+      return { ok: true, report: planReport(activeCommit) };
+    return baseCli.cli(args, timeout, env);
+  };
+  const cli: Cli = options?.cliWrapper
+    ? options.cliWrapper(
+        { cli: defaultCli, uploads: baseCli.uploads },
+        () => activeCommit,
+      )
+    : defaultCli;
+
+  const pages = new Map<string, CountyPage>();
+  const prState = new Map<string, "open" | "closed" | "merged">();
+  const prBranch = new Map<string, string>();
+  const proposals: Parameters<NonNullable<AtlasClient["propose"]>>[0][] = [];
+  const defaultAtlas: AtlasClient = {
+    page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
+    propose: async (p) => {
+      proposals.push(structuredClone(p));
+      const existing = prBranch.get(p.branch);
+      if (existing && prState.get(existing) === "open") return existing;
+      const pr = `https://github.com/${p.repo}/pull/${proposals.length}`;
+      prBranch.set(p.branch, pr);
+      prState.set(pr, "open");
+      return pr;
+    },
+    status: async (_repo, pr) => prState.get(pr) ?? "closed",
+  };
+  const atlas = options?.atlas ?? defaultAtlas;
+
+  const makeCfg = () =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        heartbeat: { url: HB_URL, ipAddress: "203.0.113.7" },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            generation,
+            state: "AZ",
+            hosts: ["assessor.pinal.example.org"],
+            dataGroups: ["County"],
+            retryMs: 1000,
+            sources: {
+              assessor: {
+                list: listPath,
+                pacing: { minGapMs: 100, concurrency: 1 },
+              },
+            },
+            publish: {
+              enabled: true,
+              dryRun,
+              atlasRepo: "elephant-xyz/atlas",
+              schedule: { cron: "0 * * * *", timeZone: "UTC" },
+            },
+          },
+        },
+      }),
+    );
+
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    {
+      state: "AZ",
+      hosts: ["assessor.pinal.example.org"],
+      dataGroups: ["County"],
+      sources: {
+        assessor: {
+          list: listPath,
+          pacing: { minGapMs: 100, concurrency: 1 },
+        },
+      },
+      publish: {
+        enabled: true,
+        dryRun: false,
+        atlasRepo: "elephant-xyz/atlas",
+        schedule: { cron: "0 * * * *", timeZone: "UTC" },
+      },
+    },
+    cli,
+    undefined,
+    atlas,
+    async () => makeCfg(),
+  );
+  t.after(() => runtime.close());
+
+  const artifacts = createArtifactStore({ provider: "filesystem", root });
+  const pubKey = sharedPublisherKey("04021", "County");
+  const handoffKey = publicationHandoffKey("04021", "County");
+  let expectedRecords = 1;
+  const completedByCommit = new Map<string, number>();
+
+  async function seedOutput(opts: {
+    configCommit?: string;
+    runId: string;
+    recordKey: string;
+    recordIndex?: number;
+    payload: string;
+    gen?: number;
+  }) {
+    const commit = opts.configCommit ?? activeCommit;
+    const recordIndex = opts.recordIndex ?? 1;
+    const tmpZip = join(
+      root,
+      `out-${commit.slice(0, 6)}-${opts.runId}-${recordIndex}.zip`,
+    );
+    await writeFile(tmpZip, opts.payload);
+    const inputArchiveId = sourceArchiveKey({
+      fips: "04021",
+      configCommit: commit,
+      sourceId: "assessor",
+      runId: opts.runId,
+      recordIndex,
+    });
+    const { archive } = await artifacts.putTransformOutput(
+      {
+        fips: "04021",
+        configCommit: commit,
+        datasetId: "parcels",
+        transformId: "property",
+        publicationGroup: "County",
+        inputArchiveId,
+      },
+      tmpZip,
+    );
+    await h.invoke("PublicationHandoff", handoffKey, "recordOutput", {
+      owner: "studio",
+      generation: opts.gen ?? generation,
+      configCommit: commit,
+      county: {
+        state: "AZ",
+        county: "pinal",
+        scriptCounty: "pinal",
+        fips: "04021",
+      },
+      publicationGroup: "County",
+      producer: {
+        datasetId: "parcels",
+        transformId: "property",
+        scriptPath: "states/AZ/pinal/transforms/property/handler.js",
+        scriptSha256: sha256("script:property"),
+      },
+      lineage: { inputArchiveId, recordKey: opts.recordKey },
+      archive,
+      cliVersion: "2.11.0-test",
+    });
+    completedByCommit.set(commit, (completedByCommit.get(commit) ?? 0) + 1);
+  }
+
+  async function reconcile() {
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+  }
+
+  async function runPublisher(opts?: { dryRun?: boolean }) {
+    return h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      pubKey,
+      "run",
+      opts ?? {},
+    );
+  }
+
+  async function repin(commit: string, nextGen: number) {
+    await h.invoke("HarvestFleet", "studio", "sourceDone", {
+      name: "pinal",
+      sourceId: "assessor",
+      again: false,
+    });
+    activeCommit = commit;
+    generation = nextGen;
+    await writeOwner(
+      join(root, "progress", "owners", "pinal.json"),
+      "studio",
+      nextGen,
+    );
+    await reconcile();
+  }
+
+  async function beatOnce() {
+    const cfg = makeCfg();
+    const sent: Heartbeat[] = [];
+    const pinned = await h.invoke<PinnedCountyPlan | null>(
+      "HarvestFleet",
+      "studio",
+      "pinnedPlan",
+      "pinal",
+    );
+    const fleet = await h.invoke<unknown>("HarvestFleet", "studio", "status");
+    const pub = await h.invoke<SharedPublisherStatus | null>(
+      "SharedPublisher",
+      pubKey,
+      "status",
+    );
+    const commit = pinned?.plan.configCommit ?? activeCommit;
+    const completed = completedByCommit.get(commit) ?? 0;
+    const send = (async (url: string, init: RequestInit) => {
+      if (url === HB_URL) {
+        sent.push(JSON.parse(String(init.body)).input as Heartbeat);
+        return Response.json({});
+      }
+      const path = new URL(url).pathname;
+      if (path === "/HarvestFleet/studio/status") return Response.json(fleet);
+      if (path === "/HarvestFleet/studio/pinnedPlan")
+        return Response.json(pinned);
+      if (path === "/SourceWorker/pinal~assessor/status")
+        return Response.json({
+          sourceId: "assessor",
+          mode: "direct",
+          configCommit: commit,
+          expected: expectedRecords,
+          prepared: expectedRecords,
+          listDone: true,
+        });
+      if (path === "/SitePacer/pinal~assessor/status")
+        return Response.json(IDLE_SITE);
+      if (path === `/DatasetTracker/04021~parcels~${commit}/status`)
+        return Response.json(
+          pinned
+            ? trackerFor(pinned.plan, "parcels", completed, {
+                property: { ready: 0, running: 0, failed: 0, completed },
+              })
+            : null,
+        );
+      if (path === `/TransformWorker/04021~parcels~property~${commit}/status`)
+        return Response.json({ pendingRetries: 0 });
+      if (path === `/SharedPublisher/${pubKey}/status`)
+        return Response.json(pub);
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    await heartbeats("http://ingress", async () => cfg, "k", send)();
+    assert.equal(sent.length, 1);
+    return sent[0];
+  }
+
+  return {
+    root,
+    h,
+    pubKey,
+    uploads: baseCli.uploads,
+    proposals,
+    setDryRun(v: boolean) {
+      dryRun = v;
+    },
+    setExpectedRecords(n: number) {
+      expectedRecords = n;
+    },
+    seedOutput,
+    reconcile,
+    runPublisher,
+    repin,
+    beatOnce,
+  };
+}
+
+test("real SharedPublisher + heartbeat: same-pin replacement through repeated dry runs then live never falsely completes, while legal cross-pin unchanged CID still completes", async (t) => {
+  const env = await setupRealPublisherHeartbeat(t);
+  await env.reconcile();
+
+  // 1. Publish initial record v1 on COMMIT_A.
+  await env.seedOutput({ runId: "r1", recordKey: "100", payload: "parcel-v1" });
+  const pub1 = await env.runPublisher();
+  assert.equal(pub1.stage, "published");
+  assert.equal(pub1.pending?.slotCount, 1);
+  const beat1 = await env.beatOnce();
+  assert.equal(beat1.status, "COMPLETED");
+  assert.equal(beat1.stages?.upload?.status, "COMPLETED");
+  assert.equal(beat1.stages?.publish?.status, "COMPLETED");
+
+  // 2. Replace the same slot on COMMIT_A without changing slot count (pinCursor 1 -> 2, activeSlots still 1).
+  await env.seedOutput({ runId: "r2", recordKey: "100", payload: "parcel-v2" });
+
+  // 3. Dry run #1 ("dry-run"), then repeated dry run #2 ("unchanged") with NEW lastBuild CID != OLD pending CID.
+  env.setDryRun(true);
+  const dry1 = await env.runPublisher();
+  assert.equal(dry1.stage, "dry-run");
+  const dry2 = await env.runPublisher();
+  assert.equal(dry2.stage, "unchanged");
+  assert.notEqual(dry2.lastBuild?.cid, dry2.pending?.cid);
+
+  // 4. Toggle back to live BEFORE live publisher runs: MUST stay RUNNING, NEVER COMPLETED!
+  env.setDryRun(false);
+  const afterToggle = await env.beatOnce();
+  assert.equal(afterToggle.status, "RUNNING");
+  assert.equal(afterToggle.stages?.publish?.status, "RUNNING");
+  assert.equal(afterToggle.stages?.upload?.status, "RUNNING");
+
+  // 5. Run live publisher on COMMIT_A -> updates PR with NEW CID -> COMPLETED.
+  const pub2 = await env.runPublisher();
+  assert.equal(pub2.stage, "published");
+  assert.equal(pub2.pending?.cid, dry2.lastBuild?.cid);
+  const afterLive = await env.beatOnce();
+  assert.equal(afterLive.status, "COMPLETED");
+  assert.equal(afterLive.stages?.upload?.status, "COMPLETED");
+  assert.equal(afterLive.stages?.publish?.status, "COMPLETED");
+
+  // 6. Legal cross-pin unchanged CID coverage (COMMIT_A -> COMMIT_B with identical parcel-v2):
+  //    uploads stay skipped (uploadedSlots === 0) and stage is "unchanged", yet CID/snapshot matches pending -> COMPLETED!
+  await env.repin(COMMIT_B, 2);
+  await env.seedOutput({
+    configCommit: COMMIT_B,
+    runId: "r-b1",
+    recordKey: "100",
+    payload: "parcel-v2",
+  });
+  const crossPin = await env.runPublisher();
+  assert.equal(crossPin.stage, "unchanged");
+  assert.equal(crossPin.counts.uploadedSlots, 0);
+  const crossPinBeat = await env.beatOnce();
+  assert.equal(crossPinBeat.status, "COMPLETED");
+  assert.equal(crossPinBeat.stages?.upload?.status, "COMPLETED");
+  assert.equal(crossPinBeat.stages?.publish?.status, "COMPLETED");
+});
+
+test("real SharedPublisher + heartbeat: replacement upload/build failures never report upload COMPLETED, while upload-succeeded + proposal-failed distinguishes upload COMPLETED and preserves partial progress", async (t) => {
+  let failHash = false;
+  let failUpload = false;
+  let failPropose = false;
+  const pages = new Map<string, CountyPage>();
+  const prState = new Map<string, "open" | "closed" | "merged">();
+  const prBranch = new Map<string, string>();
+  let proposalCount = 0;
+
+  const env = await setupRealPublisherHeartbeat(t, {
+    cliWrapper: (base) => async (args, timeout, envVars) => {
+      if (args[0] === "hash" && failHash)
+        return { ok: false, report: { error: "hash failed" } };
+      if (args[0] === "upload" && failUpload)
+        return { ok: false, report: { error: "CAR upload failed" } };
+      return base.cli(args, timeout, envVars);
+    },
+    atlas: {
+      page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
+      propose: async (p) => {
+        if (failPropose) throw Error("Atlas API 500");
+        proposalCount++;
+        const existing = prBranch.get(p.branch);
+        if (existing && prState.get(existing) === "open") return existing;
+        const pr = `https://github.com/${p.repo}/pull/${proposalCount}`;
+        prBranch.set(p.branch, pr);
+        prState.set(pr, "open");
+        return pr;
+      },
+      status: async (_repo, pr) => prState.get(pr) ?? "closed",
+    },
+  });
+  await env.reconcile();
+
+  // 1. Live publish of parcel 100 v1 -> COMPLETED 1/1.
+  await env.seedOutput({ runId: "r1", recordKey: "100", payload: "parcel-v1" });
+  assert.equal((await env.runPublisher()).stage, "published");
+  assert.equal((await env.beatOnce()).status, "COMPLETED");
+
+  // 2. Replace parcel 100 with v2 (same slot count = 1, pinCursor = 2) and fail at hash (before upload).
+  await env.seedOutput({ runId: "r2", recordKey: "100", payload: "parcel-v2" });
+  failHash = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  const hashFailedBeat = await env.beatOnce();
+  assert.equal(hashFailedBeat.status, "BLOCKED");
+  assert.equal(hashFailedBeat.stages?.upload?.status, "BLOCKED");
+  assert.equal(hashFailedBeat.stages?.publish?.status, "BLOCKED");
+
+  // 3. Hash succeeds, CAR upload fails -> prior uploadedSlots=1 MUST NOT mask upload failure!
+  failHash = false;
+  failUpload = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  const uploadFailedBeat = await env.beatOnce();
+  assert.equal(uploadFailedBeat.status, "BLOCKED");
+  assert.equal(uploadFailedBeat.stages?.upload?.status, "BLOCKED");
+  assert.equal(uploadFailedBeat.stages?.upload?.done_count, 0);
+  assert.equal(uploadFailedBeat.stages?.publish?.status, "BLOCKED");
+
+  // 4. Upload succeeds, then Atlas PR proposal fails -> upload COMPLETED (1/1), publish BLOCKED (0/1).
+  failUpload = false;
+  failPropose = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  const proposeFailedBeat = await env.beatOnce();
+  assert.equal(proposeFailedBeat.status, "BLOCKED");
+  assert.equal(proposeFailedBeat.stages?.upload?.status, "COMPLETED");
+  assert.equal(proposeFailedBeat.stages?.upload?.done_count, 1);
+  assert.equal(proposeFailedBeat.stages?.publish?.status, "BLOCKED");
+  assert.equal(proposeFailedBeat.stages?.publish?.done_count, 0);
+
+  // 5. Proposal succeeds -> COMPLETED (1/1).
+  failPropose = false;
+  assert.equal((await env.runPublisher()).stage, "published");
+  const recoveredBeat = await env.beatOnce();
+  assert.equal(recoveredBeat.status, "COMPLETED");
+  assert.equal(recoveredBeat.stages?.upload?.status, "COMPLETED");
+  assert.equal(recoveredBeat.stages?.publish?.status, "COMPLETED");
+
+  // 6. Add second distinct slot (1 -> 2): upload succeeds (2/2), proposal fails -> upload COMPLETED 2/2, publish BLOCKED 1/2 (old covered partial progress preserved).
+  env.setExpectedRecords(2);
+  await env.seedOutput({
+    runId: "r3",
+    recordKey: "200",
+    recordIndex: 2,
+    payload: "parcel-200-v1",
+  });
+  failPropose = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  const partialBeat = await env.beatOnce();
+  assert.equal(partialBeat.status, "BLOCKED");
+  assert.deepEqual(partialBeat.stages?.upload, {
+    status: "COMPLETED",
+    progress_type: "COUNT",
+    expected_count: 2,
+    done_count: 2,
+  });
+  assert.deepEqual(partialBeat.stages?.publish, {
+    status: "BLOCKED",
+    progress_type: "COUNT",
+    expected_count: 2,
+    done_count: 1,
+  });
+
+  // 7. Proposal succeeds -> COMPLETED 2/2.
+  failPropose = false;
+  assert.equal((await env.runPublisher()).stage, "published");
+  const allDone = await env.beatOnce();
+  assert.equal(allDone.status, "COMPLETED");
+  assert.equal(allDone.stages?.publish?.done_count, 2);
+});
+
+test("stale publisher failures and busy stages are ignored on a new pin, while pre-first-pin, pre-switch-pin, current publisher, and fleet owner/config/plan errors remain BLOCKED", async (t) => {
+  // Part A: Real SharedPublisher fails on COMMIT_A, repin to COMMIT_B -> stale failure ignored;
+  //         then check-pending-pr fails on COMMIT_B before switch-pin -> current failure preserved as BLOCKED!
+  let failUpload = true;
+  let failPrStatus = false;
+  const pages = new Map<string, CountyPage>();
+  const prState = new Map<string, "open" | "closed" | "merged">();
+  let prCount = 0;
+
+  const env = await setupRealPublisherHeartbeat(t, {
+    cliWrapper: (base) => async (args, timeout, envVars) => {
+      if (args[0] === "upload" && failUpload)
+        return { ok: false, report: { error: "CAR upload failed" } };
+      return base.cli(args, timeout, envVars);
+    },
+    atlas: {
+      page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
+      propose: async ({ repo }) => {
+        const pr = `https://github.com/${repo}/pull/${++prCount}`;
+        prState.set(pr, "open");
+        return pr;
+      },
+      status: async (_repo, pr) => {
+        if (failPrStatus) throw Error("GitHub status 502");
+        return prState.get(pr) ?? "closed";
+      },
+    },
+  });
+  await env.reconcile();
+
+  // 1. Fail on COMMIT_A -> current pin reports BLOCKED.
+  await env.seedOutput({ runId: "r1", recordKey: "100", payload: "v1" });
+  const failedA = await env.runPublisher();
+  assert.equal(failedA.activePin, COMMIT_A);
+  assert.equal(failedA.stage, "failed");
+  assert.equal((await env.beatOnce()).status, "BLOCKED");
+
+  // 2. Repin to COMMIT_B (publisher still holds stale activePin = COMMIT_A, stage = "failed") -> NOT BLOCKED!
+  await env.repin(COMMIT_B, 2);
+  await env.seedOutput({
+    configCommit: COMMIT_B,
+    runId: "r-b1",
+    recordKey: "100",
+    payload: "v1-b",
+  });
+  const afterRepin = await env.beatOnce();
+  assert.equal(afterRepin.status, "RUNNING");
+  assert.equal(afterRepin.stages?.upload?.status, "RUNNING");
+  assert.equal(afterRepin.stages?.publish?.status, "RUNNING");
+
+  // 3. Publish cleanly on COMMIT_B (creates open PR), repin back to COMMIT_A (gen 3),
+  //    then fail in check-pending-pr BEFORE switch-pin updates activePin -> MUST report BLOCKED!
+  failUpload = false;
+  assert.equal((await env.runPublisher()).stage, "published");
+  await env.repin(COMMIT_A, 3);
+  failPrStatus = true;
+  const failedPreSwitch = await env.runPublisher();
+  assert.equal(failedPreSwitch.stage, "failed");
+  assert.equal(failedPreSwitch.activePin, COMMIT_B); // switch-pin did not run yet
+  const preSwitchBeat = await env.beatOnce();
+  assert.equal(preSwitchBeat.status, "BLOCKED");
+  assert.equal(preSwitchBeat.stages?.publish?.status, "BLOCKED");
+
+  // Part B: Pre-first-pin publisher failure (activePin === undefined, stage === "blocked"),
+  //         stale busy stage on dryRun, and genuine HarvestFleet errors with stale publisher.
+  let dryRun = false;
+  let fleetStatus: Record<string, unknown> = {
+    counties: { pinal: "assigned" },
+  };
+  let pub: SharedPublisherStatus | null = null;
+  const planA: CountyPlan = {
+    ...pinalPlan(COMMIT_A),
+    dataGroups: ["County"],
+    transforms: { county: { dataset: "parcel_detail" } },
+    publications: { County: ["county"] },
+  };
+  const runFake = async () => {
+    const cfg = makeSharedConfig({
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        state: "AZ",
+        hosts: ["assessor.pinal.example.org"],
+        dataGroups: ["County"],
+        sources: { assessor: { list: "/tmp/pinal.csv" } },
+        publish: { enabled: true, dryRun, atlasRepo: "elephant-xyz/atlas" },
+      },
+    });
+    const c = cfg.counties.pinal;
+    assert.ok(c.dataGroups);
+    const pinned: PinnedCountyPlan = {
+      plan: planA,
+      fingerprint: planFingerprint("pinal", c),
+    };
+    const ingress = fakeIngress((path) => {
+      if (path === "/HarvestFleet/studio/status") return fleetStatus;
+      if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
+      if (path === "/SourceWorker/pinal~assessor/status")
+        return {
+          sourceId: "assessor",
+          mode: "direct",
+          configCommit: COMMIT_A,
+          expected: 1,
+          prepared: 1,
+          listDone: true,
+        };
+      if (path === "/SitePacer/pinal~assessor/status") return IDLE_SITE;
+      if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_A}/status`)
+        return trackerFor(planA, "parcel_detail", 1, {
+          county: { ready: 0, running: 0, failed: 0, completed: 1 },
+        });
+      if (path.startsWith("/TransformWorker/")) return { pendingRetries: 0 };
+      if (path === "/SharedPublisher/04021~county/status") return pub;
+      return undefined;
+    });
+    await heartbeats("http://ingress", async () => cfg, "k", ingress.send)();
+    return ingress.sent[0].beat;
+  };
+
+  // Pre-first-pin failure (activePin undefined, e.g. legacy adoption or fence blocked) -> BLOCKED!
+  pub = {
+    groupKey: "county",
+    stage: "blocked",
+    pinCursor: 0,
+    error: "Unreadable legacy state.json",
+    counts: {
+      ingestedWorks: 0,
+      activeSlots: 0,
+      publishedSlots: 0,
+      pendingSlots: 0,
+      uploadedSlots: 0,
+      legacyRecords: 0,
+    },
+  };
+  const preFirstPin = await runFake();
+  assert.equal(preFirstPin.status, "BLOCKED");
+  assert.equal(preFirstPin.stages?.publish?.status, "BLOCKED");
+
+  // Stale pin busy ("building") on dryRun -> ignored, does not prevent dryRun COMPLETED!
+  dryRun = true;
+  pub = pubStatus("County", "county", 1, {
+    activePin: COMMIT_B,
+    stage: "building",
+  });
+  const staleBusyDry = await runFake();
+  assert.equal(staleBusyDry.status, "COMPLETED");
+  assert.equal(staleBusyDry.stages?.upload?.status, "STOPPED");
+  assert.equal(staleBusyDry.stages?.publish?.status, "STOPPED");
+
+  // Genuine HarvestFleet owner/config/plan error remains BLOCKED even when publisher is stale.
+  dryRun = false;
+  pub = pubStatus("County", "county", 1, {
+    activePin: COMMIT_B,
+    stage: "failed",
+    error: "stale failure",
+  });
+  for (const fleetErrState of [
+    "owner mismatch",
+    "config error: bad host",
+    "plan error: missing manifest",
+  ]) {
+    fleetStatus = { counties: { pinal: fleetErrState } };
+    assert.equal((await runFake()).status, "BLOCKED", fleetErrState);
+  }
+});
+
+test("README shared-mode YAML examples validate against readConfig and required handler fields", async () => {
   const readme = await readFile(join(process.cwd(), "README.md"), "utf8");
   const startIdx = readme.indexOf("## Shared-input multi-group mining");
   assert.ok(startIdx >= 0);
-  const yamlBlocks = [
-    ...readme.slice(startIdx).matchAll(/```yaml\n([\s\S]*?)```/g),
-  ].map((m) => m[1]);
+  const sharedDoc = readme.slice(startIdx);
+  const yamlBlocks = [...sharedDoc.matchAll(/```yaml\n([\s\S]*?)```/g)].map(
+    (m) => m[1],
+  );
   assert.equal(yamlBlocks.length, 3);
 
   const prefix =
     "nodeId: studio\nstorage:\n  provider: filesystem\n  root: /var/lib/elephant-miner/storage\n";
-  const counties = yamlBlocks.flatMap((block) =>
-    Object.entries(readConfig(prefix + block).counties),
+  const counties = new Map(
+    yamlBlocks.flatMap((block) =>
+      Object.entries(readConfig(prefix + block).counties),
+    ),
   );
   assert.deepEqual(
-    counties.map(([name]) => name),
+    [...counties.keys()],
     ["pinal", "sacramento", "hillsborough"],
   );
   for (const [, c] of counties) {
-    assert.ok(c.dataGroups?.length);
+    assert.ok(isSharedInputCounty(c));
     assert.equal(c.publish?.enabled, true);
     assert.equal(c.publish?.dryRun, false);
   }
+
+  // Pinal: direct CSV source with consented host and all 3 groups.
+  const pinal = counties.get("pinal")!;
+  assert.ok(isSharedInputCounty(pinal));
+  assert.deepEqual(pinal.dataGroups, ["County", "Tax", "Sales History"]);
+  const pinalAssessor = resolveSourceConfig(pinal, "assessor");
+  assert.ok(pinalAssessor.list);
+  assert.ok(pinalAssessor.hosts.includes("app1.pinal.gov"));
+
+  // Sacramento: two date-list feeds into one publication, no unexpected params.
+  const sac = counties.get("sacramento")!;
+  assert.ok(isSharedInputCounty(sac));
+  assert.deepEqual(sac.dataGroups, ["Property Improvement"]);
+  for (const [sid, host] of [
+    ["permits_services1", "services1.arcgis.com"],
+    ["permits_services5", "services5.arcgis.com"],
+  ] as const) {
+    const src = resolveSourceConfig(sac, sid);
+    assert.ok(src.backfill && src.recent);
+    assert.equal(src.list, undefined);
+    assert.deepEqual(src.params, {});
+    assert.ok(src.hosts.includes(host));
+  }
+
+  // Hillsborough: 4 bulk feeds with required hcpa_sales.params.url and separate assembly params.
+  const hill = counties.get("hillsborough")!;
+  assert.ok(isSharedInputCounty(hill));
+  assert.deepEqual(hill.dataGroups, ["County"]);
+  for (const sid of ["hcpa_parcels", "hcpa_owners", "hcpa_exemptions"]) {
+    const src = resolveSourceConfig(hill, sid);
+    assert.ok(src.hosts.includes("services.arcgis.com"));
+    assert.equal(src.backfill, undefined);
+    assert.equal(src.recent, undefined);
+  }
+  const sales = resolveSourceConfig(hill, "hcpa_sales");
+  assert.ok(sales.hosts.includes("downloads.hcpafl.org"));
+  assert.deepEqual(Object.keys(sales.params), ["url"]);
+  assert.equal(typeof sales.params.url, "string");
+  const salesUrl = new URL(sales.params.url as string);
+  assert.equal(salesUrl.protocol, "https:");
+  assert.equal(salesUrl.hostname, "downloads.hcpafl.org");
+  assert.match(
+    salesUrl.pathname,
+    /^\/(?:.+\/)?allsales(?:[_-][0-9A-Za-z_-]+)?\.zip$/i,
+  );
+  const parcelsAsm = resolveAssemblyConfig(hill, "parcels");
+  assert.equal(parcelsAsm.params.tax_year, 2026);
+  assert.equal(parcelsAsm.params.buckets, 64);
+  assert.equal(parcelsAsm.timeoutMs, 3600000);
 });

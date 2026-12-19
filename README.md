@@ -350,7 +350,11 @@ Opt into shared-input multi-group mode by setting `dataGroups` on a county entry
 
 ### Prerequisites and credentials
 
-- Shared-input mode requires an `elephant-cli` build and county `manifest.yaml` definitions that support `prepare --plan`, `prepare list`/`fetch --source`, `prepare assemble --dataset`, and `transform --transform` pinned by `ELEPHANT_CLI_CONFIGURATIONS_REF`. Do not assume this CLI capability has shipped in a public release or that live county runs have been verified; when testing unreleased binaries or local manifests, set `ELEPHANT_CLI_BIN` and `ELEPHANT_CLI_CONFIGURATIONS` in the node environment (never in YAML).
+- Shared-input mode requires an `elephant-cli` build and county `manifest.yaml` definitions that support `prepare --plan`, `prepare list`/`fetch --source`, `prepare assemble --dataset`, and `transform --transform` pinned by `ELEPHANT_CLI_CONFIGURATIONS_REF`. Do not assume this CLI capability has shipped in a public release or that live county runs have been verified.
+- **CLI binary and configuration pinning (environment variables only, never YAML):**
+  - `ELEPHANT_CLI_BIN`: Set to an unreleased or locally verified `elephant-cli` binary path to bypass GitHub release checks; the node executes that binary as-is.
+  - `ELEPHANT_CLI_CONFIGURATIONS_REF`: Inherited during `prepare --plan` when set (otherwise `elephant-cli` resolves its configured upstream ref). `planCounty` requires an immutable 40-character hex `config_commit` SHA and pins it in `HarvestFleet`, after which every `prepare`, `assemble`, `transform`, and publish CLI call explicitly sets `ELEPHANT_CLI_CONFIGURATIONS_REF=<configCommit>` so no mixed revisions can run.
+  - Do **not** set `ELEPHANT_CLI_CONFIGURATIONS` for shared-input mode: a local checkout produces `config_commit: null`, which `planCounty` rejects, and conflicts with `ELEPHANT_CLI_CONFIGURATIONS_REF` execution pins.
 - Provide upload, Atlas, heartbeat, and storage credentials strictly via existing environment variables: `FILEBASE_ACCESS_KEY`/`FILEBASE_SECRET_KEY`/`FILEBASE_BUCKET` (or `IPFS_API`/`IPFS_API_TOKEN`), `ATLAS_GITHUB_TOKEN`, `HEARTBEAT_API_KEY`, and the AWS SDK credential chain when `storage.provider: s3`. Keep secrets out of `config.yaml`.
 - The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; keep `enabled: false` (or `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
 
@@ -426,7 +430,7 @@ counties:
       atlasRepo: elephant-xyz/atlas
 ```
 
-**3. Bulk feeds with offline assembly (`FL/Hillsborough` -> `County`):** Four bulk sources download into durable storage, then `DatasetAssembler` runs the manifest's `by_parcel` assembler offline using separate `assembly.<dataset>.params` and `assembly.<dataset>.timeoutMs`.
+**3. Bulk feeds with offline assembly (`FL/Hillsborough` -> `County`):** Four bulk sources download into durable storage, then `DatasetAssembler` runs the manifest's `by_parcel` assembler offline using separate `assembly.<dataset>.params` and `assembly.<dataset>.timeoutMs`. Because HCPA rotates dated `allsales_*.zip` filenames on `https://downloads.hcpafl.org/`, `sources.hcpa_sales.params.url` is required and never guessed — replace the dated `allsales_09_18_2026.zip` example below with the actual current official URL before running.
 
 ```yaml
 counties:
@@ -452,6 +456,9 @@ counties:
         pacing: { minGapMs: 1500, concurrency: 1 }
       hcpa_sales:
         hosts: [downloads.hcpafl.org]
+        params:
+          # Dated example (allsales_09_18_2026.zip); replace with the current official URL from https://downloads.hcpafl.org/
+          url: https://downloads.hcpafl.org/allsales_09_18_2026.zip
         timeoutMs: 600000
         pacing: { minGapMs: 1500, concurrency: 1 }
     assembly:
@@ -480,10 +487,17 @@ counties:
   - `artifacts/v1/<fips>/<configCommit>/datasets/<datasetId>/a-<hash>.zip` — assembled dataset archives (automatically deleted by `InputCleanup` once every downstream transform completes).
   - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted by `InputCleanup`).
 - **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, built CAR/table/Atlas outputs under `out/`, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
-- **Temporary local staging:** `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`, `data/assembly-work/`, and `data/transform-work/` hold transient working files and are reclaimed automatically after durable handoff or completion.
-- **S3 permissions:** Shared-mode S3 workers need `s3:PutObject`, `s3:GetObject` (which also authorizes `HeadObject`), and `s3:DeleteObject` on `artifacts/v1/<fips>/*` (for input creation, verified materialization, and automatic cleanup of `sources/` and `datasets/` inputs), `s3:GetObject`/`s3:PutObject` on `progress/owners/<county>.json`, and `s3:ListBucket` on the bucket so absent keys return 404/`NoSuchKey` rather than 403 during owner claims and cleanup checks.
+- **Local source ledgers/receipts vs transient staging:**
+  - `data/prepare-sources/<entry>/<sourceId>/<configCommit>/` mixes **persistent** local progress files — `.completed/list-fetched.jsonl` (fetched CSV row deduplication ledger), `.completed/<runId>.json` (run completion receipts), and `pending-handoff.json` (in-flight handoff state) — with **transient** per-run prepared ZIPs and working directories (`<runId>/prepared/*.zip`, `<runId>/records/*.json`, etc.). Prepared ZIPs and finished run directories are reclaimed automatically after durable handoff and completion, while `.completed/` ledgers and receipts stay on persistent local storage to prevent re-fetching rows/runs on the same pin.
+  - `data/assembly-work/` and `data/transform-work/` hold transient scratch files during active assembly/transform runs and are removed automatically on completion or retry cleanup.
+- **S3 permissions:** Shared-mode S3 workers need:
+  - `s3:PutObject` and `s3:GetObject` (which also authorizes `HeadObject`) on `artifacts/v1/<fips>/*` (for source/assembled inputs, durable validated transform outputs, and verified materialization).
+  - `s3:DeleteObject` scoped **only to input prefixes** `artifacts/v1/<fips>/*/sources/*` and `artifacts/v1/<fips>/*/datasets/*` (never grant `s3:DeleteObject` on `artifacts/v1/<fips>/*/transforms/*`).
+  - `s3:GetObject` and `s3:PutObject` on `progress/owners/<county>.json`.
+  - `s3:ListBucket` on the bucket so absent keys return 404/`NoSuchKey` rather than 403 during owner claims and cleanup checks.
+  - Artifact writes use conditional `IfNoneMatch: "*"` and input deletions use conditional `IfMatch: <ETag>`, so IAM policies must allow those conditional headers.
 - **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
-- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
+- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (plus `data/prepare-sources/<entry>/` if resuming an in-progress acquisition on the same pin without re-fetching, and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
 - **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
 
 ### Shared-mode heartbeats
@@ -497,19 +511,19 @@ counties:
 
 All shared-mode state is inspectable read-only over loopback Restate ingress (`http://127.0.0.1:18080`) using the exact Restate object keys (`groupKey` lowercases spaces to `_`, e.g. `sales_history`, `property_improvement`):
 
-| Path                                                                      | Body        | Information                                                                                                                                                   |
-| ------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                        |
-| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                      |
-| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                     |
-| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                            |
-| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                             |
-| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed }` counts |
-| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                        |
-| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Validation retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                                                       |
-| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                              |
-| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `error`, `nextRetryAt`, `legacyAdoption`      |
-| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`)                                              |
+| Path                                                                      | Body        | Information                                                                                                                                                                        |
+| ------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                             |
+| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                           |
+| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                                          |
+| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                 |
+| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                  |
+| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed }` counts                      |
+| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                                             |
+| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Validation retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                                                                            |
+| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                                                   |
+| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `errorPin`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption` |
+| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`)                                                                   |
 
 Example inspection flow (discover `configCommit` and IDs from `pinnedPlan`, then inspect workers, open vs merged PRs, and archive cleanup):
 

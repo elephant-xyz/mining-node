@@ -763,8 +763,15 @@ export function heartbeats(
       if (c.publish?.enabled) {
         const pub = publisherMap.get(group);
         const pubMatchesPin = pub?.activePin === plan.configCommit;
-        pubBlocked = pub?.stage === "failed" || pub?.stage === "blocked";
-        const pubBusy = pub?.stage === "ingesting" || pub?.stage === "building";
+        const pubCurrent =
+          pubMatchesPin ||
+          pub?.activePin === undefined ||
+          pub?.errorPin === plan.configCommit;
+        pubBlocked =
+          pubCurrent && (pub?.stage === "failed" || pub?.stage === "blocked");
+        const pubBusy =
+          pubMatchesPin &&
+          (pub.stage === "ingesting" || pub.stage === "building");
         const baseExpected = allFiniteExpected
           ? transformExpected
           : transformDoneCount;
@@ -781,21 +788,60 @@ export function heartbeats(
           stages.publish = countStage(publishExpected, 0, "STOPPED");
           pubDone = !pubBlocked && !pubBusy;
         } else {
-          const covered = (meta?: {
+          const build = pubMatchesPin ? pub.lastBuild : undefined;
+          const buildIsCurrent =
+            !!build &&
+            (build.configCommit === undefined ||
+              build.configCommit === plan.configCommit) &&
+            (build.pinCursor === undefined ||
+              build.pinCursor === pub!.pinCursor);
+          const matchesBuild = (meta: { cid: string; snapshotHash: string }) =>
+            !!build &&
+            buildIsCurrent &&
+            meta.cid === build.cid &&
+            meta.snapshotHash === build.snapshotHash;
+          const coversLatest = (meta?: {
             configCommit?: string;
             cid: string;
+            snapshotHash: string;
             slotCount: number;
-          }) =>
-            pubMatchesPin &&
-            meta &&
-            (meta.configCommit === plan.configCommit ||
-              (pub.stage === "unchanged" && meta.cid === pub.lastBuild?.cid))
+          }) => {
+            if (!pubMatchesPin || !meta) return undefined;
+            if (build) return matchesBuild(meta) ? meta.slotCount : undefined;
+            return meta.configCommit === plan.configCommit &&
+              pub.stage === "published"
               ? meta.slotCount
               : undefined;
-          const coveredSlots = covered(pub?.pending) ?? covered(pub?.last) ?? 0;
-          const uploadedSlots = !pubMatchesPin
-            ? 0
-            : Math.max(pub.counts.uploadedSlots, coveredSlots);
+          };
+          const latestPublishedSlots =
+            coversLatest(pub?.pending) ?? coversLatest(pub?.last);
+          const up = pubMatchesPin ? pub.lastUpload : undefined;
+          const latestUploadedSlots =
+            latestPublishedSlots ??
+            (up &&
+            up.configCommit === plan.configCommit &&
+            up.pinCursor === pub!.pinCursor &&
+            (!build || matchesBuild(up))
+              ? up.slots
+              : undefined);
+          const priorPinCovered = (meta?: {
+            configCommit?: string;
+            slotCount: number;
+          }) =>
+            pubMatchesPin && meta?.configCommit === plan.configCommit
+              ? meta.slotCount
+              : undefined;
+          const oldCoveredSlots =
+            priorPinCovered(pub?.pending) ?? priorPinCovered(pub?.last) ?? 0;
+          const priorUploaded =
+            up?.configCommit === plan.configCommit ? up.slots : 0;
+          const partialUploaded = Math.max(oldCoveredSlots, priorUploaded);
+          const coveredSlots =
+            latestPublishedSlots ??
+            (oldCoveredSlots < publishExpected ? oldCoveredSlots : 0);
+          const uploadedSlots =
+            latestUploadedSlots ??
+            (partialUploaded < publishExpected ? partialUploaded : 0);
           const readyForCommit =
             pubMatchesPin &&
             !pubBusy &&
@@ -813,7 +859,8 @@ export function heartbeats(
             : readyForCommit &&
                 (emptyComplete ||
                   (publishExpected > 0 &&
-                    coveredSlots >= publishExpected &&
+                    latestPublishedSlots !== undefined &&
+                    latestPublishedSlots >= publishExpected &&
                     (pub.stage === "published" || pub.stage === "unchanged")))
               ? "COMPLETED"
               : "RUNNING";
@@ -821,7 +868,9 @@ export function heartbeats(
           const uploadStatus: Status =
             readyForCommit &&
             (emptyComplete ||
-              (publishExpected > 0 && uploadedSlots >= publishExpected))
+              (publishExpected > 0 &&
+                latestUploadedSlots !== undefined &&
+                latestUploadedSlots >= publishExpected))
               ? "COMPLETED"
               : pubBlocked
                 ? "BLOCKED"

@@ -89,6 +89,24 @@ export type SharedPublisherCounts = {
 
 export type LegacyAdoptionSummary = CatalogLegacyAdoption;
 
+export type SharedPublishBuild = {
+  snapshotHash: string;
+  cid: string;
+  slots: number;
+  at: number;
+  configCommit?: string;
+  pinCursor?: number;
+};
+
+export type SharedPublishUpload = {
+  snapshotHash: string;
+  cid: string;
+  slots: number;
+  at: number;
+  configCommit: string;
+  pinCursor: number;
+};
+
 export type SharedPublisherStatus = DueState & {
   county?: CanonicalCounty;
   publicationGroup?: string;
@@ -96,6 +114,7 @@ export type SharedPublisherStatus = DueState & {
   stage: SharedPublishStage;
   reason?: "schedule" | "manual";
   activePin?: string;
+  errorPin?: string;
   pinCursor: number;
   cliVersion?: string;
   error?: string;
@@ -105,7 +124,8 @@ export type SharedPublisherStatus = DueState & {
   counts: SharedPublisherCounts;
   pending?: SharedPublishPending;
   last?: SharedPublishLast;
-  lastBuild?: { snapshotHash: string; cid: string; slots: number; at: number };
+  lastBuild?: SharedPublishBuild;
+  lastUpload?: SharedPublishUpload;
   legacyAdoption?: LegacyAdoptionSummary;
   updatedAt?: number;
 };
@@ -433,7 +453,12 @@ export function sharedPublisher(deps: {
     expectations?: SharedPublishNudgeInput,
   ): Promise<
     | { ok: true; assignment: FencedAssignment }
-    | { ok: false; kind: "inactive" | "blocked"; reason: string }
+    | {
+        ok: false;
+        kind: "inactive" | "blocked";
+        reason: string;
+        configCommit?: string;
+      }
   > {
     const resolved = await ctx.run("fence-config:" + stepLabel, () =>
       resolveLiveConfig(fips, gKey),
@@ -461,6 +486,7 @@ export function sharedPublisher(deps: {
         ok: false,
         kind: "blocked",
         reason: `Active plan does not bind ${match.county.state}/${match.county.county} (${fips}) ${match.publicationGroup}`,
+        configCommit: plan.configCommit,
       };
     if (
       expectations?.expectedConfigCommit &&
@@ -518,12 +544,14 @@ export function sharedPublisher(deps: {
   ): { status: SharedPublisherStatus; again: boolean } {
     if (failure.kind === "aborted") {
       s.stage = "idle";
+      delete s.errorPin;
       s.updatedAt = at;
       ctx.set("status", s);
       return { status: publicStatus(s), again: false };
     }
     s.stage = failure.kind;
     s.error = failure.error.slice(0, 500);
+    s.errorPin = assignment.plan.configCommit;
     s.failingSince ??= at;
     if (options?.updateAttempt) s.lastAttempt = at;
     s.updatedAt = at;
@@ -555,6 +583,7 @@ export function sharedPublisher(deps: {
   ) {
     s.stage = stage;
     s.lastAttempt = at;
+    delete s.errorPin;
     delete s.failingSince;
     delete s.retryAttempt;
     delete s.nextRetryAt;
@@ -581,6 +610,8 @@ export function sharedPublisher(deps: {
         s.stage = "blocked";
         s.fenceBlocked = true;
         s.error = fenced.reason.slice(0, 500);
+        if (fenced.configCommit) s.errorPin = fenced.configCommit;
+        else delete s.errorPin;
         s.failingSince ??= now;
         s.updatedAt = now;
         ctx.set("status", s);
@@ -592,6 +623,7 @@ export function sharedPublisher(deps: {
       if (s.stage === "blocked") {
         s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
         delete s.error;
+        delete s.errorPin;
         delete s.failingSince;
       }
     }
@@ -928,6 +960,7 @@ export function sharedPublisher(deps: {
       if (prCheck.outcome !== "open") {
         delete s.pending;
         s.counts.pendingSlots = 0;
+        if (prCheck.outcome === "closed") delete s.lastUpload;
         if (prCheck.outcome === "merged" && prCheck.last) {
           s.last = prCheck.last;
           s.counts.publishedSlots =
@@ -960,11 +993,13 @@ export function sharedPublisher(deps: {
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
       s.counts.uploadedSlots = 0;
+      delete s.lastUpload;
       delete s.retryAttempt;
       delete s.nextRetryAt;
     }
     s.reason = reason;
     delete s.error;
+    delete s.errorPin;
     ctx.set("status", s);
 
     // Step 2: Bounded paged ingestion from PublicationHandoff.listOutputs for active pin only.
@@ -1265,6 +1300,8 @@ export function sharedPublisher(deps: {
           cid: buildStep.cid,
           slots: buildStep.records,
           at,
+          configCommit: plan.configCommit,
+          pinCursor: s.pinCursor,
         };
       }
       if (buildStep.action === "recovered-published") {
@@ -1282,8 +1319,17 @@ export function sharedPublisher(deps: {
     if (buildStep.reconciled?.last) {
       s.last = buildStep.reconciled.last;
       s.counts.publishedSlots = buildStep.reconciled.publishedSlots;
-      ctx.set("status", s);
     }
+    s.lastBuild = {
+      snapshotHash: buildStep.snapshotHash,
+      cid: buildStep.cid,
+      slots: buildStep.records,
+      at,
+      configCommit: plan.configCommit,
+      pinCursor: s.pinCursor,
+    };
+    delete s.lastUpload;
+    ctx.set("status", s);
 
     const refenceLive = async (label: string) => {
       const check = await fence(ctx, fips, gKey, label, {
@@ -1332,7 +1378,16 @@ export function sharedPublisher(deps: {
         { updateAttempt: true, scheduleRetry: true },
       );
 
+    const uploadedAt = await ctx.date.now();
     s.counts.uploadedSlots = buildStep.records;
+    s.lastUpload = {
+      snapshotHash: buildStep.snapshotHash,
+      cid: buildStep.cid,
+      slots: buildStep.records,
+      at: uploadedAt,
+      configCommit: plan.configCommit,
+      pinCursor: s.pinCursor,
+    };
     ctx.set("status", s);
 
     // Step 6: Re-fence before Atlas PR proposal.
@@ -1451,6 +1506,7 @@ export function sharedPublisher(deps: {
 
     if (proposeStep.action === "reconciled") {
       delete s.pending;
+      delete s.lastUpload;
       s.counts.pendingSlots = 0;
       if (proposeStep.outcome === "merged" && proposeStep.last) {
         s.last = proposeStep.last;
@@ -1477,6 +1533,8 @@ export function sharedPublisher(deps: {
       cid: buildStep.cid,
       slots: buildStep.records,
       at: doneAt,
+      configCommit: plan.configCommit,
+      pinCursor: s.pinCursor,
     };
     s.pending = { ...proposeStep.pending, proposedAt: doneAt };
     s.counts.pendingSlots = buildStep.records;
