@@ -356,9 +356,7 @@ export type Config = Omit<z.infer<typeof schema>, "counties"> & {
   counties: Record<string, CountyConfig>;
 };
 export type County = CountyConfig & { county: string };
-export type LegacyCounty = Extract<CountyConfig, { dataGroup: string }> & {
-  county: string;
-};
+export type LegacyCounty = Extract<County, { dataGroup: string }>;
 type ResolvedSourceKeys =
   | "site"
   | "hosts"
@@ -531,8 +529,13 @@ export function readConfig(yaml: string): Config {
     )
       throw Error(name + " publish needs this node and a schedule or backfill");
     if (isSharedInputCounty(c)) {
-      const resolvedSources: { label: string; target: ResolvedSourceConfig }[] =
-        [];
+      if (c.enabled) {
+        if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
+        validateBackfill(name, name, c.backfill);
+        recordGroup(c.pacing.group);
+        if (!Object.keys(c.sources).length)
+          enabledEndpoints.push({ label: name, target: c });
+      }
       for (const [sourceId, override] of Object.entries(c.sources)) {
         const label = `${name}.${sourceId}`;
         for (const host of override.hosts ?? [])
@@ -540,22 +543,12 @@ export function readConfig(yaml: string): Config {
             throw Error(`${label} host ${host} is not in county hosts`);
         if (override.list && (override.backfill || override.recent))
           throw Error(label + " takes a list or dates, not both");
-        const resolved = resolveSourceConfig(c, sourceId);
-        validateAccess(label, resolved, c.enabled);
-        if (c.enabled) validateBackfill(label, name, override.backfill);
-        resolvedSources.push({ label, target: resolved });
-      }
-      if (!c.enabled) continue;
-      if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
-      validateBackfill(name, name, c.backfill);
-      recordGroup(c.pacing.group);
-      if (resolvedSources.length) {
-        for (const entry of resolvedSources) {
-          recordSite(entry.target.site, entry.target.pacing);
-          enabledEndpoints.push(entry);
-        }
-      } else {
-        enabledEndpoints.push({ label: name, target: c });
+        const target = resolveSourceConfig(c, sourceId);
+        validateAccess(label, target, c.enabled);
+        if (!c.enabled) continue;
+        validateBackfill(label, name, override.backfill);
+        recordSite(target.site, target.pacing);
+        enabledEndpoints.push({ label, target });
       }
       continue;
     }
