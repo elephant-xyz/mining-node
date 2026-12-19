@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   copyFile,
   lstat,
   mkdir,
   readFile,
-  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -44,10 +43,15 @@ import {
   publicationHandoffKey,
   validateHandoffInput,
   type ValidatedOutputProducer,
-  type ValidatedOutputRecord,
 } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
+import {
+  SharedPublisherCatalog,
+  type CatalogLegacyRecord,
+  type CatalogWork,
+  type ExpectedCatalogProgress,
+} from "./shared-publisher-catalog.ts";
 
 const INGEST_PAGE_SIZE = 50;
 const MAX_INGEST_PAGES_PER_TURN = 4;
@@ -158,35 +162,6 @@ type PublisherState = SharedPublisherStatus & {
   fenceBlocked?: boolean;
 };
 
-type CatalogWork = Omit<ValidatedOutputRecord, "owner" | "generation">;
-
-type CatalogLegacyRecord = {
-  sha256: string;
-  bytes: number;
-};
-
-type CatalogPending = SharedPublishPending & {
-  slots: Record<string, string>; // slotId -> workId
-  legacyNames: string[];
-};
-
-// ponytail: single JSON catalog holds deduplicated works + slot->workId refs (~500 bytes/work);
-// ceiling is ~500k active works (V8 string limit) and quadratic per-page full-file rewrite cost on large initial ingests before a chunked/SQLite index is needed.
-type Catalog = {
-  activePin?: string;
-  pinCursor: number;
-  ingestedWorks: number;
-  works: Record<string, CatalogWork>;
-  stagedSlots: Record<string, string>; // slotId -> workId
-  publishedSlots: Record<string, string>; // slotId -> workId
-  legacyRecords: Record<string, CatalogLegacyRecord>;
-  publishedLegacyNames: string[];
-  legacyAdoption?: LegacyAdoptionSummary;
-  pending?: CatalogPending;
-  cids: string[];
-  last?: SharedPublishLast;
-};
-
 type FencedAssignment = {
   entryName: string;
   county: CanonicalCounty;
@@ -206,9 +181,6 @@ type StepFailure = {
 
 class AssignmentAborted extends Error {}
 
-const byKey = ([a]: [string, unknown], [b]: [string, unknown]) =>
-  a < b ? -1 : a > b ? 1 : 0;
-
 function classifyStepError(e: unknown): StepFailure {
   if (e instanceof AssignmentAborted)
     return { ok: false, kind: "aborted", error: e.message };
@@ -221,33 +193,12 @@ function classifyStepError(e: unknown): StepFailure {
   };
 }
 
-function pendingSummary({
-  slots: _slots,
-  legacyNames: _legacyNames,
-  ...summary
-}: CatalogPending): SharedPublishPending {
-  return summary;
-}
-
 function parseKey(key: string): { fips: string; groupKey: string } {
   const parts = key.split("~");
   if (parts.length !== 2 || !/^[a-z0-9_]+$/.test(parts[1]))
     throw new r.TerminalError("Invalid SharedPublisher key: " + key);
   assertFips(parts[0]);
   return { fips: parts[0], groupKey: parts[1] };
-}
-
-function emptyCatalog(): Catalog {
-  return {
-    pinCursor: 0,
-    ingestedWorks: 0,
-    works: {},
-    stagedSlots: {},
-    publishedSlots: {},
-    legacyRecords: {},
-    publishedLegacyNames: [],
-    cids: [],
-  };
 }
 
 function emptyStatus(gKey: string): PublisherState {
@@ -266,78 +217,55 @@ function emptyStatus(gKey: string): PublisherState {
   };
 }
 
-function pruneWorks(catalog: Catalog) {
-  const live = new Set<string>([
-    ...Object.values(catalog.publishedSlots),
-    ...Object.values(catalog.stagedSlots),
-    ...Object.values(catalog.pending?.slots ?? {}),
-  ]);
-  for (const workId of Object.keys(catalog.works))
-    if (!live.has(workId)) delete catalog.works[workId];
+function expectedProgress(
+  s: PublisherState,
+  options?: { allowClearedPending?: boolean },
+): ExpectedCatalogProgress {
+  return {
+    legacyChecked: Boolean(s.legacyAdoption?.checked),
+    activePin: s.activePin,
+    pinCursor: s.pinCursor,
+    ingestedWorks: s.counts.ingestedWorks,
+    hasPending: Boolean(s.pending),
+    hasLast: Boolean(s.last),
+    publishedSlots: s.counts.publishedSlots,
+    legacyRecords: s.counts.legacyRecords,
+    allowClearedPending: options?.allowClearedPending,
+  };
 }
 
 async function withCatalog<T>(
   work: string,
-  fn: (catalog: Catalog, save: () => Promise<void>) => Promise<T>,
+  expected: ExpectedCatalogProgress | undefined,
+  fn: (catalog: SharedPublisherCatalog) => Promise<T>,
 ): Promise<T> {
-  const catalogPath = join(work, "catalog.json");
   const release = await lock(work);
   try {
-    const catalog = await readJson<Catalog>(catalogPath, emptyCatalog());
-    return await fn(catalog, async () => {
-      pruneWorks(catalog);
-      const tmp = `${catalogPath}.${randomUUID()}.tmp`;
-      await writeFile(tmp, JSON.stringify(catalog));
-      await rename(tmp, catalogPath);
-    });
+    const catalog = (await SharedPublisherCatalog.open(work, {
+      createIfMissing: true,
+      expected,
+    }))!;
+    try {
+      return await fn(catalog);
+    } finally {
+      catalog.close();
+    }
   } finally {
     await release();
   }
 }
 
-function computeSnapshotHash(
-  slots: Record<string, string>,
-  works: Record<string, CatalogWork>,
-  legacyRecords: Record<string, CatalogLegacyRecord> = {},
+function computeLegacySnapshotHash(
+  legacyRecords: Record<string, CatalogLegacyRecord>,
+  names: readonly string[],
 ): string {
   const hash = createHash("sha256");
-  for (const [slotId, workId] of Object.entries(slots).sort(byKey)) {
-    const entry = works[workId];
-    if (!entry)
-      throw new Blocked(`Missing catalog work ${workId} for ${slotId}`);
-    hash.update(
-      JSON.stringify([
-        "slot",
-        slotId,
-        workId,
-        entry.archive.sha256,
-        entry.archive.bytes,
-      ]) + "\n",
-    );
-  }
-  for (const [name, rec] of Object.entries(legacyRecords).sort(byKey)) {
+  for (const name of [...names].sort()) {
+    const rec = legacyRecords[name];
+    if (!rec) throw new Blocked(`Missing legacy record ${name}`);
     hash.update(JSON.stringify(["legacy", name, rec.sha256, rec.bytes]) + "\n");
   }
   return hash.digest("hex");
-}
-
-function effectiveSlotsOf(catalog: Catalog): Record<string, string> {
-  return { ...catalog.publishedSlots, ...catalog.stagedSlots };
-}
-
-function countChanged(
-  effective: Record<string, string>,
-  published: Record<string, string>,
-  legacyRecords: Record<string, CatalogLegacyRecord>,
-  publishedLegacyNames: string[],
-): number {
-  let changed = 0;
-  for (const [slotId, workId] of Object.entries(effective))
-    if (published[slotId] !== workId) changed++;
-  const pubLegacy = new Set(publishedLegacyNames);
-  for (const name of Object.keys(legacyRecords))
-    if (!pubLegacy.has(name)) changed++;
-  return changed;
 }
 
 async function readLegacyAtlasPages(legacyDir: string) {
@@ -419,14 +347,6 @@ function publicStatus({
   ...rest
 }: PublisherState): SharedPublisherStatus {
   return rest;
-}
-
-function mergeCids(
-  target: string[],
-  incoming: readonly (string | undefined)[],
-) {
-  for (const cid of incoming)
-    if (cid && !target.includes(cid)) target.push(cid);
 }
 
 export function sharedPublisher(deps: {
@@ -575,10 +495,19 @@ export function sharedPublisher(deps: {
     return { ok: true, assignment: { ...match, plan } };
   }
 
+  function foreignCidBlocked(
+    county: CanonicalCounty,
+    gKey: string,
+    foreignCid: string,
+  ) {
+    return `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`;
+  }
+
   async function verifyBeforeSideEffect(
     assignment: FencedAssignment,
     requireLive: boolean,
-  ): Promise<void> {
+    foreignCid?: string | null,
+  ): Promise<Omit<FencedAssignment, "plan">> {
     const resolved = await resolveLiveConfig(
       assignment.county.fips,
       assignment.groupKey,
@@ -597,6 +526,11 @@ export function sharedPublisher(deps: {
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
+    if (requireLive && foreignCid && !live.publish.allowReplace)
+      throw new Blocked(
+        foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
+      );
+    return live;
   }
 
   function recordFailure(
@@ -749,20 +683,21 @@ export function sharedPublisher(deps: {
             `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
           );
 
-        return withCatalog(work, async (catalog, save) => {
-          const summary = () => ({
-            ok: true as const,
-            adoption: catalog.legacyAdoption!,
-            legacyCount: Object.keys(catalog.legacyRecords).length,
-            last: catalog.last,
-            pending: catalog.pending
-              ? pendingSummary(catalog.pending)
-              : undefined,
-          });
-          if (catalog.legacyAdoption?.checked) return summary();
+        return withCatalog(work, expectedProgress(s), async (catalog) => {
+          const summary = () => {
+            const meta = catalog.readMeta();
+            const counts = catalog.readCounts();
+            return {
+              ok: true as const,
+              adoption: meta.legacyAdoption!,
+              legacyCount: counts.legacyRecords,
+              last: meta.last,
+              pending: meta.pending,
+            };
+          };
+          if (catalog.readMeta().legacyAdoption?.checked) return summary();
           if (!candidates.length) {
-            catalog.legacyAdoption = { checked: true };
-            await save();
+            catalog.saveLegacyAdoption({ adoption: { checked: true } });
             return summary();
           }
 
@@ -824,60 +759,64 @@ export function sharedPublisher(deps: {
             legacyRecords[name] = { sha256: fileSha, bytes };
           }
 
-          catalog.legacyRecords = legacyRecords;
-          catalog.publishedLegacyNames = [
+          const publishedLegacyNames = [
             ...new Set(legacyState.published ?? []),
           ].sort();
-          mergeCids(catalog.cids, [
-            ...legacyState.cids,
-            legacyState.last?.cid,
-            legacyState.pending?.cid,
-          ]);
-          const legacyHash = (names: string[]) =>
-            computeSnapshotHash(
-              {},
-              {},
-              Object.fromEntries(names.map((n) => [n, legacyRecords[n]])),
-            );
+          const last: SharedPublishLast | undefined = legacyState.last?.cid
+            ? {
+                pr: legacyState.last.pr,
+                cid: legacyState.last.cid,
+                snapshotHash: computeLegacySnapshotHash(
+                  legacyRecords,
+                  publishedLegacyNames,
+                ),
+                slotCount: publishedLegacyNames.length,
+                publishedAt: now,
+              }
+            : undefined;
 
-          if (legacyState.last?.cid) {
-            catalog.last = {
-              pr: legacyState.last.pr,
-              cid: legacyState.last.cid,
-              snapshotHash: legacyHash(catalog.publishedLegacyNames),
-              slotCount: catalog.publishedLegacyNames.length,
-              publishedAt: now,
-            };
-          }
+          const pendingLegacyNames = legacyState.pending
+            ? [
+                ...new Set([
+                  ...publishedLegacyNames,
+                  ...legacyState.pending.names,
+                ]),
+              ].sort()
+            : [];
+          const pending: SharedPublishPending | undefined = legacyState.pending
+            ? {
+                pr: legacyState.pending.pr,
+                cid: legacyState.pending.cid,
+                snapshotHash: computeLegacySnapshotHash(
+                  legacyRecords,
+                  pendingLegacyNames,
+                ),
+                slotCount: pendingLegacyNames.length,
+                changedCount: legacyState.pending.names.length,
+                proposedAt: now,
+              }
+            : undefined;
 
-          if (legacyState.pending) {
-            const pendingLegacyNames = [
-              ...new Set([
-                ...catalog.publishedLegacyNames,
-                ...legacyState.pending.names,
-              ]),
-            ].sort();
-            catalog.pending = {
-              pr: legacyState.pending.pr,
-              cid: legacyState.pending.cid,
-              snapshotHash: legacyHash(pendingLegacyNames),
-              slotCount: pendingLegacyNames.length,
-              changedCount: legacyState.pending.names.length,
-              proposedAt: now,
-              slots: {},
-              legacyNames: pendingLegacyNames,
-            };
-          }
-
-          catalog.legacyAdoption = {
-            checked: true,
-            adopted: {
-              sourceWorkDir: legacyDir,
-              recordCount: validatedNames.length,
-              adoptedAt: now,
+          catalog.saveLegacyAdoption({
+            adoption: {
+              checked: true,
+              adopted: {
+                sourceWorkDir: legacyDir,
+                recordCount: validatedNames.length,
+                adoptedAt: now,
+              },
             },
-          };
-          await save();
+            legacyRecords,
+            publishedLegacyNames,
+            pendingLegacyNames,
+            cids: [
+              ...legacyState.cids,
+              legacyState.last?.cid,
+              legacyState.pending?.cid,
+            ],
+            last,
+            pending,
+          });
           return summary();
         });
       });
@@ -922,6 +861,67 @@ export function sharedPublisher(deps: {
     else delete s.forceDryRun;
     const effectiveDryRun = forceDryRun || publish.dryRun;
 
+    const atlasPath = `counties/${county.state}/${county.county}.json`;
+
+    async function reconcilePendingOnCatalog(
+      catalog: SharedPublisherCatalog,
+      atlas: AtlasClient,
+      prStatus: "open" | "closed" | "merged",
+      pendingRef: { pr: string; cid: string },
+      options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
+    ): Promise<{
+      outcome: "open" | "closed" | "merged";
+      last?: SharedPublishLast;
+      publishedSlots?: number;
+    }> {
+      if (prStatus === "open") return { outcome: "open" };
+      if (prStatus === "closed") {
+        if (!options?.keepAttemptCid) await catalog.clearPending();
+        return { outcome: "closed" };
+      }
+      const page = await atlas.page(publish.atlasRepo, atlasPath);
+      const liveCid = page?.groups?.[gKey]?.cid;
+      const meta = catalog.readMeta();
+      if (liveCid && meta.pending?.cid === liveCid) {
+        const promoted = await catalog.promotePendingToPublished(
+          now,
+          pendingRef.pr,
+          options?.keepAttemptCid,
+        );
+        return { outcome: "merged", ...promoted };
+      }
+      if (
+        liveCid &&
+        liveCid !== options?.keepAttemptCid &&
+        catalog.readAttempt(liveCid)
+      ) {
+        const promoted = await catalog.promoteAttemptToPublished(
+          liveCid,
+          now,
+          pendingRef.pr,
+          options?.keepAttemptCid,
+        );
+        return { outcome: "merged", ...promoted };
+      }
+      if (!meta.pending && meta.last?.pr === pendingRef.pr) {
+        return {
+          outcome: "merged",
+          last: meta.last,
+          publishedSlots: catalog.readCounts().publishedSlots,
+        };
+      }
+      if (liveCid && !catalog.hasCid(liveCid)) {
+        if (!options?.keepAttemptCid) await catalog.clearPending();
+        return { outcome: "closed" };
+      }
+      if (options?.strictMergeMatch !== false) {
+        throw Error(
+          `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
+        );
+      }
+      return { outcome: "closed" };
+    }
+
     // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
     if (s.pending && !effectiveDryRun) {
       const prCheck = await step("check-pending-pr", async () => {
@@ -933,36 +933,19 @@ export function sharedPublisher(deps: {
         const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
         if (prStatus === "open")
           return { ok: true as const, outcome: "open" as const };
-        return withCatalog(work, async (catalog, save) => {
-          if (prStatus === "closed") {
-            delete catalog.pending;
-            await save();
-            return { ok: true as const, outcome: "closed" as const };
-          }
-          const mergedPending = catalog.pending;
-          if (mergedPending) {
-            catalog.publishedSlots = { ...mergedPending.slots };
-            catalog.publishedLegacyNames = [...mergedPending.legacyNames];
-            mergeCids(catalog.cids, [mergedPending.cid]);
-            catalog.last = {
-              pr: mergedPending.pr,
-              cid: mergedPending.cid,
-              snapshotHash: mergedPending.snapshotHash,
-              configCommit: mergedPending.configCommit,
-              slotCount: mergedPending.slotCount,
-              publishedAt: now,
-            };
-            delete catalog.pending;
-            await save();
-            return {
-              ok: true as const,
-              outcome: "merged" as const,
-              last: catalog.last,
-              publishedSlots: Object.keys(catalog.publishedSlots).length,
-            };
-          }
-          return { ok: true as const, outcome: "merged" as const };
-        });
+        return withCatalog(
+          work,
+          expectedProgress(s, { allowClearedPending: true }),
+          async (catalog) => {
+            const res = await reconcilePendingOnCatalog(
+              catalog,
+              atlas,
+              prStatus,
+              s.pending!,
+            );
+            return { ok: true as const, ...res };
+          },
+        );
       });
       if (!prCheck.ok)
         return recordFailure(ctx, s, assignment, prCheck, now, {
@@ -984,18 +967,13 @@ export function sharedPublisher(deps: {
     // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
     if (s.activePin !== plan.configCommit) {
       const switched = await step("switch-pin", () =>
-        withCatalog(work, async (catalog, save) => {
-          if (catalog.activePin !== plan.configCommit) {
-            catalog.activePin = plan.configCommit;
-            catalog.pinCursor = 0;
-            catalog.stagedSlots = {};
-            await save();
-          }
+        withCatalog(work, expectedProgress(s), async (catalog) => {
+          const meta = await catalog.switchPin(plan.configCommit);
           return {
             ok: true as const,
-            pinCursor: catalog.pinCursor,
-            ingestedWorks: catalog.ingestedWorks,
-            activeSlots: Object.keys(effectiveSlotsOf(catalog)).length,
+            pinCursor: meta.pinCursor,
+            ingestedWorks: meta.ingestedWorks,
+            activeSlots: meta.activeSlots,
           };
         }),
       );
@@ -1046,12 +1024,17 @@ export function sharedPublisher(deps: {
       }
       const pageOffset = cursor;
       const ingested = await step("ingest-page:" + pageOffset, () =>
-        withCatalog(work, async (catalog, save) => {
-          const already = catalog.pinCursor;
+        withCatalog(work, expectedProgress(s), async (catalog) => {
+          const already = catalog.readMeta().pinCursor;
           if (pageOffset > already)
             throw new Blocked(
               `Catalog cursor ${already} is behind Restate cursor ${pageOffset}; work directory may be missing or stale`,
             );
+          const validated: {
+            idx: number;
+            eligible: boolean;
+            slot: CatalogWork;
+          }[] = [];
           for (let i = 0; i < page.items.length; i++) {
             const idx = pageOffset + i;
             if (idx < already) continue;
@@ -1062,21 +1045,18 @@ export function sharedPublisher(deps: {
               );
             const { owner: _o, generation: _g, ...slot } = rec;
             verifySlotBinding(ctx.key, slot, county);
-            if (isPlannedProducer(plan, publicationGroup, rec.producer)) {
-              catalog.works[slot.workId] = slot;
-              catalog.stagedSlots[slot.slotId] = slot.workId;
-              catalog.ingestedWorks++;
-            }
+            validated.push({
+              idx,
+              eligible: isPlannedProducer(plan, publicationGroup, rec.producer),
+              slot,
+            });
           }
-          const nextCursor = Math.max(already, pageOffset + page.items.length);
-          catalog.pinCursor = nextCursor;
-          await save();
-          return {
-            ok: true as const,
-            nextCursor,
-            ingestedWorks: catalog.ingestedWorks,
-            activeSlots: Object.keys(effectiveSlotsOf(catalog)).length,
-          };
+          const result = catalog.ingestPage({
+            pageOffset,
+            pageLength: page.items.length,
+            items: validated,
+          });
+          return { ok: true as const, ...result };
         }),
       );
       if (!ingested.ok)
@@ -1104,57 +1084,84 @@ export function sharedPublisher(deps: {
 
     // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
     const buildStep = await step("build-snapshot", async () => {
-      await verifyBeforeSideEffect(assignment, !effectiveDryRun);
+      const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
-      return withCatalog(work, async (catalog, save) => {
-        const effective = effectiveSlotsOf(catalog);
-        const slotEntries = Object.entries(effective);
-        const legacyEntries = Object.entries(catalog.legacyRecords);
-        const totalRecords = slotEntries.length + legacyEntries.length;
-        if (!totalRecords)
+      return withCatalog(work, expectedProgress(s), async (catalog) => {
+        let meta = catalog.readMeta();
+        let summary = await catalog.computeSnapshotSummary();
+        if (!summary.totalRecords)
           return { ok: true as const, action: "empty" as const, records: 0 };
 
-        const snapshotHash = computeSnapshotHash(
-          effective,
-          catalog.works,
-          catalog.legacyRecords,
-        );
-        const changedCount = countChanged(
-          effective,
-          catalog.publishedSlots,
-          catalog.legacyRecords,
-          catalog.publishedLegacyNames,
-        );
+        const checkUnchanged = (
+          m: ReturnType<SharedPublisherCatalog["readMeta"]>,
+          sum: typeof summary,
+        ) => {
+          const same =
+            !effectiveDryRun && m.pending?.snapshotHash === sum.snapshotHash
+              ? m.pending
+              : !sum.changedCount && m.last?.snapshotHash === sum.snapshotHash
+                ? m.last
+                : effectiveDryRun &&
+                    s.lastBuild?.snapshotHash === sum.snapshotHash
+                  ? s.lastBuild
+                  : null;
+          return same
+            ? {
+                ok: true as const,
+                action: "unchanged" as const,
+                records: sum.totalRecords,
+                snapshotHash: sum.snapshotHash,
+                cid: same.cid,
+                ...("pr" in same && same.pr ? { pr: same.pr } : {}),
+              }
+            : null;
+        };
 
-        const same =
-          !effectiveDryRun && catalog.pending?.snapshotHash === snapshotHash
-            ? catalog.pending
-            : !changedCount && catalog.last?.snapshotHash === snapshotHash
-              ? catalog.last
-              : effectiveDryRun && s.lastBuild?.snapshotHash === snapshotHash
-                ? s.lastBuild
-                : null;
-        if (same)
-          return {
-            ok: true as const,
-            action: "unchanged" as const,
-            records: totalRecords,
-            snapshotHash,
-            cid: same.cid,
-            ...("pr" in same && same.pr ? { pr: same.pr } : {}),
-          };
+        const unchanged = checkUnchanged(meta, summary);
+        if (unchanged) return unchanged;
 
-        const atlasPath = `counties/${county.state}/${county.county}.json`;
         const page = await atlas.page(publish.atlasRepo, atlasPath);
         const publishedCid = page?.groups?.[gKey]?.cid;
-        const foreign =
-          publishedCid && !catalog.cids.includes(publishedCid)
-            ? publishedCid
-            : null;
-        if (foreign && !publish.allowReplace && !effectiveDryRun)
-          throw new Blocked(
-            `${county.state}/${county.county} already publishes a ${gKey} group (${publishedCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
+
+        // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
+        // promote its exact snapshot into published before building the next CAR.
+        let reconciledMerged:
+          | { last?: SharedPublishLast; publishedSlots: number }
+          | undefined;
+        if (
+          !effectiveDryRun &&
+          !meta.pending &&
+          publishedCid &&
+          publishedCid !== meta.last?.cid &&
+          catalog.readAttempt(publishedCid)
+        ) {
+          reconciledMerged = await catalog.promoteAttemptToPublished(
+            publishedCid,
+            now,
           );
+          meta = catalog.readMeta();
+          summary = await catalog.computeSnapshotSummary();
+          if (
+            !summary.changedCount &&
+            meta.last?.snapshotHash === summary.snapshotHash
+          ) {
+            return {
+              ok: true as const,
+              action: "recovered-published" as const,
+              records: summary.totalRecords,
+              publishedSlots: reconciledMerged.publishedSlots,
+              snapshotHash: summary.snapshotHash,
+              cid: meta.last.cid,
+              pr: meta.last.pr,
+              last: meta.last,
+            };
+          }
+        }
+
+        const foreign =
+          publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
+        if (foreign && !live.publish.allowReplace && !effectiveDryRun)
+          throw new Blocked(foreignCidBlocked(county, gKey, foreign));
 
         const out = join(work, "out");
         const groupDir = join(work, "group");
@@ -1163,22 +1170,21 @@ export function sharedPublisher(deps: {
         await mkdir(out, { recursive: true });
         await mkdir(groupDir, { recursive: true });
 
-        for (const [slotId, workId] of slotEntries) {
-          const entry = catalog.works[workId];
+        await catalog.forEachEffectiveSlot(async (slotId, entry) => {
           verifySlotBinding(ctx.key, entry, county);
           await deps.artifacts.materialize(
             entry.archive,
             join(groupDir, `${slotId}.zip`),
           );
-        }
+        });
 
-        for (const [name, rec] of legacyEntries) {
+        await catalog.forEachLegacyRecord(async (name, rec) => {
           const legacySrc = join(work, "legacy-validated", name);
           const actual = await inspectLegacyZip(legacySrc);
           if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
             throw new Blocked(`Adopted legacy archive corrupted: ${name}`);
           await copyFile(legacySrc, join(groupDir, `l-${name}`));
-        }
+        });
 
         const { cli, version } = await deps.resolve();
         const pinned = pinnedCli(cli, plan.configCommit);
@@ -1205,9 +1211,9 @@ export function sharedPublisher(deps: {
           groupKey: gKey,
           sourceLabel: "shared-input outputs",
           entry,
-          totalRecords,
-          deltaNote: `${changedCount} added or updated`,
-          previousCid: catalog.last?.cid,
+          totalRecords: summary.totalRecords,
+          deltaNote: `${summary.changedCount} added or updated`,
+          previousCid: meta.last?.cid,
           foreignCid: foreign,
           metaRows: [
             ["config commit", plan.configCommit],
@@ -1222,60 +1228,49 @@ export function sharedPublisher(deps: {
           return {
             ok: true as const,
             action: "dry-run" as const,
-            records: totalRecords,
-            snapshotHash,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
             cid: entry.cid,
             cliVersion: version,
           };
 
-        const allLegacyNames = legacyEntries.map(([name]) => name).sort();
-        if (catalog.pending?.cid === entry.cid) {
-          catalog.pending.snapshotHash = snapshotHash;
-          catalog.pending.slots = effective;
-          catalog.pending.legacyNames = allLegacyNames;
-          catalog.pending.slotCount = totalRecords;
-          catalog.pending.changedCount = changedCount;
-          await save();
+        if (meta.pending?.cid === entry.cid) {
+          const updatedPending = await catalog.updatePendingFromEffective(
+            summary.snapshotHash,
+            summary.totalRecords,
+            summary.changedCount,
+          );
           return {
             ok: true as const,
             action: "unchanged" as const,
-            records: totalRecords,
-            snapshotHash,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
             cid: entry.cid,
-            pr: catalog.pending.pr,
-            pending: pendingSummary(catalog.pending),
+            pr: updatedPending?.pr ?? meta.pending.pr,
+            pending: updatedPending,
             cliVersion: version,
           };
         }
 
-        if (
-          !catalog.pending &&
-          !foreign &&
-          (publishedCid === entry.cid || catalog.last?.cid === entry.cid)
-        ) {
-          const pr =
-            catalog.last?.cid === entry.cid ? catalog.last.pr : undefined;
-          catalog.publishedSlots = effective;
-          catalog.publishedLegacyNames = allLegacyNames;
-          mergeCids(catalog.cids, [entry.cid]);
-          catalog.last = {
-            pr,
+        if (!meta.pending && !foreign && publishedCid === entry.cid) {
+          const pr = meta.last?.cid === entry.cid ? meta.last.pr : undefined;
+          const recovered = await catalog.recoverPublishedFromEffective({
             cid: entry.cid,
-            snapshotHash,
+            pr,
+            snapshotHash: summary.snapshotHash,
             configCommit: plan.configCommit,
-            slotCount: totalRecords,
+            slotCount: summary.totalRecords,
             publishedAt: now,
-          };
-          await save();
+          });
           return {
             ok: true as const,
             action: "recovered-published" as const,
-            records: totalRecords,
-            publishedSlots: slotEntries.length,
-            snapshotHash,
+            records: summary.totalRecords,
+            publishedSlots: recovered.publishedSlots,
+            snapshotHash: summary.snapshotHash,
             cid: entry.cid,
             pr,
-            last: catalog.last,
+            last: recovered.last,
             cliVersion: version,
           };
         }
@@ -1283,10 +1278,11 @@ export function sharedPublisher(deps: {
         return {
           ok: true as const,
           action: "ready-to-upload" as const,
-          records: totalRecords,
-          changedCount,
-          snapshotHash,
+          records: summary.totalRecords,
+          changedCount: summary.changedCount,
+          snapshotHash: summary.snapshotHash,
           cid: entry.cid,
+          foreign,
           car,
           tablesDir,
           atlasPath,
@@ -1294,6 +1290,12 @@ export function sharedPublisher(deps: {
           title,
           body,
           cliVersion: version,
+          ...(reconciledMerged?.last
+            ? {
+                reconciledLast: reconciledMerged.last,
+                reconciledPublishedSlots: reconciledMerged.publishedSlots,
+              }
+            : {}),
         };
       });
     });
@@ -1329,18 +1331,43 @@ export function sharedPublisher(deps: {
       return succeed(ctx, s, buildStep.action, at);
     }
 
+    if (buildStep.reconciledLast) {
+      s.last = buildStep.reconciledLast;
+      s.counts.publishedSlots =
+        buildStep.reconciledPublishedSlots ?? s.counts.publishedSlots;
+      ctx.set("status", s);
+    }
+
     const refenceLive = async (label: string) => {
       const check = await fence(ctx, fips, gKey, label, {
         expectedOwner: assignment.config.owner,
         expectedGeneration: assignment.config.generation,
         expectedConfigCommit: plan.configCommit,
       });
-      if (!check.ok || check.assignment.publish.dryRun) {
+      if (
+        !check.ok ||
+        check.assignment.publish.dryRun ||
+        check.assignment.publish.atlasRepo !== assignment.publish.atlasRepo
+      ) {
         const failure: StepFailure =
           !check.ok && check.kind === "blocked"
             ? { ok: false, kind: "blocked", error: check.reason }
             : { ok: false, kind: "aborted", error: "Assignment changed" };
         return recordFailure(ctx, s, assignment, failure, await ctx.date.now());
+      }
+      if (buildStep.foreign && !check.assignment.publish.allowReplace) {
+        return recordFailure(
+          ctx,
+          s,
+          assignment,
+          {
+            ok: false,
+            kind: "blocked",
+            error: foreignCidBlocked(county, gKey, buildStep.foreign),
+          },
+          await ctx.date.now(),
+          { updateAttempt: true },
+        );
       }
       return null;
     };
@@ -1350,17 +1377,18 @@ export function sharedPublisher(deps: {
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
-      withCatalog(work, async (catalog, save) => {
+      withCatalog(work, expectedProgress(s), async (catalog) => {
         const { cli } = await deps.resolve();
         await uploadGroupArtifacts({
           cli: pinnedCli(cli, plan.configCommit),
           car: buildStep.car,
           tablesDir: buildStep.tablesDir,
           outDir: join(work, "out"),
-          beforeUpload: () => verifyBeforeSideEffect(assignment, true),
+          beforeUpload: async () => {
+            await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
+          },
         });
-        mergeCids(catalog.cids, [buildStep.cid]);
-        await save();
+        catalog.addCids([buildStep.cid]);
         return { ok: true as const };
       }),
     );
@@ -1383,10 +1411,59 @@ export function sharedPublisher(deps: {
     if (abortedPrePropose) return abortedPrePropose;
 
     const proposeStep = await step("propose-pr", async () => {
-      await verifyBeforeSideEffect(assignment, true);
+      await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
       const atlas = getAtlas(false);
       if (!atlas.propose)
         throw new Blocked("Publishing needs a GitHub Atlas client");
+
+      // Record durable attempt snapshot before calling atlas.propose (and check for concurrent PR resolution).
+      const preCheck = await withCatalog(
+        work,
+        expectedProgress(s),
+        async (catalog) => {
+          const prevPending = catalog.readMeta().pending;
+          if (prevPending && atlas.status) {
+            const prevStatus = await atlas.status(
+              publish.atlasRepo,
+              prevPending.pr,
+            );
+            if (prevStatus !== "open") {
+              const reconciled = await reconcilePendingOnCatalog(
+                catalog,
+                atlas,
+                prevStatus,
+                prevPending,
+              );
+              return { kind: "reconciled" as const, ...reconciled };
+            }
+          }
+          const current = await catalog.computeSnapshotSummary();
+          if (current.snapshotHash !== buildStep.snapshotHash)
+            throw Error("Catalog snapshot changed before proposal; retrying");
+          await catalog.recordAttemptFromEffective(
+            {
+              cid: buildStep.cid,
+              snapshotHash: buildStep.snapshotHash,
+              configCommit: plan.configCommit,
+              slotCount: buildStep.records,
+              changedCount: buildStep.changedCount,
+            },
+            now,
+          );
+          return { kind: "ready" as const, prevPending };
+        },
+      );
+
+      if (preCheck.kind === "reconciled") {
+        return {
+          ok: true as const,
+          action: "reconciled" as const,
+          outcome: preCheck.outcome,
+          last: preCheck.last,
+          publishedSlots: preCheck.publishedSlots,
+        };
+      }
+
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
@@ -1395,21 +1472,41 @@ export function sharedPublisher(deps: {
         title: buildStep.title,
         body: buildStep.body,
       });
-      return withCatalog(work, async (catalog, save) => {
-        catalog.pending = {
+
+      return withCatalog(work, expectedProgress(s), async (catalog) => {
+        if (
+          preCheck.prevPending &&
+          pr !== preCheck.prevPending.pr &&
+          atlas.status
+        ) {
+          const prevStatus = await atlas.status(
+            publish.atlasRepo,
+            preCheck.prevPending.pr,
+          );
+          if (prevStatus === "merged") {
+            await reconcilePendingOnCatalog(
+              catalog,
+              atlas,
+              "merged",
+              preCheck.prevPending,
+              { keepAttemptCid: buildStep.cid, strictMergeMatch: false },
+            );
+          }
+        }
+        const pending = await catalog.commitAttemptToPending(
+          buildStep.cid,
           pr,
-          cid: buildStep.cid,
-          snapshotHash: buildStep.snapshotHash,
-          configCommit: plan.configCommit,
-          slotCount: buildStep.records,
-          changedCount: buildStep.changedCount,
-          proposedAt: now,
-          slots: effectiveSlotsOf(catalog),
-          legacyNames: Object.keys(catalog.legacyRecords).sort(),
+          now,
+        );
+        const meta = catalog.readMeta();
+        const counts = catalog.readCounts();
+        return {
+          ok: true as const,
+          action: "proposed" as const,
+          pending,
+          last: meta.last,
+          publishedSlots: counts.publishedSlots,
         };
-        mergeCids(catalog.cids, [buildStep.cid]);
-        await save();
-        return { ok: true as const, pending: pendingSummary(catalog.pending) };
       });
     });
 
@@ -1420,6 +1517,29 @@ export function sharedPublisher(deps: {
         scheduleRetry: true,
       });
 
+    if (proposeStep.action === "reconciled") {
+      delete s.pending;
+      s.counts.pendingSlots = 0;
+      if (proposeStep.outcome === "merged" && proposeStep.last) {
+        s.last = proposeStep.last;
+        s.counts.publishedSlots =
+          proposeStep.publishedSlots ?? s.counts.publishedSlots;
+      }
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: s.pinCursor,
+        reason,
+      };
+      s.stage = "idle";
+      s.updatedAt = doneAt;
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: true };
+    }
+
+    if (proposeStep.last) {
+      s.last = proposeStep.last;
+      s.counts.publishedSlots = proposeStep.publishedSlots;
+    }
     s.lastBuild = {
       snapshotHash: buildStep.snapshotHash,
       cid: buildStep.cid,
@@ -1454,32 +1574,23 @@ export function sharedPublisher(deps: {
           const { fips, groupKey: gKey } = parseKey(ctx.key);
           const work = workDirFor(deps.root, fips, gKey);
           const { start, count } = clampPage(input?.offset, input?.limit);
+          const s = await ctx.get<PublisherState>("status");
           return ctx.run("list-retained-works", async () => {
-            const catalog = await readJson<Catalog>(
-              join(work, "catalog.json"),
-              emptyCatalog(),
-            );
-            const published = new Set(Object.values(catalog.publishedSlots));
-            const pending = new Set(
-              Object.values(catalog.pending?.slots ?? {}),
-            );
-            const staged = new Set(Object.values(catalog.stagedSlots));
-            const all = Object.keys(catalog.works)
-              .sort()
-              .map((id) => ({
-                ...catalog.works[id],
-                states: [
-                  ...(published.has(id) ? (["published"] as const) : []),
-                  ...(pending.has(id) ? (["pending"] as const) : []),
-                  ...(staged.has(id) ? (["staged"] as const) : []),
-                ],
-              }));
-            const end = Math.min(all.length, start + count);
-            return {
-              items: all.slice(start, end),
-              nextOffset: end < all.length ? end : null,
-              total: all.length,
-            };
+            try {
+              const catalog = await SharedPublisherCatalog.open(work, {
+                createIfMissing: false,
+                expected: s ? expectedProgress(s) : undefined,
+              });
+              if (!catalog) return { items: [], nextOffset: null, total: 0 };
+              try {
+                return catalog.listRetainedWorks(start, count);
+              } finally {
+                catalog.close();
+              }
+            } catch (e) {
+              if (e instanceof Blocked) throw new r.TerminalError(e.message);
+              throw e;
+            }
           });
         },
       ),

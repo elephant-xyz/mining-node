@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import {
+  catalogDbPath,
+  SharedPublisherCatalog,
+  type CatalogWork,
+} from "../src/shared-publisher-catalog.ts";
+
+const COMMIT_A = "a".repeat(40);
+const COMMIT_B = "b".repeat(40);
+const SHA_BASE = "0".repeat(56);
+
+function makeSyntheticWork(
+  index: number,
+  configCommit: string,
+  version: number,
+): CatalogWork {
+  const padded = String(index).padStart(8, "0");
+  const ver = String(version).padStart(2, "0");
+  const slotId = `o-${padded}${SHA_BASE}`;
+  const workId = `t-${ver}${padded}${SHA_BASE.slice(2)}`;
+  const archiveSha = `${ver}${padded}${SHA_BASE.slice(2)}`;
+  const inputArchiveId = `a-${ver}${padded}${SHA_BASE.slice(2)}`;
+  return {
+    county: {
+      state: "FL",
+      county: "duval",
+      scriptCounty: "duval",
+      fips: "12031",
+    },
+    publicationGroup: "County",
+    configCommit,
+    archive: {
+      kind: "storage",
+      location: `artifacts/12031/transforms/${configCommit}/parcels/property/county/${workId}.zip`,
+      sha256: archiveSha,
+      bytes: 4096 + (index % 512),
+    },
+    producer: {
+      datasetId: "parcels",
+      transformId: "property",
+      scriptPath: "states/FL/duval/transforms/property/handler.js",
+      scriptSha256: "c".repeat(64),
+    },
+    lineage: {
+      inputArchiveId,
+      inputKind: "assembled",
+      assembler: "by_parcel",
+      runId: `asm-run-${version}`,
+      recordKey: `FL-12031-${padded}`,
+    },
+    cliVersion: "2.11.0-scale",
+    workId,
+    slotId,
+    recordedAt: 1700000000000 + index,
+  };
+}
+
+async function measureEventLoopTicks<T>(fn: () => Promise<T>) {
+  let ticks = 0;
+  let active = true;
+  const schedule = () => {
+    if (!active) return;
+    setImmediate(() => {
+      if (!active) return;
+      ticks++;
+      schedule();
+    });
+  };
+  schedule();
+  try {
+    const result = await fn();
+    return { result, ticks };
+  } finally {
+    active = false;
+  }
+}
+
+test(
+  "handles county-scale synthetic workload with linear per-page ingest, bounded retention listing, non-blocking chunked ops, and zero orphaned works",
+  { timeout: 30000 },
+  async (t) => {
+    const work = await mkdtemp(join(tmpdir(), "shared-pub-scale-"));
+    t.after(() => rm(work, { recursive: true, force: true }));
+
+    const TOTAL = 25000;
+    const PAGE = 50;
+    const catalog = (await SharedPublisherCatalog.open(work))!;
+    t.after(() => catalog.close());
+
+    catalog.saveLegacyAdoption({ adoption: { checked: true } });
+    await catalog.switchPin(COMMIT_A);
+
+    const pageDurations: number[] = [];
+    for (let offset = 0; offset < TOTAL; offset += PAGE) {
+      const items = Array.from({ length: PAGE }, (_, i) => ({
+        idx: offset + i,
+        eligible: true,
+        slot: makeSyntheticWork(offset + i, COMMIT_A, 1),
+      }));
+      const t0 = performance.now();
+      const res = catalog.ingestPage({
+        pageOffset: offset,
+        pageLength: PAGE,
+        items,
+      });
+      pageDurations.push(performance.now() - t0);
+      assert.equal(res.nextCursor, offset + PAGE);
+      assert.equal(res.ingestedWorks, offset + PAGE);
+      assert.equal(res.activeSlots, offset + PAGE);
+    }
+
+    // Re-ingesting an already-ingested page is strictly idempotent.
+    const replay = catalog.ingestPage({
+      pageOffset: 0,
+      pageLength: PAGE,
+      items: Array.from({ length: PAGE }, (_, i) => ({
+        idx: i,
+        eligible: true,
+        slot: makeSyntheticWork(i, COMMIT_A, 1),
+      })),
+    });
+    assert.equal(replay.nextCursor, TOTAL);
+    assert.equal(replay.ingestedWorks, TOTAL);
+    assert.equal(replay.activeSlots, TOTAL);
+
+    // No monolithic catalog.json; per-page ingest stays linear (last 50 pages stay bounded).
+    assert.equal(
+      await stat(join(work, "catalog.json")).catch(() => null),
+      null,
+    );
+    const avgLast50Ms =
+      pageDurations.slice(-50).reduce((a, b) => a + b, 0) / 50;
+    assert.ok(
+      avgLast50Ms < 25,
+      `expected bounded per-page ingest (<25ms), got ${avgLast50Ms.toFixed(2)}ms`,
+    );
+
+    // Streaming snapshot summary yields to the event loop across 25,000 slots.
+    const { result: summaryA, ticks: hashTicks } = await measureEventLoopTicks(
+      () => catalog.computeSnapshotSummary(),
+    );
+    assert.equal(summaryA.slotCount, TOTAL);
+    assert.equal(summaryA.changedCount, TOTAL);
+    assert.equal(summaryA.totalRecords, TOTAL);
+    assert.ok(hashTicks > 0, "expected event loop yields during snapshot hash");
+
+    // Bounded listRetainedWorks at offset 0 and near tail (offset 24950).
+    const tList0 = performance.now();
+    const firstPage = catalog.listRetainedWorks(0, 50);
+    const lastPage = catalog.listRetainedWorks(TOTAL - 50, 50);
+    const listMs = performance.now() - tList0;
+    assert.equal(firstPage.total, TOTAL);
+    assert.equal(firstPage.items.length, 50);
+    assert.equal(firstPage.nextOffset, 50);
+    assert.deepEqual(firstPage.items[0].states, ["staged"]);
+    assert.equal(lastPage.total, TOTAL);
+    assert.equal(lastPage.items.length, 50);
+    assert.equal(lastPage.nextOffset, null);
+    assert.ok(
+      lastPage.items[0].workId > firstPage.items[49].workId,
+      "expected sorted workIds across pages",
+    );
+    assert.ok(
+      listMs < 500,
+      `expected bounded listRetainedWorks (<500ms for 2 pages), got ${listMs.toFixed(1)}ms`,
+    );
+
+    // Propose PR #1 (25,000 slots), then repin A -> B while PR #1 stays open.
+    await catalog.recordAttemptFromEffective(
+      {
+        cid: "bagucid-a-25000",
+        snapshotHash: summaryA.snapshotHash,
+        configCommit: COMMIT_A,
+        slotCount: TOTAL,
+        changedCount: TOTAL,
+      },
+      1000,
+    );
+    const pending1 = await catalog.commitAttemptToPending(
+      "bagucid-a-25000",
+      "https://github.com/elephant-xyz/atlas/pull/1",
+      1000,
+    );
+    assert.equal(pending1.slotCount, TOTAL);
+
+    // switchPin clears 25,000 staged slots in chunks without blocking event loop, preserving all 25,000 open pending slots.
+    const { result: metaB, ticks: switchTicks } = await measureEventLoopTicks(
+      () => catalog.switchPin(COMMIT_B),
+    );
+    assert.equal(metaB.activePin, COMMIT_B);
+    assert.equal(metaB.pinCursor, 0);
+    assert.equal(metaB.activeSlots, TOTAL);
+    assert.ok(switchTicks > 0, "expected event loop yields during switchPin");
+
+    // Replace 500 slots on pin B while 24,500 remain only in open pending PR #1.
+    const REPLACED = 500;
+    for (let offset = 0; offset < REPLACED; offset += PAGE) {
+      const items = Array.from({ length: PAGE }, (_, i) => ({
+        idx: offset + i,
+        eligible: true,
+        slot: makeSyntheticWork(offset + i, COMMIT_B, 2),
+      }));
+      catalog.ingestPage({ pageOffset: offset, pageLength: PAGE, items });
+    }
+
+    const summaryB = await catalog.computeSnapshotSummary();
+    assert.equal(summaryB.slotCount, TOTAL);
+    assert.notEqual(summaryB.snapshotHash, summaryA.snapshotHash);
+
+    // Commit updated PR #1 -> the 500 superseded works from pin A are pruned (total retained works returns to 25,000).
+    await catalog.recordAttemptFromEffective(
+      {
+        cid: "bagucid-b-25000",
+        snapshotHash: summaryB.snapshotHash,
+        configCommit: COMMIT_B,
+        slotCount: TOTAL,
+        changedCount: TOTAL,
+      },
+      2000,
+    );
+    await catalog.commitAttemptToPending(
+      "bagucid-b-25000",
+      "https://github.com/elephant-xyz/atlas/pull/1",
+      2000,
+    );
+    assert.equal(catalog.listRetainedWorks(0, 1).total, TOTAL);
+
+    // Promote PR #1 to published -> 25,000 published slots, zero orphaned works.
+    const promoted = await catalog.promotePendingToPublished(3000);
+    assert.equal(promoted.publishedSlots, TOTAL);
+    assert.equal(promoted.last?.cid, "bagucid-b-25000");
+    assert.equal(catalog.listRetainedWorks(0, 1).total, TOTAL);
+  },
+);
+
+test("recovers interrupted multi-chunk catalog operations on reopen and rejects reset catalogs against Restate progress", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "shared-pub-crash-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+
+  const cat1 = (await SharedPublisherCatalog.open(work))!;
+  cat1.saveLegacyAdoption({ adoption: { checked: true } });
+  await cat1.switchPin(COMMIT_A);
+  cat1.ingestPage({
+    pageOffset: 0,
+    pageLength: 4,
+    items: Array.from({ length: 4 }, (_, i) => ({
+      idx: i,
+      eligible: true,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+  const summary = await cat1.computeSnapshotSummary();
+  await cat1.recordAttemptFromEffective(
+    {
+      cid: "bagucid-crash",
+      snapshotHash: summary.snapshotHash,
+      configCommit: COMMIT_A,
+      slotCount: 4,
+      changedCount: 4,
+    },
+    1000,
+  );
+  await cat1.commitAttemptToPending(
+    "bagucid-crash",
+    "https://github.com/elephant-xyz/atlas/pull/1",
+    1000,
+  );
+  cat1.close();
+
+  // Simulate crash mid-way through switch-pin (2 of 4 staged slots cleared, op_json still pending).
+  const raw = new DatabaseSync(catalogDbPath(work));
+  raw.exec(`
+    UPDATE slots SET staged_work_id = NULL WHERE slot_id IN (SELECT slot_id FROM slots LIMIT 2);
+    UPDATE meta SET op_json = '${JSON.stringify({ kind: "switch-pin", targetPin: COMMIT_B })}' WHERE id = 1;
+  `);
+  raw.close();
+
+  const cat2 = (await SharedPublisherCatalog.open(work, {
+    expected: {
+      legacyChecked: true,
+      activePin: COMMIT_A,
+      pinCursor: 4,
+      ingestedWorks: 4,
+      hasPending: true,
+    },
+  }))!;
+  const meta2 = cat2.readMeta();
+  assert.equal(meta2.activePin, COMMIT_B);
+  assert.equal(meta2.pinCursor, 0);
+  assert.equal(meta2.activeSlots, 4);
+  assert.equal(meta2.pending?.cid, "bagucid-crash");
+  const retained = cat2.listRetainedWorks(0, 10);
+  assert.equal(retained.total, 4);
+  for (const item of retained.items) assert.deepEqual(item.states, ["pending"]);
+  cat2.close();
+
+  // Replacing catalog with a fresh empty DB while Restate expects prior progress is rejected.
+  const freshDir = await mkdtemp(join(tmpdir(), "shared-pub-fresh-"));
+  t.after(() => rm(freshDir, { recursive: true, force: true }));
+  const emptyCat = (await SharedPublisherCatalog.open(freshDir))!;
+  emptyCat.close();
+  await assert.rejects(
+    () =>
+      SharedPublisherCatalog.open(freshDir, {
+        createIfMissing: false,
+        expected: {
+          legacyChecked: true,
+          activePin: COMMIT_A,
+          pinCursor: 4,
+          ingestedWorks: 4,
+        },
+      }),
+    /behind Restate|missing|stale/i,
+  );
+});

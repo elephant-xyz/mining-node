@@ -1176,6 +1176,130 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.ok(carRollback.includes(sha256("parcel-200-v1")));
 });
 
+test("preserves unsuperseded open pending and published records across repins while honoring closed/merged PR semantics", async (t) => {
+  const { root, listPath } = await tmpRoot(
+    t,
+    "repin-open-pr",
+    "parcel_id\n100\n200\n",
+  );
+
+  let activePlanReport = pinalPlanReport(COMMIT_A);
+  const baseCli = fakePublishCli(activePlanReport);
+  const cli: Cli = async (args, timeout, env) =>
+    args[0] === "prepare" && args.includes("--plan")
+      ? { ok: true, report: activePlanReport }
+      : baseCli.cli(args, timeout, env);
+  const atlasObj = fakeAtlas();
+
+  const cfgAt = (generation: number) =>
+    nodeCfg(root, {
+      pinal: {
+        enabled: true,
+        owner: "studio",
+        generation,
+        ...pinalCountyCfg(listPath),
+      },
+    });
+  let cfg = cfgAt(1);
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    undefined,
+    atlasObj.atlas,
+    async () => cfg,
+  );
+  t.after(() => runtime.close());
+  const pubKey = sharedPublisherKey("04021", "County");
+
+  const wA1 = await seedValidatedOutput({
+    root,
+    h,
+    runId: "run-a1",
+    recordKey: "100",
+    payload: "parcel-100-v1",
+  });
+  const wA2 = await seedValidatedOutput({
+    root,
+    h,
+    runId: "run-a1",
+    recordKey: "200",
+    recordIndex: 2,
+    payload: "parcel-200-v1",
+  });
+
+  await tick(h, pubKey);
+  const pr1Status = await tick(h, pubKey, 3600000);
+  assert.equal(pr1Status.stage, "published");
+  assert.equal(pr1Status.pending?.slotCount, 2);
+  assert.equal(atlasObj.proposals.length, 1);
+
+  // Repin A -> B while PR #1 is STILL OPEN.
+  await h.invoke("HarvestFleet", "studio", "sourceDone", {
+    name: "pinal",
+    sourceId: "assessor",
+    again: false,
+  });
+  activePlanReport = pinalPlanReport(COMMIT_B);
+  cfg = cfgAt(2);
+  await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
+
+  // Before B produces anything (or while B records are missing/failing), open PR #1 stays unchanged.
+  const idleRepin = await tick(h, pubKey, 3600000);
+  assert.equal(idleRepin.stage, "unchanged");
+  assert.equal(idleRepin.pending?.pr, pr1Status.pending!.pr);
+  assert.equal(atlasObj.proposals.length, 1);
+
+  // B replaces only slot 100; slot 200 has no output on B; late old-pin A output also arrives.
+  const wB1 = await seedValidatedOutput({
+    root,
+    h,
+    configCommit: COMMIT_B,
+    runId: "run-b1",
+    recordKey: "100",
+    payload: "parcel-100-v2-commitB",
+    generation: 2,
+  });
+  await seedValidatedOutput({
+    root,
+    h,
+    runId: "run-a-late",
+    recordKey: "100",
+    payload: "parcel-100-LATE-OLD-PIN",
+  });
+
+  const updated = await tick(h, pubKey, 3600000);
+  assert.equal(updated.stage, "published");
+  assert.equal(updated.pending?.pr, pr1Status.pending!.pr);
+  assert.equal(updated.pending?.slotCount, 2);
+  assert.equal(atlasObj.proposals.length, 2);
+
+  const carB = await readCar(root, "04021", "county");
+  assert.ok(carB.includes(sha256("parcel-100-v2-commitB")));
+  assert.ok(carB.includes(sha256("parcel-200-v1")));
+  assert.ok(!carB.includes(sha256("parcel-100-v1")));
+  assert.ok(!carB.includes(sha256("parcel-100-LATE-OLD-PIN")));
+
+  const retainedOpen = await h.invoke<{
+    items: { workId: string; states: string[] }[];
+  }>("SharedPublisher", pubKey, "listRetainedWorks");
+  const openMap = new Map(retainedOpen.items.map((i) => [i.workId, i.states]));
+  assert.deepEqual(openMap.get(wA2.workId), ["pending"]);
+  assert.deepEqual(openMap.get(wB1.workId), ["pending", "staged"]);
+  assert.equal(openMap.has(wA1.workId), false);
+
+  // If open PR #1 is closed (rejected, never merged), unmerged old-pin wA2 is NOT carried into PR #2.
+  atlasObj.setPrStatus(pr1Status.pending!.pr, "closed");
+  const afterClose = await tick(h, pubKey, 3600000);
+  assert.equal(afterClose.stage, "published");
+  assert.notEqual(afterClose.pending?.pr, pr1Status.pending!.pr);
+  assert.equal(afterClose.pending?.slotCount, 1);
+  const carAfterClose = await readCar(root, "04021", "county");
+  assert.ok(carAfterClose.includes(sha256("parcel-100-v2-commitB")));
+  assert.ok(!carAfterClose.includes(sha256("parcel-200-v1")));
+});
+
 test("blocks foreign CID across idle ticks unless allowReplace is set, while allowing dry-run preview", async (t) => {
   const { root, listPath } = await tmpRoot(t, "foreign");
 
@@ -1240,6 +1364,78 @@ test("blocks foreign CID across idle ticks unless allowReplace is set, while all
   assert.equal((await tick(h, pubKey, 3600000)).stage, "published");
   assert.equal(uploads.length, 2);
   assert.match(atlasObj.proposals[0].body, /replaces.*baguforeignnodecid/);
+});
+
+test("fences publish.allowReplace revocation before each upload and before Atlas proposal", async (t) => {
+  for (const revokeAt of ["hash", "first-upload", "pre-propose"] as const) {
+    const { root, listPath } = await tmpRoot(t, `revoke-${revokeAt}`);
+    const baseCli = fakePublishCli(pinalPlanReport());
+    const atlasObj = fakeAtlas();
+    atlasObj.pages.set(
+      "counties/AZ/pinal.json",
+      pinalPage("county", "baguforeignnodecid"),
+    );
+
+    let allowReplace = true;
+    const load = async () =>
+      nodeCfg(root, {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          ...pinalCountyCfg(listPath, { ...HOURLY_LIVE, allowReplace }),
+        },
+      });
+    const cli: Cli = async (args, timeout, env) => {
+      if (revokeAt === "hash" && args[0] === "hash") allowReplace = false;
+      const res = await baseCli.cli(args, timeout, env);
+      if (
+        revokeAt === "first-upload" &&
+        args[0] === "upload" &&
+        baseCli.uploads.length === 1
+      )
+        allowReplace = false;
+      if (
+        revokeAt === "pre-propose" &&
+        args[0] === "upload" &&
+        baseCli.uploads.length === 2
+      )
+        allowReplace = false;
+      return res;
+    };
+
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      atlasObj.atlas,
+      load,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-1",
+      recordKey: "100",
+      payload: "zip-100",
+    });
+
+    await tick(h, pubKey);
+    const result = await tick(h, pubKey, 3600000);
+    assert.equal(allowReplace, false, revokeAt);
+    assert.equal(result.stage, "blocked", revokeAt);
+    assert.match(
+      result.error ?? "",
+      /baguforeignnodecid|allowReplace/,
+      revokeAt,
+    );
+    assert.equal(atlasObj.proposals.length, 0, revokeAt);
+    const expectedUploads =
+      revokeAt === "hash" ? 0 : revokeAt === "first-upload" ? 1 : 2;
+    assert.equal(baseCli.uploads.length, expectedUploads, revokeAt);
+  }
 });
 
 test("fences owner/generation/plan mid-flight and on delayed retries, rejects ambiguous concurrent ownership including legacy config, and clears fence-blocked status once resolved", async (t) => {
@@ -1451,6 +1647,447 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   assert.equal(corruptStatus.stage, "failed");
   assert.match(corruptStatus.error ?? "", /corrupt|integrity|mismatch/i);
   assert.equal(corruptStatus.counts.publishedSlots, 2);
+});
+
+test("reconciles lost proposal updates across repins, handles concurrent merge/close during propose, and never wrongly acknowledges mismatched merged PRs", async (t) => {
+  // Part 1: Lost proposal update response -> PR merges with updated CID -> repin A->B preserves slot 200.
+  {
+    const { root, listPath } = await tmpRoot(
+      t,
+      "lost-upd-repin",
+      "parcel_id\n100\n200\n",
+    );
+    let activePlanReport = pinalPlanReport(COMMIT_A);
+    const baseCli = fakePublishCli(activePlanReport);
+    const cli: Cli = async (args, timeout, env) =>
+      args[0] === "prepare" && args.includes("--plan")
+        ? { ok: true, report: activePlanReport }
+        : baseCli.cli(args, timeout, env);
+    const baseAtlas = fakeAtlas();
+    let dropNext = false;
+    let droppedPage: { path: string; page: CountyPage } | undefined;
+    const atlas: AtlasClient = {
+      page: (repo, path) => baseAtlas.atlas.page(repo, path),
+      status: (repo, url) => baseAtlas.atlas.status!(repo, url),
+      propose: async (p) => {
+        if (dropNext) {
+          dropNext = false;
+          droppedPage = {
+            path: p.path,
+            page: JSON.parse(p.content) as CountyPage,
+          };
+          throw Error("lost response after pushing update");
+        }
+        return baseAtlas.atlas.propose!(p);
+      },
+    };
+    const cfgAt = (generation: number) =>
+      nodeCfg(root, {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          generation,
+          ...pinalCountyCfg(listPath),
+        },
+      });
+    let cfg = cfgAt(1);
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      atlas,
+      async () => cfg,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a1",
+      recordKey: "100",
+      payload: "parcel-100-a",
+    });
+    await tick(h, pubKey);
+    const pr1 = (await tick(h, pubKey, 3600000)).pending!;
+
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a2",
+      recordKey: "200",
+      recordIndex: 2,
+      payload: "parcel-200-a",
+    });
+    dropNext = true;
+    const failedUpdate = await tick(h, pubKey, 3600000);
+    assert.equal(failedUpdate.stage, "failed");
+    assert.equal(failedUpdate.pending?.cid, pr1.cid);
+    assert.ok(droppedPage);
+
+    // PR #1 merges with the lost update (containing both 100 and 200), AND operator repins A->B.
+    baseAtlas.setPrStatus(pr1.pr, "merged");
+    baseAtlas.pages.set(droppedPage.path, droppedPage.page);
+    await h.invoke("HarvestFleet", "studio", "sourceDone", {
+      name: "pinal",
+      sourceId: "assessor",
+      again: false,
+    });
+    activePlanReport = pinalPlanReport(COMMIT_B);
+    cfg = cfgAt(2);
+    await writeOwner(
+      join(root, "progress", "owners", "pinal.json"),
+      "studio",
+      2,
+    );
+    await seedValidatedOutput({
+      root,
+      h,
+      configCommit: COMMIT_B,
+      runId: "run-b1",
+      recordKey: "100",
+      payload: "parcel-100-b",
+      generation: 2,
+    });
+
+    const repinned = await tick(h, pubKey, 3600000);
+    assert.equal(repinned.stage, "published");
+    assert.equal(repinned.counts.publishedSlots, 2);
+    assert.equal(repinned.last?.cid, droppedPage.page.groups.county.cid);
+    assert.equal(repinned.pending?.slotCount, 2);
+    const car = await readCar(root, "04021", "county");
+    assert.ok(car.includes(sha256("parcel-100-b")));
+    assert.ok(car.includes(sha256("parcel-200-a")));
+  }
+
+  // Part 2: Concurrent merge of PR #1 during propose-pr returning PR #2 preserves PR #1's published slots even if PR #2 is closed.
+  {
+    const { root, listPath } = await tmpRoot(
+      t,
+      "concurrent-merge",
+      "parcel_id\n100\n200\n",
+    );
+    let activePlanReport = pinalPlanReport(COMMIT_A);
+    const baseCli = fakePublishCli(activePlanReport);
+    const cli: Cli = async (args, timeout, env) =>
+      args[0] === "prepare" && args.includes("--plan")
+        ? { ok: true, report: activePlanReport }
+        : baseCli.cli(args, timeout, env);
+    const baseAtlas = fakeAtlas();
+    let mergePr1OnPropose: string | null = null;
+    const atlas: AtlasClient = {
+      page: (repo, path) => baseAtlas.atlas.page(repo, path),
+      status: (repo, url) => baseAtlas.atlas.status!(repo, url),
+      propose: async (p) => {
+        if (mergePr1OnPropose) {
+          baseAtlas.setPrStatus(mergePr1OnPropose, "merged");
+          mergePr1OnPropose = null;
+        }
+        return baseAtlas.atlas.propose!(p);
+      },
+    };
+    const cfgAt = (generation: number) =>
+      nodeCfg(root, {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          generation,
+          ...pinalCountyCfg(listPath),
+        },
+      });
+    let cfg = cfgAt(1);
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      atlas,
+      async () => cfg,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a1",
+      recordKey: "100",
+      payload: "parcel-100-a",
+    });
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a1",
+      recordKey: "200",
+      recordIndex: 2,
+      payload: "parcel-200-a",
+    });
+    await tick(h, pubKey);
+    const pr1 = (await tick(h, pubKey, 3600000)).pending!;
+
+    await h.invoke("HarvestFleet", "studio", "sourceDone", {
+      name: "pinal",
+      sourceId: "assessor",
+      again: false,
+    });
+    activePlanReport = pinalPlanReport(COMMIT_B);
+    cfg = cfgAt(2);
+    await writeOwner(
+      join(root, "progress", "owners", "pinal.json"),
+      "studio",
+      2,
+    );
+    await seedValidatedOutput({
+      root,
+      h,
+      configCommit: COMMIT_B,
+      runId: "run-b1",
+      recordKey: "100",
+      payload: "parcel-100-b",
+      generation: 2,
+    });
+
+    // PR #1 merges right as atlas.propose runs, so atlas.propose creates PR #2!
+    mergePr1OnPropose = pr1.pr;
+    const pr2Status = await tick(h, pubKey, 3600000);
+    assert.equal(pr2Status.stage, "published");
+    assert.notEqual(pr2Status.pending?.pr, pr1.pr);
+    assert.equal(pr2Status.last?.pr, pr1.pr);
+    assert.equal(pr2Status.last?.cid, pr1.cid);
+    assert.equal(pr2Status.counts.publishedSlots, 2);
+
+    // Now close PR #2 -> PR #1's merged record 200 MUST still be published and retained in PR #3!
+    baseAtlas.setPrStatus(pr2Status.pending!.pr, "closed");
+    const pr3Status = await tick(h, pubKey, 3600000);
+    assert.equal(pr3Status.stage, "published");
+    assert.equal(pr3Status.counts.publishedSlots, 2);
+    assert.equal(pr3Status.pending?.slotCount, 2);
+    const car3 = await readCar(root, "04021", "county");
+    assert.ok(car3.includes(sha256("parcel-100-b")));
+    assert.ok(car3.includes(sha256("parcel-200-a")));
+  }
+
+  // Part 3: Merged PR whose Atlas page has not propagated or has a foreign CID is NOT wrongly acknowledged.
+  {
+    const { root, listPath } = await tmpRoot(
+      t,
+      "merged-mismatch",
+      "parcel_id\n100\n",
+    );
+    const { cli } = fakePublishCli(pinalPlanReport());
+    const baseAtlas = fakeAtlas();
+    let overridePage: CountyPage | null | undefined = undefined;
+    const atlas: AtlasClient = {
+      page: async (repo, path) =>
+        overridePage !== undefined
+          ? structuredClone(overridePage)
+          : baseAtlas.atlas.page(repo, path),
+      status: (repo, url) => baseAtlas.atlas.status!(repo, url),
+      propose: (p) => baseAtlas.atlas.propose!(p),
+    };
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      atlas,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-1",
+      recordKey: "100",
+      payload: "parcel-100",
+    });
+    await tick(h, pubKey);
+    const pr1 = (await tick(h, pubKey, 3600000)).pending!;
+
+    // PR #1 reports merged, but Atlas page is still null (stale CDN lag).
+    baseAtlas.setPrStatus(pr1.pr, "merged");
+    overridePage = null;
+    const lagging = await tick(h, pubKey, 3600000);
+    assert.equal(lagging.stage, "failed");
+    assert.equal(lagging.pending?.pr, pr1.pr);
+    assert.equal(lagging.counts.publishedSlots, 0);
+
+    // Atlas page shows a foreign CID instead of PR #1's CID -> clear pending WITHOUT acknowledging, block on foreign CID.
+    overridePage = pinalPage("county", "baguforeignoverride");
+    const foreign = await tick(h, pubKey, 3600000);
+    assert.equal(foreign.stage, "blocked");
+    assert.equal(foreign.pending, undefined);
+    assert.equal(foreign.counts.publishedSlots, 0);
+    assert.equal(foreign.last, undefined);
+    assert.match(foreign.error ?? "", /baguforeignoverride|allowReplace/);
+  }
+
+  // Part 4: Concurrent close of PR #1 during upload (before propose) reconciles cleanly and drops closed-PR-only old-pin records on rebuild.
+  {
+    const { root, listPath } = await tmpRoot(
+      t,
+      "concurrent-close",
+      "parcel_id\n100\n200\n",
+    );
+    let activePlanReport = pinalPlanReport(COMMIT_A);
+    const baseCli = fakePublishCli(activePlanReport);
+    const baseAtlas = fakeAtlas();
+    let closePrOnUpload: string | null = null;
+    const cli: Cli = async (args, timeout, env) => {
+      if (args[0] === "prepare" && args.includes("--plan"))
+        return { ok: true, report: activePlanReport };
+      const res = await baseCli.cli(args, timeout, env);
+      if (args[0] === "upload" && closePrOnUpload) {
+        baseAtlas.setPrStatus(closePrOnUpload, "closed");
+        closePrOnUpload = null;
+      }
+      return res;
+    };
+    const cfgAt = (generation: number) =>
+      nodeCfg(root, {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          generation,
+          ...pinalCountyCfg(listPath),
+        },
+      });
+    let cfg = cfgAt(1);
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      baseAtlas.atlas,
+      async () => cfg,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a1",
+      recordKey: "100",
+      payload: "parcel-100-a",
+    });
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-a1",
+      recordKey: "200",
+      recordIndex: 2,
+      payload: "parcel-200-a",
+    });
+    await tick(h, pubKey);
+    const pr1 = (await tick(h, pubKey, 3600000)).pending!;
+
+    await h.invoke("HarvestFleet", "studio", "sourceDone", {
+      name: "pinal",
+      sourceId: "assessor",
+      again: false,
+    });
+    activePlanReport = pinalPlanReport(COMMIT_B);
+    cfg = cfgAt(2);
+    await writeOwner(
+      join(root, "progress", "owners", "pinal.json"),
+      "studio",
+      2,
+    );
+    await seedValidatedOutput({
+      root,
+      h,
+      configCommit: COMMIT_B,
+      runId: "run-b1",
+      recordKey: "100",
+      payload: "parcel-100-b",
+      generation: 2,
+    });
+
+    closePrOnUpload = pr1.pr;
+    const proposalsBefore = baseAtlas.proposals.length;
+    const afterCloseDetect = await tick(h, pubKey, 3600000);
+    assert.equal(afterCloseDetect.pending, undefined);
+    assert.equal(afterCloseDetect.last, undefined);
+    assert.equal(afterCloseDetect.counts.publishedSlots, 0);
+    assert.equal(baseAtlas.proposals.length, proposalsBefore);
+
+    // Follow-up pass (triggered via again) rebuilds cleanly with only B's staged record 100.
+    const rebuilt = await tick(h, pubKey);
+    assert.equal(rebuilt.stage, "published");
+    assert.equal(rebuilt.pending?.slotCount, 1);
+    assert.equal(rebuilt.counts.publishedSlots, 0);
+    const car = await readCar(root, "04021", "county");
+    assert.ok(car.includes(sha256("parcel-100-b")));
+    assert.ok(!car.includes(sha256("parcel-200-a")));
+  }
+});
+
+test("blocks instead of resetting when catalog is missing, truncated, or corrupted after prior Restate progress", async (t) => {
+  for (const fault of ["deleted", "truncated", "corrupted"] as const) {
+    const { root, listPath } = await tmpRoot(t, `cat-${fault}`);
+    const { cli } = fakePublishCli(pinalPlanReport());
+    const atlasObj = fakeAtlas();
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      cli,
+      undefined,
+      atlasObj.atlas,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+    await seedValidatedOutput({
+      root,
+      h,
+      runId: "run-1",
+      recordKey: "100",
+      payload: "parcel-100",
+    });
+    await tick(h, pubKey);
+    const published = await tick(h, pubKey, 3600000);
+    assert.equal(published.stage, "published", fault);
+
+    const workDir = join(root, "publish-shared", "04021", "county");
+    const dbPath = join(workDir, "catalog.sqlite");
+    assert.equal(
+      await stat(join(workDir, "catalog.json")).catch(() => null),
+      null,
+      fault,
+    );
+    assert.ok((await stat(dbPath)).isFile(), fault);
+
+    if (fault === "deleted") {
+      await rm(dbPath, { force: true });
+      await rm(dbPath + "-wal", { force: true });
+      await rm(dbPath + "-shm", { force: true });
+    } else if (fault === "truncated") {
+      await rm(dbPath + "-wal", { force: true });
+      await rm(dbPath + "-shm", { force: true });
+      await writeFile(dbPath, "");
+    } else {
+      await rm(dbPath + "-wal", { force: true });
+      await rm(dbPath + "-shm", { force: true });
+      await writeFile(dbPath, "not-a-valid-sqlite-database");
+    }
+
+    await assert.rejects(
+      () => h.invoke("SharedPublisher", pubKey, "listRetainedWorks"),
+      /missing|truncated|corrupt/i,
+      fault,
+    );
+
+    const blocked = await tick(h, pubKey, 3600000);
+    assert.equal(blocked.stage, "blocked", fault);
+    assert.match(blocked.error ?? "", /missing|truncated|corrupt/i, fault);
+    assert.equal(atlasObj.proposals.length, 1, fault);
+  }
 });
 
 test("publishes multi-source assembled dataset outputs identically and stays idempotent across replayed ingest steps", async (t) => {
