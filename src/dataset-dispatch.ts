@@ -60,7 +60,6 @@ export type AssemblyJobState = {
   declaredCount?: number;
   indexSha256?: string;
   indexBytes?: number;
-  rebuilding?: boolean;
   rebuildAttempts?: number;
   scratchFailed?: boolean;
   commitOffset: number;
@@ -716,21 +715,18 @@ export function datasetAssembler(deps: {
           };
 
           const retryCommitPage = async (error: string) => {
-            const attempt = (job!.commitRetries ?? 0) + 1;
-            job!.commitRetries = attempt;
-            await park(error, attempt);
+            job!.commitRetries = (job!.commitRetries ?? 0) + 1;
+            await park(error, job!.commitRetries);
           };
 
           const retryRebuild = async (error: string) => {
             await cleanup();
-            const attempt = (job!.rebuildAttempts ?? 0) + 1;
             job!.phase = "stage";
-            job!.rebuilding = true;
-            job!.rebuildAttempts = attempt;
+            job!.rebuildAttempts = (job!.rebuildAttempts ?? 0) + 1;
             job!.sourceIdx = 0;
             job!.sourceOffset = 0;
             delete job!.scratchFailed;
-            await park(error, attempt);
+            await park(error, job!.rebuildAttempts);
           };
 
           // ponytail: terminal for this configCommit so diverged rebuild output
@@ -739,7 +735,6 @@ export function datasetAssembler(deps: {
             await cleanup();
             await tracker.setAssemblyStatus({ status: "failed", error });
             job!.phase = "failed";
-            delete job!.rebuilding;
             delete job!.blockedUntil;
             job!.lastError = error;
             job!.updatedAt = await ctx.date.now();
@@ -747,7 +742,7 @@ export function datasetAssembler(deps: {
           };
 
           const failStageOrAssemble = (error: string) =>
-            job!.rebuilding ? retryRebuild(error) : failAttempt(error);
+            job!.rebuildAttempts ? retryRebuild(error) : failAttempt(error);
 
           if (job.phase === "stage") {
             if (job.sourceIdx < meta.sources.length) {
@@ -910,14 +905,13 @@ export function datasetAssembler(deps: {
               return void (await failStageOrAssemble(asmRes.error));
 
             if (
-              job.rebuilding &&
+              job.rebuildAttempts &&
               (asmRes.value.count !== job.declaredCount ||
                 asmRes.value.indexSha256 !== job.indexSha256)
             )
               return void (await failClosed(
                 `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
               ));
-            delete job.rebuilding;
             delete job.commitRetries;
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
@@ -927,108 +921,107 @@ export function datasetAssembler(deps: {
           }
 
           if (job.phase === "commit") {
-            const commitRes = await guardedRun<
-              | { scratchError: string }
-              | {
-                  entries: { recordKey: string; archive: StorageArchiveRef }[];
-                  nextByteOffset: number;
-                  eof: boolean;
-                }
-            >(ctx, "commit-page", verifyOwner, async (checkOwner) => {
-              let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
-              const staged: {
-                rec: AssemblyIndexRecord;
-                abs: string;
-                expected: { sha256: string; bytes: number };
-              }[] = [];
-              try {
-                const indexPath = join(outDir, "index.jsonl");
-                const idxStat = await lstat(indexPath).catch(() => null);
-                if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
-                  throw Error("Missing or unsafe assembly index.jsonl");
-                if (
-                  job!.indexBytes !== undefined &&
-                  idxStat.size !== job!.indexBytes
-                )
-                  throw Error(
-                    `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
-                  );
-                if (job!.scratchFailed && job!.indexSha256) {
-                  const actualIdx = await inspectArtifactFile(indexPath);
-                  if (actualIdx.sha256 !== job!.indexSha256)
+            const commitRes = await guardedRun(
+              ctx,
+              "commit-page",
+              verifyOwner,
+              async (checkOwner) => {
+                let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
+                const staged: {
+                  rec: AssemblyIndexRecord;
+                  abs: string;
+                  expected: { sha256: string; bytes: number };
+                }[] = [];
+                try {
+                  const indexPath = join(outDir, "index.jsonl");
+                  const idxStat = await lstat(indexPath).catch(() => null);
+                  if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
+                    throw Error("Missing or unsafe assembly index.jsonl");
+                  if (
+                    job!.indexBytes !== undefined &&
+                    idxStat.size !== job!.indexBytes
+                  )
                     throw Error(
-                      "Assembly index.jsonl digest mismatch before commit",
+                      `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
                     );
-                }
-                page = await readIndexLinesPage(
-                  indexPath,
-                  job!.commitOffset,
-                  PAGE_SIZE,
-                );
-                if (
-                  page.eof &&
-                  job!.committedRecords + page.records.length !==
-                    job!.declaredCount
-                )
-                  throw Error(
-                    `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
+                  if (job!.scratchFailed && job!.indexSha256) {
+                    const actualIdx = await inspectArtifactFile(indexPath);
+                    if (actualIdx.sha256 !== job!.indexSha256)
+                      throw Error(
+                        "Assembly index.jsonl digest mismatch before commit",
+                      );
+                  }
+                  page = await readIndexLinesPage(
+                    indexPath,
+                    job!.commitOffset,
+                    PAGE_SIZE,
                   );
-                for (const rec of page.records) {
-                  const abs = await resolveConfinedAssemblyFile(
-                    outDir,
-                    rec.archive,
-                  );
-                  const expected = await inspectArtifactFile(abs);
-                  if (expected.sha256 !== rec.archive_sha256)
+                  if (
+                    page.eof &&
+                    job!.committedRecords + page.records.length !==
+                      job!.declaredCount
+                  )
                     throw Error(
-                      "Assembly archive changed before commit: " + rec.archive,
+                      `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
                     );
-                  staged.push({ rec, abs, expected });
+                  for (const rec of page.records) {
+                    const abs = await resolveConfinedAssemblyFile(
+                      outDir,
+                      rec.archive,
+                    );
+                    const expected = await inspectArtifactFile(abs);
+                    if (expected.sha256 !== rec.archive_sha256)
+                      throw Error(
+                        "Assembly archive changed before commit: " +
+                          rec.archive,
+                      );
+                    staged.push({ rec, abs, expected });
+                  }
+                } catch (e) {
+                  return {
+                    scratchError: (e instanceof Error
+                      ? e.message
+                      : String(e)
+                    ).slice(0, 300),
+                  };
                 }
-              } catch (e) {
-                return {
-                  scratchError: (e instanceof Error
-                    ? e.message
-                    : String(e)
-                  ).slice(0, 300),
-                };
-              }
 
-              const entries: {
-                recordKey: string;
-                archive: StorageArchiveRef;
-              }[] = [];
-              for (const { rec, abs, expected } of staged) {
-                await checkOwner();
-                const committed = await deps.artifacts.putAssembledArchive(
-                  {
-                    fips: plan.fips,
-                    configCommit: plan.configCommit,
-                    datasetId,
-                    runId,
+                const entries: {
+                  recordKey: string;
+                  archive: StorageArchiveRef;
+                }[] = [];
+                for (const { rec, abs, expected } of staged) {
+                  await checkOwner();
+                  const committed = await deps.artifacts.putAssembledArchive(
+                    {
+                      fips: plan.fips,
+                      configCommit: plan.configCommit,
+                      datasetId,
+                      runId,
+                      recordKey: rec.record_key,
+                    },
+                    abs,
+                    expected,
+                  );
+                  entries.push({
                     recordKey: rec.record_key,
-                  },
-                  abs,
-                  expected,
-                );
-                entries.push({
-                  recordKey: rec.record_key,
-                  archive: committed.archive,
-                });
-              }
-              return {
-                entries,
-                nextByteOffset: page.nextByteOffset,
-                eof: page.eof,
-              };
-            });
+                    archive: committed.archive,
+                  });
+                }
+                return {
+                  entries,
+                  nextByteOffset: page.nextByteOffset,
+                  eof: page.eof,
+                };
+              },
+            );
             if (commitRes.outcome === "aborted") return;
             if (commitRes.outcome === "failed") {
               return void (await (job.committedRecords > 0
                 ? retryCommitPage(commitRes.error)
                 : failAttempt(commitRes.error)));
             }
-            if ("scratchError" in commitRes.value) {
+            if (commitRes.value.scratchError !== undefined) {
               const err = commitRes.value.scratchError;
               if (job.committedRecords === 0)
                 return void (await failAttempt(err));
@@ -1215,9 +1208,9 @@ export function transformWorker(deps: {
 
           const completeOverflowPass = (at: number) => {
             if (state.overflowSawFailure) {
-              const nextAttempt = (state.overflowAttempt ?? 1) + 1;
-              state.overflowAttempt = nextAttempt;
-              state.overflowDue = at + backoff(c.retryMs, nextAttempt);
+              state.overflowAttempt = (state.overflowAttempt ?? 1) + 1;
+              state.overflowDue =
+                at + backoff(c.retryMs, state.overflowAttempt);
             } else {
               state.retryOverflow = false;
               delete state.overflowAttempt;
@@ -1273,12 +1266,12 @@ export function transformWorker(deps: {
             state.retryOverflow &&
             (state.overflowDue ?? 0) <= now
           ) {
-            let sweepOffset = (state.retrySweepOffset ??= 0);
+            state.retrySweepOffset ??= 0;
             for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
               const page = await tracker.listTransformWork({
                 transformId,
                 statuses: ["failed", "running"],
-                offset: sweepOffset,
+                offset: state.retrySweepOffset,
                 limit: PAGE_SIZE,
               });
               const pageEnd = page.nextOffset ?? page.total;
@@ -1292,8 +1285,7 @@ export function transformWorker(deps: {
                 hasMoreReady = true;
                 break;
               }
-              sweepOffset = pageEnd;
-              state.retrySweepOffset = sweepOffset;
+              state.retrySweepOffset = pageEnd;
               if (page.nextOffset === null) {
                 completeOverflowPass(now);
                 break;

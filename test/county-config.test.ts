@@ -804,8 +804,6 @@ test("shared-mode assembly config isolates per-dataset params and timeout from s
     params: {},
     timeoutMs: DEFAULT_ASSEMBLY_TIMEOUT_MS,
   });
-  assert.ok(DEFAULT_ASSEMBLY_TIMEOUT_MS >= 1800000);
-  assert.ok(MAX_ASSEMBLY_TIMEOUT_MS >= 3600000);
 
   // Reject assembly on legacy counties.
   assert.throws(

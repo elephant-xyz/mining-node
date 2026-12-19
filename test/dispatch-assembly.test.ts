@@ -255,6 +255,44 @@ async function drainDispatch(
   return steps;
 }
 
+async function fireDelayed(h: Harness, to: string) {
+  const idx = h.sent.findIndex((m) => m.to === to && m.delayMs);
+  assert.ok(idx >= 0, `expected delayed ${to} message`);
+  const [msg] = h.sent.splice(idx, 1);
+  await h.invoke(msg.to, msg.key, msg.method, msg.input);
+}
+
+async function fakeDuvalAssemble(
+  args: string[],
+  count: number,
+  payload = (i: number) => `rec-${i + 1}`,
+) {
+  const inputsPath = cliFlag(args, "--inputs");
+  const outDir = cliFlag(args, "--output");
+  const src = indexSource(
+    JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
+  );
+  await writeFakeAssemblyOutput(
+    outDir,
+    Array.from({ length: count }, (_, i) => ({
+      recordKey: `K-${i + 1}`,
+      payload: payload(i),
+      sources: [src],
+    })),
+  );
+  return fakeAssembleReport({
+    state: "FL",
+    county: "Duval",
+    dataset: "parcel_roll",
+    assembler: "split_roll",
+    inputsPath,
+    outDir,
+    commit: COMMIT_A,
+    count,
+    sources: { county_roll: 1 },
+  });
+}
+
 async function writeFakeAssemblyOutput(
   outDir: string,
   records: {
@@ -972,12 +1010,7 @@ test("permanent tracked transform failures never starve overflow retries, respec
   assert.equal(fetches, initialTotal + 1);
 
   // Deliver the now-due delayed wake, then drain only immediate wakes so future delayed wakes stay queued.
-  const dueIdx = h.sent.findIndex(
-    (m) => m.to === "TransformWorker" && m.delayMs,
-  );
-  assert.ok(dueIdx >= 0);
-  const [dueMsg] = h.sent.splice(dueIdx, 1);
-  await h.invoke(dueMsg.to, dueMsg.key, dueMsg.method, dueMsg.input);
+  await fireDelayed(h, "TransformWorker");
   const recoverySteps = await drainDispatch(h, { maxSteps: 200 });
   assert.ok(
     recoverySteps < 150,
@@ -1009,12 +1042,7 @@ test("permanent tracked transform failures never starve overflow retries, respec
   // Advance another 1s (total 2s): fire the scheduled delayed wake (no manual wake!) ->
   // P-51 retries fairly alongside P-1..P-50 and schedules the next 4s backoff wake.
   h.advanceClock(1000);
-  const dueIdx2 = h.sent.findIndex(
-    (m) => m.to === "TransformWorker" && m.delayMs,
-  );
-  assert.ok(dueIdx2 >= 0);
-  const [dueMsg2] = h.sent.splice(dueIdx2, 1);
-  await h.invoke(dueMsg2.to, dueMsg2.key, dueMsg2.method, dueMsg2.input);
+  await fireDelayed(h, "TransformWorker");
   await drainDispatch(h, { maxSteps: 200 });
   assert.equal(attemptsByRow.get("P-1"), 3);
   assert.equal(attemptsByRow.get("P-50"), 3);
@@ -1685,9 +1713,7 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
       return handleFakeFetch(args, () => "bulk-source");
     if (args[0] === "prepare" && args[1] === "assemble") {
       assembleRuns++;
-      const inputsPath = cliFlag(args, "--inputs");
-      const outDir = cliFlag(args, "--output");
-      lastRunDir = join(outDir, "..");
+      lastRunDir = join(cliFlag(args, "--output"), "..");
       seenRunDirs.push(lastRunDir);
       if (assembleRuns === 2 && failRebuildOnce) {
         failRebuildOnce = false;
@@ -1700,26 +1726,7 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
           },
         };
       }
-      const src = indexSource(
-        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
-      );
-      const records = Array.from({ length: totalRecords }, (_, i) => ({
-        recordKey: `K-${i + 1}`,
-        payload: `rec-${i + 1}`,
-        sources: [src],
-      }));
-      await writeFakeAssemblyOutput(outDir, records);
-      return fakeAssembleReport({
-        state: "FL",
-        county: "Duval",
-        dataset: "parcel_roll",
-        assembler: "split_roll",
-        inputsPath,
-        outDir,
-        commit: COMMIT_A,
-        count: totalRecords,
-        sources: { county_roll: 1 },
-      });
+      return fakeDuvalAssemble(args, totalRecords);
     }
     if (args[0] === "transform") {
       const payload = await readFile(cliFlag(args, "--input-zip"), "utf8");
@@ -1765,12 +1772,7 @@ test("mid-commit assembly scratch loss rebuilds automatically under original run
 
   const stepDelayedAsm = async (advanceMs: number) => {
     h.advanceClock(advanceMs);
-    const idx = h.sent.findIndex(
-      (m) => m.to === "DatasetAssembler" && m.delayMs,
-    );
-    assert.ok(idx >= 0);
-    const [msg] = h.sent.splice(idx, 1);
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+    await fireDelayed(h, "DatasetAssembler");
     await drainDispatch(h, { maxSteps: 200 });
   };
 
@@ -1835,31 +1837,11 @@ test("mid-commit assembly rebuild fails closed on changed regenerated output wit
       return handleFakeFetch(args, () => "bulk-source");
     if (args[0] === "prepare" && args[1] === "assemble") {
       assembleRuns++;
-      const inputsPath = cliFlag(args, "--inputs");
-      const outDir = cliFlag(args, "--output");
-      lastRunDir = join(outDir, "..");
-      const src = indexSource(
-        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
-      );
+      lastRunDir = join(cliFlag(args, "--output"), "..");
       // On rebuild (run 2), emit a changed payload for record 26 so index.jsonl digest diverges!
-      const records = Array.from({ length: totalRecords }, (_, i) => ({
-        recordKey: `K-${i + 1}`,
-        payload:
-          assembleRuns === 2 && i === 25 ? "diverged-rec-26" : `rec-${i + 1}`,
-        sources: [src],
-      }));
-      await writeFakeAssemblyOutput(outDir, records);
-      return fakeAssembleReport({
-        state: "FL",
-        county: "Duval",
-        dataset: "parcel_roll",
-        assembler: "split_roll",
-        inputsPath,
-        outDir,
-        commit: COMMIT_A,
-        count: totalRecords,
-        sources: { county_roll: 1 },
-      });
+      return fakeDuvalAssemble(args, totalRecords, (i) =>
+        assembleRuns === 2 && i === 25 ? "diverged-rec-26" : `rec-${i + 1}`,
+      );
     }
     if (args[0] === "transform") return duvalTransform(args, env);
     if (args[0] === "validate") return validateOk();
@@ -1933,29 +1915,8 @@ test("damaged assembly index rebuilds automatically while transient artifact put
       return handleFakeFetch(args, () => "bulk-source");
     if (args[0] === "prepare" && args[1] === "assemble") {
       assembleRuns++;
-      const inputsPath = cliFlag(args, "--inputs");
-      const outDir = cliFlag(args, "--output");
-      savedOutDir = outDir;
-      const src = indexSource(
-        JSON.parse(await readFile(inputsPath, "utf8")).inputs[0],
-      );
-      const records = Array.from({ length: totalRecords }, (_, i) => ({
-        recordKey: `K-${i + 1}`,
-        payload: `rec-${i + 1}`,
-        sources: [src],
-      }));
-      await writeFakeAssemblyOutput(outDir, records);
-      return fakeAssembleReport({
-        state: "FL",
-        county: "Duval",
-        dataset: "parcel_roll",
-        assembler: "split_roll",
-        inputsPath,
-        outDir,
-        commit: COMMIT_A,
-        count: totalRecords,
-        sources: { county_roll: 1 },
-      });
+      savedOutDir = cliFlag(args, "--output");
+      return fakeDuvalAssemble(args, totalRecords);
     }
     if (args[0] === "transform") return duvalTransform(args, env);
     if (args[0] === "validate") return validateOk();
@@ -2011,20 +1972,14 @@ test("damaged assembly index rebuilds automatically while transient artifact put
 
   // Advance 1s -> put succeeds now, EXCEPT index.jsonl was truncated -> scratch error + backoff (still no rebuild yet).
   h.advanceClock(1000);
-  const i1 = h.sent.findIndex((m) => m.to === "DatasetAssembler" && m.delayMs);
-  assert.ok(i1 >= 0);
-  const [m1] = h.sent.splice(i1, 1);
-  await h.invoke(m1.to, m1.key, m1.method, m1.input);
+  await fireDelayed(h, "DatasetAssembler");
   await drainDispatch(h, { maxSteps: 200 });
   assert.equal(assembleRuns, 1);
   assert.equal((await trackerStatus(h, dsKey)).counts.readyRecords, 25);
 
   // Advance 2s -> still truncated -> schedules rebuild with 1s backoff.
   h.advanceClock(2000);
-  const i2 = h.sent.findIndex((m) => m.to === "DatasetAssembler" && m.delayMs);
-  assert.ok(i2 >= 0);
-  const [m2] = h.sent.splice(i2, 1);
-  await h.invoke(m2.to, m2.key, m2.method, m2.input);
+  await fireDelayed(h, "DatasetAssembler");
   await drainDispatch(h, { maxSteps: 200 });
   assert.equal(assembleRuns, 1);
 
