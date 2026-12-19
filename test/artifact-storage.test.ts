@@ -1240,6 +1240,8 @@ test("assembled registration via DatasetTracker and InputArchive binds storage r
   });
 });
 
+type PendingEntry = { runId: string; recordIndex: number; archivePath: string };
+
 async function createSourceWorkerCase(
   root: string,
   name: string,
@@ -1248,9 +1250,7 @@ async function createSourceWorkerCase(
   setup?: (ctx: {
     caseRoot: string;
     store: ArtifactStore;
-    readPending: () => Promise<
-      { runId: string; recordIndex: number; archivePath: string }[]
-    >;
+    readPending: () => Promise<PendingEntry[]>;
   }) => {
     artifacts?: ArtifactStore;
     hooks?: HarnessHooks;
@@ -1260,8 +1260,6 @@ async function createSourceWorkerCase(
   const workRoot = join(caseRoot, "work");
   const csvPath = join(caseRoot, "list.csv");
   await mkdir(workRoot, { recursive: true });
-  if (storage.provider === "filesystem")
-    await mkdir(storage.root, { recursive: true });
   await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
   const cfg = readConfig(
     JSON.stringify({
@@ -1290,12 +1288,8 @@ async function createSourceWorkerCase(
     COMMIT_A,
     "pending-handoff.json",
   );
-  const readPending = async () =>
-    JSON.parse(await readFile(pendingPath, "utf8")) as {
-      runId: string;
-      recordIndex: number;
-      archivePath: string;
-    }[];
+  const readPending = async (): Promise<PendingEntry[]> =>
+    JSON.parse(await readFile(pendingPath, "utf8"));
   const extra = setup?.({ caseRoot, store, readPending });
   let fetches = 0;
   const payload = `ZIP:${storage.provider}:{"parcel_id":"${parcelId}"}`;
@@ -1623,12 +1617,13 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
     runId: "tamper-run",
     recordIndex: 1,
   };
+  const original = {
+    sha256: sha256("original-bytes"),
+    bytes: Buffer.byteLength("original-bytes"),
+  };
   await writeFile(tamperFile, "different-size-bytes");
   await assert.rejects(
-    recovered.store.putSourceArchive(tamperParams, tamperFile, {
-      sha256: sha256("original-bytes"),
-      bytes: Buffer.byteLength("original-bytes"),
-    }),
+    recovered.store.putSourceArchive(tamperParams, tamperFile, original),
     /changed before commit/i,
   );
   assert.equal(objects.has(sourceArtifactKey(tamperParams)), false);
@@ -1639,10 +1634,7 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
   });
   await writeFile(tamperFile, "XXXXXXXXXXXXXX");
   await assert.rejects(
-    fsStore.putSourceArchive(tamperParams, tamperFile, {
-      sha256: sha256("original-bytes"),
-      bytes: Buffer.byteLength("original-bytes"),
-    }),
+    fsStore.putSourceArchive(tamperParams, tamperFile, original),
     /changed before commit/i,
   );
   await assert.rejects(
