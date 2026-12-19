@@ -201,7 +201,7 @@ test("resolves per-source pacing, list, params, and defaults while isolating sou
 
   const s1 = resolveSourceConfig(c, "services1");
   assert.equal(s1.sourceId, "services1");
-  assert.equal(s1.site, "sacramento:services1");
+  assert.equal(s1.site, "sacramento~services1");
   assert.equal(s1.list, "/data/s1.csv");
   assert.equal(s1.backfill, undefined);
   assert.equal(s1.recent, undefined);
@@ -233,10 +233,34 @@ test("resolves per-source pacing, list, params, and defaults while isolating sou
 
   // Unconfigured planned source inherits county defaults; prototype names stay safe.
   const unlisted = resolveSourceConfig(c, "constructor");
-  assert.equal(unlisted.site, "sacramento:constructor");
+  assert.equal(unlisted.site, "sacramento~constructor");
   assert.deepEqual(unlisted.params, { shared: "yes", layer: 0 });
   assert.equal(unlisted.timeoutMs, 300000);
   assert.deepEqual(unlisted.pacing, c.pacing);
+
+  // Derived source site uses `~`, so `site: "group"` + source `"x"` never collides with `"group:x"`.
+  const groupNamed = base({
+    group: {
+      enabled: true,
+      owner: "studio",
+      state: "AZ",
+      hosts: ["assessor.example.org"],
+      dataGroups: ["County"],
+      sources: {
+        x: { pacing: { group: { name: "x", minGapMs: 1500 } } },
+        y: {
+          site: "shared",
+          pacing: { group: { name: "x", minGapMs: 1500 }, minGapMs: 2000 },
+        },
+        z: {
+          site: "shared",
+          pacing: { minGapMs: 2000, group: { name: "x", minGapMs: 1500 } },
+        },
+      },
+    },
+  }).counties.group;
+  assert.ok(isSharedInputCounty(groupNamed));
+  assert.equal(resolveSourceConfig(groupNamed, "x").site, "group~x");
 
   // Invalid source IDs are rejected by resolveSourceConfig.
   assert.throws(() => resolveSourceConfig(c, "Bad.Host"), /source/i);

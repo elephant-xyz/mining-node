@@ -222,6 +222,8 @@ const source = z
   })
   .transform(({ exitIp: _legacy, ...county }, ctx) => {
     const { dataGroups, prepare, publish } = county;
+    if (publish?.enabled && (dataGroups || prepare))
+      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
     if (dataGroups) {
       if (new Set(dataGroups).size !== dataGroups.length)
         ctx.addIssue({
@@ -241,8 +243,6 @@ const source = z
           message:
             "cannot combine dataGroups with dataGroup, prepare, or legacy handler settings",
         });
-      if (publish?.enabled)
-        publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
       const {
         dataGroup: _dataGroup,
         prepare: _prepare,
@@ -251,11 +251,7 @@ const source = z
         docTypes: _docTypes,
         ...rest
       } = county;
-      return {
-        ...rest,
-        dataGroups: dataGroups as [string, ...string[]],
-        sources: county.sources ?? {},
-      };
+      return { ...rest, dataGroups, sources: county.sources ?? {} };
     }
     if (county.sources !== undefined) {
       ctx.addIssue({
@@ -295,14 +291,11 @@ const source = z
       });
       return z.NEVER;
     }
-    if (prepare && publish?.enabled) {
-      if (!prepare.transform)
-        ctx.addIssue({
-          code: "custom",
-          message: "CLI publishing needs prepare.transform",
-        });
-      publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
-    }
+    if (prepare && publish?.enabled && !prepare.transform)
+      ctx.addIssue({
+        code: "custom",
+        message: "CLI publishing needs prepare.transform",
+      });
     const {
       dataGroups: _dataGroups,
       sources: _sources,
@@ -342,11 +335,11 @@ const schema = z.strictObject({
   counties: z.record(slug, source),
 });
 type ParsedCounty = z.infer<typeof source>;
-export type SourceOverrideConfig = z.infer<typeof sourceOverride>;
+type SourceOverrideConfig = z.infer<typeof sourceOverride>;
 export type PacingPolicy = z.infer<typeof policy>;
 export type LegacyCountyConfig = Extract<ParsedCounty, { dataGroup: string }>;
 export type SharedInputCountyConfig = Omit<
-  Extract<ParsedCounty, { dataGroups: [string, ...string[]] }>,
+  Extract<ParsedCounty, { dataGroups: string[] }>,
   "site"
 > & {
   site: string;
@@ -366,43 +359,21 @@ export type County = CountyConfig & { county: string };
 export type LegacyCounty = Extract<CountyConfig, { dataGroup: string }> & {
   county: string;
 };
-export type SharedInputCounty = SharedInputCountyConfig & { county: string };
-export type ResolvedSourceConfig = {
-  sourceId: string;
-  site: string;
-  hosts: string[];
-  list?: string;
-  recent?: z.infer<typeof recent>;
-  backfill?: z.infer<typeof backfill>;
-  params: Record<string, unknown>;
-  batchSize?: number;
-  timeoutMs: number;
-  retryMs: number;
-  pacing: PacingPolicy;
-  requiresDisclaimer: boolean;
-  login?: z.infer<typeof login>;
-  browser?: z.infer<typeof browser>;
-  browserPath?: string;
-  profileDir?: string;
-  operatorBrowser?: boolean;
-  interactiveBrowser?: boolean;
-  browserSearchUrl?: string;
-  browserPdfRedirect?: z.infer<typeof browserPdfRedirect>;
-};
-
-function mergePacing(
-  base: PacingPolicy,
-  override?: z.infer<typeof sourcePolicy>,
-): PacingPolicy {
-  const group = override?.group ?? base.group;
-  return {
-    ...(group ? { group: { ...group } } : {}),
-    minGapMs: override?.minGapMs ?? base.minGapMs,
-    dailyCap: override?.dailyCap ?? base.dailyCap,
-    concurrency: override?.concurrency ?? base.concurrency,
-    clearChallenge: override?.clearChallenge ?? base.clearChallenge,
+type ResolvedSourceKeys =
+  | "site"
+  | "hosts"
+  | "params"
+  | "timeoutMs"
+  | "retryMs"
+  | "requiresDisclaimer";
+export type ResolvedSourceConfig = Omit<
+  SourceOverrideConfig,
+  ResolvedSourceKeys | "pacing"
+> &
+  Required<Pick<SourceOverrideConfig, ResolvedSourceKeys>> & {
+    sourceId: string;
+    pacing: PacingPolicy;
   };
-}
 
 export function isSharedInputCounty<T extends CountyConfig>(
   c: T,
@@ -425,7 +396,9 @@ export function resolveSourceConfig(
     : undefined;
   return {
     sourceId,
-    site: override?.site ?? `${c.site}:${sourceId}`,
+    // `~` is RFC 3986 unreserved and excluded from both slug and sourceId,
+    // avoiding collisions with explicit sites and `"group:<name>"` pacer keys.
+    site: override?.site ?? `${c.site}~${sourceId}`,
     hosts: [...(override?.hosts ?? c.hosts)],
     list: override?.list,
     recent: override?.list ? undefined : (override?.recent ?? c.recent),
@@ -434,7 +407,7 @@ export function resolveSourceConfig(
     batchSize: override?.batchSize,
     timeoutMs: override?.timeoutMs ?? 300000,
     retryMs: override?.retryMs ?? c.retryMs,
-    pacing: mergePacing(c.pacing, override?.pacing),
+    pacing: policy.parse({ ...c.pacing, ...override?.pacing }),
     requiresDisclaimer: override?.requiresDisclaimer ?? c.requiresDisclaimer,
     login: override?.login ?? c.login,
     browser: override?.browser ?? c.browser,
@@ -447,22 +420,7 @@ export function resolveSourceConfig(
   };
 }
 
-type AccessTarget = Pick<
-  ResolvedSourceConfig,
-  | "site"
-  | "hosts"
-  | "params"
-  | "requiresDisclaimer"
-  | "login"
-  | "browser"
-  | "browserPath"
-  | "profileDir"
-  | "operatorBrowser"
-  | "interactiveBrowser"
-  | "browserSearchUrl"
-  | "browserPdfRedirect"
-  | "pacing"
->;
+type AccessTarget = Omit<ResolvedSourceConfig, "sourceId" | "timeoutMs">;
 
 function validateAccess(label: string, target: AccessTarget, enabled: boolean) {
   const camoucat = target.browser?.engine === "camoucat";
@@ -577,17 +535,14 @@ export function readConfig(yaml: string): Config {
         [];
       for (const [sourceId, override] of Object.entries(c.sources)) {
         const label = `${name}.${sourceId}`;
-        if (override.hosts) {
-          for (const host of override.hosts) {
-            if (!c.hosts.includes(host))
-              throw Error(`${label} host ${host} is not in county hosts`);
-          }
-        }
+        for (const host of override.hosts ?? [])
+          if (!c.hosts.includes(host))
+            throw Error(`${label} host ${host} is not in county hosts`);
         if (override.list && (override.backfill || override.recent))
           throw Error(label + " takes a list or dates, not both");
         const resolved = resolveSourceConfig(c, sourceId);
         validateAccess(label, resolved, c.enabled);
-        validateBackfill(label, name, override.backfill);
+        if (c.enabled) validateBackfill(label, name, override.backfill);
         resolvedSources.push({ label, target: resolved });
       }
       if (!c.enabled) continue;

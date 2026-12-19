@@ -275,20 +275,21 @@ export function miningWorker(deps: {
           { c, stage }: { c: County; stage: Stage },
         ): Promise<void> => {
           const result: Completion = { name: c.county, stage, again: false };
-          let s: Progress | undefined;
+          const prior = await ctx.get<Progress>("status");
+          const s: Progress =
+            prior && prior.group === c.dataGroup
+              ? prior
+              : { group: c.dataGroup };
           try {
             if (!c.enabled || !c.prepare) return;
-            const prior = await ctx.get<Progress>("status");
-            s = prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
             const now = await ctx.date.now();
             if ((s.blockedUntil ?? 0) > now) return;
             delete s.blockedUntil;
             delete s.running;
-            const progress = s;
             // Return control to the fleet on failure so reassignment or a disabled
             // county can stop retries, and never send raw CLI reports to Restate.
             const step = async <T>(fn: () => Promise<T>) => {
-              ctx.set("status", { ...progress, running: true });
+              ctx.set("status", { ...s, running: true });
               const output = await ctx.run(stage, async () => {
                 try {
                   await deps.verify(c);
@@ -300,7 +301,7 @@ export function miningWorker(deps: {
                   throw new r.TerminalError(stage + " failed");
                 }
               });
-              delete progress.error;
+              delete s.error;
               return output;
             };
             if (stage === "publish" && c.publish?.enabled) {
@@ -342,7 +343,7 @@ export function miningWorker(deps: {
             if (stage === "prepare")
               await prepare(ctx, c, s, now, result, step);
           } catch (e) {
-            if (!(e instanceof r.TerminalError) || !s) throw e;
+            if (!(e instanceof r.TerminalError)) throw e;
             s.error = e.message;
             if (stage === "publish" && e.message.startsWith("blocked:"))
               s.lastAttempt = await ctx.date.now();
