@@ -113,7 +113,6 @@ type TransformWorkerState = {
   retries: TransformRetry[];
   retryOverflow?: boolean;
   retrySweepOffset?: number;
-  retrySweepEnd?: number;
   overflowDue?: number;
   overflowAttempt?: number;
   overflowSawFailure?: boolean;
@@ -683,24 +682,31 @@ export function datasetAssembler(deps: {
           const manifestPath = join(runDir, "inputs.json");
           const outDir = join(runDir, "output");
 
-          const failAttempt = async (error: string) => {
-            const at = await ctx.date.now();
-            await ctx.run("cleanup-failed-assembly", () =>
+          const cleanup = () =>
+            ctx.run("cleanup-failed-assembly", () =>
               rm(runDir, { recursive: true, force: true }).catch(() => {}),
             );
-            await tracker.setAssemblyStatus({ status: "failed", error });
-            const delay = backoff(c.retryMs, job!.attempts);
-            ctx.set(
-              "job",
-              freshJob(job!.attempts, {
-                blockedUntil: at + delay,
-                lastError: error,
-                updatedAt: at,
-              }),
-            );
+
+          const park = async (
+            error: string,
+            attempt: number,
+            nextJob: AssemblyJobState = job!,
+          ) => {
+            const at = await ctx.date.now();
+            const delay = backoff(c.retryMs, attempt);
+            nextJob.blockedUntil = at + delay;
+            nextJob.lastError = error;
+            nextJob.updatedAt = at;
+            ctx.set("job", nextJob);
             ctx
               .objectSendClient(self, ctx.key)
               .run(input, r.rpc.sendOpts({ delay }));
+          };
+
+          const failAttempt = async (error: string) => {
+            await cleanup();
+            await tracker.setAssemblyStatus({ status: "failed", error });
+            await park(error, job!.attempts, freshJob(job!.attempts));
           };
 
           const next = async () => {
@@ -710,55 +716,33 @@ export function datasetAssembler(deps: {
           };
 
           const retryCommitPage = async (error: string) => {
-            const at = await ctx.date.now();
             const attempt = (job!.commitRetries ?? 0) + 1;
-            const delay = backoff(c.retryMs, attempt);
             job!.commitRetries = attempt;
-            job!.blockedUntil = at + delay;
-            job!.lastError = error;
-            job!.updatedAt = at;
-            ctx.set("job", job!);
-            ctx
-              .objectSendClient(self, ctx.key)
-              .run(input, r.rpc.sendOpts({ delay }));
+            await park(error, attempt);
           };
 
           const retryRebuild = async (error: string) => {
-            const at = await ctx.date.now();
-            await ctx.run("cleanup-failed-assembly", () =>
-              rm(runDir, { recursive: true, force: true }).catch(() => {}),
-            );
+            await cleanup();
             const attempt = (job!.rebuildAttempts ?? 0) + 1;
-            const delay = backoff(c.retryMs, attempt);
             job!.phase = "stage";
             job!.rebuilding = true;
             job!.rebuildAttempts = attempt;
             job!.sourceIdx = 0;
             job!.sourceOffset = 0;
             delete job!.scratchFailed;
-            job!.blockedUntil = at + delay;
-            job!.lastError = error;
-            job!.updatedAt = at;
-            ctx.set("job", job!);
-            ctx
-              .objectSendClient(self, ctx.key)
-              .run(input, r.rpc.sendOpts({ delay }));
+            await park(error, attempt);
           };
 
           // ponytail: terminal for this configCommit so diverged rebuild output
           // can never mix with already-registered partial results; recovery needs a new pin.
           const failClosed = async (error: string) => {
-            const at = await ctx.date.now();
-            await ctx.run("cleanup-failed-assembly", () =>
-              rm(runDir, { recursive: true, force: true }).catch(() => {}),
-            );
+            await cleanup();
             await tracker.setAssemblyStatus({ status: "failed", error });
             job!.phase = "failed";
             delete job!.rebuilding;
-            delete job!.scratchFailed;
             delete job!.blockedUntil;
             job!.lastError = error;
-            job!.updatedAt = at;
+            job!.updatedAt = await ctx.date.now();
             ctx.set("job", job!);
           };
 
@@ -925,24 +909,16 @@ export function datasetAssembler(deps: {
             if (asmRes.outcome === "failed")
               return void (await failStageOrAssemble(asmRes.error));
 
-            if (job.rebuilding) {
-              if (
-                asmRes.value.count !== job.declaredCount ||
-                asmRes.value.indexSha256 !== job.indexSha256
-              ) {
-                return void (await failClosed(
-                  `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
-                ));
-              }
-              delete job.rebuilding;
-              delete job.scratchFailed;
-              delete job.commitRetries;
-              delete job.blockedUntil;
-              delete job.lastError;
-              job.phase = "commit";
-              return void (await next());
-            }
-
+            if (
+              job.rebuilding &&
+              (asmRes.value.count !== job.declaredCount ||
+                asmRes.value.indexSha256 !== job.indexSha256)
+            )
+              return void (await failClosed(
+                `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
+              ));
+            delete job.rebuilding;
+            delete job.commitRetries;
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
             job.indexBytes = asmRes.value.indexBytes;
@@ -1248,7 +1224,6 @@ export function transformWorker(deps: {
               delete state.overflowDue;
             }
             delete state.retrySweepOffset;
-            delete state.retrySweepEnd;
             delete state.overflowSawFailure;
           };
 
@@ -1298,7 +1273,7 @@ export function transformWorker(deps: {
             state.retryOverflow &&
             (state.overflowDue ?? 0) <= now
           ) {
-            let sweepOffset = state.retrySweepOffset ?? 0;
+            let sweepOffset = (state.retrySweepOffset ??= 0);
             for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
               const page = await tracker.listTransformWork({
                 transformId,
@@ -1306,23 +1281,20 @@ export function transformWorker(deps: {
                 offset: sweepOffset,
                 limit: PAGE_SIZE,
               });
-              const endBound = state.retrySweepEnd ?? page.total;
-              state.retrySweepEnd = endBound;
-              const pageEnd = Math.min(page.nextOffset ?? page.total, endBound);
+              const pageEnd = page.nextOffset ?? page.total;
               const candidates = page.items.filter(
-                (item) =>
-                  item.index < endBound && !trackedRetryIds.has(item.archiveId),
+                (item) => !trackedRetryIds.has(item.archiveId),
               );
               if (candidates.length > 0) {
                 targetArchiveId = candidates[0].archiveId;
                 advanceSweepTo =
                   candidates.length === 1 ? pageEnd : candidates[0].index + 1;
-                if (advanceSweepTo < endBound) hasMoreReady = true;
+                hasMoreReady = true;
                 break;
               }
               sweepOffset = pageEnd;
               state.retrySweepOffset = sweepOffset;
-              if (sweepOffset >= endBound || page.nextOffset === null) {
+              if (page.nextOffset === null) {
                 completeOverflowPass(now);
                 break;
               }
@@ -1332,14 +1304,8 @@ export function transformWorker(deps: {
 
           const finish = (at: number) => {
             if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-            if (advanceSweepTo !== undefined) {
+            if (advanceSweepTo !== undefined)
               state.retrySweepOffset = advanceSweepTo;
-              if (
-                state.retrySweepEnd !== undefined &&
-                state.retrySweepOffset >= state.retrySweepEnd
-              )
-                completeOverflowPass(at);
-            }
             state.updatedAt = at;
             const nextDue = nextWorkerRetryAt(state);
             if (hasMoreReady || (nextDue !== undefined && nextDue <= at)) {
@@ -1524,12 +1490,10 @@ export function transformWorker(deps: {
               });
             } else {
               state.retryOverflow = true;
-              if (state.overflowDue === undefined) {
-                state.overflowAttempt = 1;
-                state.overflowDue = finishedAt + backoff(c.retryMs, 1);
-              } else if (state.retrySweepEnd !== undefined) {
+              state.overflowAttempt ??= 1;
+              state.overflowDue ??= finishedAt + backoff(c.retryMs, 1);
+              if (state.retrySweepOffset !== undefined)
                 state.overflowSawFailure = true;
-              }
             }
             state.lastError = stepResult.error;
             return finish(finishedAt);

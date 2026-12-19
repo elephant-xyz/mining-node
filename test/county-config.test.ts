@@ -853,5 +853,4 @@ test("shared-mode assembly config isolates per-dataset params and timeout from s
       },
     }),
   );
-  assert.throws(() => resolveAssemblyConfig(c, "BadId"), /Invalid dataset ID/);
 });

@@ -408,8 +408,6 @@ export function resolveAssemblyConfig(
   c: SharedInputCountyConfig,
   datasetId: string,
 ) {
-  if (!logicalIdPattern.test(datasetId))
-    throw Error("Invalid dataset ID: " + datasetId);
   const override = Object.hasOwn(c.assembly, datasetId)
     ? c.assembly[datasetId]
     : undefined;
