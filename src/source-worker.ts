@@ -7,6 +7,7 @@ import {
   localCdpUrl,
   prepareRun,
   readList,
+  type PrepareRun,
   type PrepareSession,
 } from "./cli-prepare.ts";
 import {
@@ -61,18 +62,7 @@ type StagedRecord = {
   row: string;
   archivePath: string;
 };
-type BatchStep = {
-  fetched: number;
-  more: boolean;
-  retryOnly: boolean;
-  complete: boolean;
-  stopped?: { reason: "rate_limited"; retryAfterSeconds?: number };
-  delivered: StagedRecord[];
-  drainedPending?: boolean;
-  initialFailed: number;
-  failedConsumed: number;
-};
-type BatchOutcome = Pick<BatchStep, "more" | "retryOnly" | "stopped">;
+type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type Retry = { date: string; run: string; due: number; attempt: number };
 type SourceProgress = SourceWorkerStatus & {
   pass?: string;
@@ -200,7 +190,7 @@ export function sourceWorker(deps: {
               runId: string,
               date: string,
               loadRows?: () => Promise<object[]>,
-            ): Promise<BatchStep> => {
+            ) => {
               const release = await lock(sourceRoot);
               try {
                 const pending = await readJson<StagedRecord[]>(pendingFile, []);

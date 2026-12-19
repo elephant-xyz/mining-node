@@ -237,46 +237,40 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       if (s) Object.assign(s, { fetched, fetchedSize: loaded.size });
     }
   }
-  let lines: string[];
+  let lines = saved ? o.session?.lines : undefined;
   if (!saved && o.list && fetched) {
-    const fresh = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
-    await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
-    run.list.count = fresh.length;
-    lines = fresh;
-  } else {
-    if (!saved) {
-      const listed = await prepare(
-        "list",
-        "--from",
-        o.from,
-        "--to",
-        o.to,
-        "--output-jsonl",
-        rowsPath,
+    lines = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
+    await writeFile(rowsPath, lines.map((row) => row + "\n").join(""));
+    run.list.count = lines.length;
+  } else if (!saved) {
+    const listed = await prepare(
+      "list",
+      "--from",
+      o.from,
+      "--to",
+      o.to,
+      "--output-jsonl",
+      rowsPath,
+    );
+    if (!listed.ok) {
+      run.stopped = rateLimit(listed.report);
+      log(
+        `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
       );
-      if (!listed.ok) {
-        run.stopped = rateLimit(listed.report);
-        log(
-          `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
-        );
-        return run;
-      }
-      const report = listed.report as Partial<ListReport>;
-      run.list = {
-        count: report.count ?? 0,
-        portal_total: report.portal_total ?? null,
-        listed_count: report.listed_count ?? null,
-        truncated: report.truncated ?? false,
-        gaps: report.gaps ?? [],
-      };
+      return run;
     }
-    lines =
-      saved && o.session?.lines
-        ? o.session.lines
-        : (await readFile(rowsPath, "utf8"))
-            .split("\n")
-            .filter((line) => line.trim());
+    const report = listed.report as Partial<ListReport>;
+    run.list = {
+      count: report.count ?? 0,
+      portal_total: report.portal_total ?? null,
+      listed_count: report.listed_count ?? null,
+      truncated: report.truncated ?? false,
+      gaps: report.gaps ?? [],
+    };
   }
+  lines ??= (await readFile(rowsPath, "utf8"))
+    .split("\n")
+    .filter((line) => line.trim());
 
   const { list } = run;
   run.complete =
