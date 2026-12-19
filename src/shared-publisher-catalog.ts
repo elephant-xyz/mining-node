@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 
@@ -70,7 +70,6 @@ export type CatalogCounts = {
 
 export type CatalogSnapshotSummary = {
   slotCount: number;
-  legacyCount: number;
   totalRecords: number;
   changedCount: number;
   snapshotHash: string;
@@ -95,6 +94,8 @@ export type ExpectedCatalogProgress = {
   legacyRecords?: number;
   allowClearedPending?: boolean;
 };
+
+type SlotColumn = "published_work_id" | "pending_work_id" | "staged_work_id";
 
 type CatalogOp =
   | { kind: "switch-pin"; targetPin: string }
@@ -190,13 +191,8 @@ export function hasExpectedProgress(
 function isCorruptionError(e: unknown): boolean {
   const err = e as { code?: string; errcode?: number; message?: string };
   if (err?.code !== "ERR_SQLITE_ERROR") return false;
-  // SQLITE_CORRUPT (11), SQLITE_NOTADB (26), SQLITE_FORMAT (24), SQLITE_CANTOPEN (14)
-  if (
-    err.errcode === 11 ||
-    err.errcode === 24 ||
-    err.errcode === 26 ||
-    err.errcode === 14
-  )
+  // SQLITE_CORRUPT (11), SQLITE_FORMAT (24), SQLITE_NOTADB (26)
+  if (err.errcode === 11 || err.errcode === 24 || err.errcode === 26)
     return true;
   return /malformed|not a database|corrupt/i.test(err.message ?? "");
 }
@@ -301,6 +297,7 @@ export class SharedPublisherCatalog {
   ): Promise<SharedPublisherCatalog | null> {
     const createIfMissing = options?.createIfMissing ?? true;
     const expected = options?.expected;
+    const priorProgress = hasExpectedProgress(expected);
     const dbPath = catalogDbPath(work);
     const info = await stat(dbPath).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") return null;
@@ -308,13 +305,17 @@ export class SharedPublisherCatalog {
     });
 
     if (!info) {
-      if (hasExpectedProgress(expected))
+      if (priorProgress)
         throw new Blocked(
           "Publisher catalog is missing while Restate has prior progress; restore work directory before continuing",
         );
       if (!createIfMissing) return null;
       await mkdir(work, { recursive: true });
-    } else if (!info.isFile() || info.size === 0) {
+    } else if (!info.isFile()) {
+      throw new Blocked(
+        "Publisher catalog is not a regular file; restore work directory before continuing",
+      );
+    } else if (info.size === 0 && (priorProgress || !createIfMissing)) {
       throw new Blocked(
         "Publisher catalog is empty or truncated; restore work directory before continuing",
       );
@@ -323,39 +324,53 @@ export class SharedPublisherCatalog {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { timeout: 5000 });
-      db.exec("PRAGMA busy_timeout = 5000;");
-      if (!info) {
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-        db.exec("BEGIN IMMEDIATE;");
+      const initSchema = () => {
+        db!.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        db!.exec("BEGIN IMMEDIATE;");
         try {
-          db.exec(SCHEMA_SQL);
-          db.prepare(
-            "INSERT OR IGNORE INTO meta (id, schema_version) VALUES (1, ?)",
-          ).run(SCHEMA_VERSION);
-          db.exec("COMMIT;");
+          db!.exec(SCHEMA_SQL);
+          db!
+            .prepare(
+              "INSERT OR IGNORE INTO meta (id, schema_version) VALUES (1, ?)",
+            )
+            .run(SCHEMA_VERSION);
+          db!.exec("COMMIT;");
         } catch (e) {
-          db.exec("ROLLBACK;");
+          db!.exec("ROLLBACK;");
           throw e;
         }
+      };
+
+      if (!info || info.size === 0) {
+        initSchema();
       } else {
         const table = db
           .prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
           )
           .get() as { name: string } | undefined;
-        if (!table)
-          throw new Blocked(
-            "Publisher catalog is incomplete or corrupted; restore work directory before continuing",
-          );
-        const metaRow = db
-          .prepare("SELECT schema_version FROM meta WHERE id = 1")
-          .get() as { schema_version: number } | undefined;
-        if (!metaRow || metaRow.schema_version !== SCHEMA_VERSION)
-          throw new Blocked(
-            `Publisher catalog has invalid schema metadata (${metaRow?.schema_version ?? "missing"}); restore work directory before continuing`,
-          );
-        if (createIfMissing)
-          db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        if (!table) {
+          const anyTable = db
+            .prepare("SELECT 1 FROM sqlite_master LIMIT 1")
+            .get();
+          if (!anyTable && createIfMissing && !priorProgress) {
+            initSchema();
+          } else {
+            throw new Blocked(
+              "Publisher catalog is incomplete or corrupted; restore work directory before continuing",
+            );
+          }
+        } else {
+          const metaRow = db
+            .prepare("SELECT schema_version FROM meta WHERE id = 1")
+            .get() as { schema_version: number } | undefined;
+          if (!metaRow || metaRow.schema_version !== SCHEMA_VERSION)
+            throw new Blocked(
+              `Publisher catalog has invalid schema metadata (${metaRow?.schema_version ?? "missing"}); restore work directory before continuing`,
+            );
+          if (createIfMissing)
+            db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        }
       }
     } catch (e) {
       try {
@@ -392,6 +407,35 @@ export class SharedPublisherCatalog {
         this.db.exec("ROLLBACK;");
       } catch {}
       wrapSqliteError(e);
+    }
+  }
+
+  private count(sql: string): number {
+    return Number((this.db.prepare(sql).get() as { c: number }).c);
+  }
+
+  private hasRow(sql: string): boolean {
+    return Boolean(this.db.prepare(sql).get());
+  }
+
+  private async forEachKeysetChunk<Row>(
+    sql: string,
+    startAfter: string,
+    chunkSize: number,
+    bind: (after: string, limit: number) => SQLInputValue[],
+    keyOf: (row: Row) => string,
+    onChunk: (rows: Row[], lastKey: string) => void | Promise<void>,
+  ): Promise<void> {
+    const stmt = this.db.prepare(sql);
+    let after = startAfter;
+    while (true) {
+      const rows = stmt.all(...bind(after, chunkSize)) as Row[];
+      if (!rows.length) break;
+      const lastKey = keyOf(rows[rows.length - 1]);
+      await onChunk(rows, lastKey);
+      if (rows.length < chunkSize) break;
+      after = lastKey;
+      await yieldEventLoop();
     }
   }
 
@@ -435,43 +479,21 @@ export class SharedPublisherCatalog {
 
   readCounts(): CatalogCounts {
     const row = this.rawMeta();
-    const publishedSlots = Number(
-      (
-        this.db
-          .prepare(
-            "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
-          )
-          .get() as { c: number }
-      ).c,
-    );
-    const pendingSlots = Number(
-      (
-        this.db
-          .prepare(
-            "SELECT COUNT(*) AS c FROM slots WHERE pending_work_id IS NOT NULL",
-          )
-          .get() as { c: number }
-      ).c,
-    );
-    const legacyRecords = Number(
-      (
-        this.db.prepare("SELECT COUNT(*) AS c FROM legacy_records").get() as {
-          c: number;
-        }
-      ).c,
-    );
     return {
       ingestedWorks: row.ingested_works,
       activeSlots: row.active_slots,
-      publishedSlots,
-      pendingSlots,
-      legacyRecords,
+      publishedSlots: this.count(
+        "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
+      ),
+      pendingSlots: this.count(
+        "SELECT COUNT(*) AS c FROM slots WHERE pending_work_id IS NOT NULL",
+      ),
+      legacyRecords: this.count("SELECT COUNT(*) AS c FROM legacy_records"),
     };
   }
 
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
     const meta = this.readMeta();
-    const counts = this.readCounts();
     if (expected.legacyChecked && !meta.legacyAdoption?.checked)
       throw new Blocked(
         "Publisher catalog is behind Restate legacy adoption state; work directory may be missing or stale",
@@ -504,11 +526,19 @@ export class SharedPublisherCatalog {
       throw new Blocked(
         "Publisher catalog lost published state tracked by Restate; restore work directory before continuing",
       );
-    if ((expected.publishedSlots ?? 0) > 0 && counts.publishedSlots === 0)
+    if (
+      (expected.publishedSlots ?? 0) > 0 &&
+      !this.hasRow(
+        "SELECT 1 FROM slots WHERE published_work_id IS NOT NULL LIMIT 1",
+      )
+    )
       throw new Blocked(
         "Publisher catalog lost published slots tracked by Restate; restore work directory before continuing",
       );
-    if ((expected.legacyRecords ?? 0) > 0 && counts.legacyRecords === 0)
+    if (
+      (expected.legacyRecords ?? 0) > 0 &&
+      !this.hasRow("SELECT 1 FROM legacy_records LIMIT 1")
+    )
       throw new Blocked(
         "Publisher catalog lost adopted legacy records tracked by Restate; restore work directory before continuing",
       );
@@ -521,13 +551,7 @@ export class SharedPublisherCatalog {
   }
 
   private syncActiveSlotsCount() {
-    const active = Number(
-      (
-        this.db.prepare("SELECT COUNT(*) AS c FROM slots").get() as {
-          c: number;
-        }
-      ).c,
-    );
+    const active = this.count("SELECT COUNT(*) AS c FROM slots");
     this.db
       .prepare("UPDATE meta SET active_slots = ? WHERE id = 1")
       .run(active);
@@ -559,9 +583,13 @@ export class SharedPublisherCatalog {
     }
   }
 
-  private async clearSlotColumn(col: "staged_work_id" | "pending_work_id") {
+  private async clearColumnWhere(
+    col: SlotColumn,
+    whereSql: string,
+    ...params: SQLInputValue[]
+  ) {
     const selectChunk = this.db.prepare(
-      `SELECT slot_id, ${col} AS work_id FROM slots WHERE ${col} IS NOT NULL LIMIT ?`,
+      `SELECT s.slot_id, s.${col} AS work_id FROM slots s WHERE ${whereSql} LIMIT ?`,
     );
     const clearRow = this.db.prepare(
       `UPDATE slots SET ${col} = NULL WHERE slot_id = ?`,
@@ -575,7 +603,7 @@ export class SharedPublisherCatalog {
     );
     while (true) {
       const processed = this.tx(() => {
-        const rows = selectChunk.all(MUTATE_CHUNK_SIZE) as {
+        const rows = selectChunk.all(...params, MUTATE_CHUNK_SIZE) as {
           slot_id: string;
           work_id: string;
         }[];
@@ -598,31 +626,23 @@ export class SharedPublisherCatalog {
     cid?: string;
     exceptCid?: string;
   }) {
-    const cid = options?.cid;
-    const exceptCid = options?.exceptCid;
-    const selectChunk = cid
-      ? this.db.prepare(
-          "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid = ? LIMIT ?",
-        )
-      : exceptCid
-        ? this.db.prepare(
-            "SELECT cid, slot_id, work_id FROM attempt_slots WHERE cid != ? LIMIT ?",
-          )
-        : this.db.prepare(
-            "SELECT cid, slot_id, work_id FROM attempt_slots LIMIT ?",
-          );
+    const onlyCid = options?.cid ?? null;
+    const exceptCid = options?.exceptCid ?? null;
+    const selectChunk = this.db.prepare(
+      `SELECT cid, slot_id, work_id FROM attempt_slots
+       WHERE (?1 IS NULL OR cid = ?1) AND (?2 IS NULL OR cid != ?2)
+       LIMIT ?3`,
+    );
     const delSlot = this.db.prepare(
       "DELETE FROM attempt_slots WHERE cid = ? AND slot_id = ?",
     );
     while (true) {
       const processed = this.tx(() => {
-        const rows = (
-          cid
-            ? selectChunk.all(cid, MUTATE_CHUNK_SIZE)
-            : exceptCid
-              ? selectChunk.all(exceptCid, MUTATE_CHUNK_SIZE)
-              : selectChunk.all(MUTATE_CHUNK_SIZE)
-        ) as { cid: string; slot_id: string; work_id: string }[];
+        const rows = selectChunk.all(onlyCid, exceptCid, MUTATE_CHUNK_SIZE) as {
+          cid: string;
+          slot_id: string;
+          work_id: string;
+        }[];
         if (!rows.length) return 0;
         const displaced: string[] = [];
         for (const row of rows) {
@@ -638,17 +658,17 @@ export class SharedPublisherCatalog {
   }
 
   private async clearAllAttempts(exceptCid?: string) {
-    await this.clearAttemptSlots(exceptCid ? { exceptCid } : undefined);
+    // Delete attempt metadata first so a crash mid-clear can never expose a truncated attempt.
     this.tx(() => {
-      if (exceptCid) {
-        this.db
-          .prepare("DELETE FROM attempt_legacy WHERE cid != ?")
-          .run(exceptCid);
-        this.db.prepare("DELETE FROM attempts WHERE cid != ?").run(exceptCid);
-      } else {
-        this.db.exec("DELETE FROM attempt_legacy; DELETE FROM attempts;");
-      }
+      const filter = exceptCid ?? null;
+      this.db
+        .prepare("DELETE FROM attempt_legacy WHERE (?1 IS NULL OR cid != ?1)")
+        .run(filter);
+      this.db
+        .prepare("DELETE FROM attempts WHERE (?1 IS NULL OR cid != ?1)")
+        .run(filter);
     });
+    await this.clearAttemptSlots(exceptCid ? { exceptCid } : undefined);
   }
 
   private async pruneExcessAttempts() {
@@ -658,56 +678,11 @@ export class SharedPublisherCatalog {
       )
       .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
     for (const { cid } of old) {
-      await this.clearAttemptSlots({ cid });
       this.tx(() => {
         this.db.prepare("DELETE FROM attempt_legacy WHERE cid = ?").run(cid);
         this.db.prepare("DELETE FROM attempts WHERE cid = ?").run(cid);
       });
-    }
-  }
-
-  private async clearUnmatchedTargetColumn(
-    targetCol: "published_work_id" | "pending_work_id",
-    cid: string,
-  ) {
-    const selectChunk = this.db.prepare(
-      `SELECT s.slot_id, s.${targetCol} AS work_id
-       FROM slots s
-       WHERE s.${targetCol} IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM attempt_slots a
-           WHERE a.cid = ? AND a.slot_id = s.slot_id
-         )
-       LIMIT ?`,
-    );
-    const clearRow = this.db.prepare(
-      `UPDATE slots SET ${targetCol} = NULL WHERE slot_id = ?`,
-    );
-    const deleteEmpty = this.db.prepare(
-      `DELETE FROM slots
-       WHERE slot_id = ?
-         AND published_work_id IS NULL
-         AND pending_work_id IS NULL
-         AND staged_work_id IS NULL`,
-    );
-    while (true) {
-      const processed = this.tx(() => {
-        const rows = selectChunk.all(cid, MUTATE_CHUNK_SIZE) as {
-          slot_id: string;
-          work_id: string;
-        }[];
-        if (!rows.length) return 0;
-        const displaced: string[] = [];
-        for (const row of rows) {
-          clearRow.run(row.slot_id);
-          deleteEmpty.run(row.slot_id);
-          displaced.push(row.work_id);
-        }
-        this.pruneWorkIds(displaced);
-        return rows.length;
-      });
-      if (processed < MUTATE_CHUNK_SIZE) break;
-      await yieldEventLoop();
+      await this.clearAttemptSlots({ cid });
     }
   }
 
@@ -717,42 +692,38 @@ export class SharedPublisherCatalog {
     startAfter: string,
     saveCursor: (afterSlot: string) => void,
   ) {
-    const selectChunk = this.db.prepare(
+    const upsert = this.db.prepare(
+      `INSERT INTO slots (slot_id, ${targetCol}) VALUES (?, ?)
+       ON CONFLICT(slot_id) DO UPDATE SET ${targetCol} = excluded.${targetCol}`,
+    );
+    await this.forEachKeysetChunk<{
+      slot_id: string;
+      work_id: string;
+      prev_work_id: string | null;
+    }>(
       `SELECT a.slot_id, a.work_id, s.${targetCol} AS prev_work_id
        FROM attempt_slots a
        LEFT JOIN slots s ON s.slot_id = a.slot_id
        WHERE a.cid = ? AND a.slot_id > ?
        ORDER BY a.slot_id ASC
        LIMIT ?`,
+      startAfter,
+      MUTATE_CHUNK_SIZE,
+      (after, limit) => [cid, after, limit],
+      (r) => r.slot_id,
+      (rows, lastSlot) => {
+        this.tx(() => {
+          const displaced: string[] = [];
+          for (const row of rows) {
+            upsert.run(row.slot_id, row.work_id);
+            if (row.prev_work_id && row.prev_work_id !== row.work_id)
+              displaced.push(row.prev_work_id);
+          }
+          if (displaced.length) this.pruneWorkIds(displaced);
+          saveCursor(lastSlot);
+        });
+      },
     );
-    const upsert = this.db.prepare(
-      `INSERT INTO slots (slot_id, ${targetCol}) VALUES (?, ?)
-       ON CONFLICT(slot_id) DO UPDATE SET ${targetCol} = excluded.${targetCol}`,
-    );
-    let after = startAfter;
-    while (true) {
-      const next = this.tx(() => {
-        const rows = selectChunk.all(cid, after, MUTATE_CHUNK_SIZE) as {
-          slot_id: string;
-          work_id: string;
-          prev_work_id: string | null;
-        }[];
-        if (!rows.length) return null;
-        const displaced: string[] = [];
-        for (const row of rows) {
-          upsert.run(row.slot_id, row.work_id);
-          if (row.prev_work_id && row.prev_work_id !== row.work_id)
-            displaced.push(row.prev_work_id);
-        }
-        if (displaced.length) this.pruneWorkIds(displaced);
-        const lastSlot = rows[rows.length - 1].slot_id;
-        saveCursor(lastSlot);
-        return { count: rows.length, lastSlot };
-      });
-      if (!next || next.count < MUTATE_CHUNK_SIZE) break;
-      after = next.lastSlot;
-      await yieldEventLoop();
-    }
   }
 
   private async copyEffectiveToColumn(
@@ -760,7 +731,14 @@ export class SharedPublisherCatalog {
     startAfter: string,
     saveCursor: (afterSlot: string) => void,
   ) {
-    const selectChunk = this.db.prepare(
+    const update = this.db.prepare(
+      `UPDATE slots SET ${targetCol} = ? WHERE slot_id = ?`,
+    );
+    await this.forEachKeysetChunk<{
+      slot_id: string;
+      eff_work_id: string | null;
+      prev_work_id: string | null;
+    }>(
       `SELECT slot_id,
               COALESCE(staged_work_id, pending_work_id, published_work_id) AS eff_work_id,
               ${targetCol} AS prev_work_id
@@ -768,36 +746,25 @@ export class SharedPublisherCatalog {
        WHERE slot_id > ?
        ORDER BY slot_id ASC
        LIMIT ?`,
-    );
-    const update = this.db.prepare(
-      `UPDATE slots SET ${targetCol} = ? WHERE slot_id = ?`,
-    );
-    let after = startAfter;
-    while (true) {
-      const next = this.tx(() => {
-        const rows = selectChunk.all(after, MUTATE_CHUNK_SIZE) as {
-          slot_id: string;
-          eff_work_id: string | null;
-          prev_work_id: string | null;
-        }[];
-        if (!rows.length) return null;
-        const displaced: string[] = [];
-        for (const row of rows) {
-          if (!row.eff_work_id) continue;
-          if (row.prev_work_id !== row.eff_work_id) {
-            update.run(row.eff_work_id, row.slot_id);
-            if (row.prev_work_id) displaced.push(row.prev_work_id);
+      startAfter,
+      MUTATE_CHUNK_SIZE,
+      (after, limit) => [after, limit],
+      (r) => r.slot_id,
+      (rows, lastSlot) => {
+        this.tx(() => {
+          const displaced: string[] = [];
+          for (const row of rows) {
+            if (!row.eff_work_id) continue;
+            if (row.prev_work_id !== row.eff_work_id) {
+              update.run(row.eff_work_id, row.slot_id);
+              if (row.prev_work_id) displaced.push(row.prev_work_id);
+            }
           }
-        }
-        if (displaced.length) this.pruneWorkIds(displaced);
-        const lastSlot = rows[rows.length - 1].slot_id;
-        saveCursor(lastSlot);
-        return { count: rows.length, lastSlot };
-      });
-      if (!next || next.count < MUTATE_CHUNK_SIZE) break;
-      after = next.lastSlot;
-      await yieldEventLoop();
-    }
+          if (displaced.length) this.pruneWorkIds(displaced);
+          saveCursor(lastSlot);
+        });
+      },
+    );
   }
 
   async recoverPendingOp(): Promise<void> {
@@ -809,7 +776,10 @@ export class SharedPublisherCatalog {
   private async runOp(op: CatalogOp): Promise<void> {
     switch (op.kind) {
       case "switch-pin": {
-        await this.clearSlotColumn("staged_work_id");
+        await this.clearColumnWhere(
+          "staged_work_id",
+          "s.staged_work_id IS NOT NULL",
+        );
         this.tx(() => {
           this.db
             .prepare(
@@ -822,7 +792,10 @@ export class SharedPublisherCatalog {
       }
 
       case "clear-pending": {
-        await this.clearSlotColumn("pending_work_id");
+        await this.clearColumnWhere(
+          "pending_work_id",
+          "s.pending_work_id IS NOT NULL",
+        );
         await this.clearAllAttempts();
         this.tx(() => {
           this.db.exec("UPDATE legacy_records SET is_pending = 0;");
@@ -837,41 +810,10 @@ export class SharedPublisherCatalog {
       case "promote-pending": {
         let phase = op.phase;
         if (phase === 1) {
-          const sel = this.db.prepare(
-            `SELECT slot_id, published_work_id AS work_id
-             FROM slots
-             WHERE published_work_id IS NOT NULL AND pending_work_id IS NULL
-             LIMIT ?`,
+          await this.clearColumnWhere(
+            "published_work_id",
+            "s.published_work_id IS NOT NULL AND s.pending_work_id IS NULL",
           );
-          const clear = this.db.prepare(
-            "UPDATE slots SET published_work_id = NULL WHERE slot_id = ?",
-          );
-          const delEmpty = this.db.prepare(
-            `DELETE FROM slots
-             WHERE slot_id = ?
-               AND published_work_id IS NULL
-               AND pending_work_id IS NULL
-               AND staged_work_id IS NULL`,
-          );
-          while (true) {
-            const processed = this.tx(() => {
-              const rows = sel.all(MUTATE_CHUNK_SIZE) as {
-                slot_id: string;
-                work_id: string;
-              }[];
-              if (!rows.length) return 0;
-              const displaced: string[] = [];
-              for (const row of rows) {
-                clear.run(row.slot_id);
-                delEmpty.run(row.slot_id);
-                displaced.push(row.work_id);
-              }
-              this.pruneWorkIds(displaced);
-              return rows.length;
-            });
-            if (processed < MUTATE_CHUNK_SIZE) break;
-            await yieldEventLoop();
-          }
           phase = 2;
           this.tx(() => this.setOp({ ...op, phase: 2 }));
         }
@@ -949,8 +891,17 @@ export class SharedPublisherCatalog {
       case "promote-attempt": {
         let phase = op.phase;
         if (phase === 1) {
-          await this.clearSlotColumn("pending_work_id");
-          await this.clearUnmatchedTargetColumn("published_work_id", op.cid);
+          await this.clearColumnWhere(
+            "pending_work_id",
+            "s.pending_work_id IS NOT NULL",
+          );
+          await this.clearColumnWhere(
+            "published_work_id",
+            `s.published_work_id IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM attempt_slots a WHERE a.cid = ? AND a.slot_id = s.slot_id
+             )`,
+            op.cid,
+          );
           phase = 2;
           this.tx(() => this.setOp({ ...op, phase: 2, afterSlot: "" }));
         }
@@ -966,17 +917,17 @@ export class SharedPublisherCatalog {
         }
         const attempt = this.readAttempt(op.cid);
         this.tx(() => {
-          this.db
-            .prepare(
-              `UPDATE legacy_records
-               SET is_published = CASE
-                 WHEN name IN (SELECT name FROM attempt_legacy WHERE cid = ?) THEN 1
-                 ELSE 0
-               END,
-               is_pending = 0`,
-            )
-            .run(op.cid);
           if (attempt) {
+            this.db
+              .prepare(
+                `UPDATE legacy_records
+                 SET is_published = CASE
+                   WHEN name IN (SELECT name FROM attempt_legacy WHERE cid = ?) THEN 1
+                   ELSE 0
+                 END,
+                 is_pending = 0`,
+              )
+              .run(op.cid);
             this.db
               .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
               .run(attempt.cid);
@@ -1008,36 +959,32 @@ export class SharedPublisherCatalog {
       }
 
       case "snapshot-attempt": {
-        const selectChunk = this.db.prepare(
+        const insAttemptSlot = this.db.prepare(
+          "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+        );
+        await this.forEachKeysetChunk<{
+          slot_id: string;
+          work_id: string | null;
+        }>(
           `SELECT slot_id,
                   COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
            FROM slots
            WHERE slot_id > ?
            ORDER BY slot_id ASC
            LIMIT ?`,
+          op.afterSlot ?? "",
+          MUTATE_CHUNK_SIZE,
+          (after, limit) => [after, limit],
+          (r) => r.slot_id,
+          (rows, lastSlot) => {
+            this.tx(() => {
+              for (const row of rows)
+                if (row.work_id)
+                  insAttemptSlot.run(op.meta.cid, row.slot_id, row.work_id);
+              this.setOp({ ...op, afterSlot: lastSlot });
+            });
+          },
         );
-        const insAttemptSlot = this.db.prepare(
-          "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
-        );
-        let after = op.afterSlot ?? "";
-        while (true) {
-          const next = this.tx(() => {
-            const rows = selectChunk.all(after, MUTATE_CHUNK_SIZE) as {
-              slot_id: string;
-              work_id: string | null;
-            }[];
-            if (!rows.length) return null;
-            for (const row of rows)
-              if (row.work_id)
-                insAttemptSlot.run(op.meta.cid, row.slot_id, row.work_id);
-            const lastSlot = rows[rows.length - 1].slot_id;
-            this.setOp({ ...op, afterSlot: lastSlot });
-            return { count: rows.length, lastSlot };
-          });
-          if (!next || next.count < MUTATE_CHUNK_SIZE) break;
-          after = next.lastSlot;
-          await yieldEventLoop();
-        }
         this.tx(() => {
           this.db
             .prepare("DELETE FROM attempt_legacy WHERE cid = ?")
@@ -1070,7 +1017,13 @@ export class SharedPublisherCatalog {
       case "commit-attempt-pending": {
         let phase = op.phase;
         if (phase === 1) {
-          await this.clearUnmatchedTargetColumn("pending_work_id", op.cid);
+          await this.clearColumnWhere(
+            "pending_work_id",
+            `s.pending_work_id IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM attempt_slots a WHERE a.cid = ? AND a.slot_id = s.slot_id
+             )`,
+            op.cid,
+          );
           phase = 2;
           this.tx(() => this.setOp({ ...op, phase: 2, afterSlot: "" }));
         }
@@ -1086,16 +1039,16 @@ export class SharedPublisherCatalog {
         }
         const attempt = this.readAttempt(op.cid);
         this.tx(() => {
-          this.db
-            .prepare(
-              `UPDATE legacy_records
-               SET is_pending = CASE
-                 WHEN name IN (SELECT name FROM attempt_legacy WHERE cid = ?) THEN 1
-                 ELSE 0
-               END`,
-            )
-            .run(op.cid);
           if (attempt) {
+            this.db
+              .prepare(
+                `UPDATE legacy_records
+                 SET is_pending = CASE
+                   WHEN name IN (SELECT name FROM attempt_legacy WHERE cid = ?) THEN 1
+                   ELSE 0
+                 END`,
+              )
+              .run(op.cid);
             this.db
               .prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)")
               .run(attempt.cid);
@@ -1357,10 +1310,16 @@ export class SharedPublisherCatalog {
   async computeSnapshotSummary(): Promise<CatalogSnapshotSummary> {
     const hash = createHash("sha256");
     let slotCount = 0;
+    let legacyCount = 0;
     let changedCount = 0;
-    let afterSlot = "";
 
-    const slotStmt = this.db.prepare(
+    await this.forEachKeysetChunk<{
+      slot_id: string;
+      work_id: string | null;
+      published_work_id: string | null;
+      archive_sha256: string | null;
+      archive_bytes: number | null;
+    }>(
       `SELECT s.slot_id,
               COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id) AS work_id,
               s.published_work_id,
@@ -1372,73 +1331,60 @@ export class SharedPublisherCatalog {
        WHERE s.slot_id > ?
        ORDER BY s.slot_id ASC
        LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (after, limit) => [after, limit],
+      (r) => r.slot_id,
+      (rows) => {
+        for (const row of rows) {
+          if (!row.work_id) continue;
+          if (row.archive_sha256 === null || row.archive_bytes === null)
+            throw new Blocked(
+              `Missing catalog work ${row.work_id} for ${row.slot_id}`,
+            );
+          hash.update(
+            JSON.stringify([
+              "slot",
+              row.slot_id,
+              row.work_id,
+              row.archive_sha256,
+              row.archive_bytes,
+            ]) + "\n",
+          );
+          slotCount++;
+          if (row.published_work_id !== row.work_id) changedCount++;
+        }
+      },
     );
 
-    while (true) {
-      const rows = slotStmt.all(afterSlot, READ_CHUNK_SIZE) as {
-        slot_id: string;
-        work_id: string | null;
-        published_work_id: string | null;
-        archive_sha256: string | null;
-        archive_bytes: number | null;
-      }[];
-      if (!rows.length) break;
-      for (const row of rows) {
-        if (!row.work_id) continue;
-        if (row.archive_sha256 === null || row.archive_bytes === null)
-          throw new Blocked(
-            `Missing catalog work ${row.work_id} for ${row.slot_id}`,
-          );
-        hash.update(
-          JSON.stringify([
-            "slot",
-            row.slot_id,
-            row.work_id,
-            row.archive_sha256,
-            row.archive_bytes,
-          ]) + "\n",
-        );
-        slotCount++;
-        if (row.published_work_id !== row.work_id) changedCount++;
-      }
-      afterSlot = rows[rows.length - 1].slot_id;
-      if (rows.length < READ_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
-
-    let legacyCount = 0;
-    let afterLegacy = "";
-    const legacyStmt = this.db.prepare(
+    await this.forEachKeysetChunk<{
+      name: string;
+      sha256: string;
+      bytes: number;
+      is_published: number;
+    }>(
       `SELECT name, sha256, bytes, is_published
        FROM legacy_records
        WHERE name > ?
        ORDER BY name ASC
        LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (after, limit) => [after, limit],
+      (r) => r.name,
+      (rows) => {
+        for (const row of rows) {
+          hash.update(
+            JSON.stringify(["legacy", row.name, row.sha256, row.bytes]) + "\n",
+          );
+          legacyCount++;
+          if (!row.is_published) changedCount++;
+        }
+      },
     );
-
-    while (true) {
-      const rows = legacyStmt.all(afterLegacy, READ_CHUNK_SIZE) as {
-        name: string;
-        sha256: string;
-        bytes: number;
-        is_published: number;
-      }[];
-      if (!rows.length) break;
-      for (const row of rows) {
-        hash.update(
-          JSON.stringify(["legacy", row.name, row.sha256, row.bytes]) + "\n",
-        );
-        legacyCount++;
-        if (!row.is_published) changedCount++;
-      }
-      afterLegacy = rows[rows.length - 1].name;
-      if (rows.length < READ_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
 
     return {
       slotCount,
-      legacyCount,
       totalRecords: slotCount + legacyCount,
       changedCount,
       snapshotHash: hash.digest("hex"),
@@ -1448,7 +1394,11 @@ export class SharedPublisherCatalog {
   async forEachEffectiveSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
   ): Promise<void> {
-    const stmt = this.db.prepare(
+    await this.forEachKeysetChunk<{
+      slot_id: string;
+      work_id: string | null;
+      record_json: string | null;
+    }>(
       `SELECT s.slot_id,
               COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id) AS work_id,
               w.record_json
@@ -1458,57 +1408,53 @@ export class SharedPublisherCatalog {
        WHERE s.slot_id > ?
        ORDER BY s.slot_id ASC
        LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (after, limit) => [after, limit],
+      (r) => r.slot_id,
+      async (rows) => {
+        for (const row of rows) {
+          if (!row.work_id) continue;
+          if (!row.record_json)
+            throw new Blocked(
+              `Missing catalog work ${row.work_id} for ${row.slot_id}`,
+            );
+          await fn(row.slot_id, JSON.parse(row.record_json) as CatalogWork);
+        }
+      },
     );
-    let after = "";
-    while (true) {
-      const rows = stmt.all(after, READ_CHUNK_SIZE) as {
-        slot_id: string;
-        work_id: string | null;
-        record_json: string | null;
-      }[];
-      if (!rows.length) break;
-      for (const row of rows) {
-        if (!row.work_id) continue;
-        if (!row.record_json)
-          throw new Blocked(
-            `Missing catalog work ${row.work_id} for ${row.slot_id}`,
-          );
-        await fn(row.slot_id, JSON.parse(row.record_json) as CatalogWork);
-      }
-      after = rows[rows.length - 1].slot_id;
-      if (rows.length < READ_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
   }
 
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
   ): Promise<void> {
-    const stmt = this.db.prepare(
+    await this.forEachKeysetChunk<{
+      name: string;
+      sha256: string;
+      bytes: number;
+    }>(
       `SELECT name, sha256, bytes
        FROM legacy_records
        WHERE name > ?
        ORDER BY name ASC
        LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (after, limit) => [after, limit],
+      (r) => r.name,
+      async (rows) => {
+        for (const row of rows)
+          await fn(row.name, { sha256: row.sha256, bytes: row.bytes });
+      },
     );
-    let after = "";
-    while (true) {
-      const rows = stmt.all(after, READ_CHUNK_SIZE) as {
-        name: string;
-        sha256: string;
-        bytes: number;
-      }[];
-      if (!rows.length) break;
-      for (const row of rows)
-        await fn(row.name, { sha256: row.sha256, bytes: row.bytes });
-      after = rows[rows.length - 1].name;
-      if (rows.length < READ_CHUNK_SIZE) break;
-      await yieldEventLoop();
-    }
   }
 
   async recordAttemptFromEffective(meta: AttemptMeta, createdAt: number) {
-    // Clear any prior rows for this same CID before repopulating.
+    // Delete the attempt row first so a crash during slot cleanup can never expose a truncated attempt.
+    this.tx(() => {
+      this.db.prepare("DELETE FROM attempt_legacy WHERE cid = ?").run(meta.cid);
+      this.db.prepare("DELETE FROM attempts WHERE cid = ?").run(meta.cid);
+    });
     await this.clearAttemptSlots({ cid: meta.cid });
     const op: CatalogOp = {
       kind: "snapshot-attempt",
@@ -1629,13 +1575,7 @@ export class SharedPublisherCatalog {
   }
 
   listRetainedWorks(start: number, count: number): CatalogRetainedPage {
-    const total = Number(
-      (
-        this.db.prepare("SELECT COUNT(*) AS c FROM works").get() as {
-          c: number;
-        }
-      ).c,
-    );
+    const total = this.count("SELECT COUNT(*) AS c FROM works");
     if (start >= total) return { items: [], nextOffset: null, total };
 
     const rows = this.db

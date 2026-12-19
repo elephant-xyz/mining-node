@@ -317,4 +317,40 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
       }),
     /behind Restate|missing|stale/i,
   );
+
+  // Crash during first create (0-byte file, zero prior Restate progress) self-heals cleanly.
+  const initCrashDir = await mkdtemp(join(tmpdir(), "shared-pub-init-crash-"));
+  t.after(() => rm(initCrashDir, { recursive: true, force: true }));
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(catalogDbPath(initCrashDir), "");
+  const healed = (await SharedPublisherCatalog.open(initCrashDir))!;
+  assert.equal(healed.readMeta().pinCursor, 0);
+  healed.close();
+
+  // Recovery of promote-attempt after attempts were already cleared does not zero legacy flags.
+  const legacyDir = await mkdtemp(join(tmpdir(), "shared-pub-leg-rec-"));
+  t.after(() => rm(legacyDir, { recursive: true, force: true }));
+  const lcat = (await SharedPublisherCatalog.open(legacyDir))!;
+  lcat.saveLegacyAdoption({
+    adoption: { checked: true },
+    legacyRecords: { "a.zip": { sha256: "f".repeat(64), bytes: 10 } },
+    publishedLegacyNames: ["a.zip"],
+    cids: ["bagu-leg-1"],
+  });
+  lcat.close();
+  const lraw = new DatabaseSync(catalogDbPath(legacyDir));
+  lraw.exec(
+    `UPDATE meta SET op_json = '${JSON.stringify({
+      kind: "promote-attempt",
+      phase: 3,
+      cid: "bagu-already-cleared",
+      publishedAt: 2000,
+    })}' WHERE id = 1;`,
+  );
+  lraw.close();
+  const lcat2 = (await SharedPublisherCatalog.open(legacyDir))!;
+  const lsum = await lcat2.computeSnapshotSummary();
+  assert.equal(lsum.totalRecords, 1);
+  assert.equal(lsum.changedCount, 0);
+  lcat2.close();
 });

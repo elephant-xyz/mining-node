@@ -48,7 +48,12 @@ import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import {
   SharedPublisherCatalog,
+  type CatalogLastMeta,
+  type CatalogLegacyAdoption,
   type CatalogLegacyRecord,
+  type CatalogPendingMeta,
+  type CatalogRetainedPage,
+  type CatalogRetainedWork,
   type CatalogWork,
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
@@ -70,24 +75,8 @@ export type SharedPublishStage =
   | "failed"
   | "blocked";
 
-export type SharedPublishPending = {
-  pr: string;
-  cid: string;
-  snapshotHash: string;
-  configCommit?: string;
-  slotCount: number;
-  changedCount: number;
-  proposedAt: number;
-};
-
-export type SharedPublishLast = {
-  pr?: string;
-  cid: string;
-  snapshotHash: string;
-  configCommit?: string;
-  slotCount: number;
-  publishedAt: number;
-};
+export type SharedPublishPending = CatalogPendingMeta;
+export type SharedPublishLast = CatalogLastMeta;
 
 export type SharedPublisherCounts = {
   ingestedWorks: number;
@@ -98,14 +87,7 @@ export type SharedPublisherCounts = {
   legacyRecords: number;
 };
 
-export type LegacyAdoptionSummary = {
-  checked: boolean;
-  adopted?: {
-    sourceWorkDir: string;
-    recordCount: number;
-    adoptedAt: number;
-  };
-};
+export type LegacyAdoptionSummary = CatalogLegacyAdoption;
 
 export type SharedPublisherStatus = DueState & {
   county?: CanonicalCounty;
@@ -140,15 +122,8 @@ export type SharedPublishCompletion = {
   again?: boolean;
 };
 
-export type RetainedWorkRef = CatalogWork & {
-  states: ("staged" | "pending" | "published")[];
-};
-
-export type RetainedWorksPage = {
-  items: RetainedWorkRef[];
-  nextOffset: number | null;
-  total: number;
-};
+export type RetainedWorkRef = CatalogRetainedWork;
+export type RetainedWorksPage = CatalogRetainedPage;
 
 type InFlightIngest = {
   configCommit: string;
@@ -1025,19 +1000,12 @@ export function sharedPublisher(deps: {
       const pageOffset = cursor;
       const ingested = await step("ingest-page:" + pageOffset, () =>
         withCatalog(work, expectedProgress(s), async (catalog) => {
-          const already = catalog.readMeta().pinCursor;
-          if (pageOffset > already)
-            throw new Blocked(
-              `Catalog cursor ${already} is behind Restate cursor ${pageOffset}; work directory may be missing or stale`,
-            );
           const validated: {
             idx: number;
             eligible: boolean;
             slot: CatalogWork;
           }[] = [];
           for (let i = 0; i < page.items.length; i++) {
-            const idx = pageOffset + i;
-            if (idx < already) continue;
             const rec = page.items[i];
             if (rec.configCommit !== plan.configCommit)
               throw new Blocked(
@@ -1046,7 +1014,7 @@ export function sharedPublisher(deps: {
             const { owner: _o, generation: _g, ...slot } = rec;
             verifySlotBinding(ctx.key, slot, county);
             validated.push({
-              idx,
+              idx: pageOffset + i,
               eligible: isPlannedProducer(plan, publicationGroup, rec.producer),
               slot,
             });
@@ -1092,33 +1060,26 @@ export function sharedPublisher(deps: {
         if (!summary.totalRecords)
           return { ok: true as const, action: "empty" as const, records: 0 };
 
-        const checkUnchanged = (
-          m: ReturnType<SharedPublisherCatalog["readMeta"]>,
-          sum: typeof summary,
-        ) => {
-          const same =
-            !effectiveDryRun && m.pending?.snapshotHash === sum.snapshotHash
-              ? m.pending
-              : !sum.changedCount && m.last?.snapshotHash === sum.snapshotHash
-                ? m.last
-                : effectiveDryRun &&
-                    s.lastBuild?.snapshotHash === sum.snapshotHash
-                  ? s.lastBuild
-                  : null;
-          return same
-            ? {
-                ok: true as const,
-                action: "unchanged" as const,
-                records: sum.totalRecords,
-                snapshotHash: sum.snapshotHash,
-                cid: same.cid,
-                ...("pr" in same && same.pr ? { pr: same.pr } : {}),
-              }
-            : null;
-        };
-
-        const unchanged = checkUnchanged(meta, summary);
-        if (unchanged) return unchanged;
+        const same =
+          !effectiveDryRun &&
+          meta.pending?.snapshotHash === summary.snapshotHash
+            ? meta.pending
+            : !summary.changedCount &&
+                meta.last?.snapshotHash === summary.snapshotHash
+              ? meta.last
+              : effectiveDryRun &&
+                  s.lastBuild?.snapshotHash === summary.snapshotHash
+                ? s.lastBuild
+                : null;
+        if (same)
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
+            cid: same.cid,
+            ...("pr" in same && same.pr ? { pr: same.pr } : {}),
+          };
 
         const page = await atlas.page(publish.atlasRepo, atlasPath);
         const publishedCid = page?.groups?.[gKey]?.cid;
@@ -1344,30 +1305,12 @@ export function sharedPublisher(deps: {
         expectedGeneration: assignment.config.generation,
         expectedConfigCommit: plan.configCommit,
       });
-      if (
-        !check.ok ||
-        check.assignment.publish.dryRun ||
-        check.assignment.publish.atlasRepo !== assignment.publish.atlasRepo
-      ) {
+      if (!check.ok || check.assignment.publish.dryRun) {
         const failure: StepFailure =
           !check.ok && check.kind === "blocked"
             ? { ok: false, kind: "blocked", error: check.reason }
             : { ok: false, kind: "aborted", error: "Assignment changed" };
         return recordFailure(ctx, s, assignment, failure, await ctx.date.now());
-      }
-      if (buildStep.foreign && !check.assignment.publish.allowReplace) {
-        return recordFailure(
-          ctx,
-          s,
-          assignment,
-          {
-            ok: false,
-            kind: "blocked",
-            error: foreignCidBlocked(county, gKey, buildStep.foreign),
-          },
-          await ctx.date.now(),
-          { updateAttempt: true },
-        );
       }
       return null;
     };
@@ -1411,7 +1354,6 @@ export function sharedPublisher(deps: {
     if (abortedPrePropose) return abortedPrePropose;
 
     const proposeStep = await step("propose-pr", async () => {
-      await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
       const atlas = getAtlas(false);
       if (!atlas.propose)
         throw new Blocked("Publishing needs a GitHub Atlas client");
@@ -1419,7 +1361,7 @@ export function sharedPublisher(deps: {
       // Record durable attempt snapshot before calling atlas.propose (and check for concurrent PR resolution).
       const preCheck = await withCatalog(
         work,
-        expectedProgress(s),
+        expectedProgress(s, { allowClearedPending: true }),
         async (catalog) => {
           const prevPending = catalog.readMeta().pending;
           if (prevPending && atlas.status) {
@@ -1464,6 +1406,7 @@ export function sharedPublisher(deps: {
         };
       }
 
+      await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
@@ -1473,41 +1416,45 @@ export function sharedPublisher(deps: {
         body: buildStep.body,
       });
 
-      return withCatalog(work, expectedProgress(s), async (catalog) => {
-        if (
-          preCheck.prevPending &&
-          pr !== preCheck.prevPending.pr &&
-          atlas.status
-        ) {
-          const prevStatus = await atlas.status(
-            publish.atlasRepo,
-            preCheck.prevPending.pr,
-          );
-          if (prevStatus === "merged") {
-            await reconcilePendingOnCatalog(
-              catalog,
-              atlas,
-              "merged",
-              preCheck.prevPending,
-              { keepAttemptCid: buildStep.cid, strictMergeMatch: false },
+      return withCatalog(
+        work,
+        expectedProgress(s, { allowClearedPending: true }),
+        async (catalog) => {
+          if (
+            preCheck.prevPending &&
+            pr !== preCheck.prevPending.pr &&
+            atlas.status
+          ) {
+            const prevStatus = await atlas.status(
+              publish.atlasRepo,
+              preCheck.prevPending.pr,
             );
+            if (prevStatus === "merged") {
+              await reconcilePendingOnCatalog(
+                catalog,
+                atlas,
+                "merged",
+                preCheck.prevPending,
+                { keepAttemptCid: buildStep.cid, strictMergeMatch: false },
+              );
+            }
           }
-        }
-        const pending = await catalog.commitAttemptToPending(
-          buildStep.cid,
-          pr,
-          now,
-        );
-        const meta = catalog.readMeta();
-        const counts = catalog.readCounts();
-        return {
-          ok: true as const,
-          action: "proposed" as const,
-          pending,
-          last: meta.last,
-          publishedSlots: counts.publishedSlots,
-        };
-      });
+          const pending = await catalog.commitAttemptToPending(
+            buildStep.cid,
+            pr,
+            now,
+          );
+          const meta = catalog.readMeta();
+          const counts = catalog.readCounts();
+          return {
+            ok: true as const,
+            action: "proposed" as const,
+            pending,
+            last: meta.last,
+            publishedSlots: counts.publishedSlots,
+          };
+        },
+      );
     });
 
     const doneAt = await ctx.date.now();
@@ -1579,7 +1526,9 @@ export function sharedPublisher(deps: {
             try {
               const catalog = await SharedPublisherCatalog.open(work, {
                 createIfMissing: false,
-                expected: s ? expectedProgress(s) : undefined,
+                expected: s
+                  ? expectedProgress(s, { allowClearedPending: true })
+                  : undefined,
               });
               if (!catalog) return { items: [], nextOffset: null, total: 0 };
               try {
