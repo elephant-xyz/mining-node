@@ -794,26 +794,17 @@ export function heartbeats(
             build.pinCursor === pub!.pinCursor &&
             meta.cid === build.cid &&
             meta.snapshotHash === build.snapshotHash;
-          const coversLatest = (meta?: {
-            cid: string;
-            snapshotHash: string;
-            slotCount: number;
-          }) => (meta && matchesBuild(meta) ? meta.slotCount : undefined);
-          const latestPublishedSlots =
-            coversLatest(pub?.pending) ?? coversLatest(pub?.last);
+          const metas = pubMatchesPin ? [pub.pending, pub.last] : [];
+          const latestPublishedSlots = metas.find(
+            (m) => m && matchesBuild(m),
+          )?.slotCount;
           const up = pubMatchesPin ? pub.lastUpload : undefined;
           const latestUploadedSlots =
             latestPublishedSlots ??
             (up && matchesBuild(up) ? up.slots : undefined);
-          const priorPinCovered = (meta?: {
-            configCommit?: string;
-            slotCount: number;
-          }) =>
-            pubMatchesPin && meta?.configCommit === plan.configCommit
-              ? meta.slotCount
-              : undefined;
           const oldCoveredSlots =
-            priorPinCovered(pub?.pending) ?? priorPinCovered(pub?.last) ?? 0;
+            metas.find((m) => m?.configCommit === plan.configCommit)
+              ?.slotCount ?? 0;
           const partialUploaded = Math.max(oldCoveredSlots, up?.slots ?? 0);
           const coveredSlots =
             latestPublishedSlots ??
