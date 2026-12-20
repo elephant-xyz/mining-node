@@ -3,13 +3,19 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { z } from "zod";
 import {
   hashStream,
   inspectArtifactFile,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig, verificationSubsetDigest } from "./config.ts";
-import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import {
+  FULL_COMMIT_SHA,
+  pinnedCli,
+  type CountyPlan,
+  type PinnedCountyPlan,
+} from "./county-plan.ts";
 import { resolveStateCounty } from "./fips.ts";
 import {
   assertFips,
@@ -17,27 +23,42 @@ import {
   assertLogicalId,
   datasetTracker,
   datasetTrackerKey,
+  fail,
+  INPUT_ARCHIVE_ID_RE,
   inputArchive,
   isEligibleStorageArchive,
+  isNonRetryingTransformStatus,
+  REPROCESS_REQUEST_ID_RE,
+  RETRY_EXHAUSTED_REASON,
   SHA256_HEX_RE,
+  TRANSFORM_REASON_RE,
   transformConsumerId,
+  VALIDATION_FAILED_REASON,
   type ArchiveRef,
   type DatasetMeta,
   type InputArchiveStatus,
+  type ReprocessableTransformStatus,
   type StorageArchiveRef,
 } from "./input-state.ts";
 import type { InputCleanupRequest } from "./input-cleanup.ts";
-import { readJson, short, writeJson } from "./mortgage-publish.ts";
+import { groupKey, readJson, short, writeJson } from "./mortgage-publish.ts";
 import {
   publicationHandoff,
   publicationHandoffKey,
+  publicationSlotKey,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
+import {
+  inactive,
+  resolveLiveConfig,
+  type LiveConfigDeps,
+} from "./shared-publisher.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
 const MAX_SCAN_PAGES = 4;
 const MAX_TRACKED_RETRIES = 50;
+const MAX_UNKNOWN_TRANSFORM_ATTEMPTS = 3;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
 const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
@@ -113,6 +134,45 @@ type TransformRetry = {
   due: number;
 };
 
+export type TransformBranchBlock = {
+  reason: string;
+  archiveId: string;
+  blockedAt: number;
+};
+
+const reprocessRequestSchema = z.strictObject({
+  requestId: z.string().regex(REPROCESS_REQUEST_ID_RE),
+  county: z.string().min(1),
+  owner: z.string().min(1),
+  generation: z.int().min(1),
+  configCommit: z.string().regex(FULL_COMMIT_SHA),
+  archiveId: z.string().regex(INPUT_ARCHIVE_ID_RE),
+  expectedStatus: z.enum(["rejected", "blocked"]),
+  expectedReason: z.string().regex(TRANSFORM_REASON_RE).optional(),
+});
+
+export type TransformReprocessRequest = z.infer<typeof reprocessRequestSchema>;
+
+export type TransformReprocessResult = {
+  duplicate: boolean;
+  requestId: string;
+  archiveId: string;
+  datasetId: string;
+  transformId: string;
+  publicationGroup: string;
+  configCommit: string;
+  previousStatus: ReprocessableTransformStatus;
+  previousReason?: string;
+  branchResumed: boolean;
+  woken: boolean;
+  reprocessedAt: number;
+};
+
+type RecordedReprocess = {
+  fingerprint: string;
+  result: TransformReprocessResult;
+};
+
 type TransformWorkerState = {
   scanOffset: number;
   retries: TransformRetry[];
@@ -122,12 +182,15 @@ type TransformWorkerState = {
   overflowAttempt?: number;
   overflowSawFailure?: boolean;
   scheduledWakeAt?: number;
+  blocked?: TransformBranchBlock;
   lastError?: string;
   updatedAt?: number;
 };
 
 export type TransformWorkerStatus = {
+  blocked?: TransformBranchBlock;
   pendingRetries: number;
+  retryOverflow?: boolean;
   nextRetryAt?: number;
   lastError?: string;
   updatedAt?: number;
@@ -138,7 +201,42 @@ class AssignmentAborted extends Error {}
 type GuardedOutcome<T> =
   | { outcome: "ok"; value: T }
   | { outcome: "aborted" }
-  | { outcome: "failed"; error: string };
+  | { outcome: "failed"; error: string; transient?: boolean };
+
+const TRANSIENT_INFRA_CODES = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+]);
+
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function isTransientInfraError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth++) {
+    const e = cur as Record<string, unknown>;
+    if (
+      TRANSIENT_INFRA_CODES.has(e.code as string) ||
+      (e.$retryable && typeof e.$retryable === "object") ||
+      TRANSIENT_HTTP_STATUSES.has(
+        (e.$metadata as { httpStatusCode?: number } | undefined)
+          ?.httpStatusCode as number,
+      )
+    )
+      return true;
+    cur = e.cause;
+  }
+  return false;
+}
 
 export function transformWorkerKey(
   fips: string,
@@ -218,22 +316,38 @@ async function guardedRun<T>(
       return { outcome: "ok", value: await fn(checkOwner) };
     } catch (e) {
       if (e instanceof AssignmentAborted) return { outcome: "aborted" };
-      return { outcome: "failed", error: errText(e) };
+      return {
+        outcome: "failed",
+        error: errText(e),
+        transient: isTransientInfraError(e),
+      };
     }
   });
 }
 
-export function validateTransformReport(
-  raw: unknown,
+const CONFIG_REPOSITORY = "elephant-xyz/cli-configurations";
+const OUTCOME_SCRIPT_KEYS = new Set([
+  "transform",
+  "dataset",
+  "data_group",
+  "step",
+  "state",
+  "county",
+  "repository",
+  "commit",
+  "path",
+  "sha256",
+]);
+
+function validateTransformProvenance(
+  rawScript: unknown,
   plan: CountyPlan,
   datasetId: string,
   transformId: string,
   publicationGroup: string,
+  strictManifest = false,
 ): { scriptPath: string; scriptSha256: string } {
-  const report = asRecord(raw, "transform report");
-  checkNoReportError(report, "transform");
-  eq("transform report command", report.command, "transform");
-  const script = asRecord(report.script, "transform report script");
+  const script = asRecord(rawScript, "transform report script");
   eq("transform provenance commit", script.commit, plan.configCommit);
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
@@ -245,25 +359,153 @@ export function validateTransformReport(
     plan,
     "transform provenance",
   );
-  if (typeof script.path !== "string" || !script.path.trim())
+  const scriptCounty = script.county as string;
+  if (strictManifest) {
+    for (const key of Object.keys(script)) {
+      if (!OUTCOME_SCRIPT_KEYS.has(key))
+        throw Error("Unexpected field in transform script provenance: " + key);
+    }
+    eq("transform script repository", script.repository, CONFIG_REPOSITORY);
+    if (
+      scriptCounty.toLowerCase() !==
+      plan.scriptCounty.trim().replaceAll(" ", "_").toLowerCase()
+    )
+      throw Error("Invalid transform script county directory");
+    eq(
+      "transform script path",
+      script.path,
+      `states/${plan.state}/${scriptCounty}/transforms/${transformId}/handler.js`,
+    );
+  } else if (typeof script.path !== "string" || !script.path.trim()) {
     throw Error("Missing transform script path");
+  }
   if (typeof script.sha256 !== "string" || !SHA256_HEX_RE.test(script.sha256))
     throw Error("Invalid transform script sha256");
-  return { scriptPath: script.path, scriptSha256: script.sha256 };
+  return { scriptPath: script.path as string, scriptSha256: script.sha256 };
 }
 
-export function validateValidationReport(raw: unknown): void {
+export function validateTransformReport(
+  raw: unknown,
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+  expected: { inputZip: string; outputZip: string },
+): { scriptPath: string; scriptSha256: string } {
+  const report = asRecord(raw, "transform report");
+  checkNoReportError(report, "transform");
+  if (Object.hasOwn(report, "outcome") || Object.hasOwn(report, "reason"))
+    throw Error("Successful transform report must not carry outcome or reason");
+  eq("transform report command", report.command, "transform");
+  if (report.mode !== undefined)
+    eq("transform report mode", report.mode, "handler");
+  if (report.input_zip !== undefined)
+    eq("transform report input_zip", report.input_zip, expected.inputZip);
+  if (report.output_zip !== undefined)
+    eq("transform report output_zip", report.output_zip, expected.outputZip);
+  return validateTransformProvenance(
+    report.script,
+    plan,
+    datasetId,
+    transformId,
+    publicationGroup,
+  );
+}
+
+const OUTCOME_REPORT_KEYS = new Set([
+  "command",
+  "mode",
+  "input_zip",
+  "script",
+  "outcome",
+  "reason",
+]);
+
+type TransformNonProducingOutcome =
+  | "skipped"
+  | "rejected"
+  | "blocked"
+  | "retryable";
+
+export function validateTransformOutcomeReport(
+  raw: unknown,
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+  expectedInputZip: string,
+): { outcome: TransformNonProducingOutcome; reason: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const report = raw as Record<string, unknown>;
+  if (!Object.hasOwn(report, "outcome")) return null;
+  for (const key of Object.keys(report)) {
+    if (!OUTCOME_REPORT_KEYS.has(key))
+      throw Error("Unexpected field in transform outcome report: " + key);
+  }
+  eq("transform outcome command", report.command, "transform");
+  eq("transform outcome mode", report.mode, "handler");
+  eq("transform outcome input_zip", report.input_zip, expectedInputZip);
+  const outcome = report.outcome;
+  if (
+    outcome !== "skipped" &&
+    outcome !== "rejected" &&
+    outcome !== "blocked" &&
+    outcome !== "retryable"
+  )
+    throw Error("Invalid transform outcome");
+  if (
+    typeof report.reason !== "string" ||
+    !TRANSFORM_REASON_RE.test(report.reason)
+  )
+    throw Error("Invalid transform outcome reason");
+  validateTransformProvenance(
+    report.script,
+    plan,
+    datasetId,
+    transformId,
+    publicationGroup,
+    true,
+  );
+  return { outcome, reason: report.reason };
+}
+
+export function validateValidationReport(
+  raw: unknown,
+  expectedInput: string,
+): void {
   const report = asRecord(raw, "validate report");
   checkNoReportError(report, "validate");
   eq("validate report command", report.command, "validate");
+  if (report.input !== undefined)
+    eq("validate report input", report.input, expectedInput);
   if (report.valid !== true || report.error_count !== 0)
     throw Error("Validation failed: " + short(report));
   if (
-    typeof report.data_groups !== "number" ||
     !Number.isInteger(report.data_groups) ||
-    report.data_groups < 1
+    (report.data_groups as number) < 1
   )
     throw Error("Validation reported no valid data groups");
+}
+
+export function isGenuineValidationFailure(
+  raw: unknown,
+  expectedInput: string,
+): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    !Object.hasOwn(r, "error") &&
+    !Object.hasOwn(r, "error_kind") &&
+    r.ok !== true &&
+    r.passed !== true &&
+    r.command === "validate" &&
+    r.valid === false &&
+    Number.isInteger(r.error_count) &&
+    (r.error_count as number) >= 1 &&
+    Number.isInteger(r.data_groups) &&
+    (r.data_groups as number) >= 0 &&
+    (r.input === undefined || r.input === expectedInput)
+  );
 }
 
 export function validateAssemblyReport(
@@ -1141,13 +1383,46 @@ function planMatchesBranch(
   );
 }
 
-export function transformWorker(deps: {
-  root: string;
-  artifacts: ArtifactStore;
-  verify: (c: SharedCounty) => Promise<void>;
-  resolve: ResolveCli;
-  dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
-}) {
+function parseTransformWorkerKey(key: string) {
+  const parts = key.split("~");
+  if (parts.length !== 4) fail("Invalid TransformWorker key: " + key, 400);
+  const [fips, datasetId, transformId, configCommit] = parts;
+  try {
+    transformWorkerKey(fips, datasetId, transformId, configCommit);
+  } catch {
+    fail("Invalid TransformWorker key: " + key, 400);
+  }
+  return { fips, datasetId, transformId, configCommit };
+}
+
+function parseReprocessRequest(
+  raw: unknown,
+  expectedCommit: string,
+): TransformReprocessRequest {
+  const parsed = reprocessRequestSchema.safeParse(raw);
+  if (!parsed.success)
+    fail("Invalid reprocess request: " + parsed.error.issues[0]?.message, 400);
+  if (parsed.data.configCommit !== expectedCommit)
+    fail(
+      `Reprocess configCommit ${parsed.data.configCommit} does not match worker key pin ${expectedCommit}`,
+      400,
+    );
+  return parsed.data;
+}
+
+export function transformWorker(
+  deps: LiveConfigDeps & {
+    root: string;
+    artifacts: ArtifactStore;
+    verify: (c: SharedCounty) => Promise<void>;
+    resolve: ResolveCli;
+    dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+    readPinnedPlan: (
+      ctx: r.ObjectContext,
+      countyName: string,
+    ) => Promise<PinnedCountyPlan | null>;
+  },
+) {
   const self: r.VirtualObjectDefinition<
     "TransformWorker",
     {
@@ -1155,17 +1430,27 @@ export function transformWorker(deps: {
         ctx: r.ObjectSharedContext,
       ) => Promise<TransformWorkerStatus | null>;
       wake: (ctx: r.ObjectContext, input: TransformWakeInput) => Promise<void>;
+      reprocess: (
+        ctx: r.ObjectContext,
+        input: TransformReprocessRequest,
+      ) => Promise<TransformReprocessResult>;
     }
   > = r.object({
     name: "TransformWorker",
-    options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
+    options: {
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { hours: 2 },
+      state: { preload: ["state"] },
+    },
     handlers: {
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
         const state = await ctx.get<TransformWorkerState>("state");
         if (!state) return null;
         return {
+          ...(state.blocked ? { blocked: state.blocked } : {}),
           pendingRetries: state.retries.length,
-          nextRetryAt: nextWorkerRetryAt(state),
+          ...(state.retryOverflow ? { retryOverflow: true } : {}),
+          nextRetryAt: state.blocked ? undefined : nextWorkerRetryAt(state),
           lastError: state.lastError,
           updatedAt: state.updatedAt,
         };
@@ -1203,6 +1488,7 @@ export function transformWorker(deps: {
               scanOffset: 0,
               retries: [],
             };
+          if (state.blocked) return;
           if (
             state.scheduledWakeAt !== undefined &&
             state.scheduledWakeAt <= now
@@ -1244,14 +1530,13 @@ export function transformWorker(deps: {
           for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
             const page = await tracker.listTransformWork({
               transformId,
+              statuses: ["ready", "running"],
               offset: state.scanOffset,
               limit: PAGE_SIZE,
             });
+            if ((page.blocked ?? 0) > 0) return;
             const actionable = page.items.filter(
-              (item) =>
-                item.status !== "completed" &&
-                item.status !== "failed" &&
-                !trackedRetryIds.has(item.archiveId),
+              (item) => !trackedRetryIds.has(item.archiveId),
             );
             const pageEnd = page.nextOffset ?? page.total;
             if (actionable.length > 0) {
@@ -1317,6 +1602,8 @@ export function transformWorker(deps: {
             if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
             if (advanceSweepTo !== undefined)
               state.retrySweepOffset = advanceSweepTo;
+            if (state.retries.length === 0 && !state.retryOverflow)
+              delete state.lastError;
             state.updatedAt = at;
             const nextDue = nextWorkerRetryAt(state);
             if (hasMoreReady || (nextDue !== undefined && nextDue <= at)) {
@@ -1384,12 +1671,29 @@ export function transformWorker(deps: {
             );
           };
 
-          if (consumer.status === "completed") {
+          const pauseBlocked = (
+            reason: string,
+            blockedAt: number,
+            updatedAt: number,
+          ) => {
+            removeRetry();
+            state.blocked = { reason, archiveId, blockedAt };
+            state.lastError = "blocked: " + reason;
+            state.updatedAt = updatedAt;
+            ctx.set("state", state);
+          };
+
+          if (isNonRetryingTransformStatus(consumer.status)) {
             const updated = await tracker.setTransformStatus({
               archiveId,
               transformId,
-              status: "completed",
+              status: consumer.status,
+              reason: consumer.reason,
             });
+            if (consumer.status === "blocked") {
+              pauseBlocked(consumer.reason!, consumer.updatedAt, now);
+              return;
+            }
             maybeDispatchCleanup(updated);
             removeRetry();
             return finish(now);
@@ -1401,7 +1705,21 @@ export function transformWorker(deps: {
             status: "running",
           });
 
-          const stepResult = await guardedRun(
+          type TransformStepValue =
+            | {
+                kind: "completed";
+                archive: StorageArchiveRef;
+                scriptPath: string;
+                scriptSha256: string;
+                cliVersion: string;
+              }
+            | {
+                kind: TransformNonProducingOutcome;
+                reason: string;
+                diagnostics?: string;
+              };
+
+          const stepResult = await guardedRun<TransformStepValue>(
             ctx,
             "transform-validate-commit",
             verifyOwner,
@@ -1444,13 +1762,40 @@ export function transformWorker(deps: {
                   ],
                   timeoutMs,
                 );
-                if (!t.ok) throw Error("transform failed: " + short(t.report));
+                if (!t.ok) {
+                  const classified = validateTransformOutcomeReport(
+                    t.report,
+                    plan,
+                    datasetId,
+                    transformId,
+                    publicationGroup,
+                    inputZip,
+                  );
+                  if (classified) {
+                    if (
+                      await lstat(outputZip).catch(
+                        (e: NodeJS.ErrnoException) => {
+                          if (e.code !== "ENOENT") throw e;
+                        },
+                      )
+                    )
+                      throw Error(
+                        "transform wrote output zip alongside non-producing outcome",
+                      );
+                    return {
+                      kind: classified.outcome,
+                      reason: classified.reason,
+                    };
+                  }
+                  throw Error("transform failed: " + short(t.report));
+                }
                 const { scriptPath, scriptSha256 } = validateTransformReport(
                   t.report,
                   plan,
                   datasetId,
                   transformId,
                   publicationGroup,
+                  { inputZip, outputZip },
                 );
                 const st = await lstat(outputZip).catch(() => null);
                 if (!st?.isFile() || st.size <= 0)
@@ -1460,8 +1805,18 @@ export function transformWorker(deps: {
                   ["validate", outputZip, "--output-csv", validateCsv],
                   timeoutMs,
                 );
-                if (!v.ok) throw Error("validate failed: " + short(v.report));
-                validateValidationReport(v.report);
+                if (!v.ok) {
+                  if (isGenuineValidationFailure(v.report, outputZip)) {
+                    const vr = v.report as Record<string, unknown>;
+                    return {
+                      kind: "rejected",
+                      reason: VALIDATION_FAILED_REASON,
+                      diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
+                    };
+                  }
+                  throw Error("validate failed: " + short(v.report));
+                }
+                validateValidationReport(v.report, outputZip);
 
                 await checkOwner();
                 // ponytail: transformArtifactKey is deterministic without runId,
@@ -1478,6 +1833,7 @@ export function transformWorker(deps: {
                   outputZip,
                 );
                 return {
+                  kind: "completed",
                   archive: committed.archive,
                   scriptPath,
                   scriptSha256,
@@ -1493,14 +1849,9 @@ export function transformWorker(deps: {
 
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
+          if (!(await isOwner(ctx, verifyOwner))) return;
 
-          if (stepResult.outcome === "failed") {
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "failed",
-              error: stepResult.error,
-            });
+          const scheduleRetry = (error: string) => {
             const attempt =
               (retryEntry?.attempt ??
                 (advanceSweepTo !== undefined
@@ -1520,8 +1871,72 @@ export function transformWorker(deps: {
               if (state.retrySweepOffset !== undefined)
                 state.overflowSawFailure = true;
             }
-            state.lastError = stepResult.error;
+            state.lastError = error;
             return finish(finishedAt);
+          };
+
+          const settle = async (
+            status: "skipped" | "rejected",
+            reason: string,
+            extra?: { error?: string; unknownAttempts?: number },
+          ) => {
+            const updated = await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status,
+              reason,
+              ...extra,
+            });
+            maybeDispatchCleanup(updated);
+            removeRetry();
+            delete state.lastError;
+            return finish(finishedAt);
+          };
+
+          if (stepResult.outcome === "failed") {
+            const unknownAttempts = stepResult.transient
+              ? undefined
+              : (consumer.unknownAttempts ?? 0) + 1;
+            if ((unknownAttempts ?? 0) >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS)
+              return settle("rejected", RETRY_EXHAUSTED_REASON, {
+                error: stepResult.error,
+                unknownAttempts,
+              });
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "failed",
+              error: stepResult.error,
+              unknownAttempts,
+            });
+            return scheduleRetry(stepResult.error);
+          }
+
+          if (stepResult.value.kind !== "completed") {
+            if (stepResult.value.kind === "retryable") {
+              const error = "retryable: " + stepResult.value.reason;
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "failed",
+                reason: stepResult.value.reason,
+                error,
+              });
+              return scheduleRetry(error);
+            }
+            if (stepResult.value.kind === "blocked") {
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "blocked",
+                reason: stepResult.value.reason,
+              });
+              pauseBlocked(stepResult.value.reason, finishedAt, finishedAt);
+              return;
+            }
+            return settle(stepResult.value.kind, stepResult.value.reason, {
+              error: stepResult.value.diagnostics,
+            });
           }
 
           const { archive, scriptPath, scriptSha256, cliVersion } =
@@ -1569,6 +1984,203 @@ export function transformWorker(deps: {
           removeRetry();
           delete state.lastError;
           finish(finishedAt);
+        },
+      ),
+      reprocess: r.handlers.object.exclusive(
+        async (
+          ctx: r.ObjectContext,
+          rawInput: TransformReprocessRequest,
+        ): Promise<TransformReprocessResult> => {
+          const { fips, datasetId, transformId, configCommit } =
+            parseTransformWorkerKey(ctx.key);
+          const request = parseReprocessRequest(rawInput, configCommit);
+
+          const pinned = await deps.readPinnedPlan(ctx, request.county);
+          if (!pinned)
+            fail(`Active pinned plan missing for ${request.county}`, 409);
+          const { plan } = pinned;
+          if (plan.configCommit !== configCommit)
+            fail(
+              `Active pinned plan commit ${plan.configCommit} does not match requested pin ${configCommit}`,
+              409,
+            );
+          const publicationGroup = Object.keys(plan.publications).find((g) =>
+            planMatchesBranch(plan, datasetId, transformId, g),
+          );
+          if (!publicationGroup)
+            fail(
+              `Transform branch ${datasetId}/${transformId} is not active in pinned plan`,
+              409,
+            );
+
+          const live = await ctx.run("fence-reprocess-config", () =>
+            resolveLiveConfig(deps, fips, groupKey(publicationGroup)).catch(
+              () => inactive("Invalid node configuration"),
+            ),
+          );
+          if (!live.ok) fail(live.reason, 403);
+          const { match } = live;
+          if (match.entryName !== request.county)
+            fail(
+              `County ${request.county} does not own ${fips}/${publicationGroup}`,
+              403,
+            );
+          if (match.config.owner !== request.owner)
+            fail("County owner mismatch", 403);
+          if (match.config.generation !== request.generation)
+            fail("County generation mismatch", 403);
+          if (pinned.fingerprint !== match.fingerprint)
+            fail(`Active pinned plan stale for ${request.county}`, 409);
+          if (
+            plan.fips !== fips ||
+            plan.state !== match.county.state ||
+            plan.county !== match.county.county
+          )
+            fail(
+              `Active plan does not match canonical county ${match.county.state}/${match.county.county} (${fips})`,
+              409,
+            );
+          const liveCounty: SharedCounty = {
+            ...match.config,
+            county: match.entryName,
+          };
+
+          // ponytail: reprocessReq:* stays in lazy Restate state (excluded from
+          // state.preload) for operator-scale idempotency on this pin.
+          const reqFingerprint = JSON.stringify(request);
+          const reqKey = "reprocessReq:" + request.requestId;
+          const recorded = await ctx.get<RecordedReprocess>(reqKey);
+          if (recorded) {
+            if (recorded.fingerprint !== reqFingerprint)
+              fail(
+                "Conflicting reuse of reprocess requestId: " +
+                  request.requestId,
+                409,
+              );
+            return { ...recorded.result, duplicate: true };
+          }
+
+          const record = await ctx
+            .objectClient(inputArchive, request.archiveId)
+            .status();
+          if (!record) fail("Unknown InputArchive: " + request.archiveId, 404);
+          if (
+            record.configCommit !== configCommit ||
+            record.county.fips !== fips ||
+            (record.kind === "assembled" && record.datasetId !== datasetId)
+          )
+            fail(
+              `InputArchive ${request.archiveId} does not belong to ${ctx.key}`,
+              409,
+            );
+          if (
+            record.cleanup.phase === "deleting" ||
+            record.cleanup.phase === "deleted"
+          )
+            fail(
+              `Cannot reprocess archive ${request.archiveId}: input archive cleanup is ${record.cleanup.phase}`,
+              409,
+            );
+          const consumerId = transformConsumerId(datasetId, transformId);
+          const consumer = Object.hasOwn(record.consumers, consumerId)
+            ? record.consumers[consumerId]
+            : undefined;
+          if (
+            !consumer ||
+            consumer.kind !== "transform" ||
+            consumer.publicationGroup !== publicationGroup
+          )
+            fail(
+              `InputArchive ${request.archiveId} missing transform consumer ${consumerId} (${publicationGroup})`,
+              404,
+            );
+
+          const slotId = publicationSlotKey({
+            fips,
+            publicationGroup,
+            datasetId,
+            transformId,
+            recordKey: record.recordKey,
+          });
+          const slotLookup = await ctx
+            .objectClient(
+              publicationHandoff,
+              publicationHandoffKey(fips, publicationGroup),
+            )
+            .lookupSlot({ configCommit, slotId });
+          if (slotLookup === "present")
+            fail(
+              `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
+              409,
+            );
+          if (slotLookup === "unknown")
+            fail(
+              `Cannot verify absence of validated output for slot ${slotId} on pre-index pin ${configCommit}`,
+              409,
+            );
+
+          if (!(await isOwner(ctx, () => deps.verify(liveCounty))))
+            fail("Assignment changed", 403);
+
+          const trackerKey = datasetTrackerKey(fips, datasetId, configCommit);
+          const remainingBlocked = await ctx
+            .objectClient(datasetTracker, trackerKey)
+            .reprocessTransform({
+              archiveId: request.archiveId,
+              transformId,
+              expectedStatus: request.expectedStatus,
+              expectedReason: request.expectedReason,
+            });
+
+          const state: TransformWorkerState =
+            (await ctx.get<TransformWorkerState>("state")) ?? {
+              scanOffset: 0,
+              retries: [],
+            };
+          // ponytail: rewinds scanOffset to 0 so rare operator recoveries find any
+          // record at <= 100 items/wake without storing a per-record reverse index.
+          state.scanOffset = 0;
+
+          const branchResumed =
+            request.expectedStatus === "blocked" && remainingBlocked === 0;
+          if (branchResumed) {
+            delete state.blocked;
+            if (state.lastError?.startsWith("blocked: "))
+              delete state.lastError;
+          }
+
+          const now = await ctx.date.now();
+          const woken = !state.blocked && remainingBlocked === 0;
+          const result: TransformReprocessResult = {
+            duplicate: false,
+            requestId: request.requestId,
+            archiveId: request.archiveId,
+            datasetId,
+            transformId,
+            publicationGroup,
+            configCommit,
+            previousStatus: request.expectedStatus,
+            previousReason: consumer.reason,
+            branchResumed,
+            woken,
+            reprocessedAt: now,
+          };
+          state.updatedAt = now;
+          ctx.set("state", state);
+          ctx.set(reqKey, {
+            fingerprint: reqFingerprint,
+            result,
+          } satisfies RecordedReprocess);
+          if (woken) {
+            ctx.objectSendClient(self, ctx.key).wake({
+              c: liveCounty,
+              plan,
+              datasetId,
+              transformId,
+              publicationGroup,
+            });
+          }
+          return result;
         },
       ),
     },

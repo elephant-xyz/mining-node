@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomInt } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -18,9 +26,20 @@ import {
   sourceArchiveKey,
   sourceArtifactKey,
   type CanonicalCounty,
+  type DatasetTrackerStatus,
+  type InputArchiveStatus,
+  type TransformStatus,
+  type TransformWorkPage,
 } from "../src/input-state.ts";
+import {
+  transformWorkerKey,
+  type TransformWorkerStatus,
+} from "../src/dataset-dispatch.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
-import { publicationHandoffKey } from "../src/publication-handoff.ts";
+import {
+  publicationHandoffKey,
+  type PublicationHandoffPage,
+} from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -37,6 +56,7 @@ export type HarnessHooks = {
     name: string,
   ) => Promise<void> | void;
   beforeInvoke?: (service: string, key: string, method: string) => void;
+  onGet?: (service: string, key: string, stateKey: string) => void;
 };
 
 export const COMMIT_A = "a".repeat(40);
@@ -104,6 +124,7 @@ export function createRuntimeHarness(
       key,
       get: async (k: string) => {
         guard("get");
+        hooks?.onGet?.(service, key, k);
         return structuredClone(state.get(k) ?? null);
       },
       set: (k: string, v: unknown) => {
@@ -157,6 +178,7 @@ export function createRuntimeHarness(
   return {
     invoke,
     sent,
+    stores,
     advanceClock(ms: number) {
       now += ms;
     },
@@ -170,6 +192,35 @@ export function pinalConfig(list: string, batchSize?: number) {
     dataGroups: ["County", "Tax", "Sales History"],
     sources: {
       assessor: { list, batchSize, pacing },
+    },
+  };
+}
+
+export function hillsboroughConfig(
+  assessorList: string,
+  permitsList: string,
+  batchSize?: number,
+) {
+  return {
+    state: "FL",
+    hosts: [
+      "assessor.hillsborough.example.org",
+      "permits.hillsborough.example.org",
+    ],
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: {
+        hosts: ["assessor.hillsborough.example.org"],
+        list: assessorList,
+        batchSize,
+        pacing,
+      },
+      permits: {
+        hosts: ["permits.hillsborough.example.org"],
+        list: permitsList,
+        batchSize,
+        pacing,
+      },
     },
   };
 }
@@ -266,10 +317,35 @@ export function fakeTransformReport(params: {
         step: "transform",
         state: params.state,
         county: params.county,
+        repository: "elephant-xyz/cli-configurations",
         commit: params.commit,
         path: `states/${params.state}/${params.county}/transforms/${params.transform}/handler.js`,
         sha256: sha256(`script:${params.transform}`),
       },
+    },
+  };
+}
+
+export function fakeTransformOutcomeReport(params: {
+  inputZip: string;
+  transform: string;
+  dataset: string;
+  dataGroup: string;
+  state: string;
+  county: string;
+  commit?: string;
+  outcome: "skipped" | "rejected" | "blocked" | "retryable";
+  reason: string;
+}) {
+  return {
+    ok: false as const,
+    report: {
+      command: "transform",
+      mode: "handler",
+      input_zip: params.inputZip,
+      outcome: params.outcome,
+      reason: params.reason,
+      script: fakeTransformReport(params).report.script,
     },
   };
 }
@@ -734,6 +810,204 @@ export async function seedValidatedOutput(params: {
   );
   return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
+
+export async function tmpRoot(t: TestContext, prefix: string) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+export type RuntimeHarness = ReturnType<typeof createRuntimeHarness>;
+
+export const trackerStatus = (h: RuntimeHarness, key: string) =>
+  h.invoke<DatasetTrackerStatus>("DatasetTracker", key, "status");
+
+export const archiveStatus = (h: RuntimeHarness, id: string) =>
+  h.invoke<InputArchiveStatus>("InputArchive", id, "status");
+
+export const outputsCount = async (
+  h: RuntimeHarness,
+  fips: string,
+  group: string,
+  configCommit: string,
+) =>
+  (
+    await h.invoke<PublicationHandoffPage>(
+      "PublicationHandoff",
+      publicationHandoffKey(fips, group),
+      "listOutputs",
+      { configCommit },
+    )
+  ).total;
+
+export const advanceSource = (
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+  sourceId: string,
+) =>
+  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advance", {
+    c,
+    plan,
+    sourceId,
+  });
+
+export const taxOnlyPlan: CountyPlan = {
+  ...pinalPlan(COMMIT_A),
+  dataGroups: ["Tax"],
+  transforms: { tax: { dataset: "parcel_detail" } },
+  publications: { Tax: ["tax"] },
+};
+
+export const taxOnlyCounty = (list: string, batchSize = 10) => ({
+  retryMs: 1000,
+  state: "AZ",
+  hosts: ["assessor.pinal.example.org"],
+  dataGroups: ["Tax"],
+  sources: { assessor: { list, batchSize, pacing } },
+});
+
+export const wakeTransform = (
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+) =>
+  h.invoke(
+    "TransformWorker",
+    transformWorkerKey(plan.fips, datasetId, transformId, plan.configCommit),
+    "wake",
+    { c, plan, datasetId, transformId, publicationGroup },
+  );
+
+export async function drainSent(
+  h: RuntimeHarness,
+  match: (m: RuntimeHarness["sent"][number]) => boolean,
+  maxSteps = 200,
+) {
+  let steps = 0;
+  while (steps < maxSteps) {
+    const idx = h.sent.findIndex(match);
+    if (idx === -1) break;
+    const [msg] = h.sent.splice(idx, 1);
+    steps++;
+    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+  }
+  return steps;
+}
+
+export const PINAL_GROUPS: Record<string, string> = {
+  county: "County",
+  tax: "Tax",
+  sales_history: "Sales History",
+};
+
+export const pinalMeta = (tid: string, env?: NodeJS.ProcessEnv) => ({
+  transform: tid,
+  dataset: "parcel_detail",
+  dataGroup: PINAL_GROUPS[tid],
+  state: "AZ",
+  county: "Pinal",
+  commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+});
+
+export const planReport = (plan: CountyPlan) => ({
+  command: "prepare",
+  operation: "plan",
+  input: {
+    state: plan.state,
+    county: plan.scriptCounty,
+    data_groups: plan.dataGroups,
+  },
+  version: 1,
+  config_commit: plan.configCommit,
+  sources: plan.sources,
+  datasets: plan.datasets,
+  transforms: plan.transforms,
+  publications: plan.publications,
+});
+
+export const listWork = (
+  h: RuntimeHarness,
+  dsKey: string,
+  transformId: string,
+  statuses?: TransformStatus[],
+  limit?: number,
+) =>
+  h.invoke<TransformWorkPage>("DatasetTracker", dsKey, "listTransformWork", {
+    transformId,
+    ...(statuses ? { statuses } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
+
+export const workerStatus = (
+  h: RuntimeHarness,
+  fips: string,
+  datasetId: string,
+  transformId: string,
+  commit = COMMIT_A,
+) =>
+  h.invoke<TransformWorkerStatus>(
+    "TransformWorker",
+    transformWorkerKey(fips, datasetId, transformId, commit),
+    "status",
+  );
+
+export const drainAll = (
+  h: RuntimeHarness,
+  opts?: { includeDelayed?: boolean; maxSteps?: number },
+) =>
+  drainSent(
+    h,
+    (m) =>
+      m.to !== "HarvestFleet" && (Boolean(opts?.includeDelayed) || !m.delayMs),
+    opts?.maxSteps ?? 100,
+  );
+
+export async function stepDelayed(
+  h: RuntimeHarness,
+  advanceMs: number,
+  maxSteps = 200,
+) {
+  h.advanceClock(advanceMs);
+  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
+  await drainAll(h, { maxSteps });
+}
+
+export async function pinAndAdvance(
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  sources: string[] = ["assessor"],
+) {
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const pinned = await h.invoke<CountyPlan>(
+    "HarvestFleet",
+    "studio",
+    "plan",
+    c.county,
+  );
+  assert.ok(pinned);
+  h.sent.length = 0;
+  for (const s of sources) await advanceSource(h, c, pinned, s);
+  return pinned;
+}
+
+export const reprocessReq = (
+  archiveId: string,
+  requestId: string,
+  overrides?: Record<string, unknown>,
+) => ({
+  requestId,
+  county: "pinal",
+  owner: "studio",
+  generation: 1,
+  configCommit: COMMIT_A,
+  archiveId,
+  expectedStatus: "rejected" as const,
+  ...overrides,
+});
 
 export async function startRestate(
   t: TestContext,

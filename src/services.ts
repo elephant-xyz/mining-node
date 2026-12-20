@@ -561,12 +561,19 @@ export function services(
   });
   const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
     ctx.objectSendClient(cleaner, msg.archiveId).cleanup(msg);
+  const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
+    ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
   const transforms = transformWorker({
     root,
     artifacts,
     verify,
     resolve: resolveSharedCli,
     dispatchCleanup,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    load,
+    readPinnedPlan,
   });
   const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
     ctx
@@ -615,8 +622,7 @@ export function services(
     artifacts,
     load,
     resolve: resolveSharedCli,
-    readPinnedPlan: (ctx, countyName) =>
-      ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName),
+    readPinnedPlan,
     atlas: options?.atlas,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
@@ -1015,7 +1021,7 @@ export function services(
                   if (tx.dataset !== datasetId) continue;
                   const publicationGroup = plannedGroups.get(transformId);
                   const tc = trackerStatus.counts.transforms[transformId];
-                  if (!publicationGroup || !tc) continue;
+                  if (!publicationGroup || !tc || tc.blocked > 0) continue;
                   const active = tc.ready + tc.running;
                   if (active === 0 && tc.failed === 0) continue;
                   if (active === 0) {

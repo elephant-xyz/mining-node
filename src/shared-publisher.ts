@@ -381,6 +381,103 @@ function publicStatus({
   return rest;
 }
 
+export type LiveConfigDeps = {
+  nodeId: string;
+  storage: Config["storage"];
+  archive: { get(key: string): Promise<Buffer | null> };
+  load: () => Promise<Config>;
+};
+
+export type LiveCountyMatch = Omit<FencedAssignment, "plan" | "publish">;
+
+export const inactive = (reason: string) =>
+  ({ ok: false, kind: "inactive", reason }) as const;
+
+export async function resolveLiveConfig(
+  deps: LiveConfigDeps,
+  fips: string,
+  gKey: string,
+): Promise<
+  | { ok: true; match: LiveCountyMatch }
+  | { ok: false; kind: "inactive" | "blocked"; reason: string }
+> {
+  const cfg = await deps.load();
+  if (
+    cfg.nodeId !== deps.nodeId ||
+    JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
+  )
+    return inactive("Node identity or storage changed");
+
+  const sharedMatches: {
+    entryName: string;
+    c: SharedInputCountyConfig;
+    canonical: CanonicalCounty;
+    publicationGroup: string;
+  }[] = [];
+  const legacyConflicts: string[] = [];
+
+  for (const [entryName, c] of Object.entries(cfg.counties)) {
+    if (!c.enabled && !c.publish?.enabled) continue;
+    if (isSharedInputCounty(c)) {
+      let canonical;
+      try {
+        canonical = canonicalCounty(entryName, c);
+      } catch {
+        continue;
+      }
+      if (canonical.fips !== fips) continue;
+      const matchedGroup = c.dataGroups.find((g) => groupKey(g) === gKey);
+      if (!matchedGroup) continue;
+      sharedMatches.push({
+        entryName,
+        c,
+        canonical: { state: c.state, ...canonical },
+        publicationGroup: matchedGroup,
+      });
+    } else {
+      const resolved = resolveCounty(entryName, c);
+      if (resolved.fips === fips && groupKey(c.dataGroup) === gKey)
+        legacyConflicts.push(entryName);
+    }
+  }
+
+  if (legacyConflicts.length && sharedMatches.length)
+    return {
+      ok: false,
+      kind: "blocked",
+      reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: legacy county (${legacyConflicts.join(", ")}) conflicts with shared-input county (${sharedMatches.map((m) => m.entryName).join(", ")})`,
+    };
+  if (sharedMatches.length > 1)
+    return {
+      ok: false,
+      kind: "blocked",
+      reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: multiple county entries (${sharedMatches.map((m) => m.entryName).join(", ")})`,
+    };
+  if (!sharedMatches.length) return inactive("County/group not active");
+
+  const [{ entryName, c, canonical, publicationGroup }] = sharedMatches;
+  if (!c.enabled) return inactive("County is disabled");
+  if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
+  const subset = validateVerificationSubset(entryName, c);
+  const storedOwner = await deps.archive.get(ownerKey(entryName));
+  if (!storedOwner?.equals(ownerMarker(c)))
+    return inactive("Storage ownership marker mismatch");
+  return {
+    ok: true,
+    match: {
+      entryName,
+      county: canonical,
+      publicationGroup,
+      groupKey: gKey,
+      config: c,
+      fingerprint: planFingerprint(entryName, c),
+      ...(subset
+        ? { verificationSubset: subset.digest, subsetSize: subset.size }
+        : {}),
+    },
+  };
+}
+
 export function sharedPublisher(deps: {
   root: string;
   nodeId: string;
@@ -396,92 +493,20 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
-  const inactive = (reason: string) =>
-    ({ ok: false, kind: "inactive", reason }) as const;
-
-  async function resolveLiveConfig(
+  async function resolvePublisherConfig(
     fips: string,
     gKey: string,
   ): Promise<
     | { ok: true; match: Omit<FencedAssignment, "plan"> }
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
   > {
-    const cfg = await deps.load();
-    if (
-      cfg.nodeId !== deps.nodeId ||
-      JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
-    )
-      return inactive("Node identity or storage changed");
-
-    const sharedMatches: {
-      entryName: string;
-      c: SharedInputCountyConfig;
-      canonical: CanonicalCounty;
-      publicationGroup: string;
-    }[] = [];
-    const legacyConflicts: string[] = [];
-
-    for (const [entryName, c] of Object.entries(cfg.counties)) {
-      if (!c.enabled && !c.publish?.enabled) continue;
-      if (isSharedInputCounty(c)) {
-        let canonical;
-        try {
-          canonical = canonicalCounty(entryName, c);
-        } catch {
-          continue;
-        }
-        if (canonical.fips !== fips) continue;
-        const matchedGroup = c.dataGroups.find((g) => groupKey(g) === gKey);
-        if (!matchedGroup) continue;
-        sharedMatches.push({
-          entryName,
-          c,
-          canonical: { state: c.state, ...canonical },
-          publicationGroup: matchedGroup,
-        });
-      } else {
-        const resolved = resolveCounty(entryName, c);
-        if (resolved.fips === fips && groupKey(c.dataGroup) === gKey)
-          legacyConflicts.push(entryName);
-      }
-    }
-
-    if (legacyConflicts.length && sharedMatches.length)
-      return {
-        ok: false,
-        kind: "blocked",
-        reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: legacy county (${legacyConflicts.join(", ")}) conflicts with shared-input county (${sharedMatches.map((m) => m.entryName).join(", ")})`,
-      };
-    if (sharedMatches.length > 1)
-      return {
-        ok: false,
-        kind: "blocked",
-        reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: multiple county entries (${sharedMatches.map((m) => m.entryName).join(", ")})`,
-      };
-    if (!sharedMatches.length) return inactive("County/group not active");
-
-    const [{ entryName, c, canonical, publicationGroup }] = sharedMatches;
-    if (!c.enabled || !c.publish?.enabled)
+    const resolved = await resolveLiveConfig(deps, fips, gKey);
+    if (!resolved.ok) return resolved;
+    if (!resolved.match.config.publish?.enabled)
       return inactive("Publishing is not enabled");
-    if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
-    const subset = validateVerificationSubset(entryName, c);
-    const storedOwner = await deps.archive.get(ownerKey(entryName));
-    if (!storedOwner?.equals(ownerMarker(c)))
-      return inactive("Storage ownership marker mismatch");
     return {
       ok: true,
-      match: {
-        entryName,
-        county: canonical,
-        publicationGroup,
-        groupKey: gKey,
-        config: c,
-        publish: c.publish,
-        fingerprint: planFingerprint(entryName, c),
-        ...(subset
-          ? { verificationSubset: subset.digest, subsetSize: subset.size }
-          : {}),
-      },
+      match: { ...resolved.match, publish: resolved.match.config.publish },
     };
   }
 
@@ -496,7 +521,7 @@ export function sharedPublisher(deps: {
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
   > {
     const resolved = await ctx.run("fence-config:" + stepLabel, () =>
-      resolveLiveConfig(fips, gKey),
+      resolvePublisherConfig(fips, gKey),
     );
     if (!resolved.ok) return resolved;
     const { match } = resolved;
@@ -552,7 +577,7 @@ export function sharedPublisher(deps: {
     requireLive: boolean,
     foreignCid?: string | null,
   ): Promise<Omit<FencedAssignment, "plan">> {
-    const resolved = await resolveLiveConfig(
+    const resolved = await resolvePublisherConfig(
       assignment.county.fips,
       assignment.groupKey,
     );

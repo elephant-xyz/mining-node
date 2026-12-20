@@ -42,6 +42,13 @@ type CountStage = {
   expected_count: number;
   done_count: number;
 };
+type TransformCountStage = CountStage & {
+  completed_count?: number;
+  skipped_count?: number;
+  rejected_count?: number;
+  blocked_count?: number;
+  retrying_count?: number;
+};
 type DateStage = {
   status: Status;
   progress_type: "DATE";
@@ -56,7 +63,7 @@ export type Heartbeat = {
   status: Status;
   stages?: {
     prepare?: DateStage | CountStage;
-    transform?: CountStage | DateStage;
+    transform?: TransformCountStage | DateStage;
     upload?: CountStage | DateStage;
     publish?: CountStage | DateStage;
   };
@@ -765,6 +772,10 @@ export function heartbeats(
 
       let transformExpected = 0;
       let transformDoneCount = 0;
+      let transformSkippedCount = 0;
+      let transformRejectedCount = 0;
+      let transformBlockedCount = 0;
+      let transformRetryingCount = 0;
       let transformBlocked = false;
       let allTransformsDone = true;
       let allFiniteExpected = true;
@@ -776,7 +787,13 @@ export function heartbeats(
         const tc = tracker?.counts.transforms[transformId];
         const tw = transformMap.get(transformId);
         const tcTotal = tc
-          ? tc.ready + tc.running + tc.failed + tc.completed
+          ? tc.ready +
+            tc.running +
+            tc.failed +
+            tc.completed +
+            tc.skipped +
+            tc.rejected +
+            tc.blocked
           : 0;
 
         let base = assemblerMap.get(datasetId)?.declaredCount ?? 0;
@@ -793,12 +810,22 @@ export function heartbeats(
           tcTotal,
         );
         const done = tc?.completed ?? 0;
+        const skipped = tc?.skipped ?? 0;
+        const rejected = tc?.rejected ?? 0;
+        const blockedHere = tc?.blocked ?? 0;
+        const retrying = Math.max(tc?.failed ?? 0, tw?.pendingRetries ?? 0);
         transformExpected += expected;
         transformDoneCount += done;
+        transformSkippedCount += skipped;
+        transformRejectedCount += rejected;
+        transformBlockedCount += blockedHere;
+        transformRetryingCount += retrying;
 
         const blocked =
-          (tc?.failed ?? 0) > 0 ||
-          (tw?.pendingRetries ?? 0) > 0 ||
+          retrying > 0 ||
+          rejected > 0 ||
+          blockedHere > 0 ||
+          !!tw?.retryOverflow ||
           !!tw?.lastError ||
           (tw?.nextRetryAt ?? 0) > now;
         if (blocked) transformBlocked = true;
@@ -808,7 +835,7 @@ export function heartbeats(
           !blocked &&
           (tc?.ready ?? 0) === 0 &&
           (tc?.running ?? 0) === 0 &&
-          done >= expected;
+          done + skipped >= expected;
         if (!doneHere) allTransformsDone = false;
       }
 
@@ -817,11 +844,14 @@ export function heartbeats(
         : allTransformsDone
           ? "COMPLETED"
           : "RUNNING";
-      const transformStage = countStage(
-        transformExpected,
-        transformDoneCount,
-        transformStatus,
-      );
+      const transformStage: TransformCountStage = {
+        ...countStage(transformExpected, transformDoneCount, transformStatus),
+        completed_count: transformDoneCount,
+        skipped_count: transformSkippedCount,
+        rejected_count: transformRejectedCount,
+        blocked_count: transformBlockedCount,
+        retrying_count: transformRetryingCount,
+      };
 
       const stages: NonNullable<Heartbeat["stages"]> = {
         prepare: prepareStage,
@@ -841,16 +871,18 @@ export function heartbeats(
         const pubBusy =
           pubMatchesPin &&
           (pub.stage === "ingesting" || pub.stage === "building");
-        const baseExpected = allFiniteExpected
-          ? transformExpected
-          : transformDoneCount;
-        const remainingUpstream = baseExpected - transformDoneCount;
+        const remainingUpstream = allFiniteExpected
+          ? transformExpected -
+            transformDoneCount -
+            transformSkippedCount -
+            transformRejectedCount
+          : 0;
         const unIngested = pubMatchesPin
           ? Math.max(0, transformDoneCount - pub.pinCursor)
           : 0;
         const publishExpected = pubMatchesPin
           ? pub.counts.activeSlots + unIngested + remainingUpstream
-          : baseExpected;
+          : transformDoneCount + remainingUpstream;
 
         if (c.publish.dryRun) {
           stages.upload = countStage(publishExpected, 0, "STOPPED");

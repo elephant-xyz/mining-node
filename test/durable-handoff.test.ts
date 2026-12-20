@@ -42,6 +42,7 @@ import {
   COMMIT_B,
   COMMIT_C,
   createRuntimeHarness,
+  hillsboroughConfig,
   hillsboroughPlan,
   openGate,
   pacing,
@@ -100,35 +101,6 @@ function sacramentoPlan(configCommit = COMMIT_A): CountyPlan {
       permits_s5: { dataset: "permits_s5" },
     },
     publications: { "Property Improvement": ["permits_s1", "permits_s5"] },
-  };
-}
-
-function hillsboroughConfig(
-  assessorList: string,
-  permitsList: string,
-  batchSize?: number,
-) {
-  return {
-    state: "FL",
-    hosts: [
-      "assessor.hillsborough.example.org",
-      "permits.hillsborough.example.org",
-    ],
-    dataGroups: ["County", "Tax", "Sales History"],
-    sources: {
-      assessor: {
-        hosts: ["assessor.hillsborough.example.org"],
-        list: assessorList,
-        batchSize,
-        pacing,
-      },
-      permits: {
-        hosts: ["permits.hillsborough.example.org"],
-        list: permitsList,
-        batchSize,
-        pacing,
-      },
-    },
   };
 }
 
@@ -449,12 +421,18 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     running: 0,
     failed: 0,
     completed: 1,
+    skipped: 0,
+    rejected: 0,
+    blocked: 0,
   });
   assert.deepEqual(dsAfter.counts.transforms.tax, {
     ready: 1,
     running: 0,
     failed: 1,
     completed: 0,
+    skipped: 0,
+    rejected: 0,
+    blocked: 0,
   });
 });
 

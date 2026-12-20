@@ -13,11 +13,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import { createArtifactStore } from "../src/artifact-store.ts";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import { readConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
   transformWorkerKey,
@@ -49,15 +49,20 @@ import {
 } from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
 import {
+  advanceSource as advance,
+  archiveStatus,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
+  drainSent,
   fakeAssembleReport,
+  fakeTransformOutcomeReport,
   fakeTransformReport,
   handleFakeFetch,
   indexSource,
   openGate,
+  outputsCount,
   pacing,
   writeFakeAssemblyOutput,
   pinalConfig,
@@ -65,8 +70,14 @@ import {
   setupSharedNode,
   sha256,
   startRestate,
+  taxOnlyCounty,
+  taxOnlyPlan,
+  tmpRoot,
+  trackerStatus,
   validateOk,
+  wakeTransform as wake,
   writeOwner,
+  type RuntimeHarness as Harness,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -84,42 +95,6 @@ const sacCounty: CanonicalCounty = {
   fips: "06067",
 };
 
-type Harness = ReturnType<typeof createRuntimeHarness>;
-type SharedCounty = SharedInputCountyConfig & { county: string };
-
-async function tmpRoot(t: TestContext, prefix: string) {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  return root;
-}
-
-const advance = (
-  h: Harness,
-  c: SharedCounty,
-  plan: CountyPlan,
-  sourceId: string,
-) =>
-  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advance", {
-    c,
-    plan,
-    sourceId,
-  });
-
-const wake = (
-  h: Harness,
-  c: SharedCounty,
-  plan: CountyPlan,
-  datasetId: string,
-  transformId: string,
-  publicationGroup: string,
-) =>
-  h.invoke(
-    "TransformWorker",
-    transformWorkerKey(plan.fips, datasetId, transformId, plan.configCommit),
-    "wake",
-    { c, plan, datasetId, transformId, publicationGroup },
-  );
-
 const outputsPage = (
   h: Harness,
   fips: string,
@@ -134,19 +109,6 @@ const outputsPage = (
     "listOutputs",
     { configCommit, offset, limit },
   );
-
-const outputsCount = async (
-  h: Harness,
-  fips: string,
-  group: string,
-  configCommit: string,
-) => (await outputsPage(h, fips, group, configCommit)).total;
-
-const archiveStatus = (h: Harness, archiveId: string) =>
-  h.invoke<InputArchiveStatus>("InputArchive", archiveId, "status");
-
-const trackerStatus = (h: Harness, dsKey: string) =>
-  h.invoke<DatasetTrackerStatus>("DatasetTracker", dsKey, "status");
 
 const sourceInputs = async (h: Harness, dsKey: string, sourceId: string) =>
   (
@@ -176,21 +138,6 @@ async function duvalTransform(
     commit,
   });
 }
-
-const taxOnlyPlan: CountyPlan = {
-  ...pinalPlan(COMMIT_A),
-  dataGroups: ["Tax"],
-  transforms: { tax: { dataset: "parcel_detail" } },
-  publications: { Tax: ["tax"] },
-};
-
-const taxOnlyCounty = (list: string, batchSize: number) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
 
 async function taxTransform(
   args: string[],
@@ -226,24 +173,17 @@ function makeOutputArchive(params: {
   };
 }
 
-async function drainDispatch(
+const drainDispatch = (
   h: Harness,
   { maxSteps = 200, includeDelayed = false } = {},
-) {
-  let steps = 0;
-  while (steps < maxSteps) {
-    const idx = h.sent.findIndex(
-      (m) =>
-        (m.to === "TransformWorker" || m.to === "DatasetAssembler") &&
-        (includeDelayed || !m.delayMs),
-    );
-    if (idx === -1) break;
-    const [msg] = h.sent.splice(idx, 1);
-    steps++;
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
-  }
-  return steps;
-}
+) =>
+  drainSent(
+    h,
+    (m) =>
+      (m.to === "TransformWorker" || m.to === "DatasetAssembler") &&
+      (includeDelayed || !m.delayMs),
+    maxSteps,
+  );
 
 const delayOf = (h: Harness, to: string) =>
   h.sent.find((m) => m.to === to && m.delayMs)?.delayMs;
@@ -662,9 +602,7 @@ test("failure of only Tax transform and validation retains input, does not block
           ok: false,
           report: {
             command: "validate",
-            valid: false,
-            error_count: 1,
-            data_groups: 0,
+            error: "transient schema cache unavailable",
           },
         };
       }
@@ -937,7 +875,17 @@ test("permanent tracked transform failures never starve overflow retries, respec
       const num = Number(pid.slice(2));
       attemptsByRow.set(pid, (attemptsByRow.get(pid) ?? 0) + 1);
       if (num <= 51 || (failTransient && num <= 54))
-        return { ok: false, report: { command: "transform", error: "fail" } };
+        return fakeTransformOutcomeReport({
+          inputZip: cliFlag(args, "--input-zip"),
+          transform: "tax",
+          dataset: "parcel_detail",
+          dataGroup: "Tax",
+          state: "AZ",
+          county: "Pinal",
+          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          outcome: "retryable",
+          reason: "TEMPORARY_UNAVAILABLE",
+        });
       return taxTransform(args, raw, env);
     }
     if (args[0] === "validate") return validateOk();
