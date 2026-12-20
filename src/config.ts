@@ -9,11 +9,10 @@ export const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const logicalId = z.string().regex(logicalIdPattern);
 const CANONICAL_PROXY_URL_RE = /^socks5:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 export function isCanonicalProxyUrl(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const match = CANONICAL_PROXY_URL_RE.exec(value);
-  if (!match) return false;
-  const port = Number(match[1]);
-  return port >= 1 && port <= 65535;
+  return (
+    typeof value === "string" &&
+    Number(CANONICAL_PROXY_URL_RE.exec(value)?.[1]) <= 65535
+  );
 }
 const proxy = z.strictObject({
   url: z
@@ -473,42 +472,25 @@ export function resolveSourceProxy(
   target: Pick<ResolvedSourceConfig, "proxy">,
 ): string | undefined {
   if (target.proxy === undefined) return undefined;
-  const entry =
-    cfg.proxies && Object.hasOwn(cfg.proxies, target.proxy)
-      ? cfg.proxies[target.proxy]
-      : undefined;
-  if (!entry || !isCanonicalProxyUrl(entry.url))
+  const url = cfg.proxies?.[target.proxy]?.url;
+  if (!isCanonicalProxyUrl(url))
     throw Error(`Unknown or invalid proxy ${target.proxy}`);
-  return entry.url;
+  return url;
 }
 
 type AccessTarget = Omit<ResolvedSourceConfig, "sourceId" | "timeoutMs">;
 
-export function hasBrowserConfig(
-  target: Pick<
-    AccessTarget,
-    | "browser"
-    | "browserPath"
-    | "profileDir"
-    | "operatorBrowser"
-    | "interactiveBrowser"
-    | "browserSearchUrl"
-    | "browserPdfRedirect"
-  >,
-): boolean {
-  return Boolean(
-    target.browser ||
-    target.browserPath ||
-    target.profileDir ||
-    target.operatorBrowser ||
-    target.interactiveBrowser ||
-    target.browserSearchUrl ||
-    target.browserPdfRedirect,
-  );
-}
-
 function validateAccess(label: string, target: AccessTarget, enabled: boolean) {
-  if (target.proxy && hasBrowserConfig(target))
+  if (
+    target.proxy &&
+    (target.browser ||
+      target.browserPath ||
+      target.profileDir ||
+      target.operatorBrowser ||
+      target.interactiveBrowser ||
+      target.browserSearchUrl ||
+      target.browserPdfRedirect)
+  )
     throw Error(label + " cannot combine proxy with browser settings");
   const camoucat = target.browser?.engine === "camoucat";
   if (

@@ -8,7 +8,6 @@ import {
   type ArtifactStore,
 } from "./artifact-store.ts";
 import {
-  hasBrowserConfig,
   isCanonicalProxyUrl,
   resolveSourceConfig,
   type SharedInputCountyConfig,
@@ -357,10 +356,6 @@ export function sourceWorker(deps: {
               if (!isCanonicalProxyUrl(sourceProxy))
                 throw new r.TerminalError(
                   "Missing or invalid source proxy configuration",
-                );
-              if (hasBrowserConfig(resolved))
-                throw new r.TerminalError(
-                  "Source proxy cannot be combined with browser settings",
                 );
             } else if (sourceProxy !== undefined) {
               throw new r.TerminalError(
@@ -722,26 +717,26 @@ export function sourceWorker(deps: {
               run: BatchOutcome,
             ) => {
               const end = await ctx.date.now();
-              if (run.stopped) {
-                if (run.stopped.reason === "proxy_error") {
-                  const attempt = s.proxyFailures ?? 0;
-                  s.proxyFailures = attempt + 1;
-                  s.proxyRoute = sourceProxy;
-                  s.blockedUntil =
-                    end + Math.min(86400000, retryMs * 2 ** attempt);
-                  s.error = run.stopped.error ?? "Source proxy failed";
-                } else {
-                  s.blockedUntil =
-                    end +
-                    Math.max(
-                      retryMs,
-                      (run.stopped.retryAfterSeconds ?? 0) * 1000,
-                    );
-                }
+              if (run.stopped?.reason === "proxy_error") {
+                const attempt = s.proxyFailures ?? 0;
+                s.proxyFailures = attempt + 1;
+                s.proxyRoute = sourceProxy;
+                s.blockedUntil =
+                  end + Math.min(86400000, retryMs * 2 ** attempt);
+                s.error = run.stopped.error ?? "Source proxy failed";
                 return { end, stopped: true };
               }
               delete s.proxyFailures;
               delete s.proxyRoute;
+              if (run.stopped) {
+                s.blockedUntil =
+                  end +
+                  Math.max(
+                    retryMs,
+                    (run.stopped.retryAfterSeconds ?? 0) * 1000,
+                  );
+                return { end, stopped: true };
+              }
               if (retry) retries.splice(retries.indexOf(retry), 1);
               const attempt = retry?.attempt ?? 0;
               if (run.retryOnly || (retry && run.more)) {

@@ -374,19 +374,11 @@ test("rejects browser settings combined with source proxy and prevents silent di
 
   // Genuine narrowing: unused proxied source scoped to a distinct host is allowed.
   const narrowedPlan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "FL",
-    county: "Hillsborough",
-    scriptCounty: "hillsborough",
-    fips: "12057",
-    dataGroups: ["County"],
+    ...bulkPlan,
     sources: {
       hcpa_parcels: { mode: "bulk", host: "services.arcgis.com" },
     },
     datasets: { parcels: { sources: ["hcpa_parcels"] } },
-    transforms: { county: { dataset: "parcels" } },
-    publications: { County: ["county"] },
   };
   const narrowedCfg = makeConfig(
     {
@@ -459,6 +451,17 @@ async function drainSent(
     await h.invoke(msg.to, msg.key, msg.method, msg.input);
   }
 }
+
+const workerStatus = (
+  h: ReturnType<typeof createRuntimeHarness>,
+  county: string,
+  source: string,
+) =>
+  h.invoke(
+    "SourceWorker",
+    sourceWorkerKey(county, source),
+    "status",
+  ) as Promise<SourceWorkerStatus>;
 
 test("SourceWorker wires explicit --source-proxy only to proxied prepare list and fetch (normal and bulk) without leaking to params, env, other sources, assembly, transform, or publish", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-proxy-wire-"));
@@ -738,12 +741,10 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
     "advance",
     { c: hc, plan, sourceId: "proxied_bulk" },
   );
-  const missingStatus = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("hillsborough", "proxied_bulk"),
-    "status",
-  )) as SourceWorkerStatus;
-  assert.match(missingStatus.error ?? "", /proxy/i);
+  assert.match(
+    (await workerStatus(h, "hillsborough", "proxied_bulk")).error ?? "",
+    /proxy/i,
+  );
 
   await h.invoke(
     "SourceWorker",
@@ -751,12 +752,10 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
     "advance",
     { c: hc, plan, sourceId: "direct_unproxied", sourceProxy: proxyUrl },
   );
-  const leakedStatus = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("hillsborough", "direct_unproxied"),
-    "status",
-  )) as SourceWorkerStatus;
-  assert.match(leakedStatus.error ?? "", /proxy/i);
+  assert.match(
+    (await workerStatus(h, "hillsborough", "direct_unproxied")).error ?? "",
+    /proxy/i,
+  );
   assert.equal(calls.length, callsBefore);
 });
 
@@ -854,11 +853,7 @@ exit 99
     /--source-proxy socks5:\/\/127\.0\.0\.1:1080/,
   );
 
-  const status = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("pinal", "assessor"),
-    "status",
-  )) as SourceWorkerStatus;
+  const status = await workerStatus(h, "pinal", "assessor");
   assert.equal(status.prepared, 0);
   assert.equal(status.listDone, false);
   assert.ok(status.blockedUntil && status.blockedUntil > 0);
@@ -1075,19 +1070,11 @@ test("route outage is observable, backs off exponentially without spinning or st
   await drainSent(h);
 
   assert.equal(proxiedListAttempts, 1);
-  const directStatus = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("sacramento", "direct_feed"),
-    "status",
-  )) as SourceWorkerStatus;
+  const directStatus = await workerStatus(h, "sacramento", "direct_feed");
   assert.equal(directStatus.listDone, true);
   assert.equal(directStatus.prepared, 2);
 
-  const s1 = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("sacramento", "proxied_feed"),
-    "status",
-  )) as SourceWorkerStatus;
+  const s1 = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(s1.cursor, "2026-12-02");
   assert.equal(s1.retries?.length ?? 0, 0);
   assert.equal(s1.proxyFailures, 1);
@@ -1144,11 +1131,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   await drainSent(h);
   assert.equal(proxiedListAttempts, 2);
 
-  const s2 = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("sacramento", "proxied_feed"),
-    "status",
-  )) as SourceWorkerStatus;
+  const s2 = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(s2.cursor, "2026-12-02");
   assert.equal(s2.proxyFailures, 2);
   // Exponential backoff doubled: 2 * 60_000 = 120_000 from t+65s => t+185s.
@@ -1168,11 +1151,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
 
-  const sRecovered = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("sacramento", "proxied_feed"),
-    "status",
-  )) as SourceWorkerStatus;
+  const sRecovered = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(sRecovered.error, undefined);
   assert.equal(sRecovered.blockedUntil, undefined);
   assert.equal(sRecovered.proxyFailures, undefined);
@@ -1320,61 +1299,61 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
   assert.deepEqual(fetchProxies, [{ parcel: "P-1", proxy: urlA }]);
-  const fencedStatus = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("pinal", "assessor"),
-    "status",
-  )) as SourceWorkerStatus;
-  assert.match(fencedStatus.error ?? "", /Assignment changed/);
+  assert.match(
+    (await workerStatus(h, "pinal", "assessor")).error ?? "",
+    /Assignment changed/,
+  );
 
-  // Wait past fencing backoff, then trigger proxy outage on urlB for P-2.
+  // Trigger two proxy outages on urlB for P-2 so backoff reaches 2 * retryMs (120s).
   failProxyUrl = urlB;
   h.advanceClock(65_000);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
   assert.deepEqual(fetchProxies.at(-1), { parcel: "P-2", proxy: urlB });
-  const outageStatus = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("pinal", "assessor"),
-    "status",
-  )) as SourceWorkerStatus;
-  assert.equal(outageStatus.proxyFailures, 1);
+  assert.equal((await workerStatus(h, "pinal", "assessor")).proxyFailures, 1);
 
-  // Operator reloads config to urlC (new working route) during dead-route backoff.
-  // Still need fleet's 60s after:source cooldown to pass, or let's set retryMs backoff to 2*60s first:
-  // Actually failProxyUrl = urlB put blockedUntil = now + 60s; advance only 10s (well within 60s)
-  // and verify direct SourceWorker.advance with new urlC clears dead-route backoff immediately!
-  // Better yet, let's make urlB fail TWICE so blockedUntil is +120s, then reload to urlC after 65s (< 120s)!
   h.advanceClock(65_000);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
-  const outage2 = (await h.invoke(
-    "SourceWorker",
-    sourceWorkerKey("pinal", "assessor"),
-    "status",
-  )) as SourceWorkerStatus;
-  assert.equal(outage2.proxyFailures, 2); // blockedUntil = now + 120s
+  assert.equal((await workerStatus(h, "pinal", "assessor")).proxyFailures, 2);
 
-  // Reload to healthy urlC and advance only 65s (< 120s backoff).
-  // Arm rate_limited on P-4 so the batch pauses right after P-2 & P-3 complete.
+  // Reload to healthy urlC after 65s (< 120s backoff), with rate_limited on the
+  // very first fetch (P-2) and no successful fetch in between: rate_limited must
+  // clear proxyFailures so a subsequent URL change cannot bypass the 300s hold.
   currentProxyUrl = urlC;
   failProxyUrl = null;
-  rateLimitParcel = "P-4";
+  rateLimitParcel = "P-2";
   h.advanceClock(65_000);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
-  // Dead-route backoff was cleared on route change; P-2 & P-3 completed on urlC
-  // (unrelated `other` proxy edit after P-2 did NOT fence P-3!), then P-4 hit rate_limited.
+  assert.deepEqual(fetchProxies.at(-1), { parcel: "P-2", proxy: urlC });
+  const rateLimitedAfterOutage = await workerStatus(h, "pinal", "assessor");
+  assert.equal(rateLimitedAfterOutage.proxyFailures, undefined);
+  assert.equal(rateLimitedAfterOutage.error, undefined);
+
+  const callsAfterFirstRateLimit = fetchProxies.length;
+  currentProxyUrl = urlA;
+  h.advanceClock(65_000); // still within 300s rate_limited hold
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await drainSent(h);
+  assert.equal(fetchProxies.length, callsAfterFirstRateLimit);
+
+  // After the 300s hold expires, P-2 & P-3 complete on urlA (unrelated `other`
+  // proxy edit after P-2 does NOT fence P-3!), then P-4 hits rate_limited.
+  rateLimitParcel = "P-4";
+  h.advanceClock(240_000);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await drainSent(h);
   assert.deepEqual(fetchProxies.slice(-3), [
-    { parcel: "P-2", proxy: urlC },
-    { parcel: "P-3", proxy: urlC },
-    { parcel: "P-4", proxy: urlC },
+    { parcel: "P-2", proxy: urlA },
+    { parcel: "P-3", proxy: urlA },
+    { parcel: "P-4", proxy: urlA },
   ]);
 
-  // Changing proxy urlC -> urlA MUST NOT bypass the 300s rate_limited hold on P-4!
+  // Changing proxy urlA -> urlC MUST NOT bypass the 300s rate_limited hold on P-4.
   const callsAfterRateLimit = fetchProxies.length;
-  currentProxyUrl = urlA;
-  h.advanceClock(65_000); // still within 300s rate_limited hold!
+  currentProxyUrl = urlC;
+  h.advanceClock(65_000);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await drainSent(h);
   assert.equal(fetchProxies.length, callsAfterRateLimit);
@@ -1389,7 +1368,7 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   assert.equal(fleetStatus.error, "Invalid configuration");
 });
 
-test("a normal per-record error while the loopback proxy is healthy stays a record failure rather than a proxy outage", async (t) => {
+test("normal per-record HTTP errors and non-proxy CLI crashes while the loopback proxy is healthy stay record failures rather than proxy outages", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-proxy-record-err-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const srv = await bindLoopback(0);
@@ -1404,8 +1383,10 @@ test("a normal per-record error while the loopback proxy is healthy stays a reco
     if (row.parcel_id === "P-1")
       return {
         ok: false,
-        report: { command: "prepare", error: "HTTP 404 Not Found" },
+        report: { command: "prepare", error: "HTTP 502 Proxy Error" },
       };
+    if (row.parcel_id === "P-2")
+      throw Error("elephant-cli prepare timed out on poison record");
     await writeFile(cliFlag(args, "--output-zip"), "ok-zip");
     return { ok: true, report: { command: "prepare", operation: "fetch" } };
   };
@@ -1416,7 +1397,7 @@ test("a normal per-record error while the loopback proxy is healthy stays a reco
     params: {},
     from: "2026-12-01",
     to: "2026-12-01",
-    list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }],
+    list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }, { parcel_id: "P-3" }],
     runDir: join(root, "run"),
     cli,
     sourceProxy: proxyUrl,
@@ -1426,8 +1407,10 @@ test("a normal per-record error while the loopback proxy is healthy stays a reco
   });
   assert.equal(run.stopped, undefined);
   assert.equal(run.fetched, 1);
-  assert.equal(run.failed.length, 1);
-  assert.equal(run.failed[0].record, 1);
+  assert.deepEqual(
+    run.failed.map((f) => f.record),
+    [1, 2],
+  );
 });
 
 test("reusable macOS launchd SSH SOCKS5 proxy template stays loopback-only, unattended-safe, secret-free, and off by default", async () => {
@@ -1692,51 +1675,32 @@ process.exit(2);
     });
     t.after(() => app.close());
 
+    const getJson = <T>(path: string) =>
+      fetch(ingress + path)
+        .then((r) => (r.ok ? (r.json() as Promise<T>) : null))
+        .catch(() => null);
+    type TrackerCounts = {
+      counts?: { transforms?: Record<string, { completed?: number }> };
+    };
     let proxiedStatus: SourceWorkerStatus | null = null;
     let directStatus: SourceWorkerStatus | null = null;
     let outageStatus: SourceWorkerStatus | null = null;
     let proxiedTxDone = false;
     let directTxDone = false;
     for (let i = 0; i < 150; i++) {
-      proxiedStatus = await fetch(
-        ingress + "/SourceWorker/pinal~proxied_src/status",
-      )
-        .then((r) => (r.ok ? (r.json() as Promise<SourceWorkerStatus>) : null))
-        .catch(() => null);
-      directStatus = await fetch(
-        ingress + "/SourceWorker/pinal~direct_src/status",
-      )
-        .then((r) => (r.ok ? (r.json() as Promise<SourceWorkerStatus>) : null))
-        .catch(() => null);
-      outageStatus = await fetch(
-        ingress + "/SourceWorker/pinal~outage_src/status",
-      )
-        .then((r) => (r.ok ? (r.json() as Promise<SourceWorkerStatus>) : null))
-        .catch(() => null);
-      const proxiedTracker = await fetch(
-        ingress + `/DatasetTracker/04021~proxied_ds~${COMMIT_A}/status`,
-      )
-        .then((r) =>
-          r.ok
-            ? (r.json() as Promise<{
-                counts?: {
-                  transforms?: { county_tx?: { completed?: number } };
-                };
-              }>)
-            : null,
-        )
-        .catch(() => null);
-      const directTracker = await fetch(
-        ingress + `/DatasetTracker/04021~direct_ds~${COMMIT_A}/status`,
-      )
-        .then((r) =>
-          r.ok
-            ? (r.json() as Promise<{
-                counts?: { transforms?: { tax_tx?: { completed?: number } } };
-              }>)
-            : null,
-        )
-        .catch(() => null);
+      [proxiedStatus, directStatus, outageStatus] = await Promise.all([
+        getJson<SourceWorkerStatus>("/SourceWorker/pinal~proxied_src/status"),
+        getJson<SourceWorkerStatus>("/SourceWorker/pinal~direct_src/status"),
+        getJson<SourceWorkerStatus>("/SourceWorker/pinal~outage_src/status"),
+      ]);
+      const [proxiedTracker, directTracker] = await Promise.all([
+        getJson<TrackerCounts>(
+          `/DatasetTracker/04021~proxied_ds~${COMMIT_A}/status`,
+        ),
+        getJson<TrackerCounts>(
+          `/DatasetTracker/04021~direct_ds~${COMMIT_A}/status`,
+        ),
+      ]);
       proxiedTxDone =
         proxiedTracker?.counts?.transforms?.county_tx?.completed === 1;
       directTxDone = directTracker?.counts?.transforms?.tax_tx?.completed === 1;

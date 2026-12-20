@@ -111,12 +111,7 @@ function rateLimit(report: unknown): PrepareRun["stopped"] {
 
 const PROXY_KIND_RE = /proxy|socks|route/i;
 const PROXY_ERROR_RE =
-  /--source-proxy|\bsocks5?h?\b|\bproxy\b|\beconnrefused\b|connection refused/i;
-
-function proxyDetail(report: unknown): string {
-  const raw = (report as { error?: unknown } | null)?.error;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : short(report);
-}
+  /--source-proxy|\bsocks5?h?\b|\bproxy (?:connect|unavailable|failed|refused|timeout|unreachable)/i;
 
 function isProxyReport(report: unknown): boolean {
   const failure = report as { error_kind?: unknown; error?: unknown } | null;
@@ -130,44 +125,41 @@ function isProxyReport(report: unknown): boolean {
   );
 }
 
-function loopbackPortReachable(
-  sourceProxy: string,
-  timeoutMs = 1000,
-): Promise<boolean> {
+function loopbackPortReachable(sourceProxy: string): Promise<boolean> {
   const port = Number(sourceProxy.slice("socks5://127.0.0.1:".length));
   return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
+    const socket = createConnection({
+      host: "127.0.0.1",
+      port,
+      timeout: 1000,
+    });
+    const done = (ok: boolean) => {
       socket.destroy();
       resolve(ok);
     };
-    const socket = createConnection({ host: "127.0.0.1", port });
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
   });
 }
 
 async function stopReason(
-  result: { report: unknown; threw?: boolean },
+  report: unknown,
   sourceProxy?: string,
 ): Promise<PrepareRun["stopped"]> {
-  const limited = rateLimit(result.report);
+  const limited = rateLimit(report);
   if (limited) return limited;
   if (!sourceProxy) return undefined;
-  if (result.threw || isProxyReport(result.report))
+  if (isProxyReport(report))
     return {
       reason: "proxy_error",
-      error: `Source proxy failed: ${proxyDetail(result.report)}`.slice(0, 300),
+      error: `Source proxy failed: ${short(report)}`.slice(0, 300),
     };
   if (!(await loopbackPortReachable(sourceProxy)))
     return {
       reason: "proxy_error",
       error:
-        `Source proxy unreachable (${sourceProxy}): ${proxyDetail(result.report)}`.slice(
+        `Source proxy unreachable (${sourceProxy}): ${short(report)}`.slice(
           0,
           300,
         ),
@@ -289,8 +281,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const prepare = (operation: string, ...args: string[]) =>
     o
       .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
-      .then((res) => ({ ...res, threw: false }))
-      .catch((e) => ({ ok: false, threw: true, report: { error: String(e) } }));
+      .catch((e) => ({ ok: false, report: { error: String(e) } }));
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
   const fetched =
@@ -312,7 +303,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       rowsPath,
     );
     if (!listed.ok) {
-      run.stopped = await stopReason(listed, o.sourceProxy);
+      run.stopped = await stopReason(listed.report, o.sourceProxy);
       log(
         `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
       );
@@ -399,7 +390,8 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       "--output-zip",
       staged(n),
     );
-    if (!result.ok) run.stopped = await stopReason(result, o.sourceProxy);
+    if (!result.ok)
+      run.stopped = await stopReason(result.report, o.sourceProxy);
     if (run.stopped) {
       log(
         run.stopped.reason === "rate_limited"
