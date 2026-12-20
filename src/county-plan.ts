@@ -1,11 +1,13 @@
 import { resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import {
+  VERIFICATION_IDS_PARAM,
   checkInteractiveIsolation,
   isSharedInputCounty,
   logicalIdPattern,
   policyTracker,
   resolveSourceConfig,
+  validateVerificationSubset,
   type Config,
   type InteractiveEndpoint,
   type SharedInputCountyConfig,
@@ -115,13 +117,66 @@ export function planFingerprint(
   c: SharedInputCountyConfig,
 ): string {
   const canonical = canonicalCounty(name, c);
+  const subset = validateVerificationSubset(name, c);
   return JSON.stringify([
     c.state,
     canonical.county,
     canonical.fips,
     c.dataGroups,
     c.generation,
+    ...(subset ? [subset.digest] : []),
   ]);
+}
+
+export function fingerprintVerificationSubset(
+  fingerprint: string,
+): string | undefined {
+  try {
+    const parsed = JSON.parse(fingerprint);
+    return Array.isArray(parsed) && typeof parsed[5] === "string"
+      ? parsed[5]
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function validatePlannedVerificationSubset(
+  name: string,
+  c: SharedInputCountyConfig,
+  plan: CountyPlan,
+): void {
+  const subset = validateVerificationSubset(name, c);
+  if (!subset) return;
+  for (const datasetId of subset.assemblyDatasets) {
+    if (!plan.datasets[datasetId]?.assemble)
+      throw Error(
+        `${name}.assembly.${datasetId} ${VERIFICATION_IDS_PARAM} requires a planned assembled dataset`,
+      );
+  }
+  if (
+    c.publish?.verificationId &&
+    Object.values(plan.transforms).some(
+      (t) => !subset.assemblyDatasets.includes(t.dataset),
+    )
+  )
+    throw Error(
+      name + " cannot publish a verification draft with an unscoped dataset",
+    );
+  for (const sourceId of subset.sources) {
+    const consumers = Object.entries(plan.datasets).filter(([, ds]) =>
+      ds.sources.includes(sourceId),
+    );
+    if (
+      !consumers.length ||
+      consumers.some(
+        ([datasetId]) => !subset.assemblyDatasets.includes(datasetId),
+      )
+    )
+      throw Error(
+        `${name}.${sourceId} ${VERIFICATION_IDS_PARAM} requires matching planned assembly ${VERIFICATION_IDS_PARAM}`,
+      );
+  }
 }
 
 export function parseCountyPlan(
@@ -261,6 +316,7 @@ export async function validatePlannedCounty(
   c: SharedInputCountyConfig,
   plan: CountyPlan,
 ): Promise<void> {
+  validatePlannedVerificationSubset(name, c, plan);
   const canonical = canonicalCounty(name, c);
   const { recordGroup, recordSite } = policyTracker();
   const external: InteractiveEndpoint[] = [];

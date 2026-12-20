@@ -30,6 +30,28 @@ bash deploy/install-macos.sh
 
 The installer creates two per-user launch agents. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection. See [signed GitHub updates](docs/updates.md) for application and handler feeds.
 
+### Isolated side-by-side run
+
+To run a second node alongside an installed miner without touching installed LaunchAgents (`xyz.elephant.miner.*`), `~/.local/share/elephant-miner/`, or production ports (`15122`, `19070`, `18080`, `19080`), isolate every directory, identity, and port:
+
+- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or set `MINING_CONFIG`), its own local `data/` directory (created under that working directory), and a separate archive `storage.root` (or non-overlapping S3/county assignment). Set a unique `nodeId` (and matching `owner`, or `counties: {}` with `heartbeat`, `updates`, and `platform` omitted for a local smoke check) so it never contends for county ownership with the installed node.
+- **Separate Restate server and four distinct loopback ports:** Copy `deploy/restate.toml` into the isolated working directory so its relative `base-dir` (`restate-data`) lives inside that directory (or set an explicit isolated `base-dir`), keep `bind-ip = "127.0.0.1"`, and change all three Restate ports (`bind-port`, `[admin] bind-address`, `[ingress] bind-address`) plus a fourth distinct loopback port for the worker.
+- **Runtime port overrides and normal start:** `src/app.ts` accepts optional `MINING_RESTATE_ADMIN_PORT`, `MINING_RESTATE_INGRESS_PORT`, and `MINING_WORKER_PORT` environment variables. When all three are unset, defaults remain `127.0.0.1:19070`, `127.0.0.1:18080`, and `127.0.0.1:19080`. To override, set all three together to distinct canonical decimal ports in `1..65535` matching the isolated Restate loopback addresses; partial, duplicate, non-canonical, or host-qualified values fail before reading config or binding sockets, and non-loopback hosts are never accepted. Start the isolated Restate server and run `node /path/to/mining-node/src/app.ts` from the isolated working directory:
+
+```sh
+cd /absolute/path/to/isolated-run
+sed -e 's/15122/25122/' -e 's/18080/28080/' -e 's/19070/29070/' \
+  /path/to/mining-node/deploy/restate.toml > server.toml
+/path/to/restate-server -c server.toml --no-logo --log-filter warn &
+curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:29070/health >/dev/null
+MINING_RESTATE_ADMIN_PORT=29070 \
+MINING_RESTATE_INGRESS_PORT=28080 \
+MINING_WORKER_PORT=29080 \
+node /path/to/mining-node/src/app.ts
+```
+
+Inspect the isolated run against its overridden loopback ports (`http://127.0.0.1:29070` admin, `http://127.0.0.1:28080` ingress) and stop only the isolated node and Restate processes when finished.
+
 ## Configure a county
 
 Replace the empty county map using an atomic file rename. This example stays disabled. The address and digest are placeholders.
@@ -320,6 +342,50 @@ Run the node normally. Restate schedules three independent workers per county. E
 
 Publishing is off by default. With `publish.enabled: true`, dry runs build and check the snapshot locally. Set `dryRun: false` and provide the upload credentials and `ATLAS_GITHUB_TOKEN` described above to upload the CAR and tables and open or update one Atlas PR per county and group. Review the existing Atlas group before using `allowReplace`. An unrelated group is protected by default.
 
+### Verification with a draft Atlas pull request
+
+Run the candidate using the isolated side-by-side setup above. Use a fresh
+working directory, archive, Restate data directory and unique node ID. Keep
+the installed miner and its config separate. Use a finite set of authorized
+public records and a county group that is safe to propose. Never use an
+existing production or draft branch for this check.
+
+```yaml
+publish:
+  enabled: true
+  dryRun: false
+  allowReplace: false
+  verificationId: check-49-unique-run
+  schedule: { cron: "* * * * *", timeZone: UTC }
+```
+
+Use a fresh lowercase slug for each verification. The node uploads the CAR
+and tables to IPFS and opens an Atlas **draft** under
+`mining-node-e2e/<verificationId>/`. An existing branch blocks submission.
+Leave the draft open and unmerged. Without `verificationId`, live publishing
+uses the ordinary ready-for-review workflow. Do not switch between these
+modes in the same working directory.
+
+Provide the normal upload endpoint and Atlas credentials to the supervised
+service at startup. For example, a dedicated macOS launchd job using an
+existing GitHub CLI keychain login and a local Kubo service can start its
+supervisor with the following script. Set the port variables, release
+directory and configuration pin in the isolated job. Use absolute paths
+and verify the keychain is available on unattended restart.
+
+```sh
+set -eu
+ATLAS_GITHUB_TOKEN=$(/opt/homebrew/bin/gh auth token --hostname github.com)
+export ATLAS_GITHUB_TOKEN
+export IPFS_API=http://127.0.0.1:5001
+exec /opt/homebrew/bin/node "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
+```
+
+Check the draft head's county page, retrieve the CAR and tables from an
+independent gateway, verify the CIDs and records, and check Atlas validation.
+Reconcile the result with worker status, retries and retained inputs.
+A dry run cannot verify publication.
+
 ### Progress and recovery
 
 Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/status` and `/MiningWorker/duval-publish/status` through Restate. The heartbeat reports progress for each enabled stage.
@@ -479,6 +545,18 @@ counties:
 - **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency`, `clearChallenge`, `group`), `requiresDisclaimer`, and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, and shared `profileDir` across planned sources.
 - **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
 - **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
+
+### Bounded verification subsets
+
+To verify a few public parcels with the scheduler, configure `verification_ids` in shared-input mode. Use the [draft Atlas setup](#verification-with-a-draft-atlas-pull-request) for E2E. A local dry run checks only the steps before upload.
+
+- **Selector contract:** Configure `verification_ids` on `assembly.<dataset>.params` (and optionally on matching `sources.<source>.params` for source handlers that filter upstream) as a non-empty array of `1..25` distinct ASCII alphanumeric strings (`1..32` characters, `/^[A-Za-z0-9]{1,32}$/`). All configured `verification_ids` arrays on a county must represent the identical set of IDs (array order may vary and is passed unchanged to handlers). Full bulk sources without `verification_ids` remain unfiltered and are narrowed during assembly.
+- **Rejected placements:** County-level `params.verification_ids` is rejected as ambiguous. Any `sources.<source>.params.verification_ids` without a matching planned assembled dataset (`assembly.<dataset>.params.verification_ids`), or `assembly.<dataset>.params.verification_ids` naming an unknown or non-assembled dataset, is rejected.
+- For local checks, set `publish.dryRun: true` and omit `verificationId`. A manual invocation cannot override this setting.
+- For E2E, set `publish.enabled: true`, `publish.dryRun: false`, `publish.allowReplace: false` and a fresh `publish.verificationId`. Every producer must use a selected dataset. A group snapshot larger than the number of selected IDs is blocked. Schedule publication after all expected records have settled. The first snapshot creates a single draft per group. If it is incomplete, start a fresh run. Public IPFS uploads persist even if the draft is closed.
+- The draft can show a partial group in place of an existing Atlas entry **only on its isolated branch**. Production proposals remain untouched. Subsets always forbid `allowReplace: true`. Never merge the verification draft.
+- **Fail-closed scope isolation:** When `verification_ids` is present, the node binds an opaque SHA-256 digest of the canonical ID set and, for a draft, the verification ID (never raw selectors in markers or errors) to `progress/owners/<county>.json`, the pinned `HarvestFleet` plan fingerprint, and `data/publish-shared/<fips>/<groupKey>/verification-scope.json`. Normal county-wide runs keep existing markers and fingerprints unchanged. Switching between a dry run and a draft, changing the verification ID, removing `verification_ids`, changing selected IDs, or adding `verification_ids` to existing county-wide state fails closed across reloads, restarts, in-flight execution, and legacy adoption so sampled artifacts cannot be promoted to production and county-wide state cannot be reused with partial inputs.
+- **Dedicated runtime requirement:** Every distinct verification subset — and any separate full-county run — **must** use a fresh dedicated storage root/bucket, owner/state files, Restate instance, and local working directory (`data/`).
 
 ### Storage, S3 access, cleanup, and ownership transfer
 
