@@ -138,7 +138,6 @@ type TransformWorkerState = {
 };
 
 export type TransformWorkerStatus = {
-  paused: boolean;
   blocked?: TransformBranchBlock;
   pendingRetries: number;
   nextRetryAt?: number;
@@ -268,7 +267,7 @@ export function validateTransformReport(
   datasetId: string,
   transformId: string,
   publicationGroup: string,
-  expected?: { inputZip?: string; outputZip?: string },
+  expected: { inputZip: string; outputZip: string },
 ): { scriptPath: string; scriptSha256: string } {
   const report = asRecord(raw, "transform report");
   checkNoReportError(report, "transform");
@@ -277,9 +276,9 @@ export function validateTransformReport(
   eq("transform report command", report.command, "transform");
   if (report.mode !== undefined)
     eq("transform report mode", report.mode, "handler");
-  if (expected?.inputZip !== undefined && report.input_zip !== undefined)
+  if (report.input_zip !== undefined)
     eq("transform report input_zip", report.input_zip, expected.inputZip);
-  if (expected?.outputZip !== undefined && report.output_zip !== undefined)
+  if (report.output_zip !== undefined)
     eq("transform report output_zip", report.output_zip, expected.outputZip);
   return validateTransformProvenance(
     report.script,
@@ -299,7 +298,7 @@ const OUTCOME_REPORT_KEYS = new Set([
   "reason",
 ]);
 
-export type TransformNonProducingOutcome =
+type TransformNonProducingOutcome =
   | "skipped"
   | "rejected"
   | "blocked"
@@ -348,26 +347,25 @@ export function validateTransformOutcomeReport(
 
 export function validateValidationReport(
   raw: unknown,
-  expectedInput?: string,
+  expectedInput: string,
 ): void {
   const report = asRecord(raw, "validate report");
   checkNoReportError(report, "validate");
   eq("validate report command", report.command, "validate");
-  if (expectedInput !== undefined && report.input !== undefined)
+  if (report.input !== undefined)
     eq("validate report input", report.input, expectedInput);
   if (report.valid !== true || report.error_count !== 0)
     throw Error("Validation failed: " + short(report));
   if (
-    typeof report.data_groups !== "number" ||
     !Number.isInteger(report.data_groups) ||
-    report.data_groups < 1
+    (report.data_groups as number) < 1
   )
     throw Error("Validation reported no valid data groups");
 }
 
 export function isGenuineValidationFailure(
   res: { ok: boolean; report: unknown },
-  expectedInput?: string,
+  expectedInput: string,
 ): boolean {
   if (res.ok) return false;
   if (
@@ -386,22 +384,16 @@ export function isGenuineValidationFailure(
     return false;
   if (report.command !== "validate" || report.valid !== false) return false;
   if (
-    typeof report.error_count !== "number" ||
     !Number.isInteger(report.error_count) ||
-    report.error_count < 1
+    (report.error_count as number) < 1
   )
     return false;
   if (
-    typeof report.data_groups !== "number" ||
     !Number.isInteger(report.data_groups) ||
-    report.data_groups < 0
+    (report.data_groups as number) < 0
   )
     return false;
-  if (
-    expectedInput !== undefined &&
-    report.input !== undefined &&
-    report.input !== expectedInput
-  )
+  if (report.input !== undefined && report.input !== expectedInput)
     return false;
   return true;
 }
@@ -1302,7 +1294,6 @@ export function transformWorker(deps: {
         const state = await ctx.get<TransformWorkerState>("state");
         if (!state) return null;
         return {
-          paused: Boolean(state.blocked),
           ...(state.blocked ? { blocked: state.blocked } : {}),
           pendingRetries: state.retries.length,
           nextRetryAt: state.blocked ? undefined : nextWorkerRetryAt(state),
@@ -1525,27 +1516,6 @@ export function transformWorker(deps: {
             );
           };
 
-          if (consumer.status === "completed") {
-            const updated = await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "completed",
-            });
-            maybeDispatchCleanup(updated);
-            removeRetry();
-            return finish(now);
-          }
-          if (consumer.status === "skipped") {
-            const updated = await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "skipped",
-              reason: consumer.reason,
-            });
-            maybeDispatchCleanup(updated);
-            removeRetry();
-            return finish(now);
-          }
           const pauseBlocked = (
             reason: string,
             blockedAt: number,
@@ -1562,27 +1532,25 @@ export function transformWorker(deps: {
             ctx.set("state", state);
           };
 
-          if (consumer.status === "rejected") {
-            await tracker.setTransformStatus({
+          if (
+            consumer.status === "completed" ||
+            consumer.status === "skipped" ||
+            consumer.status === "rejected" ||
+            consumer.status === "blocked"
+          ) {
+            const updated = await tracker.setTransformStatus({
               archiveId,
               transformId,
-              status: "rejected",
+              status: consumer.status,
               reason: consumer.reason,
-              error: consumer.lastError,
             });
+            if (consumer.status === "blocked") {
+              pauseBlocked(consumer.reason!, consumer.updatedAt, now);
+              return;
+            }
+            maybeDispatchCleanup(updated);
             removeRetry();
             return finish(now);
-          }
-          if (consumer.status === "blocked") {
-            const reason = consumer.reason!;
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "blocked",
-              reason,
-            });
-            pauseBlocked(reason, consumer.updatedAt, now);
-            return;
           }
 
           await tracker.setTransformStatus({
@@ -1599,10 +1567,11 @@ export function transformWorker(deps: {
                 scriptSha256: string;
                 cliVersion: string;
               }
-            | { kind: "skipped"; reason: string }
-            | { kind: "rejected"; reason: string; diagnostics?: string }
-            | { kind: "blocked"; reason: string }
-            | { kind: "retryable"; reason: string };
+            | {
+                kind: TransformNonProducingOutcome;
+                reason: string;
+                diagnostics?: string;
+              };
 
           const stepResult = await guardedRun<TransformStepValue>(
             ctx,
@@ -1736,7 +1705,14 @@ export function transformWorker(deps: {
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
 
-          const scheduleRetry = (attempt: number, error: string) => {
+          const scheduleRetry = (error: string, minAttempt = 1) => {
+            const attempt = Math.max(
+              minAttempt,
+              (retryEntry?.attempt ??
+                (advanceSweepTo !== undefined
+                  ? (state.overflowAttempt ?? 1)
+                  : 0)) + 1,
+            );
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
@@ -1755,6 +1731,25 @@ export function transformWorker(deps: {
             return finish(finishedAt);
           };
 
+          const settle = async (
+            status: "skipped" | "rejected",
+            reason: string,
+            extra?: { error?: string; unknownAttempts?: number },
+          ) => {
+            const updated = await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status,
+              reason,
+              ...extra,
+            });
+            maybeDispatchCleanup(updated);
+            removeRetry();
+            if (state.retries.length === 0 && !state.retryOverflow)
+              delete state.lastError;
+            return finish(finishedAt);
+          };
+
           if (stepResult.outcome === "failed") {
             const prevUnknown =
               consumer.unknownAttempts ??
@@ -1763,18 +1758,10 @@ export function transformWorker(deps: {
                 : 0);
             const nextUnknown = prevUnknown + 1;
             if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
-              await tracker.setTransformStatus({
-                archiveId,
-                transformId,
-                status: "rejected",
-                reason: RETRY_EXHAUSTED_REASON,
+              return settle("rejected", RETRY_EXHAUSTED_REASON, {
                 error: stepResult.error,
                 unknownAttempts: nextUnknown,
               });
-              removeRetry();
-              if (state.retries.length === 0 && !state.retryOverflow)
-                delete state.lastError;
-              return finish(finishedAt);
             }
             await tracker.setTransformStatus({
               archiveId,
@@ -1783,70 +1770,34 @@ export function transformWorker(deps: {
               error: stepResult.error,
               unknownAttempts: nextUnknown,
             });
-            const attempt = Math.max(
-              nextUnknown,
-              (retryEntry?.attempt ??
-                (advanceSweepTo !== undefined
-                  ? (state.overflowAttempt ?? 1)
-                  : 0)) + 1,
-            );
-            return scheduleRetry(attempt, stepResult.error);
+            return scheduleRetry(stepResult.error, nextUnknown);
           }
 
-          if (stepResult.value.kind === "retryable") {
-            const error = "retryable: " + stepResult.value.reason;
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "failed",
-              reason: stepResult.value.reason,
-              error,
-            });
-            const attempt =
-              (retryEntry?.attempt ??
-                (advanceSweepTo !== undefined
-                  ? (state.overflowAttempt ?? 1)
-                  : 0)) + 1;
-            return scheduleRetry(attempt, error);
-          }
-
-          if (stepResult.value.kind === "skipped") {
-            const updated = await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "skipped",
-              reason: stepResult.value.reason,
-            });
-            maybeDispatchCleanup(updated);
-            removeRetry();
-            if (state.retries.length === 0 && !state.retryOverflow)
-              delete state.lastError;
-            return finish(finishedAt);
-          }
-
-          if (stepResult.value.kind === "blocked") {
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "blocked",
-              reason: stepResult.value.reason,
-            });
-            pauseBlocked(stepResult.value.reason, finishedAt, finishedAt);
-            return;
-          }
-
-          if (stepResult.value.kind === "rejected") {
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "rejected",
-              reason: stepResult.value.reason,
+          if (stepResult.value.kind !== "completed") {
+            if (stepResult.value.kind === "retryable") {
+              const error = "retryable: " + stepResult.value.reason;
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "failed",
+                reason: stepResult.value.reason,
+                error,
+              });
+              return scheduleRetry(error);
+            }
+            if (stepResult.value.kind === "blocked") {
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "blocked",
+                reason: stepResult.value.reason,
+              });
+              pauseBlocked(stepResult.value.reason, finishedAt, finishedAt);
+              return;
+            }
+            return settle(stepResult.value.kind, stepResult.value.reason, {
               error: stepResult.value.diagnostics,
             });
-            removeRetry();
-            if (state.retries.length === 0 && !state.retryOverflow)
-              delete state.lastError;
-            return finish(finishedAt);
           }
 
           const { archive, scriptPath, scriptSha256, cliVersion } =

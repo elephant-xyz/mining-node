@@ -274,6 +274,30 @@ export function fakeTransformReport(params: {
   };
 }
 
+export function fakeTransformOutcomeReport(params: {
+  inputZip: string;
+  transform: string;
+  dataset: string;
+  dataGroup: string;
+  state: string;
+  county: string;
+  commit?: string;
+  outcome: "skipped" | "rejected" | "blocked" | "retryable";
+  reason: string;
+}) {
+  return {
+    ok: false as const,
+    report: {
+      command: "transform",
+      mode: "handler",
+      input_zip: params.inputZip,
+      outcome: params.outcome,
+      reason: params.reason,
+      script: fakeTransformReport(params).report.script,
+    },
+  };
+}
+
 export function fakeAssembleReport(params: {
   state: string;
   county: string;

@@ -44,13 +44,13 @@ import {
   createRuntimeHarness,
   fakeAtlas,
   fakePublishCli,
+  fakeTransformOutcomeReport as outcomeReport,
   fakeTransformReport,
   handleFakeFetch,
   pacing,
   pinalConfig,
   pinalPlan,
   setupSharedNode,
-  sha256,
   startRestate,
   validateOk,
 } from "./shared-input-harness.ts";
@@ -80,39 +80,35 @@ async function drainAll(
   return steps;
 }
 
-function outcomeReport(params: {
-  inputZip: string;
-  transform: string;
-  dataset: string;
-  dataGroup: string;
-  state: string;
-  county: string;
-  commit?: string;
-  outcome: "skipped" | "rejected" | "blocked" | "retryable";
-  reason: string;
-}) {
-  return {
-    ok: false as const,
-    report: {
-      command: "transform",
-      mode: "handler",
-      input_zip: params.inputZip,
-      outcome: params.outcome,
-      reason: params.reason,
-      script: {
-        transform: params.transform,
-        dataset: params.dataset,
-        data_group: params.dataGroup,
-        step: "transform",
-        state: params.state,
-        county: params.county,
-        commit: params.commit,
-        path: `states/${params.state}/${params.county}/transforms/${params.transform}/handler.js`,
-        sha256: sha256(`script:${params.transform}`),
-      },
-    },
-  };
+async function stepDelayed(h: Harness, advanceMs: number, maxSteps = 200) {
+  h.advanceClock(advanceMs);
+  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
+  await drainAll(h, { maxSteps });
 }
+
+const taxOnlyPlan: CountyPlan = {
+  version: 1,
+  configCommit: COMMIT_A,
+  state: "AZ",
+  county: "Pinal",
+  scriptCounty: "pinal",
+  fips: "04021",
+  dataGroups: ["Tax"],
+  sources: {
+    assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+  },
+  datasets: { parcel_detail: { sources: ["assessor"] } },
+  transforms: { tax: { dataset: "parcel_detail" } },
+  publications: { Tax: ["tax"] },
+};
+
+const taxOnlyCounty = (list: string, batchSize = 10) => ({
+  retryMs: 1000,
+  state: "AZ",
+  hosts: ["assessor.pinal.example.org"],
+  dataGroups: ["Tax"],
+  sources: { assessor: { list, batchSize, pacing } },
+});
 
 test("missing sale skip does not interfere with County+Tax publishing, releases only its own reader, and never retries", async (t) => {
   const root = await tmpRoot(t, "outcome-skip-");
@@ -508,14 +504,10 @@ test("explicit reject and genuine valid:false validation failures reject and ret
   assert.equal(countyAttempts.get("P-INVALID-DOC"), 1);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 1);
 
-  h.advanceClock(1000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 1000);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 2);
 
-  h.advanceClock(2000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 2000);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 3);
 
   // Advance clock further and wake again: rejected records must NEVER retry!
@@ -646,22 +638,6 @@ test("known temporary retryable retries beyond three attempts with exponential b
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\nP-TEMP\nP-UNKNOWN\n");
 
-  const plan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "AZ",
-    county: "Pinal",
-    scriptCounty: "pinal",
-    fips: "04021",
-    dataGroups: ["Tax"],
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { tax: { dataset: "parcel_detail" } },
-    publications: { Tax: ["tax"] },
-  };
-
   const attempts = new Map<string, number>();
   let fetches = 0;
 
@@ -716,25 +692,13 @@ test("known temporary retryable retries beyond three attempts with exponential b
   const { c, h } = await setupSharedNode(
     root,
     "pinal",
-    {
-      retryMs: 1000,
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["Tax"],
-      sources: {
-        assessor: {
-          list: listPath,
-          batchSize: 10,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    taxOnlyCounty(listPath, 10),
     cli,
   );
 
   await h.invoke("SourceWorker", "pinal~assessor", "advance", {
     c,
-    plan,
+    plan: taxOnlyPlan,
     sourceId: "assessor",
   });
   await drainAll(h);
@@ -778,17 +742,13 @@ test("known temporary retryable retries beyond three attempts with exponential b
   );
 
   // Attempt 2 (+1s)
-  h.advanceClock(1000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 1000);
   assert.equal(attempts.get("P-TEMP"), 2);
   assert.equal(attempts.get("P-UNKNOWN"), 2);
 
   // Attempt 3 (+2s): P-UNKNOWN hits 3 attempts total -> quarantined as RETRY_EXHAUSTED!
   // P-TEMP hits attempt 3 (retryable) -> stays failed and schedules +4s backoff!
-  h.advanceClock(2000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 2000);
   assert.equal(attempts.get("P-TEMP"), 3);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
@@ -806,16 +766,12 @@ test("known temporary retryable retries beyond three attempts with exponential b
   assert.equal(unkArc3.cleanupEligible, false);
 
   // Attempt 4 (+4s): P-TEMP retries a 4th time (retryable!), P-UNKNOWN does NOT retry!
-  h.advanceClock(4000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 4000);
   assert.equal(attempts.get("P-TEMP"), 4);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
   // Attempt 5 (+8s): P-TEMP succeeds! P-UNKNOWN still at 3!
-  h.advanceClock(8000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 8000);
   assert.equal(attempts.get("P-TEMP"), 5);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
@@ -854,22 +810,6 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
   const rows = Array.from({ length: total }, (_, i) => `P-${i + 1}`);
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, ["parcel_id", ...rows].join("\n") + "\n");
-
-  const plan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "AZ",
-    county: "Pinal",
-    scriptCounty: "pinal",
-    fips: "04021",
-    dataGroups: ["Tax"],
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { tax: { dataset: "parcel_detail" } },
-    publications: { Tax: ["tax"] },
-  };
 
   let recoverRetryables = false;
   const attempts = new Map<string, number>();
@@ -921,40 +861,24 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
   const { c, h } = await setupSharedNode(
     root,
     "pinal",
-    {
-      retryMs: 1000,
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["Tax"],
-      sources: {
-        assessor: {
-          list: listPath,
-          batchSize: 100,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    taxOnlyCounty(listPath, 100),
     cli,
   );
 
   await h.invoke("SourceWorker", "pinal~assessor", "advance", {
     c,
-    plan,
+    plan: taxOnlyPlan,
     sourceId: "assessor",
   });
   await drainAll(h, { maxSteps: 200 });
   for (const row of rows) assert.equal(attempts.get(row), 1);
 
   // Pass 1 (+1s): attempt 2 for all 54
-  h.advanceClock(1000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h, { maxSteps: 200 });
+  await stepDelayed(h, 1000);
   for (const row of rows) assert.equal(attempts.get(row), 2);
 
   // Pass 2 (+2s): attempt 3 for all 54 -> P-51..P-54 quarantine as RETRY_EXHAUSTED!
-  h.advanceClock(2000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h, { maxSteps: 200 });
+  await stepDelayed(h, 2000);
   for (const row of rows) assert.equal(attempts.get(row), 3);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
@@ -968,9 +892,7 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
 
   // Pass 3 (+4s): P-1..P-50 recover on attempt 4; P-51..P-54 stay at 3 attempts!
   recoverRetryables = true;
-  h.advanceClock(4000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h, { maxSteps: 200 });
+  await stepDelayed(h, 4000);
   for (let i = 1; i <= 50; i++) assert.equal(attempts.get(`P-${i}`), 4);
   for (let i = 51; i <= 54; i++) assert.equal(attempts.get(`P-${i}`), 3);
 
@@ -1120,7 +1042,6 @@ test("blocked outcome pauses only that transform branch across new records, wake
     salesKey,
     "status",
   );
-  assert.equal(twBlocked.paused, true);
   assert.equal(twBlocked.blocked?.reason, "INCOMPATIBLE_HANDLER");
   assert.equal(twBlocked.blocked?.archiveId, blockedArcId);
   assert.equal(typeof twBlocked.blocked?.blockedAt, "number");
@@ -1474,22 +1395,6 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     },
   ];
 
-  const plan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "AZ",
-    county: "Pinal",
-    scriptCounty: "pinal",
-    fips: "04021",
-    dataGroups: ["Tax"],
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { tax: { dataset: "parcel_detail" } },
-    publications: { Tax: ["tax"] },
-  };
-
   for (const tc of cases) {
     const root = await tmpRoot(t, "outcome-failclosed-");
     const listPath = join(root, "pinal.csv");
@@ -1506,25 +1411,13 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     const { c, h } = await setupSharedNode(
       root,
       "pinal",
-      {
-        retryMs: 1000,
-        state: "AZ",
-        hosts: ["assessor.pinal.example.org"],
-        dataGroups: ["Tax"],
-        sources: {
-          assessor: {
-            list: listPath,
-            batchSize: 1,
-            pacing: { minGapMs: 100, concurrency: 1 },
-          },
-        },
-      },
+      taxOnlyCounty(listPath, 1),
       cli,
     );
 
     await h.invoke("SourceWorker", "pinal~assessor", "advance", {
       c,
-      plan,
+      plan: taxOnlyPlan,
       sourceId: "assessor",
     });
     await drainAll(h);
@@ -1544,15 +1437,11 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     assert.equal(ds1.counts.transforms.tax.completed, 0, tc.name);
 
     // Attempt 2 (+1s) -> still failed, unknownAttempts=2
-    h.advanceClock(1000);
-    await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-    await drainAll(h);
+    await stepDelayed(h, 1000);
     assert.equal(attempts, 2, tc.name);
 
     // Attempt 3 (+2s) -> quarantined as RETRY_EXHAUSTED!
-    h.advanceClock(2000);
-    await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-    await drainAll(h);
+    await stepDelayed(h, 2000);
     assert.equal(attempts, 3, tc.name);
 
     const ds3 = await h.invoke<DatasetTrackerStatus>(
@@ -1605,22 +1494,6 @@ test("older persisted DatasetTracker and InputArchive state without new fields m
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\nP-OLD\n");
 
-  const plan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "AZ",
-    county: "Pinal",
-    scriptCounty: "pinal",
-    fips: "04021",
-    dataGroups: ["Tax"],
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { tax: { dataset: "parcel_detail" } },
-    publications: { Tax: ["tax"] },
-  };
-
   let mode: "fail" | "succeed" = "fail";
   const cli: Cli = async (args, _timeout, env) => {
     if (args[0] === "prepare" && args[1] === "fetch")
@@ -1654,19 +1527,7 @@ test("older persisted DatasetTracker and InputArchive state without new fields m
   const { c, h } = await setupSharedNode(
     root,
     "pinal",
-    {
-      retryMs: 1000,
-      state: "AZ",
-      hosts: ["assessor.pinal.example.org"],
-      dataGroups: ["Tax"],
-      sources: {
-        assessor: {
-          list: listPath,
-          batchSize: 1,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    taxOnlyCounty(listPath, 1),
     cli,
   );
 
@@ -1674,7 +1535,7 @@ test("older persisted DatasetTracker and InputArchive state without new fields m
   // simulating a pre-upgrade failed archive with attempts=2 and no unknownAttempts field.
   await h.invoke("SourceWorker", "pinal~assessor", "advance", {
     c,
-    plan,
+    plan: taxOnlyPlan,
     sourceId: "assessor",
   });
   h.sent.length = 0;
@@ -1765,7 +1626,7 @@ test("older persisted DatasetTracker and InputArchive state without new fields m
   await writeFile(listPath, "parcel_id\nP-OLD\nP-FRESH\n");
   await h.invoke("SourceWorker", "pinal~assessor", "advance", {
     c,
-    plan,
+    plan: taxOnlyPlan,
     sourceId: "assessor",
   });
   await drainAll(h);
@@ -2161,7 +2022,6 @@ process.exit(2);
     const hillsTw = await getJson<TransformWorkerStatus>(
       `/TransformWorker/${hillsCountyKey}/status`,
     );
-    assert.equal(hillsTw?.paused, true);
     assert.equal(hillsTw?.blocked?.reason, "INCOMPATIBLE_HANDLER");
     assert.equal(hillsTw?.nextRetryAt, undefined);
 
@@ -2343,14 +2203,10 @@ publications:
     assert.equal(transformCalls.invalid_doc, 1);
     assert.equal(transformCalls.legacy_skip, 1);
 
-    h.advanceClock(1000);
-    await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-    await drainAll(h);
+    await stepDelayed(h, 1000);
     assert.equal(transformCalls.legacy_skip, 2);
 
-    h.advanceClock(2000);
-    await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-    await drainAll(h);
+    await stepDelayed(h, 2000);
     assert.equal(transformCalls.legacy_skip, 3);
     assert.equal(transformCalls.invalid_doc, 1);
 

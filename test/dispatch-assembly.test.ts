@@ -54,6 +54,7 @@ import {
   COMMIT_B,
   createRuntimeHarness,
   fakeAssembleReport,
+  fakeTransformOutcomeReport,
   fakeTransformReport,
   handleFakeFetch,
   openGate,
@@ -978,27 +979,17 @@ test("permanent tracked transform failures never starve overflow retries, respec
       const num = Number(pid.slice(2));
       attemptsByRow.set(pid, (attemptsByRow.get(pid) ?? 0) + 1);
       if (num <= 51 || (failTransient && num <= 54))
-        return {
-          ok: false,
-          report: {
-            command: "transform",
-            mode: "handler",
-            input_zip: cliFlag(args, "--input-zip"),
-            outcome: "retryable",
-            reason: "TEMPORARY_UNAVAILABLE",
-            script: {
-              transform: "tax",
-              dataset: "parcel_detail",
-              data_group: "Tax",
-              step: "transform",
-              state: "AZ",
-              county: "Pinal",
-              commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-              path: "states/AZ/Pinal/transforms/tax/handler.js",
-              sha256: sha256("script:tax"),
-            },
-          },
-        };
+        return fakeTransformOutcomeReport({
+          inputZip: cliFlag(args, "--input-zip"),
+          transform: "tax",
+          dataset: "parcel_detail",
+          dataGroup: "Tax",
+          state: "AZ",
+          county: "Pinal",
+          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          outcome: "retryable",
+          reason: "TEMPORARY_UNAVAILABLE",
+        });
       return taxTransform(args, raw, env);
     }
     if (args[0] === "validate") return validateOk();

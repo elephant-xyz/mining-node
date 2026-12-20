@@ -710,9 +710,9 @@ export function heartbeats(
             tc.running +
             tc.failed +
             tc.completed +
-            (tc.skipped ?? 0) +
-            (tc.rejected ?? 0) +
-            (tc.blocked ?? 0)
+            tc.skipped +
+            tc.rejected +
+            tc.blocked
           : 0;
 
         let base = assemblerMap.get(datasetId)?.declaredCount ?? 0;
@@ -735,8 +735,6 @@ export function heartbeats(
         const blocked =
           (tc?.failed ?? 0) > 0 ||
           (tc?.blocked ?? 0) > 0 ||
-          !!tw?.paused ||
-          !!tw?.blocked ||
           (tw?.pendingRetries ?? 0) > 0 ||
           !!tw?.lastError ||
           (tw?.nextRetryAt ?? 0) > now;

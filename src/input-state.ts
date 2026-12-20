@@ -271,16 +271,13 @@ export type TransformWorkPage = {
   blocked?: number;
 };
 
-export function assertTransformReason(
-  value: unknown,
-  label = "transform reason",
-): asserts value is string {
+export function assertTransformReason(value: unknown): asserts value is string {
   if (typeof value !== "string" || !TRANSFORM_REASON_RE.test(value))
-    fail(`Invalid ${label}: ${String(value)}`);
+    fail(`Invalid transform reason: ${String(value)}`);
 }
 
 function isReasonRequiredStatus(
-  status: TransformStatus,
+  status: ConsumerStatus,
 ): status is "skipped" | "rejected" | "blocked" {
   return status === "skipped" || status === "rejected" || status === "blocked";
 }
@@ -288,15 +285,10 @@ function isReasonRequiredStatus(
 function isNonRetryingTransformStatus(
   status: ConsumerStatus,
 ): status is "completed" | "skipped" | "rejected" | "blocked" {
-  return (
-    status === "completed" ||
-    status === "skipped" ||
-    status === "rejected" ||
-    status === "blocked"
-  );
+  return status === "completed" || isReasonRequiredStatus(status);
 }
 
-function normalizeTransformCounts(
+export function normalizeTransformCounts(
   raw?: Partial<TransformCounts>,
 ): TransformCounts {
   return {
@@ -820,7 +812,6 @@ export const inputArchive = r.object({
         }
         if (input.unknownAttempts !== undefined) {
           if (
-            typeof input.unknownAttempts !== "number" ||
             !Number.isInteger(input.unknownAttempts) ||
             input.unknownAttempts < 0
           )
@@ -1019,13 +1010,10 @@ async function ensureDatasetMeta(
   )
     fail("Conflicting dataset metadata for " + ctx.key);
   const meta: DatasetMeta = existing ?? { ...incoming, transforms: [] };
-  const rawCounts = await ctx.get<DatasetCounts>("counts");
-  const counts: DatasetCounts = rawCounts
-    ? normalizeDatasetCounts(rawCounts)
-    : {
-        readyRecords: 0,
-        transforms: {},
-      };
+  const counts: DatasetCounts = (await ctx.get<DatasetCounts>("counts")) ?? {
+    readyRecords: 0,
+    transforms: {},
+  };
   let changed = !existing;
   for (const t of incoming.transforms) {
     const prior = meta.transforms.find((x) => x.transformId === t.transformId);
@@ -1069,11 +1057,11 @@ async function readSourceStates(
 
 async function requireAssembled(ctx: r.ObjectContext) {
   const meta = await ctx.get<DatasetMeta>("meta");
-  const rawCounts = await ctx.get<DatasetCounts>("counts");
+  const counts = await ctx.get<DatasetCounts>("counts");
   const assembly = await ctx.get<AssemblyState>("assembly");
-  if (!meta || !rawCounts || !meta.assemble || !assembly)
+  if (!meta || !counts || !meta.assemble || !assembly)
     fail("Dataset is not an explicitly assembled dataset: " + ctx.key);
-  return { meta, counts: normalizeDatasetCounts(rawCounts), assembly };
+  return { meta, counts, assembly };
 }
 
 function indexReadyRecord(
@@ -1356,33 +1344,11 @@ export const datasetTracker = r.object({
           fail(
             `Record ${input.archiveId} is not tracked for transform ${input.transformId}`,
           );
-        if (isReasonRequiredStatus(input.status)) {
-          assertTransformReason(input.reason);
-        } else if (input.reason !== undefined) {
-          if (input.status !== "failed")
-            fail(`Transform status ${input.status} must not set a reason code`);
-          assertTransformReason(input.reason);
-        }
         const prev = recState[input.transformId];
         if (input.status === "ready" && prev !== "failed")
           fail(
             `Transform ${input.transformId} on ${input.archiveId} is not in failed state`,
           );
-        const reasonKey = "recReason:" + input.archiveId;
-        const recReasons =
-          (await ctx.get<Record<string, string>>(reasonKey)) ?? undefined;
-        if (isNonRetryingTransformStatus(prev)) {
-          const prevReason = recReasons?.[input.transformId];
-          if (
-            input.status !== prev ||
-            (prev !== "completed" && input.reason !== prevReason)
-          ) {
-            const label = prev[0].toUpperCase() + prev.slice(1);
-            fail(
-              `${label} consumer ${transformConsumerId(meta.datasetId, input.transformId)} cannot transition to ${input.status}`,
-            );
-          }
-        }
         const updated = await ctx
           .objectClient(inputArchive, input.archiveId)
           .setConsumerStatus({
@@ -1399,13 +1365,20 @@ export const datasetTracker = r.object({
           ctx.set("recState:" + input.archiveId, recState);
           ctx.set("counts", counts);
         }
+        const reasonKey = "recReason:" + input.archiveId;
+        const recReasons =
+          (await ctx.get<Record<string, string>>(reasonKey)) ?? undefined;
         if (input.reason !== undefined) {
           const nextReasons = recReasons ? { ...recReasons } : {};
           if (nextReasons[input.transformId] !== input.reason) {
             nextReasons[input.transformId] = input.reason;
             ctx.set(reasonKey, nextReasons);
           }
-        } else if (recReasons && Object.hasOwn(recReasons, input.transformId)) {
+        } else if (
+          input.status !== "ready" &&
+          recReasons &&
+          Object.hasOwn(recReasons, input.transformId)
+        ) {
           const nextReasons = { ...recReasons };
           delete nextReasons[input.transformId];
           if (Object.keys(nextReasons).length > 0)

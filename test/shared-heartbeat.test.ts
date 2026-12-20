@@ -16,10 +16,11 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "../src/county-plan.ts";
-import type {
-  DatasetTrackerStatus,
-  InputArchiveStatus,
-  TransformWorkPage,
+import {
+  normalizeTransformCounts,
+  type DatasetTrackerStatus,
+  type InputArchiveStatus,
+  type TransformWorkPage,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
@@ -151,15 +152,7 @@ function trackerFor(
   const normalizedTransforms = Object.fromEntries(
     Object.entries(transforms).map(([id, tc]) => [
       id,
-      {
-        ready: tc.ready ?? 0,
-        running: tc.running ?? 0,
-        failed: tc.failed ?? 0,
-        completed: tc.completed ?? 0,
-        skipped: tc.skipped ?? 0,
-        rejected: tc.rejected ?? 0,
-        blocked: tc.blocked ?? 0,
-      },
+      normalizeTransformCounts(tc),
     ]),
   );
   return {
