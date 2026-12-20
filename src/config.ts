@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { updatesSchema } from "./updates.ts";
 import { validCron, weekdays } from "./publish-schedule.ts";
 import { isAbsolute, resolve } from "node:path";
@@ -398,6 +399,103 @@ export type ResolvedSourceConfig = SourceOverrideConfig &
     pacing: PacingPolicy;
   };
 
+export const VERIFICATION_IDS_PARAM = "verification_ids";
+const VERIFICATION_ID_RE = /^[A-Za-z0-9]{1,32}$/;
+const MAX_VERIFICATION_IDS = 25;
+
+export type VerificationSubset = {
+  digest: string;
+  assemblyDatasets: string[];
+  sources: string[];
+};
+
+function validateVerificationIds(label: string, value: unknown): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length < 1 ||
+    value.length > MAX_VERIFICATION_IDS
+  )
+    throw Error(
+      `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
+    );
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      !VERIFICATION_ID_RE.test(item) ||
+      seen.has(item)
+    )
+      throw Error(
+        `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
+      );
+    seen.add(item);
+  }
+  return [...seen].sort();
+}
+
+export function validateVerificationSubset(
+  name: string,
+  c: SharedInputCountyConfig,
+  rawPublish?: unknown,
+): VerificationSubset | undefined {
+  if (Object.hasOwn(c.params, VERIFICATION_IDS_PARAM))
+    throw Error(
+      `${name} cannot set ${VERIFICATION_IDS_PARAM} in county params; configure assembly.<dataset>.params and matching sources.<source>.params instead`,
+    );
+  let canonical: string[] | undefined;
+  let canonicalKey: string | undefined;
+  const check = (label: string, params?: Record<string, unknown>) => {
+    if (!params || !Object.hasOwn(params, VERIFICATION_IDS_PARAM)) return false;
+    const sorted = validateVerificationIds(
+      label,
+      params[VERIFICATION_IDS_PARAM],
+    );
+    const key = JSON.stringify(sorted);
+    if (canonicalKey !== undefined && canonicalKey !== key)
+      throw Error(
+        `${name} ${VERIFICATION_IDS_PARAM} sets must be identical across sources and assembly`,
+      );
+    canonical = sorted;
+    canonicalKey = key;
+    return true;
+  };
+  const assemblyDatasets: string[] = [];
+  for (const [datasetId, override] of Object.entries(c.assembly))
+    if (check(`${name}.assembly.${datasetId}`, override.params))
+      assemblyDatasets.push(datasetId);
+  const sources: string[] = [];
+  for (const [sourceId, override] of Object.entries(c.sources))
+    if (check(`${name}.${sourceId}`, override.params)) sources.push(sourceId);
+  if (sources.length > 0 && assemblyDatasets.length === 0)
+    throw Error(
+      `${name} source ${VERIFICATION_IDS_PARAM} requires matching assembly ${VERIFICATION_IDS_PARAM}`,
+    );
+  if (!canonical) return undefined;
+  const explicitDryRun =
+    rawPublish === undefined
+      ? c.publish?.dryRun === true
+      : typeof rawPublish === "object" &&
+        rawPublish !== null &&
+        (rawPublish as { dryRun?: unknown }).dryRun === true;
+  if (!explicitDryRun || c.publish?.dryRun !== true || c.publish.allowReplace)
+    throw Error(
+      `${name} ${VERIFICATION_IDS_PARAM} requires explicit publish.dryRun: true and forbids publish.allowReplace`,
+    );
+  const digest = createHash("sha256")
+    .update(JSON.stringify(["verification-subset-v1", canonical]))
+    .digest("hex");
+  return { digest, assemblyDatasets, sources };
+}
+
+export function verificationSubsetDigest(
+  c: CountyConfig,
+  name = "county",
+): string | undefined {
+  return isSharedInputCounty(c)
+    ? validateVerificationSubset(name, c)?.digest
+    : undefined;
+}
+
 export function isSharedInputCounty<T extends CountyConfig>(
   c: T,
 ): c is Extract<T, SharedInputCountyConfig> {
@@ -578,7 +676,11 @@ export function checkInteractiveIsolation(
 }
 
 export function readConfig(yaml: string): Config {
-  const parsed = schema.parse(parse(yaml, { maxAliasCount: 0 }));
+  const raw = parse(yaml, { maxAliasCount: 0 });
+  const parsed = schema.parse(raw);
+  const rawCounties =
+    (raw as { counties?: Record<string, { publish?: unknown }> } | null)
+      ?.counties ?? {};
   const counties: Record<string, CountyConfig> = {};
   for (const [name, c] of Object.entries(parsed.counties))
     counties[name] = "dataGroups" in c ? { ...c, site: c.site ?? name } : c;
@@ -594,6 +696,10 @@ export function readConfig(yaml: string): Config {
     )
       throw Error(name + " publish needs this node and a schedule or backfill");
     if (isSharedInputCounty(c)) {
+      const rawPublish = Object.hasOwn(rawCounties, name)
+        ? rawCounties[name]?.publish
+        : undefined;
+      validateVerificationSubset(name, c, rawPublish);
       if (c.enabled) {
         if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
         validateBackfill(name, name, c.backfill);

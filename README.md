@@ -480,6 +480,16 @@ counties:
 - **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
 - **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
 
+### Bounded verification subsets
+
+For bounded dry-run verification with the real unattended scheduler and operator configuration, shared-input mode guards the reserved `verification_ids` parameter:
+
+- **Selector contract:** Configure `verification_ids` on `assembly.<dataset>.params` (and optionally on matching `sources.<source>.params` for source handlers that filter upstream) as a non-empty array of `1..25` distinct ASCII alphanumeric strings (`1..32` characters, `/^[A-Za-z0-9]{1,32}$/`). All configured `verification_ids` arrays on a county must represent the identical set of IDs (array order may vary and is passed unchanged to handlers). Full bulk sources without `verification_ids` remain unfiltered and are narrowed during assembly.
+- **Rejected placements:** County-level `params.verification_ids` is rejected as ambiguous. Any `sources.<source>.params.verification_ids` without a matching planned assembled dataset (`assembly.<dataset>.params.verification_ids`), or `assembly.<dataset>.params.verification_ids` naming an unknown or non-assembled dataset, is rejected.
+- **Dry-run lock:** Any county with `verification_ids` requires explicit `publish.dryRun: true` and forbids `publish.allowReplace: true` and all live publication (no CAR/table uploads and no Atlas pull requests, including via manual `SharedPublisher/run`).
+- **Fail-closed scope isolation:** When `verification_ids` is present, the node binds an opaque SHA-256 digest of the canonical ID set (never raw selectors in markers or errors) to `progress/owners/<county>.json`, the pinned `HarvestFleet` plan fingerprint, and `data/publish-shared/<fips>/<groupKey>/verification-scope.json`. Normal county-wide runs keep existing markers and fingerprints unchanged. Removing `verification_ids`, changing selected IDs, or adding `verification_ids` to existing county-wide state fails closed across reloads, restarts, in-flight execution, and legacy adoption so sampled artifacts cannot be promoted to live publication and county-wide state cannot be reused with partial inputs.
+- **Dedicated runtime requirement:** Every distinct verification subset — and any separate full-county run — **must** use a fresh dedicated storage root/bucket, owner/state files, Restate instance, and local working directory (`data/`).
+
 ### Storage, S3 access, cleanup, and ownership transfer
 
 - **Durable artifact storage (`storage.provider`: `filesystem` or `s3`):**

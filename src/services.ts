@@ -7,12 +7,14 @@ import { createRunner } from "./runner.ts";
 import {
   isSharedInputCounty,
   resolveSourceConfig,
+  verificationSubsetDigest,
   type Config,
   type County,
   type PacingPolicy,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
+  fingerprintVerificationSubset,
   planCounty,
   planFingerprint,
   sourceWorkerKey,
@@ -21,6 +23,7 @@ import {
   type PinnedCountyPlan,
   type SourceAcquisitionSink,
 } from "./county-plan.ts";
+import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -499,6 +502,7 @@ export function services(
     countyName,
     owner: expectedOwner,
     generation,
+    verificationSubset,
   }: CleanupOwnerCheck) => {
     const cfg = await load();
     if (
@@ -515,8 +519,14 @@ export function services(
       current.generation !== generation
     )
       return false;
-    const marker = await archive.get(ownerKey(countyName));
-    return Boolean(marker?.equals(ownerMarker(current)));
+    try {
+      if (verificationSubsetDigest(current, countyName) !== verificationSubset)
+        return false;
+      const marker = await archive.get(ownerKey(countyName));
+      return Boolean(marker?.equals(ownerMarker(current)));
+    } catch {
+      return false;
+    }
   };
   const cleaner = inputCleanup({
     artifacts,
@@ -754,11 +764,34 @@ export function services(
           if (isSharedInputCounty(c)) {
             const now = await ctx.date.now();
             let fingerprint: string;
+            let canonical: ReturnType<typeof canonicalCounty>;
             try {
+              canonical = canonicalCounty(name, c);
               fingerprint = planFingerprint(name, c);
             } catch (e) {
               counties[name] =
                 "plan error: " + (e instanceof Error ? e.message : String(e));
+              continue;
+            }
+            const currentSubset = fingerprintVerificationSubset(fingerprint);
+
+            let scopeConflict = false;
+            for (const key of await ctx.stateKeys()) {
+              if (!key.startsWith("plan:")) continue;
+              const pinned = await ctx.get<PinnedCountyPlan>(key);
+              if (!pinned) continue;
+              if (key === "plan:" + name || pinned.plan.fips === canonical.fips)
+                if (
+                  fingerprintVerificationSubset(pinned.fingerprint) !==
+                  currentSubset
+                ) {
+                  scopeConflict = true;
+                  break;
+                }
+            }
+            if (scopeConflict) {
+              counties[name] =
+                "config error: verification subset scope changed; use dedicated storage, state, Restate instance, and working directory";
               continue;
             }
 

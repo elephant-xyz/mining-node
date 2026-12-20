@@ -8,7 +8,7 @@ import {
   inspectArtifactFile,
   type ArtifactStore,
 } from "./artifact-store.ts";
-import { resolveAssemblyConfig } from "./config.ts";
+import { resolveAssemblyConfig, verificationSubsetDigest } from "./config.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { resolveStateCounty } from "./fips.ts";
 import {
@@ -557,10 +557,12 @@ function cleanupRequest(
   archiveId: string,
   archive: StorageArchiveRef,
 ): InputCleanupRequest {
+  const verificationSubset = verificationSubsetDigest(c, c.county);
   return {
     countyName: c.county,
     owner: c.owner,
     generation: c.generation,
+    ...(verificationSubset ? { verificationSubset } : {}),
     configCommit,
     archiveId,
     expectedLocation: archive.location,
