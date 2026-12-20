@@ -34,26 +34,14 @@ The installer creates two per-user launch agents. They start after login and res
 
 To run a second node alongside an installed miner without touching installed LaunchAgents (`xyz.elephant.miner.*`), `~/.local/share/elephant-miner/`, or production ports (`15122`, `19070`, `18080`, `19080`), isolate every directory, identity, and port:
 
-- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or point `MINING_CONFIG` to it), its own local `data/` directory (created under that working directory), and a separate archive `storage.root` (or non-overlapping S3/county assignment). Set a unique `nodeId` (and matching `owner`, or `counties: {}` for an empty smoke run) so it never contends for county ownership with the installed node.
-- **Separate Restate server and four distinct loopback ports:** Copy `deploy/restate.toml` to the isolated working directory with a dedicated `base-dir`, keep `bind-ip = "127.0.0.1"`, and change all three Restate ports (`bind-port`, `[admin] bind-address`, `[ingress] bind-address`) plus a fourth distinct loopback port for the worker:
-
-```toml
-bind-ip = "127.0.0.1"
-bind-port = 25122
-base-dir = "/absolute/path/to/isolated-run/restate-data"
-default-num-partitions = 4
-disable-telemetry = true
-rocksdb-total-memory-size = "256 MiB"
-[admin]
-bind-address = "127.0.0.1:29070"
-[ingress]
-bind-address = "127.0.0.1:28080"
-```
-
-- **Runtime port overrides and normal start:** `src/app.ts` accepts optional `MINING_RESTATE_ADMIN_PORT`, `MINING_RESTATE_INGRESS_PORT`, and `MINING_WORKER_PORT` environment variables. When all three are unset, defaults remain `127.0.0.1:19070`, `127.0.0.1:18080`, and `127.0.0.1:19080`. To override, set all three together to distinct canonical decimal ports in `1..65535` matching the isolated Restate loopback addresses; partial, duplicate, non-canonical, or host-qualified values fail immediately before reading config or binding sockets, and non-loopback hosts are never accepted. Start the isolated Restate server and run `node /path/to/mining-node/src/app.ts` from the isolated working directory:
+- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or set `MINING_CONFIG`), its own local `data/` directory (created under that working directory), and a separate archive `storage.root` (or non-overlapping S3/county assignment). Set a unique `nodeId` (and matching `owner`, or `counties: {}` with `heartbeat`, `updates`, and `platform` omitted for a local smoke check) so it never contends for county ownership with the installed node.
+- **Separate Restate server and four distinct loopback ports:** Copy `deploy/restate.toml` into the isolated working directory so its relative `base-dir` (`restate-data`) lives inside that directory (or set an explicit isolated `base-dir`), keep `bind-ip = "127.0.0.1"`, and change all three Restate ports (`bind-port`, `[admin] bind-address`, `[ingress] bind-address`) plus a fourth distinct loopback port for the worker.
+- **Runtime port overrides and normal start:** `src/app.ts` accepts optional `MINING_RESTATE_ADMIN_PORT`, `MINING_RESTATE_INGRESS_PORT`, and `MINING_WORKER_PORT` environment variables. When all three are unset, defaults remain `127.0.0.1:19070`, `127.0.0.1:18080`, and `127.0.0.1:19080`. To override, set all three together to distinct canonical decimal ports in `1..65535` matching the isolated Restate loopback addresses; partial, duplicate, non-canonical, or host-qualified values fail before reading config or binding sockets, and non-loopback hosts are never accepted. Start the isolated Restate server and run `node /path/to/mining-node/src/app.ts` from the isolated working directory:
 
 ```sh
 cd /absolute/path/to/isolated-run
+sed -e 's/15122/25122/' -e 's/18080/28080/' -e 's/19070/29070/' \
+  /path/to/mining-node/deploy/restate.toml > server.toml
 /path/to/restate-server -c server.toml --no-logo --log-filter warn &
 curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:29070/health >/dev/null
 MINING_RESTATE_ADMIN_PORT=29070 \
