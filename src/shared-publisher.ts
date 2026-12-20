@@ -348,23 +348,18 @@ export type LiveConfigDeps = {
 
 export type LiveCountyMatch = Omit<FencedAssignment, "plan" | "publish">;
 
+const inactive = (reason: string) =>
+  ({ ok: false, kind: "inactive", reason }) as const;
+
 export async function resolveLiveConfig(
   deps: LiveConfigDeps,
   fips: string,
   gKey: string,
-  requirePublish = true,
 ): Promise<
   | { ok: true; match: LiveCountyMatch }
   | { ok: false; kind: "inactive" | "blocked"; reason: string }
 > {
-  const inactive = (reason: string) =>
-    ({ ok: false, kind: "inactive", reason }) as const;
-  let cfg: Config;
-  try {
-    cfg = await deps.load();
-  } catch {
-    return inactive("Invalid node configuration");
-  }
+  const cfg = await deps.load();
   if (
     cfg.nodeId !== deps.nodeId ||
     JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
@@ -380,7 +375,7 @@ export async function resolveLiveConfig(
   const legacyConflicts: string[] = [];
 
   for (const [entryName, c] of Object.entries(cfg.counties)) {
-    if (!c.enabled && (!requirePublish || !c.publish?.enabled)) continue;
+    if (!c.enabled && !c.publish?.enabled) continue;
     if (isSharedInputCounty(c)) {
       let canonical;
       try {
@@ -453,8 +448,6 @@ export function sharedPublisher(deps: {
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
   const getAtlas = (dryRun: boolean) => deps.atlas ?? atlasClient(dryRun);
-  const inactive = (reason: string) =>
-    ({ ok: false, kind: "inactive", reason }) as const;
 
   async function resolvePublisherConfig(
     fips: string,
@@ -463,7 +456,7 @@ export function sharedPublisher(deps: {
     | { ok: true; match: Omit<FencedAssignment, "plan"> }
     | { ok: false; kind: "inactive" | "blocked"; reason: string }
   > {
-    const resolved = await resolveLiveConfig(deps, fips, gKey, true);
+    const resolved = await resolveLiveConfig(deps, fips, gKey);
     if (!resolved.ok) return resolved;
     if (!resolved.match.config.publish?.enabled)
       return inactive("Publishing is not enabled");

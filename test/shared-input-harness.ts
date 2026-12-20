@@ -193,6 +193,35 @@ export function pinalConfig(list: string, batchSize?: number) {
   };
 }
 
+export function hillsboroughConfig(
+  assessorList: string,
+  permitsList: string,
+  batchSize?: number,
+) {
+  return {
+    state: "FL",
+    hosts: [
+      "assessor.hillsborough.example.org",
+      "permits.hillsborough.example.org",
+    ],
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: {
+        hosts: ["assessor.hillsborough.example.org"],
+        list: assessorList,
+        batchSize,
+        pacing,
+      },
+      permits: {
+        hosts: ["permits.hillsborough.example.org"],
+        list: permitsList,
+        batchSize,
+        pacing,
+      },
+    },
+  };
+}
+
 export function pinalPlan(configCommit = COMMIT_A): CountyPlan {
   return {
     version: 1,

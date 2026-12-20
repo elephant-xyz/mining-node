@@ -221,11 +221,6 @@ export type ReprocessTransformInput = {
   expectedReason?: string;
 };
 
-export type ReprocessTransformResult = {
-  recordIndex?: number;
-  remainingBlocked: number;
-};
-
 export type PlannedTransformTarget = {
   transformId: string;
   publicationGroup: string;
@@ -339,10 +334,7 @@ function normalizeDatasetCounts(raw: DatasetCounts): DatasetCounts {
 }
 
 export function fail(message: string, errorCode?: number): never {
-  throw new r.TerminalError(
-    message,
-    errorCode !== undefined ? { errorCode } : undefined,
-  );
+  throw new r.TerminalError(message, { errorCode });
 }
 
 export function assertFullCommit(commit: string) {
@@ -864,23 +856,6 @@ export const inputArchive = r.object({
         ctx: r.ObjectContext,
         input: ReprocessConsumerInput,
       ): Promise<void> => {
-        if (
-          !input ||
-          typeof input.requestId !== "string" ||
-          !REPROCESS_REQUEST_ID_RE.test(input.requestId)
-        )
-          fail("Invalid reprocess requestId", 400);
-        if (
-          input.expectedStatus !== "rejected" &&
-          input.expectedStatus !== "blocked"
-        )
-          fail(
-            `Reprocess requires expectedStatus rejected or blocked, got ${String(input.expectedStatus)}`,
-            400,
-          );
-        if (input.expectedReason !== undefined)
-          assertTransformReason(input.expectedReason);
-
         const record = await ctx.get<InputArchiveRecord>("record");
         if (!record) fail("Unknown InputArchive: " + ctx.key, 404);
         if (record.cleanup)
@@ -895,11 +870,6 @@ export const inputArchive = r.object({
           fail(
             `Unknown transform consumer ${input.consumerId} on archive ${ctx.key}`,
             404,
-          );
-        if (consumer.lastReprocessId === input.requestId)
-          fail(
-            `Duplicate reprocess request ${input.requestId} on archive ${ctx.key}`,
-            409,
           );
         if (consumer.status !== input.expectedStatus)
           fail(
@@ -1149,7 +1119,6 @@ function indexReadyRecord(
   let changed = !prior;
   if (!prior) {
     ctx.set("rec:" + counts.readyRecords, archiveId);
-    ctx.set("recIdx:" + archiveId, counts.readyRecords);
     counts.readyRecords++;
   }
   for (const t of transforms) {
@@ -1448,7 +1417,7 @@ export const datasetTracker = r.object({
       async (
         ctx: r.ObjectContext,
         input: ReprocessTransformInput,
-      ): Promise<ReprocessTransformResult> => {
+      ): Promise<number> => {
         const meta = await ctx.get<DatasetMeta>("meta");
         const rawCounts = await ctx.get<DatasetCounts>("counts");
         if (!meta || !rawCounts)
@@ -1486,11 +1455,7 @@ export const datasetTracker = r.object({
         recState[input.transformId] = "ready";
         ctx.set("recState:" + input.archiveId, recState);
         ctx.set("counts", counts);
-        const recordIndex = await ctx.get<number>("recIdx:" + input.archiveId);
-        return {
-          ...(recordIndex !== null ? { recordIndex } : {}),
-          remainingBlocked: counts.transforms[input.transformId].blocked,
-        };
+        return counts.transforms[input.transformId].blocked;
       },
     ),
     status: r.handlers.object.shared(

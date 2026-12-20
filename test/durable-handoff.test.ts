@@ -42,6 +42,7 @@ import {
   COMMIT_B,
   COMMIT_C,
   createRuntimeHarness,
+  hillsboroughConfig,
   hillsboroughPlan,
   openGate,
   pacing,
@@ -99,35 +100,6 @@ function sacramentoPlan(configCommit = COMMIT_A): CountyPlan {
       permits_s5: { dataset: "permits_s5" },
     },
     publications: { "Property Improvement": ["permits_s1", "permits_s5"] },
-  };
-}
-
-function hillsboroughConfig(
-  assessorList: string,
-  permitsList: string,
-  batchSize?: number,
-) {
-  return {
-    state: "FL",
-    hosts: [
-      "assessor.hillsborough.example.org",
-      "permits.hillsborough.example.org",
-    ],
-    dataGroups: ["County", "Tax", "Sales History"],
-    sources: {
-      assessor: {
-        hosts: ["assessor.hillsborough.example.org"],
-        list: assessorList,
-        batchSize,
-        pacing,
-      },
-      permits: {
-        hosts: ["permits.hillsborough.example.org"],
-        list: permitsList,
-        batchSize,
-        pacing,
-      },
-    },
   };
 }
 

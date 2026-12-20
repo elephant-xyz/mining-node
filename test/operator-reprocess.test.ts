@@ -34,11 +34,13 @@ import {
   cliFlag,
   drainAll,
   drainSent,
+  fakeAssembleReport,
   fakeAtlas,
   fakePublishCli,
   fakeTransformOutcomeReport as outcomeReport,
   fakeTransformReport,
   handleFakeFetch,
+  hillsboroughConfig,
   hillsboroughPlan,
   listWork,
   outputsCount,
@@ -159,6 +161,11 @@ const reprocessReq = (
   ...overrides,
 });
 
+const rejectsWith = (code: number, re?: RegExp) => (err: unknown) => {
+  const e = err as { code?: number; message?: string };
+  return e.code === code && (!re || re.test(e.message ?? ""));
+};
+
 const reprocess = (
   h: RuntimeHarness,
   key: string,
@@ -238,12 +245,6 @@ test("operator reprocess recovers retained rejected record on same pin without r
   assert.equal(taxConsumer.attempts, 2);
   assert.equal(taxConsumer.reprocessCount, 1);
   assert.equal(taxConsumer.lastReprocessId, "op-tax-1");
-
-  const tw = await workerStatus(h, "04021", "parcel_detail", "tax");
-  assert.equal(tw?.lastReprocess?.requestId, "op-tax-1");
-  assert.equal(tw?.lastReprocess?.archiveId, archiveId);
-  assert.equal(tw?.lastReprocess?.fromStatus, "rejected");
-  assert.equal(tw?.lastReprocess?.fromReason, "NO_HOUSE_NUMBER");
 });
 
 test("reprocessing a RETRY_EXHAUSTED quarantined record grants a fresh 3-attempt unknown-error budget", async (t) => {
@@ -433,8 +434,7 @@ test("reprocess is idempotent for delayed duplicates including repeat rejection 
     reprocess(h, PINAL_TAX, archiveId, "op-dup-different", {
       expectedReason: "NO_HOUSE_NUMBER",
     }),
-    (err: { code?: number; message?: string }) =>
-      err.code === 412 && /is ready, expected rejected/.test(err.message ?? ""),
+    rejectsWith(412, /is ready, expected rejected/),
   );
 
   // Wake runs and repeats rejection; delayed duplicate of op-dup-1 MUST NOT re-run.
@@ -453,8 +453,7 @@ test("reprocess is idempotent for delayed duplicates including repeat rejection 
     reprocess(h, PINAL_TAX, archiveId, "op-dup-1", {
       expectedReason: "VALIDATION_FAILED",
     }),
-    (err: { code?: number; message?: string }) =>
-      err.code === 409 && /Conflicting reuse/.test(err.message ?? ""),
+    rejectsWith(409, /Conflicting reuse/),
   );
 
   // New requestId transitions to blocked; very late duplicate of op-dup-1 still does nothing.
@@ -631,7 +630,7 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
   // Ready -> 412.
   await assert.rejects(
     reprocess(h, PINAL_SALES, okId, "r-ready"),
-    (err: { code?: number }) => err.code === 412,
+    rejectsWith(412),
   );
 
   // Run only sales_history so P-SKIP is skipped while retained by siblings -> 412 / 400.
@@ -642,40 +641,34 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
   assert.equal((await archiveStatus(h, skipId)).cleanup.phase, "retained");
   await assert.rejects(
     reprocess(h, PINAL_SALES, skipId, "r-skip-retained"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 412 &&
-      /is skipped, expected rejected/.test(err.message ?? ""),
+    rejectsWith(412, /is skipped, expected rejected/),
   );
   await assert.rejects(
     reprocess(h, PINAL_SALES, skipId, "r-skip-status", {
       expectedStatus: "skipped",
     }),
-    (err: { code?: number }) => err.code === 400,
+    rejectsWith(400),
   );
 
   // Drain siblings + cleanup -> P-SKIP and P-OK deleted (409); P-FAIL retrying (412); reason mismatch (412).
   await drainAll(h);
   await assert.rejects(
     reprocess(h, PINAL_SALES, skipId, "r-skip-del"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 409 && /cleanup is deleted/.test(err.message ?? ""),
+    rejectsWith(409, /cleanup is deleted/),
   );
   await assert.rejects(
     reprocess(h, PINAL_SALES, okId, "r-ok-del"),
-    (err: { code?: number }) => err.code === 409,
+    rejectsWith(409),
   );
   await assert.rejects(
     reprocess(h, PINAL_SALES, failId, "r-fail"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 412 &&
-      /is failed, expected rejected/.test(err.message ?? ""),
+    rejectsWith(412, /is failed, expected rejected/),
   );
   await assert.rejects(
     reprocess(h, PINAL_SALES, rejId, "r-reason", {
       expectedReason: "VALIDATION_FAILED",
     }),
-    (err: { code?: number; message?: string }) =>
-      err.code === 412 && /NO_HOUSE_NUMBER/.test(err.message ?? ""),
+    rejectsWith(412, /NO_HOUSE_NUMBER/),
   );
 
   // Claimed for deletion (cleanup.phase === "deleting") -> 409.
@@ -728,8 +721,7 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
   });
   await assert.rejects(
     reprocess(h, PINAL_SALES, deletingId, "r-deleting"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 409 && /cleanup is deleting/.test(err.message ?? ""),
+    rejectsWith(409, /cleanup is deleting/),
   );
 
   // Validated output already present for the same slot on the same pin -> 409.
@@ -749,9 +741,7 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
   });
   await assert.rejects(
     reprocess(h, PINAL_SALES, rejId, "r-slot-exists"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 409 &&
-      /Validated output already exists/.test(err.message ?? ""),
+    rejectsWith(409, /Validated output already exists/),
   );
 
   // Malformed payloads/keys (400) and unknown archive (404).
@@ -762,16 +752,16 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
   ]) {
     await assert.rejects(
       h.invoke("TransformWorker", PINAL_SALES, "reprocess", bad),
-      (err: { code?: number }) => err.code === 400,
+      rejectsWith(400),
     );
   }
   await assert.rejects(
     reprocess(h, "bad-key", rejId, "r-bad-key"),
-    (err: { code?: number }) => err.code === 400,
+    rejectsWith(400),
   );
   await assert.rejects(
     reprocess(h, PINAL_SALES, "s-" + "0".repeat(64), "r-missing"),
-    (err: { code?: number }) => err.code === 404,
+    rejectsWith(404),
   );
 });
 
@@ -831,8 +821,7 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
   // Missing pinned plan -> 409.
   await assert.rejects(
     reprocess(h, PINAL_TAX, "s-" + "1".repeat(64), "g-no-plan"),
-    (err: { code?: number; message?: string }) =>
-      err.code === 409 && /pinned plan missing/.test(err.message ?? ""),
+    rejectsWith(409, /pinned plan missing/),
   );
 
   await pinAndAdvance(h, c);
@@ -843,17 +832,11 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
   const call = (overrides?: Record<string, unknown>) =>
     reprocess(h, PINAL_TAX, archiveId, "g-" + ++seq, overrides);
 
-  await assert.rejects(
-    call({ owner: "other" }),
-    (e: { code?: number }) => e.code === 403,
-  );
-  await assert.rejects(
-    call({ generation: 2 }),
-    (e: { code?: number }) => e.code === 403,
-  );
+  await assert.rejects(call({ owner: "other" }), rejectsWith(403));
+  await assert.rejects(call({ generation: 2 }), rejectsWith(403));
 
   mutConfig = { ...mutConfig, enabled: false };
-  await assert.rejects(call(), (e: { code?: number }) => e.code === 403);
+  await assert.rejects(call(), rejectsWith(403));
   mutConfig = { ...mutConfig, enabled: true };
 
   extraCounties = {
@@ -869,26 +852,18 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
       prepare: { source: "legacy.example.org", list: listPath },
     },
   };
-  await assert.rejects(
-    call(),
-    (e: { code?: number; message?: string }) =>
-      e.code === 403 && /Ambiguous/.test(e.message ?? ""),
-  );
+  await assert.rejects(call(), rejectsWith(403, /Ambiguous/));
   extraCounties = {};
 
   await writeOwner(ownerFile, "other-node", 2);
-  await assert.rejects(
-    call(),
-    (e: { code?: number; message?: string }) =>
-      e.code === 403 && /ownership marker/.test(e.message ?? ""),
-  );
+  await assert.rejects(call(), rejectsWith(403, /ownership marker/));
   await rm(join(root, ownerKey("pinal")));
-  await assert.rejects(call(), (e: { code?: number }) => e.code === 403);
+  await assert.rejects(call(), rejectsWith(403));
   await writeOwner(ownerFile, "studio", 1);
 
   // Mid-flight owner flip right before DatasetTracker mutation -> 403, zero mutation.
   flipOwnerBeforeMutation = true;
-  await assert.rejects(call(), (e: { code?: number }) => e.code === 403);
+  await assert.rejects(call(), rejectsWith(403));
   assert.equal(
     (await trackerStatus(h, PINAL_DS)).counts.transforms.tax.rejected,
     1,
@@ -897,11 +872,7 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
 
   // Stale pinned plan (dataGroups changed before reconcile) -> 409.
   mutConfig = { ...mutConfig, dataGroups: ["County", "Tax"] };
-  await assert.rejects(
-    call(),
-    (e: { code?: number; message?: string }) =>
-      e.code === 409 && /stale/.test(e.message ?? ""),
-  );
+  await assert.rejects(call(), rejectsWith(409, /stale/));
 
   // Plan re-pinned to COMMIT_B -> old COMMIT_A worker fails closed (409).
   activePlan = {
@@ -921,8 +892,7 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await assert.rejects(
     call(),
-    (e: { code?: number; message?: string }) =>
-      e.code === 409 && /does not match requested pin/.test(e.message ?? ""),
+    rejectsWith(409, /does not match requested pin/),
   );
 });
 
@@ -947,9 +917,9 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
     }
     if (args[0] === "prepare" && args[1] === "assemble") {
       assemblies++;
-      const manifest = JSON.parse(
-        await readFile(cliFlag(args, "--inputs"), "utf8"),
-      ) as {
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
         inputs: {
           source_id: string;
           key: string;
@@ -957,7 +927,6 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
           sha256: string;
         }[];
       };
-      const outDir = cliFlag(args, "--output");
       const digest = sha256("H-1");
       const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
       await mkdir(join(outDir, "records", digest.slice(0, 2)), {
@@ -980,28 +949,17 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
           })),
         }) + "\n",
       );
-      return {
-        ok: true as const,
-        report: {
-          command: "prepare",
-          operation: "assemble",
-          config_commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-          input: {
-            state: "FL",
-            county: "Hillsborough",
-            dataset: "parcel_enriched",
-          },
-          script: {
-            assembler: "by_parcel",
-            step: "assemble",
-            state: "FL",
-            county: "Hillsborough",
-            commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-          },
-          count: 1,
-          sources: { assessor: 1, permits: 1 },
-        },
-      };
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Hillsborough",
+        dataset: "parcel_enriched",
+        assembler: "by_parcel",
+        inputsPath,
+        outDir,
+        commit: env!.ELEPHANT_CLI_CONFIGURATIONS_REF!,
+        count: 1,
+        sources: { assessor: 1, permits: 1 },
+      });
     }
     if (args[0] === "transform") {
       const tid = cliFlag(args, "--transform");
@@ -1038,26 +996,7 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
   const { c, h } = await setupSharedNode(
     root,
     "hillsborough",
-    {
-      state: "FL",
-      hosts: [
-        "assessor.hillsborough.example.org",
-        "permits.hillsborough.example.org",
-      ],
-      dataGroups: ["County", "Tax", "Sales History"],
-      sources: {
-        assessor: {
-          list: listA,
-          batchSize: 10,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-        permits: {
-          list: listP,
-          batchSize: 10,
-          pacing: { minGapMs: 100, concurrency: 1 },
-        },
-      },
-    },
+    hillsboroughConfig(listA, listP, 10),
     cli,
   );
   await pinAndAdvance(h, c, ["assessor", "permits"]);
@@ -1086,7 +1025,7 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
     reprocess(h, enrichedTaxKey, srcList.archiveIds[0], "op-wrong-src", {
       county: "hillsborough",
     }),
-    (err: { code?: number }) => err.code === 409 || err.code === 404,
+    rejectsWith(409),
   );
 
   rejectEnrichedTax = false;

@@ -137,22 +137,10 @@ export type TransformBranchBlock = {
   blockedAt: number;
 };
 
-export type TransformLastReprocess = {
-  requestId: string;
-  archiveId: string;
-  fromStatus: ReprocessableTransformStatus;
-  fromReason?: string;
-  at: number;
-};
-
-const trimmedNonEmpty = z
-  .string()
-  .refine((s) => s.length > 0 && s === s.trim(), "expected non-empty string");
-
 const reprocessRequestSchema = z.strictObject({
   requestId: z.string().regex(REPROCESS_REQUEST_ID_RE),
-  county: trimmedNonEmpty,
-  owner: trimmedNonEmpty,
+  county: z.string().min(1),
+  owner: z.string().min(1),
   generation: z.int().min(1),
   configCommit: z.string().regex(FULL_COMMIT_SHA),
   archiveId: z.string().regex(INPUT_ARCHIVE_ID_RE),
@@ -192,14 +180,12 @@ type TransformWorkerState = {
   overflowSawFailure?: boolean;
   scheduledWakeAt?: number;
   blocked?: TransformBranchBlock;
-  lastReprocess?: TransformLastReprocess;
   lastError?: string;
   updatedAt?: number;
 };
 
 export type TransformWorkerStatus = {
   blocked?: TransformBranchBlock;
-  lastReprocess?: TransformLastReprocess;
   pendingRetries: number;
   nextRetryAt?: number;
   lastError?: string;
@@ -1456,9 +1442,6 @@ export function transformWorker(
         if (!state) return null;
         return {
           ...(state.blocked ? { blocked: state.blocked } : {}),
-          ...(state.lastReprocess
-            ? { lastReprocess: state.lastReprocess }
-            : {}),
           pendingRetries: state.retries.length,
           nextRetryAt: state.blocked ? undefined : nextWorkerRetryAt(state),
           lastError: state.lastError,
@@ -2022,9 +2005,21 @@ export function transformWorker(
               409,
             );
 
-          const live = await ctx.run("fence-reprocess-config", () =>
-            resolveLiveConfig(deps, fips, groupKey(publicationGroup), false),
-          );
+          const live = await ctx.run("fence-reprocess-config", async () => {
+            try {
+              return await resolveLiveConfig(
+                deps,
+                fips,
+                groupKey(publicationGroup),
+              );
+            } catch {
+              return {
+                ok: false as const,
+                kind: "inactive" as const,
+                reason: "Invalid node configuration",
+              };
+            }
+          });
           if (!live.ok) fail(live.reason, 403);
           const { match } = live;
           if (match.entryName !== request.county)
@@ -2101,19 +2096,6 @@ export function transformWorker(
               `InputArchive ${request.archiveId} missing transform consumer ${consumerId} (${publicationGroup})`,
               404,
             );
-          if (consumer.status !== request.expectedStatus)
-            fail(
-              `Transform ${transformId} on ${request.archiveId} is ${consumer.status}, expected ${request.expectedStatus}`,
-              412,
-            );
-          if (
-            request.expectedReason !== undefined &&
-            consumer.reason !== request.expectedReason
-          )
-            fail(
-              `Transform ${transformId} on ${request.archiveId} has reason ${consumer.reason ?? "none"}, expected ${request.expectedReason}`,
-              412,
-            );
 
           const workId = transformOutputKey({
             fips,
@@ -2149,7 +2131,7 @@ export function transformWorker(
             fail("Assignment changed", 403);
 
           const trackerKey = datasetTrackerKey(fips, datasetId, configCommit);
-          const reprocessed = await ctx
+          const remainingBlocked = await ctx
             .objectClient(datasetTracker, trackerKey)
             .reprocessTransform({
               archiveId: request.archiveId,
@@ -2167,14 +2149,12 @@ export function transformWorker(
           state.retries = state.retries.filter(
             (x) => x.archiveId !== request.archiveId,
           );
-          state.scanOffset = Math.min(
-            state.scanOffset,
-            reprocessed.recordIndex ?? 0,
-          );
+          // ponytail: rewinds scanOffset to 0 so rare operator recoveries find any
+          // record at <= 100 items/wake without storing a per-record reverse index.
+          state.scanOffset = 0;
 
           const branchResumed =
-            request.expectedStatus === "blocked" &&
-            reprocessed.remainingBlocked === 0;
+            request.expectedStatus === "blocked" && remainingBlocked === 0;
           if (branchResumed) {
             delete state.blocked;
             if (state.lastError?.startsWith("blocked: "))
@@ -2182,7 +2162,7 @@ export function transformWorker(
           }
 
           const now = await ctx.date.now();
-          const woken = !state.blocked && reprocessed.remainingBlocked === 0;
+          const woken = !state.blocked && remainingBlocked === 0;
           const result: TransformReprocessResult = {
             duplicate: false,
             requestId: request.requestId,
@@ -2198,15 +2178,6 @@ export function transformWorker(
             branchResumed,
             woken,
             reprocessedAt: now,
-          };
-          state.lastReprocess = {
-            requestId: request.requestId,
-            archiveId: request.archiveId,
-            fromStatus: request.expectedStatus,
-            ...(consumer.reason !== undefined
-              ? { fromReason: consumer.reason }
-              : {}),
-            at: now,
           };
           state.updatedAt = now;
           if (woken) delete state.scheduledWakeAt;
