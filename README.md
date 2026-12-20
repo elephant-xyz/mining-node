@@ -511,19 +511,19 @@ counties:
 
 All shared-mode state is inspectable read-only over loopback Restate ingress (`http://127.0.0.1:18080`) using the exact Restate object keys (`groupKey` lowercases spaces to `_`, e.g. `sales_history`, `property_improvement`):
 
-| Path                                                                      | Body        | Information                                                                                                                                                                                        |
-| ------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                                             |
-| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                           |
-| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                                                          |
-| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                 |
-| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                  |
-| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed, skipped, rejected, blocked }` counts          |
-| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                                                             |
-| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Branch pause state (`blocked: { reason, archiveId, blockedAt }`), retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                                     |
-| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                                                                   |
-| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `errorPin`, `fenceBlocked`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption` |
-| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status/`reason`/`unknownAttempts`/`lastError`, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`)                                            |
+| Path                                                                      | Body        | Information                                                                                                                                                                                                |
+| ------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                                                     |
+| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                                   |
+| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                                                                  |
+| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                         |
+| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                          |
+| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed, skipped, rejected, blocked }` counts                  |
+| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                                                                     |
+| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Branch pause state (`blocked: { reason, archiveId, blockedAt }`), `lastReprocess`, retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                            |
+| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                                                                           |
+| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `errorPin`, `fenceBlocked`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption`         |
+| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status/`reason`/`unknownAttempts`/`lastError`/`reprocessCount`/`lastReprocessId`/`reprocessedAt`, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`) |
 
 Example inspection flow (discover `configCommit` and IDs from `pinnedPlan`, then inspect workers, open vs merged PRs, and archive cleanup):
 
@@ -549,9 +549,9 @@ curl -sS -X POST "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/st
 curl -sS -X POST "$INGRESS/SharedPublisher/04021~county/status"
 curl -sS -X POST "$INGRESS/PublicationHandoff/04021~county/status"
 
-# 5. Discover archiveIds (failed transforms, source inputs, or handoff outputs) and inspect cleanup
+# 5. Discover archiveIds (failed/rejected/blocked transforms, source inputs, or handoff outputs) and inspect cleanup
 curl -sS -X POST -H 'content-type: application/json' \
-  -d '{"transformId":"taxes","statuses":["failed"],"offset":0,"limit":25}' \
+  -d '{"transformId":"taxes","statuses":["failed","rejected","blocked"],"offset":0,"limit":25}' \
   "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/listTransformWork"
 curl -sS -X POST -H 'content-type: application/json' \
   -d '{"sourceId":"hcpa_parcels","offset":0,"limit":25}' \
@@ -568,3 +568,23 @@ To trigger a publisher pass manually (note: mutates publisher state, and `{"dryR
 curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
   "$INGRESS/SharedPublisher/04021~county/run"
 ```
+
+To explicitly reprocess one retained `rejected` (including `RETRY_EXHAUSTED` / `VALIDATION_FAILED`) record or resume a `blocked` transform branch on the **same pinned `configCommit`** (only after fixing the underlying issue; never refetches sources, re-assembles datasets, repeats sibling transforms, resurrects skipped/claimed/deleted inputs, or replaces validated outputs):
+
+```bash
+curl -fsS -X POST -H 'content-type: application/json' \
+  -d '{
+    "requestId": "op-20261220-001",
+    "county": "pinal",
+    "owner": "studio",
+    "generation": 1,
+    "configCommit": "<40-hex-configCommit>",
+    "archiveId": "<s-... or a-...>",
+    "expectedStatus": "blocked",
+    "expectedReason": "INCOMPATIBLE_HANDLER"
+  }' \
+  "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/reprocess"
+```
+
+- **Exact fields:** `requestId` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, unique per distinct operator recovery attempt; replaying the exact same `requestId` and payload is durably idempotent and returns `"duplicate": true` even after a repeat rejection/block, while reusing a `requestId` with different fields fails with HTTP `409`), `county`, `owner`, `generation`, `configCommit`, `archiveId`, `expectedStatus` (`"rejected"` or `"blocked"`), and optional `expectedReason`.
+- **Guards and behavior:** Fails closed with HTTP `400` (malformed input/key), `403` (disabled county, owner/generation/storage marker mismatch, or conflicting county ownership), `404` (unknown archive/consumer), `409` (stale/missing/mismatched pinned plan, `requestId` conflict, cleanup already claimed/deleted, or validated output already present on this pin), or `412` (status/reason precondition mismatch). On success, resets the unknown-error attempt budget to a fresh 3 attempts, rewinds the branch scan cursor, clears the branch pause **only** when `expectedStatus` is `"blocked"` and no other blocked records remain on that branch (`branchResumed: true`), and immediately wakes `TransformWorker` (`woken: true`) when unpaused.

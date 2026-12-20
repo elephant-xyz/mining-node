@@ -258,6 +258,28 @@ export const publicationHandoff = r.object({
         );
       },
     ),
+    lookupOutput: r.handlers.object.shared(
+      async (
+        ctx: r.ObjectSharedContext,
+        input: { workId: string; slotId: string },
+      ): Promise<{
+        work: ValidatedOutputRecord | null;
+        slot: ValidatedOutputRecord | null;
+      }> => {
+        assertNonEmptyString(input?.workId, "workId");
+        assertNonEmptyString(input?.slotId, "slotId");
+        const work = await ctx.get<ValidatedOutputRecord>(
+          "work:" + input.workId,
+        );
+        const slotWorkId = await ctx.get<string>("slot:" + input.slotId);
+        const slot = slotWorkId
+          ? slotWorkId === input.workId
+            ? work
+            : await ctx.get<ValidatedOutputRecord>("work:" + slotWorkId)
+          : null;
+        return { work, slot };
+      },
+    ),
     status: r.handlers.object.shared(
       async (
         ctx: r.ObjectSharedContext,

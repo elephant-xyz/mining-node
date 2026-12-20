@@ -6,7 +6,8 @@ import { FULL_COMMIT_SHA, type CountyPlan } from "./county-plan.ts";
 const FIPS_RE = /^\d{5}$/;
 const STATE_RE = /^[A-Z]{2}$/;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const INPUT_ARCHIVE_ID_RE = /^[sa]-[0-9a-f]{64}$/;
+export const INPUT_ARCHIVE_ID_RE = /^[sa]-[0-9a-f]{64}$/;
+export const REPROCESS_REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ARTIFACT_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const MAX_PAGE_LIMIT = 100;
 const DEFAULT_PAGE_LIMIT = 50;
@@ -82,6 +83,7 @@ export type TransformStatus =
   | "skipped"
   | "rejected"
   | "blocked";
+export type ReprocessableTransformStatus = "rejected" | "blocked";
 export type ConsumerStatus = "pending" | TransformStatus;
 
 export type ArchiveConsumerSpec =
@@ -104,6 +106,9 @@ export type ArchiveConsumer = ArchiveConsumerSpec & {
   unknownAttempts?: number;
   reason?: string;
   lastError?: string;
+  reprocessCount?: number;
+  lastReprocessId?: string;
+  reprocessedAt?: number;
   updatedAt: number;
   completedAt?: number;
 };
@@ -199,6 +204,35 @@ export type SetConsumerStatusInput = {
   reason?: string;
   error?: string;
   unknownAttempts?: number;
+};
+
+export type ReprocessConsumerInput = {
+  consumerId: string;
+  requestId: string;
+  expectedStatus: ReprocessableTransformStatus;
+  expectedReason?: string;
+};
+
+export type ReprocessConsumerResult = {
+  status: InputArchiveStatus;
+  previousStatus: ReprocessableTransformStatus;
+  previousReason?: string;
+};
+
+export type ReprocessTransformInput = {
+  archiveId: string;
+  transformId: string;
+  requestId: string;
+  expectedStatus: ReprocessableTransformStatus;
+  expectedReason?: string;
+};
+
+export type ReprocessTransformResult = {
+  archive: InputArchiveStatus;
+  previousStatus: ReprocessableTransformStatus;
+  previousReason?: string;
+  recordIndex?: number;
+  remainingBlocked: number;
 };
 
 export type PlannedTransformTarget = {
@@ -313,8 +347,11 @@ function normalizeDatasetCounts(raw: DatasetCounts): DatasetCounts {
   };
 }
 
-function fail(message: string): never {
-  throw new r.TerminalError(message);
+function fail(message: string, errorCode?: number): never {
+  throw new r.TerminalError(
+    message,
+    errorCode !== undefined ? { errorCode } : undefined,
+  );
 }
 
 export function assertFullCommit(commit: string) {
@@ -830,6 +867,87 @@ export const inputArchive = r.object({
         return withCleanup(record);
       },
     ),
+    reprocessConsumer: r.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (
+        ctx: r.ObjectContext,
+        input: ReprocessConsumerInput,
+      ): Promise<ReprocessConsumerResult> => {
+        if (
+          !input ||
+          typeof input.requestId !== "string" ||
+          !REPROCESS_REQUEST_ID_RE.test(input.requestId)
+        )
+          fail("Invalid reprocess requestId", 400);
+        if (
+          input.expectedStatus !== "rejected" &&
+          input.expectedStatus !== "blocked"
+        )
+          fail(
+            `Reprocess requires expectedStatus rejected or blocked, got ${String(input.expectedStatus)}`,
+            400,
+          );
+        if (input.expectedReason !== undefined)
+          assertTransformReason(input.expectedReason);
+
+        const record = await ctx.get<InputArchiveRecord>("record");
+        if (!record) fail("Unknown InputArchive: " + ctx.key, 404);
+        if (record.cleanup)
+          fail(
+            `Cannot reprocess archive ${ctx.key}: input archive cleanup is ${record.cleanup.phase}`,
+            409,
+          );
+        if (withCleanup(record).cleanupEligible)
+          fail(
+            `Cannot reprocess archive ${ctx.key}: input archive is eligible for cleanup`,
+            409,
+          );
+        const consumer = Object.hasOwn(record.consumers, input.consumerId)
+          ? record.consumers[input.consumerId]
+          : undefined;
+        if (!consumer || consumer.kind !== "transform")
+          fail(
+            `Unknown transform consumer ${input.consumerId} on archive ${ctx.key}`,
+            404,
+          );
+        if (consumer.lastReprocessId === input.requestId)
+          fail(
+            `Duplicate reprocess request ${input.requestId} on archive ${ctx.key}`,
+            409,
+          );
+        if (consumer.status !== input.expectedStatus)
+          fail(
+            `Consumer ${input.consumerId} on ${ctx.key} is ${consumer.status}, expected ${input.expectedStatus}`,
+            412,
+          );
+        if (
+          input.expectedReason !== undefined &&
+          consumer.reason !== input.expectedReason
+        )
+          fail(
+            `Consumer ${input.consumerId} on ${ctx.key} has reason ${consumer.reason ?? "none"}, expected ${input.expectedReason}`,
+            412,
+          );
+
+        const now = await ctx.date.now();
+        const previousReason = consumer.reason;
+        consumer.status = "ready";
+        delete consumer.unknownAttempts;
+        delete consumer.reason;
+        delete consumer.lastError;
+        delete consumer.completedAt;
+        consumer.reprocessCount = (consumer.reprocessCount ?? 0) + 1;
+        consumer.lastReprocessId = input.requestId;
+        consumer.reprocessedAt = now;
+        consumer.updatedAt = now;
+        ctx.set("record", record);
+        return {
+          status: withCleanup(record),
+          previousStatus: input.expectedStatus,
+          ...(previousReason !== undefined ? { previousReason } : {}),
+        };
+      },
+    ),
     claimCleanup: r.handlers.object.exclusive(
       { ingressPrivate: true },
       async (
@@ -1051,6 +1169,7 @@ function indexReadyRecord(
   let changed = !prior;
   if (!prior) {
     ctx.set("rec:" + counts.readyRecords, archiveId);
+    ctx.set("recIdx:" + archiveId, counts.readyRecords);
     counts.readyRecords++;
   }
   for (const t of transforms) {
@@ -1342,6 +1461,69 @@ export const datasetTracker = r.object({
           ctx.set("counts", counts);
         }
         return updated;
+      },
+    ),
+    reprocessTransform: r.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (
+        ctx: r.ObjectContext,
+        input: ReprocessTransformInput,
+      ): Promise<ReprocessTransformResult> => {
+        if (
+          input.expectedStatus !== "rejected" &&
+          input.expectedStatus !== "blocked"
+        )
+          fail(
+            `Reprocess requires expectedStatus rejected or blocked, got ${String(input.expectedStatus)}`,
+            400,
+          );
+        const meta = await ctx.get<DatasetMeta>("meta");
+        const rawCounts = await ctx.get<DatasetCounts>("counts");
+        if (!meta || !rawCounts)
+          fail("Unknown DatasetTracker: " + ctx.key, 404);
+        const counts = normalizeDatasetCounts(rawCounts);
+        if (!Object.hasOwn(counts.transforms, input.transformId))
+          fail(
+            `Unknown transform ${input.transformId} on dataset ${meta.datasetId}`,
+            404,
+          );
+        const recState = await ctx.get<Record<string, TransformStatus>>(
+          "recState:" + input.archiveId,
+        );
+        if (!recState || !Object.hasOwn(recState, input.transformId))
+          fail(
+            `Record ${input.archiveId} is not tracked for transform ${input.transformId}`,
+            404,
+          );
+        const prev = recState[input.transformId];
+        if (prev !== input.expectedStatus)
+          fail(
+            `Transform ${input.transformId} on ${input.archiveId} is ${prev}, expected ${input.expectedStatus}`,
+            412,
+          );
+        const updated = await ctx
+          .objectClient(inputArchive, input.archiveId)
+          .reprocessConsumer({
+            consumerId: transformConsumerId(meta.datasetId, input.transformId),
+            requestId: input.requestId,
+            expectedStatus: input.expectedStatus,
+            expectedReason: input.expectedReason,
+          });
+        counts.transforms[input.transformId][prev]--;
+        counts.transforms[input.transformId].ready++;
+        recState[input.transformId] = "ready";
+        ctx.set("recState:" + input.archiveId, recState);
+        ctx.set("counts", counts);
+        const recordIndex = await ctx.get<number>("recIdx:" + input.archiveId);
+        return {
+          archive: updated.status,
+          previousStatus: updated.previousStatus,
+          ...(updated.previousReason !== undefined
+            ? { previousReason: updated.previousReason }
+            : {}),
+          ...(recordIndex !== null ? { recordIndex } : {}),
+          remainingBlocked: counts.transforms[input.transformId].blocked,
+        };
       },
     ),
     status: r.handlers.object.shared(
