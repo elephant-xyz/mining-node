@@ -271,9 +271,9 @@ export const publicationHandoff = r.object({
         const { configCommit, slotId } = input;
         if (await ctx.get<string>(`pinSlot:${configCommit}:${slotId}`))
           return "present";
-        if (((await ctx.get<number>("pinCount:" + configCommit)) ?? 0) <= 0)
+        if (!(await ctx.get<number>("pinCount:" + configCommit)))
           return "absent";
-        if ((await ctx.get<boolean>("pinSlotIndexed:" + configCommit)) === true)
+        if (await ctx.get<boolean>("pinSlotIndexed:" + configCommit))
           return "absent";
         // ponytail: pre-index persisted pins lack pinSlot:* history; fail closed
         // as "unknown" when another pin holds the slot instead of scanning pinWork:*.
