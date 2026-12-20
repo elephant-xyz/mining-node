@@ -139,6 +139,7 @@ export async function publicPage(
 export function githubAtlas(
   token: string,
   send: typeof fetch = fetch,
+  verificationId?: string,
 ): AtlasClient {
   async function api(path: string, init: RequestInit = {}) {
     const res = await send("https://api.github.com" + path, {
@@ -151,7 +152,7 @@ export function githubAtlas(
       },
       signal: AbortSignal.timeout(30000),
     });
-    if (res.status === 404) return null;
+    if (res.status === 404 && !init.method) return null;
     if (!res.ok)
       throw Error(`GitHub ${init.method ?? "GET"} ${path}: HTTP ${res.status}`);
     return res.status === 204 ? {} : await res.json();
@@ -168,6 +169,12 @@ export function githubAtlas(
       return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
     },
     async propose({ repo, branch, path, content, title, body }) {
+      const draft = verificationId !== undefined;
+      if (draft) {
+        branch = `mining-node-e2e/${verificationId}/${branch}`;
+        title = "[E2E · DO NOT MERGE] " + title;
+        body = "Verification only. Leave this draft unmerged.\n\n" + body;
+      }
       const meta = await api(`/repos/${repo}`);
       if (!meta) throw Error("Atlas repository not found: " + repo);
       const base: string = meta.default_branch;
@@ -178,6 +185,10 @@ export function githubAtlas(
           `/repos/${repo}/pulls?state=open&head=${owner}:${encodeURIComponent(branch)}`,
         )) ?? [];
       const ref = await api(`/repos/${repo}/git/ref/heads/${branch}`);
+      if (draft && (ref || open))
+        throw new Blocked(
+          "Atlas verification branch already exists. Use a fresh verification ID.",
+        );
       if (!ref)
         await api(`/repos/${repo}/git/refs`, {
           method: "POST",
@@ -213,8 +224,10 @@ export function githubAtlas(
       }
       const pr = await api(`/repos/${repo}/pulls`, {
         method: "POST",
-        body: JSON.stringify({ title, body, head: branch, base, draft: false }),
+        body: JSON.stringify({ title, body, head: branch, base, draft }),
       });
+      if (draft && pr.draft !== true)
+        throw new Blocked("Atlas did not confirm a draft PR");
       return pr.html_url as string;
     },
   };

@@ -154,6 +154,15 @@ function validatePlannedVerificationSubset(
         `${name}.assembly.${datasetId} ${VERIFICATION_IDS_PARAM} requires a planned assembled dataset`,
       );
   }
+  if (
+    c.publish?.verificationId &&
+    Object.values(plan.transforms).some(
+      (t) => !subset.assemblyDatasets.includes(t.dataset),
+    )
+  )
+    throw Error(
+      name + " cannot publish a verification draft with an unscoped dataset",
+    );
   for (const sourceId of subset.sources) {
     const consumers = Object.entries(plan.datasets).filter(([, ds]) =>
       ds.sources.includes(sourceId),

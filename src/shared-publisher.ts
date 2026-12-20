@@ -19,6 +19,7 @@ import {
 } from "./cli-publish.ts";
 import {
   isSharedInputCounty,
+  validateVerificationSubset,
   verificationSubsetDigest,
   type Config,
   type CountyConfig,
@@ -166,6 +167,7 @@ type FencedAssignment = {
   publish: NonNullable<SharedInputCountyConfig["publish"]>;
   fingerprint: string;
   verificationSubset?: string;
+  subsetSize?: number;
   plan: CountyPlan;
 };
 
@@ -394,7 +396,6 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
-  const getAtlas = (dryRun: boolean) => deps.atlas ?? atlasClient(dryRun);
   const inactive = (reason: string) =>
     ({ ok: false, kind: "inactive", reason }) as const;
 
@@ -463,7 +464,7 @@ export function sharedPublisher(deps: {
     if (!c.enabled || !c.publish?.enabled)
       return inactive("Publishing is not enabled");
     if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
-    const verificationSubset = verificationSubsetDigest(c, entryName);
+    const subset = validateVerificationSubset(entryName, c);
     const storedOwner = await deps.archive.get(ownerKey(entryName));
     if (!storedOwner?.equals(ownerMarker(c)))
       return inactive("Storage ownership marker mismatch");
@@ -477,7 +478,9 @@ export function sharedPublisher(deps: {
         config: c,
         publish: c.publish,
         fingerprint: planFingerprint(entryName, c),
-        ...(verificationSubset ? { verificationSubset } : {}),
+        ...(subset
+          ? { verificationSubset: subset.digest, subsetSize: subset.size }
+          : {}),
       },
     };
   }
@@ -527,6 +530,15 @@ export function sharedPublisher(deps: {
     return { ok: true, assignment: { ...match, plan } };
   }
 
+  // A verification draft writes a fresh branch, leaving the existing group
+  // and any production proposal untouched.
+  function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
+    return (
+      live.publish.allowReplace ||
+      (live.verificationSubset && live.publish.verificationId)
+    );
+  }
+
   function foreignCidBlocked(
     county: CanonicalCounty,
     gKey: string,
@@ -555,10 +567,11 @@ export function sharedPublisher(deps: {
       live.config.generation !== assignment.config.generation ||
       live.fingerprint !== assignment.fingerprint ||
       live.publish.atlasRepo !== assignment.publish.atlasRepo ||
+      live.publish.verificationId !== assignment.publish.verificationId ||
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
-    if (requireLive && foreignCid && !live.publish.allowReplace)
+    if (requireLive && foreignCid && !canStageOverExistingGroup(live))
       throw new Blocked(
         foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
       );
@@ -657,6 +670,8 @@ export function sharedPublisher(deps: {
     const assignment = fenced.assignment;
     const { plan, county, publicationGroup, publish, verificationSubset } =
       assignment;
+    const getAtlas = (dryRun: boolean) =>
+      deps.atlas ?? atlasClient({ ...publish, dryRun });
     const work = workDirFor(deps.root, fips, gKey);
     const openCatalog = <T>(
       expected: ExpectedCatalogProgress | undefined,
@@ -1119,6 +1134,12 @@ export function sharedPublisher(deps: {
       return openCatalog(expectedProgress(s), async (catalog) => {
         let meta = catalog.readMeta();
         let summary = await catalog.computeSnapshotSummary();
+        if (
+          !effectiveDryRun &&
+          live.subsetSize !== undefined &&
+          summary.totalRecords > live.subsetSize
+        )
+          throw new Blocked("Snapshot exceeds verification subset size");
         if (!summary.totalRecords)
           return { ok: true as const, action: "empty" as const, records: 0 };
 
@@ -1183,7 +1204,7 @@ export function sharedPublisher(deps: {
 
         const foreign =
           publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-        if (foreign && !live.publish.allowReplace && !effectiveDryRun)
+        if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
           throw new Blocked(foreignCidBlocked(county, gKey, foreign));
 
         const out = join(work, "out");
@@ -1232,7 +1253,9 @@ export function sharedPublisher(deps: {
           fips: county.fips,
           dataGroup: publicationGroup,
           groupKey: gKey,
-          sourceLabel: "shared-input outputs",
+          sourceLabel: verificationSubset
+            ? "verification subset (partial county coverage)"
+            : "shared-input outputs",
           entry,
           totalRecords: summary.totalRecords,
           deltaNote: `${summary.changedCount} added or updated`,
@@ -1370,7 +1393,11 @@ export function sharedPublisher(deps: {
         expectedGeneration: assignment.config.generation,
         expectedConfigCommit: plan.configCommit,
       });
-      if (!check.ok || check.assignment.publish.dryRun) {
+      if (
+        !check.ok ||
+        check.assignment.publish.dryRun ||
+        check.assignment.publish.verificationId !== publish.verificationId
+      ) {
         const failure: StepFailure =
           !check.ok && check.kind === "blocked"
             ? { ok: false, kind: "blocked", error: check.reason }

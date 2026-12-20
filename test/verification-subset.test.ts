@@ -147,7 +147,7 @@ const fleetCounties = async (h: ReturnType<typeof createRuntimeHarness>) =>
     )
   ).counties;
 
-test("validates bounded verification_ids centrally, requires explicit dry-run, preserves selectors, and never leaks raw IDs in errors", () => {
+test("validates bounded verification_ids centrally, requires explicit dry-run or draft, preserves selectors, and never leaks raw IDs in errors", () => {
   // 1. Assembly-only subset (full ZIP inputs filtered in assembly) with explicit publish.dryRun: true.
   const duvalIds = ["000001", "A1B2c3", "9".repeat(32)];
   const assemblyOnlyCfg = makeConfig({
@@ -303,13 +303,34 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
     );
   }
 
-  // 8. Require explicit publish.dryRun: true and forbid publish.allowReplace: true.
+  // Only an explicit verification draft can upload a subset.
+  const scoped = (verificationId?: string) =>
+    makeConfig({
+      duval: sharedCounty({
+        ...subsetOverrides(duvalIds),
+        publish: { enabled: true, dryRun: !verificationId, verificationId },
+      }),
+    });
+  const draft = fp(scoped("first"), "duval");
+  assert.notEqual(draft, fp(scoped(), "duval"));
+  assert.notEqual(draft, fp(scoped("second"), "duval"));
+  assert.doesNotMatch(draft, /first|A1B2c3/);
   for (const extra of [
     {},
     { publish: { enabled: true } },
     { publish: { enabled: false } },
     { publish: { enabled: true, dryRun: false } },
     { publish: { enabled: false, dryRun: false } },
+    { publish: { enabled: true, verificationId: "verify" } },
+    { publish: { enabled: true, dryRun: true, verificationId: "verify" } },
+    {
+      publish: {
+        enabled: true,
+        dryRun: false,
+        verificationId: "verify",
+        allowReplace: true,
+      },
+    },
     { publish: { enabled: true, dryRun: true, allowReplace: true } },
     { publish: { enabled: false, dryRun: true, allowReplace: true } },
   ]) {
@@ -426,6 +447,16 @@ test("binds verification subset digest into planFingerprint without raw selector
       tax: { dataset: "parcels" },
     },
   };
+  const liveSubset = makeConfig({
+    hillsborough: sharedCounty({
+      ...subsetOverrides(["VERIF100"]),
+      publish: { enabled: true, dryRun: false, verificationId: "sample" },
+    }),
+  });
+  await assert.rejects(
+    () => validate(liveSubset, "hillsborough", mixedPlan),
+    /unscoped dataset/i,
+  );
   await assert.rejects(
     () => validate(hillsCfg, "hillsborough", mixedPlan),
     /planned assembly/i,
@@ -680,7 +711,7 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   await assert.rejects(replayCleanup);
 });
 
-test("SharedPublisher locks verification subsets to dry-run, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
+test("SharedPublisher isolates verification drafts, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-pub-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const storageA = join(tmp, "storage-a");
@@ -828,35 +859,141 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy/i);
 
+  const draftConfig = (root: string, verificationId: string) =>
+    duvalCfg(root, {
+      ...subsetOverrides(rawIds),
+      publish: { enabled: true, dryRun: false, verificationId },
+    });
+
+  // Exercise the real Atlas client with an existing county entry. Only a new
+  // verification branch may receive either the page or the draft.
+  const storage = join(tmp, "draft-storage");
+  const draftPub = fakePublishCli(planReport);
+  const hd = boot({
+    initial: draftConfig(storage, "check-51"),
+    root: join(tmp, "draft-work"),
+    cli: draftPub.cli,
+  });
+  const branch = "mining-node-e2e/check-51/mining-node/county-fl-duval";
+  const writes: string[] = [];
+  const previous = process.env.ATLAS_GITHUB_TOKEN;
+  process.env.ATLAS_GITHUB_TOKEN = "test";
+  t.after(() => {
+    if (previous === undefined) delete process.env.ATLAS_GITHUB_TOKEN;
+    else process.env.ATLAS_GITHUB_TOKEN = previous;
+  });
+  const send = t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init: RequestInit = {}) => {
+      const { hostname, pathname } = new URL(url);
+      if (hostname === "raw.githubusercontent.com")
+        return Response.json({
+          county: "duval",
+          state: "FL",
+          fips: "12031",
+          groups: {
+            county: { cid: "foreign", schema: "schema", tables: "tables" },
+            tax: { cid: "keep" },
+          },
+        });
+      const path = pathname.slice("/repos/elephant-xyz/atlas".length);
+      if (!init.method) {
+        if (!path) return Response.json({ default_branch: "main" });
+        if (path === "/git/ref/heads/main")
+          return Response.json({ object: { sha: "main" } });
+        if (path === "/pulls") return Response.json([]);
+        if (path.startsWith("/contents/"))
+          return Response.json({ sha: "prior" });
+        assert.equal(path, "/git/ref/heads/" + branch);
+        return new Response(null, { status: 404 });
+      }
+      const payload = JSON.parse(String(init.body));
+      writes.push(init.method + " " + path);
+      if (path === "/git/refs")
+        assert.equal(payload.ref, "refs/heads/" + branch);
+      else if (path.startsWith("/contents/")) {
+        assert.equal(payload.branch, branch);
+        const page = JSON.parse(
+          Buffer.from(payload.content, "base64").toString(),
+        );
+        assert.equal(page.groups.tax.cid, "keep");
+        assert.notEqual(page.groups.county.cid, "foreign");
+      } else {
+        assert.equal(payload.draft, true);
+        assert.equal(payload.head, branch);
+        assert.match(payload.body, /verification subset/i);
+        return Response.json({
+          draft: true,
+          html_url: "https://github.com/elephant-xyz/atlas/pull/1",
+        });
+      }
+      return Response.json({});
+    },
+  );
+  await hd.invoke("HarvestFleet", "studio", "reconcile");
+  await seed(storage, hd, "parcel-VERIF100", "first");
+  await seed(storage, hd, "parcel-VERIF200", "second");
+  const draft = await runPub(hd);
+  send.mock.restore();
+  assert.equal(
+    draft.pending?.pr,
+    "https://github.com/elephant-xyz/atlas/pull/1",
+    draft.error,
+  );
+  assert.equal(draftPub.uploads.length, 2);
+  assert.deepEqual(writes, [
+    "POST /git/refs",
+    "PUT /contents/counties/FL/duval.json",
+    "POST /pulls",
+  ]);
+
+  const overflowStore = join(tmp, "excess-storage");
+  const excess = await bootPub(
+    draftConfig(overflowStore, "excess"),
+    join(tmp, "excess-work"),
+  );
+  for (const id of ["VERIF100", "VERIF200", "EXTRA"])
+    await seed(overflowStore, excess.h, "parcel-" + id, id);
+  const refused = await runPub(excess.h);
+  assert.match(refused.error ?? "", /exceeds verification subset/i);
+  assert.equal(excess.pub.uploads.length, 0);
+  assert.equal(excess.atlas.proposals.length, 0);
+
   // 6 & 7. Side-effect guards across mid-run flip before upload and before Atlas PR proposal.
-  for (const stepName of ["upload-artifacts", "propose-pr"] as const) {
-    const stepWork = join(tmp, `flip-${stepName}-work`);
-    const stepStorage = join(tmp, `flip-${stepName}-storage`);
-    let flipCfg = duvalCfg(stepStorage, {
-      publish: { enabled: true, dryRun: false },
-    });
-    const pubCliFlip = fakePublishCli(planReport);
-    const atlasFlip = fakeAtlas();
-    const hFlip = boot({
-      initial: flipCfg,
-      load: async () => flipCfg,
-      root: stepWork,
-      cli: pubCliFlip.cli,
-      atlas: atlasFlip.atlas,
-      hooks: {
-        beforeRun: (_svc, _key, name) => {
-          if (name === stepName) {
-            flipCfg = duvalCfg(stepStorage, subsetOverrides(rawIds));
-          }
+  for (const changeId of [true, false])
+    for (const stepName of ["upload-artifacts", "propose-pr"] as const) {
+      const stepWork = join(tmp, `flip-${changeId}-${stepName}-work`);
+      const stepStorage = join(tmp, `flip-${changeId}-${stepName}-storage`);
+      let flipCfg = changeId
+        ? draftConfig(stepStorage, "original")
+        : duvalCfg(stepStorage, {
+            publish: { enabled: true, dryRun: false },
+          });
+      const pubCliFlip = fakePublishCli(planReport);
+      const atlasFlip = fakeAtlas();
+      const hFlip = boot({
+        initial: flipCfg,
+        load: async () => flipCfg,
+        root: stepWork,
+        cli: pubCliFlip.cli,
+        atlas: atlasFlip.atlas,
+        hooks: {
+          beforeRun: (_svc, _key, name) => {
+            if (name === stepName) {
+              flipCfg = changeId
+                ? draftConfig(stepStorage, "different")
+                : duvalCfg(stepStorage, subsetOverrides(rawIds));
+            }
+          },
         },
-      },
-    });
-    await hFlip.invoke("HarvestFleet", "studio", "reconcile");
-    await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
-    const flipStatus = await runPub(hFlip);
-    assert.equal(flipStatus.stage, "idle");
-    if (stepName === "upload-artifacts")
-      assert.equal(pubCliFlip.uploads.length, 0);
-    assert.equal(atlasFlip.proposals.length, 0);
-  }
+      });
+      await hFlip.invoke("HarvestFleet", "studio", "reconcile");
+      await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
+      const flipStatus = await runPub(hFlip);
+      assert.equal(flipStatus.stage, "idle");
+      if (stepName === "upload-artifacts")
+        assert.equal(pubCliFlip.uploads.length, 0);
+      assert.equal(atlasFlip.proposals.length, 0);
+    }
 });

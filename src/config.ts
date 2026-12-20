@@ -78,6 +78,7 @@ const publish = z.strictObject({
     .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/)
     .default("elephant-xyz/atlas"),
   dryRun: z.boolean().default(true),
+  verificationId: slug.optional(),
   // Loans transformed at once; each runs OCR in elephant-cli.
   concurrency: z.int().min(1).max(4).default(1),
   // Accept legacy configs. Publishers always use the managed release.
@@ -408,6 +409,7 @@ const verificationIdsSchema = z
   .refine((ids) => new Set(ids).size === ids.length);
 
 export type VerificationSubset = {
+  size: number;
   digest: string;
   assemblyDatasets: string[];
   sources: string[];
@@ -422,6 +424,7 @@ export function validateVerificationSubset(
     throw Error(
       `${name} cannot set ${VERIFICATION_IDS_PARAM} in county params; configure assembly.<dataset>.params and matching sources.<source>.params instead`,
     );
+  let size = 0;
   let canonical: string | undefined;
   const check = (label: string, params?: Record<string, unknown>) => {
     if (!params || !Object.hasOwn(params, VERIFICATION_IDS_PARAM)) return false;
@@ -438,6 +441,7 @@ export function validateVerificationSubset(
         `${name} ${VERIFICATION_IDS_PARAM} sets must be identical across sources and assembly`,
       );
     canonical = key;
+    size = parsed.data.length;
     return true;
   };
   const assemblyDatasets: string[] = [];
@@ -452,14 +456,26 @@ export function validateVerificationSubset(
       `${name} source ${VERIFICATION_IDS_PARAM} requires matching assembly ${VERIFICATION_IDS_PARAM}`,
     );
   if (!canonical) return undefined;
-  if (!explicitDryRun || c.publish?.dryRun !== true || c.publish.allowReplace)
+  const pub = c.publish;
+  if (
+    !explicitDryRun ||
+    !pub ||
+    pub.allowReplace ||
+    (pub.dryRun
+      ? pub.verificationId !== undefined
+      : !slug.safeParse(pub.verificationId).success)
+  )
     throw Error(
-      `${name} ${VERIFICATION_IDS_PARAM} requires explicit publish.dryRun: true and forbids publish.allowReplace`,
+      `${name} ${VERIFICATION_IDS_PARAM} requires explicit publish.dryRun, a verificationId for uploads and no allowReplace`,
     );
   const digest = createHash("sha256")
-    .update("verification-subset-v1:" + canonical)
+    .update(
+      pub.verificationId
+        ? "verification-subset-draft-v1:" + pub.verificationId + ":" + canonical
+        : "verification-subset-v1:" + canonical,
+    )
     .digest("hex");
-  return { digest, assemblyDatasets, sources };
+  return { digest, size, assemblyDatasets, sources };
 }
 
 export function verificationSubsetDigest(
@@ -660,6 +676,13 @@ export function readConfig(yaml: string): Config {
   const { recordGroup, recordSite } = policyTracker();
   const enabledEndpoints: InteractiveEndpoint[] = [];
   for (const [name, c] of Object.entries(cfg.counties)) {
+    if (
+      c.publish?.verificationId &&
+      (c.publish.dryRun || c.publish.allowReplace)
+    )
+      throw Error(
+        name + " verification needs dryRun false and allowReplace false",
+      );
     validateAccess(name, c, c.enabled);
     if (
       c.publish?.enabled &&
@@ -671,7 +694,7 @@ export function readConfig(yaml: string): Config {
       validateVerificationSubset(
         name,
         c,
-        raw.counties[name]?.publish?.dryRun === true,
+        typeof raw.counties[name]?.publish?.dryRun === "boolean",
       );
       if (c.enabled) {
         if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
