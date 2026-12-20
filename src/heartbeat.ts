@@ -807,13 +807,12 @@ export function heartbeats(
             transformSkippedCount -
             transformRejectedCount
           : 0;
-        const baseExpected = transformDoneCount + remainingUpstream;
         const unIngested = pubMatchesPin
           ? Math.max(0, transformDoneCount - pub.pinCursor)
           : 0;
         const publishExpected = pubMatchesPin
           ? pub.counts.activeSlots + unIngested + remainingUpstream
-          : baseExpected;
+          : transformDoneCount + remainingUpstream;
 
         if (c.publish.dryRun) {
           stages.upload = countStage(publishExpected, 0, "STOPPED");

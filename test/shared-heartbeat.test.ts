@@ -22,6 +22,7 @@ import {
   transformConsumerId,
   type DatasetTrackerStatus,
   type InputArchiveStatus,
+  type TransformCounts,
   type TransformWorkPage,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
@@ -1675,9 +1676,7 @@ async function setupRealPublisherHeartbeat(
 
   const pubKey = sharedPublisherKey("04021", "County");
   let expectedRecords = 1;
-  let extraOutcomes: Partial<
-    DatasetTrackerStatus["counts"]["transforms"][string]
-  > = {};
+  let extraOutcomes: Partial<TransformCounts> = {};
   const completedByCommit = new Map<string, number>();
 
   async function seedOutput(opts: {
@@ -1801,9 +1800,7 @@ async function setupRealPublisherHeartbeat(
     setExpectedRecords(n: number) {
       expectedRecords = n;
     },
-    setExtraOutcomes(
-      v: Partial<DatasetTrackerStatus["counts"]["transforms"][string]>,
-    ) {
+    setExtraOutcomes(v: Partial<TransformCounts>) {
       extraOutcomes = v;
     },
     setExtraCounties(extra: Record<string, unknown>) {
@@ -2173,7 +2170,6 @@ test("shared-mode heartbeat reports separate outcome counters, settles mixed and
   // 3. All-skipped on new pin when 4 prior published slots remain unchanged -> COMPLETED (4/4).
   salesPub = pubStatus("Sales History", "sales_history", 4, {
     stage: "unchanged",
-    activePin: COMMIT_A,
     pinCursor: 0,
     pending: undefined,
     last: {
@@ -2183,14 +2179,6 @@ test("shared-mode heartbeat reports separate outcome counters, settles mixed and
       configCommit: COMMIT_B,
       slotCount: 4,
       publishedAt: Date.now(),
-    },
-    lastBuild: {
-      snapshotHash: "hash-sales_history",
-      cid: "bafy-sales_history",
-      slots: 4,
-      at: Date.now(),
-      configCommit: COMMIT_A,
-      pinCursor: 0,
     },
   });
   const preservedPrior = await runOnce();
@@ -2304,18 +2292,12 @@ test("rejections, exhausted quarantines, explicit blocks, retries, multi-produce
     publications: { County: ["county"] },
   };
 
-  let pinalCountyCounts: Partial<
-    DatasetTrackerStatus["counts"]["transforms"][string]
-  > = { completed: 6, skipped: 2, rejected: 2 };
-  let pinalCountyPub: SharedPublisherStatus = pubStatus("County", "county", 6);
-  let sacS5Counts: Partial<
-    DatasetTrackerStatus["counts"]["transforms"][string]
-  > = { completed: 2, skipped: 1, rejected: 2 };
+  let pinalCountyCounts = { completed: 6, skipped: 2, rejected: 2 };
+  let pinalCountyPub = pubStatus("County", "county", 6);
+  let sacS5Counts = { completed: 2, skipped: 1, rejected: 2 };
   let sacS5Tw: TransformWorkerStatus = { pendingRetries: 0 };
-  let hillCounts: Partial<
-    DatasetTrackerStatus["counts"]["transforms"][string]
-  > = { completed: 70, skipped: 20, rejected: 10 };
-  let hillPub: SharedPublisherStatus = pubStatus("County", "county", 70);
+  let hillCounts = { completed: 70, skipped: 20, rejected: 10 };
+  let hillPub = pubStatus("County", "county", 70);
 
   const runOnce = async () => {
     const ingress = fakeIngress((path, init) => {
@@ -2516,7 +2498,7 @@ test("rejections, exhausted quarantines, explicit blocks, retries, multi-produce
     pending: undefined,
     lastBuild: undefined,
   });
-  sacS5Counts = { completed: 2, skipped: 3 };
+  sacS5Counts = { completed: 2, skipped: 3, rejected: 0 };
   sacS5Tw = { pendingRetries: 0, retryOverflow: true };
   hillCounts = { completed: 80, skipped: 20, rejected: 0 };
   hillPub = pubStatus("County", "county", 80);

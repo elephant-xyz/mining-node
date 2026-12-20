@@ -1427,7 +1427,7 @@ export const datasetTracker = r.object({
         }
         if (input.reason !== undefined)
           ctx.set(reasonKey(input.transformId, input.archiveId), input.reason);
-        else if (prev === "failed" && input.status !== "ready")
+        else if (prev === "failed")
           ctx.clear(reasonKey(input.transformId, input.archiveId));
         return updated;
       },

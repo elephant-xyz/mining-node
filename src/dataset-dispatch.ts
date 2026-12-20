@@ -1528,14 +1528,13 @@ export function transformWorker(
           for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
             const page = await tracker.listTransformWork({
               transformId,
+              statuses: ["ready", "running"],
               offset: state.scanOffset,
               limit: PAGE_SIZE,
             });
             if ((page.blocked ?? 0) > 0) return;
             const actionable = page.items.filter(
-              (item) =>
-                (item.status === "ready" || item.status === "running") &&
-                !trackedRetryIds.has(item.archiveId),
+              (item) => !trackedRetryIds.has(item.archiveId),
             );
             const pageEnd = page.nextOffset ?? page.total;
             if (actionable.length > 0) {
@@ -1601,11 +1600,7 @@ export function transformWorker(
             if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
             if (advanceSweepTo !== undefined)
               state.retrySweepOffset = advanceSweepTo;
-            if (
-              !state.blocked &&
-              state.retries.length === 0 &&
-              !state.retryOverflow
-            )
+            if (state.retries.length === 0 && !state.retryOverflow)
               delete state.lastError;
             state.updatedAt = at;
             const nextDue = nextWorkerRetryAt(state);
