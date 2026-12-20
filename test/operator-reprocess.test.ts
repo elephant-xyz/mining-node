@@ -60,6 +60,7 @@ import {
   validateOk,
   workerStatus,
   writeOwner,
+  type HarnessHooks,
   type RuntimeHarness,
 } from "./shared-input-harness.ts";
 
@@ -1014,34 +1015,15 @@ test("assembled dataset reprocess recovers rejected assembled archive without re
   assert.equal(await outputsCount(h, "12057", "Tax", COMMIT_A), 1);
 });
 
-const seedTaxOutput = (
-  h: RuntimeHarness,
-  root: string,
-  county: InputArchiveStatus["county"],
-  configCommit: string,
-  runId: string,
-  recordKey: string,
-  payload: string,
-) =>
-  seedValidatedOutput({
-    h,
-    root,
-    county,
-    publicationGroup: "Tax",
-    configCommit,
-    datasetId: "parcel_detail",
-    transformId: "tax",
-    sourceId: "assessor",
-    runId,
-    recordKey,
-    payload,
-  });
-
-test("reprocess refuses existing validated pin-A slot output even after pin B becomes latest writer or across A->B->A writes, without wake or mutation", async (t) => {
-  const root = await tmpRoot(t, "reprocess-cross-pin-");
+async function setupRejectedTax(
+  t: test.TestContext,
+  prefix: string,
+  parcels: string[],
+  hooks?: HarnessHooks,
+) {
+  const root = await tmpRoot(t, prefix);
   const listPath = join(root, "pinal.csv");
-  await writeFile(listPath, "parcel_id\nP-1\n");
-
+  await writeFile(listPath, ["parcel_id", ...parcels].join("\n") + "\n");
   const plan = pinalPlan(COMMIT_A);
   let rejectTax = true;
   const mock = makePinalCli(
@@ -1054,35 +1036,64 @@ test("reprocess refuses existing validated pin-A slot output even after pin B be
   const { c, h } = await setupSharedNode(
     root,
     "pinal",
-    { ...pinalConfig(listPath, 1), publish: HOURLY_LIVE },
+    { ...pinalConfig(listPath, parcels.length), publish: HOURLY_LIVE },
     mock.cli,
-    undefined,
+    hooks,
     fakeAtlas().atlas,
   );
-
   await pinAndAdvance(h, c);
   await drainAll(h);
-  const archiveId = (await listWork(h, PINAL_DS, "tax", ["rejected"])).items[0]
-    .archiveId;
-  const rec = await archiveStatus(h, archiveId);
+  const ids = (await listWork(h, PINAL_DS, "tax", ["rejected"])).items.map(
+    (x) => x.archiveId,
+  );
+  const recs = await Promise.all(ids.map((id) => archiveStatus(h, id)));
   const handoffKey = publicationHandoffKey("04021", "Tax");
-
-  rejectTax = false;
-  const seed = (configCommit: string, runId: string, payload: string) =>
-    seedTaxOutput(
+  const seed = (
+    configCommit: string,
+    runId: string,
+    recordKey: string,
+    payload: string,
+  ) =>
+    seedValidatedOutput({
       h,
       root,
-      rec.county,
+      county: recs[0].county,
+      publicationGroup: "Tax",
       configCommit,
+      datasetId: "parcel_detail",
+      transformId: "tax",
+      sourceId: "assessor",
       runId,
-      rec.recordKey,
+      recordKey,
       payload,
-    );
+    });
+  return {
+    h,
+    mock,
+    ids,
+    recs,
+    handoffKey,
+    seed,
+    allowTax: () => {
+      rejectTax = false;
+    },
+  };
+}
+
+test("reprocess refuses existing validated pin-A slot output even after pin B becomes latest writer or across A->B->A writes, without wake or mutation", async (t) => {
+  const { h, mock, ids, recs, handoffKey, seed, allowTax } =
+    await setupRejectedTax(t, "reprocess-cross-pin-", ["P-1"]);
+  const [archiveId] = ids;
+  const [rec] = recs;
+
+  allowTax();
+  const seedSlot = (configCommit: string, runId: string, payload: string) =>
+    seed(configCommit, runId, rec.recordKey, payload);
 
   // 1. Existing validated output on COMMIT_A blocks reprocess with 409.
-  const outA1 = await seed(COMMIT_A, "other-a1", "valid-a1");
+  const outA1 = await seedSlot(COMMIT_A, "other-a1", "valid-a1");
   // Idempotent replay of recordOutput stays no-op.
-  const outA1Replay = await seed(COMMIT_A, "other-a1", "valid-a1");
+  const outA1Replay = await seedSlot(COMMIT_A, "other-a1", "valid-a1");
   assert.equal(outA1Replay.workId, outA1.workId);
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 1);
 
@@ -1094,7 +1105,7 @@ test("reprocess refuses existing validated pin-A slot output even after pin B be
   assert.equal(h.sent.length, 0);
 
   // 2. COMMIT_B writes the same slot -> B becomes latest in listSlots, yet A still refuses with 409.
-  const outB1 = await seed(COMMIT_B, "other-b1", "valid-b1");
+  const outB1 = await seedSlot(COMMIT_B, "other-b1", "valid-b1");
   assert.equal(outB1.slotId, outA1.slotId);
   const slotsAfterB1 = await h.invoke<PublicationHandoffPage>(
     "PublicationHandoff",
@@ -1119,10 +1130,10 @@ test("reprocess refuses existing validated pin-A slot output even after pin B be
   assert.equal(mock.attempts.tax, 1);
 
   // 3. Ordinary new-evidence replacement on A (A -> B -> A) and another B write keep listOutputs/listSlots and 409 protection intact.
-  const outA2 = await seed(COMMIT_A, "other-a2", "valid-a2");
+  const outA2 = await seedSlot(COMMIT_A, "other-a2", "valid-a2");
   assert.notEqual(outA2.workId, outA1.workId);
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 2);
-  const outB2 = await seed(COMMIT_B, "other-b2", "valid-b2");
+  const outB2 = await seedSlot(COMMIT_B, "other-b2", "valid-b2");
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_B), 2);
   const slotsAfterB2 = await h.invoke<PublicationHandoffPage>(
     "PublicationHandoff",
@@ -1142,62 +1153,24 @@ test("reprocess refuses existing validated pin-A slot output even after pin B be
 });
 
 test("reprocess allows valid recovery on pin A when only pin B has the slot in newly written state (both when A has 0 outputs and when A has other indexed outputs)", async (t) => {
-  const root = await tmpRoot(t, "reprocess-b-only-");
-  const listPath = join(root, "pinal.csv");
-  await writeFile(listPath, "parcel_id\nP-1\nP-2\n");
-
-  const plan = pinalPlan(COMMIT_A);
-  let rejectTax = true;
-  const mock = makePinalCli(
-    () => plan,
-    (tid) =>
-      tid === "tax" && rejectTax
-        ? { outcome: "rejected", reason: "NO_HOUSE_NUMBER" }
-        : undefined,
+  const { h, ids, recs, handoffKey, seed, allowTax } = await setupRejectedTax(
+    t,
+    "reprocess-b-only-",
+    ["P-1", "P-2"],
   );
-  const { c, h } = await setupSharedNode(
-    root,
-    "pinal",
-    { ...pinalConfig(listPath, 10), publish: HOURLY_LIVE },
-    mock.cli,
-    undefined,
-    fakeAtlas().atlas,
-  );
-
-  await pinAndAdvance(h, c);
-  await drainAll(h);
-  const [p1Id, p2Id] = (
-    await listWork(h, PINAL_DS, "tax", ["rejected"])
-  ).items.map((x) => x.archiveId);
-  const [p1Rec, p2Rec] = await Promise.all([
-    archiveStatus(h, p1Id),
-    archiveStatus(h, p2Id),
-  ]);
+  const [p1Id, p2Id] = ids;
+  const [p1Rec, p2Rec] = recs;
+  const seedB = (runId: string, recordKey: string, payload: string) =>
+    seed(COMMIT_B, runId, recordKey, payload);
 
   // Seed validated outputs on COMMIT_B ONLY for both P-1 and P-2.
-  const bP1 = await seedTaxOutput(
-    h,
-    root,
-    p1Rec.county,
-    COMMIT_B,
-    "b-run-1",
-    p1Rec.recordKey,
-    "b-only-p1",
-  );
-  const bP2 = await seedTaxOutput(
-    h,
-    root,
-    p2Rec.county,
-    COMMIT_B,
-    "b-run-2",
-    p2Rec.recordKey,
-    "b-only-p2",
-  );
+  const bP1 = await seedB("b-run-1", p1Rec.recordKey, "b-only-p1");
+  const bP2 = await seedB("b-run-2", p2Rec.recordKey, "b-only-p2");
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 0);
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_B), 2);
 
   // Case 1: pin A has 0 outputs, only pin B holds P-1's slot -> recovery succeeds.
-  rejectTax = false;
+  allowTax();
   const r1 = await reprocess(h, PINAL_TAX, p1Id, "op-b-only-p1");
   assert.equal(r1.woken, true);
   await drainAll(h);
@@ -1212,64 +1185,33 @@ test("reprocess allows valid recovery on pin A when only pin B has the slot in n
   assert.equal((await archiveStatus(h, p2Id)).cleanup.phase, "deleted");
 
   // Subsequent B writes on P-1 do not erase A's indexed per-pin slot presence.
-  await seedTaxOutput(
-    h,
-    root,
-    p1Rec.county,
-    COMMIT_B,
-    "b-run-3",
-    p1Rec.recordKey,
-    "b-again-p1",
-  );
-  const handoffKey = publicationHandoffKey("04021", "Tax");
+  await seedB("b-run-3", p1Rec.recordKey, "b-again-p1");
   for (const slotId of [bP1.slotId, bP2.slotId]) {
-    const res = await h.invoke<{ status: string }>(
+    const res = await h.invoke<string>(
       "PublicationHandoff",
       handoffKey,
       "lookupSlot",
       { configCommit: COMMIT_A, slotId },
     );
-    assert.equal(res.status, "present");
+    assert.equal(res, "present");
   }
 });
 
 test("reprocess handles pre-index persisted handoffs in O(1): fails closed with 409 when cross-pin slot is unverifiable and still allows provably absent slots", async (t) => {
-  const root = await tmpRoot(t, "reprocess-legacy-");
-  const listPath = join(root, "pinal.csv");
-  await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\nP-4\n");
-
-  const plan = pinalPlan(COMMIT_A);
-  let rejectTax = true;
   const handoffGets: string[] = [];
-  const mock = makePinalCli(
-    () => plan,
-    (tid) =>
-      tid === "tax" && rejectTax
-        ? { outcome: "rejected", reason: "NO_HOUSE_NUMBER" }
-        : undefined,
-  );
-  const { c, h } = await setupSharedNode(
-    root,
-    "pinal",
-    { ...pinalConfig(listPath, 10), publish: HOURLY_LIVE },
-    mock.cli,
-    {
-      onGet: (service, _key, stateKey) => {
-        if (service === "PublicationHandoff") handoffGets.push(stateKey);
+  const { h, mock, ids, recs, handoffKey, seed, allowTax } =
+    await setupRejectedTax(
+      t,
+      "reprocess-legacy-",
+      ["P-1", "P-2", "P-3", "P-4"],
+      {
+        onGet: (service, _key, stateKey) => {
+          if (service === "PublicationHandoff") handoffGets.push(stateKey);
+        },
       },
-    },
-    fakeAtlas().atlas,
-  );
-
-  await pinAndAdvance(h, c);
-  await drainAll(h);
-  const [p1Id, p2Id, p3Id, p4Id] = (
-    await listWork(h, PINAL_DS, "tax", ["rejected"])
-  ).items.map((x) => x.archiveId);
-  const [p1Rec, p2Rec, p3Rec, p4Rec] = await Promise.all(
-    [p1Id, p2Id, p3Id, p4Id].map((id) => archiveStatus(h, id)),
-  );
-  const handoffKey = publicationHandoffKey("04021", "Tax");
+    );
+  const [p1Id, p2Id, p3Id, p4Id] = ids;
+  const [p1Rec, p2Rec, p3Rec, p4Rec] = recs;
   const handoffState = () => h.stores.get(`PublicationHandoff::${handoffKey}`)!;
   const stripIndex = () => {
     for (const k of handoffState().keys()) {
@@ -1277,26 +1219,11 @@ test("reprocess handles pre-index persisted handoffs in O(1): fails closed with 
         handoffState().delete(k);
     }
   };
-  const seed = (
-    configCommit: string,
-    runId: string,
-    recordKey: string,
-    payload: string,
-  ) =>
-    seedTaxOutput(
-      h,
-      root,
-      p1Rec.county,
-      configCommit,
-      runId,
-      recordKey,
-      payload,
-    );
 
   // Legacy Case 1: pin A has 0 outputs while pre-index pin B holds P-4 -> provably absent on A -> allowed.
   await seed(COMMIT_B, "legacy-b-p4", p4Rec.recordKey, "b-p4");
   stripIndex();
-  rejectTax = false;
+  allowTax();
   handoffGets.length = 0;
   const rZeroPinA = await reprocess(h, PINAL_TAX, p4Id, "op-legacy-zero-a");
   assert.equal(rZeroPinA.woken, true);
@@ -1373,17 +1300,17 @@ test("reprocess handles pre-index persisted handoffs in O(1): fails closed with 
   assert.ok(handoffGets.every((k) => !k.startsWith("pinWork:")));
   await drainAll(h);
   assert.equal((await archiveStatus(h, p3Id)).cleanup.phase, "deleted");
-  // Post-upgrade P-3 write on legacy pin A populates pinSlot:A:P-3, so even after B writes P-3 it is "present" in O(1).
+  // Post-upgrade P-3 write on legacy pin A populates pinSlot:A:P-3, so even after B writes P-3 it is "present" in 1 read.
   const bP3 = await seed(COMMIT_B, "post-b-p3", p3Rec.recordKey, "b-p3");
   handoffGets.length = 0;
-  const p3Lookup = await h.invoke<{ status: string }>(
+  const p3Lookup = await h.invoke<string>(
     "PublicationHandoff",
     handoffKey,
     "lookupSlot",
     { configCommit: COMMIT_A, slotId: bP3.slotId },
   );
-  assert.equal(p3Lookup.status, "present");
-  assert.ok(handoffGets.length <= 2);
+  assert.equal(p3Lookup, "present");
+  assert.equal(handoffGets.length, 1);
 
   // Malformed lookupSlot input fails closed as TerminalError.
   await assert.rejects(

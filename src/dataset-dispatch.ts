@@ -2103,12 +2103,12 @@ export function transformWorker(
               publicationHandoffKey(fips, publicationGroup),
             )
             .lookupSlot({ configCommit, slotId });
-          if (slotLookup.status === "present")
+          if (slotLookup === "present")
             fail(
               `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
               409,
             );
-          if (slotLookup.status === "unknown")
+          if (slotLookup === "unknown")
             fail(
               `Cannot verify absence of validated output for slot ${slotId} on pre-index pin ${configCommit}`,
               409,
