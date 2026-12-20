@@ -53,7 +53,7 @@ const makeConfig = (
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root: "/tmp/test" },
-      ...(proxies !== undefined ? { proxies } : {}),
+      proxies,
       counties,
     }),
   );
@@ -423,17 +423,29 @@ const PROXY_ENV_KEYS = [
   "no_proxy",
 ];
 
-async function tick(
-  h: ReturnType<typeof createRuntimeHarness>,
-  ms = 0,
-  limit = 60,
-) {
+async function tick(h: ReturnType<typeof createRuntimeHarness>, ms = 0) {
   if (ms) h.advanceClock(ms);
   await h.invoke("HarvestFleet", "studio", "reconcile");
-  for (let i = 0; i < limit && h.sent.length; i++) {
+  for (let i = 0; i < 60 && h.sent.length; i++) {
     const msg = h.sent.shift()!;
     await h.invoke(msg.to, msg.key, msg.method, msg.input);
   }
+}
+
+async function fakeList(args: string[], row: Record<string, unknown>) {
+  await writeFile(cliFlag(args, "--output-jsonl"), JSON.stringify(row) + "\n");
+  return {
+    ok: true as const,
+    report: {
+      command: "prepare",
+      operation: "list",
+      count: 1,
+      portal_total: 1,
+      listed_count: 1,
+      truncated: false,
+      gaps: [],
+    },
+  };
 }
 
 const workerStatus = (
@@ -559,24 +571,7 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
     calls.push({ cmd, source, args: [...args], env, params });
 
     if (cmd === "prepare --plan") return { ok: true, report: planReport };
-    if (cmd === "prepare list") {
-      await writeFile(
-        cliFlag(args, "--output-jsonl"),
-        JSON.stringify({ parcel_id: "L-001" }) + "\n",
-      );
-      return {
-        ok: true,
-        report: {
-          command: "prepare",
-          operation: "list",
-          count: 1,
-          portal_total: 1,
-          listed_count: 1,
-          truncated: false,
-          gaps: [],
-        },
-      };
-    }
+    if (cmd === "prepare list") return fakeList(args, { parcel_id: "L-001" });
     if (cmd === "prepare fetch")
       return handleFakeFetch(args, (row, src) => `zip:${src}:${row}`);
     if (cmd === "prepare assemble") {
@@ -783,14 +778,13 @@ exit 99
 
   await tick(h);
 
-  const invocations = (await readFile(logPath, "utf8"))
-    .trim()
-    .split("\n")
-    .filter(Boolean);
-  const fetchInvocations = invocations.filter((line) =>
-    line.includes("prepare fetch"),
-  );
+  const fetchLines = async () =>
+    (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .filter((line) => line.includes("prepare fetch"));
   // Stops on the very first fetch failure — does NOT spin through P-2/P-3 or retry without --source-proxy!
+  const fetchInvocations = await fetchLines();
   assert.equal(fetchInvocations.length, 1);
   assert.match(
     fetchInvocations[0],
@@ -805,11 +799,7 @@ exit 99
 
   // Reconciling during backoff must not invoke the CLI again.
   await tick(h, 30_000);
-  const afterBackoffCheck = (await readFile(logPath, "utf8"))
-    .trim()
-    .split("\n")
-    .filter((line) => line.includes("prepare fetch"));
-  assert.equal(afterBackoffCheck.length, 1);
+  assert.equal((await fetchLines()).length, 1);
 
   // When an external ELEPHANT_CLI_BIN is provided (e.g. cli-25-verified), verify
   // prepareRun fails closed against a closed loopback port (never touching live 1080).
@@ -950,22 +940,7 @@ test("route outage is observable, backs off exponentially without spinning or st
           },
         };
       }
-      await writeFile(
-        cliFlag(args, "--output-jsonl"),
-        JSON.stringify({ id: cliFlag(args, "--from") }) + "\n",
-      );
-      return {
-        ok: true,
-        report: {
-          command: "prepare",
-          operation: "list",
-          count: 1,
-          portal_total: 1,
-          listed_count: 1,
-          truncated: false,
-          gaps: [],
-        },
-      };
+      return fakeList(args, { id: cliFlag(args, "--from") });
     }
     if (args[0] === "prepare" && args[1] === "fetch")
       return handleFakeFetch(args, (row, src) => `zip:${src}:${row}`);
@@ -1396,7 +1371,6 @@ test(
       cliPath,
       `#!${process.execPath}
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 
 const args = process.argv.slice(2);
 const flag = (k) => {
@@ -1447,24 +1421,13 @@ if (args[1] === "prepare" && args.includes("--plan")) {
 }
 
 if (args[1] === "prepare" && args[2] === "fetch") {
-  const proxy = flag("--source-proxy");
-  if (proxy) {
-    const port = Number(proxy.slice("socks5://127.0.0.1:".length));
-    const ok = await new Promise((resolve) => {
-      const s = createConnection({ host: "127.0.0.1", port });
-      s.setTimeout(500);
-      s.once("connect", () => { s.destroy(); resolve(true); });
-      s.once("error", () => { s.destroy(); resolve(false); });
-      s.once("timeout", () => { s.destroy(); resolve(false); });
-    });
-    if (!ok) {
-      console.log(JSON.stringify({
-        command: "prepare",
-        error_kind: "proxy_unavailable",
-        error: "socks5 connect error: ECONNREFUSED",
-      }));
-      process.exit(2);
-    }
+  if (flag("--source-proxy") === ${JSON.stringify(deadProxyUrl)}) {
+    console.log(JSON.stringify({
+      command: "prepare",
+      error_kind: "proxy_unavailable",
+      error: "socks5 connect error: ECONNREFUSED",
+    }));
+    process.exit(2);
   }
   const row = readFileSync(flag("--input"), "utf8");
   writeFileSync(flag("--output-zip"), "zip:" + flag("--source") + ":" + row);

@@ -332,7 +332,7 @@ export async function setupSharedNode(
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root },
-      ...(proxies !== undefined ? { proxies } : {}),
+      proxies,
       counties: {
         [countyName]: { enabled: true, owner: "studio", ...countyConfig },
       },

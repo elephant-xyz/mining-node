@@ -108,7 +108,7 @@ function rateLimit(report: unknown): PrepareRun["stopped"] {
     };
 }
 
-const PROXY_KIND_RE = /proxy|socks|route/i;
+const PROXY_KIND_RE = /proxy|socks/i;
 const PROXY_ERROR_RE =
   /--source-proxy|\bsocks5?h?\b|\bproxy (?:connect|unavailable|failed|refused|timeout|unreachable)/i;
 
