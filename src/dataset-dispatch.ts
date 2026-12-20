@@ -1362,11 +1362,6 @@ const nextWorkerRetryAt = (state: TransformWorkerState): number | undefined => {
   return dues.length ? Math.min(...dues) : undefined;
 };
 
-const clearStaleError = (state: TransformWorkerState) => {
-  if (!state.blocked && state.retries.length === 0 && !state.retryOverflow)
-    delete state.lastError;
-};
-
 function planMatchesBranch(
   plan: CountyPlan,
   datasetId: string,
@@ -1523,7 +1518,6 @@ export function transformWorker(
               state.retryOverflow = false;
               delete state.overflowAttempt;
               delete state.overflowDue;
-              clearStaleError(state);
             }
             delete state.retrySweepOffset;
             delete state.overflowSawFailure;
@@ -1607,6 +1601,12 @@ export function transformWorker(
             if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
             if (advanceSweepTo !== undefined)
               state.retrySweepOffset = advanceSweepTo;
+            if (
+              !state.blocked &&
+              state.retries.length === 0 &&
+              !state.retryOverflow
+            )
+              delete state.lastError;
             state.updatedAt = at;
             const nextDue = nextWorkerRetryAt(state);
             if (hasMoreReady || (nextDue !== undefined && nextDue <= at)) {
@@ -1628,10 +1628,7 @@ export function transformWorker(
             ctx.set("state", state);
           };
 
-          if (!targetArchiveId) {
-            clearStaleError(state);
-            return finish(now);
-          }
+          if (!targetArchiveId) return finish(now);
 
           const archiveId = targetArchiveId;
           const record: InputArchiveStatus | null = await ctx
@@ -1702,7 +1699,6 @@ export function transformWorker(
             }
             maybeDispatchCleanup(updated);
             removeRetry();
-            clearStaleError(state);
             return finish(now);
           }
 
@@ -2142,9 +2138,6 @@ export function transformWorker(
           // ponytail: rewinds scanOffset to 0 so rare operator recoveries find any
           // record at <= 100 items/wake without storing a per-record reverse index.
           state.scanOffset = 0;
-          state.retries = state.retries.filter(
-            (x) => x.archiveId !== request.archiveId,
-          );
 
           const branchResumed =
             request.expectedStatus === "blocked" && remainingBlocked === 0;
@@ -2153,11 +2146,9 @@ export function transformWorker(
             if (state.lastError?.startsWith("blocked: "))
               delete state.lastError;
           }
-          clearStaleError(state);
 
           const now = await ctx.date.now();
           const woken = !state.blocked && remainingBlocked === 0;
-          if (woken) delete state.scheduledWakeAt;
           const result: TransformReprocessResult = {
             duplicate: false,
             requestId: request.requestId,

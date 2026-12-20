@@ -926,6 +926,21 @@ export async function pinAndAdvance(
   return pinned;
 }
 
+export const reprocessReq = (
+  archiveId: string,
+  requestId: string,
+  overrides?: Record<string, unknown>,
+) => ({
+  requestId,
+  county: "pinal",
+  owner: "studio",
+  generation: 1,
+  configCommit: COMMIT_A,
+  archiveId,
+  expectedStatus: "rejected" as const,
+  ...overrides,
+});
+
 export async function startRestate(
   t: TestContext,
   binary: string,

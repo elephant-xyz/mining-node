@@ -1177,24 +1177,8 @@ async function loadTracked(
   return { meta, counts, recState, prev: recState[transformId] };
 }
 
-async function syncTransformReason(
-  ctx: r.ObjectContext,
-  archiveId: string,
-  transformId: string,
-  reason: string | undefined,
-) {
-  const key = "recReason:" + archiveId;
-  const reasons = await ctx.get<Record<string, string>>(key);
-  if (reason === undefined) {
-    if (!reasons || !Object.hasOwn(reasons, transformId)) return;
-    delete reasons[transformId];
-    if (Object.keys(reasons).length === 0) ctx.clear(key);
-    else ctx.set(key, reasons);
-    return;
-  }
-  if (reasons?.[transformId] === reason) return;
-  ctx.set(key, { ...reasons, [transformId]: reason });
-}
+const reasonKey = (transformId: string, archiveId: string) =>
+  `recReason:${transformId}:${archiveId}`;
 
 export const datasetTracker = r.object({
   name: "DatasetTracker",
@@ -1425,14 +1409,10 @@ export const datasetTracker = r.object({
           fail(
             `Transform ${input.transformId} on ${input.archiveId} is not in failed state`,
           );
-        const consumerId = transformConsumerId(
-          meta.datasetId,
-          input.transformId,
-        );
         const updated = await ctx
           .objectClient(inputArchive, input.archiveId)
           .setConsumerStatus({
-            consumerId,
+            consumerId: transformConsumerId(meta.datasetId, input.transformId),
             status: input.status,
             reason: input.reason,
             error: input.error,
@@ -1445,16 +1425,10 @@ export const datasetTracker = r.object({
           ctx.set("recState:" + input.archiveId, recState);
           ctx.set("counts", counts);
         }
-        const reason = updated?.consumers
-          ? updated.consumers[consumerId]?.reason
-          : input.reason;
-        if (reason !== undefined || prev === "failed")
-          await syncTransformReason(
-            ctx,
-            input.archiveId,
-            input.transformId,
-            reason,
-          );
+        if (input.reason !== undefined)
+          ctx.set(reasonKey(input.transformId, input.archiveId), input.reason);
+        else if (prev === "failed" && input.status !== "ready")
+          ctx.clear(reasonKey(input.transformId, input.archiveId));
         return updated;
       },
     ),
@@ -1487,12 +1461,7 @@ export const datasetTracker = r.object({
         recState[input.transformId] = "ready";
         ctx.set("recState:" + input.archiveId, recState);
         ctx.set("counts", counts);
-        await syncTransformReason(
-          ctx,
-          input.archiveId,
-          input.transformId,
-          undefined,
-        );
+        ctx.clear(reasonKey(input.transformId, input.archiveId));
         return counts.transforms[input.transformId].blocked;
       },
     ),
@@ -1593,11 +1562,11 @@ export const datasetTracker = r.object({
             isReasonRequiredStatus(item.status) || item.status === "failed",
         );
         const reasonReads = reasonTargets.map((item) =>
-          ctx.get<Record<string, string>>("recReason:" + item.archiveId),
+          ctx.get<string>(reasonKey(input.transformId, item.archiveId)),
         );
         for (let i = 0; i < reasonTargets.length; i++) {
-          const reason = (await reasonReads[i])?.[input.transformId];
-          if (reason !== undefined) reasonTargets[i].reason = reason;
+          const reason = await reasonReads[i];
+          if (reason !== null) reasonTargets[i].reason = reason;
         }
         return {
           items,

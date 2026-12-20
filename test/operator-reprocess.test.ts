@@ -48,6 +48,7 @@ import {
   pinalMeta,
   pinalPlan,
   planReport,
+  reprocessReq,
   seedValidatedOutput,
   setupSharedNode,
   sha256,
@@ -128,21 +129,6 @@ function makePinalCli(
     },
   };
 }
-
-const reprocessReq = (
-  archiveId: string,
-  requestId: string,
-  overrides?: Record<string, unknown>,
-) => ({
-  requestId,
-  county: "pinal",
-  owner: "studio",
-  generation: 1,
-  configCommit: COMMIT_A,
-  archiveId,
-  expectedStatus: "rejected" as const,
-  ...overrides,
-});
 
 const rejectsWith = (code: number, re?: RegExp) => (err: unknown) => {
   const e = err as { code?: number; message?: string };

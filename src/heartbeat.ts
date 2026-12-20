@@ -37,7 +37,7 @@ type CountStage = {
   expected_count: number;
   done_count: number;
 };
-export type TransformCountStage = CountStage & {
+type TransformCountStage = CountStage & {
   completed_count?: number;
   skipped_count?: number;
   rejected_count?: number;
@@ -742,7 +742,7 @@ export function heartbeats(
         const done = tc?.completed ?? 0;
         const skipped = tc?.skipped ?? 0;
         const rejected = tc?.rejected ?? 0;
-        const blockedHere = Math.max(tc?.blocked ?? 0, tw?.blocked ? 1 : 0);
+        const blockedHere = tc?.blocked ?? 0;
         const retrying = Math.max(tc?.failed ?? 0, tw?.pendingRetries ?? 0);
         transformExpected += expected;
         transformDoneCount += done;
@@ -802,13 +802,10 @@ export function heartbeats(
           pubMatchesPin &&
           (pub.stage === "ingesting" || pub.stage === "building");
         const remainingUpstream = allFiniteExpected
-          ? Math.max(
-              0,
-              transformExpected -
-                transformDoneCount -
-                transformSkippedCount -
-                transformRejectedCount,
-            )
+          ? transformExpected -
+            transformDoneCount -
+            transformSkippedCount -
+            transformRejectedCount
           : 0;
         const baseExpected = transformDoneCount + remainingUpstream;
         const unIngested = pubMatchesPin
