@@ -47,6 +47,7 @@ import {
   pacing,
   pinalConfig,
   pinalPlan,
+  toCliPlanReport,
   type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
@@ -128,24 +129,6 @@ function hillsboroughConfig(
         pacing,
       },
     },
-  };
-}
-
-function toCliPlanReport(plan: CountyPlan) {
-  return {
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: plan.state,
-      county: plan.county,
-      data_groups: plan.dataGroups,
-    },
-    version: plan.version,
-    config_commit: plan.configCommit,
-    sources: plan.sources,
-    datasets: plan.datasets,
-    transforms: plan.transforms,
-    publications: plan.publications,
   };
 }
 

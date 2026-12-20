@@ -56,8 +56,10 @@ import {
   fakeAssembleReport,
   fakeTransformReport,
   handleFakeFetch,
+  indexSource,
   openGate,
   pacing,
+  writeFakeAssemblyOutput,
   pinalConfig,
   pinalPlan,
   setupSharedNode,
@@ -155,18 +157,6 @@ const sourceInputs = async (h: Harness, dsKey: string, sourceId: string) =>
       { sourceId, offset: 0, limit: 100 },
     )
   ).archiveIds;
-
-const indexSource = (entry: {
-  source_id: string;
-  key: string;
-  ref?: string | null;
-  sha256: string;
-}) => ({
-  source_id: entry.source_id,
-  key: entry.key,
-  ref: entry.ref ?? null,
-  sha256: entry.sha256,
-});
 
 async function duvalTransform(
   args: string[],
@@ -310,39 +300,6 @@ async function fakeDuvalAssemble(
     count,
     sources: { county_roll: 1 },
   });
-}
-
-async function writeFakeAssemblyOutput(
-  outDir: string,
-  records: {
-    recordKey: string;
-    payload: string;
-    sources: ReturnType<typeof indexSource>[];
-  }[],
-) {
-  await mkdir(outDir, { recursive: true });
-  const lines: string[] = [];
-  for (const rec of records) {
-    const digest = sha256(rec.recordKey);
-    const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
-    await mkdir(join(outDir, "records", digest.slice(0, 2)), {
-      recursive: true,
-    });
-    await writeFile(join(outDir, rel), rec.payload);
-    lines.push(
-      JSON.stringify({
-        record_key: rec.recordKey,
-        archive: rel,
-        archive_sha256: sha256(rec.payload),
-        captures: rec.sources.length,
-        sources: rec.sources,
-      }),
-    );
-  }
-  await writeFile(
-    join(outDir, "index.jsonl"),
-    lines.length ? lines.join("\n") + "\n" : "",
-  );
 }
 
 const duvalBulkPlan = (configCommit = COMMIT_A): CountyPlan => ({

@@ -7,6 +7,7 @@ export type InputCleanupRequest = {
   countyName: string;
   owner: string;
   generation: number;
+  verificationSubset?: string;
   configCommit: string;
   archiveId: string;
   expectedLocation: string;
@@ -39,6 +40,7 @@ export type CleanupOwnerCheck = {
   countyName: string;
   owner: string;
   generation: number;
+  verificationSubset?: string;
 };
 
 class CleanupAborted extends Error {}

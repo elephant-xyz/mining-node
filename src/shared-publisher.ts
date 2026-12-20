@@ -19,7 +19,10 @@ import {
 } from "./cli-publish.ts";
 import {
   isSharedInputCounty,
+  validateVerificationSubset,
+  verificationSubsetDigest,
   type Config,
+  type CountyConfig,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
@@ -35,6 +38,7 @@ import {
   groupKey,
   lock,
   readJson,
+  writeJson,
   type AtlasClient,
   type CountyPage,
 } from "./mortgage-publish.ts";
@@ -47,6 +51,7 @@ import {
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import {
+  catalogDbPath,
   SharedPublisherCatalog,
   type CatalogLastMeta,
   type CatalogLegacyAdoption,
@@ -161,6 +166,8 @@ type FencedAssignment = {
   config: SharedInputCountyConfig;
   publish: NonNullable<SharedInputCountyConfig["publish"]>;
   fingerprint: string;
+  verificationSubset?: string;
+  subsetSize?: number;
   plan: CountyPlan;
 };
 
@@ -225,13 +232,42 @@ function expectedProgress(
   };
 }
 
+async function enforceWorkDirScope(
+  work: string,
+  verificationSubset?: string,
+): Promise<void> {
+  const scopeFile = join(work, "verification-scope.json");
+  const stored = await readJson<{ verificationSubset?: unknown } | undefined>(
+    scopeFile,
+    undefined,
+  );
+  if (stored !== undefined) {
+    if (
+      typeof stored.verificationSubset !== "string" ||
+      stored.verificationSubset !== verificationSubset
+    )
+      throw new Blocked(
+        "Verification subset scope mismatch in publisher work directory; use a dedicated working directory",
+      );
+    return;
+  }
+  if (!verificationSubset) return;
+  if (await lstat(catalogDbPath(work)).catch(() => null))
+    throw new Blocked(
+      "Cannot reuse county-wide publisher work directory for a verification subset; use a dedicated working directory",
+    );
+  await writeJson(scopeFile, { verificationSubset });
+}
+
 async function withCatalog<T>(
   work: string,
   expected: ExpectedCatalogProgress | undefined,
+  verificationSubset: string | undefined,
   fn: (catalog: SharedPublisherCatalog) => Promise<T>,
 ): Promise<T> {
   const release = await lock(work);
   try {
+    await enforceWorkDirScope(work, verificationSubset);
     const catalog = (await SharedPublisherCatalog.open(work, {
       createIfMissing: true,
       expected,
@@ -293,8 +329,14 @@ function workDirFor(root: string, fips: string, gKey: string): string {
 
 export const ownerKey = (name: string) => "progress/owners/" + name + ".json";
 
-export const ownerMarker = (c: { owner: string; generation: number }) =>
-  Buffer.from(JSON.stringify({ nodeId: c.owner, generation: c.generation }));
+export const ownerMarker = (c: CountyConfig) =>
+  Buffer.from(
+    JSON.stringify({
+      nodeId: c.owner,
+      generation: c.generation,
+      verificationSubset: verificationSubsetDigest(c),
+    }),
+  );
 
 function verifySlotBinding(
   key: string,
@@ -354,7 +396,6 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
-  const getAtlas = (dryRun: boolean) => deps.atlas ?? atlasClient(dryRun);
   const inactive = (reason: string) =>
     ({ ok: false, kind: "inactive", reason }) as const;
 
@@ -423,6 +464,7 @@ export function sharedPublisher(deps: {
     if (!c.enabled || !c.publish?.enabled)
       return inactive("Publishing is not enabled");
     if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
+    const subset = validateVerificationSubset(entryName, c);
     const storedOwner = await deps.archive.get(ownerKey(entryName));
     if (!storedOwner?.equals(ownerMarker(c)))
       return inactive("Storage ownership marker mismatch");
@@ -436,6 +478,9 @@ export function sharedPublisher(deps: {
         config: c,
         publish: c.publish,
         fingerprint: planFingerprint(entryName, c),
+        ...(subset
+          ? { verificationSubset: subset.digest, subsetSize: subset.size }
+          : {}),
       },
     };
   }
@@ -485,6 +530,15 @@ export function sharedPublisher(deps: {
     return { ok: true, assignment: { ...match, plan } };
   }
 
+  // A verification draft writes a fresh branch, leaving the existing group
+  // and any production proposal untouched.
+  function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
+    return (
+      live.publish.allowReplace ||
+      (live.verificationSubset && live.publish.verificationId)
+    );
+  }
+
   function foreignCidBlocked(
     county: CanonicalCounty,
     gKey: string,
@@ -513,10 +567,11 @@ export function sharedPublisher(deps: {
       live.config.generation !== assignment.config.generation ||
       live.fingerprint !== assignment.fingerprint ||
       live.publish.atlasRepo !== assignment.publish.atlasRepo ||
+      live.publish.verificationId !== assignment.publish.verificationId ||
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
-    if (requireLive && foreignCid && !live.publish.allowReplace)
+    if (requireLive && foreignCid && !canStageOverExistingGroup(live))
       throw new Blocked(
         foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
       );
@@ -613,8 +668,15 @@ export function sharedPublisher(deps: {
       }
     }
     const assignment = fenced.assignment;
-    const { plan, county, publicationGroup, publish } = assignment;
+    const { plan, county, publicationGroup, publish, verificationSubset } =
+      assignment;
+    const getAtlas = (dryRun: boolean) =>
+      deps.atlas ?? atlasClient({ ...publish, dryRun });
     const work = workDirFor(deps.root, fips, gKey);
+    const openCatalog = <T>(
+      expected: ExpectedCatalogProgress | undefined,
+      fn: (catalog: SharedPublisherCatalog) => Promise<T>,
+    ) => withCatalog(work, expected, verificationSubset, fn);
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -670,12 +732,16 @@ export function sharedPublisher(deps: {
             });
         }
 
+        if (candidates.length > 0 && verificationSubset)
+          throw new Blocked(
+            "Cannot adopt legacy publish-runs into a verification subset scope; use a dedicated working directory",
+          );
         if (candidates.length > 1)
           throw new Blocked(
             `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
           );
 
-        return withCatalog(work, expectedProgress(s), async (catalog) => {
+        return openCatalog(expectedProgress(s), async (catalog) => {
           const summary = () => {
             const meta = catalog.readMeta();
             return {
@@ -923,8 +989,7 @@ export function sharedPublisher(deps: {
         const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
         if (prStatus === "open")
           return { ok: true as const, outcome: "open" as const };
-        return withCatalog(
-          work,
+        return openCatalog(
           expectedProgress(s, { allowClearedPending: true }),
           async (catalog) => {
             const res = await reconcilePendingOnCatalog(
@@ -958,7 +1023,7 @@ export function sharedPublisher(deps: {
     // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
     if (s.activePin !== plan.configCommit) {
       const switched = await step("switch-pin", () =>
-        withCatalog(work, expectedProgress(s), async (catalog) => {
+        openCatalog(expectedProgress(s), async (catalog) => {
           const meta = await catalog.switchPin(plan.configCommit);
           return {
             ok: true as const,
@@ -1018,7 +1083,7 @@ export function sharedPublisher(deps: {
       }
       const pageOffset = cursor;
       const ingested = await step("ingest-page:" + pageOffset, () =>
-        withCatalog(work, expectedProgress(s), async (catalog) => {
+        openCatalog(expectedProgress(s), async (catalog) => {
           const validated: { idx: number; slot: CatalogWork }[] = [];
           for (let i = 0; i < page.items.length; i++) {
             const rec = page.items[i];
@@ -1066,9 +1131,15 @@ export function sharedPublisher(deps: {
     const buildStep = await step("build-snapshot", async () => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
-      return withCatalog(work, expectedProgress(s), async (catalog) => {
+      return openCatalog(expectedProgress(s), async (catalog) => {
         let meta = catalog.readMeta();
         let summary = await catalog.computeSnapshotSummary();
+        if (
+          !effectiveDryRun &&
+          live.subsetSize !== undefined &&
+          summary.totalRecords > live.subsetSize
+        )
+          throw new Blocked("Snapshot exceeds verification subset size");
         if (!summary.totalRecords)
           return { ok: true as const, action: "empty" as const, records: 0 };
 
@@ -1133,7 +1204,7 @@ export function sharedPublisher(deps: {
 
         const foreign =
           publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-        if (foreign && !live.publish.allowReplace && !effectiveDryRun)
+        if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
           throw new Blocked(foreignCidBlocked(county, gKey, foreign));
 
         const out = join(work, "out");
@@ -1182,7 +1253,9 @@ export function sharedPublisher(deps: {
           fips: county.fips,
           dataGroup: publicationGroup,
           groupKey: gKey,
-          sourceLabel: "shared-input outputs",
+          sourceLabel: verificationSubset
+            ? "verification subset (partial county coverage)"
+            : "shared-input outputs",
           entry,
           totalRecords: summary.totalRecords,
           deltaNote: `${summary.changedCount} added or updated`,
@@ -1320,7 +1393,11 @@ export function sharedPublisher(deps: {
         expectedGeneration: assignment.config.generation,
         expectedConfigCommit: plan.configCommit,
       });
-      if (!check.ok || check.assignment.publish.dryRun) {
+      if (
+        !check.ok ||
+        check.assignment.publish.dryRun ||
+        check.assignment.publish.verificationId !== publish.verificationId
+      ) {
         const failure: StepFailure =
           !check.ok && check.kind === "blocked"
             ? { ok: false, kind: "blocked", error: check.reason }
@@ -1335,7 +1412,7 @@ export function sharedPublisher(deps: {
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
-      withCatalog(work, expectedProgress(s), async (catalog) => {
+      openCatalog(expectedProgress(s), async (catalog) => {
         const { cli } = await deps.resolve();
         await uploadGroupArtifacts({
           cli: pinnedCli(cli, plan.configCommit),
@@ -1379,8 +1456,7 @@ export function sharedPublisher(deps: {
         throw new Blocked("Publishing needs a GitHub Atlas client");
 
       // Record durable attempt snapshot before calling atlas.propose (and check for concurrent PR resolution).
-      const preCheck = await withCatalog(
-        work,
+      const preCheck = await openCatalog(
         expectedProgress(s, { allowClearedPending: true }),
         async (catalog) => {
           const prevPending = catalog.readMeta().pending;
@@ -1436,8 +1512,7 @@ export function sharedPublisher(deps: {
         body: buildStep.body,
       });
 
-      return withCatalog(
-        work,
+      return openCatalog(
         expectedProgress(s, { allowClearedPending: true }),
         async (catalog) => {
           if (

@@ -76,7 +76,7 @@ function defaultClients(c: PublishCounty, release: CliRelease): Clients {
     return { cli, atlas: { page: (repo, path) => publicPage(repo, path) } };
   const token = process.env.ATLAS_GITHUB_TOKEN;
   if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
-  return { cli, atlas: githubAtlas(token) };
+  return { cli, atlas: githubAtlas(token, fetch, c.publish.verificationId) };
 }
 
 // What the stage needs for a county, outside Restate too (publish-cli.ts).

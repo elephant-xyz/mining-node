@@ -826,3 +826,64 @@ test("the legacy operator endpoint cannot publish a CLI county", async (t) => {
     /not enabled/,
   );
 });
+
+test("Atlas verification creates an isolated draft and never writes an existing branch", async () => {
+  const branch =
+    "mining-node-e2e/check-49/mining-node/property_improvement-ca-sacramento";
+  const proposal = {
+    repo: "o/atlas",
+    branch: "mining-node/property_improvement-ca-sacramento",
+    path: "counties/CA/sacramento.json",
+    content: "{}",
+    title: "Sacramento",
+    body: "Verification",
+  };
+  let existing = false;
+  const writes: string[] = [];
+  const send = (async (url: string, init: RequestInit = {}) => {
+    const path = new URL(url).pathname.slice("/repos/o/atlas".length);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status });
+    if (init.method) {
+      const data = JSON.parse(String(init.body));
+      writes.push(path);
+      if (path === "/git/refs") {
+        assert.equal(data.ref, "refs/heads/" + branch);
+        existing = true;
+        return json({}, 201);
+      }
+      if (path === "/contents/" + proposal.path) {
+        assert.equal(data.branch, branch);
+        return json({}, 201);
+      }
+      assert.equal(path, "/pulls");
+      assert.equal(data.draft, true);
+      assert.equal(data.head, branch);
+      assert.match(data.title, /DO NOT MERGE/);
+      return json(
+        { html_url: "https://github.com/o/atlas/pull/2", draft: true },
+        201,
+      );
+    }
+    if (!path) return json({ default_branch: "main" });
+    if (path === "/git/ref/heads/main")
+      return json({ object: { sha: "base" } });
+    if (path === "/pulls") return json([]);
+    if (path === "/contents/" + proposal.path) return json({ sha: "current" });
+    assert.equal(path, "/git/ref/heads/" + branch);
+    return existing ? json({ object: { sha: "old" } }) : json({}, 404);
+  }) as typeof fetch;
+  const atlas = githubAtlas("token", send, "check-49");
+  assert.equal(
+    await atlas.propose!(proposal),
+    "https://github.com/o/atlas/pull/2",
+  );
+  assert.deepEqual(writes, [
+    "/git/refs",
+    "/contents/" + proposal.path,
+    "/pulls",
+  ]);
+  writes.length = 0;
+  await assert.rejects(atlas.propose!(proposal), /already exists/);
+  assert.deepEqual(writes, []);
+});
