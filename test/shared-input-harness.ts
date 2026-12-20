@@ -28,8 +28,13 @@ import {
   type CanonicalCounty,
   type DatasetTrackerStatus,
   type InputArchiveStatus,
+  type TransformStatus,
+  type TransformWorkPage,
 } from "../src/input-state.ts";
-import { transformWorkerKey } from "../src/dataset-dispatch.ts";
+import {
+  transformWorkerKey,
+  type TransformWorkerStatus,
+} from "../src/dataset-dispatch.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
 import {
   publicationHandoffKey,
@@ -795,6 +800,74 @@ export async function drainSent(
   }
   return steps;
 }
+
+export const PINAL_GROUPS: Record<string, string> = {
+  county: "County",
+  tax: "Tax",
+  sales_history: "Sales History",
+};
+
+export const pinalMeta = (tid: string, env?: NodeJS.ProcessEnv) => ({
+  transform: tid,
+  dataset: "parcel_detail",
+  dataGroup: PINAL_GROUPS[tid],
+  state: "AZ",
+  county: "Pinal",
+  commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+});
+
+export const planReport = (plan: CountyPlan) => ({
+  command: "prepare",
+  operation: "plan",
+  input: {
+    state: plan.state,
+    county: plan.scriptCounty,
+    data_groups: plan.dataGroups,
+  },
+  version: 1,
+  config_commit: plan.configCommit,
+  sources: plan.sources,
+  datasets: plan.datasets,
+  transforms: plan.transforms,
+  publications: plan.publications,
+});
+
+export const listWork = (
+  h: RuntimeHarness,
+  dsKey: string,
+  transformId: string,
+  statuses?: TransformStatus[],
+  limit?: number,
+) =>
+  h.invoke<TransformWorkPage>("DatasetTracker", dsKey, "listTransformWork", {
+    transformId,
+    ...(statuses ? { statuses } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
+
+export const workerStatus = (
+  h: RuntimeHarness,
+  fips: string,
+  datasetId: string,
+  transformId: string,
+  commit = COMMIT_A,
+) =>
+  h.invoke<TransformWorkerStatus>(
+    "TransformWorker",
+    transformWorkerKey(fips, datasetId, transformId, commit),
+    "status",
+  );
+
+export const drainAll = (
+  h: RuntimeHarness,
+  opts?: { includeDelayed?: boolean; maxSteps?: number },
+) =>
+  drainSent(
+    h,
+    (m) =>
+      m.to !== "HarvestFleet" && (Boolean(opts?.includeDelayed) || !m.delayMs),
+    opts?.maxSteps ?? 100,
+  );
 
 export async function startRestate(
   t: TestContext,

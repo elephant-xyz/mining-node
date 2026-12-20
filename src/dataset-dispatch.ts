@@ -3,31 +3,27 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { z } from "zod";
 import {
   hashStream,
   inspectArtifactFile,
   type ArtifactStore,
 } from "./artifact-store.ts";
-import {
-  isSharedInputCounty,
-  resolveAssemblyConfig,
-  type Config,
-  type SharedInputCountyConfig,
-} from "./config.ts";
+import { resolveAssemblyConfig } from "./config.ts";
 import {
   FULL_COMMIT_SHA,
   pinnedCli,
-  planFingerprint,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import { canonicalCounty, resolveCounty, resolveStateCounty } from "./fips.ts";
+import { resolveStateCounty } from "./fips.ts";
 import {
   assertFips,
   assertFullCommit,
   assertLogicalId,
   datasetTracker,
   datasetTrackerKey,
+  fail,
   INPUT_ARCHIVE_ID_RE,
   inputArchive,
   isEligibleStorageArchive,
@@ -35,7 +31,6 @@ import {
   REPROCESS_REQUEST_ID_RE,
   RETRY_EXHAUSTED_REASON,
   SHA256_HEX_RE,
-  sha256Hex,
   TRANSFORM_REASON_RE,
   transformConsumerId,
   transformOutputKey,
@@ -54,7 +49,7 @@ import {
   publicationSlotKey,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
-import { ownerKey, ownerMarker } from "./shared-publisher.ts";
+import { resolveLiveConfig, type LiveConfigDeps } from "./shared-publisher.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
@@ -150,19 +145,24 @@ export type TransformLastReprocess = {
   at: number;
 };
 
-export type TransformReprocessRequest = {
-  requestId: string;
-  county: string;
-  owner: string;
-  generation: number;
-  configCommit: string;
-  archiveId: string;
-  expectedStatus: ReprocessableTransformStatus;
-  expectedReason?: string;
-};
+const trimmedNonEmpty = z
+  .string()
+  .refine((s) => s.length > 0 && s === s.trim(), "expected non-empty string");
+
+const reprocessRequestSchema = z.strictObject({
+  requestId: z.string().regex(REPROCESS_REQUEST_ID_RE),
+  county: trimmedNonEmpty,
+  owner: trimmedNonEmpty,
+  generation: z.int().min(1),
+  configCommit: z.string().regex(FULL_COMMIT_SHA),
+  archiveId: z.string().regex(INPUT_ARCHIVE_ID_RE),
+  expectedStatus: z.enum(["rejected", "blocked"]),
+  expectedReason: z.string().regex(TRANSFORM_REASON_RE).optional(),
+});
+
+export type TransformReprocessRequest = z.infer<typeof reprocessRequestSchema>;
 
 export type TransformReprocessResult = {
-  outcome: "reprocessed";
   duplicate: boolean;
   requestId: string;
   archiveId: string;
@@ -172,9 +172,7 @@ export type TransformReprocessResult = {
   configCommit: string;
   previousStatus: ReprocessableTransformStatus;
   previousReason?: string;
-  status: "ready";
   branchResumed: boolean;
-  branchPaused: boolean;
   woken: boolean;
   reprocessedAt: number;
 };
@@ -1393,29 +1391,14 @@ function planMatchesBranch(
   );
 }
 
-const REPROCESS_REQUEST_KEYS = new Set([
-  "requestId",
-  "county",
-  "owner",
-  "generation",
-  "configCommit",
-  "archiveId",
-  "expectedStatus",
-  "expectedReason",
-]);
-
-function terminal(message: string, errorCode: number): never {
-  throw new r.TerminalError(message, { errorCode });
-}
-
 function parseTransformWorkerKey(key: string) {
   const parts = key.split("~");
-  if (parts.length !== 4) terminal("Invalid TransformWorker key: " + key, 400);
+  if (parts.length !== 4) fail("Invalid TransformWorker key: " + key, 400);
   const [fips, datasetId, transformId, configCommit] = parts;
   try {
     transformWorkerKey(fips, datasetId, transformId, configCommit);
   } catch {
-    terminal("Invalid TransformWorker key: " + key, 400);
+    fail("Invalid TransformWorker key: " + key, 400);
   }
   return { fips, datasetId, transformId, configCommit };
 }
@@ -1424,107 +1407,30 @@ function parseReprocessRequest(
   raw: unknown,
   expectedCommit: string,
 ): TransformReprocessRequest {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw))
-    terminal("Invalid reprocess request: expected JSON object", 400);
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj))
-    if (!REPROCESS_REQUEST_KEYS.has(key))
-      terminal("Unexpected field in reprocess request: " + key, 400);
-  if (
-    typeof obj.requestId !== "string" ||
-    !REPROCESS_REQUEST_ID_RE.test(obj.requestId)
-  )
-    terminal("Invalid reprocess requestId", 400);
-  if (
-    typeof obj.county !== "string" ||
-    !obj.county.trim() ||
-    obj.county !== obj.county.trim()
-  )
-    terminal("Invalid reprocess county", 400);
-  if (
-    typeof obj.owner !== "string" ||
-    !obj.owner.trim() ||
-    obj.owner !== obj.owner.trim()
-  )
-    terminal("Invalid reprocess owner", 400);
-  if (
-    typeof obj.generation !== "number" ||
-    !Number.isInteger(obj.generation) ||
-    obj.generation < 1
-  )
-    terminal("Invalid reprocess generation", 400);
-  if (
-    typeof obj.configCommit !== "string" ||
-    !FULL_COMMIT_SHA.test(obj.configCommit)
-  )
-    terminal("Invalid reprocess configCommit", 400);
-  if (obj.configCommit !== expectedCommit)
-    terminal(
-      `Reprocess configCommit ${obj.configCommit} does not match worker key pin ${expectedCommit}`,
+  const parsed = reprocessRequestSchema.safeParse(raw);
+  if (!parsed.success)
+    fail("Invalid reprocess request: " + parsed.error.issues[0]?.message, 400);
+  if (parsed.data.configCommit !== expectedCommit)
+    fail(
+      `Reprocess configCommit ${parsed.data.configCommit} does not match worker key pin ${expectedCommit}`,
       400,
     );
-  if (
-    typeof obj.archiveId !== "string" ||
-    !INPUT_ARCHIVE_ID_RE.test(obj.archiveId)
-  )
-    terminal("Invalid reprocess archiveId", 400);
-  if (obj.expectedStatus !== "rejected" && obj.expectedStatus !== "blocked")
-    terminal("Reprocess expectedStatus must be rejected or blocked", 400);
-  if (
-    obj.expectedReason !== undefined &&
-    (typeof obj.expectedReason !== "string" ||
-      !TRANSFORM_REASON_RE.test(obj.expectedReason))
-  )
-    terminal("Invalid reprocess expectedReason", 400);
-  return {
-    requestId: obj.requestId,
-    county: obj.county,
-    owner: obj.owner,
-    generation: obj.generation,
-    configCommit: obj.configCommit,
-    archiveId: obj.archiveId,
-    expectedStatus: obj.expectedStatus,
-    ...(obj.expectedReason !== undefined
-      ? { expectedReason: obj.expectedReason }
-      : {}),
-  };
+  return parsed.data;
 }
 
-function publicationGroupForTransform(
-  plan: CountyPlan,
-  datasetId: string,
-  transformId: string,
-): string | null {
-  const tx = Object.hasOwn(plan.transforms, transformId)
-    ? plan.transforms[transformId]
-    : undefined;
-  if (
-    !tx ||
-    tx.dataset !== datasetId ||
-    !Object.hasOwn(plan.datasets, datasetId)
-  )
-    return null;
-  for (const [group, ids] of Object.entries(plan.publications)) {
-    if (ids.includes(transformId)) return group;
-  }
-  return null;
-}
-
-export function transformWorker(deps: {
-  root: string;
-  artifacts: ArtifactStore;
-  verify: (c: SharedCounty) => Promise<void>;
-  resolve: ResolveCli;
-  dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
-  nodeId: string;
-  storage: Config["storage"];
-  archive: { get(key: string): Promise<Buffer | null> };
-  load: () => Promise<Config>;
-  readPinnedPlan: (
-    ctx: r.ObjectContext,
-    countyName: string,
-  ) => Promise<PinnedCountyPlan | null>;
-}) {
+export function transformWorker(
+  deps: LiveConfigDeps & {
+    root: string;
+    artifacts: ArtifactStore;
+    verify: (c: SharedCounty) => Promise<void>;
+    resolve: ResolveCli;
+    dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+    readPinnedPlan: (
+      ctx: r.ObjectContext,
+      countyName: string,
+    ) => Promise<PinnedCountyPlan | null>;
+  },
+) {
   const self: r.VirtualObjectDefinition<
     "TransformWorker",
     {
@@ -1539,7 +1445,11 @@ export function transformWorker(deps: {
     }
   > = r.object({
     name: "TransformWorker",
-    options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
+    options: {
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { hours: 2 },
+      state: { preload: ["state"] },
+    },
     handlers: {
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
         const state = await ctx.get<TransformWorkerState>("state");
@@ -2094,185 +2004,62 @@ export function transformWorker(deps: {
             parseTransformWorkerKey(ctx.key);
           const request = parseReprocessRequest(rawInput, configCommit);
 
-          type LiveFenceResult =
-            | {
-                ok: true;
-                county: SharedCounty;
-                canonical: { state: string; county: string; fips: string };
-                fingerprint: string;
-                legacyGroups: string[];
-              }
-            | { ok: false; errorCode: number; reason: string };
-
-          const live = await ctx.run<LiveFenceResult>(
-            "fence-reprocess-config",
-            async () => {
-              let cfg: Config;
-              try {
-                cfg = await deps.load();
-              } catch {
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: "Invalid node configuration",
-                };
-              }
-              if (
-                cfg.nodeId !== deps.nodeId ||
-                JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
-              )
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: "Node identity or storage changed",
-                };
-              const current = Object.hasOwn(cfg.counties, request.county)
-                ? cfg.counties[request.county]
-                : undefined;
-              if (!current?.enabled || !isSharedInputCounty(current))
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: `County ${request.county} is not an enabled shared-input county`,
-                };
-              if (
-                current.owner !== cfg.nodeId ||
-                current.owner !== request.owner
-              )
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: "County owner mismatch",
-                };
-              if (current.generation !== request.generation)
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: "County generation mismatch",
-                };
-              let canonical: ReturnType<typeof canonicalCounty>;
-              try {
-                canonical = canonicalCounty(request.county, current);
-              } catch (e) {
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: errText(e),
-                };
-              }
-              if (canonical.fips !== fips)
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: `County ${request.county} FIPS ${canonical.fips} does not match ${fips}`,
-                };
-              const legacyGroups: string[] = [];
-              for (const [otherName, other] of Object.entries(cfg.counties)) {
-                if (otherName === request.county || !other.enabled) continue;
-                if (isSharedInputCounty(other)) {
-                  let otherFips: string | undefined;
-                  try {
-                    otherFips = canonicalCounty(otherName, other).fips;
-                  } catch {}
-                  if (otherFips === fips)
-                    return {
-                      ok: false,
-                      errorCode: 403,
-                      reason: `Ambiguous concurrent ownership for ${fips}: ${request.county} conflicts with ${otherName}`,
-                    };
-                } else {
-                  const otherResolved = resolveCounty(otherName, other);
-                  if (otherResolved.fips === fips)
-                    legacyGroups.push(groupKey(other.dataGroup));
-                }
-              }
-              const storedOwner = await deps.archive.get(
-                ownerKey(request.county),
-              );
-              if (!storedOwner?.equals(ownerMarker(current)))
-                return {
-                  ok: false,
-                  errorCode: 403,
-                  reason: "Storage ownership marker mismatch",
-                };
-              return {
-                ok: true,
-                county: {
-                  ...(current as SharedInputCountyConfig),
-                  county: request.county,
-                },
-                canonical: {
-                  state: current.state,
-                  county: canonical.county,
-                  fips: canonical.fips,
-                },
-                fingerprint: planFingerprint(request.county, current),
-                legacyGroups,
-              };
-            },
-          );
-          if (!live.ok) terminal(live.reason, live.errorCode);
-
           const pinned = await deps.readPinnedPlan(ctx, request.county);
-          if (!pinned || pinned.fingerprint !== live.fingerprint)
-            terminal(
-              `Active pinned plan missing or stale for ${request.county}`,
-              409,
-            );
+          if (!pinned)
+            fail(`Active pinned plan missing for ${request.county}`, 409);
           const { plan } = pinned;
           if (plan.configCommit !== configCommit)
-            terminal(
+            fail(
               `Active pinned plan commit ${plan.configCommit} does not match requested pin ${configCommit}`,
               409,
             );
-          if (
-            plan.fips !== fips ||
-            plan.state !== live.canonical.state ||
-            plan.county !== live.canonical.county
-          )
-            terminal(
-              `Active plan does not match canonical county ${live.canonical.state}/${live.canonical.county} (${fips})`,
-              409,
-            );
-          const publicationGroup = publicationGroupForTransform(
-            plan,
-            datasetId,
-            transformId,
+          const publicationGroup = Object.keys(plan.publications).find((g) =>
+            planMatchesBranch(plan, datasetId, transformId, g),
           );
-          if (
-            !publicationGroup ||
-            !planMatchesBranch(
-              plan,
-              datasetId,
-              transformId,
-              publicationGroup,
-            ) ||
-            !live.county.dataGroups.includes(publicationGroup)
-          )
-            terminal(
+          if (!publicationGroup)
+            fail(
               `Transform branch ${datasetId}/${transformId} is not active in pinned plan`,
               409,
             );
-          if (live.legacyGroups.includes(groupKey(publicationGroup)))
-            terminal(
-              `Ambiguous concurrent ownership for ${fips}/${groupKey(publicationGroup)}`,
+
+          const live = await ctx.run("fence-reprocess-config", () =>
+            resolveLiveConfig(deps, fips, groupKey(publicationGroup), false),
+          );
+          if (!live.ok) fail(live.reason, 403);
+          const { match } = live;
+          if (match.entryName !== request.county)
+            fail(
+              `County ${request.county} does not own ${fips}/${publicationGroup}`,
               403,
             );
+          if (match.config.owner !== request.owner)
+            fail("County owner mismatch", 403);
+          if (match.config.generation !== request.generation)
+            fail("County generation mismatch", 403);
+          if (pinned.fingerprint !== match.fingerprint)
+            fail(`Active pinned plan stale for ${request.county}`, 409);
+          if (
+            plan.fips !== fips ||
+            plan.state !== match.county.state ||
+            plan.county !== match.county.county
+          )
+            fail(
+              `Active plan does not match canonical county ${match.county.state}/${match.county.county} (${fips})`,
+              409,
+            );
+          const liveCounty: SharedCounty = {
+            ...match.config,
+            county: match.entryName,
+          };
 
-          const reqFingerprint = sha256Hex([
-            request.county,
-            request.owner,
-            String(request.generation),
-            request.configCommit,
-            request.archiveId,
-            request.expectedStatus,
-            request.expectedReason ?? "",
-          ]);
+          // ponytail: reprocessReq:* stays in lazy Restate state (excluded from
+          // state.preload) for operator-scale idempotency on this pin.
+          const reqFingerprint = JSON.stringify(request);
           const reqKey = "reprocessReq:" + request.requestId;
           const recorded = await ctx.get<RecordedReprocess>(reqKey);
           if (recorded) {
             if (recorded.fingerprint !== reqFingerprint)
-              terminal(
+              fail(
                 "Conflicting reuse of reprocess requestId: " +
                   request.requestId,
                 409,
@@ -2283,14 +2070,13 @@ export function transformWorker(deps: {
           const record = await ctx
             .objectClient(inputArchive, request.archiveId)
             .status();
-          if (!record)
-            terminal("Unknown InputArchive: " + request.archiveId, 404);
+          if (!record) fail("Unknown InputArchive: " + request.archiveId, 404);
           if (
             record.configCommit !== configCommit ||
             record.county.fips !== fips ||
             (record.kind === "assembled" && record.datasetId !== datasetId)
           )
-            terminal(
+            fail(
               `InputArchive ${request.archiveId} does not belong to ${ctx.key}`,
               409,
             );
@@ -2298,13 +2084,8 @@ export function transformWorker(deps: {
             record.cleanup.phase === "deleting" ||
             record.cleanup.phase === "deleted"
           )
-            terminal(
+            fail(
               `Cannot reprocess archive ${request.archiveId}: input archive cleanup is ${record.cleanup.phase}`,
-              409,
-            );
-          if (record.cleanupEligible)
-            terminal(
-              `Cannot reprocess archive ${request.archiveId}: input archive is eligible for cleanup`,
               409,
             );
           const consumerId = transformConsumerId(datasetId, transformId);
@@ -2316,12 +2097,12 @@ export function transformWorker(deps: {
             consumer.kind !== "transform" ||
             consumer.publicationGroup !== publicationGroup
           )
-            terminal(
+            fail(
               `InputArchive ${request.archiveId} missing transform consumer ${consumerId} (${publicationGroup})`,
               404,
             );
           if (consumer.status !== request.expectedStatus)
-            terminal(
+            fail(
               `Transform ${transformId} on ${request.archiveId} is ${consumer.status}, expected ${request.expectedStatus}`,
               412,
             );
@@ -2329,7 +2110,7 @@ export function transformWorker(deps: {
             request.expectedReason !== undefined &&
             consumer.reason !== request.expectedReason
           )
-            terminal(
+            fail(
               `Transform ${transformId} on ${request.archiveId} has reason ${consumer.reason ?? "none"}, expected ${request.expectedReason}`,
               412,
             );
@@ -2354,28 +2135,29 @@ export function transformWorker(deps: {
             .objectClient(publicationHandoff, handoffKey)
             .lookupOutput({ workId, slotId });
           if (existingOutput.work)
-            terminal(
+            fail(
               `Validated output ${workId} already exists for archive ${request.archiveId}`,
               409,
             );
           if (existingOutput.slot?.configCommit === configCommit)
-            terminal(
+            fail(
               `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
               409,
             );
 
-          if (!(await isOwner(ctx, () => deps.verify(live.county))))
-            terminal("Assignment changed", 403);
+          if (!(await isOwner(ctx, () => deps.verify(liveCounty))))
+            fail("Assignment changed", 403);
 
           const trackerKey = datasetTrackerKey(fips, datasetId, configCommit);
-          const tracker = ctx.objectClient(datasetTracker, trackerKey);
-          const reprocessed = await tracker.reprocessTransform({
-            archiveId: request.archiveId,
-            transformId,
-            requestId: request.requestId,
-            expectedStatus: request.expectedStatus,
-            expectedReason: request.expectedReason,
-          });
+          const reprocessed = await ctx
+            .objectClient(datasetTracker, trackerKey)
+            .reprocessTransform({
+              archiveId: request.archiveId,
+              transformId,
+              requestId: request.requestId,
+              expectedStatus: request.expectedStatus,
+              expectedReason: request.expectedReason,
+            });
 
           const state: TransformWorkerState =
             (await ctx.get<TransformWorkerState>("state")) ?? {
@@ -2390,50 +2172,18 @@ export function transformWorker(deps: {
             reprocessed.recordIndex ?? 0,
           );
 
-          let branchResumed = false;
-          if (request.expectedStatus === "blocked") {
-            if (reprocessed.remainingBlocked === 0) {
-              delete state.blocked;
-              branchResumed = true;
-              if (state.lastError?.startsWith("blocked: "))
-                delete state.lastError;
-            } else if (state.blocked?.archiveId === request.archiveId) {
-              let offset: number | null = 0;
-              let nextBlockedId: string | undefined;
-              for (let pageNo = 0; pageNo < 100 && offset !== null; pageNo++) {
-                const page = await tracker.listTransformWork({
-                  transformId,
-                  statuses: ["blocked"],
-                  offset,
-                  limit: 100,
-                });
-                if (page.items.length > 0) {
-                  nextBlockedId = page.items[0].archiveId;
-                  break;
-                }
-                offset = page.nextOffset;
-              }
-              if (nextBlockedId) {
-                const nextRec = await ctx
-                  .objectClient(inputArchive, nextBlockedId)
-                  .status();
-                const nextConsumer = nextRec?.consumers[consumerId];
-                state.blocked = {
-                  reason: nextConsumer?.reason ?? state.blocked.reason,
-                  archiveId: nextBlockedId,
-                  blockedAt: nextConsumer?.updatedAt ?? state.blocked.blockedAt,
-                };
-                state.lastError = "blocked: " + state.blocked.reason;
-              }
-            }
+          const branchResumed =
+            request.expectedStatus === "blocked" &&
+            reprocessed.remainingBlocked === 0;
+          if (branchResumed) {
+            delete state.blocked;
+            if (state.lastError?.startsWith("blocked: "))
+              delete state.lastError;
           }
 
           const now = await ctx.date.now();
-          const branchPaused =
-            Boolean(state.blocked) || reprocessed.remainingBlocked > 0;
-          const woken = !branchPaused;
+          const woken = !state.blocked && reprocessed.remainingBlocked === 0;
           const result: TransformReprocessResult = {
-            outcome: "reprocessed",
             duplicate: false,
             requestId: request.requestId,
             archiveId: request.archiveId,
@@ -2441,22 +2191,20 @@ export function transformWorker(deps: {
             transformId,
             publicationGroup,
             configCommit,
-            previousStatus: reprocessed.previousStatus,
-            ...(reprocessed.previousReason !== undefined
-              ? { previousReason: reprocessed.previousReason }
+            previousStatus: request.expectedStatus,
+            ...(consumer.reason !== undefined
+              ? { previousReason: consumer.reason }
               : {}),
-            status: "ready",
             branchResumed,
-            branchPaused,
             woken,
             reprocessedAt: now,
           };
           state.lastReprocess = {
             requestId: request.requestId,
             archiveId: request.archiveId,
-            fromStatus: reprocessed.previousStatus,
-            ...(reprocessed.previousReason !== undefined
-              ? { fromReason: reprocessed.previousReason }
+            fromStatus: request.expectedStatus,
+            ...(consumer.reason !== undefined
+              ? { fromReason: consumer.reason }
               : {}),
             at: now,
           };
@@ -2469,7 +2217,7 @@ export function transformWorker(deps: {
           } satisfies RecordedReprocess);
           if (woken) {
             ctx.objectSendClient(self, ctx.key).wake({
-              c: live.county,
+              c: liveCounty,
               plan,
               datasetId,
               transformId,

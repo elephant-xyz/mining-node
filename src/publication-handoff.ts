@@ -273,9 +273,7 @@ export const publicationHandoff = r.object({
         );
         const slotWorkId = await ctx.get<string>("slot:" + input.slotId);
         const slot = slotWorkId
-          ? slotWorkId === input.workId
-            ? work
-            : await ctx.get<ValidatedOutputRecord>("work:" + slotWorkId)
+          ? await ctx.get<ValidatedOutputRecord>("work:" + slotWorkId)
           : null;
         return { work, slot };
       },

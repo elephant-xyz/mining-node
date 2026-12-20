@@ -213,12 +213,6 @@ export type ReprocessConsumerInput = {
   expectedReason?: string;
 };
 
-export type ReprocessConsumerResult = {
-  status: InputArchiveStatus;
-  previousStatus: ReprocessableTransformStatus;
-  previousReason?: string;
-};
-
 export type ReprocessTransformInput = {
   archiveId: string;
   transformId: string;
@@ -228,9 +222,6 @@ export type ReprocessTransformInput = {
 };
 
 export type ReprocessTransformResult = {
-  archive: InputArchiveStatus;
-  previousStatus: ReprocessableTransformStatus;
-  previousReason?: string;
   recordIndex?: number;
   remainingBlocked: number;
 };
@@ -347,7 +338,7 @@ function normalizeDatasetCounts(raw: DatasetCounts): DatasetCounts {
   };
 }
 
-function fail(message: string, errorCode?: number): never {
+export function fail(message: string, errorCode?: number): never {
   throw new r.TerminalError(
     message,
     errorCode !== undefined ? { errorCode } : undefined,
@@ -872,7 +863,7 @@ export const inputArchive = r.object({
       async (
         ctx: r.ObjectContext,
         input: ReprocessConsumerInput,
-      ): Promise<ReprocessConsumerResult> => {
+      ): Promise<void> => {
         if (
           !input ||
           typeof input.requestId !== "string" ||
@@ -895,11 +886,6 @@ export const inputArchive = r.object({
         if (record.cleanup)
           fail(
             `Cannot reprocess archive ${ctx.key}: input archive cleanup is ${record.cleanup.phase}`,
-            409,
-          );
-        if (withCleanup(record).cleanupEligible)
-          fail(
-            `Cannot reprocess archive ${ctx.key}: input archive is eligible for cleanup`,
             409,
           );
         const consumer = Object.hasOwn(record.consumers, input.consumerId)
@@ -930,7 +916,6 @@ export const inputArchive = r.object({
           );
 
         const now = await ctx.date.now();
-        const previousReason = consumer.reason;
         consumer.status = "ready";
         delete consumer.unknownAttempts;
         delete consumer.reason;
@@ -941,11 +926,6 @@ export const inputArchive = r.object({
         consumer.reprocessedAt = now;
         consumer.updatedAt = now;
         ctx.set("record", record);
-        return {
-          status: withCleanup(record),
-          previousStatus: input.expectedStatus,
-          ...(previousReason !== undefined ? { previousReason } : {}),
-        };
       },
     ),
     claimCleanup: r.handlers.object.exclusive(
@@ -1469,14 +1449,6 @@ export const datasetTracker = r.object({
         ctx: r.ObjectContext,
         input: ReprocessTransformInput,
       ): Promise<ReprocessTransformResult> => {
-        if (
-          input.expectedStatus !== "rejected" &&
-          input.expectedStatus !== "blocked"
-        )
-          fail(
-            `Reprocess requires expectedStatus rejected or blocked, got ${String(input.expectedStatus)}`,
-            400,
-          );
         const meta = await ctx.get<DatasetMeta>("meta");
         const rawCounts = await ctx.get<DatasetCounts>("counts");
         if (!meta || !rawCounts)
@@ -1501,7 +1473,7 @@ export const datasetTracker = r.object({
             `Transform ${input.transformId} on ${input.archiveId} is ${prev}, expected ${input.expectedStatus}`,
             412,
           );
-        const updated = await ctx
+        await ctx
           .objectClient(inputArchive, input.archiveId)
           .reprocessConsumer({
             consumerId: transformConsumerId(meta.datasetId, input.transformId),
@@ -1516,11 +1488,6 @@ export const datasetTracker = r.object({
         ctx.set("counts", counts);
         const recordIndex = await ctx.get<number>("recIdx:" + input.archiveId);
         return {
-          archive: updated.status,
-          previousStatus: updated.previousStatus,
-          ...(updated.previousReason !== undefined
-            ? { previousReason: updated.previousReason }
-            : {}),
           ...(recordIndex !== null ? { recordIndex } : {}),
           remainingBlocked: counts.transforms[input.transformId].blocked,
         };
