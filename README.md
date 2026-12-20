@@ -343,6 +343,50 @@ Run the node normally. Restate schedules three independent workers per county. E
 
 Publishing is off by default. With `publish.enabled: true`, dry runs build and check the snapshot locally. Set `dryRun: false` and provide the upload credentials and `ATLAS_GITHUB_TOKEN` described above to upload the CAR and tables and open or update one Atlas PR per county and group. Review the existing Atlas group before using `allowReplace`. An unrelated group is protected by default.
 
+### Verification with a draft Atlas pull request
+
+Run the candidate using the isolated side-by-side setup above. Use a fresh
+working directory, archive, Restate data directory and unique node ID. Keep
+the installed miner and its config separate. Use a finite set of authorized
+public records and a county group that is safe to propose. Never use an
+existing production or draft branch for this check.
+
+```yaml
+publish:
+  enabled: true
+  dryRun: false
+  allowReplace: false
+  verificationId: check-49-unique-run
+  schedule: { cron: "* * * * *", timeZone: UTC }
+```
+
+Use a fresh lowercase slug for each verification. The node uploads the CAR
+and tables to IPFS and opens an Atlas **draft** under
+`mining-node-e2e/<verificationId>/`. An existing branch blocks submission.
+Leave the draft open and unmerged. Without `verificationId`, live publishing
+uses the ordinary ready-for-review workflow. Do not switch between these
+modes in the same working directory.
+
+Provide the normal upload endpoint and Atlas credentials to the supervised
+service at startup. For example, a dedicated macOS launchd job using an
+existing GitHub CLI keychain login and a local Kubo service can start its
+supervisor with the following script. Set the port variables, release
+directory and configuration pin in the isolated job. Use absolute paths
+and verify the keychain is available on unattended restart.
+
+```sh
+set -eu
+ATLAS_GITHUB_TOKEN=$(/opt/homebrew/bin/gh auth token --hostname github.com)
+export ATLAS_GITHUB_TOKEN
+export IPFS_API=http://127.0.0.1:5001
+exec /opt/homebrew/bin/node "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
+```
+
+Check the draft head's county page, retrieve the CAR and tables from an
+independent gateway, verify the CIDs and records, and check Atlas validation.
+Reconcile the result with worker status, retries and retained inputs.
+A dry run cannot verify publication.
+
 ### Progress and recovery
 
 Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/status` and `/MiningWorker/duval-publish/status` through Restate. The heartbeat reports progress for each enabled stage.

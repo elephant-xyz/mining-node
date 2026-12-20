@@ -72,11 +72,14 @@ export async function transformBatch(
   }
 }
 
-function atlasClient(dryRun: boolean): AtlasClient {
+function atlasClient({
+  dryRun,
+  verificationId,
+}: NonNullable<County["publish"]>): AtlasClient {
   if (dryRun) return { page: publicPage };
   const token = process.env.ATLAS_GITHUB_TOKEN;
   if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
-  return githubAtlas(token);
+  return githubAtlas(token, fetch, verificationId);
 }
 
 export async function publishSnapshot(
@@ -95,7 +98,7 @@ export async function publishSnapshot(
   if (!county || !fips) throw new Blocked("No FIPS code for " + c.county);
   const { work, prepareRoot } = paths(root, c);
   const { dryRun, atlasRepo: repo, allowReplace } = publish;
-  const atlas = client ?? atlasClient(dryRun);
+  const atlas = client ?? atlasClient(publish);
   const release = await lock(work);
   try {
     if (!dryRun) await cleanupMerged({ work, prepareRoot, repo, atlas, log });

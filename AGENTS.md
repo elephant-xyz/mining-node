@@ -1,4 +1,54 @@
-# Agent guidelines
+# Mining node
+
+## Mandatory E2E before every merge
+
+**Nothing may be merged before full E2E passes.** This applies to every PR,
+including standalone changes and each layer of a stack. Test the unmerged
+candidate on the target host and record the evidence before any merge.
+If the candidate changes, rerun E2E on the new revision. If a step is blocked
+or fails, stop before merging or releasing and report the gap.
+
+**A dry run is never E2E.** Local artifacts, CI, an empty-fleet startup and
+a draft PR alone are partial verification. Answer **no** if testing stopped
+at any of those points.
+
+## What counts as end-to-end (E2E) verification
+
+Reserve **E2E passed** for one reproducible run of the actual mining node on
+the target host, from fresh live acquisition through scheduled publication
+and independent verification at the intended external destination.
+Separate successful component tests cannot be combined into an E2E pass.
+
+- Start the candidate node and CLI through the documented operator setup.
+  Use the intended county configuration and real Restate scheduler. The
+  service must have everything it needs after an unattended restart, including
+  credentials, network access and any proxy configuration.
+- Let the node schedule and execute every applicable step. Trace the same
+  records through listing and fetching, durable storage, assembly, transforms,
+  validation and scheduled publication. Verify the result independently at the
+  destination and reconcile it with node status, retries and cleanup.
+- For IPFS and Atlas, the scheduled node must upload the real CAR and tables
+  and create a **draft Atlas PR from the outset**. Never open a ready-for-review
+  PR, update a production proposal, mark the draft ready, or merge it for E2E.
+  If draft creation cannot be guaranteed, stop before submission.
+- Independently retrieve the uploaded content by CID and check its integrity
+  and records. Verify the intended county and group reference those CIDs on
+  the draft PR's head commit and check the Atlas verification results. Leave
+  the draft unmerged. This is the E2E endpoint. Production rollout and
+  post-merge cleanup are separate. Never merge, publish or deploy without
+  authorization.
+
+If the node gets HTTP 403 and a manually launched CLI succeeds with a temporary
+relay or an injected `HTTPS_PROXY`, **node E2E is blocked**. Identify the
+missing capability, then rerun from the start once the supported setup works.
+Label direct CLI or helper calls, manually supplied downloads, state edits,
+saved-input replays, mocks and synthetic fixtures as partial or integration
+tests. Disclose each bypass and the steps it leaves unverified.
+
+Report the host, node and CLI revisions, configuration pin, counties, sources,
+groups and tested endpoint. Include reproducible steps, record counts and
+traceable evidence such as run IDs, CIDs and PR checks. Redact credentials
+and personal data. Report blocked or untested paths separately.
 
 ## Releasing
 

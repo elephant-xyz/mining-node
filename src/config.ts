@@ -65,6 +65,7 @@ const publish = z.strictObject({
     .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/)
     .default("elephant-xyz/atlas"),
   dryRun: z.boolean().default(true),
+  verificationId: slug.optional(),
   // Loans transformed at once; each runs OCR in elephant-cli.
   concurrency: z.int().min(1).max(4).default(1),
   // Accept legacy configs. Publishers always use the managed release.
@@ -264,6 +265,13 @@ export function readConfig(yaml: string): Config {
   const sites = new Map<string, string>();
   const groups = new Map<string, number | undefined>();
   for (const [name, c] of Object.entries(cfg.counties)) {
+    if (
+      c.publish?.verificationId &&
+      (c.publish.dryRun || c.publish.allowReplace)
+    )
+      throw Error(
+        name + " verification needs dryRun false and allowReplace false",
+      );
     const camoucat = c.browser?.engine === "camoucat";
     if (
       camoucat &&
