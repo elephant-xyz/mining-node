@@ -2,11 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { randomInt } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimePorts } from "../src/main.ts";
-import { startRestate } from "./shared-input-harness.ts";
 
 const appPath = join(import.meta.dirname, "..", "src", "app.ts");
 const missingConfig = join(import.meta.dirname, "does-not-exist.yaml");
@@ -107,11 +108,41 @@ test(
   { skip: !restateBinary, timeout: 60000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "miner-ports-restate-"));
-    const { port, ingress, admin } = await startRestate(
-      t,
+    const port = randomInt(25000, 44000);
+    const ingress = "http://127.0.0.1:" + port;
+    const admin = "http://127.0.0.1:" + (port + 1);
+    const toml = (await readFile("deploy/restate.toml", "utf8"))
+      .replace("15122", String(port + 2))
+      .replace("18080", String(port))
+      .replace("19070", String(port + 1));
+    await writeFile(join(root, "server.toml"), toml);
+    const server = spawn(
       restateBinary!,
-      root,
+      ["-c", "server.toml", "--no-logo", "--log-filter", "error"],
+      { cwd: root, stdio: "inherit" },
     );
+    t.after(async () => {
+      if (server.exitCode === null) {
+        const exit = once(server, "exit");
+        server.kill();
+        await exit;
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    let ready = false;
+    for (let i = 0; i < 150; i++) {
+      if (
+        await fetch(admin + "/health")
+          .then((res) => res.ok)
+          .catch(() => false)
+      ) {
+        ready = true;
+        break;
+      }
+      await wait(100);
+    }
+    assert.ok(ready, "isolated restate-server did not become healthy");
+
     const workerPort = port + 3;
     await writeFile(
       join(root, "config.yaml"),
