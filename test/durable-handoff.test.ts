@@ -466,12 +466,18 @@ test("recovers from crash after receipt, partial notification failure, edited CS
     running: 0,
     failed: 0,
     completed: 1,
+    skipped: 0,
+    rejected: 0,
+    blocked: 0,
   });
   assert.deepEqual(dsAfter.counts.transforms.tax, {
     ready: 1,
     running: 0,
     failed: 1,
     completed: 0,
+    skipped: 0,
+    rejected: 0,
+    blocked: 0,
   });
 });
 

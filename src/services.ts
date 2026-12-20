@@ -927,22 +927,23 @@ export function services(
                   const publicationGroup = plannedGroups.get(transformId);
                   const tc = trackerStatus.counts.transforms[transformId];
                   if (!publicationGroup || !tc) continue;
+                  if ((tc.blocked ?? 0) > 0) continue;
                   const active = tc.ready + tc.running;
                   if (active === 0 && tc.failed === 0) continue;
-                  if (active === 0) {
-                    const twStatus = await ctx
-                      .objectClient(
-                        transforms,
-                        transformWorkerKey(
-                          plan.fips,
-                          datasetId,
-                          transformId,
-                          plan.configCommit,
-                        ),
-                      )
-                      .status();
-                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
-                  }
+                  const twStatus = await ctx
+                    .objectClient(
+                      transforms,
+                      transformWorkerKey(
+                        plan.fips,
+                        datasetId,
+                        transformId,
+                        plan.configCommit,
+                      ),
+                    )
+                    .status();
+                  if (twStatus?.paused || twStatus?.blocked) continue;
+                  if (active === 0 && (twStatus?.nextRetryAt ?? 0) > now)
+                    continue;
                   dispatchTransform(ctx, {
                     c: sharedCounty,
                     plan,

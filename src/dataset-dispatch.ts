@@ -19,8 +19,11 @@ import {
   datasetTrackerKey,
   inputArchive,
   isEligibleStorageArchive,
+  RETRY_EXHAUSTED_REASON,
   SHA256_HEX_RE,
+  TRANSFORM_REASON_RE,
   transformConsumerId,
+  VALIDATION_FAILED_REASON,
   type ArchiveRef,
   type DatasetMeta,
   type InputArchiveStatus,
@@ -38,6 +41,7 @@ import type { SharedCounty } from "./source-worker.ts";
 const PAGE_SIZE = 25;
 const MAX_SCAN_PAGES = 4;
 const MAX_TRACKED_RETRIES = 50;
+const MAX_UNKNOWN_TRANSFORM_ATTEMPTS = 3;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
 const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
@@ -113,6 +117,12 @@ type TransformRetry = {
   due: number;
 };
 
+export type TransformBranchBlock = {
+  reason: string;
+  archiveId: string;
+  blockedAt: number;
+};
+
 type TransformWorkerState = {
   scanOffset: number;
   retries: TransformRetry[];
@@ -122,11 +132,14 @@ type TransformWorkerState = {
   overflowAttempt?: number;
   overflowSawFailure?: boolean;
   scheduledWakeAt?: number;
+  blocked?: TransformBranchBlock;
   lastError?: string;
   updatedAt?: number;
 };
 
 export type TransformWorkerStatus = {
+  paused: boolean;
+  blocked?: TransformBranchBlock;
   pendingRetries: number;
   nextRetryAt?: number;
   lastError?: string;
@@ -223,17 +236,14 @@ async function guardedRun<T>(
   });
 }
 
-export function validateTransformReport(
-  raw: unknown,
+function validateTransformProvenance(
+  rawScript: unknown,
   plan: CountyPlan,
   datasetId: string,
   transformId: string,
   publicationGroup: string,
 ): { scriptPath: string; scriptSha256: string } {
-  const report = asRecord(raw, "transform report");
-  checkNoReportError(report, "transform");
-  eq("transform report command", report.command, "transform");
-  const script = asRecord(report.script, "transform report script");
+  const script = asRecord(rawScript, "transform report script");
   eq("transform provenance commit", script.commit, plan.configCommit);
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
@@ -252,10 +262,99 @@ export function validateTransformReport(
   return { scriptPath: script.path, scriptSha256: script.sha256 };
 }
 
-export function validateValidationReport(raw: unknown): void {
+export function validateTransformReport(
+  raw: unknown,
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+  expected?: { inputZip?: string; outputZip?: string },
+): { scriptPath: string; scriptSha256: string } {
+  const report = asRecord(raw, "transform report");
+  checkNoReportError(report, "transform");
+  if (Object.hasOwn(report, "outcome") || Object.hasOwn(report, "reason"))
+    throw Error("Successful transform report must not carry outcome or reason");
+  eq("transform report command", report.command, "transform");
+  if (report.mode !== undefined)
+    eq("transform report mode", report.mode, "handler");
+  if (expected?.inputZip !== undefined && report.input_zip !== undefined)
+    eq("transform report input_zip", report.input_zip, expected.inputZip);
+  if (expected?.outputZip !== undefined && report.output_zip !== undefined)
+    eq("transform report output_zip", report.output_zip, expected.outputZip);
+  return validateTransformProvenance(
+    report.script,
+    plan,
+    datasetId,
+    transformId,
+    publicationGroup,
+  );
+}
+
+const OUTCOME_REPORT_KEYS = new Set([
+  "command",
+  "mode",
+  "input_zip",
+  "script",
+  "outcome",
+  "reason",
+]);
+
+export type TransformNonProducingOutcome =
+  | "skipped"
+  | "rejected"
+  | "blocked"
+  | "retryable";
+
+export function validateTransformOutcomeReport(
+  raw: unknown,
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+  expectedInputZip: string,
+): { outcome: TransformNonProducingOutcome; reason: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const report = raw as Record<string, unknown>;
+  if (!Object.hasOwn(report, "outcome")) return null;
+  for (const key of Object.keys(report)) {
+    if (!OUTCOME_REPORT_KEYS.has(key))
+      throw Error("Unexpected field in transform outcome report: " + key);
+  }
+  eq("transform outcome command", report.command, "transform");
+  eq("transform outcome mode", report.mode, "handler");
+  eq("transform outcome input_zip", report.input_zip, expectedInputZip);
+  const outcome = report.outcome;
+  if (
+    outcome !== "skipped" &&
+    outcome !== "rejected" &&
+    outcome !== "blocked" &&
+    outcome !== "retryable"
+  )
+    throw Error("Invalid transform outcome: " + String(outcome));
+  if (
+    typeof report.reason !== "string" ||
+    !TRANSFORM_REASON_RE.test(report.reason)
+  )
+    throw Error("Invalid transform outcome reason: " + String(report.reason));
+  validateTransformProvenance(
+    report.script,
+    plan,
+    datasetId,
+    transformId,
+    publicationGroup,
+  );
+  return { outcome, reason: report.reason };
+}
+
+export function validateValidationReport(
+  raw: unknown,
+  expectedInput?: string,
+): void {
   const report = asRecord(raw, "validate report");
   checkNoReportError(report, "validate");
   eq("validate report command", report.command, "validate");
+  if (expectedInput !== undefined && report.input !== undefined)
+    eq("validate report input", report.input, expectedInput);
   if (report.valid !== true || report.error_count !== 0)
     throw Error("Validation failed: " + short(report));
   if (
@@ -264,6 +363,47 @@ export function validateValidationReport(raw: unknown): void {
     report.data_groups < 1
   )
     throw Error("Validation reported no valid data groups");
+}
+
+export function isGenuineValidationFailure(
+  res: { ok: boolean; report: unknown },
+  expectedInput?: string,
+): boolean {
+  if (res.ok) return false;
+  if (
+    !res.report ||
+    typeof res.report !== "object" ||
+    Array.isArray(res.report)
+  )
+    return false;
+  const report = res.report as Record<string, unknown>;
+  if (
+    Object.hasOwn(report, "error") ||
+    Object.hasOwn(report, "error_kind") ||
+    report.ok === true ||
+    report.passed === true
+  )
+    return false;
+  if (report.command !== "validate" || report.valid !== false) return false;
+  if (
+    typeof report.error_count !== "number" ||
+    !Number.isInteger(report.error_count) ||
+    report.error_count < 1
+  )
+    return false;
+  if (
+    typeof report.data_groups !== "number" ||
+    !Number.isInteger(report.data_groups) ||
+    report.data_groups < 0
+  )
+    return false;
+  if (
+    expectedInput !== undefined &&
+    report.input !== undefined &&
+    report.input !== expectedInput
+  )
+    return false;
+  return true;
 }
 
 export function validateAssemblyReport(
@@ -1162,8 +1302,10 @@ export function transformWorker(deps: {
         const state = await ctx.get<TransformWorkerState>("state");
         if (!state) return null;
         return {
+          paused: Boolean(state.blocked),
+          ...(state.blocked ? { blocked: state.blocked } : {}),
           pendingRetries: state.retries.length,
-          nextRetryAt: nextWorkerRetryAt(state),
+          nextRetryAt: state.blocked ? undefined : nextWorkerRetryAt(state),
           lastError: state.lastError,
           updatedAt: state.updatedAt,
         };
@@ -1201,6 +1343,7 @@ export function transformWorker(deps: {
               scanOffset: 0,
               retries: [],
             };
+          if (state.blocked) return;
           if (
             state.scheduledWakeAt !== undefined &&
             state.scheduledWakeAt <= now
@@ -1245,10 +1388,10 @@ export function transformWorker(deps: {
               offset: state.scanOffset,
               limit: PAGE_SIZE,
             });
+            if ((page.blocked ?? 0) > 0) return;
             const actionable = page.items.filter(
               (item) =>
-                item.status !== "completed" &&
-                item.status !== "failed" &&
+                (item.status === "ready" || item.status === "running") &&
                 !trackedRetryIds.has(item.archiveId),
             );
             const pageEnd = page.nextOffset ?? page.total;
@@ -1392,6 +1535,55 @@ export function transformWorker(deps: {
             removeRetry();
             return finish(now);
           }
+          if (consumer.status === "skipped") {
+            const updated = await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "skipped",
+              reason: consumer.reason,
+            });
+            maybeDispatchCleanup(updated);
+            removeRetry();
+            return finish(now);
+          }
+          const pauseBlocked = (
+            reason: string,
+            blockedAt: number,
+            updatedAt: number,
+          ) => {
+            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
+            if (advanceSweepTo !== undefined)
+              state.retrySweepOffset = advanceSweepTo;
+            removeRetry();
+            state.blocked = { reason, archiveId, blockedAt };
+            state.lastError = "blocked: " + reason;
+            delete state.scheduledWakeAt;
+            state.updatedAt = updatedAt;
+            ctx.set("state", state);
+          };
+
+          if (consumer.status === "rejected") {
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "rejected",
+              reason: consumer.reason,
+              error: consumer.lastError,
+            });
+            removeRetry();
+            return finish(now);
+          }
+          if (consumer.status === "blocked") {
+            const reason = consumer.reason!;
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "blocked",
+              reason,
+            });
+            pauseBlocked(reason, consumer.updatedAt, now);
+            return;
+          }
 
           await tracker.setTransformStatus({
             archiveId,
@@ -1399,7 +1591,20 @@ export function transformWorker(deps: {
             status: "running",
           });
 
-          const stepResult = await guardedRun(
+          type TransformStepValue =
+            | {
+                kind: "completed";
+                archive: StorageArchiveRef;
+                scriptPath: string;
+                scriptSha256: string;
+                cliVersion: string;
+              }
+            | { kind: "skipped"; reason: string }
+            | { kind: "rejected"; reason: string; diagnostics?: string }
+            | { kind: "blocked"; reason: string }
+            | { kind: "retryable"; reason: string };
+
+          const stepResult = await guardedRun<TransformStepValue>(
             ctx,
             "transform-validate-commit",
             verifyOwner,
@@ -1442,13 +1647,41 @@ export function transformWorker(deps: {
                   ],
                   timeoutMs,
                 );
-                if (!t.ok) throw Error("transform failed: " + short(t.report));
+                if (!t.ok) {
+                  const classified = validateTransformOutcomeReport(
+                    t.report,
+                    plan,
+                    datasetId,
+                    transformId,
+                    publicationGroup,
+                    inputZip,
+                  );
+                  if (classified) {
+                    const outExists = await lstat(outputZip).then(
+                      () => true,
+                      (e: NodeJS.ErrnoException) => {
+                        if (e.code === "ENOENT") return false;
+                        throw e;
+                      },
+                    );
+                    if (outExists)
+                      throw Error(
+                        "transform wrote output zip alongside non-producing outcome",
+                      );
+                    return {
+                      kind: classified.outcome,
+                      reason: classified.reason,
+                    };
+                  }
+                  throw Error("transform failed: " + short(t.report));
+                }
                 const { scriptPath, scriptSha256 } = validateTransformReport(
                   t.report,
                   plan,
                   datasetId,
                   transformId,
                   publicationGroup,
+                  { inputZip, outputZip },
                 );
                 const st = await lstat(outputZip).catch(() => null);
                 if (!st?.isFile() || st.size <= 0)
@@ -1458,8 +1691,18 @@ export function transformWorker(deps: {
                   ["validate", outputZip, "--output-csv", validateCsv],
                   timeoutMs,
                 );
-                if (!v.ok) throw Error("validate failed: " + short(v.report));
-                validateValidationReport(v.report);
+                if (!v.ok) {
+                  if (isGenuineValidationFailure(v, outputZip)) {
+                    const vr = v.report as Record<string, unknown>;
+                    return {
+                      kind: "rejected",
+                      reason: VALIDATION_FAILED_REASON,
+                      diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
+                    };
+                  }
+                  throw Error("validate failed: " + short(v.report));
+                }
+                validateValidationReport(v.report, outputZip);
 
                 await checkOwner();
                 // ponytail: transformArtifactKey is deterministic without runId,
@@ -1476,6 +1719,7 @@ export function transformWorker(deps: {
                   outputZip,
                 );
                 return {
+                  kind: "completed",
                   archive: committed.archive,
                   scriptPath,
                   scriptSha256,
@@ -1492,18 +1736,7 @@ export function transformWorker(deps: {
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
 
-          if (stepResult.outcome === "failed") {
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "failed",
-              error: stepResult.error,
-            });
-            const attempt =
-              (retryEntry?.attempt ??
-                (advanceSweepTo !== undefined
-                  ? (state.overflowAttempt ?? 1)
-                  : 0)) + 1;
+          const scheduleRetry = (attempt: number, error: string) => {
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
@@ -1518,7 +1751,101 @@ export function transformWorker(deps: {
               if (state.retrySweepOffset !== undefined)
                 state.overflowSawFailure = true;
             }
-            state.lastError = stepResult.error;
+            state.lastError = error;
+            return finish(finishedAt);
+          };
+
+          if (stepResult.outcome === "failed") {
+            const prevUnknown =
+              consumer.unknownAttempts ??
+              (consumer.status === "failed" && !consumer.reason
+                ? consumer.attempts
+                : 0);
+            const nextUnknown = prevUnknown + 1;
+            if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "rejected",
+                reason: RETRY_EXHAUSTED_REASON,
+                error: stepResult.error,
+                unknownAttempts: nextUnknown,
+              });
+              removeRetry();
+              if (state.retries.length === 0 && !state.retryOverflow)
+                delete state.lastError;
+              return finish(finishedAt);
+            }
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "failed",
+              error: stepResult.error,
+              unknownAttempts: nextUnknown,
+            });
+            const attempt = Math.max(
+              nextUnknown,
+              (retryEntry?.attempt ??
+                (advanceSweepTo !== undefined
+                  ? (state.overflowAttempt ?? 1)
+                  : 0)) + 1,
+            );
+            return scheduleRetry(attempt, stepResult.error);
+          }
+
+          if (stepResult.value.kind === "retryable") {
+            const error = "retryable: " + stepResult.value.reason;
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "failed",
+              reason: stepResult.value.reason,
+              error,
+            });
+            const attempt =
+              (retryEntry?.attempt ??
+                (advanceSweepTo !== undefined
+                  ? (state.overflowAttempt ?? 1)
+                  : 0)) + 1;
+            return scheduleRetry(attempt, error);
+          }
+
+          if (stepResult.value.kind === "skipped") {
+            const updated = await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "skipped",
+              reason: stepResult.value.reason,
+            });
+            maybeDispatchCleanup(updated);
+            removeRetry();
+            if (state.retries.length === 0 && !state.retryOverflow)
+              delete state.lastError;
+            return finish(finishedAt);
+          }
+
+          if (stepResult.value.kind === "blocked") {
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "blocked",
+              reason: stepResult.value.reason,
+            });
+            pauseBlocked(stepResult.value.reason, finishedAt, finishedAt);
+            return;
+          }
+
+          if (stepResult.value.kind === "rejected") {
+            await tracker.setTransformStatus({
+              archiveId,
+              transformId,
+              status: "rejected",
+              reason: stepResult.value.reason,
+              error: stepResult.value.diagnostics,
+            });
+            removeRetry();
+            if (state.retries.length === 0 && !state.retryOverflow)
+              delete state.lastError;
             return finish(finishedAt);
           }
 

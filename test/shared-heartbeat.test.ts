@@ -141,10 +141,27 @@ function trackerFor(
   plan: CountyPlan,
   datasetId: string,
   readyRecords: number,
-  transforms: DatasetTrackerStatus["counts"]["transforms"],
+  transforms: Record<
+    string,
+    Partial<DatasetTrackerStatus["counts"]["transforms"][string]>
+  >,
   extra: Partial<DatasetTrackerStatus> = {},
 ): DatasetTrackerStatus {
   const ds = plan.datasets[datasetId];
+  const normalizedTransforms = Object.fromEntries(
+    Object.entries(transforms).map(([id, tc]) => [
+      id,
+      {
+        ready: tc.ready ?? 0,
+        running: tc.running ?? 0,
+        failed: tc.failed ?? 0,
+        completed: tc.completed ?? 0,
+        skipped: tc.skipped ?? 0,
+        rejected: tc.rejected ?? 0,
+        blocked: tc.blocked ?? 0,
+      },
+    ]),
+  );
   return {
     meta: {
       county: {
@@ -163,7 +180,7 @@ function trackerFor(
           .map((transformId) => ({ transformId, publicationGroup: group })),
       ),
     },
-    counts: { readyRecords, transforms },
+    counts: { readyRecords, transforms: normalizedTransforms },
     assemblyReady: false,
     missingSources: [],
     ...extra,
@@ -701,7 +718,15 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
     counts: {
       readyRecords: 500,
       transforms: {
-        county: { ready: 300, running: 0, failed: 0, completed: 200 },
+        county: {
+          ready: 300,
+          running: 0,
+          failed: 0,
+          completed: 200,
+          skipped: 0,
+          rejected: 0,
+          blocked: 0,
+        },
       },
     },
     assembly: {
@@ -741,7 +766,15 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
     counts: {
       readyRecords: 500,
       transforms: {
-        county: { ready: 0, running: 0, failed: 0, completed: 500 },
+        county: {
+          ready: 0,
+          running: 0,
+          failed: 0,
+          completed: 500,
+          skipped: 0,
+          rejected: 0,
+          blocked: 0,
+        },
       },
     },
   };
