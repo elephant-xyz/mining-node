@@ -52,6 +52,7 @@ import {
   setupSharedNode,
   sha256,
   startRestate,
+  stepDelayed,
   taxOnlyCounty,
   taxOnlyPlan,
   tmpRoot,
@@ -253,11 +254,7 @@ test("reprocessing a RETRY_EXHAUSTED quarantined record grants a fresh 3-attempt
 
   await pinAndAdvance(h, c);
   await drainAll(h);
-  for (let i = 0; i < 2; i++) {
-    h.advanceClock(10_000);
-    await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-    await drainAll(h);
-  }
+  for (let i = 0; i < 2; i++) await stepDelayed(h, 10_000);
   assert.equal(taxCalls, 3);
 
   const archiveId = (await listWork(h, PINAL_DS, "tax", ["rejected"])).items[0]
@@ -282,9 +279,7 @@ test("reprocessing a RETRY_EXHAUSTED quarantined record grants a fresh 3-attempt
     1,
   );
 
-  h.advanceClock(10_000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 10_000);
   assert.equal(taxCalls, 5);
   assert.equal(
     (await archiveStatus(h, archiveId)).consumers[
@@ -293,9 +288,7 @@ test("reprocessing a RETRY_EXHAUSTED quarantined record grants a fresh 3-attempt
     2,
   );
 
-  h.advanceClock(10_000);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h);
+  await stepDelayed(h, 10_000);
   assert.equal(taxCalls, 6);
   assert.equal((await archiveStatus(h, archiveId)).cleanup.phase, "deleted");
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 1);
@@ -560,9 +553,7 @@ test("immediate wake and rewind recover rejected record under full retry overflo
 
   await pinAndAdvance(hB, cB);
   await drainAll(hB);
-  hB.advanceClock(5000);
-  await drainAll(hB, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(hB);
+  await stepDelayed(hB, 5000);
   assert.equal(p0Attempt, 2);
 
   const p0Id = (await listWork(hB, PINAL_DS, "tax", ["blocked"])).items[0]
@@ -1132,7 +1123,6 @@ test(
       {
         archiveId: rejId,
         transformId: "tax",
-        requestId: "priv-1",
         expectedStatus: "rejected",
       },
     );
@@ -1140,7 +1130,6 @@ test(
     assert.match(await privTracker.text(), /not public|private/i);
     const privArchive = await post(`/InputArchive/${rejId}/reprocessConsumer`, {
       consumerId: transformConsumerId("parcel_detail", "tax"),
-      requestId: "priv-2",
       expectedStatus: "rejected",
     });
     assert.ok(privArchive.status === 400 || privArchive.status === 403);

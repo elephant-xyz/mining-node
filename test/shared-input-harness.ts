@@ -898,6 +898,16 @@ export const drainAll = (
     opts?.maxSteps ?? 100,
   );
 
+export async function stepDelayed(
+  h: RuntimeHarness,
+  advanceMs: number,
+  maxSteps = 200,
+) {
+  h.advanceClock(advanceMs);
+  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
+  await drainAll(h, { maxSteps });
+}
+
 export async function pinAndAdvance(
   h: RuntimeHarness,
   c: SharedInputCountyConfig & { county: string },

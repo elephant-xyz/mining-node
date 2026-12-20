@@ -61,6 +61,7 @@ import {
   planReport as pinalPlanReport,
   setupSharedNode,
   startRestate,
+  stepDelayed,
   taxOnlyCounty,
   taxOnlyPlan,
   tmpRoot,
@@ -69,18 +70,7 @@ import {
   wakeTransform,
   workerStatus,
   writeOwner,
-  type RuntimeHarness,
 } from "./shared-input-harness.ts";
-
-async function stepDelayed(
-  h: RuntimeHarness,
-  advanceMs: number,
-  maxSteps = 200,
-) {
-  h.advanceClock(advanceMs);
-  await drainAll(h, { includeDelayed: true, maxSteps: 1 });
-  await drainAll(h, { maxSteps });
-}
 
 test("missing sale skip does not interfere with County+Tax publishing, releases only its own reader, and never retries", async (t) => {
   const root = await tmpRoot(t, "outcome-skip-");
