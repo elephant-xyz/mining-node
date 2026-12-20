@@ -56,6 +56,7 @@ export type HarnessHooks = {
     name: string,
   ) => Promise<void> | void;
   beforeInvoke?: (service: string, key: string, method: string) => void;
+  onGet?: (service: string, key: string, stateKey: string) => void;
 };
 
 export const COMMIT_A = "a".repeat(40);
@@ -123,6 +124,7 @@ export function createRuntimeHarness(
       key,
       get: async (k: string) => {
         guard("get");
+        hooks?.onGet?.(service, key, k);
         return structuredClone(state.get(k) ?? null);
       },
       set: (k: string, v: unknown) => {
@@ -176,6 +178,7 @@ export function createRuntimeHarness(
   return {
     invoke,
     sent,
+    stores,
     advanceClock(ms: number) {
       now += ms;
     },

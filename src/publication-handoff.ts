@@ -66,6 +66,11 @@ export type PublicationHandoffPage = {
   total: number;
 };
 
+export type PinSlotLookup =
+  | { status: "present"; record: ValidatedOutputRecord }
+  | { status: "absent" }
+  | { status: "unknown" };
+
 function fail(message: string): never {
   throw new r.TerminalError(message);
 }
@@ -212,6 +217,9 @@ export const publicationHandoff = r.object({
         ctx.set("work:" + workId, record);
         ctx.set(`pinWork:${input.configCommit}:${pinCount}`, workId);
         ctx.set(pinCountKey, pinCount + 1);
+        if (pinCount === 0)
+          ctx.set("pinSlotIndexed:" + input.configCommit, true);
+        ctx.set(`pinSlot:${input.configCommit}:${slotId}`, workId);
         if (!existingSlot) {
           ctx.set("slotIdx:" + meta.slotCount, slotId);
           meta.slotCount++;
@@ -261,11 +269,43 @@ export const publicationHandoff = r.object({
     lookupSlot: r.handlers.object.shared(
       async (
         ctx: r.ObjectSharedContext,
-        slotId: string,
-      ): Promise<ValidatedOutputRecord | null> => {
-        assertNonEmptyString(slotId, "slotId");
-        const workId = await ctx.get<string>("slot:" + slotId);
-        return workId ? ctx.get<ValidatedOutputRecord>("work:" + workId) : null;
+        input: { configCommit: string; slotId: string },
+      ): Promise<PinSlotLookup> => {
+        assertFullCommit(input?.configCommit);
+        assertNonEmptyString(input?.slotId, "slotId");
+        const { configCommit, slotId } = input;
+        const pinWorkId = await ctx.get<string>(
+          `pinSlot:${configCommit}:${slotId}`,
+        );
+        if (pinWorkId) {
+          const record = await ctx.get<ValidatedOutputRecord>(
+            "work:" + pinWorkId,
+          );
+          if (
+            !record ||
+            record.configCommit !== configCommit ||
+            record.slotId !== slotId
+          )
+            fail("Missing or inconsistent indexed output for " + pinWorkId);
+          return { status: "present", record };
+        }
+        const pinCount =
+          (await ctx.get<number>("pinCount:" + configCommit)) ?? 0;
+        if (pinCount <= 0) return { status: "absent" };
+        if ((await ctx.get<boolean>("pinSlotIndexed:" + configCommit)) === true)
+          return { status: "absent" };
+        // ponytail: pre-index persisted pins lack pinSlot:* history; fail closed
+        // as "unknown" when another pin holds the slot instead of scanning pinWork:*.
+        const latestWorkId = await ctx.get<string>("slot:" + slotId);
+        if (!latestWorkId) return { status: "absent" };
+        const latest = await ctx.get<ValidatedOutputRecord>(
+          "work:" + latestWorkId,
+        );
+        if (!latest || latest.slotId !== slotId)
+          fail("Missing or inconsistent indexed output for " + latestWorkId);
+        return latest.configCommit === configCommit
+          ? { status: "present", record: latest }
+          : { status: "unknown" };
       },
     ),
     status: r.handlers.object.shared(
