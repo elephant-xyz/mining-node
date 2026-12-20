@@ -2100,15 +2100,20 @@ export function transformWorker(
             transformId,
             recordKey: record.recordKey,
           });
-          const slotOutput = await ctx
+          const slotLookup = await ctx
             .objectClient(
               publicationHandoff,
               publicationHandoffKey(fips, publicationGroup),
             )
-            .lookupSlot(slotId);
-          if (slotOutput?.configCommit === configCommit)
+            .lookupSlot({ configCommit, slotId });
+          if (slotLookup === "present")
             fail(
               `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
+              409,
+            );
+          if (slotLookup === "unknown")
+            fail(
+              `Cannot verify absence of validated output for slot ${slotId} on pre-index pin ${configCommit}`,
               409,
             );
 
