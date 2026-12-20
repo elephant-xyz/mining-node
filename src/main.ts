@@ -6,6 +6,44 @@ import { readConfig } from "./config.ts";
 import { services } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
 
+const PORT_ENV = [
+  "MINING_RESTATE_ADMIN_PORT",
+  "MINING_RESTATE_INGRESS_PORT",
+  "MINING_WORKER_PORT",
+] as const;
+
+function parsePort(name: string, raw: string): number {
+  const port = /^[1-9]\d{0,4}$/.test(raw) ? Number(raw) : 0;
+  if (port < 1 || port > 65535)
+    throw Error(`${name} must be a canonical decimal port in 1..65535`);
+  return port;
+}
+
+export function runtimePorts(env: NodeJS.ProcessEnv = process.env) {
+  const values = PORT_ENV.map((name) => env[name]);
+  const present = values.filter((v) => v !== undefined).length;
+  if (present === 0)
+    return {
+      admin: "http://127.0.0.1:19070",
+      ingress: "http://127.0.0.1:18080",
+      port: 19080,
+    };
+  if (present !== PORT_ENV.length)
+    throw Error(
+      `Set all three port overrides together: ${PORT_ENV.join(", ")}`,
+    );
+  const [adminPort, ingressPort, port] = PORT_ENV.map((name, i) =>
+    parsePort(name, values[i]!),
+  );
+  if (new Set([adminPort, ingressPort, port]).size !== PORT_ENV.length)
+    throw Error(`Port overrides must be distinct: ${PORT_ENV.join(", ")}`);
+  return {
+    admin: "http://127.0.0.1:" + adminPort,
+    ingress: "http://127.0.0.1:" + ingressPort,
+    port,
+  };
+}
+
 export async function start({
   config,
   admin,
