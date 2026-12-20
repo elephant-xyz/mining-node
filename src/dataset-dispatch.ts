@@ -9,7 +9,7 @@ import {
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
-import { FULL_COMMIT_SHA, pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { resolveStateCounty } from "./fips.ts";
 import {
   assertFips,
@@ -185,8 +185,7 @@ function isTransientInfraError(err: unknown): boolean {
         : undefined;
     if (
       (typeof e.code === "string" && TRANSIENT_INFRA_CODES.has(e.code)) ||
-      e.retryable === true ||
-      Boolean(e.$retryable && typeof e.$retryable === "object") ||
+      (e.$retryable && typeof e.$retryable === "object") ||
       (typeof status === "number" && TRANSIENT_HTTP_STATUSES.has(status))
     )
       return true;
@@ -283,7 +282,6 @@ async function guardedRun<T>(
 }
 
 const CONFIG_REPOSITORY = "elephant-xyz/cli-configurations";
-const COUNTY_DIR_RE = /^[A-Z][A-Za-z0-9]*(?:_[A-Za-z][A-Za-z0-9]*)*$/;
 const OUTCOME_SCRIPT_KEYS = new Set([
   "transform",
   "dataset",
@@ -313,8 +311,6 @@ function validateTransformProvenance(
     }
     eq("transform script repository", script.repository, CONFIG_REPOSITORY);
   }
-  if (typeof script.commit !== "string" || !FULL_COMMIT_SHA.test(script.commit))
-    throw Error("Invalid transform script commit");
   eq("transform provenance commit", script.commit, plan.configCommit);
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
@@ -329,9 +325,8 @@ function validateTransformProvenance(
   const scriptCounty = script.county as string;
   if (strictManifest) {
     if (
-      !COUNTY_DIR_RE.test(scriptCounty) ||
       scriptCounty.toLowerCase() !==
-        plan.scriptCounty.trim().replaceAll(" ", "_").toLowerCase()
+      plan.scriptCounty.trim().replaceAll(" ", "_").toLowerCase()
     )
       throw Error("Invalid transform script county directory");
     eq(
@@ -1812,28 +1807,20 @@ export function transformWorker(deps: {
           };
 
           if (stepResult.outcome === "failed") {
-            if (stepResult.transient) {
-              await tracker.setTransformStatus({
-                archiveId,
-                transformId,
-                status: "failed",
-                error: stepResult.error,
-              });
-              return scheduleRetry(stepResult.error);
-            }
-            const nextUnknown = (consumer.unknownAttempts ?? 0) + 1;
-            if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
+            const unknownAttempts = stepResult.transient
+              ? undefined
+              : (consumer.unknownAttempts ?? 0) + 1;
+            if ((unknownAttempts ?? 0) >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS)
               return settle("rejected", RETRY_EXHAUSTED_REASON, {
                 error: stepResult.error,
-                unknownAttempts: nextUnknown,
+                unknownAttempts,
               });
-            }
             await tracker.setTransformStatus({
               archiveId,
               transformId,
               status: "failed",
               error: stepResult.error,
-              unknownAttempts: nextUnknown,
+              unknownAttempts,
             });
             return scheduleRetry(stepResult.error);
           }

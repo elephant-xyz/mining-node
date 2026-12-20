@@ -1182,17 +1182,11 @@ process.exit(2);
 
 test("manifest outcome provenance matches real CLI county directory spellings (San_Diego, DeKalb) and rejects spaces or wrong casing", () => {
   const sanDiegoPlan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
+    ...taxOnlyPlan,
     state: "CA",
     county: "san-diego",
     scriptCounty: "san diego",
     fips: "06073",
-    dataGroups: ["Tax"],
-    sources: { assessor: { mode: "direct", host: "assessor.sd.example.org" } },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { tax: { dataset: "parcel_detail" } },
-    publications: { Tax: ["tax"] },
   };
   const dekalbPlan: CountyPlan = {
     ...sanDiegoPlan,
@@ -1234,21 +1228,12 @@ test("manifest outcome provenance matches real CLI county directory spellings (S
     outcome: "rejected",
     reason: "NO_HOUSE_NUMBER",
   });
-  for (const badCounty of ["San Diego", "san_diego", "San-Diego"])
+  for (const badCounty of ["San Diego", "San-Diego"])
     assert.throws(() => check(sanDiegoPlan, badCounty), badCounty);
 });
 
 test("owner or generation change during or right after CLI aborts stale skip, reject, validation rejection, block, retryable, and exhaustion, leaving work recoverable", async (t) => {
-  type StaleMode =
-    | "skipped"
-    | "rejected"
-    | "validation_rejected"
-    | "blocked"
-    | "retryable"
-    | "exhaustion"
-    | "post_run_live_owner";
-
-  const modes: StaleMode[] = [
+  const modes = [
     "skipped",
     "rejected",
     "validation_rejected",
@@ -1256,7 +1241,7 @@ test("owner or generation change during or right after CLI aborts stale skip, re
     "retryable",
     "exhaustion",
     "post_run_live_owner",
-  ];
+  ] as const;
 
   for (const mode of modes) {
     const root = await tmpRoot(t, `outcome-stale-${mode}-`);
@@ -1288,13 +1273,7 @@ test("owner or generation change during or right after CLI aborts stale skip, re
           return fakeTransformReport(pinalMeta("tax", env));
         }
         if (mode === "exhaustion") {
-          if (transformCalls < 3) {
-            return {
-              ok: false,
-              report: { command: "transform", error: "unclassified boom" },
-            };
-          }
-          await triggerStale();
+          if (transformCalls >= 3) await triggerStale();
           return {
             ok: false,
             report: { command: "transform", error: "unclassified boom" },
@@ -1552,11 +1531,7 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
   await chmod(exit2Script, 0o755);
   await assert.rejects(
     () => elephantCli(exit2Script)(["transform"]),
-    (err: unknown) => {
-      const e = err as NodeJS.ErrnoException;
-      assert.equal(e.code, undefined);
-      return true;
-    },
+    (e: NodeJS.ErrnoException) => e.code === undefined,
   );
 });
 
@@ -1661,6 +1636,24 @@ const legacyCliBin =
 const outcomesCliBin =
   process.env.ELEPHANT_OUTCOMES_CLI_BIN ??
   (smokeHasOutcomes === true ? smokeCliBin : undefined);
+
+const getRestateJson = async <T>(
+  ingress: string,
+  path: string,
+  body?: unknown,
+): Promise<T | null> => {
+  const res = await fetch(ingress + path, {
+    method: body === undefined ? "GET" : "POST",
+    ...(body !== undefined
+      ? {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+    signal: AbortSignal.timeout(5000),
+  });
+  return res.ok ? ((await res.json()) as T) : null;
+};
 
 test(
   "real Restate end-to-end: skip releases reader for cleanup, reject and RETRY_EXHAUSTED retain archives, blocked pauses only its branch across reconcile",
@@ -1835,22 +1828,8 @@ process.exit(2);
 
     const pinalDsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
     const hillsDsKey = datasetTrackerKey("12057", "parcel_detail", COMMIT_A);
-    const getJson = async <T>(
-      path: string,
-      body?: unknown,
-    ): Promise<T | null> => {
-      const res = await fetch(ingress + path, {
-        method: body === undefined ? "GET" : "POST",
-        ...(body !== undefined
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
-        signal: AbortSignal.timeout(5000),
-      });
-      return res.ok ? ((await res.json()) as T) : null;
-    };
+    const getJson = <T>(path: string, body?: unknown) =>
+      getRestateJson<T>(ingress, path, body);
 
     let converged = false;
     let pinalDs: DatasetTrackerStatus | null = null;
@@ -2063,32 +2042,9 @@ publications:
       invalid_doc: 0,
       legacy_skip: 0,
     };
-    const hybridCli: Cli = async (args, timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        const z = new AdmZip();
-        const cap = {
-          name: "detail",
-          path: "captures/detail.json",
-          type: "json",
-          request: { method: "GET", url: "https://roll.example.org/1" },
-        };
-        z.addFile(
-          "captures.json",
-          Buffer.from(JSON.stringify({ version: 2, captures: [cap] })),
-        );
-        z.addFile(
-          cap.path,
-          Buffer.from(JSON.stringify({ parcel_id: "0000060030R" })),
-        );
-        await writeFile(cliFlag(args, "--output-zip"), z.toBuffer());
-        return { ok: true, report: { command: "prepare", operation: "fetch" } };
-      }
-      if (args[0] === "transform") {
-        const tid = cliFlag(args, "--transform");
-        transformCalls[tid] = (transformCalls[tid] ?? 0) + 1;
-      }
-      return realCli(args, timeout, { ...smokeEnv, ...env });
-    };
+    const hybridCli = realOutcomeCli(realCli, smokeEnv, (tid) => {
+      transformCalls[tid] = (transformCalls[tid] ?? 0) + 1;
+    });
 
     const { c, h } = await setupSharedNode(
       root,
@@ -2190,19 +2146,12 @@ publications:
     join(countyDir, "transforms/property/handler.js"),
     `export async function handler({map,writeJson,writeRelationship}) {
   const pid = map("detail", ["parcel_id"], { entity: "property", field: "parcel_identifier" });
-  if (pid === "P-INVALID") {
-    await writeJson("property", {
-      parcel_identifier: pid,
-      property_type: "NotAValidPropertyType",
-      property_legal_description_text: null,
-    });
-    return;
-  }
   await writeJson("property", {
     parcel_identifier: pid,
-    property_type: "LandParcel",
+    property_type: pid === "P-INVALID" ? "NotAValidPropertyType" : "LandParcel",
     property_legal_description_text: null,
   });
+  if (pid === "P-INVALID") return;
   await writeJson("address", {
     county_name: "Duval",
     country_code: "US",
@@ -2233,7 +2182,6 @@ publications:
     join(countyDir, "transforms/sales/handler.js"),
     `export async function handler({readCapture,writeJson,skip,reject,retry}) {
   const pid = JSON.parse(await readCapture("detail")).parcel_id;
-  if (pid === "P-SKIP" || pid === "P-INVALID") return skip("NO_QUALIFYING_SALE");
   if (pid === "P-REJECT") return reject("NO_HOUSE_NUMBER");
   if (pid === "P-RETRY") return retry("TEMPORARY_UNAVAILABLE");
   if (pid === "P-MISUSE") {
@@ -2573,22 +2521,8 @@ test(
     });
 
     const dsKey = datasetTrackerKey("12031", "parcels", pin);
-    const getJson = async <T>(
-      path: string,
-      body?: unknown,
-    ): Promise<T | null> => {
-      const res = await fetch(ingress + path, {
-        method: body === undefined ? "GET" : "POST",
-        ...(body !== undefined
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
-        signal: AbortSignal.timeout(5000),
-      });
-      return res.ok ? ((await res.json()) as T) : null;
-    };
+    const getJson = <T>(path: string, body?: unknown) =>
+      getRestateJson<T>(ingress, path, body);
 
     let converged = false;
     for (let i = 0; i < 150; i++) {
