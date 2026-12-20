@@ -35,6 +35,7 @@ import {
   advanceSource,
   archiveStatus,
   cliFlag,
+  drainSent,
   fakeAtlas,
   fakePublishCli,
   fakeTransformOutcomeReport as outcomeReport,
@@ -118,22 +119,16 @@ const workerStatus = (
     "status",
   );
 
-async function drainAll(
+const drainAll = (
   h: RuntimeHarness,
   opts?: { includeDelayed?: boolean; maxSteps?: number },
-) {
-  const maxSteps = opts?.maxSteps ?? 100;
-  let steps = 0;
-  while (steps < maxSteps) {
-    const idx = h.sent.findIndex((m) => opts?.includeDelayed || !m.delayMs);
-    if (idx === -1) break;
-    const msg = h.sent.splice(idx, 1)[0];
-    if (msg.to === "HarvestFleet") continue;
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
-    steps++;
-  }
-  return steps;
-}
+) =>
+  drainSent(
+    h,
+    (m) =>
+      m.to !== "HarvestFleet" && (Boolean(opts?.includeDelayed) || !m.delayMs),
+    opts?.maxSteps ?? 100,
+  );
 
 async function stepDelayed(
   h: RuntimeHarness,
@@ -261,12 +256,16 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
   const skippedPage = await listWork(h, dsKey, "sales_history", ["skipped"]);
   assert.equal(skippedPage.items.length, 1);
   assert.equal(skippedPage.items[0].archiveId, archiveId);
-  assert.equal(skippedPage.items[0].reason, "NO_QUALIFYING_SALE");
 
   const arcFinal = await archiveStatus(h, archiveId);
   assert.equal(arcFinal.cleanupEligible, true);
   assert.deepEqual(arcFinal.retainedBy, []);
   assert.equal(arcFinal.cleanup.phase, "deleted");
+  assert.equal(
+    arcFinal.consumers[transformConsumerId("parcel_detail", "sales_history")]
+      .reason,
+    "NO_QUALIFYING_SALE",
+  );
 
   assert.equal(await outputsCount(h, "04021", "County", COMMIT_A), 1);
   assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 1);
@@ -439,10 +438,7 @@ test("explicit reject and genuine valid:false validation failures reject and ret
   assert.equal(ds.counts.transforms.sales_history.completed, 3);
 
   const rejectedPage = await listWork(h, dsKey, "county", ["rejected"]);
-  assert.deepEqual(
-    rejectedPage.items.map((i) => i.reason),
-    ["NO_HOUSE_NUMBER", "VALIDATION_FAILED"],
-  );
+  assert.equal(rejectedPage.items.length, 2);
 
   const [noAddrArcId, invalidDocArcId] = rejectedPage.items.map(
     (i) => i.archiveId,
@@ -559,20 +555,13 @@ test("known temporary retryable retries beyond three attempts with exponential b
   const [tempArcId, unkArcId] = work1.items.map((i) => i.archiveId);
   assert.equal(attempts.get("P-TEMP"), 1);
   assert.equal(attempts.get("P-UNKNOWN"), 1);
-  assert.equal(work1.items[0].reason, "TEMPORARY_UNAVAILABLE");
-  assert.equal(work1.items[1].reason, undefined);
-  assert.equal(
-    (await archiveStatus(h, tempArcId)).consumers[
-      transformConsumerId("parcel_detail", "tax")
-    ].unknownAttempts ?? 0,
-    0,
-  );
-  assert.equal(
-    (await archiveStatus(h, unkArcId)).consumers[
-      transformConsumerId("parcel_detail", "tax")
-    ].unknownAttempts,
-    1,
-  );
+  const taxCid = transformConsumerId("parcel_detail", "tax");
+  const tempC1 = (await archiveStatus(h, tempArcId)).consumers[taxCid];
+  const unkC1 = (await archiveStatus(h, unkArcId)).consumers[taxCid];
+  assert.equal(tempC1.reason, "TEMPORARY_UNAVAILABLE");
+  assert.equal(tempC1.unknownAttempts ?? 0, 0);
+  assert.equal(unkC1.reason, undefined);
+  assert.equal(unkC1.unknownAttempts, 1);
 
   await stepDelayed(h, 1000);
   assert.equal(attempts.get("P-TEMP"), 2);
@@ -606,7 +595,6 @@ test("known temporary retryable retries beyond three attempts with exponential b
 
   const rejPage = await listWork(h, dsKey, "tax", ["rejected"]);
   assert.equal(rejPage.items[0].archiveId, unkArcId);
-  assert.equal(rejPage.items[0].reason, "RETRY_EXHAUSTED");
 
   const twStatus = await workerStatus(h, "04021", "parcel_detail", "tax");
   assert.equal(twStatus.pendingRetries, 0);
@@ -688,6 +676,39 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
   const twDone = await workerStatus(h, "04021", "parcel_detail", "tax");
   assert.equal(twDone.pendingRetries, 0);
   assert.equal(twDone.nextRetryAt, undefined);
+  assert.equal(twDone.lastError, undefined);
+
+  // All-unknown overflow (>50 records all exhausting through overflow) must also
+  // clear worker lastError once every record settles to RETRY_EXHAUSTED.
+  const root2 = await tmpRoot(t, "outcome-overflow-all-unk-");
+  const list2 = join(root2, "pinal.csv");
+  const rows2 = Array.from({ length: 52 }, (_, i) => `U-${i + 1}`);
+  await writeFile(list2, ["parcel_id", ...rows2].join("\n") + "\n");
+  const allUnkCli: Cli = async (args) => {
+    if (args[0] === "prepare" && args[1] === "fetch")
+      return handleFakeFetch(args, (row) => row);
+    if (args[0] === "transform")
+      return { ok: false, report: { command: "transform", error: "crash" } };
+    throw Error("Unexpected CLI args: " + args.join(" "));
+  };
+  const { c: c2, h: h2 } = await setupSharedNode(
+    root2,
+    "pinal",
+    taxOnlyCounty(list2, 100),
+    allUnkCli,
+  );
+  await advanceSource(h2, c2, taxOnlyPlan, "assessor");
+  await drainAll(h2, { maxSteps: 200 });
+  await stepDelayed(h2, 1000);
+  await stepDelayed(h2, 2000);
+  await stepDelayed(h2, 4000);
+  const ds2 = await trackerStatus(h2, dsKey);
+  assert.equal(ds2.counts.transforms.tax.rejected, 52);
+  assert.equal(ds2.counts.transforms.tax.failed, 0);
+  const tw2 = await workerStatus(h2, "04021", "parcel_detail", "tax");
+  assert.equal(tw2.pendingRetries, 0);
+  assert.equal(tw2.nextRetryAt, undefined);
+  assert.equal(tw2.lastError, undefined);
 });
 
 test("blocked outcome pauses only that transform branch across new records, wakes, and reconcile while siblings continue and evidence stays retained", async (t) => {
@@ -757,7 +778,6 @@ test("blocked outcome pauses only that transform branch across new records, wake
   const blockedPage = await listWork(h, dsKey, "sales_history", ["blocked"]);
   assert.equal(blockedPage.blocked, 1);
   assert.equal(blockedPage.items.length, 1);
-  assert.equal(blockedPage.items[0].reason, "INCOMPATIBLE_HANDLER");
   const blockedArcId = blockedPage.items[0].archiveId;
 
   const salesKey = transformWorkerKey(
@@ -1024,8 +1044,12 @@ test("fail-closed matrix: malformed, contradictory, spoofed, output-writing, or 
     const ds3 = await trackerStatus(h, dsKey);
     assert.equal(ds3.counts.transforms.tax.rejected, 1, tc.name);
     assert.equal(ds3.counts.transforms.tax.failed, 0, tc.name);
+    const rejArcId = (await listWork(h, dsKey, "tax", ["rejected"])).items[0]
+      .archiveId;
     assert.equal(
-      (await listWork(h, dsKey, "tax", ["rejected"])).items[0].reason,
+      (await archiveStatus(h, rejArcId)).consumers[
+        transformConsumerId("parcel_detail", "tax")
+      ].reason,
       "RETRY_EXHAUSTED",
       tc.name,
     );
@@ -1354,7 +1378,6 @@ process.exit(2);
       `/DatasetTracker/${pinalDsKey}/listTransformWork`,
       { transformId: "sales_history", statuses: ["skipped"] },
     );
-    assert.equal(skippedWork?.items[0].reason, "NO_QUALIFYING_SALE");
     const skipArcId = skippedWork!.items[0].archiveId;
     let skipDeleted = false;
     for (let i = 0; i < 50; i++) {
@@ -1362,6 +1385,11 @@ process.exit(2);
         `/InputArchive/${skipArcId}/status`,
       );
       if (arc?.cleanupEligible && arc.cleanup.phase === "deleted") {
+        assert.equal(
+          arc.consumers[transformConsumerId("parcel_detail", "sales_history")]
+            .reason,
+          "NO_QUALIFYING_SALE",
+        );
         skipDeleted = true;
         break;
       }
@@ -1373,10 +1401,7 @@ process.exit(2);
       `/DatasetTracker/${pinalDsKey}/listTransformWork`,
       { transformId: "sales_history", statuses: ["rejected"] },
     );
-    assert.deepEqual(rejectedWork!.items.map((i) => i.reason).sort(), [
-      "NO_HOUSE_NUMBER",
-      "RETRY_EXHAUSTED",
-    ]);
+    const rejectedReasons: (string | undefined)[] = [];
     for (const item of rejectedWork!.items) {
       const arc = await getJson<InputArchiveStatus>(
         `/InputArchive/${item.archiveId}/status`,
@@ -1385,9 +1410,10 @@ process.exit(2);
       assert.deepEqual(arc?.retainedBy, [
         transformConsumerId("parcel_detail", "sales_history"),
       ]);
-      if (item.reason === "RETRY_EXHAUSTED") {
-        const consumer =
-          arc!.consumers[transformConsumerId("parcel_detail", "sales_history")];
+      const consumer =
+        arc!.consumers[transformConsumerId("parcel_detail", "sales_history")];
+      rejectedReasons.push(consumer.reason);
+      if (consumer.reason === "RETRY_EXHAUSTED") {
         assert.equal(consumer.unknownAttempts, 3);
         assert.match(
           consumer.lastError ?? "",
@@ -1395,6 +1421,10 @@ process.exit(2);
         );
       }
     }
+    assert.deepEqual(rejectedReasons.sort(), [
+      "NO_HOUSE_NUMBER",
+      "RETRY_EXHAUSTED",
+    ]);
 
     const hillsTw = await getJson<TransformWorkerStatus>(
       `/TransformWorker/${transformWorkerKey("12057", "parcel_detail", "county", COMMIT_A)}/status`,
@@ -1591,12 +1621,20 @@ publications:
     assert.equal(ds.counts.transforms.legacy_skip.failed, 0);
 
     const invPage = await listWork(h, dsKey, "invalid_doc", ["rejected"]);
-    assert.equal(invPage.items[0].reason, "VALIDATION_FAILED");
     const legPage = await listWork(h, dsKey, "legacy_skip", ["rejected"]);
-    assert.equal(legPage.items[0].reason, "RETRY_EXHAUSTED");
+    assert.equal(invPage.items.length, 1);
+    assert.equal(legPage.items.length, 1);
 
     const arc = await archiveStatus(h, invPage.items[0].archiveId);
     assert.equal(arc.cleanupEligible, false);
+    assert.equal(
+      arc.consumers[transformConsumerId("parcels", "invalid_doc")].reason,
+      "VALIDATION_FAILED",
+    );
+    assert.equal(
+      arc.consumers[transformConsumerId("parcels", "legacy_skip")].reason,
+      "RETRY_EXHAUSTED",
+    );
     assert.equal(
       arc.consumers[transformConsumerId("parcels", "legacy_skip")]
         .unknownAttempts,

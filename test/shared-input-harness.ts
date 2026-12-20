@@ -779,6 +779,22 @@ export const wakeTransform = (
     { c, plan, datasetId, transformId, publicationGroup },
   );
 
+export async function drainSent(
+  h: RuntimeHarness,
+  match: (m: RuntimeHarness["sent"][number]) => boolean,
+  maxSteps = 200,
+) {
+  let steps = 0;
+  while (steps < maxSteps) {
+    const idx = h.sent.findIndex(match);
+    if (idx === -1) break;
+    const [msg] = h.sent.splice(idx, 1);
+    steps++;
+    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+  }
+  return steps;
+}
+
 export async function startRestate(
   t: TestContext,
   binary: string,

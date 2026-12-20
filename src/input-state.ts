@@ -261,7 +261,6 @@ export type TransformWorkItem = {
   archiveId: string;
   status: TransformStatus;
   index: number;
-  reason?: string;
 };
 
 export type TransformWorkPage = {
@@ -271,7 +270,7 @@ export type TransformWorkPage = {
   blocked?: number;
 };
 
-export function assertTransformReason(value: unknown): asserts value is string {
+function assertTransformReason(value: unknown): asserts value is string {
   if (typeof value !== "string" || !TRANSFORM_REASON_RE.test(value))
     fail(`Invalid transform reason: ${String(value)}`);
 }
@@ -1342,23 +1341,6 @@ export const datasetTracker = r.object({
           ctx.set("recState:" + input.archiveId, recState);
           ctx.set("counts", counts);
         }
-        if (
-          input.reason !== undefined ||
-          prev === "failed" ||
-          isReasonRequiredStatus(prev)
-        ) {
-          const reasonKey = "recReason:" + input.archiveId;
-          const reasons =
-            (await ctx.get<Record<string, string>>(reasonKey)) ?? {};
-          const before = reasons[input.transformId];
-          if (input.reason !== undefined)
-            reasons[input.transformId] = input.reason;
-          else if (input.status !== "ready") delete reasons[input.transformId];
-          if (reasons[input.transformId] !== before) {
-            if (Object.keys(reasons).length > 0) ctx.set(reasonKey, reasons);
-            else ctx.clear(reasonKey);
-          }
-        }
         return updated;
       },
     ),
@@ -1428,9 +1410,8 @@ export const datasetTracker = r.object({
           limit?: number;
         },
       ): Promise<TransformWorkPage> => {
-        const rawCounts = await ctx.get<DatasetCounts>("counts");
-        if (!rawCounts) return { items: [], nextOffset: null, total: 0 };
-        const counts = normalizeDatasetCounts(rawCounts);
+        const counts = await ctx.get<DatasetCounts>("counts");
+        if (!counts) return { items: [], nextOffset: null, total: 0 };
         if (!Object.hasOwn(counts.transforms, input.transformId))
           fail("Unknown transform: " + input.transformId);
         const { start } = clampPage(input.offset, input.limit);
@@ -1446,37 +1427,20 @@ export const datasetTracker = r.object({
           ctx.get<Record<string, TransformStatus>>("recState:" + id),
         );
         const items: TransformWorkItem[] = [];
-        const reasonReads: {
-          item: TransformWorkItem;
-          read: Promise<Record<string, string> | null>;
-        }[] = [];
         for (let i = 0; i < page.archiveIds.length; i++) {
           const status = (await states[i])?.[input.transformId];
           if (!status || (wanted && !wanted.has(status))) continue;
-          const item: TransformWorkItem = {
+          items.push({
             archiveId: page.archiveIds[i],
             status,
             index: start + i,
-          };
-          items.push(item);
-          if (isReasonRequiredStatus(status) || status === "failed") {
-            reasonReads.push({
-              item,
-              read: ctx.get<Record<string, string>>(
-                "recReason:" + page.archiveIds[i],
-              ),
-            });
-          }
-        }
-        for (const { item, read } of reasonReads) {
-          const reason = (await read)?.[input.transformId];
-          if (reason !== undefined) item.reason = reason;
+          });
         }
         return {
           items,
           nextOffset: page.nextOffset,
           total: page.total,
-          blocked: counts.transforms[input.transformId].blocked,
+          blocked: counts.transforms[input.transformId].blocked ?? 0,
         };
       },
     ),

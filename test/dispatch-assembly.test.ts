@@ -55,6 +55,7 @@ import {
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
+  drainSent,
   fakeAssembleReport,
   fakeTransformOutcomeReport,
   fakeTransformReport,
@@ -182,24 +183,17 @@ function makeOutputArchive(params: {
   };
 }
 
-async function drainDispatch(
+const drainDispatch = (
   h: Harness,
   { maxSteps = 200, includeDelayed = false } = {},
-) {
-  let steps = 0;
-  while (steps < maxSteps) {
-    const idx = h.sent.findIndex(
-      (m) =>
-        (m.to === "TransformWorker" || m.to === "DatasetAssembler") &&
-        (includeDelayed || !m.delayMs),
-    );
-    if (idx === -1) break;
-    const [msg] = h.sent.splice(idx, 1);
-    steps++;
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
-  }
-  return steps;
-}
+) =>
+  drainSent(
+    h,
+    (m) =>
+      (m.to === "TransformWorker" || m.to === "DatasetAssembler") &&
+      (includeDelayed || !m.delayMs),
+    maxSteps,
+  );
 
 const delayOf = (h: Harness, to: string) =>
   h.sent.find((m) => m.to === to && m.delayMs)?.delayMs;

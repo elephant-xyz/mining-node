@@ -1508,13 +1508,9 @@ export function transformWorker(deps: {
             blockedAt: number,
             updatedAt: number,
           ) => {
-            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-            if (advanceSweepTo !== undefined)
-              state.retrySweepOffset = advanceSweepTo;
             removeRetry();
             state.blocked = { reason, archiveId, blockedAt };
             state.lastError = "blocked: " + reason;
-            delete state.scheduledWakeAt;
             state.updatedAt = updatedAt;
             ctx.set("state", state);
           };
@@ -1608,14 +1604,7 @@ export function transformWorker(deps: {
                     inputZip,
                   );
                   if (classified) {
-                    const outExists = await lstat(outputZip).then(
-                      () => true,
-                      (e: NodeJS.ErrnoException) => {
-                        if (e.code === "ENOENT") return false;
-                        throw e;
-                      },
-                    );
-                    if (outExists)
+                    if (await lstat(outputZip).catch(() => null))
                       throw Error(
                         "transform wrote output zip alongside non-producing outcome",
                       );
@@ -1725,8 +1714,7 @@ export function transformWorker(deps: {
             });
             maybeDispatchCleanup(updated);
             removeRetry();
-            if (state.retries.length === 0 && !state.retryOverflow)
-              delete state.lastError;
+            delete state.lastError;
             return finish(finishedAt);
           };
 
