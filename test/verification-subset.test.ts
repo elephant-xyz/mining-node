@@ -62,6 +62,11 @@ const sharedCounty = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const subsetOverrides = (ids: string[]) => ({
+  assembly: { parcels: { params: { verification_ids: ids } } },
+  publish: { enabled: true, dryRun: true },
+});
+
 function assertThrowsClean(fn: () => unknown, match: RegExp, forbid: RegExp) {
   assert.throws(fn, (err: unknown) => {
     assert.ok(err instanceof Error);
@@ -339,12 +344,7 @@ test("binds verification subset digest into planFingerprint without raw selector
   ]);
 
   const subsetCfgFor = (ids: string[]) =>
-    makeConfig({
-      duval: sharedCounty({
-        assembly: { parcels: { params: { verification_ids: ids } } },
-        publish: { enabled: true, dryRun: true },
-      }),
-    });
+    makeConfig({ duval: sharedCounty(subsetOverrides(ids)) });
   const subsetACfg = subsetCfgFor(["SECRET01", "SECRET02"]);
   const fpA = fp(subsetACfg, "duval");
   const fpAReordered = fp(subsetCfgFor(["SECRET02", "SECRET01"]), "duval");
@@ -639,12 +639,7 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   );
   hNormal.sent.length = 0;
   normalActive = makeConfig(
-    {
-      hillsborough: sharedCounty({
-        assembly: { parcels: { params: { verification_ids: rawIds } } },
-        publish: { enabled: true, dryRun: true },
-      }),
-    },
+    { hillsborough: sharedCounty(subsetOverrides(rawIds)) },
     normalStorage,
   );
   await hNormal.invoke("HarvestFleet", "studio", "reconcile");
@@ -729,21 +724,20 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     h: ReturnType<typeof createRuntimeHarness>,
     input: unknown = null,
   ) => h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", input);
+  const bootPub = async (initial: Config, root: string) => {
+    const pub = fakePublishCli(planReport);
+    const atlas = fakeAtlas();
+    const h = boot({ initial, root, cli: pub.cli, atlas: atlas.atlas });
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    return { h, pub, atlas };
+  };
 
   // 1. Subset dry-run builds locally; manual SharedPublisher.run({ dryRun: false }) never uploads or opens an Atlas PR.
-  const subsetCfg = duvalCfg(storageA, {
-    assembly: { parcels: { params: { verification_ids: rawIds } } },
-    publish: { enabled: true, dryRun: true },
-  });
-  const pubCli1 = fakePublishCli(planReport);
-  const atlas1 = fakeAtlas();
-  const h1 = boot({
-    initial: subsetCfg,
-    root: workDir,
-    cli: pubCli1.cli,
-    atlas: atlas1.atlas,
-  });
-  await h1.invoke("HarvestFleet", "studio", "reconcile");
+  const {
+    h: h1,
+    pub: pubCli1,
+    atlas: atlas1,
+  } = await bootPub(duvalCfg(storageA, subsetOverrides(rawIds)), workDir);
   await seed(storageA, h1, "parcel-VERIF100", "sampled-record-1");
   const dryStatus = await runPub(h1, { dryRun: false });
   assert.equal(dryStatus.stage, "dry-run");
@@ -768,17 +762,16 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   );
 
   // 2. Fresh Restate + fresh storage reusing workDir without verification_ids (dryRun: false) fails closed.
-  const pubCli2 = fakePublishCli(planReport);
-  const atlas2 = fakeAtlas();
-  const h2 = boot({
-    initial: duvalCfg(join(tmp, "storage-b"), {
+  const {
+    h: h2,
+    pub: pubCli2,
+    atlas: atlas2,
+  } = await bootPub(
+    duvalCfg(join(tmp, "storage-b"), {
       publish: { enabled: true, dryRun: false },
     }),
-    root: workDir,
-    cli: pubCli2.cli,
-    atlas: atlas2.atlas,
-  });
-  await h2.invoke("HarvestFleet", "studio", "reconcile");
+    workDir,
+  );
   const promoteAttempt = await runPub(h2);
   assert.equal(promoteAttempt.stage, "blocked");
   assert.match(promoteAttempt.error ?? "", /verification subset/i);
@@ -787,18 +780,10 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   assert.equal(atlas2.proposals.length, 0);
 
   // 3. Reusing workDir with different verification_ids also fails closed.
-  const h3 = boot({
-    initial: duvalCfg(join(tmp, "storage-c"), {
-      assembly: {
-        parcels: { params: { verification_ids: ["VERIF100", "VERIF999"] } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-    root: workDir,
-    cli: fakePublishCli(planReport).cli,
-    atlas: fakeAtlas().atlas,
-  });
-  await h3.invoke("HarvestFleet", "studio", "reconcile");
+  const { h: h3 } = await bootPub(
+    duvalCfg(join(tmp, "storage-c"), subsetOverrides(["VERIF100", "VERIF999"])),
+    workDir,
+  );
   const diffSubsetStatus = await runPub(h3);
   assert.equal(diffSubsetStatus.stage, "blocked");
   assert.match(diffSubsetStatus.error ?? "", /verification subset/i);
@@ -810,28 +795,17 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   // 4. Reverse: reusing a county-wide publisher work dir (existing catalog.sqlite) for a subset fails closed.
   const fullWork = join(tmp, "full-work");
   const fullStorage = join(tmp, "full-storage");
-  const h4 = boot({
-    initial: duvalCfg(fullStorage, {
-      publish: { enabled: true, dryRun: true },
-    }),
-    root: fullWork,
-    cli: fakePublishCli(planReport).cli,
-    atlas: fakeAtlas().atlas,
-  });
-  await h4.invoke("HarvestFleet", "studio", "reconcile");
+  const { h: h4 } = await bootPub(
+    duvalCfg(fullStorage, { publish: { enabled: true, dryRun: true } }),
+    fullWork,
+  );
   await seed(fullStorage, h4, "parcel-FULL1", "full-record-1");
   assert.equal((await runPub(h4)).stage, "dry-run");
 
-  const h5 = boot({
-    initial: duvalCfg(join(tmp, "subset-reuse-storage"), {
-      assembly: { parcels: { params: { verification_ids: rawIds } } },
-      publish: { enabled: true, dryRun: true },
-    }),
-    root: fullWork,
-    cli: fakePublishCli(planReport).cli,
-    atlas: fakeAtlas().atlas,
-  });
-  await h5.invoke("HarvestFleet", "studio", "reconcile");
+  const { h: h5 } = await bootPub(
+    duvalCfg(join(tmp, "subset-reuse-storage"), subsetOverrides(rawIds)),
+    fullWork,
+  );
   const reuseFullStatus = await runPub(h5);
   assert.equal(reuseFullStatus.stage, "blocked");
   assert.match(reuseFullStatus.error ?? "", /verification subset/i);
@@ -840,24 +814,16 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   const legacyWork = join(tmp, "legacy-work");
   await mkdir(
     join(legacyWork, "publish-runs", "duval", "county", "validated"),
-    {
-      recursive: true,
-    },
+    { recursive: true },
   );
   await writeFile(
     join(legacyWork, "publish-runs", "duval", "county", "state.json"),
     JSON.stringify({ cids: [] }),
   );
-  const h6 = boot({
-    initial: duvalCfg(join(tmp, "legacy-storage"), {
-      assembly: { parcels: { params: { verification_ids: rawIds } } },
-      publish: { enabled: true, dryRun: true },
-    }),
-    root: legacyWork,
-    cli: fakePublishCli(planReport).cli,
-    atlas: fakeAtlas().atlas,
-  });
-  await h6.invoke("HarvestFleet", "studio", "reconcile");
+  const { h: h6 } = await bootPub(
+    duvalCfg(join(tmp, "legacy-storage"), subsetOverrides(rawIds)),
+    legacyWork,
+  );
   const legacyBlocked = await runPub(h6);
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy/i);
@@ -880,10 +846,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
       hooks: {
         beforeRun: (_svc, _key, name) => {
           if (name === stepName) {
-            flipCfg = duvalCfg(stepStorage, {
-              assembly: { parcels: { params: { verification_ids: rawIds } } },
-              publish: { enabled: true, dryRun: true },
-            });
+            flipCfg = duvalCfg(stepStorage, subsetOverrides(rawIds));
           }
         },
       },
