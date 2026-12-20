@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import AdmZip from "adm-zip";
 import {
   isSharedInputCounty,
   readConfig,
@@ -33,9 +32,11 @@ import {
   fakeAssembleReport,
   fakeAtlas,
   fakePublishCli,
+  indexSource,
   openGate,
   seedValidatedOutput,
-  sha256,
+  toCliPlanReport,
+  writeFakeAssemblyOutput,
   type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
@@ -92,28 +93,20 @@ function bulkAssembledPlan(
   };
 }
 
-function makePlanReport(plan: CountyPlan) {
-  return {
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: plan.state,
-      county: plan.scriptCounty,
-      data_groups: plan.dataGroups,
-    },
-    version: 1,
-    config_commit: plan.configCommit,
-    sources: plan.sources,
-    datasets: plan.datasets,
-    transforms: plan.transforms,
-    publications: plan.publications,
-  };
-}
+const fp = (cfg: Config, name: string) =>
+  planFingerprint(name, cfg.counties[name] as SharedInputCountyConfig);
 
-function zipBytes(name: string, body: string): Buffer {
-  const z = new AdmZip();
-  z.addFile(name, Buffer.from(body));
-  return z.toBuffer();
+const validate = (cfg: Config, name: string, plan: CountyPlan) =>
+  validatePlannedCounty(
+    cfg,
+    name,
+    cfg.counties[name] as SharedInputCountyConfig,
+    plan,
+  );
+
+async function readParams(args: string[]) {
+  const idx = args.indexOf("--params");
+  return idx >= 0 ? JSON.parse(await readFile(args[idx + 1], "utf8")) : {};
 }
 
 function boot(opts: {
@@ -340,10 +333,7 @@ test("binds verification subset digest into planFingerprint without raw selector
   const normalCfg = makeConfig({
     duval: sharedCounty({ publish: { enabled: true, dryRun: true } }),
   });
-  const normalFp = planFingerprint(
-    "duval",
-    normalCfg.counties.duval as SharedInputCountyConfig,
-  );
+  const normalFp = fp(normalCfg, "duval");
   assert.deepEqual(JSON.parse(normalFp), [
     "FL",
     "duval",
@@ -360,20 +350,9 @@ test("binds verification subset digest into planFingerprint without raw selector
       }),
     });
   const subsetACfg = subsetCfgFor(["SECRET01", "SECRET02"]);
-  const fpA = planFingerprint(
-    "duval",
-    subsetACfg.counties.duval as SharedInputCountyConfig,
-  );
-  const fpAReordered = planFingerprint(
-    "duval",
-    subsetCfgFor(["SECRET02", "SECRET01"]).counties
-      .duval as SharedInputCountyConfig,
-  );
-  const fpB = planFingerprint(
-    "duval",
-    subsetCfgFor(["SECRET01", "SECRET03"]).counties
-      .duval as SharedInputCountyConfig,
-  );
+  const fpA = fp(subsetACfg, "duval");
+  const fpAReordered = fp(subsetCfgFor(["SECRET02", "SECRET01"]), "duval");
+  const fpB = fp(subsetCfgFor(["SECRET01", "SECRET03"]), "duval");
 
   assert.notEqual(fpA, normalFp);
   assert.equal(fpA, fpAReordered);
@@ -388,12 +367,7 @@ test("binds verification subset digest into planFingerprint without raw selector
     zip_b: { mode: "bulk", host: "downloads.example.org" },
     zip_c: { mode: "bulk", host: "downloads.example.org" },
   });
-  await validatePlannedCounty(
-    subsetACfg,
-    "duval",
-    subsetACfg.counties.duval as SharedInputCountyConfig,
-    duvalPlan,
-  );
+  await validate(subsetACfg, "duval", duvalPlan);
 
   const hillsCfg = makeConfig({
     hillsborough: sharedCounty({
@@ -415,12 +389,7 @@ test("binds verification subset digest into planFingerprint without raw selector
     layer_b: { mode: "bulk", host: "services.example.org" },
     sales_zip: { mode: "bulk", host: "downloads.example.org" },
   });
-  await validatePlannedCounty(
-    hillsCfg,
-    "hillsborough",
-    hillsCfg.counties.hillsborough as SharedInputCountyConfig,
-    hillsPlan,
-  );
+  await validate(hillsCfg, "hillsborough", hillsPlan);
 
   const typoAssemblyCfg = makeConfig({
     duval: sharedCounty({
@@ -429,13 +398,7 @@ test("binds verification subset digest into planFingerprint without raw selector
     }),
   });
   await assert.rejects(
-    () =>
-      validatePlannedCounty(
-        typoAssemblyCfg,
-        "duval",
-        typoAssemblyCfg.counties.duval as SharedInputCountyConfig,
-        duvalPlan,
-      ),
+    () => validate(typoAssemblyCfg, "duval", duvalPlan),
     /assembled dataset/i,
   );
 
@@ -449,13 +412,7 @@ test("binds verification subset digest into planFingerprint without raw selector
     }),
   });
   await assert.rejects(
-    () =>
-      validatePlannedCounty(
-        unknownSourceCfg,
-        "hillsborough",
-        unknownSourceCfg.counties.hillsborough as SharedInputCountyConfig,
-        hillsPlan,
-      ),
+    () => validate(unknownSourceCfg, "hillsborough", hillsPlan),
     /planned assembly/i,
   );
 
@@ -474,13 +431,7 @@ test("binds verification subset digest into planFingerprint without raw selector
     },
   };
   await assert.rejects(
-    () =>
-      validatePlannedCounty(
-        hillsCfg,
-        "hillsborough",
-        hillsCfg.counties.hillsborough as SharedInputCountyConfig,
-        mixedPlan,
-      ),
+    () => validate(hillsCfg, "hillsborough", mixedPlan),
     /planned assembly/i,
   );
 });
@@ -537,59 +488,27 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   let observedAssembleParams: unknown;
   const fakeCli: Cli = async (args) => {
     if (args[0] === "prepare" && args.includes("--plan"))
-      return { ok: true, report: makePlanReport(hillsPlan) };
+      return { ok: true, report: toCliPlanReport(hillsPlan) };
     if (args[0] === "prepare" && args[1] === "fetch") {
       const sourceId = cliFlag(args, "--source");
-      const paramsIdx = args.indexOf("--params");
-      observedPrepareParams[sourceId] =
-        paramsIdx >= 0
-          ? JSON.parse(await readFile(args[paramsIdx + 1], "utf8"))
-          : {};
-      await writeFile(
-        cliFlag(args, "--output-zip"),
-        zipBytes(`${sourceId}.json`, `{"src":"${sourceId}"}`),
-      );
+      observedPrepareParams[sourceId] = await readParams(args);
+      await writeFile(cliFlag(args, "--output-zip"), `bulk:${sourceId}`);
       return { ok: true, report: { command: "prepare", fetched: 1 } };
     }
     if (args[0] === "prepare" && args[1] === "assemble") {
-      const paramsIdx = args.indexOf("--params");
-      observedAssembleParams =
-        paramsIdx >= 0
-          ? JSON.parse(await readFile(args[paramsIdx + 1], "utf8"))
-          : {};
+      observedAssembleParams = await readParams(args);
       const outDir = cliFlag(args, "--output");
       const inputsPath = cliFlag(args, "--inputs");
-      const recKey = "parcel-RAW001";
-      const digest = sha256(recKey);
-      const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
-      const payload = zipBytes("parcel.json", `{"id":"RAW001"}`);
-      await mkdir(join(outDir, "records", digest.slice(0, 2)), {
-        recursive: true,
-      });
-      await writeFile(join(outDir, rel), payload);
       const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
-        inputs: {
-          source_id: string;
-          key: string;
-          ref?: string;
-          sha256: string;
-        }[];
+        inputs: Parameters<typeof indexSource>[0][];
       };
-      await writeFile(
-        join(outDir, "index.jsonl"),
-        JSON.stringify({
-          record_key: recKey,
-          archive: rel,
-          archive_sha256: sha256(payload),
-          captures: manifest.inputs.length,
-          sources: manifest.inputs.map((i) => ({
-            source_id: i.source_id,
-            key: i.key,
-            ref: i.ref ?? null,
-            sha256: i.sha256,
-          })),
-        }) + "\n",
-      );
+      await writeFakeAssemblyOutput(outDir, [
+        {
+          recordKey: "parcel-RAW001",
+          payload: `{"id":"RAW001"}`,
+          sources: manifest.inputs.map(indexSource),
+        },
+      ]);
       return fakeAssembleReport({
         state: "FL",
         county: "hillsborough",
@@ -662,13 +581,7 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     "pinnedPlan",
     "hillsborough",
   );
-  assert.equal(
-    pinnedAfterRemove?.fingerprint,
-    planFingerprint(
-      "hillsborough",
-      subsetCfg.counties.hillsborough as SharedInputCountyConfig,
-    ),
-  );
+  assert.equal(pinnedAfterRemove?.fingerprint, fp(subsetCfg, "hillsborough"));
 
   // 3b. Changing selected IDs fails closed without leaking IDs.
   activeCfg = makeConfig(
@@ -776,28 +689,22 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   assert.equal(hFreshSubset.sent.length, 0);
 
   // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
+  const replayCleanup = () =>
+    h.invoke<{ outcome: string }>(
+      cleanupMsgs[0].to,
+      cleanupMsgs[0].key,
+      cleanupMsgs[0].method,
+      cleanupMsgs[0].input,
+    );
   await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
   activeCfg = normalCfg;
-  const cleanupRes = await h.invoke<{ outcome: string }>(
-    cleanupMsgs[0].to,
-    cleanupMsgs[0].key,
-    cleanupMsgs[0].method,
-    cleanupMsgs[0].input,
-  );
-  assert.equal(cleanupRes.outcome, "owner_changed");
+  assert.equal((await replayCleanup()).outcome, "owner_changed");
 
   // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
   activeCfg = subsetCfg;
   await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
   await mkdir(join(storageRoot, ownerKey("hillsborough")), { recursive: true });
-  await assert.rejects(() =>
-    h.invoke(
-      cleanupMsgs[0].to,
-      cleanupMsgs[0].key,
-      cleanupMsgs[0].method,
-      cleanupMsgs[0].input,
-    ),
-  );
+  await assert.rejects(replayCleanup);
 });
 
 test("SharedPublisher locks verification subsets to dry-run, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
@@ -811,7 +718,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     zip_b: { mode: "bulk", host: "downloads.example.org" },
     zip_c: { mode: "bulk", host: "downloads.example.org" },
   });
-  const planReport = makePlanReport(duvalPlan);
+  const planReport = toCliPlanReport(duvalPlan);
   const duvalCounty = {
     state: "FL",
     county: "duval",

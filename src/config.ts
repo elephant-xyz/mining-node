@@ -413,15 +413,6 @@ export type VerificationSubset = {
   sources: string[];
 };
 
-function validateVerificationIds(label: string, value: unknown): string[] {
-  const parsed = verificationIdsSchema.safeParse(value);
-  if (!parsed.success)
-    throw Error(
-      `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
-    );
-  return [...parsed.data].sort();
-}
-
 export function validateVerificationSubset(
   name: string,
   c: SharedInputCountyConfig,
@@ -431,21 +422,22 @@ export function validateVerificationSubset(
     throw Error(
       `${name} cannot set ${VERIFICATION_IDS_PARAM} in county params; configure assembly.<dataset>.params and matching sources.<source>.params instead`,
     );
-  let canonical: string[] | undefined;
-  let canonicalKey: string | undefined;
+  let canonical: string | undefined;
   const check = (label: string, params?: Record<string, unknown>) => {
     if (!params || !Object.hasOwn(params, VERIFICATION_IDS_PARAM)) return false;
-    const sorted = validateVerificationIds(
-      label,
+    const parsed = verificationIdsSchema.safeParse(
       params[VERIFICATION_IDS_PARAM],
     );
-    const key = JSON.stringify(sorted);
-    if (canonicalKey !== undefined && canonicalKey !== key)
+    if (!parsed.success)
+      throw Error(
+        `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
+      );
+    const key = JSON.stringify([...parsed.data].sort());
+    if (canonical !== undefined && canonical !== key)
       throw Error(
         `${name} ${VERIFICATION_IDS_PARAM} sets must be identical across sources and assembly`,
       );
-    canonical = sorted;
-    canonicalKey = key;
+    canonical = key;
     return true;
   };
   const assemblyDatasets: string[] = [];
@@ -465,7 +457,7 @@ export function validateVerificationSubset(
       `${name} ${VERIFICATION_IDS_PARAM} requires explicit publish.dryRun: true and forbids publish.allowReplace`,
     );
   const digest = createHash("sha256")
-    .update(JSON.stringify(["verification-subset-v1", canonical]))
+    .update("verification-subset-v1:" + canonical)
     .digest("hex");
   return { digest, assemblyDatasets, sources };
 }

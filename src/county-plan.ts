@@ -141,7 +141,7 @@ export function fingerprintVerificationSubset(
   }
 }
 
-export function validatePlannedVerificationSubset(
+function validatePlannedVerificationSubset(
   name: string,
   c: SharedInputCountyConfig,
   plan: CountyPlan,
@@ -162,7 +162,6 @@ export function validatePlannedVerificationSubset(
       ds.sources.includes(sourceId),
     );
     if (
-      !Object.hasOwn(plan.sources, sourceId) ||
       !consumers.length ||
       consumers.some(
         ([datasetId]) => !subset.assemblyDatasets.includes(datasetId),

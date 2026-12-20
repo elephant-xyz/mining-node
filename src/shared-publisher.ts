@@ -27,7 +27,6 @@ import {
 import {
   pinnedCli,
   planFingerprint,
-  validatePlannedVerificationSubset,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
@@ -156,7 +155,6 @@ type InFlightIngest = {
 type PublisherState = SharedPublisherStatus & {
   inFlightIngest?: InFlightIngest;
   forceDryRun?: boolean;
-  verificationSubset?: string;
 };
 
 type FencedAssignment = {
@@ -240,10 +238,10 @@ async function enforceWorkDirScope(
   const stored = await readJson<{ verificationSubset?: unknown } | undefined>(
     scopeFile,
     undefined,
-  ).catch(() => null);
+  );
   if (stored !== undefined) {
     if (
-      typeof stored?.verificationSubset !== "string" ||
+      typeof stored.verificationSubset !== "string" ||
       stored.verificationSubset !== verificationSubset
     )
       throw new Blocked(
@@ -376,7 +374,6 @@ function isPlannedProducer(
 function publicStatus({
   inFlightIngest: _ignored,
   forceDryRun: _dryRun,
-  verificationSubset: _subset,
   ...rest
 }: PublisherState): SharedPublisherStatus {
   return rest;
@@ -522,17 +519,6 @@ export function sharedPublisher(deps: {
         kind: "blocked",
         reason: `Active plan does not bind ${match.county.state}/${match.county.county} (${fips}) ${match.publicationGroup}`,
       };
-    if (match.verificationSubset) {
-      try {
-        validatePlannedVerificationSubset(match.entryName, match.config, plan);
-      } catch (e) {
-        return {
-          ok: false,
-          kind: "blocked",
-          reason: e instanceof Error ? e.message : String(e),
-        };
-      }
-    }
     if (
       expectations?.expectedConfigCommit &&
       plan.configCommit !== expectations.expectedConfigCommit
@@ -568,12 +554,8 @@ export function sharedPublisher(deps: {
       live.config.owner !== assignment.config.owner ||
       live.config.generation !== assignment.config.generation ||
       live.fingerprint !== assignment.fingerprint ||
-      live.verificationSubset !== assignment.verificationSubset ||
       live.publish.atlasRepo !== assignment.publish.atlasRepo ||
-      (requireLive &&
-        (live.publish.dryRun ||
-          Boolean(live.verificationSubset) ||
-          Boolean(assignment.verificationSubset)))
+      (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
     if (requireLive && foreignCid && !live.publish.allowReplace)
@@ -680,21 +662,6 @@ export function sharedPublisher(deps: {
       expected: ExpectedCatalogProgress | undefined,
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
     ) => withCatalog(work, expected, verificationSubset, fn);
-
-    if (s.county !== undefined && s.verificationSubset !== verificationSubset)
-      return recordFailure(
-        ctx,
-        s,
-        assignment,
-        {
-          ok: false,
-          kind: "blocked",
-          error:
-            "Verification subset scope changed; use dedicated storage, state, Restate instance, and working directory",
-        },
-        now,
-      );
-    if (verificationSubset) s.verificationSubset = verificationSubset;
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -934,8 +901,7 @@ export function sharedPublisher(deps: {
         : false;
     if (forceDryRun) s.forceDryRun = true;
     else delete s.forceDryRun;
-    const effectiveDryRun =
-      forceDryRun || publish.dryRun || Boolean(verificationSubset);
+    const effectiveDryRun = forceDryRun || publish.dryRun;
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
 
@@ -1404,12 +1370,7 @@ export function sharedPublisher(deps: {
         expectedGeneration: assignment.config.generation,
         expectedConfigCommit: plan.configCommit,
       });
-      if (
-        !check.ok ||
-        check.assignment.publish.dryRun ||
-        check.assignment.verificationSubset ||
-        verificationSubset
-      ) {
+      if (!check.ok || check.assignment.publish.dryRun) {
         const failure: StepFailure =
           !check.ok && check.kind === "blocked"
             ? { ok: false, kind: "blocked", error: check.reason }
