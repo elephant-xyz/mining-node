@@ -149,10 +149,7 @@ function validatePlannedVerificationSubset(
   const subset = validateVerificationSubset(name, c);
   if (!subset) return;
   for (const datasetId of subset.assemblyDatasets) {
-    if (
-      !Object.hasOwn(plan.datasets, datasetId) ||
-      !plan.datasets[datasetId].assemble
-    )
+    if (!plan.datasets[datasetId]?.assemble)
       throw Error(
         `${name}.assembly.${datasetId} ${VERIFICATION_IDS_PARAM} requires a planned assembled dataset`,
       );

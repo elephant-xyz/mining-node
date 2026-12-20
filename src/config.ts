@@ -668,13 +668,11 @@ export function readConfig(yaml: string): Config {
     )
       throw Error(name + " publish needs this node and a schedule or backfill");
     if (isSharedInputCounty(c)) {
-      const explicitDryRun =
-        (
-          raw as {
-            counties: Record<string, { publish?: { dryRun?: unknown } }>;
-          }
-        ).counties[name]?.publish?.dryRun === true;
-      validateVerificationSubset(name, c, explicitDryRun);
+      validateVerificationSubset(
+        name,
+        c,
+        raw.counties[name]?.publish?.dryRun === true,
+      );
       if (c.enabled) {
         if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
         validateBackfill(name, name, c.backfill);

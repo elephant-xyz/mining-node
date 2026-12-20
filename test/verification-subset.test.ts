@@ -114,7 +114,6 @@ function boot(opts: {
   load?: () => Promise<Config>;
   root: string;
   cli: Cli;
-  version?: string;
   atlas?: AtlasClient;
   hooks?: HarnessHooks;
 }) {
@@ -126,10 +125,7 @@ function boot(opts: {
       {
         root: opts.root,
         gate: openGate,
-        resolve: async () => ({
-          cli: opts.cli,
-          version: opts.version ?? "2.11.0-test",
-        }),
+        resolve: async () => ({ cli: opts.cli, version: "2.11.0-test" }),
         atlas: opts.atlas,
       },
     ).definitions as unknown as ServiceDef[],
@@ -449,21 +445,23 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     },
     storageRoot,
   );
-  const subsetCfg = makeConfig(
-    {
-      hillsborough: sharedCounty({
-        sources: {
-          layer_a: { params: { verification_ids: rawIds } },
-          sales_zip: {
-            params: { url: "https://downloads.example.org/sales.zip" },
+  const hillsSubset = (ids: string[]) =>
+    makeConfig(
+      {
+        hillsborough: sharedCounty({
+          sources: {
+            layer_a: { params: { verification_ids: ids } },
+            sales_zip: {
+              params: { url: "https://downloads.example.org/sales.zip" },
+            },
           },
-        },
-        assembly: { parcels: { params: { verification_ids: rawIds } } },
-        publish: { enabled: true, dryRun: true },
-      }),
-    },
-    storageRoot,
-  );
+          assembly: { parcels: { params: { verification_ids: ids } } },
+          publish: { enabled: true, dryRun: true },
+        }),
+      },
+      storageRoot,
+    );
+  const subsetCfg = hillsSubset(rawIds);
 
   // 1. ownerMarker stays byte-for-byte unchanged for normal counties and stores only a digest for subset counties.
   const normalMarker = ownerMarker(normalCfg.counties.hillsborough);
@@ -530,7 +528,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     load: async () => activeCfg,
     root: workRoot,
     cli: fakeCli,
-    version: "0.2.0",
   });
 
   // 2. Reconcile, acquire both bulk sources, and assemble — selectors pass verbatim.
@@ -584,23 +581,7 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   assert.equal(pinnedAfterRemove?.fingerprint, fp(subsetCfg, "hillsborough"));
 
   // 3b. Changing selected IDs fails closed without leaking IDs.
-  activeCfg = makeConfig(
-    {
-      hillsborough: sharedCounty({
-        sources: {
-          layer_a: { params: { verification_ids: ["RAW001", "RAW999"] } },
-          sales_zip: {
-            params: { url: "https://downloads.example.org/sales.zip" },
-          },
-        },
-        assembly: {
-          parcels: { params: { verification_ids: ["RAW001", "RAW999"] } },
-        },
-        publish: { enabled: true, dryRun: true },
-      }),
-    },
-    storageRoot,
-  );
+  activeCfg = hillsSubset(["RAW001", "RAW999"]);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const afterChange = (await fleetCounties(h)).hillsborough;
   assert.match(afterChange, /^config error:.*verification subset/i);
@@ -631,7 +612,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     initial: normalCfg,
     root: workRoot,
     cli: fakeCli,
-    version: "0.2.0",
   });
   await hRestart.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal((await fleetCounties(hRestart)).hillsborough, "owner mismatch");
@@ -651,7 +631,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     load: async () => normalActive,
     root: normalWork,
     cli: fakeCli,
-    version: "0.2.0",
   });
   await hNormal.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(
@@ -679,7 +658,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     initial: normalActive,
     root: normalWork,
     cli: fakeCli,
-    version: "0.2.0",
   });
   await hFreshSubset.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(
@@ -747,6 +725,11 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
       payload,
     });
 
+  const runPub = (
+    h: ReturnType<typeof createRuntimeHarness>,
+    input: unknown = null,
+  ) => h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", input);
+
   // 1. Subset dry-run builds locally; manual SharedPublisher.run({ dryRun: false }) never uploads or opens an Atlas PR.
   const subsetCfg = duvalCfg(storageA, {
     assembly: { parcels: { params: { verification_ids: rawIds } } },
@@ -762,12 +745,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   });
   await h1.invoke("HarvestFleet", "studio", "reconcile");
   await seed(storageA, h1, "parcel-VERIF100", "sampled-record-1");
-  const dryStatus = await h1.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    { dryRun: false },
-  );
+  const dryStatus = await runPub(h1, { dryRun: false });
   assert.equal(dryStatus.stage, "dry-run");
   assert.equal(pubCli1.uploads.length, 0);
   assert.equal(atlas1.proposals.length, 0);
@@ -801,12 +779,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     atlas: atlas2.atlas,
   });
   await h2.invoke("HarvestFleet", "studio", "reconcile");
-  const promoteAttempt = await h2.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
+  const promoteAttempt = await runPub(h2);
   assert.equal(promoteAttempt.stage, "blocked");
   assert.match(promoteAttempt.error ?? "", /verification subset/i);
   assert.doesNotMatch(promoteAttempt.error ?? "", /VERIF100|VERIF200/);
@@ -826,12 +799,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     atlas: fakeAtlas().atlas,
   });
   await h3.invoke("HarvestFleet", "studio", "reconcile");
-  const diffSubsetStatus = await h3.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
+  const diffSubsetStatus = await runPub(h3);
   assert.equal(diffSubsetStatus.stage, "blocked");
   assert.match(diffSubsetStatus.error ?? "", /verification subset/i);
   assert.doesNotMatch(
@@ -852,17 +820,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   });
   await h4.invoke("HarvestFleet", "studio", "reconcile");
   await seed(fullStorage, h4, "parcel-FULL1", "full-record-1");
-  assert.equal(
-    (
-      await h4.invoke<SharedPublisherStatus>(
-        "SharedPublisher",
-        pubKey,
-        "run",
-        null,
-      )
-    ).stage,
-    "dry-run",
-  );
+  assert.equal((await runPub(h4)).stage, "dry-run");
 
   const h5 = boot({
     initial: duvalCfg(join(tmp, "subset-reuse-storage"), {
@@ -874,12 +832,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     atlas: fakeAtlas().atlas,
   });
   await h5.invoke("HarvestFleet", "studio", "reconcile");
-  const reuseFullStatus = await h5.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
+  const reuseFullStatus = await runPub(h5);
   assert.equal(reuseFullStatus.stage, "blocked");
   assert.match(reuseFullStatus.error ?? "", /verification subset/i);
 
@@ -905,12 +858,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     atlas: fakeAtlas().atlas,
   });
   await h6.invoke("HarvestFleet", "studio", "reconcile");
-  const legacyBlocked = await h6.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
+  const legacyBlocked = await runPub(h6);
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy/i);
 
@@ -942,12 +890,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     });
     await hFlip.invoke("HarvestFleet", "studio", "reconcile");
     await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
-    const flipStatus = await hFlip.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      pubKey,
-      "run",
-      null,
-    );
+    const flipStatus = await runPub(hFlip);
     assert.equal(flipStatus.stage, "idle");
     if (stepName === "upload-artifacts")
       assert.equal(pubCliFlip.uploads.length, 0);
