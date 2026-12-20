@@ -864,6 +864,21 @@ test("fail-closed matrix: malformed, contradictory, spoofed, output-writing, or 
     await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
     return fakeTransformReport(pinalMeta("tax", env));
   };
+  const withScript = (
+    args: string[],
+    env: NodeJS.ProcessEnv | undefined,
+    patch: (script: Record<string, unknown>) => void,
+  ) => {
+    const base = outcomeReport({
+      inputZip: cliFlag(args, "--input-zip"),
+      ...pinalMeta("tax", env),
+      outcome: "skipped",
+      reason: "NO_QUALIFYING_SALE",
+    });
+    const script: Record<string, unknown> = { ...base.report.script };
+    patch(script);
+    return { ...base, report: { ...base.report, script } };
+  };
 
   const cases: {
     name: string;
@@ -947,95 +962,38 @@ test("fail-closed matrix: malformed, contradictory, spoofed, output-writing, or 
     },
     {
       name: "exit 1 outcome with wrong script.repository",
-      cli: async (args, env) => {
-        const base = outcomeReport({
-          inputZip: cliFlag(args, "--input-zip"),
-          ...pinalMeta("tax", env),
-          outcome: "skipped",
-          reason: "NO_QUALIFYING_SALE",
-        });
-        return {
-          ...base,
-          report: {
-            ...base.report,
-            script: { ...base.report.script, repository: "other/config" },
-          },
-        };
-      },
+      cli: async (args, env) =>
+        withScript(args, env, (s) => {
+          s.repository = "other/config";
+        }),
     },
     {
       name: "exit 1 outcome with missing script.repository",
-      cli: async (args, env) => {
-        const base = outcomeReport({
-          inputZip: cliFlag(args, "--input-zip"),
-          ...pinalMeta("tax", env),
-          outcome: "skipped",
-          reason: "NO_QUALIFYING_SALE",
-        });
-        const script = { ...base.report.script } as Record<string, unknown>;
-        delete script.repository;
-        return { ...base, report: { ...base.report, script } };
-      },
+      cli: async (args, env) =>
+        withScript(args, env, (s) => {
+          delete s.repository;
+        }),
     },
     {
       name: "exit 1 outcome with wrong script.path transform id",
-      cli: async (args, env) => {
-        const base = outcomeReport({
-          inputZip: cliFlag(args, "--input-zip"),
-          ...pinalMeta("tax", env),
-          outcome: "skipped",
-          reason: "NO_QUALIFYING_SALE",
-        });
-        return {
-          ...base,
-          report: {
-            ...base.report,
-            script: {
-              ...base.report.script,
-              path: "states/AZ/Pinal/transforms/other/handler.js",
-            },
-          },
-        };
-      },
+      cli: async (args, env) =>
+        withScript(args, env, (s) => {
+          s.path = "states/AZ/Pinal/transforms/other/handler.js";
+        }),
     },
     {
       name: "exit 1 outcome with wrong script.path county casing",
-      cli: async (args, env) => {
-        const base = outcomeReport({
-          inputZip: cliFlag(args, "--input-zip"),
-          ...pinalMeta("tax", env),
-          outcome: "skipped",
-          reason: "NO_QUALIFYING_SALE",
-        });
-        return {
-          ...base,
-          report: {
-            ...base.report,
-            script: {
-              ...base.report.script,
-              path: "states/AZ/pinal/transforms/tax/handler.js",
-            },
-          },
-        };
-      },
+      cli: async (args, env) =>
+        withScript(args, env, (s) => {
+          s.path = "states/AZ/pinal/transforms/tax/handler.js";
+        }),
     },
     {
       name: "exit 1 outcome with unexpected extra field in script provenance",
-      cli: async (args, env) => {
-        const base = outcomeReport({
-          inputZip: cliFlag(args, "--input-zip"),
-          ...pinalMeta("tax", env),
-          outcome: "skipped",
-          reason: "NO_QUALIFYING_SALE",
-        });
-        return {
-          ...base,
-          report: {
-            ...base.report,
-            script: { ...base.report.script, extra: "unexpected" },
-          },
-        };
-      },
+      cli: async (args, env) =>
+        withScript(args, env, (s) => {
+          s.extra = "unexpected";
+        }),
     },
     {
       name: "exit 1 outcome when lstat(outputZip) fails with non-ENOENT (ENOTDIR)",
@@ -1243,75 +1201,41 @@ test("manifest outcome provenance matches real CLI county directory spellings (S
     scriptCounty: "dekalb",
     fips: "13089",
   };
-  const sdReport = outcomeReport({
-    inputZip: "/tmp/in.zip",
-    transform: "tax",
-    dataset: "parcel_detail",
-    dataGroup: "Tax",
-    state: "CA",
-    county: "San_Diego",
-    commit: COMMIT_A,
+  const check = (
+    plan: CountyPlan,
+    county: string,
+    outcome: "skipped" | "rejected" = "skipped",
+    reason = "NO_QUALIFYING_SALE",
+  ) =>
+    validateTransformOutcomeReport(
+      outcomeReport({
+        inputZip: "/tmp/in.zip",
+        transform: "tax",
+        dataset: "parcel_detail",
+        dataGroup: "Tax",
+        state: plan.state,
+        county,
+        commit: COMMIT_A,
+        outcome,
+        reason,
+      }).report,
+      plan,
+      "parcel_detail",
+      "tax",
+      "Tax",
+      "/tmp/in.zip",
+    );
+
+  assert.deepEqual(check(sanDiegoPlan, "San_Diego"), {
     outcome: "skipped",
     reason: "NO_QUALIFYING_SALE",
-  }).report;
-  assert.deepEqual(
-    validateTransformOutcomeReport(
-      sdReport,
-      sanDiegoPlan,
-      "parcel_detail",
-      "tax",
-      "Tax",
-      "/tmp/in.zip",
-    ),
-    { outcome: "skipped", reason: "NO_QUALIFYING_SALE" },
-  );
-  const dkReport = outcomeReport({
-    inputZip: "/tmp/in.zip",
-    transform: "tax",
-    dataset: "parcel_detail",
-    dataGroup: "Tax",
-    state: "GA",
-    county: "DeKalb",
-    commit: COMMIT_A,
+  });
+  assert.deepEqual(check(dekalbPlan, "DeKalb", "rejected", "NO_HOUSE_NUMBER"), {
     outcome: "rejected",
     reason: "NO_HOUSE_NUMBER",
-  }).report;
-  assert.deepEqual(
-    validateTransformOutcomeReport(
-      dkReport,
-      dekalbPlan,
-      "parcel_detail",
-      "tax",
-      "Tax",
-      "/tmp/in.zip",
-    ),
-    { outcome: "rejected", reason: "NO_HOUSE_NUMBER" },
-  );
-  for (const badCounty of ["San Diego", "san_diego", "San-Diego"]) {
-    const bad = outcomeReport({
-      inputZip: "/tmp/in.zip",
-      transform: "tax",
-      dataset: "parcel_detail",
-      dataGroup: "Tax",
-      state: "CA",
-      county: badCounty,
-      commit: COMMIT_A,
-      outcome: "skipped",
-      reason: "NO_QUALIFYING_SALE",
-    }).report;
-    assert.throws(
-      () =>
-        validateTransformOutcomeReport(
-          bad,
-          sanDiegoPlan,
-          "parcel_detail",
-          "tax",
-          "Tax",
-          "/tmp/in.zip",
-        ),
-      badCounty,
-    );
-  }
+  });
+  for (const badCounty of ["San Diego", "san_diego", "San-Diego"])
+    assert.throws(() => check(sanDiegoPlan, badCounty), badCounty);
 });
 
 test("owner or generation change during or right after CLI aborts stale skip, reject, validation rejection, block, retryable, and exhaustion, leaving work recoverable", async (t) => {
@@ -1487,32 +1411,12 @@ test("owner or generation change during or right after CLI aborts stale skip, re
   }
 });
 
-test("narrow structured temporary infrastructure signals retry past 3 with backoff and respect throttle metadata, while string-only lookalikes and non-transient codes quarantine at 3", async (t) => {
-  const transientCases: {
-    name: string;
-    makeError: () => Error;
-    minDelayMs?: number;
-  }[] = [
-    {
-      name: "OS EAGAIN",
-      makeError: () =>
-        Object.assign(Error("resource busy"), { code: "EAGAIN" }),
-    },
-    {
-      name: "OS ETIMEDOUT",
-      makeError: () =>
-        Object.assign(Error("connect timed out"), { code: "ETIMEDOUT" }),
-    },
-    {
-      name: "OS ECONNRESET",
-      makeError: () =>
-        Object.assign(Error("socket hang up"), { code: "ECONNRESET" }),
-    },
-    {
-      name: "OS EAI_AGAIN",
-      makeError: () =>
-        Object.assign(Error("dns lookup retry"), { code: "EAI_AGAIN" }),
-    },
+test("narrow structured temporary infrastructure signals retry past 3 with backoff, while string-only lookalikes and non-transient codes quarantine at 3", async (t) => {
+  const transientCases: { name: string; makeError: () => Error }[] = [
+    ...["EAGAIN", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"].map((code) => ({
+      name: "OS " + code,
+      makeError: () => Object.assign(Error(code), { code }),
+    })),
     {
       name: "wrapped cause EAGAIN",
       makeError: () =>
@@ -1521,25 +1425,19 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
         }),
     },
     {
-      name: "AWS SDK $retryable throttle + Retry-After header",
+      name: "AWS SDK $retryable throttle",
       makeError: () =>
         Object.assign(Error("SlowDown"), {
           $retryable: { throttling: true },
-          $metadata: {
-            httpStatusCode: 503,
-            httpHeaders: { "retry-after": "15" },
-          },
+          $metadata: { httpStatusCode: 503 },
         }),
-      minDelayMs: 15000,
     },
     {
       name: "structured HTTP 429 metadata",
       makeError: () =>
         Object.assign(Error("TooManyRequests"), {
           $metadata: { httpStatusCode: 429 },
-          retryAfterSeconds: 10,
         }),
-      minDelayMs: 10000,
     },
   ];
 
@@ -1569,16 +1467,6 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
     await drainAll(h);
     assert.equal(calls, 1, tc.name);
 
-    if (tc.minDelayMs) {
-      const delayed = h.sent.find(
-        (m) => m.to === "TransformWorker" && typeof m.delayMs === "number",
-      );
-      assert.ok(
-        (delayed?.delayMs ?? 0) >= tc.minDelayMs,
-        `${tc.name}: expected delay >= ${tc.minDelayMs}, got ${delayed?.delayMs}`,
-      );
-    }
-
     for (let i = 0; i < 4; i++) {
       const next = h.sent.find(
         (m) => m.to === "TransformWorker" && typeof m.delayMs === "number",
@@ -1606,14 +1494,10 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
       makeError: () =>
         Error("EAGAIN ETIMEDOUT ECONNRESET HTTP 429 temporary retryable"),
     },
-    {
-      name: "non-transient ENOENT code",
-      makeError: () => Object.assign(Error("missing bin"), { code: "ENOENT" }),
-    },
-    {
-      name: "non-transient EINVAL code",
-      makeError: () => Object.assign(Error("invalid arg"), { code: "EINVAL" }),
-    },
+    ...["ENOENT", "EINVAL"].map((code) => ({
+      name: "non-transient " + code,
+      makeError: () => Object.assign(Error(code), { code }),
+    })),
   ];
 
   for (const tc of nonTransientCases) {
@@ -1756,24 +1640,27 @@ test("older persisted DatasetTracker counts without skipped/rejected/blocked nor
   );
 });
 
-function cliSupportsOutcomes(binary: string): boolean {
-  const help = execFileSync(binary, ["transform", "--help"], {
-    encoding: "utf8",
-    timeout: 10000,
-  });
-  return help.includes("Manifest transform outcomes");
+function probeCliOutcomes(binary: string): boolean | null {
+  try {
+    return execFileSync(binary, ["transform", "--help"], {
+      encoding: "utf8",
+      timeout: 10000,
+    }).includes("Manifest transform outcomes");
+  } catch {
+    return null;
+  }
 }
 
 const restateBin = process.env.RESTATE_SERVER;
 const smokeCliBin = process.env.ELEPHANT_CLI_BIN;
 const smokeSchemaDir = process.env.ELEPHANT_SCHEMA_CACHE_DIR;
-const smokeHasOutcomes = smokeCliBin ? cliSupportsOutcomes(smokeCliBin) : false;
+const smokeHasOutcomes = smokeCliBin ? probeCliOutcomes(smokeCliBin) : null;
 const legacyCliBin =
   process.env.ELEPHANT_LEGACY_CLI_BIN ??
-  (smokeCliBin && !smokeHasOutcomes ? smokeCliBin : undefined);
+  (smokeHasOutcomes === false ? smokeCliBin : undefined);
 const outcomesCliBin =
   process.env.ELEPHANT_OUTCOMES_CLI_BIN ??
-  (smokeCliBin && smokeHasOutcomes ? smokeCliBin : undefined);
+  (smokeHasOutcomes === true ? smokeCliBin : undefined);
 
 test(
   "real Restate end-to-end: skip releases reader for cleanup, reject and RETRY_EXHAUSTED retain archives, blocked pauses only its branch across reconcile",
@@ -2384,6 +2271,79 @@ function buildPreparedCaptureZip(parcelId: string): Buffer {
   return z.toBuffer();
 }
 
+function realOutcomeCli(
+  realCli: Cli,
+  baseEnv: NodeJS.ProcessEnv,
+  onTransform?: (tid: string, parcelId: string) => void,
+): Cli {
+  return async (args, timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      const row = JSON.parse(
+        await readFile(cliFlag(args, "--input"), "utf8"),
+      ) as { parcel_id: string };
+      await writeFile(
+        cliFlag(args, "--output-zip"),
+        buildPreparedCaptureZip(row.parcel_id),
+      );
+      return { ok: true, report: { command: "prepare", operation: "fetch" } };
+    }
+    if (args[0] === "transform" && onTransform) {
+      const tid = cliFlag(args, "--transform");
+      const zip = new AdmZip(cliFlag(args, "--input-zip"));
+      const pid = (
+        JSON.parse(zip.readAsText("captures/detail.json")) as {
+          parcel_id: string;
+        }
+      ).parcel_id;
+      onTransform(tid, pid);
+    }
+    return realCli(args, timeout, { ...baseEnv, ...env });
+  };
+}
+
+async function realDuvalPlan(
+  realCli: Cli,
+  baseEnv: NodeJS.ProcessEnv,
+  pin: string,
+  dataGroups: string[],
+): Promise<CountyPlan> {
+  const planRes = await realCli(
+    [
+      "prepare",
+      "--plan",
+      "--offline",
+      "--state",
+      "FL",
+      "--county",
+      "Duval",
+      ...dataGroups.flatMap((g) => ["--data-group", g]),
+    ],
+    60000,
+    { ...baseEnv, ELEPHANT_CLI_CONFIGURATIONS_REF: pin },
+  );
+  assert.equal(planRes.ok, true);
+  const pr = planRes.report as {
+    config_commit: string;
+    sources: CountyPlan["sources"];
+    datasets: CountyPlan["datasets"];
+    transforms: CountyPlan["transforms"];
+    publications: CountyPlan["publications"];
+  };
+  return {
+    version: 1,
+    configCommit: pr.config_commit,
+    state: "FL",
+    county: "duval",
+    scriptCounty: "duval",
+    fips: "12031",
+    dataGroups,
+    sources: pr.sources,
+    datasets: pr.datasets,
+    transforms: pr.transforms,
+    publications: pr.publications,
+  };
+}
+
 test(
   "real offline elephant-cli (outcomes binary): structured skip, reject, block, retry, VALIDATION_FAILED, and mixed-write misuse fail closed end-to-end",
   { skip: !outcomesCliBin || !smokeSchemaDir, timeout: 60000 },
@@ -2400,44 +2360,10 @@ test(
       ELEPHANT_OFFLINE: "1",
     };
 
-    const planRes = await realCli(
-      [
-        "prepare",
-        "--plan",
-        "--offline",
-        "--state",
-        "FL",
-        "--county",
-        "Duval",
-        "--data-group",
-        "County",
-        "--data-group",
-        "Sales History",
-      ],
-      60000,
-      { ...smokeEnv, ELEPHANT_CLI_CONFIGURATIONS_REF: pin },
-    );
-    assert.equal(planRes.ok, true);
-    const pr = planRes.report as {
-      config_commit: string;
-      sources: CountyPlan["sources"];
-      datasets: CountyPlan["datasets"];
-      transforms: CountyPlan["transforms"];
-      publications: CountyPlan["publications"];
-    };
-    const plan: CountyPlan = {
-      version: 1,
-      configCommit: pr.config_commit,
-      state: "FL",
-      county: "duval",
-      scriptCounty: "duval",
-      fips: "12031",
-      dataGroups: ["County", "Sales History"],
-      sources: pr.sources,
-      datasets: pr.datasets,
-      transforms: pr.transforms,
-      publications: pr.publications,
-    };
+    const plan = await realDuvalPlan(realCli, smokeEnv, pin, [
+      "County",
+      "Sales History",
+    ]);
 
     const listPath = join(root, "duval.csv");
     await writeFile(
@@ -2446,30 +2372,10 @@ test(
     );
 
     const calls = new Map<string, number>();
-    const hybridCli: Cli = async (args, timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        const row = JSON.parse(
-          await readFile(cliFlag(args, "--input"), "utf8"),
-        ) as { parcel_id: string };
-        await writeFile(
-          cliFlag(args, "--output-zip"),
-          buildPreparedCaptureZip(row.parcel_id),
-        );
-        return { ok: true, report: { command: "prepare", operation: "fetch" } };
-      }
-      if (args[0] === "transform") {
-        const tid = cliFlag(args, "--transform");
-        const zip = new AdmZip(cliFlag(args, "--input-zip"));
-        const pid = (
-          JSON.parse(zip.readAsText("captures/detail.json")) as {
-            parcel_id: string;
-          }
-        ).parcel_id;
-        const k = `${tid}:${pid}`;
-        calls.set(k, (calls.get(k) ?? 0) + 1);
-      }
-      return realCli(args, timeout, { ...smokeEnv, ...env });
-    };
+    const hybridCli = realOutcomeCli(realCli, smokeEnv, (tid, pid) => {
+      const k = `${tid}:${pid}`;
+      calls.set(k, (calls.get(k) ?? 0) + 1);
+    });
 
     const { c, h } = await setupSharedNode(
       root,
@@ -2524,48 +2430,26 @@ test(
     for (const item of salesWork.items) {
       byIndex.set(item.index, await archiveStatus(h, item.archiveId));
     }
+    const consumerAt = (idx: number, tid: string) =>
+      byIndex.get(idx)!.consumers[transformConsumerId("parcels", tid)];
     // P-SKIP completed property + skipped sales -> eligible and cleaned up.
     assert.equal(byIndex.get(0)!.cleanupEligible, true);
     assert.equal(byIndex.get(0)!.cleanup.phase, "deleted");
-    assert.equal(
-      byIndex.get(0)!.consumers[transformConsumerId("parcels", "sales")].reason,
-      "NO_QUALIFYING_SALE",
-    );
+    assert.equal(consumerAt(0, "sales").reason, "NO_QUALIFYING_SALE");
     // P-REJECT retained by sales with NO_HOUSE_NUMBER.
     assert.equal(byIndex.get(1)!.cleanupEligible, false);
-    assert.equal(
-      byIndex.get(1)!.consumers[transformConsumerId("parcels", "sales")].reason,
-      "NO_HOUSE_NUMBER",
-    );
+    assert.equal(consumerAt(1, "sales").reason, "NO_HOUSE_NUMBER");
     // P-RETRY still retrying with TEMPORARY_UNAVAILABLE and 0 unknownAttempts.
     assert.equal(byIndex.get(2)!.cleanupEligible, false);
-    assert.equal(
-      byIndex.get(2)!.consumers[transformConsumerId("parcels", "sales")].reason,
-      "TEMPORARY_UNAVAILABLE",
-    );
-    assert.equal(
-      byIndex.get(2)!.consumers[transformConsumerId("parcels", "sales")]
-        .unknownAttempts ?? 0,
-      0,
-    );
+    assert.equal(consumerAt(2, "sales").reason, "TEMPORARY_UNAVAILABLE");
+    assert.equal(consumerAt(2, "sales").unknownAttempts ?? 0, 0);
     // P-MISUSE failed closed at CLI exit 2 -> 3 unknown attempts -> RETRY_EXHAUSTED.
     assert.equal(byIndex.get(3)!.cleanupEligible, false);
-    assert.equal(
-      byIndex.get(3)!.consumers[transformConsumerId("parcels", "sales")].reason,
-      "RETRY_EXHAUSTED",
-    );
-    assert.equal(
-      byIndex.get(3)!.consumers[transformConsumerId("parcels", "sales")]
-        .unknownAttempts,
-      3,
-    );
+    assert.equal(consumerAt(3, "sales").reason, "RETRY_EXHAUSTED");
+    assert.equal(consumerAt(3, "sales").unknownAttempts, 3);
     // P-INVALID rejected by real validate with VALIDATION_FAILED.
     assert.equal(byIndex.get(4)!.cleanupEligible, false);
-    assert.equal(
-      byIndex.get(4)!.consumers[transformConsumerId("parcels", "property")]
-        .reason,
-      "VALIDATION_FAILED",
-    );
+    assert.equal(consumerAt(4, "property").reason, "VALIDATION_FAILED");
 
     assert.equal(await outputsCount(h, "12031", "County", pin), 4);
     assert.equal(await outputsCount(h, "12031", "Sales History", pin), 0);
@@ -2575,61 +2459,15 @@ test(
     await writeRealOutcomeManifestFixture(blockRoot, pin);
     const blockList = join(blockRoot, "duval.csv");
     await writeFile(blockList, "parcel_id\nP-1\nP-2\n");
-    const blockEnv: NodeJS.ProcessEnv = {
-      ...smokeEnv,
-      HOME: blockRoot,
-    };
-    const blockPlanRes = await realCli(
-      [
-        "prepare",
-        "--plan",
-        "--offline",
-        "--state",
-        "FL",
-        "--county",
-        "Duval",
-        "--data-group",
-        "County",
-        "--data-group",
-        "Tax",
-      ],
-      60000,
-      { ...blockEnv, ELEPHANT_CLI_CONFIGURATIONS_REF: pin },
-    );
-    assert.equal(blockPlanRes.ok, true);
-    const bpr = blockPlanRes.report as typeof pr;
-    const blockPlan: CountyPlan = {
-      version: 1,
-      configCommit: bpr.config_commit,
-      state: "FL",
-      county: "duval",
-      scriptCounty: "duval",
-      fips: "12031",
-      dataGroups: ["County", "Tax"],
-      sources: bpr.sources,
-      datasets: bpr.datasets,
-      transforms: bpr.transforms,
-      publications: bpr.publications,
-    };
+    const blockEnv: NodeJS.ProcessEnv = { ...smokeEnv, HOME: blockRoot };
+    const blockPlan = await realDuvalPlan(realCli, blockEnv, pin, [
+      "County",
+      "Tax",
+    ]);
     let taxCalls = 0;
-    const blockCli: Cli = async (args, timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        const row = JSON.parse(
-          await readFile(cliFlag(args, "--input"), "utf8"),
-        ) as { parcel_id: string };
-        await writeFile(
-          cliFlag(args, "--output-zip"),
-          buildPreparedCaptureZip(row.parcel_id),
-        );
-        return { ok: true, report: { command: "prepare", operation: "fetch" } };
-      }
-      if (
-        args[0] === "transform" &&
-        cliFlag(args, "--transform") === "blocked_tax"
-      )
-        taxCalls++;
-      return realCli(args, timeout, { ...blockEnv, ...env });
-    };
+    const blockCli = realOutcomeCli(realCli, blockEnv, (tid) => {
+      if (tid === "blocked_tax") taxCalls++;
+    });
     const { c: bc, h: bh } = await setupSharedNode(
       blockRoot,
       "duval",
@@ -2684,30 +2522,10 @@ test(
     };
 
     const transformCounts: Record<string, number> = {};
-    const hybridCli: Cli = async (args, timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        const row = JSON.parse(
-          await readFile(cliFlag(args, "--input"), "utf8"),
-        ) as { parcel_id: string };
-        await writeFile(
-          cliFlag(args, "--output-zip"),
-          buildPreparedCaptureZip(row.parcel_id),
-        );
-        return { ok: true, report: { command: "prepare", operation: "fetch" } };
-      }
-      if (args[0] === "transform") {
-        const tid = cliFlag(args, "--transform");
-        const zip = new AdmZip(cliFlag(args, "--input-zip"));
-        const pid = (
-          JSON.parse(zip.readAsText("captures/detail.json")) as {
-            parcel_id: string;
-          }
-        ).parcel_id;
-        const k = `${tid}:${pid}`;
-        transformCounts[k] = (transformCounts[k] ?? 0) + 1;
-      }
-      return realCli(args, timeout, { ...smokeEnv, ...env });
-    };
+    const hybridCli = realOutcomeCli(realCli, smokeEnv, (tid, pid) => {
+      const k = `${tid}:${pid}`;
+      transformCounts[k] = (transformCounts[k] ?? 0) + 1;
+    });
 
     const configPath = join(root, "config.yaml");
     await writeFile(

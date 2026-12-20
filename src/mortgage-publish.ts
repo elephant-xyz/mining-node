@@ -62,8 +62,6 @@ export function elephantCli(binary: string): Cli {
     } catch (e) {
       const error = e as {
         code?: number | string;
-        errno?: number;
-        syscall?: string;
         stdout?: string;
         stderr?: string;
       };
@@ -92,8 +90,6 @@ export function elephantCli(binary: string): Cli {
         { cause: e },
       ) as NodeJS.ErrnoException;
       if (typeof error.code === "string") wrapped.code = error.code;
-      if (typeof error.errno === "number") wrapped.errno = error.errno;
-      if (typeof error.syscall === "string") wrapped.syscall = error.syscall;
       throw wrapped;
     }
   };

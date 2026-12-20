@@ -151,12 +151,7 @@ class AssignmentAborted extends Error {}
 type GuardedOutcome<T> =
   | { outcome: "ok"; value: T }
   | { outcome: "aborted" }
-  | {
-      outcome: "failed";
-      error: string;
-      transient?: boolean;
-      retryAfterMs?: number;
-    };
+  | { outcome: "failed"; error: string; transient?: boolean };
 
 const TRANSIENT_INFRA_CODES = new Set([
   "EAGAIN",
@@ -180,67 +175,24 @@ const TRANSIENT_INFRA_CODES = new Set([
 
 const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
-function positiveMs(value: unknown, scale = 1): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
-    return undefined;
-  return Math.min(MAX_BACKOFF_MS, Math.ceil(value * scale));
-}
-
-function classifyTransientInfra(
-  err: unknown,
-): { retryAfterMs?: number } | null {
-  const seen = new Set<unknown>();
+function isTransientInfraError(err: unknown): boolean {
   let cur: unknown = err;
   for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth++) {
-    if (seen.has(cur)) break;
-    seen.add(cur);
     const e = cur as Record<string, unknown>;
-    const meta =
+    const status =
       e.$metadata && typeof e.$metadata === "object"
-        ? (e.$metadata as Record<string, unknown>)
+        ? (e.$metadata as Record<string, unknown>).httpStatusCode
         : undefined;
-    const status = meta?.httpStatusCode;
-    const headers =
-      meta?.httpHeaders && typeof meta.httpHeaders === "object"
-        ? (meta.httpHeaders as Record<string, unknown>)
-        : undefined;
-    const rawRetryAfter = headers?.["retry-after"];
-    const headerRetryMs =
-      typeof rawRetryAfter === "string" && /^\d+$/.test(rawRetryAfter.trim())
-        ? positiveMs(Number(rawRetryAfter.trim()), 1000)
-        : undefined;
-    const retryAfterMs =
-      positiveMs(e.retryAfterMs) ??
-      positiveMs(e.retryAfterSeconds, 1000) ??
-      headerRetryMs;
     if (
       (typeof e.code === "string" && TRANSIENT_INFRA_CODES.has(e.code)) ||
       e.retryable === true ||
-      (e.$retryable !== null &&
-        e.$retryable !== undefined &&
-        typeof e.$retryable === "object") ||
+      Boolean(e.$retryable && typeof e.$retryable === "object") ||
       (typeof status === "number" && TRANSIENT_HTTP_STATUSES.has(status))
     )
-      return retryAfterMs !== undefined ? { retryAfterMs } : {};
+      return true;
     cur = e.cause;
   }
-  return null;
-}
-
-function cliFailureError(label: string, report: unknown): Error {
-  const err = Error(`${label} failed: ${short(report)}`);
-  if (report && typeof report === "object" && !Array.isArray(report)) {
-    const r = report as Record<string, unknown>;
-    if (r.error_kind === "rate_limited") {
-      return Object.assign(err, {
-        retryable: true,
-        ...(typeof r.retry_after_seconds === "number"
-          ? { retryAfterSeconds: r.retry_after_seconds }
-          : {}),
-      });
-    }
-  }
-  return err;
+  return false;
 }
 
 export function transformWorkerKey(
@@ -321,23 +273,10 @@ async function guardedRun<T>(
       return { outcome: "ok", value: await fn(checkOwner) };
     } catch (e) {
       if (e instanceof AssignmentAborted) return { outcome: "aborted" };
-      try {
-        await verify();
-      } catch {
-        return { outcome: "aborted" };
-      }
-      const infra = classifyTransientInfra(e);
       return {
         outcome: "failed",
         error: errText(e),
-        ...(infra
-          ? {
-              transient: true,
-              ...(infra.retryAfterMs !== undefined
-                ? { retryAfterMs: infra.retryAfterMs }
-                : {}),
-            }
-          : {}),
+        ...(isTransientInfraError(e) ? { transient: true } : {}),
       };
     }
   });
@@ -836,12 +775,8 @@ function cleanupRequest(
   };
 }
 
-const isOwner = (
-  ctx: r.ObjectContext,
-  verify: () => Promise<void>,
-  step = "verify-owner",
-) =>
-  ctx.run(step, () =>
+const isOwner = (ctx: r.ObjectContext, verify: () => Promise<void>) =>
+  ctx.run("verify-owner", () =>
     verify().then(
       () => true,
       () => false,
@@ -1755,24 +1690,22 @@ export function transformWorker(deps: {
                     inputZip,
                   );
                   if (classified) {
-                    const outExists = await lstat(outputZip).then(
-                      () => true,
-                      (e: NodeJS.ErrnoException) => {
-                        if (e.code === "ENOENT") return false;
-                        throw e;
-                      },
-                    );
-                    if (outExists)
+                    if (
+                      await lstat(outputZip).catch(
+                        (e: NodeJS.ErrnoException) => {
+                          if (e.code !== "ENOENT") throw e;
+                        },
+                      )
+                    )
                       throw Error(
                         "transform wrote output zip alongside non-producing outcome",
                       );
-                    await checkOwner();
                     return {
                       kind: classified.outcome,
                       reason: classified.reason,
                     };
                   }
-                  throw cliFailureError("transform", t.report);
+                  throw Error("transform failed: " + short(t.report));
                 }
                 const { scriptPath, scriptSha256 } = validateTransformReport(
                   t.report,
@@ -1793,14 +1726,13 @@ export function transformWorker(deps: {
                 if (!v.ok) {
                   if (isGenuineValidationFailure(v.report, outputZip)) {
                     const vr = v.report as Record<string, unknown>;
-                    await checkOwner();
                     return {
                       kind: "rejected",
                       reason: VALIDATION_FAILED_REASON,
                       diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
                     };
                   }
-                  throw cliFailureError("validate", v.report);
+                  throw Error("validate failed: " + short(v.report));
                 }
                 validateValidationReport(v.report, outputZip);
 
@@ -1835,35 +1767,25 @@ export function transformWorker(deps: {
 
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
-          if (!(await isOwner(ctx, verifyOwner, "verify-owner-decision")))
-            return;
+          if (!(await isOwner(ctx, verifyOwner))) return;
 
-          const scheduleRetry = (error: string, retryAfterMs?: number) => {
+          const scheduleRetry = (error: string) => {
             const attempt =
               (retryEntry?.attempt ??
                 (advanceSweepTo !== undefined
                   ? (state.overflowAttempt ?? 1)
                   : 0)) + 1;
-            const delay = Math.min(
-              MAX_BACKOFF_MS,
-              Math.max(backoff(c.retryMs, attempt), retryAfterMs ?? 0),
-            );
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
                 archiveId,
                 attempt,
-                due: finishedAt + delay,
+                due: finishedAt + backoff(c.retryMs, attempt),
               });
             } else {
               state.retryOverflow = true;
               state.overflowAttempt ??= 1;
               state.overflowDue ??= finishedAt + backoff(c.retryMs, 1);
-              if (retryAfterMs !== undefined)
-                state.overflowDue = Math.max(
-                  state.overflowDue,
-                  finishedAt + Math.min(MAX_BACKOFF_MS, retryAfterMs),
-                );
               if (state.retrySweepOffset !== undefined)
                 state.overflowSawFailure = true;
             }
@@ -1897,7 +1819,7 @@ export function transformWorker(deps: {
                 status: "failed",
                 error: stepResult.error,
               });
-              return scheduleRetry(stepResult.error, stepResult.retryAfterMs);
+              return scheduleRetry(stepResult.error);
             }
             const nextUnknown = (consumer.unknownAttempts ?? 0) + 1;
             if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
