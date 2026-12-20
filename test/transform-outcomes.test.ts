@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
-import type { CountyPlan } from "../src/county-plan.ts";
+import { pinnedCli, planCounty, type CountyPlan } from "../src/county-plan.ts";
 import {
   transformWorkerKey,
   validateTransformOutcomeReport,
@@ -1631,8 +1639,7 @@ test(
   "real Restate end-to-end: skip releases reader for cleanup, reject and RETRY_EXHAUSTED retain archives, blocked pauses only its branch across reconcile",
   { skip: !restateBin, timeout: 60000 },
   async (t) => {
-    const root = await tmpRoot(t, "outcome-restate-");
-    const restateDir = await tmpRoot(t, "outcome-restate-srv-");
+    const root = await mkdtemp(join(tmpdir(), "outcome-restate-"));
     const pinalList = join(root, "pinal.csv");
     const hillsList = join(root, "hills.csv");
     await writeFile(pinalList, "parcel_id\nP-SKIP\nP-REJECT\nP-EXHAUST\n");
@@ -1778,11 +1785,7 @@ process.exit(2);
     t.after(async () => {
       await app?.close();
     });
-    const { port, ingress, admin } = await startRestate(
-      t,
-      restateBin!,
-      restateDir,
-    );
+    const { port, ingress, admin } = await startRestate(t, restateBin!, root);
     app = await start({
       config: configPath,
       admin,
@@ -1933,14 +1936,13 @@ process.exit(2);
 const duvalCounty = (
   list: string,
   dataGroups: string[] = ["County", "Sales History"],
-  batchSize = 10,
 ) => ({
   retryMs: 1000,
   state: "FL",
   hosts: ["roll.example.org"],
   dataGroups,
   publish: { enabled: false, timeoutMs: 60000 },
-  sources: { roll: { list, batchSize, pacing } },
+  sources: { roll: { list, pacing } },
 });
 
 const offlineEnv = (root: string, pin?: string): NodeJS.ProcessEnv => ({
@@ -2037,7 +2039,7 @@ publications:
     const { c, h } = await setupSharedNode(
       root,
       "duval",
-      duvalCounty(listPath, ["County", "Sales History"], 1),
+      duvalCounty(listPath),
       hybridCli,
     );
 
@@ -2203,7 +2205,7 @@ function buildPreparedCaptureZip(parcelId: string): Buffer {
 function realOutcomeCli(
   realCli: Cli,
   baseEnv: NodeJS.ProcessEnv,
-  onTransform?: (tid: string, parcelId: string) => void,
+  onTransform: (tid: string, parcelId: string) => void,
 ): Cli {
   return async (args, timeout, env) => {
     if (args[0] === "prepare" && args[1] === "fetch") {
@@ -2216,7 +2218,7 @@ function realOutcomeCli(
       );
       return { ok: true, report: { command: "prepare", operation: "fetch" } };
     }
-    if (args[0] === "transform" && onTransform) {
+    if (args[0] === "transform") {
       const tid = cliFlag(args, "--transform");
       const zip = new AdmZip(cliFlag(args, "--input-zip"));
       const pid = (
@@ -2230,49 +2232,6 @@ function realOutcomeCli(
   };
 }
 
-async function realDuvalPlan(
-  realCli: Cli,
-  baseEnv: NodeJS.ProcessEnv,
-  pin: string,
-  dataGroups: string[],
-): Promise<CountyPlan> {
-  const planRes = await realCli(
-    [
-      "prepare",
-      "--plan",
-      "--offline",
-      "--state",
-      "FL",
-      "--county",
-      "Duval",
-      ...dataGroups.flatMap((g) => ["--data-group", g]),
-    ],
-    60000,
-    { ...baseEnv, ELEPHANT_CLI_CONFIGURATIONS_REF: pin },
-  );
-  assert.equal(planRes.ok, true);
-  const pr = planRes.report as {
-    config_commit: string;
-    sources: CountyPlan["sources"];
-    datasets: CountyPlan["datasets"];
-    transforms: CountyPlan["transforms"];
-    publications: CountyPlan["publications"];
-  };
-  return {
-    version: 1,
-    configCommit: pr.config_commit,
-    state: "FL",
-    county: "duval",
-    scriptCounty: "duval",
-    fips: "12031",
-    dataGroups,
-    sources: pr.sources,
-    datasets: pr.datasets,
-    transforms: pr.transforms,
-    publications: pr.publications,
-  };
-}
-
 test(
   "real offline elephant-cli (outcomes binary): structured skip, reject, block, retry, VALIDATION_FAILED, and mixed-write misuse fail closed end-to-end",
   { skip: !outcomesCliBin || !smokeSchemaDir, timeout: 60000 },
@@ -2283,11 +2242,6 @@ test(
 
     const realCli = elephantCli(outcomesCliBin!);
     const smokeEnv = offlineEnv(root);
-
-    const plan = await realDuvalPlan(realCli, smokeEnv, pin, [
-      "County",
-      "Sales History",
-    ]);
 
     const listPath = join(root, "duval.csv");
     await writeFile(
@@ -2307,6 +2261,7 @@ test(
       duvalCounty(listPath),
       hybridCli,
     );
+    const plan = await planCounty(pinnedCli(hybridCli, pin), "duval", c);
 
     await advanceSource(h, c, plan, "roll");
     await drainAll(h);
@@ -2377,10 +2332,6 @@ test(
     const blockList = join(blockRoot, "duval.csv");
     await writeFile(blockList, "parcel_id\nP-1\nP-2\n");
     const blockEnv: NodeJS.ProcessEnv = { ...smokeEnv, HOME: blockRoot };
-    const blockPlan = await realDuvalPlan(realCli, blockEnv, pin, [
-      "County",
-      "Tax",
-    ]);
     let taxCalls = 0;
     const blockCli = realOutcomeCli(realCli, blockEnv, (tid) => {
       if (tid === "blocked_tax") taxCalls++;
@@ -2391,6 +2342,7 @@ test(
       duvalCounty(blockList, ["County", "Tax"]),
       blockCli,
     );
+    const blockPlan = await planCounty(pinnedCli(blockCli, pin), "duval", bc);
     await advanceSource(bh, bc, blockPlan, "roll");
     await drainAll(bh);
     const bds = await trackerStatus(
@@ -2411,8 +2363,7 @@ test(
   "real Restate + real offline elephant-cli (outcomes binary): durable skip cleanup, reject retention, misuse exhaustion, and validated handoff",
   { skip: !restateBin || !outcomesCliBin || !smokeSchemaDir, timeout: 60000 },
   async (t) => {
-    const root = await tmpRoot(t, "outcome-restate-realcli-");
-    const restateDir = await tmpRoot(t, "outcome-restate-realcli-srv-");
+    const root = await mkdtemp(join(tmpdir(), "outcome-restate-realcli-"));
     const pin = "e9".repeat(20);
     await writeRealOutcomeManifestFixture(root, pin);
 
@@ -2451,11 +2402,7 @@ test(
     t.after(async () => {
       await app?.close();
     });
-    const { port, ingress, admin } = await startRestate(
-      t,
-      restateBin!,
-      restateDir,
-    );
+    const { port, ingress, admin } = await startRestate(t, restateBin!, root);
     app = await start({
       config: configPath,
       admin,

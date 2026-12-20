@@ -166,10 +166,6 @@ const TRANSIENT_INFRA_CODES = new Set([
   "EHOSTUNREACH",
   "ENETUNREACH",
   "EAI_AGAIN",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-  "UND_ERR_SOCKET",
 ]);
 
 const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
@@ -273,7 +269,7 @@ async function guardedRun<T>(
       return {
         outcome: "failed",
         error: errText(e),
-        ...(isTransientInfraError(e) ? { transient: true } : {}),
+        transient: isTransientInfraError(e),
       };
     }
   });
@@ -302,13 +298,6 @@ function validateTransformProvenance(
   strictManifest = false,
 ): { scriptPath: string; scriptSha256: string } {
   const script = asRecord(rawScript, "transform report script");
-  if (strictManifest) {
-    for (const key of Object.keys(script)) {
-      if (!OUTCOME_SCRIPT_KEYS.has(key))
-        throw Error("Unexpected field in transform script provenance: " + key);
-    }
-    eq("transform script repository", script.repository, CONFIG_REPOSITORY);
-  }
   eq("transform provenance commit", script.commit, plan.configCommit);
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
@@ -322,6 +311,11 @@ function validateTransformProvenance(
   );
   const scriptCounty = script.county as string;
   if (strictManifest) {
+    for (const key of Object.keys(script)) {
+      if (!OUTCOME_SCRIPT_KEYS.has(key))
+        throw Error("Unexpected field in transform script provenance: " + key);
+    }
+    eq("transform script repository", script.repository, CONFIG_REPOSITORY);
     if (
       scriptCounty.toLowerCase() !==
       plan.scriptCounty.trim().replaceAll(" ", "_").toLowerCase()
