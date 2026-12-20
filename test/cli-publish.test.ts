@@ -176,6 +176,7 @@ test("separate mining entries publish their groups to one configured county", as
   const path = "counties/CA/sacramento.json";
   for (const [county, source] of Object.entries(counties)) {
     const c = { ...source, county };
+    assert.ok(c.dataGroup);
     const group = c.dataGroup.toLowerCase().replaceAll(" ", "_");
     assert.equal(builtIn(c)?.[3].toLowerCase(), "sacramento");
     const { work } = paths(root, c);

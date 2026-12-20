@@ -87,7 +87,7 @@ counties:
 - Browser redirects are blocked by default. Maricopa can use `browserPdfRedirect: { from: "/recdocdata/unofficialpdfdocs.aspx", directory: "/UnOfficialDocs/pdf/" }` to allow one same-origin 302 to a PDF in that directory. Each request requires its own permit. Navigation, further redirects and other paths stay blocked.
 - For S3, replace storage with `{provider: s3, bucket: elephant-mortgage-documents-904370092316, region: us-east-2}` after verifying the AWS account, permissions and credential renewal. Credentials come from the AWS SDK provider chain. Use a distinct Restate data directory for a different archive. Identity and storage changes need a restart.
 - Stop and drain the old miner and disable its scheduled restart before enabling a county. Every node must have a unique identity and share the same authoritative archive. A county belongs to the node named by its `owner` setting; the node does not record or check ownership in storage. To move a county, disable it on the old node and drain it, then enable it on the new node with that node's `owner`. Never enable the same county on two nodes. Keep the same Restate state for the site. If it cannot be transferred, leave the site paused until its limits and holds have been reconciled.
-- The fleet reconciles in the background every five minutes. It reads the configuration, asks every site pacer for holds and cooldowns, starts idle or newly enabled workers, and records a verdict and a settings digest for each county. A CLI worker with more to do starts its own next batch without waiting for that pass. Every tenth batch it reads the last verdict: it hands back to the fleet if the county was disabled, its site is under a challenge or cooldown (preparation only), or its settings changed. Each request also rechecks the local configuration, so disabling a county stops new requests at once. Set `enabled: false` to stop admissions. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. CLI preparation extends this to at least the workflow timeout plus two minutes. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers at least 15 minutes of cooldown.
+- The fleet reconciles in the background every five minutes. It reads the configuration, asks every site pacer for holds and cooldowns, starts idle or newly enabled workers, and records a verdict and a settings digest for each county. A single-group CLI worker with more to do starts its own next batch without waiting for that pass. Every tenth batch it reads the last verdict: it hands back to the fleet if the county was disabled, its site is under a challenge or cooldown (preparation only), or its settings changed. Each request also rechecks the local configuration, so disabling a county stops new requests at once. Set `enabled: false` to stop admissions. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. CLI preparation extends this to at least the workflow timeout plus two minutes. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers at least 15 minutes of cooldown.
 - Each site learns its own spacing between request starts. `pacing.minGapMs` only sets where it starts (1,000 ms by default). Every successful request shortens the gap by 2%, down to 250 ms. A 403, 429 or 503 doubles it, up to 60 seconds. Other failures leave it unchanged. `GET /SitePacer/<site>/status` shows the current `gap`. Exhausting the daily quota pauses the site until UTC midnight. A refused permit holds the current date for retry.
 - Recent work runs by local time and covers days missed during outages. Historical dates are inclusive, newest first. Supply `backfill.importIndex: indexes/duval/job-name/` for a saved JSONL job instead of a portal backfill. Keep the date range and use a new `pass` for a deliberate rerun. A pass has its own cursor. Existing queued work survives changes. Configure the approved document codes. Indexes without codes must already be scoped to the approved types.
 
@@ -246,7 +246,7 @@ counties:
     fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code: `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a backfill without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -397,7 +397,7 @@ Inspect `/MiningWorker/duval-prepare/status`, `/MiningWorker/duval-transform/sta
 
 A list starts `RUNNING` while the node reads the CSV. The county reports `BLOCKED` during a hold or worker failure. A finite run reports `COMPLETED` once every enabled stage finishes. A recurring schedule stays active between runs.
 
-Keep both directories on persistent local storage and transfer them with the county. There is no S3 copy of CLI outputs.
+For legacy single-group `prepare:` CLI workflows, keep both directories on persistent local storage and transfer them with the county (there is no S3 copy of legacy single-group CLI outputs; see [Shared-input multi-group mining](#shared-input-multi-group-mining) for `dataGroups` storage and S3 retention):
 
 - `data/prepare/<entry>/<group>/` holds listings, row checkpoints, completion receipts and prepared ZIPs. After a merge, the next live publication removes only the included ZIPs. Failed inputs and active runs survive cleanup. Closing a PR without merging preserves its inputs.
 - `data/publish-runs/<entry>/<group>/` holds the immutable `validated/` outputs, publication state and latest build under `out/`. Each Atlas update replaces the group, so retain validated records even after a merge. Changing the transform package affects future transformations. Existing validated ZIPs are reused.
@@ -409,4 +409,311 @@ From the node's working directory, use the same configuration for a bounded prep
 ```bash
 npm run prepare-run -- duval --from 2026-12-01 --to 2026-12-01 --limit 5
 npm run publish-run -- duval --dry-run
+```
+
+## Shared-input multi-group mining
+
+Opt into shared-input multi-group mode by setting `dataGroups` on a county entry instead of legacy `dataGroup`, `prepare`, `packagePath`, `sha256`, or `docTypes`. One county entry can acquire shared sources once, assemble offline datasets when declared in a county manifest, run independent transforms, and publish one canonical Atlas PR per `(FIPS, publication group)`. Legacy archive and single-group `prepare:` workflows remain unchanged.
+
+### Prerequisites and credentials
+
+- Shared-input mode requires an `elephant-cli` build and county `manifest.yaml` definitions that support `prepare --plan`, `prepare list`/`fetch --source`, `prepare assemble --dataset`, and `transform --transform` pinned by `ELEPHANT_CLI_CONFIGURATIONS_REF`. Do not assume this CLI capability has shipped in a public release or that live county runs have been verified.
+- **CLI binary and configuration pinning (environment variables only, never YAML):**
+  - `ELEPHANT_CLI_BIN`: Set to an unreleased or locally verified `elephant-cli` binary path to bypass GitHub release checks; the node executes that binary as-is.
+  - `ELEPHANT_CLI_CONFIGURATIONS_REF`: Inherited during `prepare --plan` when set (otherwise `elephant-cli` resolves its configured upstream ref). `planCounty` requires an immutable 40-character hex `config_commit` SHA and pins it in `HarvestFleet`, after which every `prepare`, `assemble`, `transform`, and publish CLI call explicitly sets `ELEPHANT_CLI_CONFIGURATIONS_REF=<configCommit>` so no mixed revisions can run.
+  - Do **not** set `ELEPHANT_CLI_CONFIGURATIONS` for shared-input mode: a local checkout produces `config_commit: null`, which `planCounty` rejects, and conflicts with `ELEPHANT_CLI_CONFIGURATIONS_REF` execution pins.
+- Provide upload, Atlas, heartbeat, and storage credentials strictly via existing environment variables: `FILEBASE_ACCESS_KEY`/`FILEBASE_SECRET_KEY`/`FILEBASE_BUCKET` (or `IPFS_API`/`IPFS_API_TOKEN`), `ATLAS_GITHUB_TOKEN`, `HEARTBEAT_API_KEY`, and the AWS SDK credential chain when `storage.provider: s3`. Keep secrets out of `config.yaml`.
+- The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; keep `enabled: false` (or `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
+
+### Configuration examples
+
+**1. Shared direct CSV (`AZ/Pinal` -> `County`, `Tax`, `Sales History`):** One `assessor` source fetches each parcel CSV row once and fans out to three transforms and three canonical publications.
+
+```yaml
+counties:
+  pinal:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: AZ
+    hosts: [app1.pinal.gov]
+    dataGroups: [County, Tax, Sales History]
+    sources:
+      assessor:
+        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+        batchSize: 10
+        timeoutMs: 300000
+        pacing: { minGapMs: 1500, concurrency: 1, dailyCap: 10000 }
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+      schedule: { cron: "0 * * * *", timeZone: UTC }
+```
+
+**2. Two independent date-list feeds into one publication (`CA/Sacramento` -> `Property Improvement`):** `permits_services1` and `permits_services5` run independent source workers and transforms that both hand off to one canonical `Property Improvement` publisher.
+
+```yaml
+counties:
+  sacramento:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: CA
+    hosts: [services1.arcgis.com, services5.arcgis.com]
+    dataGroups: [Property Improvement]
+    sources:
+      permits_services1:
+        hosts: [services1.arcgis.com]
+        backfill:
+          pass: initial
+          startFrom: "2026-12-01"
+          through: "2026-01-01"
+        recent:
+          timeZone: America/Los_Angeles
+          runAt: "02:00"
+          lookbackDays: 7
+        pacing:
+          minGapMs: 1500
+          concurrency: 1
+          group: { name: arcgis-sacramento, minGapMs: 1500 }
+      permits_services5:
+        hosts: [services5.arcgis.com]
+        backfill:
+          pass: initial
+          startFrom: "2026-12-01"
+          through: "2026-01-01"
+        recent:
+          timeZone: America/Los_Angeles
+          runAt: "02:00"
+          lookbackDays: 7
+        pacing:
+          minGapMs: 1500
+          concurrency: 1
+          group: { name: arcgis-sacramento, minGapMs: 1500 }
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+```
+
+**3. Bulk feeds with offline assembly (`FL/Hillsborough` -> `County`):** Four bulk sources download into durable storage, then `DatasetAssembler` runs the manifest's `by_parcel` assembler offline using separate `assembly.<dataset>.params` and `assembly.<dataset>.timeoutMs`. Because HCPA rotates dated `allsales_*.zip` filenames on `https://downloads.hcpafl.org/`, `sources.hcpa_sales.params.url` is required and never guessed — replace the dated `allsales_09_18_2026.zip` example below with the actual current official URL before running.
+
+```yaml
+counties:
+  hillsborough:
+    enabled: true
+    owner: studio
+    generation: 1
+    state: FL
+    hosts: [services.arcgis.com, downloads.hcpafl.org]
+    dataGroups: [County]
+    sources:
+      hcpa_parcels:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_owners:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_exemptions:
+        hosts: [services.arcgis.com]
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+      hcpa_sales:
+        hosts: [downloads.hcpafl.org]
+        params:
+          # Dated example (allsales_09_18_2026.zip); replace with the current official URL from https://downloads.hcpafl.org/
+          url: https://downloads.hcpafl.org/allsales_09_18_2026.zip
+        timeoutMs: 600000
+        pacing: { minGapMs: 1500, concurrency: 1 }
+    assembly:
+      parcels:
+        params:
+          tax_year: 2026
+          buckets: 64
+        timeoutMs: 3600000
+    publish:
+      enabled: true
+      dryRun: false
+      atlasRepo: elephant-xyz/atlas
+```
+
+### Identity, per-source policies, assembly parameters, and schedules
+
+- **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one enabled shared-mode entry may claim a canonical FIPS, and it cannot overlap an enabled legacy entry on the same `(FIPS, dataGroup)`.
+- **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency`, `clearChallenge`, `group`), `requiresDisclaimer`, `proxy` (shared-mode loopback SOCKS5 proxy name; see below), and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, combining `proxy` with any browser setting (explicit or inherited), and shared `profileDir` across planned sources.
+- **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
+- **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
+
+### Per-source SOCKS5 proxy (shared mode only)
+
+When a specific shared-mode source must traverse a pre-approved local SSH SOCKS5 relay (for example, an operator-managed tunnel to another host on the operator's network), declare named loopback proxies at the top level of `config.yaml` and attach them per source via `counties.<entry>.sources.<sourceId>.proxy`:
+
+```yaml
+proxies:
+  mac-studio:
+    url: socks5://127.0.0.1:1080
+
+counties:
+  pinal:
+    enabled: false
+    owner: mac-mini
+    state: AZ
+    hosts: [app1.pinal.gov]
+    dataGroups: [County, Tax, Sales History]
+    sources:
+      assessor:
+        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+        proxy: mac-studio
+        pacing: { minGapMs: 1500, concurrency: 1 }
+```
+
+- **Strict validation and isolation:**
+  - Proxy URLs must be exact canonical ASCII `socks5://127.0.0.1:<port>` (`1–65535`, no leading zeros, no credentials, no host aliases such as `localhost` or `[::1]`, no `socks5h://`/`http://`, and no path, query, fragment, or whitespace). Invalid values are rejected without echoing them in error output.
+  - `proxy` is allowed only on `counties.<entry>.sources.<sourceId>` in shared mode (never county-wide or legacy). Unknown proxy names and any explicit or inherited browser configuration (`browser`, `browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) are rejected.
+  - To prevent silent direct fallback from a source-ID typo, preflight rejects an unused `sources.<id>` with `proxy` whenever its effective `hosts` overlap an active unproxied source's planned host. When narrowing `dataGroups` on a multi-host county, scope `sources.<id>.hosts` to each source's own host so unselected proxied sources do not block active direct sources (on a single-host county, remove the unselected override or proxy the active source too).
+  - `SourceWorker` forwards `--source-proxy <url>` **only** to `elephant-cli prepare list` and `prepare fetch` (both normal and bulk paths) for that configured source. It never sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never injects proxy settings into `params.json`, and never leaks `--source-proxy` to `prepare --plan`, `prepare assemble`, `transform`, `validate`, publishing, heartbeats, CLI release checks, or unproxied sibling sources.
+  - Older `elephant-cli` builds without `--source-proxy` fail closed with no direct fallback. Use an `elephant-cli` build that supports `--source-proxy` for SOCKS5 acquisition.
+- **Route outage, backoff, config reload, and recovery:**
+  - When a proxy route is down or rejected by the CLI, `SourceWorker` stops the affected batch on the first failed call without skipping records or advancing date cursors, records observable `error`, `blockedUntil`, and `proxyFailures` on `/SourceWorker/<entry>~<sourceId>/status`, and marks only dependent shared heartbeats `BLOCKED`.
+  - Consecutive route outages back off exponentially (`retryMs * 2^(attempt-1)`, capped at 24h) without spinning or stalling unrelated sources or counties. Once the tunnel returns, the next due reconcile resumes automatically from the exact stopped record/date and clears `error`, `blockedUntil`, and `proxyFailures`.
+  - Reloading `proxies.<name>.url` in `config.yaml` fences any in-flight `SourceWorker` on the old port (`Assignment changed`), clears dead-route backoff when switching to a new route (without ever bypassing a `rate_limited` hold), and does not disrupt sources using other proxies.
+
+#### Local-only macOS `launchd` SSH tunnel setup (off by default)
+
+`deploy/install-macos.sh` never installs or enables a proxy tunnel. To run an unattended loopback-only `ssh -N -D` relay on macOS:
+
+1. **Service prerequisites (no secrets in `config.yaml` or git):**
+   - Create a dedicated SSH keypair for the tunnel user (e.g. `ssh-keygen -t ed25519 -f "$HOME/.ssh/elephant-proxy-ed25519"`, `chmod 600`), authorize that public key on the relay host with forwarding restricted to what is needed (`AllowTcpForwarding yes`, `GatewayPorts no`, `PermitTTY no`, and a non-interactive shell/command if appropriate), and pre-populate `$HOME/.ssh/known_hosts` so `StrictHostKeyChecking=yes` succeeds non-interactively.
+   - Ensure the relay host is reachable over the trusted private network after unattended reboot without interactive login prompts.
+2. **Customize and install the reusable template:** Copy [deploy/xyz.elephant.miner.proxy.example.plist](deploy/xyz.elephant.miner.proxy.example.plist) into `$HOME/Library/LaunchAgents/xyz.elephant.miner.proxy.<proxy-name>.plist` under `umask 077`, replacing `REPLACE_PROXY_NAME`, `REPLACE_OPERATOR`, `REPLACE_SSH_USER`, `REPLACE_PROXY_HOST`, and port `1080` if needed. Keep `-D 127.0.0.1:<port>` (never bind wildcard interfaces), `-N`, `-T`, `ExitOnForwardFailure=yes`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ServerAliveInterval=30`, `ServerAliveCountMax=3`, `ConnectTimeout=15`, `IdentitiesOnly=yes`, `RunAtLoad`, `KeepAlive`, and `ThrottleInterval=15`.
+3. **Validate and start:**
+
+```sh
+plist="$HOME/Library/LaunchAgents/xyz.elephant.miner.proxy.<proxy-name>.plist"
+chmod 600 "$plist"
+plutil -lint "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+To disable and remove later: `launchctl bootout "gui/$(id -u)/xyz.elephant.miner.proxy.<proxy-name>"`.
+
+4. **Unattended restart and failure recovery:** `RunAtLoad` starts the tunnel after reboot/login; `ServerAliveInterval=30` + `ServerAliveCountMax=3` tears down silent dead connections within ~90s; `ExitOnForwardFailure=yes` ensures a failed loopback bind exits rather than idling; `KeepAlive` + `ThrottleInterval=15` restarts the tunnel without tight-looping while `SourceWorker` backs off and resumes automatically when the tunnel returns.
+5. **Proxy verification:**
+
+```sh
+# 1. Confirm the LaunchAgent is loaded and running
+launchctl print "gui/$(id -u)/xyz.elephant.miner.proxy.<proxy-name>"
+
+# 2. Confirm the listener is bound strictly to loopback (127.0.0.1, never *)
+lsof -nP -iTCP:1080 -sTCP:LISTEN
+
+# 3. Confirm remote DNS resolution and expected relay egress IP
+curl -fsS --socks5-hostname 127.0.0.1:1080 https://checkip.amazonaws.com/
+
+# 4. Inspect SourceWorker status (error/blockedUntil/proxyFailures clear on recovery)
+curl -sS -X POST http://127.0.0.1:18080/SourceWorker/<entry>~<sourceId>/status
+```
+
+### Bounded verification subsets
+
+To verify a few public parcels with the scheduler, configure `verification_ids` in shared-input mode. Use the [draft Atlas setup](#verification-with-a-draft-atlas-pull-request) for E2E. A local dry run checks only the steps before upload.
+
+- **Selector contract:** Configure `verification_ids` on `assembly.<dataset>.params` (and optionally on matching `sources.<source>.params` for source handlers that filter upstream) as a non-empty array of `1..25` distinct ASCII alphanumeric strings (`1..32` characters, `/^[A-Za-z0-9]{1,32}$/`). All configured `verification_ids` arrays on a county must represent the identical set of IDs (array order may vary and is passed unchanged to handlers). Full bulk sources without `verification_ids` remain unfiltered and are narrowed during assembly.
+- **Rejected placements:** County-level `params.verification_ids` is rejected as ambiguous. Any `sources.<source>.params.verification_ids` without a matching planned assembled dataset (`assembly.<dataset>.params.verification_ids`), or `assembly.<dataset>.params.verification_ids` naming an unknown or non-assembled dataset, is rejected.
+- For local checks, set `publish.dryRun: true` and omit `verificationId`. A manual invocation cannot override this setting.
+- For E2E, set `publish.enabled: true`, `publish.dryRun: false`, `publish.allowReplace: false` and a fresh `publish.verificationId`. Every producer must use a selected dataset. A group snapshot larger than the number of selected IDs is blocked. Schedule publication after all expected records have settled. The first snapshot creates a single draft per group. If it is incomplete, start a fresh run. Public IPFS uploads persist even if the draft is closed.
+- The draft can show a partial group in place of an existing Atlas entry **only on its isolated branch**. Production proposals remain untouched. Subsets always forbid `allowReplace: true`. Never merge the verification draft.
+- **Fail-closed scope isolation:** When `verification_ids` is present, the node binds an opaque SHA-256 digest of the canonical ID set and, for a draft, the verification ID (never raw selectors in markers or errors) to `progress/owners/<county>.json`, the pinned `HarvestFleet` plan fingerprint, and `data/publish-shared/<fips>/<groupKey>/verification-scope.json`. Normal county-wide runs keep existing markers and fingerprints unchanged. Switching between a dry run and a draft, changing the verification ID, removing `verification_ids`, changing selected IDs, or adding `verification_ids` to existing county-wide state fails closed across reloads, restarts, in-flight execution, and legacy adoption so sampled artifacts cannot be promoted to production and county-wide state cannot be reused with partial inputs.
+- **Dedicated runtime requirement:** Every distinct verification subset — and any separate full-county run — **must** use a fresh dedicated storage root/bucket, owner/state files, Restate instance, and local working directory (`data/`).
+
+### Storage, S3 access, cleanup, and ownership transfer
+
+- **Durable artifact storage (`storage.provider`: `filesystem` or `s3`):**
+  - `artifacts/v1/<fips>/<configCommit>/sources/<sourceId>/s-<hash>.zip` — raw source input archives (automatically deleted by `InputCleanup` once every registered reader completes).
+  - `artifacts/v1/<fips>/<configCommit>/datasets/<datasetId>/a-<hash>.zip` — assembled dataset archives (automatically deleted by `InputCleanup` once every downstream transform completes).
+  - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted by `InputCleanup`).
+- **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, built CAR/table/Atlas outputs under `out/`, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
+- **Local source ledgers/receipts vs transient staging:**
+  - `data/prepare-sources/<entry>/<sourceId>/<configCommit>/` mixes **persistent** local progress files — `.completed/list-fetched.jsonl` (fetched CSV row deduplication ledger), `.completed/<runId>.json` (run completion receipts), and `pending-handoff.json` (in-flight handoff state) — with **transient** per-run prepared ZIPs and working directories (`<runId>/prepared/*.zip`, `<runId>/records/*.json`, etc.). Prepared ZIPs and finished run directories are reclaimed automatically after durable handoff and completion, while `.completed/` ledgers and receipts stay on persistent local storage to prevent re-fetching rows/runs on the same pin.
+  - `data/assembly-work/` and `data/transform-work/` hold transient scratch files during active assembly/transform runs and are removed automatically on completion or retry cleanup.
+- **S3 permissions:** Shared-mode S3 workers need:
+  - `s3:PutObject` and `s3:GetObject` (which also authorizes `HeadObject`) on `artifacts/v1/<fips>/*` (for source/assembled inputs, durable validated transform outputs, and verified materialization).
+  - `s3:DeleteObject` scoped **only to input prefixes** `artifacts/v1/<fips>/*/sources/*` and `artifacts/v1/<fips>/*/datasets/*` (never grant `s3:DeleteObject` on `artifacts/v1/<fips>/*/transforms/*`).
+  - `s3:GetObject` and `s3:PutObject` on `progress/owners/<county>.json`.
+  - `s3:ListBucket` on the bucket so absent keys return 404/`NoSuchKey` rather than 403 during owner claims and cleanup checks.
+  - Artifact writes use conditional `IfNoneMatch: "*"` and input deletions use conditional `IfMatch: <ETag>` (do not deny `s3:if-none-match` or `s3:if-match` in IAM policies).
+- **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
+- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (plus `data/prepare-sources/<entry>/` if resuming an in-progress acquisition on the same pin without re-fetching, and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
+- **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
+
+### Shared-mode heartbeats
+
+`heartbeats()` emits one beat per canonical five-digit FIPS and selected publication group (`data_group` in snake_case, e.g. `sales_history` or `property_improvement`; never falls back to `mortgage`). Multiple producers for one group aggregate into one beat, shared inputs are counted once per dependent group, and failures stay isolated to dependent groups. Disabling a county sends one `STOPPED` per group after successful HTTP delivery without suppressing sibling groups.
+
+- **Prepare stage:** All-`direct`/`bulk` groups report `COUNT`; all-`list` groups report `DATE` (earliest `target_date`, lagging `done_date` once every source has progressed); mixed `direct`/`bulk` + `list` groups report `COUNT` combining finite totals with discovered date-list counts while keeping status governed by every source and assembly. For bulk assembly, `prepare` tracks source archive acquisition and stays `RUNNING` (or `BLOCKED` on assembly failure/backoff) until assembly completes, while `transform`, `upload`, and `publish` scale to the assembled record count.
+- **Completion and dry-run guards:** Missing or stale `HarvestFleet` plans, `0/0` uninitialized state, delayed or failed assembly, queued/retrying transforms, stale `SourceWorker`/`SharedPublisher` pins, `pinCursor` lag, site/provider holds, and `dryRun -> live` transitions never report false `COMPLETED`. Recurring `recent` schedules keep overall status `RUNNING`. When `publish.dryRun: true`, `upload` and `publish` report `STOPPED`.
+
+### Operator inspection and recovery
+
+All shared-mode state is inspectable read-only over loopback Restate ingress (`http://127.0.0.1:18080`) using the exact Restate object keys (`groupKey` lowercases spaces to `_`, e.g. `sales_history`, `property_improvement`):
+
+| Path                                                                      | Body        | Information                                                                                                                                                                                        |
+| ------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                                             |
+| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                           |
+| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `proxyFailures`, `error`                                                         |
+| `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                 |
+| `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                  |
+| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed }` counts                                      |
+| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_    | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                                                             |
+| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_    | Validation retry backlog (`pendingRetries`), `nextRetryAt`, `lastError`                                                                                                                            |
+| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_    | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                                                                   |
+| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_    | `stage`, `activePin`, `errorPin`, `fenceBlocked`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption` |
+| `/InputArchive/<archiveId>/status`                                        | _(none)_    | Per-consumer status, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`)                                                                                   |
+
+Example inspection flow (discover `configCommit` and IDs from `pinnedPlan`, then inspect workers, open vs merged PRs, and archive cleanup):
+
+```bash
+INGRESS=http://127.0.0.1:18080
+
+# 1. Plan, pinned configCommit, and county errors
+curl -sS -X POST "$INGRESS/HarvestFleet/studio/status"
+curl -sS -X POST -H 'content-type: application/json' -d '"pinal"' \
+  "$INGRESS/HarvestFleet/studio/pinnedPlan"
+
+# 2. Source progress, site holds, and shared provider waits
+curl -sS -X POST "$INGRESS/SourceWorker/pinal~assessor/status"
+curl -sS -X POST "$INGRESS/SitePacer/pinal~assessor/status"
+curl -sS -X POST "$INGRESS/ProviderPacer/arcgis-sacramento/status"
+
+# 3. Dataset dependencies, assembly progress, and transform failures/backoff
+curl -sS -X POST "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/status"
+curl -sS -X POST "$INGRESS/DatasetAssembler/12057~parcels~<configCommit>/status"
+curl -sS -X POST "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/status"
+
+# 4. Canonical publisher status (pending = open PR, last = merged PR)
+curl -sS -X POST "$INGRESS/SharedPublisher/04021~county/status"
+curl -sS -X POST "$INGRESS/PublicationHandoff/04021~county/status"
+
+# 5. Discover archiveIds (failed transforms, source inputs, or handoff outputs) and inspect cleanup
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"transformId":"taxes","statuses":["failed"],"offset":0,"limit":25}' \
+  "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/listTransformWork"
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"sourceId":"hcpa_parcels","offset":0,"limit":25}' \
+  "$INGRESS/DatasetTracker/12057~parcels~<configCommit>/listSourceInputs"
+curl -sS -X POST -H 'content-type: application/json' \
+  -d '{"configCommit":"<configCommit>","offset":0,"limit":25}' \
+  "$INGRESS/PublicationHandoff/04021~county/listOutputs"
+curl -sS -X POST "$INGRESS/InputArchive/<archiveId>/status"
+```
+
+To trigger a publisher pass manually (note: mutates publisher state, and `{"dryRun":true}` leaves `stage` at `dry-run` until the next live pass):
+
+```bash
+curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
+  "$INGRESS/SharedPublisher/04021~county/run"
 ```

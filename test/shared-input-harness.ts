@@ -1,0 +1,774 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomInt } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { createArtifactStore } from "../src/artifact-store.ts";
+import {
+  readConfig,
+  type Config,
+  type SharedInputCountyConfig,
+} from "../src/config.ts";
+import type { CountyPlan } from "../src/county-plan.ts";
+import {
+  assembledArchiveKey,
+  sourceArchiveKey,
+  sourceArtifactKey,
+  type CanonicalCounty,
+} from "../src/input-state.ts";
+import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
+import { publicationHandoffKey } from "../src/publication-handoff.ts";
+import { services } from "../src/services.ts";
+
+export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
+export type ServiceDef = { name: string; object?: Record<string, HandlerFn> };
+export type HarnessHooks = {
+  beforeRun?: (
+    service: string,
+    key: string,
+    name: string,
+  ) => Promise<void> | void;
+  afterRun?: (
+    service: string,
+    key: string,
+    name: string,
+  ) => Promise<void> | void;
+  beforeInvoke?: (service: string, key: string, method: string) => void;
+};
+
+export const COMMIT_A = "a".repeat(40);
+export const COMMIT_B = "b".repeat(40);
+export const COMMIT_C = "c".repeat(40);
+export const pacing = { minGapMs: 100, concurrency: 1 };
+export const openGate = () => ({
+  acquire: async () => "permit",
+  release: async () => {},
+  challenge: async () => {},
+});
+
+export function createRuntimeHarness(
+  definitions: ServiceDef[],
+  hooks?: HarnessHooks,
+) {
+  const byName = new Map(
+    definitions.filter((d) => d.object).map((d) => [d.name, d.object!]),
+  );
+  const stores = new Map<string, Map<string, unknown>>();
+  const sent: {
+    to: string;
+    key: string;
+    method: string;
+    input: unknown;
+    delayMs?: number;
+  }[] = [];
+  let now = Date.parse("2026-12-19T10:00:00Z");
+
+  const makeCtx = (service: string, key: string) => {
+    const id = service + "::" + key;
+    const state = stores.get(id) ?? stores.set(id, new Map()).get(id)!;
+    let inRun = false;
+    const guard = (op: string) => {
+      if (inRun)
+        throw Error(`Restate ctx.${op} must never be called inside ctx.run`);
+    };
+    const makeClient =
+      (record: boolean) => (def: { name: string }, target: string) =>
+        new Proxy(
+          {},
+          {
+            get:
+              (_t, method: string) =>
+              async (input: unknown, opts?: unknown) => {
+                guard(record ? "objectSendClient" : "objectClient");
+                if (record) {
+                  const delayMs = (
+                    opts as { getOpts?: () => { delay?: number } } | undefined
+                  )?.getOpts?.().delay;
+                  sent.push({
+                    to: def.name,
+                    key: target,
+                    method,
+                    input,
+                    ...(typeof delayMs === "number" ? { delayMs } : {}),
+                  });
+                  return null;
+                }
+                return invoke(def.name, target, method, input);
+              },
+          },
+        );
+    return {
+      key,
+      get: async (k: string) => {
+        guard("get");
+        return structuredClone(state.get(k) ?? null);
+      },
+      set: (k: string, v: unknown) => {
+        guard("set");
+        state.set(k, structuredClone(v));
+      },
+      clear: (k: string) => {
+        guard("clear");
+        state.delete(k);
+      },
+      stateKeys: async () => {
+        guard("stateKeys");
+        return [...state.keys()];
+      },
+      date: {
+        now: async () => {
+          guard("date.now");
+          return now;
+        },
+      },
+      run: async (name: string, fn: () => Promise<unknown>) => {
+        guard("run");
+        await hooks?.beforeRun?.(service, key, name);
+        inRun = true;
+        let out: unknown;
+        try {
+          out = await fn();
+        } finally {
+          inRun = false;
+        }
+        await hooks?.afterRun?.(service, key, name);
+        return out;
+      },
+      objectClient: makeClient(false),
+      objectSendClient: makeClient(true),
+    };
+  };
+
+  async function invoke<T = unknown>(
+    service: string,
+    key: string,
+    method: string,
+    input?: unknown,
+  ): Promise<T> {
+    hooks?.beforeInvoke?.(service, key, method);
+    const fn = byName.get(service)?.[method];
+    assert.ok(fn, `Missing handler ${service}/${method}`);
+    return (await fn(makeCtx(service, key), structuredClone(input))) as T;
+  }
+
+  return {
+    invoke,
+    sent,
+    advanceClock(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+export function pinalConfig(list: string, batchSize?: number) {
+  return {
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: { list, batchSize, pacing },
+    },
+  };
+}
+
+export function pinalPlan(configCommit = COMMIT_A): CountyPlan {
+  return {
+    version: 1,
+    configCommit,
+    state: "AZ",
+    county: "Pinal",
+    scriptCounty: "pinal",
+    fips: "04021",
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcel_detail: { sources: ["assessor"] } },
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      tax: { dataset: "parcel_detail" },
+      sales_history: { dataset: "parcel_detail" },
+    },
+    publications: {
+      County: ["county"],
+      Tax: ["tax"],
+      "Sales History": ["sales_history"],
+    },
+  };
+}
+
+export function hillsboroughPlan(configCommit = COMMIT_A): CountyPlan {
+  return {
+    version: 1,
+    configCommit,
+    state: "FL",
+    county: "Hillsborough",
+    scriptCounty: "hillsborough",
+    fips: "12057",
+    dataGroups: ["County", "Tax", "Sales History"],
+    sources: {
+      assessor: { mode: "direct", host: "assessor.hillsborough.example.org" },
+      permits: { mode: "direct", host: "permits.hillsborough.example.org" },
+    },
+    datasets: {
+      parcel_detail: { sources: ["assessor"] },
+      parcel_enriched: {
+        sources: ["assessor", "permits"],
+        assemble: "by_parcel",
+      },
+    },
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      enriched_tax: { dataset: "parcel_enriched" },
+      enriched_sales: { dataset: "parcel_enriched" },
+    },
+    publications: {
+      County: ["county"],
+      Tax: ["enriched_tax"],
+      "Sales History": ["enriched_sales"],
+    },
+  };
+}
+
+export const sha256 = (data: string | Uint8Array) =>
+  createHash("sha256").update(data).digest("hex");
+
+export const validateOk = () => ({
+  ok: true as const,
+  report: {
+    command: "validate",
+    valid: true,
+    error_count: 0,
+    data_groups: 1,
+  },
+});
+
+export function fakeTransformReport(params: {
+  transform: string;
+  dataset: string;
+  dataGroup: string;
+  state: string;
+  county: string;
+  commit?: string;
+}) {
+  return {
+    ok: true as const,
+    report: {
+      command: "transform",
+      mode: "handler",
+      script: {
+        transform: params.transform,
+        dataset: params.dataset,
+        data_group: params.dataGroup,
+        step: "transform",
+        state: params.state,
+        county: params.county,
+        commit: params.commit,
+        path: `states/${params.state}/${params.county}/transforms/${params.transform}/handler.js`,
+        sha256: sha256(`script:${params.transform}`),
+      },
+    },
+  };
+}
+
+export function fakeAssembleReport(params: {
+  state: string;
+  county: string;
+  dataset: string;
+  assembler: string;
+  inputsPath: string;
+  outDir: string;
+  commit: string;
+  count: number;
+  sources: Record<string, number>;
+}) {
+  return {
+    ok: true as const,
+    report: {
+      command: "prepare",
+      operation: "assemble",
+      input: {
+        state: params.state,
+        county: params.county,
+        dataset: params.dataset,
+        inputs: params.inputsPath,
+      },
+      config_commit: params.commit,
+      script: {
+        assembler: params.assembler,
+        step: "assemble",
+        state: params.state,
+        county: params.county,
+        repository: "elephant-xyz/cli-configurations",
+        commit: params.commit,
+        path: `states/${params.state}/${params.county}/assemblers/${params.assembler}/handler.js`,
+        sha256: sha256(`assembler:${params.assembler}`),
+      },
+      output_dir: params.outDir,
+      index: join(params.outDir, "index.jsonl"),
+      count: params.count,
+      sources: params.sources,
+    },
+  };
+}
+
+export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
+  writeFile(file, JSON.stringify({ nodeId, generation }));
+
+export async function setupSharedNode(
+  root: string,
+  countyName: string,
+  countyConfig: Record<string, unknown>,
+  cli: Cli,
+  hooks?: HarnessHooks,
+  atlas?: AtlasClient,
+  loadOverride?: () => Promise<Config>,
+  proxies?: Record<string, unknown>,
+) {
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      proxies,
+      counties: {
+        [countyName]: { enabled: true, owner: "studio", ...countyConfig },
+      },
+    }),
+  );
+  await mkdir(join(root, "progress", "owners"), { recursive: true });
+  const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
+  await writeOwner(ownerFile);
+  const runtime = services(
+    cfg,
+    "http://127.0.0.1:18080",
+    loadOverride ?? (async () => cfg),
+    {
+      root,
+      gate: openGate,
+      resolve: async () => ({ cli, version: "2.11.0-test" }),
+      atlas,
+    },
+  );
+  const h = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+    hooks,
+  );
+  const c = {
+    ...(cfg.counties[countyName] as SharedInputCountyConfig),
+    county: countyName,
+  };
+  return { cfg, c, h, ownerFile, runtime };
+}
+
+export const cliFlag = (args: string[], k: string) => args[args.indexOf(k) + 1];
+
+export function toCliPlanReport(plan: CountyPlan) {
+  return {
+    command: "prepare",
+    operation: "plan",
+    input: {
+      state: plan.state,
+      county: plan.scriptCounty,
+      data_groups: plan.dataGroups,
+    },
+    version: plan.version,
+    config_commit: plan.configCommit,
+    sources: plan.sources,
+    datasets: plan.datasets,
+    transforms: plan.transforms,
+    publications: plan.publications,
+  };
+}
+
+export const indexSource = (entry: {
+  source_id: string;
+  key: string;
+  ref?: string | null;
+  sha256: string;
+}) => ({
+  source_id: entry.source_id,
+  key: entry.key,
+  ref: entry.ref ?? null,
+  sha256: entry.sha256,
+});
+
+export async function writeFakeAssemblyOutput(
+  outDir: string,
+  records: {
+    recordKey: string;
+    payload: string;
+    sources: ReturnType<typeof indexSource>[];
+  }[],
+) {
+  await mkdir(outDir, { recursive: true });
+  const lines: string[] = [];
+  for (const rec of records) {
+    const digest = sha256(rec.recordKey);
+    const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
+    await mkdir(join(outDir, "records", digest.slice(0, 2)), {
+      recursive: true,
+    });
+    await writeFile(join(outDir, rel), rec.payload);
+    lines.push(
+      JSON.stringify({
+        record_key: rec.recordKey,
+        archive: rel,
+        archive_sha256: sha256(rec.payload),
+        captures: rec.sources.length,
+        sources: rec.sources,
+      }),
+    );
+  }
+  await writeFile(
+    join(outDir, "index.jsonl"),
+    lines.length ? lines.join("\n") + "\n" : "",
+  );
+}
+
+export async function handleFakeFetch(
+  args: string[],
+  payload: (row: string, source: string) => Promise<string> | string,
+) {
+  const row = await readFile(cliFlag(args, "--input"), "utf8");
+  await writeFile(
+    cliFlag(args, "--output-zip"),
+    await payload(row, cliFlag(args, "--source")),
+  );
+  return {
+    ok: true as const,
+    report: { command: "prepare", operation: "fetch" },
+  };
+}
+
+export function fakePublishCli(planReport: unknown) {
+  const uploads: string[] = [];
+  const cli: Cli = async (args) => {
+    if (args[0] === "prepare" && args.includes("--plan"))
+      return { ok: true, report: planReport };
+    if (args[0] === "hash") {
+      const dir = args[1];
+      const files = (await readdir(dir)).sort();
+      const contents: string[] = [];
+      for (const f of files)
+        contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
+      await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
+      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
+      await writeFile(
+        cliFlag(args, "--output-csv"),
+        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
+      );
+      return {
+        ok: true,
+        report: { command: "hash", ok: true, succeeded: files.length },
+      };
+    }
+    if (args[0] === "validate") return validateOk();
+    if (args[0] === "export-tables") {
+      const car = await readFile(args[1], "utf8");
+      const cid = "bagu" + sha256(car).slice(0, 16);
+      const atlasPagePath = cliFlag(args, "--atlas-page");
+      let page: CountyPage;
+      try {
+        page = JSON.parse(await readFile(atlasPagePath, "utf8")) as CountyPage;
+      } catch {
+        page = {
+          county: cliFlag(args, "--county"),
+          state: cliFlag(args, "--state"),
+          fips: cliFlag(args, "--fips"),
+          groups: {},
+        };
+      }
+      const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
+      page.groups[groupName] = {
+        cid,
+        schema: "bafkschema" + groupName,
+        tables: "bafktables" + cid.slice(-8),
+      };
+      await mkdir(cliFlag(args, "--output"), { recursive: true });
+      await writeFile(join(cliFlag(args, "--output"), "data.parquet"), car);
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
+      return { ok: true, report: { command: "export-tables", ok: true } };
+    }
+    if (args[0] === "upload") {
+      uploads.push(args[1]);
+      await writeFile(
+        cliFlag(args, "--output-json"),
+        JSON.stringify({ ok: true }),
+      );
+      return { ok: true, report: { command: "upload", ok: true } };
+    }
+    throw Error("Unexpected CLI command: " + args.join(" "));
+  };
+  return { cli, uploads };
+}
+
+export const PINAL: CanonicalCounty = {
+  state: "AZ",
+  county: "pinal",
+  scriptCounty: "pinal",
+  fips: "04021",
+};
+export const HOURLY_LIVE = {
+  enabled: true,
+  dryRun: false,
+  schedule: { cron: "0 * * * *", timeZone: "UTC" },
+};
+
+export function fakeAtlas() {
+  const pages = new Map<string, CountyPage>();
+  const proposals: Parameters<NonNullable<AtlasClient["propose"]>>[0][] = [];
+  const prState = new Map<string, "open" | "closed" | "merged">();
+  const prBranch = new Map<string, string>();
+  let statusCalls = 0;
+  const atlas: AtlasClient = {
+    page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
+    propose: async (p) => {
+      proposals.push(structuredClone(p));
+      const existing = prBranch.get(p.branch);
+      if (existing && prState.get(existing) === "open") return existing;
+      const url = `https://github.com/${p.repo}/pull/${proposals.length}`;
+      prBranch.set(p.branch, url);
+      prState.set(url, "open");
+      return url;
+    },
+    status: async (_repo, url) => {
+      statusCalls++;
+      return prState.get(url) ?? "closed";
+    },
+  };
+  return {
+    atlas,
+    pages,
+    proposals,
+    get statusCalls() {
+      return statusCalls;
+    },
+    setPrStatus(url: string, state: "open" | "closed" | "merged") {
+      prState.set(url, state);
+      if (state === "merged") {
+        const latest = [...proposals]
+          .reverse()
+          .find((p) => prBranch.get(p.branch) === url);
+        if (latest)
+          pages.set(latest.path, JSON.parse(latest.content) as CountyPage);
+      }
+    },
+  };
+}
+
+export function pinalPlanReport(configCommit = COMMIT_A, groups = ["County"]) {
+  const transforms: Record<string, { dataset: string }> = {};
+  const publications: Record<string, string[]> = {};
+  const map: Record<string, string> = {
+    County: "property",
+    Tax: "taxes",
+    "Sales History": "sales",
+  };
+  for (const g of groups) {
+    transforms[map[g]] = { dataset: "parcels" };
+    publications[g] = [map[g]];
+  }
+  return {
+    command: "prepare",
+    operation: "plan",
+    input: { state: "AZ", county: "pinal", data_groups: groups },
+    version: 1,
+    config_commit: configCommit,
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms,
+    publications,
+  };
+}
+
+export function pinalCountyCfg(
+  list: string,
+  publish: Record<string, unknown> = HOURLY_LIVE,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    state: "AZ",
+    hosts: ["assessor.pinal.example.org"],
+    dataGroups: ["County"],
+    sources: { assessor: { list, pacing } },
+    publish,
+    ...extra,
+  };
+}
+
+export async function seedValidatedOutput(params: {
+  root: string;
+  h: ReturnType<typeof createRuntimeHarness>;
+  county?: CanonicalCounty;
+  publicationGroup?: string;
+  configCommit?: string;
+  datasetId?: string;
+  transformId?: string;
+  sourceId?: string;
+  assembler?: string;
+  runId: string;
+  recordKey: string;
+  recordIndex?: number;
+  payload: string;
+  generation?: number;
+  seedSourceArchive?: boolean;
+}) {
+  const county = params.county ?? PINAL;
+  const publicationGroup = params.publicationGroup ?? "County";
+  const configCommit = params.configCommit ?? COMMIT_A;
+  const datasetId = params.datasetId ?? "parcels";
+  const transformId = params.transformId ?? "property";
+  const sourceId = params.sourceId ?? "assessor";
+  const recordIndex = params.recordIndex ?? 1;
+
+  const artifacts = createArtifactStore({
+    provider: "filesystem",
+    root: params.root,
+  });
+  const tmpDir = join(params.root, ".tmp-seed");
+  await mkdir(tmpDir, { recursive: true });
+  const inputArchiveId = params.assembler
+    ? assembledArchiveKey({
+        fips: county.fips,
+        configCommit,
+        datasetId,
+        runId: params.runId,
+        recordKey: params.recordKey,
+      })
+    : sourceArchiveKey({
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      });
+  let sourceArchivePath: string | undefined;
+  if (params.seedSourceArchive) {
+    const srcLocal = join(tmpDir, `src-${inputArchiveId}.zip`);
+    await writeFile(srcLocal, `raw-source:${params.recordKey}`);
+    const src = await artifacts.putSourceArchive(
+      {
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      },
+      srcLocal,
+    );
+    sourceArchivePath = join(
+      params.root,
+      sourceArtifactKey({
+        fips: county.fips,
+        sourceId,
+        configCommit,
+        runId: params.runId,
+        recordIndex,
+      }),
+    );
+    assert.ok(src.archive.location);
+  }
+  const outLocal = join(
+    tmpDir,
+    `out-${transformId}-${params.recordKey}-${sha256(params.payload).slice(0, 8)}.zip`,
+  );
+  await writeFile(outLocal, params.payload);
+  const committed = await artifacts.putTransformOutput(
+    {
+      fips: county.fips,
+      configCommit,
+      datasetId,
+      transformId,
+      publicationGroup,
+      inputArchiveId,
+    },
+    outLocal,
+  );
+  const res = await params.h.invoke<{
+    created: boolean;
+    record: { workId: string; slotId: string };
+  }>(
+    "PublicationHandoff",
+    publicationHandoffKey(county.fips, publicationGroup),
+    "recordOutput",
+    {
+      county,
+      publicationGroup,
+      configCommit,
+      owner: "studio",
+      generation: params.generation ?? 1,
+      archive: committed.archive,
+      producer: {
+        datasetId,
+        transformId,
+        scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
+        scriptSha256: sha256(`script:${transformId}`),
+      },
+      lineage: params.assembler
+        ? {
+            inputArchiveId,
+            inputKind: "assembled",
+            assembler: params.assembler,
+            runId: params.runId,
+            recordKey: params.recordKey,
+          }
+        : {
+            inputArchiveId,
+            inputKind: "source",
+            sourceId,
+            runId: params.runId,
+            recordKey: params.recordKey,
+            recordIndex,
+          },
+      cliVersion: "2.11.0-test",
+    },
+  );
+  return { ...res.record, archive: committed.archive, sourceArchivePath };
+}
+
+export async function startRestate(
+  t: TestContext,
+  binary: string,
+  root: string,
+) {
+  const port = randomInt(25000, 44000);
+  const ingress = "http://127.0.0.1:" + port;
+  const admin = "http://127.0.0.1:" + (port + 1);
+  const toml = (await readFile("deploy/restate.toml", "utf8"))
+    .replace("15122", String(port + 2))
+    .replace("18080", String(port))
+    .replace("19070", String(port + 1));
+  await writeFile(join(root, "server.toml"), toml);
+  const server = spawn(
+    binary,
+    ["-c", "server.toml", "--no-logo", "--log-filter", "error"],
+    { cwd: root, stdio: "inherit" },
+  );
+  t.after(async () => {
+    if (server.exitCode === null) {
+      const exit = once(server, "exit");
+      server.kill();
+      await exit;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  for (let i = 0; i < 150; i++) {
+    if (
+      await fetch(admin + "/health")
+        .then((res) => res.ok)
+        .catch(() => false)
+    )
+      break;
+    await wait(100);
+  }
+  return { port, ingress, admin };
+}

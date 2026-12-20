@@ -43,6 +43,31 @@ export async function resolveCli(root: string) {
   return { cli: elephantCli(pin.binary), version: pin.version };
 }
 
+// Share one verified release across counties and batches without a GitHub
+// request per batch. A running batch keeps its own immutable executable.
+export function sharedCli(
+  root: string,
+  resolve?: () => ReturnType<typeof resolveCli>,
+) {
+  let release: ReturnType<typeof resolveCli> | undefined;
+  let refreshAt = 0;
+  return () => {
+    if (!release || Date.now() >= refreshAt) {
+      refreshAt = Date.now() + 900000;
+      const previous = release;
+      release = (resolve?.() ?? resolveCli(root)).catch((e) => {
+        if (previous) {
+          console.warn("CLI refresh failed, keeping the last verified release");
+          return previous;
+        }
+        release = undefined;
+        throw e;
+      });
+    }
+    return release;
+  };
+}
+
 type Extra = { limit?: number; cli?: Cli; list?: object[] };
 
 // Both the scheduler and the operator hold the prepare root lock. The
