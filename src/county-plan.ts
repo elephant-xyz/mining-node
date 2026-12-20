@@ -2,10 +2,12 @@ import { resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import {
   checkInteractiveIsolation,
+  hasBrowserConfig,
   isSharedInputCounty,
   logicalIdPattern,
   policyTracker,
   resolveSourceConfig,
+  resolveSourceProxy,
   type Config,
   type InteractiveEndpoint,
   type SharedInputCountyConfig,
@@ -314,6 +316,9 @@ export async function validatePlannedCounty(
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const label = `${name}.${sourceId}`;
     const resolved = resolveSourceConfig(c, sourceId);
+    resolveSourceProxy(cfg, resolved);
+    if (resolved.proxy && hasBrowserConfig(resolved))
+      throw Error(`${label} cannot combine proxy with browser settings`);
 
     if (
       !resolved.hosts.some(
@@ -373,6 +378,20 @@ export async function validatePlannedCounty(
 
     recordSite(resolved.site, resolved.pacing);
     plannedEndpoints.push({ label, target: resolved });
+  }
+
+  for (const [sourceId, override] of Object.entries(c.sources)) {
+    if (!override.proxy || Object.hasOwn(plan.sources, sourceId)) continue;
+    const overrideHosts = new Set(
+      (override.hosts ?? c.hosts).map((h) => h.toLowerCase()),
+    );
+    for (const [activeId, planned] of Object.entries(plan.sources)) {
+      if (resolveSourceConfig(c, activeId).proxy) continue;
+      if (overrideHosts.has(planned.host.toLowerCase()))
+        throw Error(
+          `${name}.${sourceId} configures proxy ${override.proxy} but is not in the active plan while ${name}.${activeId} runs direct on ${planned.host}`,
+        );
+    }
   }
 
   checkInteractiveIsolation(

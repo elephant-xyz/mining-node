@@ -7,6 +7,19 @@ import { z } from "zod";
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 export const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const logicalId = z.string().regex(logicalIdPattern);
+const CANONICAL_PROXY_URL_RE = /^socks5:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+export function isCanonicalProxyUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = CANONICAL_PROXY_URL_RE.exec(value);
+  if (!match) return false;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65535;
+}
+const proxy = z.strictObject({
+  url: z
+    .string()
+    .refine(isCanonicalProxyUrl, "Invalid loopback SOCKS5 proxy URL"),
+});
 const dataGroupName = z
   .string()
   .regex(/^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$/);
@@ -141,6 +154,7 @@ const sourceOverride = z.strictObject({
   interactiveBrowser: z.boolean().optional(),
   browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
   browserPdfRedirect: browserPdfRedirect.optional(),
+  proxy: slug.optional(),
 });
 export const DEFAULT_ASSEMBLY_TIMEOUT_MS = 1800000;
 export const MAX_ASSEMBLY_TIMEOUT_MS = 7200000;
@@ -356,6 +370,7 @@ const schema = z.strictObject({
       region: z.string().min(1),
     }),
   ]),
+  proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
 type ParsedCounty = z.infer<typeof source>;
@@ -449,12 +464,52 @@ export function resolveSourceConfig(
     interactiveBrowser: override?.interactiveBrowser ?? c.interactiveBrowser,
     browserSearchUrl: override?.browserSearchUrl ?? c.browserSearchUrl,
     browserPdfRedirect: override?.browserPdfRedirect ?? c.browserPdfRedirect,
+    proxy: override?.proxy,
   };
+}
+
+export function resolveSourceProxy(
+  cfg: Pick<Config, "proxies">,
+  target: Pick<ResolvedSourceConfig, "proxy">,
+): string | undefined {
+  if (target.proxy === undefined) return undefined;
+  const entry =
+    cfg.proxies && Object.hasOwn(cfg.proxies, target.proxy)
+      ? cfg.proxies[target.proxy]
+      : undefined;
+  if (!entry || !isCanonicalProxyUrl(entry.url))
+    throw Error(`Unknown or invalid proxy ${target.proxy}`);
+  return entry.url;
 }
 
 type AccessTarget = Omit<ResolvedSourceConfig, "sourceId" | "timeoutMs">;
 
+export function hasBrowserConfig(
+  target: Pick<
+    AccessTarget,
+    | "browser"
+    | "browserPath"
+    | "profileDir"
+    | "operatorBrowser"
+    | "interactiveBrowser"
+    | "browserSearchUrl"
+    | "browserPdfRedirect"
+  >,
+): boolean {
+  return Boolean(
+    target.browser ||
+    target.browserPath ||
+    target.profileDir ||
+    target.operatorBrowser ||
+    target.interactiveBrowser ||
+    target.browserSearchUrl ||
+    target.browserPdfRedirect,
+  );
+}
+
 function validateAccess(label: string, target: AccessTarget, enabled: boolean) {
+  if (target.proxy && hasBrowserConfig(target))
+    throw Error(label + " cannot combine proxy with browser settings");
   const camoucat = target.browser?.engine === "camoucat";
   if (
     camoucat &&
@@ -603,6 +658,11 @@ export function readConfig(yaml: string): Config {
       }
       for (const [sourceId, override] of Object.entries(c.sources)) {
         const label = `${name}.${sourceId}`;
+        if (
+          override.proxy !== undefined &&
+          (!cfg.proxies || !Object.hasOwn(cfg.proxies, override.proxy))
+        )
+          throw Error(`${label} references unknown proxy ${override.proxy}`);
         for (const host of override.hosts ?? [])
           if (!c.hosts.includes(host))
             throw Error(`${label} host ${host} is not in county hosts`);

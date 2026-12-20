@@ -1965,10 +1965,11 @@ test("real SharedPublisher + heartbeat: stale pin failure is ignored, while pre-
 
 test("README shared-mode YAML examples validate against readConfig and hcpa_sales params.url", async () => {
   const readme = await readFile(join(process.cwd(), "README.md"), "utf8");
-  const startIdx = readme.indexOf("## Shared-input multi-group mining");
-  assert.ok(startIdx >= 0);
+  const startIdx = readme.indexOf("### Configuration examples");
+  const endIdx = readme.indexOf("### Identity,", startIdx);
+  assert.ok(startIdx >= 0 && endIdx > startIdx);
   const yamlBlocks = [
-    ...readme.slice(startIdx).matchAll(/```yaml\n([\s\S]*?)```/g),
+    ...readme.slice(startIdx, endIdx).matchAll(/```yaml\n([\s\S]*?)```/g),
   ].map((m) => m[1]);
   assert.equal(yamlBlocks.length, 3);
 
