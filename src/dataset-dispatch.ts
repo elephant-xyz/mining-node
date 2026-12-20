@@ -155,7 +155,6 @@ type GuardedOutcome<T> =
 
 const TRANSIENT_INFRA_CODES = new Set([
   "EAGAIN",
-  "EWOULDBLOCK",
   "EBUSY",
   "EMFILE",
   "ENFILE",
@@ -179,14 +178,13 @@ function isTransientInfraError(err: unknown): boolean {
   let cur: unknown = err;
   for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth++) {
     const e = cur as Record<string, unknown>;
-    const status =
-      e.$metadata && typeof e.$metadata === "object"
-        ? (e.$metadata as Record<string, unknown>).httpStatusCode
-        : undefined;
     if (
-      (typeof e.code === "string" && TRANSIENT_INFRA_CODES.has(e.code)) ||
+      TRANSIENT_INFRA_CODES.has(e.code as string) ||
       (e.$retryable && typeof e.$retryable === "object") ||
-      (typeof status === "number" && TRANSIENT_HTTP_STATUSES.has(status))
+      TRANSIENT_HTTP_STATUSES.has(
+        (e.$metadata as { httpStatusCode?: number } | undefined)
+          ?.httpStatusCode as number,
+      )
     )
       return true;
     cur = e.cause;

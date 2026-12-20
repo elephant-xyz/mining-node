@@ -1151,11 +1151,7 @@ test("fail-closed matrix: malformed, contradictory, spoofed, output-writing, or 
           status: "rejected",
           reason: "secret SSN 123-45-6789 for Jane Doe",
         }),
-      (err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        assert.doesNotMatch(msg, /123-45-6789|Jane Doe/);
-        return true;
-      },
+      (e: Error) => !/123-45-6789|Jane Doe/.test(e.message),
     );
   }
 
@@ -1247,7 +1243,6 @@ test("owner or generation change during or right after CLI aborts stale skip, re
     const root = await tmpRoot(t, `outcome-stale-${mode}-`);
     const listPath = join(root, "pinal.csv");
     await writeFile(listPath, "parcel_id\nP-1\n");
-    let ownerFilePath = "";
     let liveGeneration = 1;
     let liveOwner = "studio";
     let staleTriggered = false;
@@ -1259,7 +1254,7 @@ test("owner or generation change during or right after CLI aborts stale skip, re
         liveOwner = "other-node";
         liveGeneration = 2;
       } else {
-        await writeOwner(ownerFilePath, "other-node", 2);
+        await writeOwner(ownerFile, "other-node", 2);
       }
     };
 
@@ -1283,19 +1278,11 @@ test("owner or generation change during or right after CLI aborts stale skip, re
           await writeFile(cliFlag(args, "--output-zip"), "tx:tax:invalid");
           return fakeTransformReport(pinalMeta("tax", env));
         }
-        if (mode === "post_run_live_owner") {
-          return outcomeReport({
-            inputZip: cliFlag(args, "--input-zip"),
-            ...pinalMeta("tax", env),
-            outcome: "skipped",
-            reason: "NO_QUALIFYING_SALE",
-          });
-        }
-        await triggerStale();
+        if (mode !== "post_run_live_owner") await triggerStale();
         return outcomeReport({
           inputZip: cliFlag(args, "--input-zip"),
           ...pinalMeta("tax", env),
-          outcome: mode,
+          outcome: mode === "post_run_live_owner" ? "skipped" : mode,
           reason: "CONTROLLED_STALE",
         });
       }
@@ -1349,7 +1336,6 @@ test("owner or generation change during or right after CLI aborts stale skip, re
         },
       }),
     );
-    ownerFilePath = ownerFile;
 
     await advanceSource(h, c, taxOnlyPlan, "assessor");
     await drainAll(h);
@@ -1391,6 +1377,36 @@ test("owner or generation change during or right after CLI aborts stale skip, re
 });
 
 test("narrow structured temporary infrastructure signals retry past 3 with backoff, while string-only lookalikes and non-transient codes quarantine at 3", async (t) => {
+  const runCase = async (
+    prefix: string,
+    makeError: () => Error,
+    okAfter = Infinity,
+  ) => {
+    const root = await tmpRoot(t, prefix);
+    const listPath = join(root, "pinal.csv");
+    await writeFile(listPath, "parcel_id\nP-1\n");
+    let calls = 0;
+    const cli: Cli = async (args, _timeout, env) => {
+      if (args[0] === "prepare" && args[1] === "fetch")
+        return handleFakeFetch(args, (row) => row);
+      if (args[0] === "validate") return validateOk();
+      calls++;
+      if (calls < okAfter) throw makeError();
+      await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
+      return fakeTransformReport(pinalMeta("tax", env));
+    };
+    const { c, h } = await setupSharedNode(
+      root,
+      "pinal",
+      taxOnlyCounty(listPath, 1),
+      cli,
+    );
+    await advanceSource(h, c, taxOnlyPlan, "assessor");
+    await drainAll(h);
+    return { h, calls: () => calls };
+  };
+
+  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
   const transientCases: { name: string; makeError: () => Error }[] = [
     ...["EAGAIN", "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN"].map((code) => ({
       name: "OS " + code,
@@ -1421,41 +1437,16 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
   ];
 
   for (const tc of transientCases) {
-    const root = await tmpRoot(t, "outcome-transient-");
-    const listPath = join(root, "pinal.csv");
-    await writeFile(listPath, "parcel_id\nP-1\n");
-    let calls = 0;
-
-    const cli: Cli = async (args, _timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => row);
-      if (args[0] === "validate") return validateOk();
-      calls++;
-      if (calls < 5) throw tc.makeError();
-      await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
-      return fakeTransformReport(pinalMeta("tax", env));
-    };
-
-    const { c, h } = await setupSharedNode(
-      root,
-      "pinal",
-      taxOnlyCounty(listPath, 1),
-      cli,
-    );
-    await advanceSource(h, c, taxOnlyPlan, "assessor");
-    await drainAll(h);
-    assert.equal(calls, 1, tc.name);
-
+    const { h, calls } = await runCase("outcome-transient-", tc.makeError, 5);
+    assert.equal(calls(), 1, tc.name);
     for (let i = 0; i < 4; i++) {
       const next = h.sent.find(
         (m) => m.to === "TransformWorker" && typeof m.delayMs === "number",
       );
       await stepDelayed(h, next?.delayMs ?? 86400100);
     }
-
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
     const work = await listWork(h, dsKey, "tax");
-    assert.equal(calls, 5, tc.name);
+    assert.equal(calls(), 5, tc.name);
     assert.equal(work.items[0].status, "completed", tc.name);
     const arc = await archiveStatus(h, work.items[0].archiveId);
     assert.equal(
@@ -1480,30 +1471,11 @@ test("narrow structured temporary infrastructure signals retry past 3 with backo
   ];
 
   for (const tc of nonTransientCases) {
-    const root = await tmpRoot(t, "outcome-nontransient-");
-    const listPath = join(root, "pinal.csv");
-    await writeFile(listPath, "parcel_id\nP-1\n");
-    let calls = 0;
-    const cli: Cli = async (args) => {
-      if (args[0] === "prepare" && args[1] === "fetch")
-        return handleFakeFetch(args, (row) => row);
-      calls++;
-      throw tc.makeError();
-    };
-    const { c, h } = await setupSharedNode(
-      root,
-      "pinal",
-      taxOnlyCounty(listPath, 1),
-      cli,
-    );
-    await advanceSource(h, c, taxOnlyPlan, "assessor");
-    await drainAll(h);
+    const { h, calls } = await runCase("outcome-nontransient-", tc.makeError);
     await stepDelayed(h, 1000);
     await stepDelayed(h, 2000);
-
-    const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
     const work = await listWork(h, dsKey, "tax");
-    assert.equal(calls, 3, tc.name);
+    assert.equal(calls(), 3, tc.name);
     assert.equal(work.items[0].status, "rejected", tc.name);
     const arc = await archiveStatus(h, work.items[0].archiveId);
     const consumer = arc.consumers[transformConsumerId("parcel_detail", "tax")];
@@ -1958,6 +1930,27 @@ process.exit(2);
   },
 );
 
+const duvalCounty = (
+  list: string,
+  dataGroups: string[] = ["County", "Sales History"],
+  batchSize = 10,
+) => ({
+  retryMs: 1000,
+  state: "FL",
+  hosts: ["roll.example.org"],
+  dataGroups,
+  publish: { enabled: false, timeoutMs: 60000 },
+  sources: { roll: { list, batchSize, pacing } },
+});
+
+const offlineEnv = (root: string, pin?: string): NodeJS.ProcessEnv => ({
+  HOME: root,
+  ELEPHANT_CLI_CONFIGURATIONS: "",
+  ...(pin ? { ELEPHANT_CLI_CONFIGURATIONS_REF: pin } : {}),
+  ELEPHANT_SCHEMA_CACHE_DIR: smokeSchemaDir!,
+  ELEPHANT_OFFLINE: "1",
+});
+
 test(
   "real offline elephant-cli (legacy binary): genuine valid:false rejects with VALIDATION_FAILED, and handler calling missing skip() fails closed to RETRY_EXHAUSTED",
   { skip: !legacyCliBin || !smokeSchemaDir, timeout: 60000 },
@@ -2031,12 +2024,7 @@ publications:
     const listPath = join(root, "duval.csv");
     await writeFile(listPath, "parcel_id\n0000060030R\n");
     const realCli = elephantCli(legacyCliBin!);
-    const smokeEnv: NodeJS.ProcessEnv = {
-      HOME: root,
-      ELEPHANT_CLI_CONFIGURATIONS: "",
-      ELEPHANT_SCHEMA_CACHE_DIR: smokeSchemaDir!,
-      ELEPHANT_OFFLINE: "1",
-    };
+    const smokeEnv = offlineEnv(root);
 
     const transformCalls: Record<string, number> = {
       invalid_doc: 0,
@@ -2049,14 +2037,7 @@ publications:
     const { c, h } = await setupSharedNode(
       root,
       "duval",
-      {
-        retryMs: 1000,
-        state: "FL",
-        hosts: ["roll.example.org"],
-        dataGroups: ["County", "Sales History"],
-        publish: { enabled: false, timeoutMs: 60000 },
-        sources: { roll: { list: listPath, batchSize: 1, pacing } },
-      },
+      duvalCounty(listPath, ["County", "Sales History"], 1),
       hybridCli,
     );
 
@@ -2301,12 +2282,7 @@ test(
     await writeRealOutcomeManifestFixture(root, pin);
 
     const realCli = elephantCli(outcomesCliBin!);
-    const smokeEnv: NodeJS.ProcessEnv = {
-      HOME: root,
-      ELEPHANT_CLI_CONFIGURATIONS: "",
-      ELEPHANT_SCHEMA_CACHE_DIR: smokeSchemaDir!,
-      ELEPHANT_OFFLINE: "1",
-    };
+    const smokeEnv = offlineEnv(root);
 
     const plan = await realDuvalPlan(realCli, smokeEnv, pin, [
       "County",
@@ -2328,14 +2304,7 @@ test(
     const { c, h } = await setupSharedNode(
       root,
       "duval",
-      {
-        retryMs: 1000,
-        state: "FL",
-        hosts: ["roll.example.org"],
-        dataGroups: ["County", "Sales History"],
-        publish: { enabled: false, timeoutMs: 60000 },
-        sources: { roll: { list: listPath, batchSize: 10, pacing } },
-      },
+      duvalCounty(listPath),
       hybridCli,
     );
 
@@ -2419,14 +2388,7 @@ test(
     const { c: bc, h: bh } = await setupSharedNode(
       blockRoot,
       "duval",
-      {
-        retryMs: 1000,
-        state: "FL",
-        hosts: ["roll.example.org"],
-        dataGroups: ["County", "Tax"],
-        publish: { enabled: false, timeoutMs: 60000 },
-        sources: { roll: { list: blockList, batchSize: 10, pacing } },
-      },
+      duvalCounty(blockList, ["County", "Tax"]),
       blockCli,
     );
     await advanceSource(bh, bc, blockPlan, "roll");
@@ -2461,13 +2423,7 @@ test(
     );
 
     const realCli = elephantCli(outcomesCliBin!);
-    const smokeEnv: NodeJS.ProcessEnv = {
-      HOME: root,
-      ELEPHANT_CLI_CONFIGURATIONS: "",
-      ELEPHANT_CLI_CONFIGURATIONS_REF: pin,
-      ELEPHANT_SCHEMA_CACHE_DIR: smokeSchemaDir!,
-      ELEPHANT_OFFLINE: "1",
-    };
+    const smokeEnv = offlineEnv(root, pin);
 
     const transformCounts: Record<string, number> = {};
     const hybridCli = realOutcomeCli(realCli, smokeEnv, (tid, pid) => {
@@ -2485,12 +2441,7 @@ test(
           duval: {
             enabled: true,
             owner: "testnode",
-            retryMs: 1000,
-            state: "FL",
-            hosts: ["roll.example.org"],
-            dataGroups: ["County", "Sales History"],
-            publish: { enabled: false, timeoutMs: 60000 },
-            sources: { roll: { list: listPath, batchSize: 10, pacing } },
+            ...duvalCounty(listPath),
           },
         },
       }),
