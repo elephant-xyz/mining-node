@@ -30,6 +30,28 @@ bash deploy/install-macos.sh
 
 The installer creates two per-user launch agents. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection. See [signed GitHub updates](docs/updates.md) for application and handler feeds.
 
+### Isolated side-by-side run
+
+To run a second node alongside an installed miner without touching installed LaunchAgents (`xyz.elephant.miner.*`), `~/.local/share/elephant-miner/`, or production ports (`15122`, `19070`, `18080`, `19080`), isolate every directory, identity, and port:
+
+- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or set `MINING_CONFIG`), its own local `data/` directory (created under that working directory), and a separate archive `storage.root` (or non-overlapping S3/county assignment). Set a unique `nodeId` (and matching `owner`, or `counties: {}` with `heartbeat`, `updates`, and `platform` omitted for a local smoke check) so it never contends for county ownership with the installed node.
+- **Separate Restate server and four distinct loopback ports:** Copy `deploy/restate.toml` into the isolated working directory so its relative `base-dir` (`restate-data`) lives inside that directory (or set an explicit isolated `base-dir`), keep `bind-ip = "127.0.0.1"`, and change all three Restate ports (`bind-port`, `[admin] bind-address`, `[ingress] bind-address`) plus a fourth distinct loopback port for the worker.
+- **Runtime port overrides and normal start:** `src/app.ts` accepts optional `MINING_RESTATE_ADMIN_PORT`, `MINING_RESTATE_INGRESS_PORT`, and `MINING_WORKER_PORT` environment variables. When all three are unset, defaults remain `127.0.0.1:19070`, `127.0.0.1:18080`, and `127.0.0.1:19080`. To override, set all three together to distinct canonical decimal ports in `1..65535` matching the isolated Restate loopback addresses; partial, duplicate, non-canonical, or host-qualified values fail before reading config or binding sockets, and non-loopback hosts are never accepted. Start the isolated Restate server and run `node /path/to/mining-node/src/app.ts` from the isolated working directory:
+
+```sh
+cd /absolute/path/to/isolated-run
+sed -e 's/15122/25122/' -e 's/18080/28080/' -e 's/19070/29070/' \
+  /path/to/mining-node/deploy/restate.toml > server.toml
+/path/to/restate-server -c server.toml --no-logo --log-filter warn &
+curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:29070/health >/dev/null
+MINING_RESTATE_ADMIN_PORT=29070 \
+MINING_RESTATE_INGRESS_PORT=28080 \
+MINING_WORKER_PORT=29080 \
+node /path/to/mining-node/src/app.ts
+```
+
+Inspect the isolated run against its overridden loopback ports (`http://127.0.0.1:29070` admin, `http://127.0.0.1:28080` ingress) and stop only the isolated node and Restate processes when finished.
+
 ## Configure a county
 
 Replace the empty county map using an atomic file rename. This example stays disabled. The address and digest are placeholders.
