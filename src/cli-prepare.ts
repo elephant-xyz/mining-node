@@ -14,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
@@ -37,6 +38,7 @@ export type PrepareOptions = {
   runDir: string;
   cli: Cli;
   cdpUrl?: string;
+  sourceProxy?: string;
   minGapMs: number;
   timeoutMs: number;
   limit?: number; // fetch at most this many records in this batch
@@ -67,7 +69,11 @@ export type PrepareRun = {
   retryOnly: boolean; // wait for cooldown before that batch
   fetched: number; // this batch, or the total in the final summary
   failed: { record: number; error: string }[];
-  stopped?: { reason: "rate_limited"; retryAfterSeconds?: number };
+  stopped?: {
+    reason: "rate_limited" | "proxy_error";
+    retryAfterSeconds?: number;
+    error?: string;
+  };
 };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -99,6 +105,54 @@ function rateLimit(report: unknown): PrepareRun["stopped"] {
     return {
       reason: "rate_limited",
       retryAfterSeconds: failure.retry_after_seconds,
+    };
+}
+
+const PROXY_KIND_RE = /proxy|socks/i;
+const PROXY_ERROR_RE =
+  /--source-proxy|\bsocks5?h?\b|\bproxy (?:connect|unavailable|failed|refused|timeout|unreachable)/i;
+
+function isProxyReport(report: unknown): boolean {
+  const f = report as { error_kind?: unknown; error?: unknown } | null;
+  const err = String(f?.error ?? "").replace(/Command failed: [^\n]*/, "");
+  return (
+    PROXY_KIND_RE.test(String(f?.error_kind ?? "")) || PROXY_ERROR_RE.test(err)
+  );
+}
+
+function loopbackPortReachable(sourceProxy: string): Promise<boolean> {
+  const port = Number(sourceProxy.slice("socks5://127.0.0.1:".length));
+  return new Promise((resolve) => {
+    const socket = createConnection({
+      host: "127.0.0.1",
+      port,
+      timeout: 1000,
+    });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
+}
+
+async function stopReason(
+  report: unknown,
+  sourceProxy?: string,
+): Promise<PrepareRun["stopped"]> {
+  const limited = rateLimit(report);
+  if (limited || !sourceProxy) return limited;
+  const why = isProxyReport(report)
+    ? "failed"
+    : !(await loopbackPortReachable(sourceProxy))
+      ? `unreachable (${sourceProxy})`
+      : undefined;
+  if (why)
+    return {
+      reason: "proxy_error",
+      error: `Source proxy ${why}: ${short(report)}`.slice(0, 300),
     };
 }
 
@@ -192,6 +246,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     "--timeout-ms",
     String(o.timeoutMs),
     ...(o.cdpUrl ? ["--cdp-url", o.cdpUrl] : []),
+    ...(o.sourceProxy ? ["--source-proxy", o.sourceProxy] : []),
   ];
 
   const rowsPath = join(o.runDir, "rows.jsonl");
@@ -236,7 +291,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       rowsPath,
     );
     if (!listed.ok) {
-      run.stopped = rateLimit(listed.report);
+      run.stopped = await stopReason(listed.report, o.sourceProxy);
       log(
         `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
       );
@@ -323,9 +378,12 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       "--output-zip",
       staged(n),
     );
-    if (!result.ok) run.stopped = rateLimit(result.report);
+    if (!result.ok)
+      run.stopped = await stopReason(result.report, o.sourceProxy);
     if (run.stopped) {
-      log(`${o.county}: rate limited at record ${n}; stopping this run`);
+      log(
+        `${o.county}: ${run.stopped.error ?? "rate limited"} at record ${n}; stopping this run`,
+      );
       break;
     }
     if (fresh) next++;

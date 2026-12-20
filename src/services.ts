@@ -7,6 +7,7 @@ import { createRunner } from "./runner.ts";
 import {
   isSharedInputCounty,
   resolveSourceConfig,
+  resolveSourceProxy,
   verificationSubsetDigest,
   type Config,
   type County,
@@ -107,7 +108,7 @@ export function services(
   const pacer = sitePacer(load);
   const owner = ownerMarker;
   const resolveSharedCli = sharedCli(root, options?.resolve);
-  async function verify(c: County) {
+  async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
     const current = cfg.counties[c.county];
     if (
@@ -123,6 +124,13 @@ export function services(
       !(await archive.get(ownerKey(c.county)))?.equals(owner(c))
     )
       throw Error("Assignment changed");
+    if (sourceId !== undefined && isSharedInputCounty(current)) {
+      const expectedProxy = resolveSourceProxy(
+        cfg,
+        resolveSourceConfig(current, sourceId),
+      );
+      if (expectedProxy !== sourceProxy) throw Error("Assignment changed");
+    }
   }
   const starts = new Map<string, Promise<number>>();
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
@@ -909,12 +917,14 @@ export function services(
                 states.push("assigned");
                 continue;
               }
+              const sourceProxy = resolveSourceProxy(cfg, resolved);
               ctx.set("busy:cli:source:" + workerKey, now + 86400000);
               ctx.set("after:source:" + workerKey, now + 60000);
               ctx.objectSendClient(sources, workerKey).advance({
                 c: sharedCounty,
                 plan,
                 sourceId,
+                ...(sourceProxy ? { sourceProxy } : {}),
               });
               states.push("assigned");
             }

@@ -7,7 +7,11 @@ import {
   type ArtifactIntegrity,
   type ArtifactStore,
 } from "./artifact-store.ts";
-import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
+import {
+  isCanonicalProxyUrl,
+  resolveSourceConfig,
+  type SharedInputCountyConfig,
+} from "./config.ts";
 import {
   fetchedRows,
   listRows,
@@ -64,6 +68,7 @@ export type SourceWorkerStatus = {
   listDone?: boolean;
   bulkDone?: boolean;
   blockedUntil?: number;
+  proxyFailures?: number;
   error?: string;
   running?: boolean;
   expected?: number;
@@ -89,6 +94,7 @@ type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
 type SourceProgress = SourceWorkerStatus & {
   retried?: boolean;
   list?: string;
+  proxyRoute?: string;
 };
 
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -279,7 +285,11 @@ async function reclaimFinishedRun(
 export function sourceWorker(deps: {
   root: string;
   artifacts: ArtifactStore;
-  verify: (c: SharedCounty) => Promise<void>;
+  verify: (
+    c: SharedCounty,
+    sourceId?: string,
+    sourceProxy?: string,
+  ) => Promise<void>;
   gate: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   resolve: ResolveCli;
   sink?: SourceAcquisitionSink;
@@ -302,7 +312,13 @@ export function sourceWorker(deps: {
             c,
             plan,
             sourceId,
-          }: { c: SharedCounty; plan: CountyPlan; sourceId: string },
+            sourceProxy,
+          }: {
+            c: SharedCounty;
+            plan: CountyPlan;
+            sourceId: string;
+            sourceProxy?: string;
+          },
         ): Promise<void> => {
           const result: SourceCompletion = {
             name: c.county,
@@ -336,12 +352,28 @@ export function sourceWorker(deps: {
               );
             const resolved = resolveSourceConfig(c, sourceId);
             retryMs = resolved.retryMs;
+            if (resolved.proxy !== undefined) {
+              if (!isCanonicalProxyUrl(sourceProxy))
+                throw new r.TerminalError(
+                  "Missing or invalid source proxy configuration",
+                );
+            } else if (sourceProxy !== undefined) {
+              throw new r.TerminalError(
+                "Unexpected source proxy for unproxied source",
+              );
+            }
+            if (s.proxyFailures && s.proxyRoute !== sourceProxy) {
+              delete s.blockedUntil;
+              delete s.proxyFailures;
+              delete s.proxyRoute;
+              delete s.error;
+            }
             const now = await ctx.date.now();
             if ((s.blockedUntil ?? 0) > now) return void saveStatus(s);
             delete s.blockedUntil;
             delete s.running;
 
-            const verify = () => deps.verify(c);
+            const verify = () => deps.verify(c, sourceId, sourceProxy);
             const step = async <T>(name: string, fn: () => Promise<T>) => {
               saveStatus({ ...s, running: true });
               const output = await ctx.run(name, async () => {
@@ -432,6 +464,7 @@ export function sourceWorker(deps: {
                   cdpUrl: resolved.profileDir
                     ? await localCdpUrl(resolved.profileDir)
                     : undefined,
+                  sourceProxy,
                   minGapMs: 0,
                   timeoutMs: resolved.timeoutMs,
                   limit: 1,
@@ -638,6 +671,10 @@ export function sourceWorker(deps: {
                   runStep(runId, date, loadRows),
                 );
                 await handoffDelivered(stepRun.delivered);
+                if (stepRun.fetched > 0) {
+                  delete s.proxyFailures;
+                  delete s.proxyRoute;
+                }
                 s.prepared = (s.prepared ?? 0) + stepRun.fetched;
                 out = stepRun;
                 if (stepRun.drainedPending) {
@@ -680,6 +717,17 @@ export function sourceWorker(deps: {
               run: BatchOutcome,
             ) => {
               const end = await ctx.date.now();
+              if (run.stopped?.reason === "proxy_error") {
+                const attempt = s.proxyFailures ?? 0;
+                s.proxyFailures = attempt + 1;
+                s.proxyRoute = sourceProxy;
+                s.blockedUntil =
+                  end + Math.min(86400000, retryMs * 2 ** attempt);
+                s.error = run.stopped.error ?? "Source proxy failed";
+                return { end, stopped: true };
+              }
+              delete s.proxyFailures;
+              delete s.proxyRoute;
               if (run.stopped) {
                 s.blockedUntil =
                   end +

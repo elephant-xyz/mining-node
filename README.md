@@ -542,9 +542,79 @@ counties:
 ### Identity, per-source policies, assembly parameters, and schedules
 
 - **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one enabled shared-mode entry may claim a canonical FIPS, and it cannot overlap an enabled legacy entry on the same `(FIPS, dataGroup)`.
-- **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency`, `clearChallenge`, `group`), `requiresDisclaimer`, and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, and shared `profileDir` across planned sources.
+- **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency`, `clearChallenge`, `group`), `requiresDisclaimer`, `proxy` (shared-mode loopback SOCKS5 proxy name; see below), and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, combining `proxy` with any browser setting (explicit or inherited), and shared `profileDir` across planned sources.
 - **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
 - **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
+
+### Per-source SOCKS5 proxy (shared mode only)
+
+When a specific shared-mode source must traverse a pre-approved local SSH SOCKS5 relay (for example, an operator-managed tunnel to another host on the operator's network), declare named loopback proxies at the top level of `config.yaml` and attach them per source via `counties.<entry>.sources.<sourceId>.proxy`:
+
+```yaml
+proxies:
+  mac-studio:
+    url: socks5://127.0.0.1:1080
+
+counties:
+  pinal:
+    enabled: false
+    owner: mac-mini
+    state: AZ
+    hosts: [app1.pinal.gov]
+    dataGroups: [County, Tax, Sales History]
+    sources:
+      assessor:
+        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+        proxy: mac-studio
+        pacing: { minGapMs: 1500, concurrency: 1 }
+```
+
+- **Strict validation and isolation:**
+  - Proxy URLs must be exact canonical ASCII `socks5://127.0.0.1:<port>` (`1–65535`, no leading zeros, no credentials, no host aliases such as `localhost` or `[::1]`, no `socks5h://`/`http://`, and no path, query, fragment, or whitespace). Invalid values are rejected without echoing them in error output.
+  - `proxy` is allowed only on `counties.<entry>.sources.<sourceId>` in shared mode (never county-wide or legacy). Unknown proxy names and any explicit or inherited browser configuration (`browser`, `browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) are rejected.
+  - To prevent silent direct fallback from a source-ID typo, preflight rejects an unused `sources.<id>` with `proxy` whenever its effective `hosts` overlap an active unproxied source's planned host. When narrowing `dataGroups` on a multi-host county, scope `sources.<id>.hosts` to each source's own host so unselected proxied sources do not block active direct sources (on a single-host county, remove the unselected override or proxy the active source too).
+  - `SourceWorker` forwards `--source-proxy <url>` **only** to `elephant-cli prepare list` and `prepare fetch` (both normal and bulk paths) for that configured source. It never sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never injects proxy settings into `params.json`, and never leaks `--source-proxy` to `prepare --plan`, `prepare assemble`, `transform`, `validate`, publishing, heartbeats, CLI release checks, or unproxied sibling sources.
+  - Older `elephant-cli` builds without `--source-proxy` fail closed with no direct fallback. Use an `elephant-cli` build that supports `--source-proxy` for SOCKS5 acquisition.
+- **Route outage, backoff, config reload, and recovery:**
+  - When a proxy route is down or rejected by the CLI, `SourceWorker` stops the affected batch on the first failed call without skipping records or advancing date cursors, records observable `error`, `blockedUntil`, and `proxyFailures` on `/SourceWorker/<entry>~<sourceId>/status`, and marks only dependent shared heartbeats `BLOCKED`.
+  - Consecutive route outages back off exponentially (`retryMs * 2^(attempt-1)`, capped at 24h) without spinning or stalling unrelated sources or counties. Once the tunnel returns, the next due reconcile resumes automatically from the exact stopped record/date and clears `error`, `blockedUntil`, and `proxyFailures`.
+  - Reloading `proxies.<name>.url` in `config.yaml` fences any in-flight `SourceWorker` on the old port (`Assignment changed`), clears dead-route backoff when switching to a new route (without ever bypassing a `rate_limited` hold), and does not disrupt sources using other proxies.
+
+#### Local-only macOS `launchd` SSH tunnel setup (off by default)
+
+`deploy/install-macos.sh` never installs or enables a proxy tunnel. To run an unattended loopback-only `ssh -N -D` relay on macOS:
+
+1. **Service prerequisites (no secrets in `config.yaml` or git):**
+   - Create a dedicated SSH keypair for the tunnel user (e.g. `ssh-keygen -t ed25519 -f "$HOME/.ssh/elephant-proxy-ed25519"`, `chmod 600`), authorize that public key on the relay host with forwarding restricted to what is needed (`AllowTcpForwarding yes`, `GatewayPorts no`, `PermitTTY no`, and a non-interactive shell/command if appropriate), and pre-populate `$HOME/.ssh/known_hosts` so `StrictHostKeyChecking=yes` succeeds non-interactively.
+   - Ensure the relay host is reachable over the trusted private network after unattended reboot without interactive login prompts.
+2. **Customize and install the reusable template:** Copy [deploy/xyz.elephant.miner.proxy.example.plist](deploy/xyz.elephant.miner.proxy.example.plist) into `$HOME/Library/LaunchAgents/xyz.elephant.miner.proxy.<proxy-name>.plist` under `umask 077`, replacing `REPLACE_PROXY_NAME`, `REPLACE_OPERATOR`, `REPLACE_SSH_USER`, `REPLACE_PROXY_HOST`, and port `1080` if needed. Keep `-D 127.0.0.1:<port>` (never bind wildcard interfaces), `-N`, `-T`, `ExitOnForwardFailure=yes`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ServerAliveInterval=30`, `ServerAliveCountMax=3`, `ConnectTimeout=15`, `IdentitiesOnly=yes`, `RunAtLoad`, `KeepAlive`, and `ThrottleInterval=15`.
+3. **Validate and start:**
+
+```sh
+plist="$HOME/Library/LaunchAgents/xyz.elephant.miner.proxy.<proxy-name>.plist"
+chmod 600 "$plist"
+plutil -lint "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+To disable and remove later: `launchctl bootout "gui/$(id -u)/xyz.elephant.miner.proxy.<proxy-name>"`.
+
+4. **Unattended restart and failure recovery:** `RunAtLoad` starts the tunnel after reboot/login; `ServerAliveInterval=30` + `ServerAliveCountMax=3` tears down silent dead connections within ~90s; `ExitOnForwardFailure=yes` ensures a failed loopback bind exits rather than idling; `KeepAlive` + `ThrottleInterval=15` restarts the tunnel without tight-looping while `SourceWorker` backs off and resumes automatically when the tunnel returns.
+5. **Proxy verification:**
+
+```sh
+# 1. Confirm the LaunchAgent is loaded and running
+launchctl print "gui/$(id -u)/xyz.elephant.miner.proxy.<proxy-name>"
+
+# 2. Confirm the listener is bound strictly to loopback (127.0.0.1, never *)
+lsof -nP -iTCP:1080 -sTCP:LISTEN
+
+# 3. Confirm remote DNS resolution and expected relay egress IP
+curl -fsS --socks5-hostname 127.0.0.1:1080 https://checkip.amazonaws.com/
+
+# 4. Inspect SourceWorker status (error/blockedUntil/proxyFailures clear on recovery)
+curl -sS -X POST http://127.0.0.1:18080/SourceWorker/<entry>~<sourceId>/status
+```
 
 ### Bounded verification subsets
 
@@ -593,7 +663,7 @@ All shared-mode state is inspectable read-only over loopback Restate ingress (`h
 | ------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/HarvestFleet/<nodeId>/status`                                           | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                                             |
 | `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                           |
-| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `error`                                                                          |
+| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `proxyFailures`, `error`                                                         |
 | `/SitePacer/<site>/status`                                                | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                 |
 | `/ProviderPacer/<group>/status`                                           | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                  |
 | `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_    | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed }` counts                                      |

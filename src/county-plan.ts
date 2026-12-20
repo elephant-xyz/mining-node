@@ -431,6 +431,20 @@ export async function validatePlannedCounty(
     plannedEndpoints.push({ label, target: resolved });
   }
 
+  for (const [sourceId, override] of Object.entries(c.sources)) {
+    if (!override.proxy || Object.hasOwn(plan.sources, sourceId)) continue;
+    const overrideHosts = new Set(
+      (override.hosts ?? c.hosts).map((h) => h.toLowerCase()),
+    );
+    for (const [activeId, planned] of Object.entries(plan.sources)) {
+      if (c.sources[activeId]?.proxy) continue;
+      if (overrideHosts.has(planned.host.toLowerCase()))
+        throw Error(
+          `${name}.${sourceId} configures proxy ${override.proxy} but is not in the active plan while ${name}.${activeId} runs direct on ${planned.host}`,
+        );
+    }
+  }
+
   checkInteractiveIsolation(
     [...external, ...plannedEndpoints],
     plannedEndpoints,
