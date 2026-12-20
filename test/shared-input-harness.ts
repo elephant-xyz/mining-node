@@ -280,6 +280,7 @@ export function fakeTransformReport(params: {
         step: "transform",
         state: params.state,
         county: params.county,
+        repository: "elephant-xyz/cli-configurations",
         commit: params.commit,
         path: `states/${params.state}/${params.county}/transforms/${params.transform}/handler.js`,
         sha256: sha256(`script:${params.transform}`),

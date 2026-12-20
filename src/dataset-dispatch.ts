@@ -9,7 +9,7 @@ import {
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
-import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { FULL_COMMIT_SHA, pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { resolveStateCounty } from "./fips.ts";
 import {
   assertFips,
@@ -151,7 +151,97 @@ class AssignmentAborted extends Error {}
 type GuardedOutcome<T> =
   | { outcome: "ok"; value: T }
   | { outcome: "aborted" }
-  | { outcome: "failed"; error: string };
+  | {
+      outcome: "failed";
+      error: string;
+      transient?: boolean;
+      retryAfterMs?: number;
+    };
+
+const TRANSIENT_INFRA_CODES = new Set([
+  "EAGAIN",
+  "EWOULDBLOCK",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function positiveMs(value: unknown, scale = 1): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+    return undefined;
+  return Math.min(MAX_BACKOFF_MS, Math.ceil(value * scale));
+}
+
+function classifyTransientInfra(
+  err: unknown,
+): { retryAfterMs?: number } | null {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth++) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    const e = cur as Record<string, unknown>;
+    const meta =
+      e.$metadata && typeof e.$metadata === "object"
+        ? (e.$metadata as Record<string, unknown>)
+        : undefined;
+    const status = meta?.httpStatusCode;
+    const headers =
+      meta?.httpHeaders && typeof meta.httpHeaders === "object"
+        ? (meta.httpHeaders as Record<string, unknown>)
+        : undefined;
+    const rawRetryAfter = headers?.["retry-after"];
+    const headerRetryMs =
+      typeof rawRetryAfter === "string" && /^\d+$/.test(rawRetryAfter.trim())
+        ? positiveMs(Number(rawRetryAfter.trim()), 1000)
+        : undefined;
+    const retryAfterMs =
+      positiveMs(e.retryAfterMs) ??
+      positiveMs(e.retryAfterSeconds, 1000) ??
+      headerRetryMs;
+    if (
+      (typeof e.code === "string" && TRANSIENT_INFRA_CODES.has(e.code)) ||
+      e.retryable === true ||
+      (e.$retryable !== null &&
+        e.$retryable !== undefined &&
+        typeof e.$retryable === "object") ||
+      (typeof status === "number" && TRANSIENT_HTTP_STATUSES.has(status))
+    )
+      return retryAfterMs !== undefined ? { retryAfterMs } : {};
+    cur = e.cause;
+  }
+  return null;
+}
+
+function cliFailureError(label: string, report: unknown): Error {
+  const err = Error(`${label} failed: ${short(report)}`);
+  if (report && typeof report === "object" && !Array.isArray(report)) {
+    const r = report as Record<string, unknown>;
+    if (r.error_kind === "rate_limited") {
+      return Object.assign(err, {
+        retryable: true,
+        ...(typeof r.retry_after_seconds === "number"
+          ? { retryAfterSeconds: r.retry_after_seconds }
+          : {}),
+      });
+    }
+  }
+  return err;
+}
 
 export function transformWorkerKey(
   fips: string,
@@ -231,10 +321,42 @@ async function guardedRun<T>(
       return { outcome: "ok", value: await fn(checkOwner) };
     } catch (e) {
       if (e instanceof AssignmentAborted) return { outcome: "aborted" };
-      return { outcome: "failed", error: errText(e) };
+      try {
+        await verify();
+      } catch {
+        return { outcome: "aborted" };
+      }
+      const infra = classifyTransientInfra(e);
+      return {
+        outcome: "failed",
+        error: errText(e),
+        ...(infra
+          ? {
+              transient: true,
+              ...(infra.retryAfterMs !== undefined
+                ? { retryAfterMs: infra.retryAfterMs }
+                : {}),
+            }
+          : {}),
+      };
     }
   });
 }
+
+const CONFIG_REPOSITORY = "elephant-xyz/cli-configurations";
+const COUNTY_DIR_RE = /^[A-Z][A-Za-z0-9]*(?:_[A-Za-z][A-Za-z0-9]*)*$/;
+const OUTCOME_SCRIPT_KEYS = new Set([
+  "transform",
+  "dataset",
+  "data_group",
+  "step",
+  "state",
+  "county",
+  "repository",
+  "commit",
+  "path",
+  "sha256",
+]);
 
 function validateTransformProvenance(
   rawScript: unknown,
@@ -242,8 +364,18 @@ function validateTransformProvenance(
   datasetId: string,
   transformId: string,
   publicationGroup: string,
+  strictManifest = false,
 ): { scriptPath: string; scriptSha256: string } {
   const script = asRecord(rawScript, "transform report script");
+  if (strictManifest) {
+    for (const key of Object.keys(script)) {
+      if (!OUTCOME_SCRIPT_KEYS.has(key))
+        throw Error("Unexpected field in transform script provenance: " + key);
+    }
+    eq("transform script repository", script.repository, CONFIG_REPOSITORY);
+  }
+  if (typeof script.commit !== "string" || !FULL_COMMIT_SHA.test(script.commit))
+    throw Error("Invalid transform script commit");
   eq("transform provenance commit", script.commit, plan.configCommit);
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
@@ -255,11 +387,25 @@ function validateTransformProvenance(
     plan,
     "transform provenance",
   );
-  if (typeof script.path !== "string" || !script.path.trim())
+  const scriptCounty = script.county as string;
+  if (strictManifest) {
+    if (
+      !COUNTY_DIR_RE.test(scriptCounty) ||
+      scriptCounty.toLowerCase() !==
+        plan.scriptCounty.trim().replaceAll(" ", "_").toLowerCase()
+    )
+      throw Error("Invalid transform script county directory");
+    eq(
+      "transform script path",
+      script.path,
+      `states/${plan.state}/${scriptCounty}/transforms/${transformId}/handler.js`,
+    );
+  } else if (typeof script.path !== "string" || !script.path.trim()) {
     throw Error("Missing transform script path");
+  }
   if (typeof script.sha256 !== "string" || !SHA256_HEX_RE.test(script.sha256))
     throw Error("Invalid transform script sha256");
-  return { scriptPath: script.path, scriptSha256: script.sha256 };
+  return { scriptPath: script.path as string, scriptSha256: script.sha256 };
 }
 
 export function validateTransformReport(
@@ -330,18 +476,19 @@ export function validateTransformOutcomeReport(
     outcome !== "blocked" &&
     outcome !== "retryable"
   )
-    throw Error("Invalid transform outcome: " + String(outcome));
+    throw Error("Invalid transform outcome");
   if (
     typeof report.reason !== "string" ||
     !TRANSFORM_REASON_RE.test(report.reason)
   )
-    throw Error("Invalid transform outcome reason: " + String(report.reason));
+    throw Error("Invalid transform outcome reason");
   validateTransformProvenance(
     report.script,
     plan,
     datasetId,
     transformId,
     publicationGroup,
+    true,
   );
   return { outcome, reason: report.reason };
 }
@@ -689,8 +836,12 @@ function cleanupRequest(
   };
 }
 
-const isOwner = (ctx: r.ObjectContext, verify: () => Promise<void>) =>
-  ctx.run("verify-owner", () =>
+const isOwner = (
+  ctx: r.ObjectContext,
+  verify: () => Promise<void>,
+  step = "verify-owner",
+) =>
+  ctx.run(step, () =>
     verify().then(
       () => true,
       () => false,
@@ -1604,16 +1755,24 @@ export function transformWorker(deps: {
                     inputZip,
                   );
                   if (classified) {
-                    if (await lstat(outputZip).catch(() => null))
+                    const outExists = await lstat(outputZip).then(
+                      () => true,
+                      (e: NodeJS.ErrnoException) => {
+                        if (e.code === "ENOENT") return false;
+                        throw e;
+                      },
+                    );
+                    if (outExists)
                       throw Error(
                         "transform wrote output zip alongside non-producing outcome",
                       );
+                    await checkOwner();
                     return {
                       kind: classified.outcome,
                       reason: classified.reason,
                     };
                   }
-                  throw Error("transform failed: " + short(t.report));
+                  throw cliFailureError("transform", t.report);
                 }
                 const { scriptPath, scriptSha256 } = validateTransformReport(
                   t.report,
@@ -1634,13 +1793,14 @@ export function transformWorker(deps: {
                 if (!v.ok) {
                   if (isGenuineValidationFailure(v.report, outputZip)) {
                     const vr = v.report as Record<string, unknown>;
+                    await checkOwner();
                     return {
                       kind: "rejected",
                       reason: VALIDATION_FAILED_REASON,
                       diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
                     };
                   }
-                  throw Error("validate failed: " + short(v.report));
+                  throw cliFailureError("validate", v.report);
                 }
                 validateValidationReport(v.report, outputZip);
 
@@ -1675,24 +1835,35 @@ export function transformWorker(deps: {
 
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
+          if (!(await isOwner(ctx, verifyOwner, "verify-owner-decision")))
+            return;
 
-          const scheduleRetry = (error: string) => {
+          const scheduleRetry = (error: string, retryAfterMs?: number) => {
             const attempt =
               (retryEntry?.attempt ??
                 (advanceSweepTo !== undefined
                   ? (state.overflowAttempt ?? 1)
                   : 0)) + 1;
+            const delay = Math.min(
+              MAX_BACKOFF_MS,
+              Math.max(backoff(c.retryMs, attempt), retryAfterMs ?? 0),
+            );
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
                 archiveId,
                 attempt,
-                due: finishedAt + backoff(c.retryMs, attempt),
+                due: finishedAt + delay,
               });
             } else {
               state.retryOverflow = true;
               state.overflowAttempt ??= 1;
               state.overflowDue ??= finishedAt + backoff(c.retryMs, 1);
+              if (retryAfterMs !== undefined)
+                state.overflowDue = Math.max(
+                  state.overflowDue,
+                  finishedAt + Math.min(MAX_BACKOFF_MS, retryAfterMs),
+                );
               if (state.retrySweepOffset !== undefined)
                 state.overflowSawFailure = true;
             }
@@ -1719,6 +1890,15 @@ export function transformWorker(deps: {
           };
 
           if (stepResult.outcome === "failed") {
+            if (stepResult.transient) {
+              await tracker.setTransformStatus({
+                archiveId,
+                transformId,
+                status: "failed",
+                error: stepResult.error,
+              });
+              return scheduleRetry(stepResult.error, stepResult.retryAfterMs);
+            }
             const nextUnknown = (consumer.unknownAttempts ?? 0) + 1;
             if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
               return settle("rejected", RETRY_EXHAUSTED_REASON, {

@@ -272,7 +272,7 @@ export type TransformWorkPage = {
 
 function assertTransformReason(value: unknown): asserts value is string {
   if (typeof value !== "string" || !TRANSFORM_REASON_RE.test(value))
-    fail(`Invalid transform reason: ${String(value)}`);
+    fail("Invalid transform reason");
 }
 
 function isReasonRequiredStatus(

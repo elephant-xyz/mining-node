@@ -60,7 +60,13 @@ export function elephantCli(binary: string): Cli {
       });
       return { ok: true, report: JSON.parse(stdout) };
     } catch (e) {
-      const error = e as { code?: number; stdout?: string; stderr?: string };
+      const error = e as {
+        code?: number | string;
+        errno?: number;
+        syscall?: string;
+        stdout?: string;
+        stderr?: string;
+      };
       if (
         error.stdout &&
         (error.code === 1 ||
@@ -81,9 +87,14 @@ export function elephantCli(binary: string): Cli {
             return { ok: false, report };
         } catch {}
       }
-      throw Error(
+      const wrapped = new Error(
         `elephant-cli ${args[0]} could not run: ${String(error.stderr || e).slice(0, 300)}`,
-      );
+        { cause: e },
+      ) as NodeJS.ErrnoException;
+      if (typeof error.code === "string") wrapped.code = error.code;
+      if (typeof error.errno === "number") wrapped.errno = error.errno;
+      if (typeof error.syscall === "string") wrapped.syscall = error.syscall;
+      throw wrapped;
     }
   };
 }
