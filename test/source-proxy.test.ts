@@ -19,7 +19,6 @@ import {
   readConfig,
   resolveSourceConfig,
   resolveSourceProxy,
-  type SharedInputCountyConfig,
 } from "../src/config.ts";
 import {
   sourceWorkerKey,
@@ -29,7 +28,6 @@ import {
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
-import { services } from "../src/services.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
   cliFlag,
@@ -39,13 +37,12 @@ import {
   fakePublishCli,
   fakeTransformReport,
   handleFakeFetch,
-  openGate,
   pacing,
   pinalPlan,
+  pinalPlanReport,
+  setupSharedNode,
   startRestate,
   validateOk,
-  writeOwner,
-  type ServiceDef,
 } from "./shared-input-harness.ts";
 
 const makeConfig = (
@@ -326,25 +323,27 @@ test("rejects browser settings combined with source proxy and prevents silent di
     transforms: { county: { dataset: "parcels" } },
     publications: { County: ["county"] },
   };
-  const typoCfg = makeConfig(
-    {
-      hillsborough: {
-        enabled: true,
-        owner: "studio",
-        state: "FL",
-        hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
-        dataGroups: ["County"],
-        sources: {
-          hcpa_parcels: { hosts: ["services.arcgis.com"] },
-          hcpa_sale: {
-            hosts: ["downloads.hcpafl.org"],
-            proxy: "mac-studio",
+  const hillsboroughCfg = (salesSourceId: string) =>
+    makeConfig(
+      {
+        hillsborough: {
+          enabled: true,
+          owner: "studio",
+          state: "FL",
+          hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
+          dataGroups: ["County"],
+          sources: {
+            hcpa_parcels: { hosts: ["services.arcgis.com"] },
+            [salesSourceId]: {
+              hosts: ["downloads.hcpafl.org"],
+              proxy: "mac-studio",
+            },
           },
         },
       },
-    },
-    proxies,
-  );
+      proxies,
+    );
+  const typoCfg = hillsboroughCfg("hcpa_sale");
   const typoCounty = typoCfg.counties.hillsborough;
   assert.ok(isSharedInputCounty(typoCounty));
   await assert.rejects(
@@ -380,25 +379,7 @@ test("rejects browser settings combined with source proxy and prevents silent di
     },
     datasets: { parcels: { sources: ["hcpa_parcels"] } },
   };
-  const narrowedCfg = makeConfig(
-    {
-      hillsborough: {
-        enabled: true,
-        owner: "studio",
-        state: "FL",
-        hosts: ["services.arcgis.com", "downloads.hcpafl.org"],
-        dataGroups: ["County"],
-        sources: {
-          hcpa_parcels: { hosts: ["services.arcgis.com"] },
-          hcpa_sales: {
-            hosts: ["downloads.hcpafl.org"],
-            proxy: "mac-studio",
-          },
-        },
-      },
-    },
-    proxies,
-  );
+  const narrowedCfg = hillsboroughCfg("hcpa_sales");
   const narrowedCounty = narrowedCfg.counties.hillsborough;
   assert.ok(isSharedInputCounty(narrowedCounty));
   await validatePlannedCounty(
@@ -442,10 +423,13 @@ const PROXY_ENV_KEYS = [
   "no_proxy",
 ];
 
-async function drainSent(
+async function tick(
   h: ReturnType<typeof createRuntimeHarness>,
+  ms = 0,
   limit = 60,
 ) {
+  if (ms) h.advanceClock(ms);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
   for (let i = 0; i < limit && h.sent.length; i++) {
     const msg = h.sent.shift()!;
     await h.invoke(msg.to, msg.key, msg.method, msg.input);
@@ -470,54 +454,45 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
   await writeFile(listPath, "parcel_id\nD-001\n");
 
   const proxyUrl = "socks5://127.0.0.1:1080";
-  const cfg = makeConfig(
-    {
-      hillsborough: {
-        enabled: true,
-        owner: "studio",
-        state: "FL",
-        hosts: [
-          "list.hillsborough.example.org",
-          "bulk.hillsborough.example.org",
-          "direct.hillsborough.example.org",
-        ],
-        dataGroups: ["County", "Tax"],
-        params: { countyFlag: "yes" },
-        sources: {
-          proxied_list: {
-            hosts: ["list.hillsborough.example.org"],
-            proxy: "mac-studio",
-            params: { sourceFlag: "list-feed" },
-            backfill: {
-              pass: "initial",
-              startFrom: "2026-12-01",
-              through: "2026-12-01",
-            },
-            pacing,
-          },
-          proxied_bulk: {
-            hosts: ["bulk.hillsborough.example.org"],
-            proxy: "mac-studio",
-            params: { url: "https://bulk.hillsborough.example.org/data.zip" },
-            pacing,
-          },
-          direct_unproxied: {
-            hosts: ["direct.hillsborough.example.org"],
-            list: listPath,
-            pacing,
-          },
+  const countyCfg = {
+    state: "FL",
+    hosts: [
+      "list.hillsborough.example.org",
+      "bulk.hillsborough.example.org",
+      "direct.hillsborough.example.org",
+    ],
+    dataGroups: ["County", "Tax"],
+    params: { countyFlag: "yes" },
+    sources: {
+      proxied_list: {
+        hosts: ["list.hillsborough.example.org"],
+        proxy: "mac-studio",
+        params: { sourceFlag: "list-feed" },
+        backfill: {
+          pass: "initial",
+          startFrom: "2026-12-01",
+          through: "2026-12-01",
         },
-        publish: {
-          enabled: true,
-          dryRun: true,
-          schedule: { cron: "* * * * *", timeZone: "UTC" },
-        },
+        pacing,
+      },
+      proxied_bulk: {
+        hosts: ["bulk.hillsborough.example.org"],
+        proxy: "mac-studio",
+        params: { url: "https://bulk.hillsborough.example.org/data.zip" },
+        pacing,
+      },
+      direct_unproxied: {
+        hosts: ["direct.hillsborough.example.org"],
+        list: listPath,
+        pacing,
       },
     },
-    { "mac-studio": { url: proxyUrl } },
-  );
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "hillsborough.json"));
+    publish: {
+      enabled: true,
+      dryRun: true,
+      schedule: { cron: "* * * * *", timeZone: "UTC" },
+    },
+  };
 
   const planReport = {
     command: "prepare",
@@ -644,22 +619,20 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
   const envSnapshot = Object.fromEntries(
     PROXY_ENV_KEYS.map((k) => [k, process.env[k]]),
   );
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  const { h, c: hc } = await setupSharedNode(
     root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas: { page: async () => null },
-  });
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    "hillsborough",
+    countyCfg,
+    cli,
+    undefined,
+    { page: async () => null },
+    undefined,
+    { "mac-studio": { url: proxyUrl } },
   );
 
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h);
   // Advance clock so scheduled dry-run publishers run too.
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
 
   const byKind = (cmd: string, source?: string) =>
     calls.filter(
@@ -725,10 +698,6 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
   // Direct SourceWorker fail-closed guards: missing sourceProxy on proxied source
   // or unexpected sourceProxy on unproxied source never executes CLI.
   const callsBefore = calls.length;
-  const hc = {
-    ...(cfg.counties.hillsborough as SharedInputCountyConfig),
-    county: "hillsborough",
-  };
   const plan = (await h.invoke(
     "HarvestFleet",
     "studio",
@@ -766,23 +735,7 @@ test("older CLI rejecting --source-proxy fails closed on the first attempt with 
   await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\n");
   const logPath = join(root, "cli-invocations.jsonl");
   const stubPath = join(root, "old-elephant-cli.sh");
-  const planJson = JSON.stringify({
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: "AZ",
-      county: "Pinal",
-      data_groups: ["County"],
-    },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { county: { dataset: "parcel_detail" } },
-    publications: { County: ["county"] },
-  });
+  const planJson = JSON.stringify(pinalPlanReport());
   await writeFile(
     stubPath,
     `#!/bin/sh
@@ -806,38 +759,29 @@ exit 99
   );
   await chmod(stubPath, 0o755);
 
-  const cfg = makeConfig(
-    {
-      pinal: sharedCounty({
-        dataGroups: ["County"],
-        sources: {
-          assessor: {
-            list: listPath,
-            batchSize: 3,
-            retryMs: 60_000,
-            proxy: "mac-studio",
-            pacing,
-          },
+  const { h } = await setupSharedNode(
+    root,
+    "pinal",
+    sharedCounty({
+      dataGroups: ["County"],
+      sources: {
+        assessor: {
+          list: listPath,
+          batchSize: 3,
+          retryMs: 60_000,
+          proxy: "mac-studio",
+          pacing,
         },
-      }),
-    },
+      },
+    }),
+    elephantCli(stubPath),
+    undefined,
+    undefined,
+    undefined,
     { "mac-studio": { url: "socks5://127.0.0.1:1080" } },
   );
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal.json"));
 
-  const realCli = elephantCli(stubPath);
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-    root,
-    gate: openGate,
-    resolve: async () => ({ cli: realCli, version: "0.25.0-old" }),
-  });
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
-  );
-
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h);
 
   const invocations = (await readFile(logPath, "utf8"))
     .trim()
@@ -860,9 +804,7 @@ exit 99
   assert.match(status.error ?? "", /source-proxy|proxy/i);
 
   // Reconciling during backoff must not invoke the CLI again.
-  h.advanceClock(30_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 30_000);
   const afterBackoffCheck = (await readFile(logPath, "utf8"))
     .trim()
     .split("\n")
@@ -870,10 +812,11 @@ exit 99
   assert.equal(afterBackoffCheck.length, 1);
 
   // When an external ELEPHANT_CLI_BIN is provided (e.g. cli-25-verified), verify
-  // prepareRun fails closed if that binary does not recognize --source-proxy.
+  // prepareRun fails closed against a closed loopback port (never touching live 1080).
   if (process.env.ELEPHANT_CLI_BIN) {
+    const dead = await bindLoopback(0);
+    await closeServer(dead.server);
     const cli = elephantCli(process.env.ELEPHANT_CLI_BIN);
-    const probeRunDir = join(root, "real-old-cli-run");
     const run = await prepareRun({
       county: "pinal.assessor",
       script: ["--state", "AZ", "--county", "pinal", "--source", "assessor"],
@@ -881,9 +824,9 @@ exit 99
       from: "2026-12-01",
       to: "2026-12-01",
       list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }],
-      runDir: probeRunDir,
+      runDir: join(root, "real-old-cli-run"),
       cli,
-      sourceProxy: "socks5://127.0.0.1:1080",
+      sourceProxy: `socks5://127.0.0.1:${dead.port}`,
       minGapMs: 0,
       timeoutMs: 10_000,
       receipt: join(root, "real-old-cli-receipt.json"),
@@ -925,42 +868,29 @@ test("route outage is observable, backs off exponentially without spinning or st
   });
 
   const proxyUrl = `socks5://127.0.0.1:${proxyPort}`;
-  const cfg = makeConfig(
-    {
-      sacramento: {
-        enabled: true,
-        owner: "studio",
-        state: "CA",
-        heartbeat: undefined,
-        hosts: [
-          "proxied.sacramento.example.org",
-          "direct.sacramento.example.org",
-        ],
-        dataGroups: ["County", "Tax"],
-        sources: {
-          proxied_feed: {
-            hosts: ["proxied.sacramento.example.org"],
-            proxy: "mac-studio",
-            retryMs: 60_000,
-            backfill: {
-              pass: "initial",
-              startFrom: "2026-12-02",
-              through: "2026-12-01",
-            },
-            pacing,
-          },
-          direct_feed: {
-            hosts: ["direct.sacramento.example.org"],
-            list: listPath,
-            pacing,
-          },
+  const sacCfg = {
+    state: "CA",
+    hosts: ["proxied.sacramento.example.org", "direct.sacramento.example.org"],
+    dataGroups: ["County", "Tax"],
+    sources: {
+      proxied_feed: {
+        hosts: ["proxied.sacramento.example.org"],
+        proxy: "mac-studio",
+        retryMs: 60_000,
+        backfill: {
+          pass: "initial",
+          startFrom: "2026-12-02",
+          through: "2026-12-01",
         },
+        pacing,
+      },
+      direct_feed: {
+        hosts: ["direct.sacramento.example.org"],
+        list: listPath,
+        pacing,
       },
     },
-    { "mac-studio": { url: proxyUrl } },
-  );
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "sacramento.json"));
+  };
 
   const planReport = {
     command: "prepare",
@@ -1055,19 +985,20 @@ test("route outage is observable, backs off exponentially without spinning or st
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  const { cfg, h } = await setupSharedNode(
     root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-  });
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    "sacramento",
+    sacCfg,
+    cli,
+    undefined,
+    undefined,
+    undefined,
+    { "mac-studio": { url: proxyUrl } },
   );
 
   // Tick 1: proxied_feed hits dead loopback port -> stops immediately with 1st backoff;
   // direct_feed finishes cleanly without stalling.
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h);
 
   assert.equal(proxiedListAttempts, 1);
   const directStatus = await workerStatus(h, "sacramento", "direct_feed");
@@ -1119,16 +1050,12 @@ test("route outage is observable, backs off exponentially without spinning or st
   assert.notEqual(taxBeat?.status, "BLOCKED");
 
   // During 1st backoff (t+30s): reconcile does not spin or invoke CLI.
-  h.advanceClock(30_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 30_000);
   assert.equal(proxiedListAttempts, 1);
 
   // Reopen loopback listener on the same port, keep upstream proxy error for attempt 2.
   ({ server: liveServer } = await bindLoopback(proxyPort));
-  h.advanceClock(35_000); // t+65s > blockedUntil (t+60s)
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 35_000); // t+65s > blockedUntil (t+60s)
   assert.equal(proxiedListAttempts, 2);
 
   const s2 = await workerStatus(h, "sacramento", "proxied_feed");
@@ -1140,16 +1067,12 @@ test("route outage is observable, backs off exponentially without spinning or st
 
   // Mid-second-backoff (t+130s, past 60s fleet cooldown but still < t+185s):
   // SourceWorker must NOT call CLI.
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
   assert.equal(proxiedListAttempts, 2);
 
   // Route returns healthy; advance past 2nd backoff (t+195s): automatic recovery!
   routeHealthy = true;
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
 
   const sRecovered = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(sRecovered.error, undefined);
@@ -1187,44 +1110,32 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   let currentProxyUrl = urlA;
   let otherProxyUrl = urlC;
   let badConfig = false;
-  const buildCfg = () =>
-    makeConfig(
-      {
-        pinal: sharedCounty({
-          dataGroups: ["County"],
-          sources: {
-            assessor: {
-              list: listPath,
-              batchSize: 2,
-              retryMs: 60_000,
-              proxy: "mac-studio",
-              pacing,
-            },
-          },
-        }),
-      },
-      {
-        "mac-studio": { url: badConfig ? "http://bad-proxy" : currentProxyUrl },
-        other: { url: otherProxyUrl },
-      },
-    );
-  const initialCfg = buildCfg();
-  await mkdir(join(root, "progress", "owners"), { recursive: true });
-  await writeOwner(join(root, "progress", "owners", "pinal.json"));
-
-  const planReport = {
-    command: "prepare",
-    operation: "plan",
-    input: { state: "AZ", county: "Pinal", data_groups: ["County"] },
-    version: 1,
-    config_commit: COMMIT_A,
+  const pinalCfg = sharedCounty({
+    dataGroups: ["County"],
     sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+      assessor: {
+        list: listPath,
+        batchSize: 2,
+        retryMs: 60_000,
+        proxy: "mac-studio",
+        pacing,
+      },
     },
-    datasets: { parcel_detail: { sources: ["assessor"] } },
-    transforms: { county: { dataset: "parcel_detail" } },
-    publications: { County: ["county"] },
-  };
+  });
+  const currentProxies = () => ({
+    "mac-studio": { url: badConfig ? "http://bad-proxy" : currentProxyUrl },
+    other: { url: otherProxyUrl },
+  });
+  const buildCfg = () =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        proxies: currentProxies(),
+        counties: { pinal: pinalCfg },
+      }),
+    );
+  const planReport = pinalPlanReport();
 
   const fetchProxies: { parcel: string; proxy: string }[] = [];
   let failProxyUrl: string | null = null;
@@ -1259,20 +1170,18 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
         };
       }
       const res = await handleFakeFetch(args, (r, src) => `zip:${src}:${r}`);
-      // Case 1: After P-1 succeeds on urlA, reload config to urlB mid-batch!
       if (parcel === "P-1") currentProxyUrl = urlB;
-      // Case 3: After P-2 succeeds on urlB, edit unrelated proxy `other` mid-batch!
       if (parcel === "P-2") otherProxyUrl = urlA;
       return res;
     }
     if (args[0] === "transform") {
       await writeFile(cliFlag(args, "--output-zip"), "tx-zip");
       return fakeTransformReport({
-        transform: "county",
-        dataset: "parcel_detail",
+        transform: "property",
+        dataset: "parcels",
         dataGroup: "County",
         state: "AZ",
-        county: "Pinal",
+        county: "pinal",
         commit: COMMIT_A,
       });
     }
@@ -1280,24 +1189,20 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  const runtime = services(
-    initialCfg,
-    "http://127.0.0.1:18080",
+  const { h } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCfg,
+    cli,
+    undefined,
+    undefined,
     async () => buildCfg(),
-    {
-      root,
-      gate: openGate,
-      resolve: async () => ({ cli, version: "2.11.0-test" }),
-    },
-  );
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    currentProxies(),
   );
 
   // Batch 1: P-1 fetches on urlA, then config reloads to urlB before P-2.
   // Fencing MUST stop P-2 from fetching on stale urlA!
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h);
   assert.deepEqual(fetchProxies, [{ parcel: "P-1", proxy: urlA }]);
   assert.match(
     (await workerStatus(h, "pinal", "assessor")).error ?? "",
@@ -1306,15 +1211,11 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
 
   // Trigger two proxy outages on urlB for P-2 so backoff reaches 2 * retryMs (120s).
   failProxyUrl = urlB;
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
   assert.deepEqual(fetchProxies.at(-1), { parcel: "P-2", proxy: urlB });
   assert.equal((await workerStatus(h, "pinal", "assessor")).proxyFailures, 1);
 
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
   assert.equal((await workerStatus(h, "pinal", "assessor")).proxyFailures, 2);
 
   // Reload to healthy urlC after 65s (< 120s backoff), with rate_limited on the
@@ -1323,9 +1224,7 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   currentProxyUrl = urlC;
   failProxyUrl = null;
   rateLimitParcel = "P-2";
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
   assert.deepEqual(fetchProxies.at(-1), { parcel: "P-2", proxy: urlC });
   const rateLimitedAfterOutage = await workerStatus(h, "pinal", "assessor");
   assert.equal(rateLimitedAfterOutage.proxyFailures, undefined);
@@ -1333,17 +1232,13 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
 
   const callsAfterFirstRateLimit = fetchProxies.length;
   currentProxyUrl = urlA;
-  h.advanceClock(65_000); // still within 300s rate_limited hold
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000); // still within 300s rate_limited hold
   assert.equal(fetchProxies.length, callsAfterFirstRateLimit);
 
   // After the 300s hold expires, P-2 & P-3 complete on urlA (unrelated `other`
   // proxy edit after P-2 does NOT fence P-3!), then P-4 hits rate_limited.
   rateLimitParcel = "P-4";
-  h.advanceClock(240_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 240_000);
   assert.deepEqual(fetchProxies.slice(-3), [
     { parcel: "P-2", proxy: urlA },
     { parcel: "P-3", proxy: urlA },
@@ -1353,43 +1248,49 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   // Changing proxy urlA -> urlC MUST NOT bypass the 300s rate_limited hold on P-4.
   const callsAfterRateLimit = fetchProxies.length;
   currentProxyUrl = urlC;
-  h.advanceClock(65_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  await drainSent(h);
+  await tick(h, 65_000);
   assert.equal(fetchProxies.length, callsAfterRateLimit);
 
   // Invalid proxies edit stops fleet admissions with Invalid configuration.
   badConfig = true;
-  h.advanceClock(300_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await tick(h, 300_000);
   const fleetStatus = (await h.invoke("HarvestFleet", "studio", "status")) as {
     error?: string;
   };
   assert.equal(fleetStatus.error, "Invalid configuration");
 });
 
-test("normal per-record HTTP errors and non-proxy CLI crashes while the loopback proxy is healthy stay record failures rather than proxy outages", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "source-proxy-record-err-"));
+test("normal per-record HTTP errors and silent CLI crashes (with argv echo) while the loopback proxy is healthy stay record failures rather than proxy outages", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sp-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const srv = await bindLoopback(0);
   t.after(() => closeServer(srv.server));
   const proxyUrl = `socks5://127.0.0.1:${srv.port}`;
 
-  const cli: Cli = async (args) => {
-    assert.equal(cliFlag(args, "--source-proxy"), proxyUrl);
-    const row = JSON.parse(
-      await readFile(cliFlag(args, "--input"), "utf8"),
-    ) as { parcel_id: string };
-    if (row.parcel_id === "P-1")
-      return {
-        ok: false,
-        report: { command: "prepare", error: "HTTP 502 Proxy Error" },
-      };
-    if (row.parcel_id === "P-2")
-      throw Error("elephant-cli prepare timed out on poison record");
-    await writeFile(cliFlag(args, "--output-zip"), "ok-zip");
-    return { ok: true, report: { command: "prepare", operation: "fetch" } };
-  };
+  // Use a real executable stub via elephantCli so a silent exit 3 produces
+  // Node's exact `Command failed: <argv containing --source-proxy socks5://...>` error.
+  const stubPath = join(root, "c.sh");
+  await writeFile(
+    stubPath,
+    `#!/bin/sh
+input=""
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) input="$2"; shift 2 ;;
+    --output-zip) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+row=$(cat "$input")
+case "$row" in
+  *P-1*) echo '{"command":"prepare","error":"HTTP 502 Proxy Error"}'; exit 2 ;;
+  *P-2*) exit 3 ;;
+  *) printf 'ok-zip' > "$out"; echo '{"command":"prepare","operation":"fetch"}'; exit 0 ;;
+esac
+`,
+  );
+  await chmod(stubPath, 0o755);
 
   const run = await prepareRun({
     county: "pinal.assessor",
@@ -1398,12 +1299,12 @@ test("normal per-record HTTP errors and non-proxy CLI crashes while the loopback
     from: "2026-12-01",
     to: "2026-12-01",
     list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }, { parcel_id: "P-3" }],
-    runDir: join(root, "run"),
-    cli,
+    runDir: join(root, "r"),
+    cli: elephantCli(stubPath),
     sourceProxy: proxyUrl,
     minGapMs: 0,
     timeoutMs: 10_000,
-    receipt: join(root, "receipt.json"),
+    receipt: join(root, "rc.json"),
   });
   assert.equal(run.stopped, undefined);
   assert.equal(run.fetched, 1);

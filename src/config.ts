@@ -473,8 +473,7 @@ export function resolveSourceProxy(
 ): string | undefined {
   if (target.proxy === undefined) return undefined;
   const url = cfg.proxies?.[target.proxy]?.url;
-  if (!isCanonicalProxyUrl(url))
-    throw Error(`Unknown or invalid proxy ${target.proxy}`);
+  if (!isCanonicalProxyUrl(url)) throw Error(`Unknown proxy ${target.proxy}`);
   return url;
 }
 
@@ -640,11 +639,7 @@ export function readConfig(yaml: string): Config {
       }
       for (const [sourceId, override] of Object.entries(c.sources)) {
         const label = `${name}.${sourceId}`;
-        if (
-          override.proxy !== undefined &&
-          (!cfg.proxies || !Object.hasOwn(cfg.proxies, override.proxy))
-        )
-          throw Error(`${label} references unknown proxy ${override.proxy}`);
+        resolveSourceProxy(cfg, override);
         for (const host of override.hosts ?? [])
           if (!c.hosts.includes(host))
             throw Error(`${label} host ${host} is not in county hosts`);

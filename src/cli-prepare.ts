@@ -16,7 +16,6 @@ import {
 import { dirname, join } from "node:path";
 import { createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { isCanonicalProxyUrl } from "./config.ts";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 // ponytail: per-advance cache avoids O(N) re-reads of rows.jsonl and
@@ -114,14 +113,10 @@ const PROXY_ERROR_RE =
   /--source-proxy|\bsocks5?h?\b|\bproxy (?:connect|unavailable|failed|refused|timeout|unreachable)/i;
 
 function isProxyReport(report: unknown): boolean {
-  const failure = report as { error_kind?: unknown; error?: unknown } | null;
-  if (
-    typeof failure?.error_kind === "string" &&
-    PROXY_KIND_RE.test(failure.error_kind)
-  )
-    return true;
+  const f = report as { error_kind?: unknown; error?: unknown } | null;
+  const err = String(f?.error ?? "").replace(/Command failed: [^\n]*/, "");
   return (
-    typeof failure?.error === "string" && PROXY_ERROR_RE.test(failure.error)
+    PROXY_KIND_RE.test(String(f?.error_kind ?? "")) || PROXY_ERROR_RE.test(err)
   );
 }
 
@@ -148,21 +143,16 @@ async function stopReason(
   sourceProxy?: string,
 ): Promise<PrepareRun["stopped"]> {
   const limited = rateLimit(report);
-  if (limited) return limited;
-  if (!sourceProxy) return undefined;
-  if (isProxyReport(report))
+  if (limited || !sourceProxy) return limited;
+  const why = isProxyReport(report)
+    ? "failed"
+    : !(await loopbackPortReachable(sourceProxy))
+      ? `unreachable (${sourceProxy})`
+      : undefined;
+  if (why)
     return {
       reason: "proxy_error",
-      error: `Source proxy failed: ${short(report)}`.slice(0, 300),
-    };
-  if (!(await loopbackPortReachable(sourceProxy)))
-    return {
-      reason: "proxy_error",
-      error:
-        `Source proxy unreachable (${sourceProxy}): ${short(report)}`.slice(
-          0,
-          300,
-        ),
+      error: `Source proxy ${why}: ${short(report)}`.slice(0, 300),
     };
 }
 
@@ -226,8 +216,6 @@ export async function listRows(list: object[], completedDir: string) {
 
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!o.list) validateRange(o);
-  if (o.sourceProxy !== undefined && !isCanonicalProxyUrl(o.sourceProxy))
-    throw Error("Invalid loopback SOCKS5 proxy URL");
   if (o.session) {
     o.session.initialFailed = 0;
     o.session.failedConsumed = 0;
@@ -394,9 +382,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       run.stopped = await stopReason(result.report, o.sourceProxy);
     if (run.stopped) {
       log(
-        run.stopped.reason === "rate_limited"
-          ? `${o.county}: rate limited at record ${n}; stopping this run`
-          : `${o.county}: ${run.stopped.error} at record ${n}; stopping this run`,
+        `${o.county}: ${run.stopped.error ?? "rate limited"} at record ${n}; stopping this run`,
       );
       break;
     }
