@@ -33,7 +33,6 @@ import {
   SHA256_HEX_RE,
   TRANSFORM_REASON_RE,
   transformConsumerId,
-  transformOutputKey,
   VALIDATION_FAILED_REASON,
   type ArchiveRef,
   type DatasetMeta,
@@ -49,7 +48,11 @@ import {
   publicationSlotKey,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
-import { resolveLiveConfig, type LiveConfigDeps } from "./shared-publisher.ts";
+import {
+  inactive,
+  resolveLiveConfig,
+  type LiveConfigDeps,
+} from "./shared-publisher.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
@@ -2005,21 +2008,11 @@ export function transformWorker(
               409,
             );
 
-          const live = await ctx.run("fence-reprocess-config", async () => {
-            try {
-              return await resolveLiveConfig(
-                deps,
-                fips,
-                groupKey(publicationGroup),
-              );
-            } catch {
-              return {
-                ok: false as const,
-                kind: "inactive" as const,
-                reason: "Invalid node configuration",
-              };
-            }
-          });
+          const live = await ctx.run("fence-reprocess-config", () =>
+            resolveLiveConfig(deps, fips, groupKey(publicationGroup)).catch(
+              () => inactive("Invalid node configuration"),
+            ),
+          );
           if (!live.ok) fail(live.reason, 403);
           const { match } = live;
           if (match.entryName !== request.county)
@@ -2097,14 +2090,6 @@ export function transformWorker(
               404,
             );
 
-          const workId = transformOutputKey({
-            fips,
-            configCommit,
-            datasetId,
-            transformId,
-            publicationGroup,
-            inputArchiveId: request.archiveId,
-          });
           const slotId = publicationSlotKey({
             fips,
             publicationGroup,
@@ -2112,16 +2097,13 @@ export function transformWorker(
             transformId,
             recordKey: record.recordKey,
           });
-          const handoffKey = publicationHandoffKey(fips, publicationGroup);
-          const existingOutput = await ctx
-            .objectClient(publicationHandoff, handoffKey)
-            .lookupOutput({ workId, slotId });
-          if (existingOutput.work)
-            fail(
-              `Validated output ${workId} already exists for archive ${request.archiveId}`,
-              409,
-            );
-          if (existingOutput.slot?.configCommit === configCommit)
+          const slotOutput = await ctx
+            .objectClient(
+              publicationHandoff,
+              publicationHandoffKey(fips, publicationGroup),
+            )
+            .lookupSlot(slotId);
+          if (slotOutput?.configCommit === configCommit)
             fail(
               `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
               409,
@@ -2136,7 +2118,6 @@ export function transformWorker(
             .reprocessTransform({
               archiveId: request.archiveId,
               transformId,
-              requestId: request.requestId,
               expectedStatus: request.expectedStatus,
               expectedReason: request.expectedReason,
             });
@@ -2146,9 +2127,6 @@ export function transformWorker(
               scanOffset: 0,
               retries: [],
             };
-          state.retries = state.retries.filter(
-            (x) => x.archiveId !== request.archiveId,
-          );
           // ponytail: rewinds scanOffset to 0 so rare operator recoveries find any
           // record at <= 100 items/wake without storing a per-record reverse index.
           state.scanOffset = 0;
@@ -2172,15 +2150,12 @@ export function transformWorker(
             publicationGroup,
             configCommit,
             previousStatus: request.expectedStatus,
-            ...(consumer.reason !== undefined
-              ? { previousReason: consumer.reason }
-              : {}),
+            previousReason: consumer.reason,
             branchResumed,
             woken,
             reprocessedAt: now,
           };
           state.updatedAt = now;
-          if (woken) delete state.scheduledWakeAt;
           ctx.set("state", state);
           ctx.set(reqKey, {
             fingerprint: reqFingerprint,

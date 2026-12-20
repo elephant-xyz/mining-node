@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import { readConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
   transformWorkerKey,
@@ -29,7 +29,6 @@ import {
   COMMIT_A,
   COMMIT_B,
   HOURLY_LIVE,
-  advanceSource,
   archiveStatus,
   cliFlag,
   drainAll,
@@ -44,6 +43,7 @@ import {
   hillsboroughPlan,
   listWork,
   outputsCount,
+  pinAndAdvance,
   pinalConfig,
   pinalMeta,
   pinalPlan,
@@ -126,24 +126,6 @@ function makePinalCli(
       return fetches;
     },
   };
-}
-
-async function pinAndAdvance(
-  h: RuntimeHarness,
-  c: SharedInputCountyConfig & { county: string },
-  sources: string[] = ["assessor"],
-) {
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  const pinned = await h.invoke<CountyPlan>(
-    "HarvestFleet",
-    "studio",
-    "plan",
-    c.county,
-  );
-  assert.ok(pinned);
-  h.sent.length = 0;
-  for (const s of sources) await advanceSource(h, c, pinned, s);
-  return pinned;
 }
 
 const reprocessReq = (
@@ -244,7 +226,6 @@ test("operator reprocess recovers retained rejected record on same pin without r
   assert.equal(taxConsumer.status, "completed");
   assert.equal(taxConsumer.attempts, 2);
   assert.equal(taxConsumer.reprocessCount, 1);
-  assert.equal(taxConsumer.lastReprocessId, "op-tax-1");
 });
 
 test("reprocessing a RETRY_EXHAUSTED quarantined record grants a fresh 3-attempt unknown-error budget", async (t) => {

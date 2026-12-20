@@ -54,6 +54,7 @@ import {
   listWork,
   outputsCount,
   pacing,
+  pinAndAdvance,
   pinalConfig,
   pinalMeta,
   pinalPlan,
@@ -130,17 +131,7 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
     atlasMock.atlas,
   );
 
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  const pinnedPlan = await h.invoke<CountyPlan>(
-    "HarvestFleet",
-    "studio",
-    "plan",
-    "pinal",
-  );
-  assert.ok(pinnedPlan);
-  h.sent.length = 0;
-
-  await advanceSource(h, c, pinnedPlan, "assessor");
+  const pinnedPlan = await pinAndAdvance(h, c);
   assert.equal(fetches, 1);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
@@ -694,17 +685,7 @@ test("blocked outcome pauses only that transform branch across new records, wake
     cli,
   );
 
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  const pinnedPlan = await h.invoke<CountyPlan>(
-    "HarvestFleet",
-    "studio",
-    "plan",
-    "pinal",
-  );
-  assert.ok(pinnedPlan);
-  h.sent.length = 0;
-
-  await advanceSource(h, c, pinnedPlan, "assessor");
+  const pinnedPlan = await pinAndAdvance(h, c);
   await drainAll(h);
   assert.deepEqual(salesAttempts, ["P-1"]);
 

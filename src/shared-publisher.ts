@@ -348,7 +348,7 @@ export type LiveConfigDeps = {
 
 export type LiveCountyMatch = Omit<FencedAssignment, "plan" | "publish">;
 
-const inactive = (reason: string) =>
+export const inactive = (reason: string) =>
   ({ ok: false, kind: "inactive", reason }) as const;
 
 export async function resolveLiveConfig(

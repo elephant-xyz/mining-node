@@ -107,7 +107,6 @@ export type ArchiveConsumer = ArchiveConsumerSpec & {
   reason?: string;
   lastError?: string;
   reprocessCount?: number;
-  lastReprocessId?: string;
   reprocessedAt?: number;
   updatedAt: number;
   completedAt?: number;
@@ -208,7 +207,6 @@ export type SetConsumerStatusInput = {
 
 export type ReprocessConsumerInput = {
   consumerId: string;
-  requestId: string;
   expectedStatus: ReprocessableTransformStatus;
   expectedReason?: string;
 };
@@ -216,7 +214,6 @@ export type ReprocessConsumerInput = {
 export type ReprocessTransformInput = {
   archiveId: string;
   transformId: string;
-  requestId: string;
   expectedStatus: ReprocessableTransformStatus;
   expectedReason?: string;
 };
@@ -892,7 +889,6 @@ export const inputArchive = r.object({
         delete consumer.lastError;
         delete consumer.completedAt;
         consumer.reprocessCount = (consumer.reprocessCount ?? 0) + 1;
-        consumer.lastReprocessId = input.requestId;
         consumer.reprocessedAt = now;
         consumer.updatedAt = now;
         ctx.set("record", record);
@@ -1153,6 +1149,33 @@ async function readIndexed(
   return { archiveIds, nextOffset: end < total ? end : null, total };
 }
 
+async function loadTracked(
+  ctx: r.ObjectContext,
+  archiveId: string,
+  transformId: string,
+  notFoundCode?: number,
+) {
+  const meta = await ctx.get<DatasetMeta>("meta");
+  const rawCounts = await ctx.get<DatasetCounts>("counts");
+  if (!meta || !rawCounts)
+    fail("Unknown DatasetTracker: " + ctx.key, notFoundCode);
+  const counts = normalizeDatasetCounts(rawCounts);
+  if (!Object.hasOwn(counts.transforms, transformId))
+    fail(
+      `Unknown transform ${transformId} on dataset ${meta.datasetId}`,
+      notFoundCode,
+    );
+  const recState = await ctx.get<Record<string, TransformStatus>>(
+    "recState:" + archiveId,
+  );
+  if (!recState || !Object.hasOwn(recState, transformId))
+    fail(
+      `Record ${archiveId} is not tracked for transform ${transformId}`,
+      notFoundCode,
+    );
+  return { meta, counts, recState, prev: recState[transformId] };
+}
+
 export const datasetTracker = r.object({
   name: "DatasetTracker",
   options: { state: { preload: ["meta", "counts", "assembly"] } },
@@ -1373,22 +1396,11 @@ export const datasetTracker = r.object({
           unknownAttempts?: number;
         },
       ): Promise<InputArchiveStatus> => {
-        const meta = await ctx.get<DatasetMeta>("meta");
-        const rawCounts = await ctx.get<DatasetCounts>("counts");
-        if (!meta || !rawCounts) fail("Unknown DatasetTracker: " + ctx.key);
-        const counts = normalizeDatasetCounts(rawCounts);
-        if (!Object.hasOwn(counts.transforms, input.transformId))
-          fail(
-            `Unknown transform ${input.transformId} on dataset ${meta.datasetId}`,
-          );
-        const recState = await ctx.get<Record<string, TransformStatus>>(
-          "recState:" + input.archiveId,
+        const { meta, counts, recState, prev } = await loadTracked(
+          ctx,
+          input.archiveId,
+          input.transformId,
         );
-        if (!recState || !Object.hasOwn(recState, input.transformId))
-          fail(
-            `Record ${input.archiveId} is not tracked for transform ${input.transformId}`,
-          );
-        const prev = recState[input.transformId];
         if (input.status === "ready" && prev !== "failed")
           fail(
             `Transform ${input.transformId} on ${input.archiveId} is not in failed state`,
@@ -1418,25 +1430,12 @@ export const datasetTracker = r.object({
         ctx: r.ObjectContext,
         input: ReprocessTransformInput,
       ): Promise<number> => {
-        const meta = await ctx.get<DatasetMeta>("meta");
-        const rawCounts = await ctx.get<DatasetCounts>("counts");
-        if (!meta || !rawCounts)
-          fail("Unknown DatasetTracker: " + ctx.key, 404);
-        const counts = normalizeDatasetCounts(rawCounts);
-        if (!Object.hasOwn(counts.transforms, input.transformId))
-          fail(
-            `Unknown transform ${input.transformId} on dataset ${meta.datasetId}`,
-            404,
-          );
-        const recState = await ctx.get<Record<string, TransformStatus>>(
-          "recState:" + input.archiveId,
+        const { meta, counts, recState, prev } = await loadTracked(
+          ctx,
+          input.archiveId,
+          input.transformId,
+          404,
         );
-        if (!recState || !Object.hasOwn(recState, input.transformId))
-          fail(
-            `Record ${input.archiveId} is not tracked for transform ${input.transformId}`,
-            404,
-          );
-        const prev = recState[input.transformId];
         if (prev !== input.expectedStatus)
           fail(
             `Transform ${input.transformId} on ${input.archiveId} is ${prev}, expected ${input.expectedStatus}`,
@@ -1446,7 +1445,6 @@ export const datasetTracker = r.object({
           .objectClient(inputArchive, input.archiveId)
           .reprocessConsumer({
             consumerId: transformConsumerId(meta.datasetId, input.transformId),
-            requestId: input.requestId,
             expectedStatus: input.expectedStatus,
             expectedReason: input.expectedReason,
           });

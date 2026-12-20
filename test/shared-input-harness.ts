@@ -898,6 +898,24 @@ export const drainAll = (
     opts?.maxSteps ?? 100,
   );
 
+export async function pinAndAdvance(
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  sources: string[] = ["assessor"],
+) {
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const pinned = await h.invoke<CountyPlan>(
+    "HarvestFleet",
+    "studio",
+    "plan",
+    c.county,
+  );
+  assert.ok(pinned);
+  h.sent.length = 0;
+  for (const s of sources) await advanceSource(h, c, pinned, s);
+  return pinned;
+}
+
 export async function startRestate(
   t: TestContext,
   binary: string,
