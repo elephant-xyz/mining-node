@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomInt } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -18,9 +26,15 @@ import {
   sourceArchiveKey,
   sourceArtifactKey,
   type CanonicalCounty,
+  type DatasetTrackerStatus,
+  type InputArchiveStatus,
 } from "../src/input-state.ts";
+import { transformWorkerKey } from "../src/dataset-dispatch.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
-import { publicationHandoffKey } from "../src/publication-handoff.ts";
+import {
+  publicationHandoffKey,
+  type PublicationHandoffPage,
+} from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -693,6 +707,77 @@ export async function seedValidatedOutput(params: {
   );
   return { ...res.record, archive: committed.archive, sourceArchivePath };
 }
+
+export async function tmpRoot(t: TestContext, prefix: string) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+export type RuntimeHarness = ReturnType<typeof createRuntimeHarness>;
+
+export const trackerStatus = (h: RuntimeHarness, key: string) =>
+  h.invoke<DatasetTrackerStatus>("DatasetTracker", key, "status");
+
+export const archiveStatus = (h: RuntimeHarness, id: string) =>
+  h.invoke<InputArchiveStatus>("InputArchive", id, "status");
+
+export const outputsCount = async (
+  h: RuntimeHarness,
+  fips: string,
+  group: string,
+  configCommit: string,
+) =>
+  (
+    await h.invoke<PublicationHandoffPage>(
+      "PublicationHandoff",
+      publicationHandoffKey(fips, group),
+      "listOutputs",
+      { configCommit },
+    )
+  ).total;
+
+export const advanceSource = (
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+  sourceId: string,
+) =>
+  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advance", {
+    c,
+    plan,
+    sourceId,
+  });
+
+export const taxOnlyPlan: CountyPlan = {
+  ...pinalPlan(COMMIT_A),
+  dataGroups: ["Tax"],
+  transforms: { tax: { dataset: "parcel_detail" } },
+  publications: { Tax: ["tax"] },
+};
+
+export const taxOnlyCounty = (list: string, batchSize = 10) => ({
+  retryMs: 1000,
+  state: "AZ",
+  hosts: ["assessor.pinal.example.org"],
+  dataGroups: ["Tax"],
+  sources: { assessor: { list, batchSize, pacing } },
+});
+
+export const wakeTransform = (
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+) =>
+  h.invoke(
+    "TransformWorker",
+    transformWorkerKey(plan.fips, datasetId, transformId, plan.configCommit),
+    "wake",
+    { c, plan, datasetId, transformId, publicationGroup },
+  );
 
 export async function startRestate(
   t: TestContext,

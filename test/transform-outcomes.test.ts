@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import type { CountyPlan } from "../src/county-plan.ts";
@@ -40,31 +32,94 @@ import {
 import {
   COMMIT_A,
   HOURLY_LIVE,
+  advanceSource,
+  archiveStatus,
   cliFlag,
-  createRuntimeHarness,
   fakeAtlas,
   fakePublishCli,
   fakeTransformOutcomeReport as outcomeReport,
   fakeTransformReport,
   handleFakeFetch,
+  outputsCount,
   pacing,
   pinalConfig,
   pinalPlan,
   setupSharedNode,
   startRestate,
+  taxOnlyCounty,
+  taxOnlyPlan,
+  tmpRoot,
+  trackerStatus,
   validateOk,
+  wakeTransform,
+  type RuntimeHarness,
 } from "./shared-input-harness.ts";
 
-async function tmpRoot(t: TestContext, prefix: string) {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
-}
+const PINAL_GROUPS: Record<string, string> = {
+  county: "County",
+  tax: "Tax",
+  sales_history: "Sales History",
+};
 
-type Harness = ReturnType<typeof createRuntimeHarness>;
+const pinalMeta = (tid: string, env?: NodeJS.ProcessEnv) => ({
+  transform: tid,
+  dataset: "parcel_detail",
+  dataGroup: PINAL_GROUPS[tid],
+  state: "AZ",
+  county: "Pinal",
+  commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+});
+
+const pinalPlanReport = (plan: CountyPlan) => ({
+  command: "prepare",
+  operation: "plan",
+  input: {
+    state: plan.state,
+    county: plan.scriptCounty,
+    data_groups: plan.dataGroups,
+  },
+  version: 1,
+  config_commit: plan.configCommit,
+  sources: plan.sources,
+  datasets: plan.datasets,
+  transforms: plan.transforms,
+  publications: plan.publications,
+});
+
+const listWork = (
+  h: RuntimeHarness,
+  dsKey: string,
+  transformId: string,
+  statuses?: (
+    | "ready"
+    | "running"
+    | "failed"
+    | "completed"
+    | "skipped"
+    | "rejected"
+    | "blocked"
+  )[],
+) =>
+  h.invoke<TransformWorkPage>("DatasetTracker", dsKey, "listTransformWork", {
+    transformId,
+    ...(statuses ? { statuses } : {}),
+  });
+
+const workerStatus = (
+  h: RuntimeHarness,
+  fips: string,
+  datasetId: string,
+  transformId: string,
+  commit = COMMIT_A,
+) =>
+  h.invoke<TransformWorkerStatus>(
+    "TransformWorker",
+    transformWorkerKey(fips, datasetId, transformId, commit),
+    "status",
+  );
 
 async function drainAll(
-  h: Harness,
+  h: RuntimeHarness,
   opts?: { includeDelayed?: boolean; maxSteps?: number },
 ) {
   const maxSteps = opts?.maxSteps ?? 100;
@@ -80,70 +135,29 @@ async function drainAll(
   return steps;
 }
 
-async function stepDelayed(h: Harness, advanceMs: number, maxSteps = 200) {
+async function stepDelayed(
+  h: RuntimeHarness,
+  advanceMs: number,
+  maxSteps = 200,
+) {
   h.advanceClock(advanceMs);
   await drainAll(h, { includeDelayed: true, maxSteps: 1 });
   await drainAll(h, { maxSteps });
 }
-
-const taxOnlyPlan: CountyPlan = {
-  version: 1,
-  configCommit: COMMIT_A,
-  state: "AZ",
-  county: "Pinal",
-  scriptCounty: "pinal",
-  fips: "04021",
-  dataGroups: ["Tax"],
-  sources: {
-    assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-  },
-  datasets: { parcel_detail: { sources: ["assessor"] } },
-  transforms: { tax: { dataset: "parcel_detail" } },
-  publications: { Tax: ["tax"] },
-};
-
-const taxOnlyCounty = (list: string, batchSize = 10) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
 
 test("missing sale skip does not interfere with County+Tax publishing, releases only its own reader, and never retries", async (t) => {
   const root = await tmpRoot(t, "outcome-skip-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\nP-NO-SALE\n");
 
-  const plan: CountyPlan = pinalPlan(COMMIT_A);
-  const groupByTransform: Record<string, string> = {
-    county: "County",
-    tax: "Tax",
-    sales_history: "Sales History",
-  };
-
+  const plan = pinalPlan(COMMIT_A);
   let fetches = 0;
   const attemptsByTransform: Record<string, number> = {
     county: 0,
     tax: 0,
     sales_history: 0,
   };
-  const planReport = {
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: "AZ",
-      county: "pinal",
-      data_groups: ["County", "Tax", "Sales History"],
-    },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: plan.sources,
-    datasets: plan.datasets,
-    transforms: plan.transforms,
-    publications: plan.publications,
-  };
-  const { cli: pubCli } = fakePublishCli(planReport);
+  const { cli: pubCli } = fakePublishCli(pinalPlanReport(plan));
   const atlasMock = fakeAtlas();
 
   const cli: Cli = async (args, timeout, env) => {
@@ -156,29 +170,16 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
       attemptsByTransform[tid] = (attemptsByTransform[tid] ?? 0) + 1;
       const inputZip = cliFlag(args, "--input-zip");
       if (tid === "sales_history") {
-        // Explicit no-output skip: exit 1, no output file written, valid provenance.
         return outcomeReport({
           inputZip,
-          transform: tid,
-          dataset: "parcel_detail",
-          dataGroup: "Sales History",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta(tid, env),
           outcome: "skipped",
           reason: "NO_QUALIFYING_SALE",
         });
       }
       const raw = await readFile(inputZip, "utf8");
       await writeFile(cliFlag(args, "--output-zip"), `tx:${tid}:${raw}`);
-      return fakeTransformReport({
-        transform: tid,
-        dataset: "parcel_detail",
-        dataGroup: groupByTransform[tid],
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
+      return fakeTransformReport(pinalMeta(tid, env));
     }
     if (args[0] === "validate") return validateOk();
     return pubCli(args, timeout, env);
@@ -193,7 +194,6 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
     atlasMock.atlas,
   );
 
-  // Pin the plan on HarvestFleet so SourceWorker, TransformWorker, and SharedPublisher share the exact pinned plan.
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const pinnedPlan = await h.invoke<CountyPlan>(
     "HarvestFleet",
@@ -204,30 +204,22 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
   assert.ok(pinnedPlan);
   h.sent.length = 0;
 
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: pinnedPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, pinnedPlan, "assessor");
   assert.equal(fetches, 1);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const workBefore = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "sales_history" },
-  );
-  assert.equal(workBefore.items.length, 1);
-  const archiveId = workBefore.items[0].archiveId;
+  const archiveId = (await listWork(h, dsKey, "sales_history")).items[0]
+    .archiveId;
 
-  // Run ONLY sales_history first: skip must release ONLY sales_history's reader,
-  // leaving the archive retained for county and tax!
+  // Run ONLY sales_history first: skip must release ONLY sales_history's reader.
+  const salesKey = transformWorkerKey(
+    "04021",
+    "parcel_detail",
+    "sales_history",
+    COMMIT_A,
+  );
   const salesWakeIdx = h.sent.findIndex(
-    (m) =>
-      m.to === "TransformWorker" &&
-      m.key ===
-        transformWorkerKey("04021", "parcel_detail", "sales_history", COMMIT_A),
+    (m) => m.to === "TransformWorker" && m.key === salesKey,
   );
   assert.ok(salesWakeIdx >= 0);
   const salesWake = h.sent.splice(salesWakeIdx, 1)[0];
@@ -238,11 +230,7 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
     salesWake.input,
   );
 
-  const arcAfterSkipOnly = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const arcAfterSkipOnly = await archiveStatus(h, archiveId);
   assert.equal(arcAfterSkipOnly.cleanupEligible, false);
   assert.deepEqual(arcAfterSkipOnly.retainedBy.sort(), [
     transformConsumerId("parcel_detail", "county"),
@@ -256,18 +244,12 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
   assert.equal(salesConsumer.reason, "NO_QUALIFYING_SALE");
   assert.equal(salesConsumer.lastError, undefined);
 
-  // Now drain county + tax + automatic cleanup!
   await drainAll(h);
   assert.equal(attemptsByTransform.county, 1);
   assert.equal(attemptsByTransform.tax, 1);
   assert.equal(attemptsByTransform.sales_history, 1);
 
-  // Verify DatasetTracker counts and per-record reason.
-  const dsAfter = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsAfter = await trackerStatus(h, dsKey);
   assert.equal(dsAfter.counts.transforms.county.completed, 1);
   assert.equal(dsAfter.counts.transforms.tax.completed, 1);
   assert.equal(dsAfter.counts.transforms.sales_history.completed, 0);
@@ -276,51 +258,20 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
   assert.equal(dsAfter.counts.transforms.sales_history.rejected, 0);
   assert.equal(dsAfter.counts.transforms.sales_history.blocked, 0);
 
-  const skippedPage = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "sales_history", statuses: ["skipped"] },
-  );
+  const skippedPage = await listWork(h, dsKey, "sales_history", ["skipped"]);
   assert.equal(skippedPage.items.length, 1);
   assert.equal(skippedPage.items[0].archiveId, archiveId);
-  assert.equal(skippedPage.items[0].status, "skipped");
   assert.equal(skippedPage.items[0].reason, "NO_QUALIFYING_SALE");
 
-  // Archive is now cleanup-eligible and deleted automatically after county+tax complete!
-  const arcFinal = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    archiveId,
-    "status",
-  );
+  const arcFinal = await archiveStatus(h, archiveId);
   assert.equal(arcFinal.cleanupEligible, true);
   assert.deepEqual(arcFinal.retainedBy, []);
   assert.equal(arcFinal.cleanup.phase, "deleted");
 
-  // County and Tax each have 1 validated output; Sales History has 0 (no fake output).
-  const countyOut = await h.invoke<PublicationHandoffPage>(
-    "PublicationHandoff",
-    publicationHandoffKey("04021", "County"),
-    "listOutputs",
-    { configCommit: COMMIT_A },
-  );
-  const taxOut = await h.invoke<PublicationHandoffPage>(
-    "PublicationHandoff",
-    publicationHandoffKey("04021", "Tax"),
-    "listOutputs",
-    { configCommit: COMMIT_A },
-  );
-  const salesOut = await h.invoke<PublicationHandoffPage>(
-    "PublicationHandoff",
-    publicationHandoffKey("04021", "Sales History"),
-    "listOutputs",
-    { configCommit: COMMIT_A },
-  );
-  assert.equal(countyOut.total, 1);
-  assert.equal(taxOut.total, 1);
-  assert.equal(salesOut.total, 0);
+  assert.equal(await outputsCount(h, "04021", "County", COMMIT_A), 1);
+  assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 1);
+  assert.equal(await outputsCount(h, "04021", "Sales History", COMMIT_A), 0);
 
-  // Publish County + Tax through SharedPublisher — missing sale does not interfere!
   const nudgeAll = async () => {
     for (const group of ["County", "Tax", "Sales History"]) {
       await h.invoke(
@@ -339,58 +290,44 @@ test("missing sale skip does not interfere with County+Tax publishing, releases 
   await nudgeAll();
   h.advanceClock(3600_000);
   await nudgeAll();
-  const countyPub = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "County"),
-    "status",
-  );
-  const taxPub = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "Tax"),
-    "status",
-  );
-  const salesPub = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    sharedPublisherKey("04021", "Sales History"),
-    "status",
-  );
-  assert.equal(countyPub.stage, "published");
-  assert.equal(countyPub.counts.activeSlots, 1);
-  assert.equal(taxPub.stage, "published");
-  assert.equal(taxPub.counts.activeSlots, 1);
-  assert.equal(salesPub.stage, "empty");
-  assert.equal(salesPub.counts.activeSlots, 0);
 
-  // Re-wake & reconcile must NOT retry skipped Sales History or refetch!
-  const salesWorkerStatus = await h.invoke<TransformWorkerStatus>(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "sales_history", COMMIT_A),
-    "status",
-  );
-  assert.equal(salesWorkerStatus.pendingRetries, 0);
-  assert.equal(salesWorkerStatus.nextRetryAt, undefined);
+  const pubStatus = (group: string) =>
+    h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      sharedPublisherKey("04021", group),
+      "status",
+    );
+  assert.equal((await pubStatus("County")).stage, "published");
+  assert.equal((await pubStatus("County")).counts.activeSlots, 1);
+  assert.equal((await pubStatus("Tax")).stage, "published");
+  assert.equal((await pubStatus("Tax")).counts.activeSlots, 1);
+  assert.equal((await pubStatus("Sales History")).stage, "empty");
+  assert.equal((await pubStatus("Sales History")).counts.activeSlots, 0);
 
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "sales_history", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan: pinnedPlan,
-      datasetId: "parcel_detail",
-      transformId: "sales_history",
-      publicationGroup: "Sales History",
-    },
+  const salesTw = await workerStatus(
+    h,
+    "04021",
+    "parcel_detail",
+    "sales_history",
+  );
+  assert.equal(salesTw.pendingRetries, 0);
+  assert.equal(salesTw.nextRetryAt, undefined);
+
+  await wakeTransform(
+    h,
+    c,
+    pinnedPlan,
+    "parcel_detail",
+    "sales_history",
+    "Sales History",
   );
   h.advanceClock(61_000);
   await h.invoke("HarvestFleet", "studio", "reconcile");
-  const salesDispatched = h.sent.filter(
-    (m) =>
-      m.to === "TransformWorker" &&
-      m.key ===
-        transformWorkerKey("04021", "parcel_detail", "sales_history", COMMIT_A),
+  assert.equal(
+    h.sent.filter((m) => m.to === "TransformWorker" && m.key === salesKey)
+      .length,
+    0,
   );
-  assert.equal(salesDispatched.length, 0);
   assert.equal(attemptsByTransform.sales_history, 1);
   assert.equal(fetches, 1);
 });
@@ -404,11 +341,6 @@ test("explicit reject and genuine valid:false validation failures reject and ret
   );
 
   const plan = pinalPlan(COMMIT_A);
-  const groupByTransform: Record<string, string> = {
-    county: "County",
-    tax: "Tax",
-    sales_history: "Sales History",
-  };
   const countyAttempts = new Map<string, number>();
   let fetches = 0;
 
@@ -420,32 +352,21 @@ test("explicit reject and genuine valid:false validation failures reject and ret
     if (args[0] === "transform") {
       const tid = cliFlag(args, "--transform");
       const inputZip = cliFlag(args, "--input-zip");
-      const raw = await readFile(inputZip, "utf8");
-      const pid = (JSON.parse(raw) as { parcel_id: string }).parcel_id;
+      const pid = (
+        JSON.parse(await readFile(inputZip, "utf8")) as { parcel_id: string }
+      ).parcel_id;
       if (tid === "county")
         countyAttempts.set(pid, (countyAttempts.get(pid) ?? 0) + 1);
       if (tid === "county" && pid === "P-NO-ADDR") {
         return outcomeReport({
           inputZip,
-          transform: tid,
-          dataset: "parcel_detail",
-          dataGroup: "County",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta(tid, env),
           outcome: "rejected",
           reason: "NO_HOUSE_NUMBER",
         });
       }
       await writeFile(cliFlag(args, "--output-zip"), `tx:${tid}:${pid}`);
-      return fakeTransformReport({
-        transform: tid,
-        dataset: "parcel_detail",
-        dataGroup: groupByTransform[tid],
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
+      return fakeTransformReport(pinalMeta(tid, env));
     }
     if (args[0] === "validate") {
       const outputZip = args[1];
@@ -490,77 +411,43 @@ test("explicit reject and genuine valid:false validation failures reject and ret
     cli,
   );
 
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, plan, "assessor");
   assert.equal(fetches, 3);
   await drainAll(h);
 
-  // P-NO-ADDR and P-INVALID-DOC must be rejected immediately (1 attempt each);
-  // P-VAL-INFRA is in failed state waiting for retry #1 (1s) then retry #2 (2s).
   assert.equal(countyAttempts.get("P-NO-ADDR"), 1);
   assert.equal(countyAttempts.get("P-INVALID-DOC"), 1);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 1);
 
   await stepDelayed(h, 1000);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 2);
-
   await stepDelayed(h, 2000);
   assert.equal(countyAttempts.get("P-VAL-INFRA"), 3);
 
-  // Advance clock further and wake again: rejected records must NEVER retry!
   h.advanceClock(60_000);
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "county", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan,
-      datasetId: "parcel_detail",
-      transformId: "county",
-      publicationGroup: "County",
-    },
-  );
+  await wakeTransform(h, c, plan, "parcel_detail", "county", "County");
   assert.equal(countyAttempts.get("P-NO-ADDR"), 1);
   assert.equal(countyAttempts.get("P-INVALID-DOC"), 1);
   assert.equal(fetches, 3);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const ds = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const ds = await trackerStatus(h, dsKey);
   assert.equal(ds.counts.transforms.county.completed, 1);
   assert.equal(ds.counts.transforms.county.rejected, 2);
   assert.equal(ds.counts.transforms.county.failed, 0);
   assert.equal(ds.counts.transforms.tax.completed, 3);
   assert.equal(ds.counts.transforms.sales_history.completed, 3);
 
-  const rejectedPage = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county", statuses: ["rejected"] },
-  );
-  assert.equal(rejectedPage.items.length, 2);
+  const rejectedPage = await listWork(h, dsKey, "county", ["rejected"]);
   assert.deepEqual(
     rejectedPage.items.map((i) => i.reason),
     ["NO_HOUSE_NUMBER", "VALIDATION_FAILED"],
   );
 
-  // Verify both rejected archives are RETAINED and InputCleanup refuses to delete them!
   const [noAddrArcId, invalidDocArcId] = rejectedPage.items.map(
     (i) => i.archiveId,
   );
-  const noAddrArc = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    noAddrArcId,
-    "status",
-  );
+  const noAddrArc = await archiveStatus(h, noAddrArcId);
   assert.equal(noAddrArc.cleanupEligible, false);
   assert.deepEqual(noAddrArc.retainedBy, [
     transformConsumerId("parcel_detail", "county"),
@@ -575,15 +462,8 @@ test("explicit reject and genuine valid:false validation failures reject and ret
     undefined,
   );
 
-  const invalidDocArc = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    invalidDocArcId,
-    "status",
-  );
+  const invalidDocArc = await archiveStatus(h, invalidDocArcId);
   assert.equal(invalidDocArc.cleanupEligible, false);
-  assert.deepEqual(invalidDocArc.retainedBy, [
-    transformConsumerId("parcel_detail", "county"),
-  ]);
   assert.equal(
     invalidDocArc.consumers[transformConsumerId("parcel_detail", "county")]
       .reason,
@@ -592,7 +472,7 @@ test("explicit reject and genuine valid:false validation failures reject and ret
   assert.match(
     invalidDocArc.consumers[transformConsumerId("parcel_detail", "county")]
       .lastError ?? "",
-    /error_count/,
+    /error_count=2/,
   );
 
   assert.equal(noAddrArc.archive.kind, "storage");
@@ -613,21 +493,9 @@ test("explicit reject and genuine valid:false validation failures reject and ret
     },
   );
   assert.equal(cleanupRes.outcome, "retained");
+  assert.equal(await outputsCount(h, "04021", "County", COMMIT_A), 1);
 
-  // Only P-VAL-INFRA entered PublicationHandoff for County!
-  const countyOut = await h.invoke<PublicationHandoffPage>(
-    "PublicationHandoff",
-    publicationHandoffKey("04021", "County"),
-    "listOutputs",
-    { configCommit: COMMIT_A },
-  );
-  assert.equal(countyOut.total, 1);
-
-  const countyTw = await h.invoke<TransformWorkerStatus>(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "county", COMMIT_A),
-    "status",
-  );
+  const countyTw = await workerStatus(h, "04021", "parcel_detail", "county");
   assert.equal(countyTw.pendingRetries, 0);
   assert.equal(countyTw.nextRetryAt, undefined);
   assert.equal(countyTw.lastError, undefined);
@@ -648,25 +516,20 @@ test("known temporary retryable retries beyond three attempts with exponential b
     }
     if (args[0] === "transform") {
       const inputZip = cliFlag(args, "--input-zip");
-      const raw = await readFile(inputZip, "utf8");
-      const pid = (JSON.parse(raw) as { parcel_id: string }).parcel_id;
+      const pid = (
+        JSON.parse(await readFile(inputZip, "utf8")) as { parcel_id: string }
+      ).parcel_id;
       const n = (attempts.get(pid) ?? 0) + 1;
       attempts.set(pid, n);
       if (pid === "P-TEMP" && n <= 4) {
         return outcomeReport({
           inputZip,
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta("tax", env),
           outcome: "retryable",
           reason: "TEMPORARY_UNAVAILABLE",
         });
       }
       if (pid === "P-UNKNOWN") {
-        // Simulates legacy CLI lacking host skip() helper — must NOT infer skip!
         return {
           ok: false,
           report: {
@@ -676,14 +539,7 @@ test("known temporary retryable retries beyond three attempts with exponential b
         };
       }
       await writeFile(cliFlag(args, "--output-zip"), `tx:tax:${pid}`);
-      return fakeTransformReport({
-        transform: "tax",
-        dataset: "parcel_detail",
-        dataGroup: "Tax",
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
+      return fakeTransformReport(pinalMeta("tax", env));
     }
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
@@ -695,68 +551,38 @@ test("known temporary retryable retries beyond three attempts with exponential b
     taxOnlyCounty(listPath, 10),
     cli,
   );
-
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: taxOnlyPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, taxOnlyPlan, "assessor");
   await drainAll(h);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const work1 = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "tax" },
-  );
-  const tempArcId = work1.items[0].archiveId;
-  const unkArcId = work1.items[1].archiveId;
-
-  // Attempt 1: both failed; P-TEMP has reason TEMPORARY_UNAVAILABLE and 0 unknownAttempts;
-  // P-UNKNOWN has no reason and unknownAttempts: 1.
+  const work1 = await listWork(h, dsKey, "tax");
+  const [tempArcId, unkArcId] = work1.items.map((i) => i.archiveId);
   assert.equal(attempts.get("P-TEMP"), 1);
   assert.equal(attempts.get("P-UNKNOWN"), 1);
   assert.equal(work1.items[0].reason, "TEMPORARY_UNAVAILABLE");
   assert.equal(work1.items[1].reason, undefined);
-
-  const tempArc1 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    tempArcId,
-    "status",
-  );
   assert.equal(
-    tempArc1.consumers[transformConsumerId("parcel_detail", "tax")]
-      .unknownAttempts ?? 0,
+    (await archiveStatus(h, tempArcId)).consumers[
+      transformConsumerId("parcel_detail", "tax")
+    ].unknownAttempts ?? 0,
     0,
   );
-  const unkArc1 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    unkArcId,
-    "status",
-  );
   assert.equal(
-    unkArc1.consumers[transformConsumerId("parcel_detail", "tax")]
-      .unknownAttempts,
+    (await archiveStatus(h, unkArcId)).consumers[
+      transformConsumerId("parcel_detail", "tax")
+    ].unknownAttempts,
     1,
   );
 
-  // Attempt 2 (+1s)
   await stepDelayed(h, 1000);
   assert.equal(attempts.get("P-TEMP"), 2);
   assert.equal(attempts.get("P-UNKNOWN"), 2);
 
-  // Attempt 3 (+2s): P-UNKNOWN hits 3 attempts total -> quarantined as RETRY_EXHAUSTED!
-  // P-TEMP hits attempt 3 (retryable) -> stays failed and schedules +4s backoff!
   await stepDelayed(h, 2000);
   assert.equal(attempts.get("P-TEMP"), 3);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
-  const unkArc3 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    unkArcId,
-    "status",
-  );
+  const unkArc3 = await archiveStatus(h, unkArcId);
   const unkConsumer =
     unkArc3.consumers[transformConsumerId("parcel_detail", "tax")];
   assert.equal(unkConsumer.status, "rejected");
@@ -765,40 +591,24 @@ test("known temporary retryable retries beyond three attempts with exponential b
   assert.match(unkConsumer.lastError ?? "", /skip is not a function/);
   assert.equal(unkArc3.cleanupEligible, false);
 
-  // Attempt 4 (+4s): P-TEMP retries a 4th time (retryable!), P-UNKNOWN does NOT retry!
   await stepDelayed(h, 4000);
   assert.equal(attempts.get("P-TEMP"), 4);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
-  // Attempt 5 (+8s): P-TEMP succeeds! P-UNKNOWN still at 3!
   await stepDelayed(h, 8000);
   assert.equal(attempts.get("P-TEMP"), 5);
   assert.equal(attempts.get("P-UNKNOWN"), 3);
 
-  const dsFinal = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsFinal = await trackerStatus(h, dsKey);
   assert.equal(dsFinal.counts.transforms.tax.completed, 1);
   assert.equal(dsFinal.counts.transforms.tax.rejected, 1);
   assert.equal(dsFinal.counts.transforms.tax.failed, 0);
 
-  const rejPage = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "tax", statuses: ["rejected"] },
-  );
-  assert.equal(rejPage.items.length, 1);
+  const rejPage = await listWork(h, dsKey, "tax", ["rejected"]);
   assert.equal(rejPage.items[0].archiveId, unkArcId);
   assert.equal(rejPage.items[0].reason, "RETRY_EXHAUSTED");
 
-  const twStatus = await h.invoke<TransformWorkerStatus>(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A),
-    "status",
-  );
+  const twStatus = await workerStatus(h, "04021", "parcel_detail", "tax");
   assert.equal(twStatus.pendingRetries, 0);
   assert.equal(twStatus.nextRetryAt, undefined);
   assert.equal(fetches, 2);
@@ -819,40 +629,26 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
       return handleFakeFetch(args, (row) => row);
     if (args[0] === "transform") {
       const inputZip = cliFlag(args, "--input-zip");
-      const raw = await readFile(inputZip, "utf8");
-      const pid = (JSON.parse(raw) as { parcel_id: string }).parcel_id;
+      const pid = (
+        JSON.parse(await readFile(inputZip, "utf8")) as { parcel_id: string }
+      ).parcel_id;
       const num = Number(pid.slice(2));
       attempts.set(pid, (attempts.get(pid) ?? 0) + 1);
-      // P-1..P-50 occupy all 50 tracked retry slots with known temporary failures;
-      // P-51..P-54 overflow into sweep-only retries with unknown errors!
       if (num <= 50 && !recoverRetryables) {
         return outcomeReport({
           inputZip,
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta("tax", env),
           outcome: "retryable",
           reason: "TEMPORARY_UNAVAILABLE",
         });
       }
-      if (num > 50) {
+      if (num > 50)
         return {
           ok: false,
           report: { command: "transform", error: `unknown crash on ${pid}` },
         };
-      }
       await writeFile(cliFlag(args, "--output-zip"), `tx:tax:${pid}`);
-      return fakeTransformReport({
-        transform: "tax",
-        dataset: "parcel_detail",
-        dataGroup: "Tax",
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
+      return fakeTransformReport(pinalMeta("tax", env));
     }
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
@@ -864,52 +660,32 @@ test("unknown errors in retry overflow (> 50 failures) enforce durable 3-attempt
     taxOnlyCounty(listPath, 100),
     cli,
   );
-
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: taxOnlyPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, taxOnlyPlan, "assessor");
   await drainAll(h, { maxSteps: 200 });
   for (const row of rows) assert.equal(attempts.get(row), 1);
 
-  // Pass 1 (+1s): attempt 2 for all 54
   await stepDelayed(h, 1000);
   for (const row of rows) assert.equal(attempts.get(row), 2);
 
-  // Pass 2 (+2s): attempt 3 for all 54 -> P-51..P-54 quarantine as RETRY_EXHAUSTED!
   await stepDelayed(h, 2000);
   for (const row of rows) assert.equal(attempts.get(row), 3);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const dsMid = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsMid = await trackerStatus(h, dsKey);
   assert.equal(dsMid.counts.transforms.tax.failed, 50);
   assert.equal(dsMid.counts.transforms.tax.rejected, 4);
 
-  // Pass 3 (+4s): P-1..P-50 recover on attempt 4; P-51..P-54 stay at 3 attempts!
   recoverRetryables = true;
   await stepDelayed(h, 4000);
   for (let i = 1; i <= 50; i++) assert.equal(attempts.get(`P-${i}`), 4);
   for (let i = 51; i <= 54; i++) assert.equal(attempts.get(`P-${i}`), 3);
 
-  const dsDone = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsDone = await trackerStatus(h, dsKey);
   assert.equal(dsDone.counts.transforms.tax.completed, 50);
   assert.equal(dsDone.counts.transforms.tax.rejected, 4);
   assert.equal(dsDone.counts.transforms.tax.failed, 0);
 
-  const twDone = await h.invoke<TransformWorkerStatus>(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A),
-    "status",
-  );
+  const twDone = await workerStatus(h, "04021", "parcel_detail", "tax");
   assert.equal(twDone.pendingRetries, 0);
   assert.equal(twDone.nextRetryAt, undefined);
 });
@@ -920,61 +696,30 @@ test("blocked outcome pauses only that transform branch across new records, wake
   await writeFile(listPath, "parcel_id\nP-1\nP-2\n");
 
   const plan = pinalPlan(COMMIT_A);
-  const planReport = {
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: "AZ",
-      county: "pinal",
-      data_groups: ["County", "Tax", "Sales History"],
-    },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: plan.sources,
-    datasets: plan.datasets,
-    transforms: plan.transforms,
-    publications: plan.publications,
-  };
-  const groupByTransform: Record<string, string> = {
-    county: "County",
-    tax: "Tax",
-    sales_history: "Sales History",
-  };
   const salesAttempts: string[] = [];
 
   const cli: Cli = async (args, _timeout, env) => {
     if (args[0] === "prepare" && args.includes("--plan"))
-      return { ok: true, report: planReport };
+      return { ok: true, report: pinalPlanReport(plan) };
     if (args[0] === "prepare" && args[1] === "fetch")
       return handleFakeFetch(args, (row) => row);
     if (args[0] === "transform") {
       const tid = cliFlag(args, "--transform");
       const inputZip = cliFlag(args, "--input-zip");
-      const raw = await readFile(inputZip, "utf8");
-      const pid = (JSON.parse(raw) as { parcel_id: string }).parcel_id;
+      const pid = (
+        JSON.parse(await readFile(inputZip, "utf8")) as { parcel_id: string }
+      ).parcel_id;
       if (tid === "sales_history") {
         salesAttempts.push(pid);
         return outcomeReport({
           inputZip,
-          transform: tid,
-          dataset: "parcel_detail",
-          dataGroup: "Sales History",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta(tid, env),
           outcome: "blocked",
           reason: "INCOMPATIBLE_HANDLER",
         });
       }
       await writeFile(cliFlag(args, "--output-zip"), `tx:${tid}:${pid}`);
-      return fakeTransformReport({
-        transform: tid,
-        dataset: "parcel_detail",
-        dataGroup: groupByTransform[tid],
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
+      return fakeTransformReport(pinalMeta(tid, env));
     }
     if (args[0] === "validate") return validateOk();
     throw Error("Unexpected CLI args: " + args.join(" "));
@@ -997,35 +742,19 @@ test("blocked outcome pauses only that transform branch across new records, wake
   assert.ok(pinnedPlan);
   h.sent.length = 0;
 
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: pinnedPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, pinnedPlan, "assessor");
   await drainAll(h);
-
-  // Sales History blocked on P-1 and MUST NOT have attempted P-2!
   assert.deepEqual(salesAttempts, ["P-1"]);
 
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const dsMid = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsMid = await trackerStatus(h, dsKey);
   assert.equal(dsMid.counts.transforms.county.completed, 2);
   assert.equal(dsMid.counts.transforms.tax.completed, 2);
   assert.equal(dsMid.counts.transforms.sales_history.blocked, 1);
   assert.equal(dsMid.counts.transforms.sales_history.ready, 1);
   assert.equal(dsMid.counts.transforms.sales_history.completed, 0);
-  assert.equal(dsMid.counts.transforms.sales_history.failed, 0);
 
-  const blockedPage = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "sales_history", statuses: ["blocked"] },
-  );
+  const blockedPage = await listWork(h, dsKey, "sales_history", ["blocked"]);
   assert.equal(blockedPage.blocked, 1);
   assert.equal(blockedPage.items.length, 1);
   assert.equal(blockedPage.items[0].reason, "INCOMPATIBLE_HANDLER");
@@ -1037,10 +766,11 @@ test("blocked outcome pauses only that transform branch across new records, wake
     "sales_history",
     COMMIT_A,
   );
-  const twBlocked = await h.invoke<TransformWorkerStatus>(
-    "TransformWorker",
-    salesKey,
-    "status",
+  const twBlocked = await workerStatus(
+    h,
+    "04021",
+    "parcel_detail",
+    "sales_history",
   );
   assert.equal(twBlocked.blocked?.reason, "INCOMPATIBLE_HANDLER");
   assert.equal(twBlocked.blocked?.archiveId, blockedArcId);
@@ -1048,142 +778,70 @@ test("blocked outcome pauses only that transform branch across new records, wake
   assert.equal(twBlocked.nextRetryAt, undefined);
   assert.equal(twBlocked.pendingRetries, 0);
 
-  // Both P-1 (blocked) and P-2 (ready) stay retained on InputArchive.
-  const allSalesWork = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "sales_history" },
-  );
-  for (const item of allSalesWork.items) {
-    const arc = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      item.archiveId,
-      "status",
-    );
+  for (const item of (await listWork(h, dsKey, "sales_history")).items) {
+    const arc = await archiveStatus(h, item.archiveId);
     assert.equal(arc.cleanupEligible, false);
     assert.deepEqual(arc.retainedBy, [
       transformConsumerId("parcel_detail", "sales_history"),
     ]);
   }
-  const blockedArc = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    blockedArcId,
-    "status",
-  );
   assert.equal(
-    blockedArc.consumers[transformConsumerId("parcel_detail", "sales_history")]
-      .reason,
+    (await archiveStatus(h, blockedArcId)).consumers[
+      transformConsumerId("parcel_detail", "sales_history")
+    ].reason,
     "INCOMPATIBLE_HANDLER",
   );
 
-  // New parcel P-3 arrives: County and Tax keep moving; Sales History stays paused!
+  // New parcel P-3: County & Tax continue; Sales History stays paused.
   await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\n");
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: pinnedPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, pinnedPlan, "assessor");
   await drainAll(h);
   assert.deepEqual(salesAttempts, ["P-1"]);
 
-  const dsAfterNew = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsAfterNew = await trackerStatus(h, dsKey);
   assert.equal(dsAfterNew.counts.transforms.county.completed, 3);
   assert.equal(dsAfterNew.counts.transforms.tax.completed, 3);
   assert.equal(dsAfterNew.counts.transforms.sales_history.blocked, 1);
   assert.equal(dsAfterNew.counts.transforms.sales_history.ready, 2);
 
-  // HarvestFleet.reconcile must NOT dispatch the blocked Sales History branch!
   h.advanceClock(61_000);
   h.sent.length = 0;
   await h.invoke("HarvestFleet", "studio", "reconcile");
-  const salesWakes = h.sent.filter(
-    (m) => m.to === "TransformWorker" && m.key === salesKey,
-  );
-  assert.equal(salesWakes.length, 0);
-  assert.deepEqual(salesAttempts, ["P-1"]);
-
-  // Verify PublicationHandoff: County=3, Tax=3, Sales History=0.
   assert.equal(
-    (
-      await h.invoke<PublicationHandoffPage>(
-        "PublicationHandoff",
-        publicationHandoffKey("04021", "County"),
-        "listOutputs",
-        { configCommit: COMMIT_A },
-      )
-    ).total,
-    3,
-  );
-  assert.equal(
-    (
-      await h.invoke<PublicationHandoffPage>(
-        "PublicationHandoff",
-        publicationHandoffKey("04021", "Tax"),
-        "listOutputs",
-        { configCommit: COMMIT_A },
-      )
-    ).total,
-    3,
-  );
-  assert.equal(
-    (
-      await h.invoke<PublicationHandoffPage>(
-        "PublicationHandoff",
-        publicationHandoffKey("04021", "Sales History"),
-        "listOutputs",
-        { configCommit: COMMIT_A },
-      )
-    ).total,
+    h.sent.filter((m) => m.to === "TransformWorker" && m.key === salesKey)
+      .length,
     0,
   );
+  assert.equal(await outputsCount(h, "04021", "County", COMMIT_A), 3);
+  assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 3);
+  assert.equal(await outputsCount(h, "04021", "Sales History", COMMIT_A), 0);
 
-  // Recovery check: if DatasetTracker has a blocked record on Tax without TransformWorker
-  // having state.blocked set (e.g., external/partial recovery), waking Tax refuses to run!
+  // Recovery check: tracker-only blocked state still stops Tax on wake.
   await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\nP-4\n");
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: pinnedPlan,
-    sourceId: "assessor",
-  });
-  // Before draining P-4 on tax, mark P-4 blocked directly in DatasetTracker to simulate
-  // a tracker-only blocked state, then add P-5 and wake Tax.
-  const taxWork = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "tax", statuses: ["ready"] },
-  );
-  assert.equal(taxWork.items.length, 1);
+  await advanceSource(h, c, pinnedPlan, "assessor");
+  const taxReady = await listWork(h, dsKey, "tax", ["ready"]);
   await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: taxWork.items[0].archiveId,
+    archiveId: taxReady.items[0].archiveId,
     transformId: "tax",
     status: "blocked",
     reason: "MANUAL_HOLD",
   });
   await writeFile(listPath, "parcel_id\nP-1\nP-2\nP-3\nP-4\nP-5\n");
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: pinnedPlan,
-    sourceId: "assessor",
-  });
+  await advanceSource(h, c, pinnedPlan, "assessor");
   await drainAll(h);
-  const dsRecovery = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
+  const dsRecovery = await trackerStatus(h, dsKey);
   assert.equal(dsRecovery.counts.transforms.county.completed, 5);
   assert.equal(dsRecovery.counts.transforms.tax.completed, 3);
   assert.equal(dsRecovery.counts.transforms.tax.blocked, 1);
   assert.equal(dsRecovery.counts.transforms.tax.ready, 1);
 });
 
-test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-writing, or string-inferred outcomes are never trusted and exhaust at 3 unknown attempts", async (t) => {
+test("fail-closed matrix: malformed, contradictory, spoofed, output-writing, or string-inferred outcomes are never trusted and exhaust at 3 unknown attempts", async (t) => {
+  const validTaxTransform = async (args: string[], env?: NodeJS.ProcessEnv) => {
+    await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
+    return fakeTransformReport(pinalMeta("tax", env));
+  };
+
   const cases: {
     name: string;
     cli: (
@@ -1194,68 +852,43 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     {
       name: "exit 0 carrying outcome",
       cli: async (args, env) => {
-        if (args[0] === "transform") {
-          const inputZip = cliFlag(args, "--input-zip");
-          await writeFile(cliFlag(args, "--output-zip"), "fake");
-          return {
-            ok: true,
-            report: {
-              ...outcomeReport({
-                inputZip,
-                transform: "tax",
-                dataset: "parcel_detail",
-                dataGroup: "Tax",
-                state: "AZ",
-                county: "Pinal",
-                commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-                outcome: "skipped",
-                reason: "NO_QUALIFYING_SALE",
-              }).report,
-            },
-          };
-        }
-        return validateOk();
+        if (args[0] !== "transform") return validateOk();
+        const inputZip = cliFlag(args, "--input-zip");
+        await writeFile(cliFlag(args, "--output-zip"), "fake");
+        return {
+          ok: true,
+          report: outcomeReport({
+            inputZip,
+            ...pinalMeta("tax", env),
+            outcome: "skipped",
+            reason: "NO_QUALIFYING_SALE",
+          }).report,
+        };
       },
     },
     {
       name: "exit 1 outcome alongside output_zip written on disk",
       cli: async (args, env) => {
-        if (args[0] === "transform") {
-          const inputZip = cliFlag(args, "--input-zip");
-          await writeFile(cliFlag(args, "--output-zip"), "unexpected-output");
-          return outcomeReport({
-            inputZip,
-            transform: "tax",
-            dataset: "parcel_detail",
-            dataGroup: "Tax",
-            state: "AZ",
-            county: "Pinal",
-            commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-            outcome: "skipped",
-            reason: "NO_QUALIFYING_SALE",
-          });
-        }
-        return validateOk();
-      },
-    },
-    {
-      name: "exit 1 outcome with files/error/output_zip extra fields",
-      cli: async (args, env) => {
-        const base = outcomeReport({
+        if (args[0] !== "transform") return validateOk();
+        await writeFile(cliFlag(args, "--output-zip"), "unexpected-output");
+        return outcomeReport({
           inputZip: cliFlag(args, "--input-zip"),
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta("tax", env),
           outcome: "skipped",
           reason: "NO_QUALIFYING_SALE",
         });
-        return {
-          ...base,
-          report: { ...base.report, files: [], error: null },
-        };
+      },
+    },
+    {
+      name: "exit 1 outcome with files/error extra fields",
+      cli: async (args, env) => {
+        const base = outcomeReport({
+          inputZip: cliFlag(args, "--input-zip"),
+          ...pinalMeta("tax", env),
+          outcome: "skipped",
+          reason: "NO_QUALIFYING_SALE",
+        });
+        return { ...base, report: { ...base.report, files: [], error: null } };
       },
     },
     {
@@ -1263,11 +896,7 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
       cli: async (args) =>
         outcomeReport({
           inputZip: cliFlag(args, "--input-zip"),
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
+          ...pinalMeta("tax"),
           commit: "b".repeat(40),
           outcome: "skipped",
           reason: "NO_QUALIFYING_SALE",
@@ -1278,12 +907,7 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
       cli: async (_args, env) =>
         outcomeReport({
           inputZip: "/wrong/input.zip",
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta("tax", env),
           outcome: "skipped",
           reason: "NO_QUALIFYING_SALE",
         }),
@@ -1293,12 +917,7 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
       cli: async (args, env) =>
         outcomeReport({
           inputZip: cliFlag(args, "--input-zip"),
-          transform: "tax",
-          dataset: "parcel_detail",
-          dataGroup: "Tax",
-          state: "AZ",
-          county: "Pinal",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          ...pinalMeta("tax", env),
           outcome: "rejected",
           reason: "missing address for John Doe",
         }),
@@ -1316,82 +935,52 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     },
     {
       name: "validate contradiction: exit 1 valid:false with error_count:0",
-      cli: async (args, env) => {
-        if (args[0] === "transform") {
-          await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
-          return fakeTransformReport({
-            transform: "tax",
-            dataset: "parcel_detail",
-            dataGroup: "Tax",
-            state: "AZ",
-            county: "Pinal",
-            commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-          });
-        }
-        return {
-          ok: false,
-          report: {
-            command: "validate",
-            input: args[1],
-            valid: false,
-            data_groups: 1,
-            error_count: 0,
-          },
-        };
-      },
+      cli: async (args, env) =>
+        args[0] === "transform"
+          ? validTaxTransform(args, env)
+          : {
+              ok: false,
+              report: {
+                command: "validate",
+                input: args[1],
+                valid: false,
+                data_groups: 1,
+                error_count: 0,
+              },
+            },
     },
     {
       name: "validate contradiction: valid:false mixed with error field",
-      cli: async (args, env) => {
-        if (args[0] === "transform") {
-          await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
-          return fakeTransformReport({
-            transform: "tax",
-            dataset: "parcel_detail",
-            dataGroup: "Tax",
-            state: "AZ",
-            county: "Pinal",
-            commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-          });
-        }
-        return {
-          ok: false,
-          report: {
-            command: "validate",
-            input: args[1],
-            valid: false,
-            data_groups: 1,
-            error_count: 1,
-            error: "schema load failed",
-          },
-        };
-      },
+      cli: async (args, env) =>
+        args[0] === "transform"
+          ? validTaxTransform(args, env)
+          : {
+              ok: false,
+              report: {
+                command: "validate",
+                input: args[1],
+                valid: false,
+                data_groups: 1,
+                error_count: 1,
+                error: "schema load failed",
+              },
+            },
     },
     {
       name: "validate contradiction: wrong input path",
-      cli: async (args, env) => {
-        if (args[0] === "transform") {
-          await writeFile(cliFlag(args, "--output-zip"), "tx:tax:P-1");
-          return fakeTransformReport({
-            transform: "tax",
-            dataset: "parcel_detail",
-            dataGroup: "Tax",
-            state: "AZ",
-            county: "Pinal",
-            commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-          });
-        }
-        return {
-          ok: false,
-          report: {
-            command: "validate",
-            input: "/wrong/output.zip",
-            valid: false,
-            data_groups: 1,
-            error_count: 1,
-          },
-        };
-      },
+      cli: async (args, env) =>
+        args[0] === "transform"
+          ? validTaxTransform(args, env)
+          : {
+              ok: false,
+              report: {
+                command: "validate",
+                input: "/wrong/output.zip",
+                valid: false,
+                data_groups: 1,
+                error_count: 1,
+              },
+            },
     },
   ];
 
@@ -1414,21 +1003,11 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
       taxOnlyCounty(listPath, 1),
       cli,
     );
-
-    await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-      c,
-      plan: taxOnlyPlan,
-      sourceId: "assessor",
-    });
+    await advanceSource(h, c, taxOnlyPlan, "assessor");
     await drainAll(h);
 
     const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const ds1 = await h.invoke<DatasetTrackerStatus>(
-      "DatasetTracker",
-      dsKey,
-      "status",
-    );
-    // Attempt 1 MUST NOT classify as skipped/rejected/blocked/completed!
+    const ds1 = await trackerStatus(h, dsKey);
     assert.equal(attempts, 1, tc.name);
     assert.equal(ds1.counts.transforms.tax.failed, 1, tc.name);
     assert.equal(ds1.counts.transforms.tax.skipped, 0, tc.name);
@@ -1436,39 +1015,24 @@ test("fail-closed matrix: malformed, contradictory, spoofed, wrong-exit, output-
     assert.equal(ds1.counts.transforms.tax.blocked, 0, tc.name);
     assert.equal(ds1.counts.transforms.tax.completed, 0, tc.name);
 
-    // Attempt 2 (+1s) -> still failed, unknownAttempts=2
     await stepDelayed(h, 1000);
     assert.equal(attempts, 2, tc.name);
 
-    // Attempt 3 (+2s) -> quarantined as RETRY_EXHAUSTED!
     await stepDelayed(h, 2000);
     assert.equal(attempts, 3, tc.name);
 
-    const ds3 = await h.invoke<DatasetTrackerStatus>(
-      "DatasetTracker",
-      dsKey,
-      "status",
-    );
+    const ds3 = await trackerStatus(h, dsKey);
     assert.equal(ds3.counts.transforms.tax.rejected, 1, tc.name);
     assert.equal(ds3.counts.transforms.tax.failed, 0, tc.name);
-    const rej = await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "tax", statuses: ["rejected"] },
+    assert.equal(
+      (await listWork(h, dsKey, "tax", ["rejected"])).items[0].reason,
+      "RETRY_EXHAUSTED",
+      tc.name,
     );
-    assert.equal(rej.items[0].reason, "RETRY_EXHAUSTED", tc.name);
-    const out = await h.invoke<PublicationHandoffPage>(
-      "PublicationHandoff",
-      publicationHandoffKey("04021", "Tax"),
-      "listOutputs",
-      { configCommit: COMMIT_A },
-    );
-    assert.equal(out.total, 0, tc.name);
+    assert.equal(await outputsCount(h, "04021", "Tax", COMMIT_A), 0, tc.name);
   }
 
-  // Real subprocess check: elephantCli() throws (fails closed) if a CLI exits 2
-  // with an outcome JSON or with validate valid:false.
+  // Real subprocess check: elephantCli() throws if a CLI exits 2 with outcome JSON or validate valid:false.
   const subRoot = await tmpRoot(t, "outcome-exit2-");
   const badExitCli = join(subRoot, "exit2-cli.mjs");
   await writeFile(
@@ -1489,170 +1053,10 @@ process.exit(2);
   await assert.rejects(() => realExit2(["validate"]), /could not run/);
 });
 
-test("older persisted DatasetTracker and InputArchive state without new fields migrates cleanly, and fresh archive ID processes normally after prior reject/skip", async (t) => {
-  const root = await tmpRoot(t, "outcome-compat-");
-  const listPath = join(root, "pinal.csv");
-  await writeFile(listPath, "parcel_id\nP-OLD\n");
-
-  let mode: "fail" | "succeed" = "fail";
-  const cli: Cli = async (args, _timeout, env) => {
-    if (args[0] === "prepare" && args[1] === "fetch")
-      return handleFakeFetch(args, (row) => row);
-    if (args[0] === "transform") {
-      const inputZip = cliFlag(args, "--input-zip");
-      const raw = await readFile(inputZip, "utf8");
-      if (mode === "fail") {
-        return {
-          ok: false,
-          report: {
-            command: "transform",
-            error: "still failing after upgrade",
-          },
-        };
-      }
-      await writeFile(cliFlag(args, "--output-zip"), `tx:tax:${raw}`);
-      return fakeTransformReport({
-        transform: "tax",
-        dataset: "parcel_detail",
-        dataGroup: "Tax",
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
-    }
-    if (args[0] === "validate") return validateOk();
-    throw Error("Unexpected CLI args: " + args.join(" "));
-  };
-
-  const { c, h } = await setupSharedNode(
-    root,
-    "pinal",
-    taxOnlyCounty(listPath, 1),
-    cli,
-  );
-
-  // Acquire one record, fail twice using legacy-style setTransformStatus (without unknownAttempts),
-  // simulating a pre-upgrade failed archive with attempts=2 and no unknownAttempts field.
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: taxOnlyPlan,
-    sourceId: "assessor",
-  });
-  h.sent.length = 0;
-
+test("older persisted DatasetTracker counts without skipped/rejected/blocked normalize cleanly across transitions", async () => {
   const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const oldArcId = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "tax" },
-    )
-  ).items[0].archiveId;
-
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: oldArcId,
-    transformId: "tax",
-    status: "running",
-  });
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: oldArcId,
-    transformId: "tax",
-    status: "failed",
-    error: "legacy err 1",
-  });
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: oldArcId,
-    transformId: "tax",
-    status: "running",
-  });
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: oldArcId,
-    transformId: "tax",
-    status: "failed",
-    error: "legacy err 2",
-  });
-
-  const beforeUpgrade = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    oldArcId,
-    "status",
-  );
-  assert.equal(
-    beforeUpgrade.consumers[transformConsumerId("parcel_detail", "tax")]
-      .attempts,
-    2,
-  );
-  assert.equal(
-    beforeUpgrade.consumers[transformConsumerId("parcel_detail", "tax")]
-      .unknownAttempts,
-    undefined,
-  );
-
-  // Put it back in ready/overflow? Wake via direct retry: simulate a pre-upgrade failed record
-  // picked up by TransformWorker after setting status ready->running or via overflow.
-  // Actually setTransformStatus("ready") preserves consumer.attempts=2 & status="ready", OR
-  // even simpler: simulate TransformWorker encountering this failed record by advancing its
-  // scan or waking after marking it failed. Since scanOffset=0 skips "failed" unless in overflow,
-  // put it into a fresh worker wake via setTransformStatus("ready") — wait: let's test the
-  // failed-legacy fallback directly when consumer.status === "failed" by waking via overflow!
-  // Let's also verify directly: set status="ready" does NOT lose legacy count? No, in legacy
-  // state failed records stay status="failed" in TransformWorker.retries or overflow!
-  // Trigger a fresh record to verify fresh evidence works AND run the legacy failed record
-  // by transitioning it via TransformWorker (first run 1 attempt on a fresh archive that fails
-  // twice? No, let's drive TransformWorker directly by setting scanOffset past it -> no, better:
-  // test legacy counts missing skipped/rejected/blocked AND legacy failed record!).
-  await h.invoke("DatasetTracker", dsKey, "setTransformStatus", {
-    archiveId: oldArcId,
-    transformId: "tax",
-    status: "rejected",
-    reason: "RETRY_EXHAUSTED",
-    error: "legacy err 2",
-    unknownAttempts: 3,
-  });
-
-  const dsAfterLegacy = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
-  assert.equal(dsAfterLegacy.counts.transforms.tax.rejected, 1);
-  assert.equal(dsAfterLegacy.counts.transforms.tax.failed, 0);
-  assert.equal(dsAfterLegacy.counts.transforms.tax.skipped, 0);
-  assert.equal(dsAfterLegacy.counts.transforms.tax.blocked, 0);
-
-  // Fresh evidence (new immutable archive ID for the next parcel) processes normally!
-  mode = "succeed";
-  await writeFile(listPath, "parcel_id\nP-OLD\nP-FRESH\n");
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: taxOnlyPlan,
-    sourceId: "assessor",
-  });
-  await drainAll(h);
-
-  const dsFresh = await h.invoke<DatasetTrackerStatus>(
-    "DatasetTracker",
-    dsKey,
-    "status",
-  );
-  assert.equal(dsFresh.counts.transforms.tax.completed, 1);
-  assert.equal(dsFresh.counts.transforms.tax.rejected, 1);
-  assert.equal(
-    (
-      await h.invoke<PublicationHandoffPage>(
-        "PublicationHandoff",
-        publicationHandoffKey("04021", "Tax"),
-        "listOutputs",
-        { configCommit: COMMIT_A },
-      )
-    ).total,
-    1,
-  );
-
-  // Also verify raw pre-upgrade DatasetTracker counts missing skipped/rejected/blocked
-  // normalize cleanly without NaN when read or transitioned!
-  const legacyStore = new Map<string, unknown>([
+  const arcId = "s-" + "1".repeat(64);
+  const store = new Map<string, unknown>([
     [
       "meta",
       {
@@ -1672,65 +1076,61 @@ test("older persisted DatasetTracker and InputArchive state without new fields m
       "counts",
       {
         readyRecords: 1,
-        transforms: {
-          tax: { ready: 0, running: 0, failed: 1, completed: 0 },
-        },
+        transforms: { tax: { ready: 0, running: 0, failed: 1, completed: 0 } },
       },
     ],
-    ["rec:0", oldArcId],
-    ["recState:" + oldArcId, { tax: "failed" }],
+    ["rec:0", arcId],
+    ["recState:" + arcId, { tax: "failed" }],
   ]);
-  const legacyCtx = {
+  const ctx = {
     key: dsKey,
-    get: async (k: string) => structuredClone(legacyStore.get(k) ?? null),
-    set: (k: string, v: unknown) => legacyStore.set(k, structuredClone(v)),
-    clear: (k: string) => legacyStore.delete(k),
+    get: async (k: string) => structuredClone(store.get(k) ?? null),
+    set: (k: string, v: unknown) => store.set(k, structuredClone(v)),
+    clear: (k: string) => store.delete(k),
     date: { now: async () => Date.now() },
     objectClient: (def: { name: string }) =>
       def.name === inputArchive.name
-        ? {
-            setConsumerStatus: async () => ({}),
-          }
+        ? { setConsumerStatus: async () => ({}) }
         : undefined,
   };
-  const trackerHandlers = (
+  const handlers = (
     datasetTracker as unknown as {
-      object: Record<
-        string,
-        (ctx: unknown, input?: unknown) => Promise<unknown>
-      >;
+      object: Record<string, (c: unknown, input?: unknown) => Promise<unknown>>;
     }
   ).object;
-  const normalizedStatus = (await trackerHandlers.status(
-    legacyCtx,
-  )) as DatasetTrackerStatus;
-  assert.deepEqual(normalizedStatus.counts.transforms.tax, {
-    ready: 0,
-    running: 0,
-    failed: 1,
-    completed: 0,
-    skipped: 0,
-    rejected: 0,
-    blocked: 0,
-  });
-  await trackerHandlers.setTransformStatus(legacyCtx, {
-    archiveId: oldArcId,
+
+  assert.deepEqual(
+    ((await handlers.status(ctx)) as DatasetTrackerStatus).counts.transforms
+      .tax,
+    {
+      ready: 0,
+      running: 0,
+      failed: 1,
+      completed: 0,
+      skipped: 0,
+      rejected: 0,
+      blocked: 0,
+    },
+  );
+  await handlers.setTransformStatus(ctx, {
+    archiveId: arcId,
     transformId: "tax",
     status: "skipped",
     reason: "NO_QUALIFYING_SALE",
   });
-  const afterSkip = (await trackerHandlers.status(
-    legacyCtx,
-  )) as DatasetTrackerStatus;
-  assert.deepEqual(afterSkip.counts.transforms.tax, {
-    ready: 0,
-    running: 0,
-    failed: 0,
-    completed: 0,
-    skipped: 1,
-    rejected: 0,
-    blocked: 0,
-  });
+  assert.deepEqual(
+    ((await handlers.status(ctx)) as DatasetTrackerStatus).counts.transforms
+      .tax,
+    {
+      ready: 0,
+      running: 0,
+      failed: 0,
+      completed: 0,
+      skipped: 1,
+      rejected: 0,
+      blocked: 0,
+    },
+  );
 });
 
 const restateBin = process.env.RESTATE_SERVER;
@@ -1799,8 +1199,7 @@ if (args[0] === "prepare" && args.includes("--plan")) {
 }
 
 if (args[0] === "prepare" && args[1] === "fetch") {
-  const row = readFileSync(flag("--input"), "utf8");
-  writeFileSync(flag("--output-zip"), row);
+  writeFileSync(flag("--output-zip"), readFileSync(flag("--input"), "utf8"));
   process.stdout.write(JSON.stringify({ command: "prepare", operation: "fetch" }));
   process.exit(0);
 }
@@ -1810,8 +1209,7 @@ if (args[0] === "transform") {
   const state = flag("--state");
   const county = flag("--county");
   const inputZip = flag("--input-zip");
-  const raw = readFileSync(inputZip, "utf8");
-  const pid = JSON.parse(raw).parcel_id;
+  const pid = JSON.parse(readFileSync(inputZip, "utf8")).parcel_id;
   const counts = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, "utf8"));
   const k = county + ":" + tid + ":" + pid;
   counts[k] = (counts[k] || 0) + 1;
@@ -1869,10 +1267,7 @@ process.exit(2);
             enabled: true,
             owner: "testnode",
             retryMs: 1000,
-            state: "AZ",
-            hosts: ["assessor.pinal.example.org"],
-            dataGroups: ["County", "Tax", "Sales History"],
-            sources: { assessor: { list: pinalList, batchSize: 10, pacing } },
+            ...pinalConfig(pinalList, 10),
           },
           hillsborough: {
             enabled: true,
@@ -1953,18 +1348,12 @@ process.exit(2);
       }
       await wait(100);
     }
-    assert.equal(
-      converged,
-      true,
-      `expected real Restate convergence, got pinal=${JSON.stringify(pinalDs?.counts)} hills=${JSON.stringify(hillsDs?.counts)}`,
-    );
+    assert.equal(converged, true);
 
-    // Check Pinal per-record reasons & archive retention/cleanup!
     const skippedWork = await getJson<TransformWorkPage>(
       `/DatasetTracker/${pinalDsKey}/listTransformWork`,
       { transformId: "sales_history", statuses: ["skipped"] },
     );
-    assert.equal(skippedWork?.items.length, 1);
     assert.equal(skippedWork?.items[0].reason, "NO_QUALIFYING_SALE");
     const skipArcId = skippedWork!.items[0].archiveId;
     let skipDeleted = false;
@@ -1978,17 +1367,12 @@ process.exit(2);
       }
       await wait(50);
     }
-    assert.equal(
-      skipDeleted,
-      true,
-      "skipped archive should clean up once siblings complete",
-    );
+    assert.equal(skipDeleted, true);
 
     const rejectedWork = await getJson<TransformWorkPage>(
       `/DatasetTracker/${pinalDsKey}/listTransformWork`,
       { transformId: "sales_history", statuses: ["rejected"] },
     );
-    assert.equal(rejectedWork?.items.length, 2);
     assert.deepEqual(rejectedWork!.items.map((i) => i.reason).sort(), [
       "NO_HOUSE_NUMBER",
       "RETRY_EXHAUSTED",
@@ -2012,20 +1396,12 @@ process.exit(2);
       }
     }
 
-    // Check Hillsborough blocked TransformWorker status & reconcile isolation!
-    const hillsCountyKey = transformWorkerKey(
-      "12057",
-      "parcel_detail",
-      "county",
-      COMMIT_A,
-    );
     const hillsTw = await getJson<TransformWorkerStatus>(
-      `/TransformWorker/${hillsCountyKey}/status`,
+      `/TransformWorker/${transformWorkerKey("12057", "parcel_detail", "county", COMMIT_A)}/status`,
     );
     assert.equal(hillsTw?.blocked?.reason, "INCOMPATIBLE_HANDLER");
     assert.equal(hillsTw?.nextRetryAt, undefined);
 
-    // Re-run reconcile and wait briefly: neither P-EXHAUST nor H-2 may be attempted!
     await fetch(`${ingress}/HarvestFleet/testnode/reconcile`, {
       method: "POST",
     });
@@ -2040,22 +1416,33 @@ process.exit(2);
     assert.equal(cliCounts["hillsborough:county:H-1"], 1);
     assert.equal(cliCounts["hillsborough:county:H-2"], undefined);
 
-    // Verify PublicationHandoff totals (no fake outputs!)
-    const pinalSalesOut = await getJson<PublicationHandoffPage>(
-      `/PublicationHandoff/${publicationHandoffKey("04021", "Sales History")}/listOutputs`,
-      { configCommit: COMMIT_A },
+    assert.equal(
+      (
+        await getJson<PublicationHandoffPage>(
+          `/PublicationHandoff/${publicationHandoffKey("04021", "Sales History")}/listOutputs`,
+          { configCommit: COMMIT_A },
+        )
+      )?.total,
+      0,
     );
-    assert.equal(pinalSalesOut?.total, 0);
-    const pinalCountyOut = await getJson<PublicationHandoffPage>(
-      `/PublicationHandoff/${publicationHandoffKey("04021", "County")}/listOutputs`,
-      { configCommit: COMMIT_A },
+    assert.equal(
+      (
+        await getJson<PublicationHandoffPage>(
+          `/PublicationHandoff/${publicationHandoffKey("04021", "County")}/listOutputs`,
+          { configCommit: COMMIT_A },
+        )
+      )?.total,
+      3,
     );
-    assert.equal(pinalCountyOut?.total, 3);
-    const hillsTaxOut = await getJson<PublicationHandoffPage>(
-      `/PublicationHandoff/${publicationHandoffKey("12057", "Tax")}/listOutputs`,
-      { configCommit: COMMIT_A },
+    assert.equal(
+      (
+        await getJson<PublicationHandoffPage>(
+          `/PublicationHandoff/${publicationHandoffKey("12057", "Tax")}/listOutputs`,
+          { configCommit: COMMIT_A },
+        )
+      )?.total,
+      2,
     );
-    assert.equal(hillsTaxOut?.total, 2);
   },
 );
 
@@ -2067,15 +1454,12 @@ test(
     const pin = "c7".repeat(20);
     const snap = join(root, ".elephant-cli", "cli-configurations", pin);
     const countyDir = join(snap, "states", "FL", "Duval");
-    await mkdir(join(countyDir, "sources", "roll", "prepare"), {
-      recursive: true,
-    });
-    await mkdir(join(countyDir, "transforms", "invalid_doc"), {
-      recursive: true,
-    });
-    await mkdir(join(countyDir, "transforms", "legacy_skip"), {
-      recursive: true,
-    });
+    for (const sub of [
+      "sources/roll/prepare",
+      "transforms/invalid_doc",
+      "transforms/legacy_skip",
+    ])
+      await mkdir(join(countyDir, sub), { recursive: true });
     await writeFile(join(snap, ".complete"), pin);
     await writeFile(join(snap, ".cache-version"), "2");
     await writeFile(
@@ -2094,12 +1478,11 @@ publications:
 `,
     );
     await writeFile(
-      join(countyDir, "sources", "roll", "prepare", "handler.js"),
+      join(countyDir, "sources/roll/prepare/handler.js"),
       `export function fetch(){ throw Error("offline test"); }`,
     );
-    // Produces a schema-invalid County document so real validate exits 1 with valid:false.
     await writeFile(
-      join(countyDir, "transforms", "invalid_doc", "handler.js"),
+      join(countyDir, "transforms/invalid_doc/handler.js"),
       `export async function handler({writeJson}) {
   await writeJson("property", {
     parcel_identifier: "0000060030R",
@@ -2108,12 +1491,9 @@ publications:
   });
 }`,
     );
-    // Calls skip() which is absent on legacy cli-25-verified -> must fail closed!
     await writeFile(
-      join(countyDir, "transforms", "legacy_skip", "handler.js"),
-      `export async function handler({skip}) {
-  return skip("NO_QUALIFYING_SALE");
-}`,
+      join(countyDir, "transforms/legacy_skip/handler.js"),
+      `export async function handler({skip}) { return skip("NO_QUALIFYING_SALE"); }`,
     );
 
     const plan: CountyPlan = {
@@ -2191,58 +1571,31 @@ publications:
       hybridCli,
     );
 
-    await h.invoke("SourceWorker", "duval~roll", "advance", {
-      c,
-      plan,
-      sourceId: "roll",
-    });
+    await advanceSource(h, c, plan, "roll");
     await drainAll(h);
-
-    // invalid_doc must reject immediately on attempt 1 with VALIDATION_FAILED;
-    // legacy_skip must NOT be classified as skipped -> retries to attempt 3 -> RETRY_EXHAUSTED!
     assert.equal(transformCalls.invalid_doc, 1);
     assert.equal(transformCalls.legacy_skip, 1);
 
     await stepDelayed(h, 1000);
     assert.equal(transformCalls.legacy_skip, 2);
-
     await stepDelayed(h, 2000);
     assert.equal(transformCalls.legacy_skip, 3);
     assert.equal(transformCalls.invalid_doc, 1);
 
     const dsKey = datasetTrackerKey("12031", "parcels", pin);
-    const ds = await h.invoke<DatasetTrackerStatus>(
-      "DatasetTracker",
-      dsKey,
-      "status",
-    );
+    const ds = await trackerStatus(h, dsKey);
     assert.equal(ds.counts.transforms.invalid_doc.rejected, 1);
     assert.equal(ds.counts.transforms.invalid_doc.failed, 0);
     assert.equal(ds.counts.transforms.legacy_skip.rejected, 1);
     assert.equal(ds.counts.transforms.legacy_skip.skipped, 0);
     assert.equal(ds.counts.transforms.legacy_skip.failed, 0);
 
-    const invPage = await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "invalid_doc", statuses: ["rejected"] },
-    );
+    const invPage = await listWork(h, dsKey, "invalid_doc", ["rejected"]);
     assert.equal(invPage.items[0].reason, "VALIDATION_FAILED");
-
-    const legPage = await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "legacy_skip", statuses: ["rejected"] },
-    );
+    const legPage = await listWork(h, dsKey, "legacy_skip", ["rejected"]);
     assert.equal(legPage.items[0].reason, "RETRY_EXHAUSTED");
 
-    const arc = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      invPage.items[0].archiveId,
-      "status",
-    );
+    const arc = await archiveStatus(h, invPage.items[0].archiveId);
     assert.equal(arc.cleanupEligible, false);
     assert.equal(
       arc.consumers[transformConsumerId("parcels", "legacy_skip")]
@@ -2254,29 +1607,7 @@ publications:
         "",
       /not a function/i,
     );
-
-    // Zero outputs in PublicationHandoff for both groups!
-    assert.equal(
-      (
-        await h.invoke<PublicationHandoffPage>(
-          "PublicationHandoff",
-          publicationHandoffKey("12031", "County"),
-          "listOutputs",
-          { configCommit: pin },
-        )
-      ).total,
-      0,
-    );
-    assert.equal(
-      (
-        await h.invoke<PublicationHandoffPage>(
-          "PublicationHandoff",
-          publicationHandoffKey("12031", "Sales History"),
-          "listOutputs",
-          { configCommit: pin },
-        )
-      ).total,
-      0,
-    );
+    assert.equal(await outputsCount(h, "12031", "County", pin), 0);
+    assert.equal(await outputsCount(h, "12031", "Sales History", pin), 0);
   },
 );

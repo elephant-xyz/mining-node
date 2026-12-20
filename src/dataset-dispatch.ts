@@ -19,6 +19,7 @@ import {
   datasetTrackerKey,
   inputArchive,
   isEligibleStorageArchive,
+  isNonRetryingTransformStatus,
   RETRY_EXHAUSTED_REASON,
   SHA256_HEX_RE,
   TRANSFORM_REASON_RE,
@@ -364,38 +365,24 @@ export function validateValidationReport(
 }
 
 export function isGenuineValidationFailure(
-  res: { ok: boolean; report: unknown },
+  raw: unknown,
   expectedInput: string,
 ): boolean {
-  if (res.ok) return false;
-  if (
-    !res.report ||
-    typeof res.report !== "object" ||
-    Array.isArray(res.report)
-  )
-    return false;
-  const report = res.report as Record<string, unknown>;
-  if (
-    Object.hasOwn(report, "error") ||
-    Object.hasOwn(report, "error_kind") ||
-    report.ok === true ||
-    report.passed === true
-  )
-    return false;
-  if (report.command !== "validate" || report.valid !== false) return false;
-  if (
-    !Number.isInteger(report.error_count) ||
-    (report.error_count as number) < 1
-  )
-    return false;
-  if (
-    !Number.isInteger(report.data_groups) ||
-    (report.data_groups as number) < 0
-  )
-    return false;
-  if (report.input !== undefined && report.input !== expectedInput)
-    return false;
-  return true;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    !Object.hasOwn(r, "error") &&
+    !Object.hasOwn(r, "error_kind") &&
+    r.ok !== true &&
+    r.passed !== true &&
+    r.command === "validate" &&
+    r.valid === false &&
+    Number.isInteger(r.error_count) &&
+    (r.error_count as number) >= 1 &&
+    Number.isInteger(r.data_groups) &&
+    (r.data_groups as number) >= 0 &&
+    (r.input === undefined || r.input === expectedInput)
+  );
 }
 
 export function validateAssemblyReport(
@@ -1532,12 +1519,7 @@ export function transformWorker(deps: {
             ctx.set("state", state);
           };
 
-          if (
-            consumer.status === "completed" ||
-            consumer.status === "skipped" ||
-            consumer.status === "rejected" ||
-            consumer.status === "blocked"
-          ) {
+          if (isNonRetryingTransformStatus(consumer.status)) {
             const updated = await tracker.setTransformStatus({
               archiveId,
               transformId,
@@ -1661,7 +1643,7 @@ export function transformWorker(deps: {
                   timeoutMs,
                 );
                 if (!v.ok) {
-                  if (isGenuineValidationFailure(v, outputZip)) {
+                  if (isGenuineValidationFailure(v.report, outputZip)) {
                     const vr = v.report as Record<string, unknown>;
                     return {
                       kind: "rejected",
@@ -1705,14 +1687,12 @@ export function transformWorker(deps: {
           const finishedAt = await ctx.date.now();
           if (stepResult.outcome === "aborted") return;
 
-          const scheduleRetry = (error: string, minAttempt = 1) => {
-            const attempt = Math.max(
-              minAttempt,
+          const scheduleRetry = (error: string) => {
+            const attempt =
               (retryEntry?.attempt ??
                 (advanceSweepTo !== undefined
                   ? (state.overflowAttempt ?? 1)
-                  : 0)) + 1,
-            );
+                  : 0)) + 1;
             removeRetry();
             if (state.retries.length < MAX_TRACKED_RETRIES) {
               state.retries.push({
@@ -1751,12 +1731,7 @@ export function transformWorker(deps: {
           };
 
           if (stepResult.outcome === "failed") {
-            const prevUnknown =
-              consumer.unknownAttempts ??
-              (consumer.status === "failed" && !consumer.reason
-                ? consumer.attempts
-                : 0);
-            const nextUnknown = prevUnknown + 1;
+            const nextUnknown = (consumer.unknownAttempts ?? 0) + 1;
             if (nextUnknown >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS) {
               return settle("rejected", RETRY_EXHAUSTED_REASON, {
                 error: stepResult.error,
@@ -1770,7 +1745,7 @@ export function transformWorker(deps: {
               error: stepResult.error,
               unknownAttempts: nextUnknown,
             });
-            return scheduleRetry(stepResult.error, nextUnknown);
+            return scheduleRetry(stepResult.error);
           }
 
           if (stepResult.value.kind !== "completed") {

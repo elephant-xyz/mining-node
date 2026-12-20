@@ -13,11 +13,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import { createArtifactStore } from "../src/artifact-store.ts";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import { readConfig } from "../src/config.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
   transformWorkerKey,
@@ -49,6 +49,8 @@ import {
 } from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
 import {
+  advanceSource as advance,
+  archiveStatus,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -58,14 +60,21 @@ import {
   fakeTransformReport,
   handleFakeFetch,
   openGate,
+  outputsCount,
   pacing,
   pinalConfig,
   pinalPlan,
   setupSharedNode,
   sha256,
   startRestate,
+  taxOnlyCounty,
+  taxOnlyPlan,
+  tmpRoot,
+  trackerStatus,
   validateOk,
+  wakeTransform as wake,
   writeOwner,
+  type RuntimeHarness as Harness,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -83,42 +92,6 @@ const sacCounty: CanonicalCounty = {
   fips: "06067",
 };
 
-type Harness = ReturnType<typeof createRuntimeHarness>;
-type SharedCounty = SharedInputCountyConfig & { county: string };
-
-async function tmpRoot(t: TestContext, prefix: string) {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  return root;
-}
-
-const advance = (
-  h: Harness,
-  c: SharedCounty,
-  plan: CountyPlan,
-  sourceId: string,
-) =>
-  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advance", {
-    c,
-    plan,
-    sourceId,
-  });
-
-const wake = (
-  h: Harness,
-  c: SharedCounty,
-  plan: CountyPlan,
-  datasetId: string,
-  transformId: string,
-  publicationGroup: string,
-) =>
-  h.invoke(
-    "TransformWorker",
-    transformWorkerKey(plan.fips, datasetId, transformId, plan.configCommit),
-    "wake",
-    { c, plan, datasetId, transformId, publicationGroup },
-  );
-
 const outputsPage = (
   h: Harness,
   fips: string,
@@ -133,19 +106,6 @@ const outputsPage = (
     "listOutputs",
     { configCommit, offset, limit },
   );
-
-const outputsCount = async (
-  h: Harness,
-  fips: string,
-  group: string,
-  configCommit: string,
-) => (await outputsPage(h, fips, group, configCommit)).total;
-
-const archiveStatus = (h: Harness, archiveId: string) =>
-  h.invoke<InputArchiveStatus>("InputArchive", archiveId, "status");
-
-const trackerStatus = (h: Harness, dsKey: string) =>
-  h.invoke<DatasetTrackerStatus>("DatasetTracker", dsKey, "status");
 
 const sourceInputs = async (h: Harness, dsKey: string, sourceId: string) =>
   (
@@ -187,21 +147,6 @@ async function duvalTransform(
     commit,
   });
 }
-
-const taxOnlyPlan: CountyPlan = {
-  ...pinalPlan(COMMIT_A),
-  dataGroups: ["Tax"],
-  transforms: { tax: { dataset: "parcel_detail" } },
-  publications: { Tax: ["tax"] },
-};
-
-const taxOnlyCounty = (list: string, batchSize: number) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
 
 async function taxTransform(
   args: string[],

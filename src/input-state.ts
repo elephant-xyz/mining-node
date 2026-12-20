@@ -282,7 +282,7 @@ function isReasonRequiredStatus(
   return status === "skipped" || status === "rejected" || status === "blocked";
 }
 
-function isNonRetryingTransformStatus(
+export function isNonRetryingTransformStatus(
   status: ConsumerStatus,
 ): status is "completed" | "skipped" | "rejected" | "blocked" {
   return status === "completed" || isReasonRequiredStatus(status);
@@ -796,31 +796,8 @@ export const inputArchive = r.object({
           : undefined;
         if (!consumer)
           fail(`Unknown consumer ${input.consumerId} on archive ${ctx.key}`);
-        if (
-          consumer.kind !== "transform" &&
-          isReasonRequiredStatus(input.status)
-        )
-          fail(
-            `Consumer ${input.consumerId} (${consumer.kind}) does not support status ${input.status}`,
-          );
-        if (isReasonRequiredStatus(input.status)) {
+        if (isReasonRequiredStatus(input.status) || input.reason !== undefined)
           assertTransformReason(input.reason);
-        } else if (input.reason !== undefined) {
-          if (input.status !== "failed")
-            fail(`Consumer status ${input.status} must not set a reason code`);
-          assertTransformReason(input.reason);
-        }
-        if (input.unknownAttempts !== undefined) {
-          if (
-            !Number.isInteger(input.unknownAttempts) ||
-            input.unknownAttempts < 0
-          )
-            fail("Invalid unknownAttempts: expected non-negative integer");
-          if (input.unknownAttempts < (consumer.unknownAttempts ?? 0))
-            fail(
-              `unknownAttempts cannot decrease from ${consumer.unknownAttempts} to ${input.unknownAttempts}`,
-            );
-        }
         if (isNonRetryingTransformStatus(consumer.status)) {
           if (
             input.status === consumer.status &&
@@ -1365,25 +1342,22 @@ export const datasetTracker = r.object({
           ctx.set("recState:" + input.archiveId, recState);
           ctx.set("counts", counts);
         }
-        const reasonKey = "recReason:" + input.archiveId;
-        const recReasons =
-          (await ctx.get<Record<string, string>>(reasonKey)) ?? undefined;
-        if (input.reason !== undefined) {
-          const nextReasons = recReasons ? { ...recReasons } : {};
-          if (nextReasons[input.transformId] !== input.reason) {
-            nextReasons[input.transformId] = input.reason;
-            ctx.set(reasonKey, nextReasons);
-          }
-        } else if (
-          input.status !== "ready" &&
-          recReasons &&
-          Object.hasOwn(recReasons, input.transformId)
+        if (
+          input.reason !== undefined ||
+          prev === "failed" ||
+          isReasonRequiredStatus(prev)
         ) {
-          const nextReasons = { ...recReasons };
-          delete nextReasons[input.transformId];
-          if (Object.keys(nextReasons).length > 0)
-            ctx.set(reasonKey, nextReasons);
-          else ctx.clear(reasonKey);
+          const reasonKey = "recReason:" + input.archiveId;
+          const reasons =
+            (await ctx.get<Record<string, string>>(reasonKey)) ?? {};
+          const before = reasons[input.transformId];
+          if (input.reason !== undefined)
+            reasons[input.transformId] = input.reason;
+          else if (input.status !== "ready") delete reasons[input.transformId];
+          if (reasons[input.transformId] !== before) {
+            if (Object.keys(reasons).length > 0) ctx.set(reasonKey, reasons);
+            else ctx.clear(reasonKey);
+          }
         }
         return updated;
       },
@@ -1485,12 +1459,7 @@ export const datasetTracker = r.object({
             index: start + i,
           };
           items.push(item);
-          if (
-            status === "skipped" ||
-            status === "rejected" ||
-            status === "blocked" ||
-            status === "failed"
-          ) {
+          if (isReasonRequiredStatus(status) || status === "failed") {
             reasonReads.push({
               item,
               read: ctx.get<Record<string, string>>(

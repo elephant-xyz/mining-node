@@ -941,8 +941,7 @@ export function services(
                         ),
                       )
                       .status();
-                    if (twStatus?.blocked || (twStatus?.nextRetryAt ?? 0) > now)
-                      continue;
+                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
                   }
                   dispatchTransform(ctx, {
                     c: sharedCounty,
