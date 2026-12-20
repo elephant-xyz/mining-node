@@ -11,6 +11,7 @@ import {
   readConfig,
   resolveAssemblyConfig,
   resolveSourceConfig,
+  settingsOf,
 } from "../src/config.ts";
 import { resolveCounty } from "../src/fips.ts";
 import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
@@ -27,6 +28,36 @@ const base = (counties: Record<string, unknown>) =>
       counties,
     }),
   );
+
+test("legacy assignments without dataGroup retain the same serialized settings as explicit Mortgage", () => {
+  for (const handler of [
+    { prepare: { source: "portal.example" } },
+    {
+      packagePath: "/tmp/fixture.zip",
+      sha256: "a".repeat(64),
+      docTypes: ["MTG"],
+    },
+  ]) {
+    const entry = {
+      enabled: true,
+      owner: "studio",
+      state: "AZ",
+      site: "portal",
+      hosts: ["portal.example"],
+      backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+      ...handler,
+    };
+    const implicit = base({ pinal: entry }).counties.pinal;
+    const explicit = base({ pinal: { ...entry, dataGroup: "Mortgage" } })
+      .counties.pinal;
+    // In-flight workers compare JSON, and the fleet hashes that exact encoding.
+    assert.equal(JSON.stringify(implicit), JSON.stringify(explicit));
+    assert.equal(
+      settingsOf({ ...implicit, county: "pinal" }),
+      settingsOf({ ...explicit, county: "pinal" }),
+    );
+  }
+});
 
 test("parses a multi-group county without legacy Mortgage fallback and round-trips cleanly", () => {
   const cfg = base({

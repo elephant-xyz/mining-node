@@ -183,7 +183,10 @@ const source = z
     // carried to every step: transform, the Atlas group, the heartbeat. The
     // node itself never branches on it. Defaults to Mortgage only for legacy
     // single-group configs written before this field.
-    dataGroup: dataGroupName.optional(),
+    // Reserve the original key position even when omitted. Legacy workers
+    // compare the serialized assignment, so appending the default later
+    // would make unchanged counties look reassigned across an upgrade.
+    dataGroup: dataGroupName.optional().transform((name) => name ?? null),
     dataGroups: z.array(dataGroupName).min(1).optional(),
     sources: z.record(logicalId, sourceOverride).optional(),
     assembly: z.record(logicalId, assemblyOverride).optional(),
