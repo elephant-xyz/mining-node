@@ -262,3 +262,20 @@ test("a county mines a list or dates, not both", () => {
     /missing schedule/,
   );
 });
+
+test("verification publication needs a distinct safe ID, live uploads and no replacement", () => {
+  const settings = {
+    enabled: true,
+    dryRun: false,
+    onBackfillEnd: true,
+    verificationId: "check-49",
+  };
+  assert.equal(
+    load(settings).counties.duval.publish?.verificationId,
+    settings.verificationId,
+  );
+  for (const bad of ["", "../production", "a/b", "A B", null, 123])
+    assert.throws(() => load({ ...settings, verificationId: bad }));
+  assert.throws(() => load({ ...settings, dryRun: true }));
+  assert.throws(() => load({ ...settings, allowReplace: true }));
+});
