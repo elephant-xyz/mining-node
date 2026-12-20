@@ -118,18 +118,14 @@ export function planFingerprint(
 ): string {
   const canonical = canonicalCounty(name, c);
   const subset = validateVerificationSubset(name, c);
-  return JSON.stringify(
-    subset
-      ? [
-          c.state,
-          canonical.county,
-          canonical.fips,
-          c.dataGroups,
-          c.generation,
-          subset.digest,
-        ]
-      : [c.state, canonical.county, canonical.fips, c.dataGroups, c.generation],
-  );
+  return JSON.stringify([
+    c.state,
+    canonical.county,
+    canonical.fips,
+    c.dataGroups,
+    c.generation,
+    ...(subset ? [subset.digest] : []),
+  ]);
 }
 
 export function fingerprintVerificationSubset(
@@ -152,7 +148,6 @@ export function validatePlannedVerificationSubset(
 ): void {
   const subset = validateVerificationSubset(name, c);
   if (!subset) return;
-  const assemblySet = new Set(subset.assemblyDatasets);
   for (const datasetId of subset.assemblyDatasets) {
     if (
       !Object.hasOwn(plan.datasets, datasetId) ||
@@ -163,17 +158,14 @@ export function validatePlannedVerificationSubset(
       );
   }
   for (const sourceId of subset.sources) {
-    if (!Object.hasOwn(plan.sources, sourceId))
-      throw Error(
-        `${name}.${sourceId} ${VERIFICATION_IDS_PARAM} requires matching planned assembly ${VERIFICATION_IDS_PARAM}`,
-      );
     const consumers = Object.entries(plan.datasets).filter(([, ds]) =>
       ds.sources.includes(sourceId),
     );
     if (
+      !Object.hasOwn(plan.sources, sourceId) ||
       !consumers.length ||
       consumers.some(
-        ([datasetId, ds]) => !ds.assemble || !assemblySet.has(datasetId),
+        ([datasetId]) => !subset.assemblyDatasets.includes(datasetId),
       )
     )
       throw Error(

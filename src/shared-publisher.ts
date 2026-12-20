@@ -19,7 +19,6 @@ import {
 } from "./cli-publish.ts";
 import {
   isSharedInputCounty,
-  validateVerificationSubset,
   verificationSubsetDigest,
   type Config,
   type CountyConfig,
@@ -238,25 +237,14 @@ async function enforceWorkDirScope(
   verificationSubset?: string,
 ): Promise<void> {
   const scopeFile = join(work, "verification-scope.json");
-  const scopeStat = await lstat(scopeFile).catch(() => null);
-  if (scopeStat) {
-    if (!scopeStat.isFile())
-      throw new Blocked(
-        "Invalid verification subset scope marker in publisher work directory; use a dedicated working directory",
-      );
-    let parsed: { verificationSubset?: unknown };
-    try {
-      parsed = JSON.parse(await readFile(scopeFile, "utf8")) as {
-        verificationSubset?: unknown;
-      };
-    } catch {
-      throw new Blocked(
-        "Unreadable verification subset scope marker in publisher work directory; use a dedicated working directory",
-      );
-    }
+  const stored = await readJson<{ verificationSubset?: unknown } | undefined>(
+    scopeFile,
+    undefined,
+  ).catch(() => null);
+  if (stored !== undefined) {
     if (
-      typeof parsed?.verificationSubset !== "string" ||
-      parsed.verificationSubset !== verificationSubset
+      typeof stored?.verificationSubset !== "string" ||
+      stored.verificationSubset !== verificationSubset
     )
       throw new Blocked(
         "Verification subset scope mismatch in publisher work directory; use a dedicated working directory",
@@ -264,8 +252,7 @@ async function enforceWorkDirScope(
     return;
   }
   if (!verificationSubset) return;
-  const existingCatalog = await lstat(catalogDbPath(work)).catch(() => null);
-  if (existingCatalog)
+  if (await lstat(catalogDbPath(work)).catch(() => null))
     throw new Blocked(
       "Cannot reuse county-wide publisher work directory for a verification subset; use a dedicated working directory",
     );
@@ -342,19 +329,14 @@ function workDirFor(root: string, fips: string, gKey: string): string {
 
 export const ownerKey = (name: string) => "progress/owners/" + name + ".json";
 
-export const ownerMarker = (
-  c: CountyConfig | { owner: string; generation: number },
-) => {
-  const verificationSubset =
-    "dataGroups" in c ? verificationSubsetDigest(c) : undefined;
-  return Buffer.from(
-    JSON.stringify(
-      verificationSubset
-        ? { nodeId: c.owner, generation: c.generation, verificationSubset }
-        : { nodeId: c.owner, generation: c.generation },
-    ),
+export const ownerMarker = (c: CountyConfig) =>
+  Buffer.from(
+    JSON.stringify({
+      nodeId: c.owner,
+      generation: c.generation,
+      verificationSubset: verificationSubsetDigest(c),
+    }),
   );
-};
 
 function verifySlotBinding(
   key: string,
@@ -484,16 +466,7 @@ export function sharedPublisher(deps: {
     if (!c.enabled || !c.publish?.enabled)
       return inactive("Publishing is not enabled");
     if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
-    let verificationSubset: string | undefined;
-    try {
-      verificationSubset = validateVerificationSubset(entryName, c)?.digest;
-    } catch (e) {
-      return {
-        ok: false,
-        kind: "blocked",
-        reason: e instanceof Error ? e.message : String(e),
-      };
-    }
+    const verificationSubset = verificationSubsetDigest(c, entryName);
     const storedOwner = await deps.archive.get(ownerKey(entryName));
     if (!storedOwner?.equals(ownerMarker(c)))
       return inactive("Storage ownership marker mismatch");
@@ -708,12 +681,7 @@ export function sharedPublisher(deps: {
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
     ) => withCatalog(work, expected, verificationSubset, fn);
 
-    const hasPriorScope =
-      s.county !== undefined ||
-      s.legacyAdoption?.checked === true ||
-      s.activePin !== undefined ||
-      s.verificationSubset !== undefined;
-    if (hasPriorScope && s.verificationSubset !== verificationSubset)
+    if (s.county !== undefined && s.verificationSubset !== verificationSubset)
       return recordFailure(
         ctx,
         s,
@@ -726,22 +694,7 @@ export function sharedPublisher(deps: {
         },
         now,
       );
-    if (verificationSubset) {
-      if (!publish.dryRun || publish.allowReplace)
-        return recordFailure(
-          ctx,
-          s,
-          assignment,
-          {
-            ok: false,
-            kind: "blocked",
-            error:
-              "Verification subset requires explicit publish.dryRun: true and forbids publish.allowReplace",
-          },
-          now,
-        );
-      s.verificationSubset = verificationSubset;
-    }
+    if (verificationSubset) s.verificationSubset = verificationSubset;
 
     s.county = county;
     s.publicationGroup = publicationGroup;

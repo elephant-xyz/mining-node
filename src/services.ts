@@ -516,17 +516,12 @@ export function services(
       !current?.enabled ||
       !isSharedInputCounty(current) ||
       current.owner !== expectedOwner ||
-      current.generation !== generation
+      current.generation !== generation ||
+      verificationSubsetDigest(current, countyName) !== verificationSubset
     )
       return false;
-    try {
-      if (verificationSubsetDigest(current, countyName) !== verificationSubset)
-        return false;
-      const marker = await archive.get(ownerKey(countyName));
-      return Boolean(marker?.equals(ownerMarker(current)));
-    } catch {
-      return false;
-    }
+    const marker = await archive.get(ownerKey(countyName));
+    return Boolean(marker?.equals(ownerMarker(current)));
   };
   const cleaner = inputCleanup({
     artifacts,
@@ -774,20 +769,20 @@ export function services(
               continue;
             }
             const currentSubset = fingerprintVerificationSubset(fingerprint);
-
             let scopeConflict = false;
             for (const key of await ctx.stateKeys()) {
               if (!key.startsWith("plan:")) continue;
               const pinned = await ctx.get<PinnedCountyPlan>(key);
-              if (!pinned) continue;
-              if (key === "plan:" + name || pinned.plan.fips === canonical.fips)
-                if (
-                  fingerprintVerificationSubset(pinned.fingerprint) !==
+              if (
+                pinned &&
+                (key === "plan:" + name ||
+                  pinned.plan.fips === canonical.fips) &&
+                fingerprintVerificationSubset(pinned.fingerprint) !==
                   currentSubset
-                ) {
-                  scopeConflict = true;
-                  break;
-                }
+              ) {
+                scopeConflict = true;
+                break;
+              }
             }
             if (scopeConflict) {
               counties[name] =

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +18,7 @@ import {
   type CountyPlan,
 } from "../src/county-plan.ts";
 import { datasetTrackerKey } from "../src/input-state.ts";
+import type { AtlasClient, Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import {
   ownerKey,
@@ -28,22 +28,26 @@ import {
 } from "../src/shared-publisher.ts";
 import {
   COMMIT_A,
+  cliFlag,
   createRuntimeHarness,
+  fakeAssembleReport,
   fakeAtlas,
   fakePublishCli,
   openGate,
   seedValidatedOutput,
+  sha256,
+  type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
-const makeConfig = (counties: Record<string, unknown>) =>
+const makeConfig = (
+  counties: Record<string, unknown>,
+  storageRoot = "/tmp/verification-subset-test",
+): Config =>
   readConfig(
     JSON.stringify({
       nodeId: "studio",
-      storage: {
-        provider: "filesystem",
-        root: "/tmp/verification-subset-test",
-      },
+      storage: { provider: "filesystem", root: storageRoot },
       counties,
     }),
   );
@@ -57,15 +61,105 @@ const sharedCounty = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+function assertThrowsClean(fn: () => unknown, match: RegExp, forbid: RegExp) {
+  assert.throws(fn, (err: unknown) => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, match);
+    assert.doesNotMatch(err.message, forbid);
+    return true;
+  });
+}
+
+function bulkAssembledPlan(
+  county: string,
+  fips: string,
+  sources: Record<string, { mode: "bulk"; host: string }>,
+): CountyPlan {
+  return {
+    version: 1,
+    configCommit: COMMIT_A,
+    state: "FL",
+    county,
+    scriptCounty: county.toLowerCase(),
+    fips,
+    dataGroups: ["County", "Tax"],
+    sources,
+    datasets: {
+      parcels: { sources: Object.keys(sources), assemble: "by_parcel" },
+    },
+    transforms: { county: { dataset: "parcels" }, tax: { dataset: "parcels" } },
+    publications: { County: ["county"], Tax: ["tax"] },
+  };
+}
+
+function makePlanReport(plan: CountyPlan) {
+  return {
+    command: "prepare",
+    operation: "plan",
+    input: {
+      state: plan.state,
+      county: plan.scriptCounty,
+      data_groups: plan.dataGroups,
+    },
+    version: 1,
+    config_commit: plan.configCommit,
+    sources: plan.sources,
+    datasets: plan.datasets,
+    transforms: plan.transforms,
+    publications: plan.publications,
+  };
+}
+
+function zipBytes(name: string, body: string): Buffer {
+  const z = new AdmZip();
+  z.addFile(name, Buffer.from(body));
+  return z.toBuffer();
+}
+
+function boot(opts: {
+  initial: Config;
+  load?: () => Promise<Config>;
+  root: string;
+  cli: Cli;
+  version?: string;
+  atlas?: AtlasClient;
+  hooks?: HarnessHooks;
+}) {
+  return createRuntimeHarness(
+    services(
+      opts.initial,
+      "http://127.0.0.1:18080",
+      opts.load ?? (async () => opts.initial),
+      {
+        root: opts.root,
+        gate: openGate,
+        resolve: async () => ({
+          cli: opts.cli,
+          version: opts.version ?? "2.11.0-test",
+        }),
+        atlas: opts.atlas,
+      },
+    ).definitions as unknown as ServiceDef[],
+    opts.hooks,
+  );
+}
+
+const fleetCounties = async (h: ReturnType<typeof createRuntimeHarness>) =>
+  (
+    await h.invoke<{ counties: Record<string, string> }>(
+      "HarvestFleet",
+      "studio",
+      "status",
+    )
+  ).counties;
+
 test("validates bounded verification_ids centrally, requires explicit dry-run, preserves selectors, and never leaks raw IDs in errors", () => {
-  // 1. Assembly-only subset (e.g. full ZIP inputs filtered in assembly) with explicit publish.dryRun: true.
+  // 1. Assembly-only subset (full ZIP inputs filtered in assembly) with explicit publish.dryRun: true.
   const duvalIds = ["000001", "A1B2c3", "9".repeat(32)];
   const assemblyOnlyCfg = makeConfig({
     duval: sharedCounty({
       assembly: {
-        parcels: {
-          params: { tax_year: 2026, verification_ids: duvalIds },
-        },
+        parcels: { params: { tax_year: 2026, verification_ids: duvalIds } },
       },
       publish: { enabled: true, dryRun: true },
     }),
@@ -80,13 +174,12 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
     resolveSourceConfig(duval, "zip_a").params.verification_ids,
     undefined,
   );
-  // Serialized config round-trips identically.
   assert.deepEqual(
     readConfig(JSON.stringify(assemblyOnlyCfg)),
     assemblyOnlyCfg,
   );
 
-  // 2. Matching sources + assembly sets (different order allowed; exact arrays preserved per target; unfiltered sibling source allowed).
+  // 2. Matching sources + assembly sets (different order allowed; exact arrays preserved; unfiltered sibling allowed).
   const maxIds = Array.from({ length: 25 }, (_, i) => `ID${i + 1}`);
   const reversedMaxIds = [...maxIds].reverse();
   const matchedCfg = makeConfig({
@@ -98,9 +191,7 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
           params: { url: "https://downloads.example.org/sales.zip" },
         },
       },
-      assembly: {
-        parcels: { params: { verification_ids: maxIds } },
-      },
+      assembly: { parcels: { params: { verification_ids: maxIds } } },
       publish: { enabled: false, dryRun: true },
     }),
   });
@@ -123,7 +214,7 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
     maxIds,
   );
 
-  // 3. Normal county without verification_ids remains unchanged (publish optional, dryRun: false allowed).
+  // 3. Normal county without verification_ids remains unchanged.
   const normal = makeConfig({
     duval: sharedCounty({
       assembly: { parcels: { params: { tax_year: 2026 } } },
@@ -133,8 +224,8 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
   assert.equal(normal.counties.duval.publish?.dryRun, false);
   assert.equal(normal.counties.duval.publish?.allowReplace, true);
 
-  // 4. Reject ambiguous county-level params.verification_ids (even when disabled or matching).
-  assert.throws(
+  // 4. Reject ambiguous county-level params.verification_ids.
+  assertThrowsClean(
     () =>
       makeConfig({
         duval: sharedCounty({
@@ -146,16 +237,12 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
           publish: { enabled: true, dryRun: true },
         }),
       }),
-    (err: unknown) => {
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /county params/i);
-      assert.doesNotMatch(err.message, /SECRETID1/);
-      return true;
-    },
+    /county params/i,
+    /SECRETID1/,
   );
 
   // 5. Reject source verification_ids with no matching assembly verification_ids.
-  assert.throws(
+  assertThrowsClean(
     () =>
       makeConfig({
         hillsborough: sharedCounty({
@@ -163,16 +250,12 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
           publish: { enabled: true, dryRun: true },
         }),
       }),
-    (err: unknown) => {
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /matching assembly/i);
-      assert.doesNotMatch(err.message, /SECRETID2/);
-      return true;
-    },
+    /matching assembly/i,
+    /SECRETID2/,
   );
 
-  // 6. Reject mismatched sets across sources and assembly (without leaking raw IDs).
-  assert.throws(
+  // 6. Reject mismatched sets across sources and assembly without leaking raw IDs.
+  assertThrowsClean(
     () =>
       makeConfig({
         hillsborough: sharedCounty({
@@ -189,15 +272,11 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
           publish: { enabled: true, dryRun: true },
         }),
       }),
-    (err: unknown) => {
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /identical/i);
-      assert.doesNotMatch(err.message, /SECRETALPHA|SECRETBETA|SECRETGAMMA/);
-      return true;
-    },
+    /identical/i,
+    /SECRETALPHA|SECRETBETA|SECRETGAMMA/,
   );
 
-  // 7. Reject malformed selector arrays (empty, >25, duplicates, non-string, empty string, >32 chars, non-alnum, non-array).
+  // 7. Reject malformed selector arrays without leaking raw values.
   const invalidValues: unknown[] = [
     null,
     "SECRETRAW",
@@ -217,7 +296,7 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
     [12345],
   ];
   for (const bad of invalidValues) {
-    assert.throws(
+    assertThrowsClean(
       () =>
         makeConfig({
           duval: sharedCounty({
@@ -225,30 +304,22 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
             publish: { enabled: true, dryRun: true },
           }),
         }),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.match(err.message, /verification_ids/i);
-        assert.doesNotMatch(
-          err.message,
-          /SECRETRAW|DUP01|BAD-DASH|BAD_UNDER|BAD SPACE|BAD\.DOT|café1/,
-        );
-        return true;
-      },
+      /verification_ids/i,
+      /SECRETRAW|DUP01|BAD-DASH|BAD_UNDER|BAD SPACE|BAD\.DOT|café1/,
     );
   }
 
-  // 8. Require explicit publish.dryRun: true and forbid publish.allowReplace: true (even when disabled or publish omitted).
-  const badPublishes: Record<string, unknown>[] = [
-    {}, // publish omitted
-    { publish: { enabled: true } }, // implicit dryRun default is not explicit
-    { publish: { enabled: false } }, // implicit dryRun default is not explicit
+  // 8. Require explicit publish.dryRun: true and forbid publish.allowReplace: true.
+  for (const extra of [
+    {},
+    { publish: { enabled: true } },
+    { publish: { enabled: false } },
     { publish: { enabled: true, dryRun: false } },
     { publish: { enabled: false, dryRun: false } },
     { publish: { enabled: true, dryRun: true, allowReplace: true } },
     { publish: { enabled: false, dryRun: true, allowReplace: true } },
-  ];
-  for (const extra of badPublishes) {
-    assert.throws(
+  ]) {
+    assertThrowsClean(
       () =>
         makeConfig({
           duval: sharedCounty({
@@ -259,47 +330,20 @@ test("validates bounded verification_ids centrally, requires explicit dry-run, p
             ...extra,
           }),
         }),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.match(err.message, /dryRun/i);
-        assert.doesNotMatch(err.message, /PARCEL1/);
-        return true;
-      },
+      /dryRun/i,
+      /PARCEL1/,
     );
   }
 });
-
-function bulkAssembledPlan(
-  county: string,
-  fips: string,
-  sources: Record<string, { mode: "bulk"; host: string }>,
-): CountyPlan {
-  return {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "FL",
-    county,
-    scriptCounty: county.toLowerCase(),
-    fips,
-    dataGroups: ["County", "Tax"],
-    sources,
-    datasets: {
-      parcels: { sources: Object.keys(sources), assemble: "by_parcel" },
-    },
-    transforms: {
-      county: { dataset: "parcels" },
-      tax: { dataset: "parcels" },
-    },
-    publications: { County: ["county"], Tax: ["tax"] },
-  };
-}
 
 test("binds verification subset digest into planFingerprint without raw selectors and enforces planned assembly alignment", async () => {
   const normalCfg = makeConfig({
     duval: sharedCounty({ publish: { enabled: true, dryRun: true } }),
   });
-  const normalCounty = normalCfg.counties.duval as SharedInputCountyConfig;
-  const normalFp = planFingerprint("duval", normalCounty);
+  const normalFp = planFingerprint(
+    "duval",
+    normalCfg.counties.duval as SharedInputCountyConfig,
+  );
   assert.deepEqual(JSON.parse(normalFp), [
     "FL",
     "duval",
@@ -308,42 +352,27 @@ test("binds verification subset digest into planFingerprint without raw selector
     1,
   ]);
 
-  const subsetACfg = makeConfig({
-    duval: sharedCounty({
-      assembly: {
-        parcels: { params: { verification_ids: ["SECRET01", "SECRET02"] } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-  });
-  const subsetAReorderedCfg = makeConfig({
-    duval: sharedCounty({
-      assembly: {
-        parcels: { params: { verification_ids: ["SECRET02", "SECRET01"] } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-  });
-  const subsetBCfg = makeConfig({
-    duval: sharedCounty({
-      assembly: {
-        parcels: { params: { verification_ids: ["SECRET01", "SECRET03"] } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-  });
-
+  const subsetCfgFor = (ids: string[]) =>
+    makeConfig({
+      duval: sharedCounty({
+        assembly: { parcels: { params: { verification_ids: ids } } },
+        publish: { enabled: true, dryRun: true },
+      }),
+    });
+  const subsetACfg = subsetCfgFor(["SECRET01", "SECRET02"]);
   const fpA = planFingerprint(
     "duval",
     subsetACfg.counties.duval as SharedInputCountyConfig,
   );
   const fpAReordered = planFingerprint(
     "duval",
-    subsetAReorderedCfg.counties.duval as SharedInputCountyConfig,
+    subsetCfgFor(["SECRET02", "SECRET01"]).counties
+      .duval as SharedInputCountyConfig,
   );
   const fpB = planFingerprint(
     "duval",
-    subsetBCfg.counties.duval as SharedInputCountyConfig,
+    subsetCfgFor(["SECRET01", "SECRET03"]).counties
+      .duval as SharedInputCountyConfig,
   );
 
   assert.notEqual(fpA, normalFp);
@@ -354,7 +383,6 @@ test("binds verification subset digest into planFingerprint without raw selector
   assert.equal(parsedFpA.length, 6);
   assert.match(String(parsedFpA[5]), /^[0-9a-f]{64}$/);
 
-  // Assembly-only plan (3 full bulk ZIPs + assembly.parcels verification_ids) passes.
   const duvalPlan = bulkAssembledPlan("Duval", "12031", {
     zip_a: { mode: "bulk", host: "downloads.example.org" },
     zip_b: { mode: "bulk", host: "downloads.example.org" },
@@ -367,7 +395,6 @@ test("binds verification subset digest into planFingerprint without raw selector
     duvalPlan,
   );
 
-  // Matching ArcGIS sources + unfiltered sales ZIP + assembly.parcels passes.
   const hillsCfg = makeConfig({
     hillsborough: sharedCounty({
       sources: {
@@ -395,12 +422,9 @@ test("binds verification subset digest into planFingerprint without raw selector
     hillsPlan,
   );
 
-  // Reject assembly verification_ids targeting unknown dataset (e.g. typo).
   const typoAssemblyCfg = makeConfig({
     duval: sharedCounty({
-      assembly: {
-        parcel: { params: { verification_ids: ["SECRET01"] } },
-      },
+      assembly: { parcel: { params: { verification_ids: ["SECRET01"] } } },
       publish: { enabled: true, dryRun: true },
     }),
   });
@@ -415,15 +439,12 @@ test("binds verification subset digest into planFingerprint without raw selector
     /assembled dataset/i,
   );
 
-  // Reject source verification_ids when source is not in the planned graph.
   const unknownSourceCfg = makeConfig({
     hillsborough: sharedCounty({
       sources: {
         missing_layer: { params: { verification_ids: ["SECRET01"] } },
       },
-      assembly: {
-        parcels: { params: { verification_ids: ["SECRET01"] } },
-      },
+      assembly: { parcels: { params: { verification_ids: ["SECRET01"] } } },
       publish: { enabled: true, dryRun: true },
     }),
   });
@@ -438,19 +459,11 @@ test("binds verification subset digest into planFingerprint without raw selector
     /planned assembly/i,
   );
 
-  // Reject source verification_ids feeding a planned dataset that lacks assembly verification_ids.
   const mixedPlan: CountyPlan = {
-    version: 1,
-    configCommit: COMMIT_A,
-    state: "FL",
-    county: "Hillsborough",
-    scriptCounty: "hillsborough",
-    fips: "12057",
-    dataGroups: ["County", "Tax"],
-    sources: {
+    ...bulkAssembledPlan("Hillsborough", "12057", {
       layer_a: { mode: "bulk", host: "services.example.org" },
       layer_b: { mode: "bulk", host: "services.example.org" },
-    },
+    }),
     datasets: {
       raw_pass: { sources: ["layer_a"] },
       parcels: { sources: ["layer_a", "layer_b"], assemble: "by_parcel" },
@@ -459,7 +472,6 @@ test("binds verification subset digest into planFingerprint without raw selector
       county: { dataset: "raw_pass" },
       tax: { dataset: "parcels" },
     },
-    publications: { County: ["county"], Tax: ["tax"] },
   };
   await assert.rejects(
     () =>
@@ -473,30 +485,6 @@ test("binds verification subset digest into planFingerprint without raw selector
   );
 });
 
-function zipBytes(name: string, body: string): Buffer {
-  const z = new AdmZip();
-  z.addFile(name, Buffer.from(body));
-  return z.toBuffer();
-}
-
-function makePlanReport(plan: CountyPlan) {
-  return {
-    command: "prepare",
-    operation: "plan",
-    input: {
-      state: plan.state,
-      county: plan.scriptCounty,
-      data_groups: plan.dataGroups,
-    },
-    version: 1,
-    config_commit: plan.configCommit,
-    sources: plan.sources,
-    datasets: plan.datasets,
-    transforms: plan.transforms,
-    publications: plan.publications,
-  };
-}
-
 test("binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-subset-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
@@ -504,33 +492,29 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   const workRoot = join(tmp, "work");
   const rawIds = ["RAW001", "RAW002"];
 
-  const buildCfg = (counties: Record<string, unknown>): Config =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root: storageRoot },
-        counties,
+  const normalCfg = makeConfig(
+    {
+      hillsborough: sharedCounty({ publish: { enabled: true, dryRun: false } }),
+    },
+    storageRoot,
+  );
+  const subsetCfg = makeConfig(
+    {
+      hillsborough: sharedCounty({
+        sources: {
+          layer_a: { params: { verification_ids: rawIds } },
+          sales_zip: {
+            params: { url: "https://downloads.example.org/sales.zip" },
+          },
+        },
+        assembly: { parcels: { params: { verification_ids: rawIds } } },
+        publish: { enabled: true, dryRun: true },
       }),
-    );
+    },
+    storageRoot,
+  );
 
   // 1. ownerMarker stays byte-for-byte unchanged for normal counties and stores only a digest for subset counties.
-  const normalCfg = buildCfg({
-    hillsborough: sharedCounty({ publish: { enabled: true, dryRun: false } }),
-  });
-  const subsetCfg = buildCfg({
-    hillsborough: sharedCounty({
-      sources: {
-        layer_a: { params: { verification_ids: rawIds } },
-        sales_zip: {
-          params: { url: "https://downloads.example.org/sales.zip" },
-        },
-      },
-      assembly: {
-        parcels: { params: { verification_ids: rawIds } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-  });
   const normalMarker = ownerMarker(normalCfg.counties.hillsborough);
   const subsetMarker = ownerMarker(subsetCfg.counties.hillsborough);
   assert.equal(
@@ -540,8 +524,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   assert.notEqual(subsetMarker.toString("utf8"), normalMarker.toString("utf8"));
   assert.doesNotMatch(subsetMarker.toString("utf8"), /RAW001|RAW002/);
   const parsedMarker = JSON.parse(subsetMarker.toString("utf8")) as {
-    nodeId: string;
-    generation: number;
     verificationSubset?: string;
   };
   assert.match(parsedMarker.verificationSubset ?? "", /^[0-9a-f]{64}$/);
@@ -553,19 +535,18 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
 
   const observedPrepareParams: Record<string, unknown> = {};
   let observedAssembleParams: unknown;
-  const fakeCli = async (args: string[]) => {
+  const fakeCli: Cli = async (args) => {
     if (args[0] === "prepare" && args.includes("--plan"))
       return { ok: true, report: makePlanReport(hillsPlan) };
     if (args[0] === "prepare" && args[1] === "fetch") {
-      const sourceId = args[args.indexOf("--source") + 1];
+      const sourceId = cliFlag(args, "--source");
       const paramsIdx = args.indexOf("--params");
       observedPrepareParams[sourceId] =
         paramsIdx >= 0
           ? JSON.parse(await readFile(args[paramsIdx + 1], "utf8"))
           : {};
-      const outPath = args[args.indexOf("--output-zip") + 1];
       await writeFile(
-        outPath,
+        cliFlag(args, "--output-zip"),
         zipBytes(`${sourceId}.json`, `{"src":"${sourceId}"}`),
       );
       return { ok: true, report: { command: "prepare", fetched: 1 } };
@@ -576,19 +557,17 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
         paramsIdx >= 0
           ? JSON.parse(await readFile(args[paramsIdx + 1], "utf8"))
           : {};
-      const outDir = args[args.indexOf("--output") + 1];
+      const outDir = cliFlag(args, "--output");
+      const inputsPath = cliFlag(args, "--inputs");
       const recKey = "parcel-RAW001";
-      const digest = createHash("sha256").update(recKey).digest("hex");
+      const digest = sha256(recKey);
       const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
-      const abs = join(outDir, rel);
+      const payload = zipBytes("parcel.json", `{"id":"RAW001"}`);
       await mkdir(join(outDir, "records", digest.slice(0, 2)), {
         recursive: true,
       });
-      const payload = zipBytes("parcel.json", `{"id":"RAW001"}`);
-      await writeFile(abs, payload);
-      const manifest = JSON.parse(
-        await readFile(args[args.indexOf("--inputs") + 1], "utf8"),
-      ) as {
+      await writeFile(join(outDir, rel), payload);
+      const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
         inputs: {
           source_id: string;
           key: string;
@@ -596,53 +575,44 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
           sha256: string;
         }[];
       };
-      const line = JSON.stringify({
-        record_key: recKey,
-        archive: rel,
-        archive_sha256: createHash("sha256").update(payload).digest("hex"),
-        captures: manifest.inputs.length,
-        sources: manifest.inputs.map((i) => ({
-          source_id: i.source_id,
-          key: i.key,
-          ref: i.ref ?? null,
-          sha256: i.sha256,
-        })),
+      await writeFile(
+        join(outDir, "index.jsonl"),
+        JSON.stringify({
+          record_key: recKey,
+          archive: rel,
+          archive_sha256: sha256(payload),
+          captures: manifest.inputs.length,
+          sources: manifest.inputs.map((i) => ({
+            source_id: i.source_id,
+            key: i.key,
+            ref: i.ref ?? null,
+            sha256: i.sha256,
+          })),
+        }) + "\n",
+      );
+      return fakeAssembleReport({
+        state: "FL",
+        county: "hillsborough",
+        dataset: "parcels",
+        assembler: "by_parcel",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: 1,
+        sources: { layer_a: 1, sales_zip: 1 },
       });
-      await writeFile(join(outDir, "index.jsonl"), line + "\n");
-      return {
-        ok: true,
-        report: {
-          command: "prepare",
-          operation: "assemble",
-          config_commit: COMMIT_A,
-          input: { state: "FL", county: "hillsborough", dataset: "parcels" },
-          script: {
-            step: "assemble",
-            assembler: "by_parcel",
-            state: "FL",
-            county: "hillsborough",
-            commit: COMMIT_A,
-          },
-          count: 1,
-          sources: { layer_a: 1, sales_zip: 1 },
-        },
-      };
     }
     throw Error("Unexpected CLI call: " + args.join(" "));
   };
 
   let activeCfg = subsetCfg;
-  const svc = services(
-    activeCfg,
-    "http://127.0.0.1:18080",
-    async () => activeCfg,
-    {
-      root: workRoot,
-      gate: openGate,
-      resolve: async () => ({ cli: fakeCli, version: "0.2.0" }),
-    },
-  );
-  const h = createRuntimeHarness(svc.definitions as unknown as ServiceDef[]);
+  const h = boot({
+    initial: activeCfg,
+    load: async () => activeCfg,
+    root: workRoot,
+    cli: fakeCli,
+    version: "0.2.0",
+  });
 
   // 2. Reconcile, acquire both bulk sources, and assemble — selectors pass verbatim.
   await h.invoke("HarvestFleet", "studio", "reconcile");
@@ -661,7 +631,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     url: "https://downloads.example.org/sales.zip",
   });
 
-  // Drain assembly (stage -> stage -> manifest -> assemble -> commit -> ack -> done).
   const asmKey = datasetTrackerKey("12057", "parcels", COMMIT_A);
   for (let i = 0; i < 12; i++) {
     const asmMsg = h.sent.find((m) => m.to === "DatasetAssembler");
@@ -670,29 +639,20 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     await h.invoke(asmMsg.to, asmMsg.key, asmMsg.method, asmMsg.input);
   }
   assert.deepEqual(observedAssembleParams, { verification_ids: rawIds });
-  const asmStatus = await h.invoke<{ phase?: string }>(
-    "DatasetAssembler",
-    asmKey,
-    "status",
+  assert.equal(
+    (await h.invoke<{ phase?: string }>("DatasetAssembler", asmKey, "status"))
+      ?.phase,
+    "done",
   );
-  assert.equal(asmStatus?.phase, "done");
   const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
-  assert.ok(
-    cleanupMsgs.length > 0,
-    "expected InputCleanup dispatched after assembly ack",
-  );
+  assert.ok(cleanupMsgs.length > 0);
 
-  // 3a. Live reload removing verification_ids (even with dryRun: false) fails closed without overwriting pinnedPlan.
+  // 3a. Live reload removing verification_ids fails closed without overwriting pinnedPlan.
   h.sent.length = 0;
   activeCfg = normalCfg;
   await h.invoke("HarvestFleet", "studio", "reconcile");
-  const afterRemove = await h.invoke<{ counties: Record<string, string> }>(
-    "HarvestFleet",
-    "studio",
-    "status",
-  );
   assert.match(
-    afterRemove.counties.hillsborough,
+    (await fleetCounties(h)).hillsborough,
     /^config error:.*verification subset/i,
   );
   assert.equal(h.sent.length, 0);
@@ -710,153 +670,112 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     ),
   );
 
-  // 3b. Changing selected IDs fails closed on same Restate without leaking new or old IDs.
-  activeCfg = buildCfg({
-    hillsborough: sharedCounty({
-      sources: {
-        layer_a: { params: { verification_ids: ["RAW001", "RAW999"] } },
-        sales_zip: {
-          params: { url: "https://downloads.example.org/sales.zip" },
-        },
-      },
-      assembly: {
-        parcels: { params: { verification_ids: ["RAW001", "RAW999"] } },
-      },
-      publish: { enabled: true, dryRun: true },
-    }),
-  });
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  const afterChange = await h.invoke<{ counties: Record<string, string> }>(
-    "HarvestFleet",
-    "studio",
-    "status",
-  );
-  assert.match(
-    afterChange.counties.hillsborough,
-    /^config error:.*verification subset/i,
-  );
-  assert.doesNotMatch(
-    afterChange.counties.hillsborough,
-    /RAW001|RAW002|RAW999/,
-  );
-  assert.equal(h.sent.length, 0);
-
-  // 3c. Even if county entry is renamed and owner marker deleted, same Restate fails closed by canonical FIPS!
-  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
-  activeCfg = buildCfg({
-    "hillsborough-full": sharedCounty({
-      fips: "12057",
-      publish: { enabled: true, dryRun: false },
-    }),
-  });
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  const afterRename = await h.invoke<{ counties: Record<string, string> }>(
-    "HarvestFleet",
-    "studio",
-    "status",
-  );
-  assert.match(
-    afterRename.counties["hillsborough-full"],
-    /^config error:.*verification subset/i,
-  );
-  assert.equal(h.sent.length, 0);
-
-  // 3d. Fresh Restate restart pointing at storage with subset owner marker fails closed on owner mismatch when subset removed.
-  await writeFile(join(storageRoot, ownerKey("hillsborough")), subsetMarker);
-  let restartCfg = normalCfg;
-  const restartSvc = services(
-    restartCfg,
-    "http://127.0.0.1:18080",
-    async () => restartCfg,
+  // 3b. Changing selected IDs fails closed without leaking IDs.
+  activeCfg = makeConfig(
     {
-      root: workRoot,
-      gate: openGate,
-      resolve: async () => ({ cli: fakeCli, version: "0.2.0" }),
+      hillsborough: sharedCounty({
+        sources: {
+          layer_a: { params: { verification_ids: ["RAW001", "RAW999"] } },
+          sales_zip: {
+            params: { url: "https://downloads.example.org/sales.zip" },
+          },
+        },
+        assembly: {
+          parcels: { params: { verification_ids: ["RAW001", "RAW999"] } },
+        },
+        publish: { enabled: true, dryRun: true },
+      }),
     },
+    storageRoot,
   );
-  const hRestart = createRuntimeHarness(
-    restartSvc.definitions as unknown as ServiceDef[],
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const afterChange = (await fleetCounties(h)).hillsborough;
+  assert.match(afterChange, /^config error:.*verification subset/i);
+  assert.doesNotMatch(afterChange, /RAW001|RAW002|RAW999/);
+  assert.equal(h.sent.length, 0);
+
+  // 3c. Even if county entry is renamed and owner marker deleted, same Restate fails closed by canonical FIPS.
+  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
+  activeCfg = makeConfig(
+    {
+      "hillsborough-full": sharedCounty({
+        fips: "12057",
+        publish: { enabled: true, dryRun: false },
+      }),
+    },
+    storageRoot,
   );
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.match(
+    (await fleetCounties(h))["hillsborough-full"],
+    /^config error:.*verification subset/i,
+  );
+  assert.equal(h.sent.length, 0);
+
+  // 3d. Fresh Restate restart pointing at storage with subset owner marker fails closed on owner mismatch.
+  await writeFile(join(storageRoot, ownerKey("hillsborough")), subsetMarker);
+  const hRestart = boot({
+    initial: normalCfg,
+    root: workRoot,
+    cli: fakeCli,
+    version: "0.2.0",
+  });
   await hRestart.invoke("HarvestFleet", "studio", "reconcile");
-  const restartStatus = await hRestart.invoke<{
-    counties: Record<string, string>;
-  }>("HarvestFleet", "studio", "status");
-  assert.equal(restartStatus.counties.hillsborough, "owner mismatch");
+  assert.equal((await fleetCounties(hRestart)).hillsborough, "owner mismatch");
   assert.equal(hRestart.sent.length, 0);
 
-  // 3e. Reverse: fresh Restate with subset config pointing at county-wide storage owner marker fails closed!
+  // 3e. Reverse: county-wide run rejects adding verification_ids on same Restate and on fresh Restate with same storage.
   const normalStorage = join(tmp, "normal-storage");
   const normalWork = join(tmp, "normal-work");
-  let normalActive = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root: normalStorage },
-      counties: {
-        hillsborough: sharedCounty({
-          publish: { enabled: true, dryRun: false },
-        }),
-      },
-    }),
-  );
-  const normalSvc = services(
-    normalActive,
-    "http://127.0.0.1:18080",
-    async () => normalActive,
+  let normalActive = makeConfig(
     {
-      root: normalWork,
-      gate: openGate,
-      resolve: async () => ({ cli: fakeCli, version: "0.2.0" }),
+      hillsborough: sharedCounty({ publish: { enabled: true, dryRun: false } }),
     },
+    normalStorage,
   );
-  const hNormal = createRuntimeHarness(
-    normalSvc.definitions as unknown as ServiceDef[],
-  );
+  const hNormal = boot({
+    initial: normalActive,
+    load: async () => normalActive,
+    root: normalWork,
+    cli: fakeCli,
+    version: "0.2.0",
+  });
   await hNormal.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(
     await readFile(join(normalStorage, ownerKey("hillsborough")), "utf8"),
     JSON.stringify({ nodeId: "studio", generation: 1 }),
   );
-  // Now add verification_ids on same Restate -> fails closed!
   hNormal.sent.length = 0;
-  normalActive = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root: normalStorage },
-      counties: {
-        hillsborough: sharedCounty({
-          assembly: { parcels: { params: { verification_ids: rawIds } } },
-          publish: { enabled: true, dryRun: true },
-        }),
-      },
-    }),
+  normalActive = makeConfig(
+    {
+      hillsborough: sharedCounty({
+        assembly: { parcels: { params: { verification_ids: rawIds } } },
+        publish: { enabled: true, dryRun: true },
+      }),
+    },
+    normalStorage,
   );
   await hNormal.invoke("HarvestFleet", "studio", "reconcile");
-  const afterAddSubset = await hNormal.invoke<{
-    counties: Record<string, string>;
-  }>("HarvestFleet", "studio", "status");
   assert.match(
-    afterAddSubset.counties.hillsborough,
+    (await fleetCounties(hNormal)).hillsborough,
     /^config error:.*verification subset/i,
   );
   assert.equal(hNormal.sent.length, 0);
 
-  // And on a fresh Restate pointing at normalStorage with subset config -> owner mismatch!
-  const hFreshSubset = createRuntimeHarness(
-    services(normalActive, "http://127.0.0.1:18080", async () => normalActive, {
-      root: normalWork,
-      gate: openGate,
-      resolve: async () => ({ cli: fakeCli, version: "0.2.0" }),
-    }).definitions as unknown as ServiceDef[],
-  );
+  const hFreshSubset = boot({
+    initial: normalActive,
+    root: normalWork,
+    cli: fakeCli,
+    version: "0.2.0",
+  });
   await hFreshSubset.invoke("HarvestFleet", "studio", "reconcile");
-  const freshSubsetStatus = await hFreshSubset.invoke<{
-    counties: Record<string, string>;
-  }>("HarvestFleet", "studio", "status");
-  assert.equal(freshSubsetStatus.counties.hillsborough, "owner mismatch");
+  assert.equal(
+    (await fleetCounties(hFreshSubset)).hillsborough,
+    "owner mismatch",
+  );
   assert.equal(hFreshSubset.sent.length, 0);
 
-  // 4. Flip during execution: abort InputCleanup if config flipped out of subset scope before deletion.
-  // Even if the storage owner marker was externally rewritten to match normalCfg, the subset cleanup request aborts.
+  // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
   await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
   activeCfg = normalCfg;
   const cleanupRes = await h.invoke<{ outcome: string }>(
@@ -866,6 +785,19 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     cleanupMsgs[0].input,
   );
   assert.equal(cleanupRes.outcome, "owner_changed");
+
+  // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
+  activeCfg = subsetCfg;
+  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
+  await mkdir(join(storageRoot, ownerKey("hillsborough")), { recursive: true });
+  await assert.rejects(() =>
+    h.invoke(
+      cleanupMsgs[0].to,
+      cleanupMsgs[0].key,
+      cleanupMsgs[0].method,
+      cleanupMsgs[0].input,
+    ),
+  );
 });
 
 test("SharedPublisher locks verification subsets to dry-run, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
@@ -879,6 +811,7 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     zip_b: { mode: "bulk", host: "downloads.example.org" },
     zip_c: { mode: "bulk", host: "downloads.example.org" },
   });
+  const planReport = makePlanReport(duvalPlan);
   const duvalCounty = {
     state: "FL",
     county: "duval",
@@ -886,47 +819,42 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     fips: "12031",
   };
   const pubKey = sharedPublisherKey("12031", "County");
+  const duvalCfg = (storageRoot: string, overrides: Record<string, unknown>) =>
+    makeConfig({ duval: sharedCounty(overrides) }, storageRoot);
+  const seed = (
+    root: string,
+    h: ReturnType<typeof createRuntimeHarness>,
+    recordKey: string,
+    payload: string,
+  ) =>
+    seedValidatedOutput({
+      root,
+      h,
+      county: duvalCounty,
+      publicationGroup: "County",
+      datasetId: "parcels",
+      transformId: "county",
+      assembler: "by_parcel",
+      runId: "asm-1",
+      recordKey,
+      payload,
+    });
 
-  const makeCfg = (
-    storageRoot: string,
-    countyOverrides: Record<string, unknown>,
-  ): Config =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root: storageRoot },
-        counties: { duval: sharedCounty(countyOverrides) },
-      }),
-    );
-
-  // 1. Subset dry-run builds locally; even manual SharedPublisher.run({ dryRun: false }) never uploads or opens an Atlas PR.
-  const subsetCfg = makeCfg(storageA, {
+  // 1. Subset dry-run builds locally; manual SharedPublisher.run({ dryRun: false }) never uploads or opens an Atlas PR.
+  const subsetCfg = duvalCfg(storageA, {
     assembly: { parcels: { params: { verification_ids: rawIds } } },
     publish: { enabled: true, dryRun: true },
   });
-  const pubCli1 = fakePublishCli(makePlanReport(duvalPlan));
+  const pubCli1 = fakePublishCli(planReport);
   const atlas1 = fakeAtlas();
-  const h1 = createRuntimeHarness(
-    services(subsetCfg, "http://127.0.0.1:18080", async () => subsetCfg, {
-      root: workDir,
-      gate: openGate,
-      resolve: async () => ({ cli: pubCli1.cli, version: "2.11.0-test" }),
-      atlas: atlas1.atlas,
-    }).definitions as unknown as ServiceDef[],
-  );
-  await h1.invoke("HarvestFleet", "studio", "reconcile");
-  await seedValidatedOutput({
-    root: storageA,
-    h: h1,
-    county: duvalCounty,
-    publicationGroup: "County",
-    datasetId: "parcels",
-    transformId: "county",
-    assembler: "by_parcel",
-    runId: "asm-1",
-    recordKey: "parcel-VERIF100",
-    payload: "sampled-record-1",
+  const h1 = boot({
+    initial: subsetCfg,
+    root: workDir,
+    cli: pubCli1.cli,
+    atlas: atlas1.atlas,
   });
+  await h1.invoke("HarvestFleet", "studio", "reconcile");
+  await seed(storageA, h1, "parcel-VERIF100", "sampled-record-1");
   const dryStatus = await h1.invoke<SharedPublisherStatus>(
     "SharedPublisher",
     pubKey,
@@ -937,7 +865,6 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   assert.equal(pubCli1.uploads.length, 0);
   assert.equal(atlas1.proposals.length, 0);
 
-  // Scope marker in publisher work dir stores only the digest (no raw IDs).
   const scopeRaw = await readFile(
     join(
       workDir,
@@ -955,22 +882,17 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     /^[0-9a-f]{64}$/,
   );
 
-  // 2. Fresh Restate + fresh storage reusing the SAME working directory WITHOUT verification_ids (dryRun: false)
-  // MUST fail closed and NEVER promote sampled catalog.sqlite slots to live Atlas!
-  const storageB = join(tmp, "storage-b");
-  const liveCfg = makeCfg(storageB, {
-    publish: { enabled: true, dryRun: false },
-  });
-  const pubCli2 = fakePublishCli(makePlanReport(duvalPlan));
+  // 2. Fresh Restate + fresh storage reusing workDir without verification_ids (dryRun: false) fails closed.
+  const pubCli2 = fakePublishCli(planReport);
   const atlas2 = fakeAtlas();
-  const h2 = createRuntimeHarness(
-    services(liveCfg, "http://127.0.0.1:18080", async () => liveCfg, {
-      root: workDir,
-      gate: openGate,
-      resolve: async () => ({ cli: pubCli2.cli, version: "2.11.0-test" }),
-      atlas: atlas2.atlas,
-    }).definitions as unknown as ServiceDef[],
-  );
+  const h2 = boot({
+    initial: duvalCfg(join(tmp, "storage-b"), {
+      publish: { enabled: true, dryRun: false },
+    }),
+    root: workDir,
+    cli: pubCli2.cli,
+    atlas: atlas2.atlas,
+  });
   await h2.invoke("HarvestFleet", "studio", "reconcile");
   const promoteAttempt = await h2.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -984,24 +906,18 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   assert.equal(pubCli2.uploads.length, 0);
   assert.equal(atlas2.proposals.length, 0);
 
-  // 3. Reusing the SAME work dir with DIFFERENT verification_ids also fails closed.
-  const storageC = join(tmp, "storage-c");
-  const subset2Cfg = makeCfg(storageC, {
-    assembly: {
-      parcels: { params: { verification_ids: ["VERIF100", "VERIF999"] } },
-    },
-    publish: { enabled: true, dryRun: true },
+  // 3. Reusing workDir with different verification_ids also fails closed.
+  const h3 = boot({
+    initial: duvalCfg(join(tmp, "storage-c"), {
+      assembly: {
+        parcels: { params: { verification_ids: ["VERIF100", "VERIF999"] } },
+      },
+      publish: { enabled: true, dryRun: true },
+    }),
+    root: workDir,
+    cli: fakePublishCli(planReport).cli,
+    atlas: fakeAtlas().atlas,
   });
-  const pubCli3 = fakePublishCli(makePlanReport(duvalPlan));
-  const atlas3 = fakeAtlas();
-  const h3 = createRuntimeHarness(
-    services(subset2Cfg, "http://127.0.0.1:18080", async () => subset2Cfg, {
-      root: workDir,
-      gate: openGate,
-      resolve: async () => ({ cli: pubCli3.cli, version: "2.11.0-test" }),
-      atlas: atlas3.atlas,
-    }).definitions as unknown as ServiceDef[],
-  );
   await h3.invoke("HarvestFleet", "studio", "reconcile");
   const diffSubsetStatus = await h3.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1016,64 +932,40 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     /VERIF100|VERIF200|VERIF999/,
   );
 
-  // 4. Reverse: reusing a county-wide publisher work dir (existing catalog.sqlite, no scope marker) for a subset fails closed.
+  // 4. Reverse: reusing a county-wide publisher work dir (existing catalog.sqlite) for a subset fails closed.
   const fullWork = join(tmp, "full-work");
   const fullStorage = join(tmp, "full-storage");
-  const fullCfg = makeCfg(fullStorage, {
-    publish: { enabled: true, dryRun: true },
+  const h4 = boot({
+    initial: duvalCfg(fullStorage, {
+      publish: { enabled: true, dryRun: true },
+    }),
+    root: fullWork,
+    cli: fakePublishCli(planReport).cli,
+    atlas: fakeAtlas().atlas,
   });
-  const pubCli4 = fakePublishCli(makePlanReport(duvalPlan));
-  const h4 = createRuntimeHarness(
-    services(fullCfg, "http://127.0.0.1:18080", async () => fullCfg, {
-      root: fullWork,
-      gate: openGate,
-      resolve: async () => ({ cli: pubCli4.cli, version: "2.11.0-test" }),
-      atlas: fakeAtlas().atlas,
-    }).definitions as unknown as ServiceDef[],
-  );
   await h4.invoke("HarvestFleet", "studio", "reconcile");
-  await seedValidatedOutput({
-    root: fullStorage,
-    h: h4,
-    county: duvalCounty,
-    publicationGroup: "County",
-    datasetId: "parcels",
-    transformId: "county",
-    assembler: "by_parcel",
-    runId: "asm-1",
-    recordKey: "parcel-FULL1",
-    payload: "full-record-1",
-  });
-  const fullDry = await h4.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
+  await seed(fullStorage, h4, "parcel-FULL1", "full-record-1");
+  assert.equal(
+    (
+      await h4.invoke<SharedPublisherStatus>(
+        "SharedPublisher",
+        pubKey,
+        "run",
+        null,
+      )
+    ).stage,
+    "dry-run",
   );
-  assert.equal(fullDry.stage, "dry-run");
 
-  // Fresh Restate + fresh storage with subset reusing fullWork fails closed!
-  const subsetReuseStorage = join(tmp, "subset-reuse-storage");
-  const subsetReuseCfg = makeCfg(subsetReuseStorage, {
-    assembly: { parcels: { params: { verification_ids: rawIds } } },
-    publish: { enabled: true, dryRun: true },
+  const h5 = boot({
+    initial: duvalCfg(join(tmp, "subset-reuse-storage"), {
+      assembly: { parcels: { params: { verification_ids: rawIds } } },
+      publish: { enabled: true, dryRun: true },
+    }),
+    root: fullWork,
+    cli: fakePublishCli(planReport).cli,
+    atlas: fakeAtlas().atlas,
   });
-  const h5 = createRuntimeHarness(
-    services(
-      subsetReuseCfg,
-      "http://127.0.0.1:18080",
-      async () => subsetReuseCfg,
-      {
-        root: fullWork,
-        gate: openGate,
-        resolve: async () => ({
-          cli: fakePublishCli(makePlanReport(duvalPlan)).cli,
-          version: "2.11.0-test",
-        }),
-        atlas: fakeAtlas().atlas,
-      },
-    ).definitions as unknown as ServiceDef[],
-  );
   await h5.invoke("HarvestFleet", "studio", "reconcile");
   const reuseFullStatus = await h5.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1086,7 +978,6 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
 
   // 5. Legacy adoption guard: subset run refuses to adopt legacy publish-runs/<entry>/<groupKey>.
   const legacyWork = join(tmp, "legacy-work");
-  const legacyStorage = join(tmp, "legacy-storage");
   await mkdir(
     join(legacyWork, "publish-runs", "duval", "county", "validated"),
     {
@@ -1097,21 +988,15 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
     join(legacyWork, "publish-runs", "duval", "county", "state.json"),
     JSON.stringify({ cids: [] }),
   );
-  const legacySubCfg = makeCfg(legacyStorage, {
-    assembly: { parcels: { params: { verification_ids: rawIds } } },
-    publish: { enabled: true, dryRun: true },
+  const h6 = boot({
+    initial: duvalCfg(join(tmp, "legacy-storage"), {
+      assembly: { parcels: { params: { verification_ids: rawIds } } },
+      publish: { enabled: true, dryRun: true },
+    }),
+    root: legacyWork,
+    cli: fakePublishCli(planReport).cli,
+    atlas: fakeAtlas().atlas,
   });
-  const h6 = createRuntimeHarness(
-    services(legacySubCfg, "http://127.0.0.1:18080", async () => legacySubCfg, {
-      root: legacyWork,
-      gate: openGate,
-      resolve: async () => ({
-        cli: fakePublishCli(makePlanReport(duvalPlan)).cli,
-        version: "2.11.0-test",
-      }),
-      atlas: fakeAtlas().atlas,
-    }).definitions as unknown as ServiceDef[],
-  );
   await h6.invoke("HarvestFleet", "studio", "reconcile");
   const legacyBlocked = await h6.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1122,108 +1007,43 @@ test("SharedPublisher locks verification subsets to dry-run, blocks scope promot
   assert.equal(legacyBlocked.stage, "blocked");
   assert.match(legacyBlocked.error ?? "", /legacy/i);
 
-  // 6. Side-effect guard across mid-run flip: flipping a live run to subset before upload aborts with zero uploads & zero PRs.
-  const flipWork = join(tmp, "flip-work");
-  const flipStorage = join(tmp, "flip-storage");
-  let flipCfg = makeCfg(flipStorage, {
-    publish: { enabled: true, dryRun: false },
-  });
-  const pubCliFlip = fakePublishCli(makePlanReport(duvalPlan));
-  const atlasFlip = fakeAtlas();
-  const hFlip = createRuntimeHarness(
-    services(flipCfg, "http://127.0.0.1:18080", async () => flipCfg, {
-      root: flipWork,
-      gate: openGate,
-      resolve: async () => ({ cli: pubCliFlip.cli, version: "2.11.0-test" }),
+  // 6 & 7. Side-effect guards across mid-run flip before upload and before Atlas PR proposal.
+  for (const stepName of ["upload-artifacts", "propose-pr"] as const) {
+    const stepWork = join(tmp, `flip-${stepName}-work`);
+    const stepStorage = join(tmp, `flip-${stepName}-storage`);
+    let flipCfg = duvalCfg(stepStorage, {
+      publish: { enabled: true, dryRun: false },
+    });
+    const pubCliFlip = fakePublishCli(planReport);
+    const atlasFlip = fakeAtlas();
+    const hFlip = boot({
+      initial: flipCfg,
+      load: async () => flipCfg,
+      root: stepWork,
+      cli: pubCliFlip.cli,
       atlas: atlasFlip.atlas,
-    }).definitions as unknown as ServiceDef[],
-    {
-      beforeRun: (_svc, _key, name) => {
-        if (name === "upload-artifacts") {
-          flipCfg = makeCfg(flipStorage, {
-            assembly: { parcels: { params: { verification_ids: rawIds } } },
-            publish: { enabled: true, dryRun: true },
-          });
-        }
+      hooks: {
+        beforeRun: (_svc, _key, name) => {
+          if (name === stepName) {
+            flipCfg = duvalCfg(stepStorage, {
+              assembly: { parcels: { params: { verification_ids: rawIds } } },
+              publish: { enabled: true, dryRun: true },
+            });
+          }
+        },
       },
-    },
-  );
-  await hFlip.invoke("HarvestFleet", "studio", "reconcile");
-  await seedValidatedOutput({
-    root: flipStorage,
-    h: hFlip,
-    county: duvalCounty,
-    publicationGroup: "County",
-    datasetId: "parcels",
-    transformId: "county",
-    assembler: "by_parcel",
-    runId: "asm-1",
-    recordKey: "parcel-LIVE1",
-    payload: "live-record-1",
-  });
-  const flipStatus = await hFlip.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
-  assert.equal(flipStatus.stage, "idle");
-  assert.equal(pubCliFlip.uploads.length, 0);
-  assert.equal(atlasFlip.proposals.length, 0);
-
-  // 7. Side-effect guard right before Atlas PR proposal: flipping a live run to subset before propose-pr opens zero PRs.
-  const flipProposeWork = join(tmp, "flip-propose-work");
-  const flipProposeStorage = join(tmp, "flip-propose-storage");
-  let flipProposeCfg = makeCfg(flipProposeStorage, {
-    publish: { enabled: true, dryRun: false },
-  });
-  const pubCliPropose = fakePublishCli(makePlanReport(duvalPlan));
-  const atlasPropose = fakeAtlas();
-  const hFlipPropose = createRuntimeHarness(
-    services(
-      flipProposeCfg,
-      "http://127.0.0.1:18080",
-      async () => flipProposeCfg,
-      {
-        root: flipProposeWork,
-        gate: openGate,
-        resolve: async () => ({
-          cli: pubCliPropose.cli,
-          version: "2.11.0-test",
-        }),
-        atlas: atlasPropose.atlas,
-      },
-    ).definitions as unknown as ServiceDef[],
-    {
-      beforeRun: (_svc, _key, name) => {
-        if (name === "propose-pr") {
-          flipProposeCfg = makeCfg(flipProposeStorage, {
-            assembly: { parcels: { params: { verification_ids: rawIds } } },
-            publish: { enabled: true, dryRun: true },
-          });
-        }
-      },
-    },
-  );
-  await hFlipPropose.invoke("HarvestFleet", "studio", "reconcile");
-  await seedValidatedOutput({
-    root: flipProposeStorage,
-    h: hFlipPropose,
-    county: duvalCounty,
-    publicationGroup: "County",
-    datasetId: "parcels",
-    transformId: "county",
-    assembler: "by_parcel",
-    runId: "asm-1",
-    recordKey: "parcel-LIVE2",
-    payload: "live-record-2",
-  });
-  const flipProposeStatus = await hFlipPropose.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    pubKey,
-    "run",
-    null,
-  );
-  assert.equal(flipProposeStatus.stage, "idle");
-  assert.equal(atlasPropose.proposals.length, 0);
+    });
+    await hFlip.invoke("HarvestFleet", "studio", "reconcile");
+    await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
+    const flipStatus = await hFlip.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      pubKey,
+      "run",
+      null,
+    );
+    assert.equal(flipStatus.stage, "idle");
+    if (stepName === "upload-artifacts")
+      assert.equal(pubCliFlip.uploads.length, 0);
+    assert.equal(atlasFlip.proposals.length, 0);
+  }
 });

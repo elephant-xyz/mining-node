@@ -400,8 +400,12 @@ export type ResolvedSourceConfig = SourceOverrideConfig &
   };
 
 export const VERIFICATION_IDS_PARAM = "verification_ids";
-const VERIFICATION_ID_RE = /^[A-Za-z0-9]{1,32}$/;
 const MAX_VERIFICATION_IDS = 25;
+const verificationIdsSchema = z
+  .array(z.string().regex(/^[A-Za-z0-9]{1,32}$/))
+  .min(1)
+  .max(MAX_VERIFICATION_IDS)
+  .refine((ids) => new Set(ids).size === ids.length);
 
 export type VerificationSubset = {
   digest: string;
@@ -410,33 +414,18 @@ export type VerificationSubset = {
 };
 
 function validateVerificationIds(label: string, value: unknown): string[] {
-  if (
-    !Array.isArray(value) ||
-    value.length < 1 ||
-    value.length > MAX_VERIFICATION_IDS
-  )
+  const parsed = verificationIdsSchema.safeParse(value);
+  if (!parsed.success)
     throw Error(
       `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
     );
-  const seen = new Set<string>();
-  for (const item of value) {
-    if (
-      typeof item !== "string" ||
-      !VERIFICATION_ID_RE.test(item) ||
-      seen.has(item)
-    )
-      throw Error(
-        `${label} ${VERIFICATION_IDS_PARAM} must be an array of 1..${MAX_VERIFICATION_IDS} distinct ASCII alphanumeric IDs (1..32 chars)`,
-      );
-    seen.add(item);
-  }
-  return [...seen].sort();
+  return [...parsed.data].sort();
 }
 
 export function validateVerificationSubset(
   name: string,
   c: SharedInputCountyConfig,
-  rawPublish?: unknown,
+  explicitDryRun = true,
 ): VerificationSubset | undefined {
   if (Object.hasOwn(c.params, VERIFICATION_IDS_PARAM))
     throw Error(
@@ -471,12 +460,6 @@ export function validateVerificationSubset(
       `${name} source ${VERIFICATION_IDS_PARAM} requires matching assembly ${VERIFICATION_IDS_PARAM}`,
     );
   if (!canonical) return undefined;
-  const explicitDryRun =
-    rawPublish === undefined
-      ? c.publish?.dryRun === true
-      : typeof rawPublish === "object" &&
-        rawPublish !== null &&
-        (rawPublish as { dryRun?: unknown }).dryRun === true;
   if (!explicitDryRun || c.publish?.dryRun !== true || c.publish.allowReplace)
     throw Error(
       `${name} ${VERIFICATION_IDS_PARAM} requires explicit publish.dryRun: true and forbids publish.allowReplace`,
@@ -678,9 +661,6 @@ export function checkInteractiveIsolation(
 export function readConfig(yaml: string): Config {
   const raw = parse(yaml, { maxAliasCount: 0 });
   const parsed = schema.parse(raw);
-  const rawCounties =
-    (raw as { counties?: Record<string, { publish?: unknown }> } | null)
-      ?.counties ?? {};
   const counties: Record<string, CountyConfig> = {};
   for (const [name, c] of Object.entries(parsed.counties))
     counties[name] = "dataGroups" in c ? { ...c, site: c.site ?? name } : c;
@@ -696,10 +676,13 @@ export function readConfig(yaml: string): Config {
     )
       throw Error(name + " publish needs this node and a schedule or backfill");
     if (isSharedInputCounty(c)) {
-      const rawPublish = Object.hasOwn(rawCounties, name)
-        ? rawCounties[name]?.publish
-        : undefined;
-      validateVerificationSubset(name, c, rawPublish);
+      const explicitDryRun =
+        (
+          raw as {
+            counties: Record<string, { publish?: { dryRun?: unknown } }>;
+          }
+        ).counties[name]?.publish?.dryRun === true;
+      validateVerificationSubset(name, c, explicitDryRun);
       if (c.enabled) {
         if (c.owner !== cfg.nodeId) throw Error(name + " owner mismatch");
         validateBackfill(name, name, c.backfill);
