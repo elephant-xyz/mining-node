@@ -27,11 +27,8 @@ export const county = sqliteTable("county", {
   state: text().notNull(),
   county: text().notNull(),
   scriptCounty: text("script_county").notNull(),
-  /** Last complete copy from the Restate objects and progress files. */
-  copiedAt: integer("copied_at"),
-  /** Last comparison, and how many records differed then. */
-  comparedAt: integer("compared_at"),
-  differences: integer(),
+  /** Set once the old progress has been copied and checked. */
+  migratedAt: integer("migrated_at"),
 });
 
 /** Where each source's download stands, per config version. */
@@ -43,6 +40,27 @@ export const sources = sqliteTable(
     progress: text({ mode: "json" }).$type<SourceProgress>().notNull(),
   },
   (t) => [primaryKey({ columns: [t.sourceId, t.configCommit] })],
+);
+
+/** Rows still to be fetched. A fetched row moves to `records`. */
+export const requests = sqliteTable(
+  "requests",
+  {
+    sourceId: text("source_id").notNull(),
+    configCommit: text("config_commit").notNull(),
+    runId: text("run_id").notNull(),
+    recordIndex: integer("record_index").notNull(),
+    recordKey: text("record_key").notNull(),
+    row: text().notNull(),
+    attempts: integer().notNull().default(0),
+    nextRetryAt: integer("next_retry_at"),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    primaryKey({
+      columns: [t.sourceId, t.configCommit, t.runId, t.recordIndex],
+    }),
+  ],
 );
 
 /** Every input ZIP: fetched from a source, or assembled from several. */
@@ -62,6 +80,8 @@ export const records = sqliteTable(
     sha256: text().notNull(),
     bytes: integer().notNull(),
     registeredAt: integer("registered_at").notNull(),
+    /** Finished workflow runs, so a retry gets a fresh workflow key. */
+    runs: integer().notNull().default(0),
     cleanupPhase:
       text("cleanup_phase").$type<
         Extract<InputArchiveCleanupPhase, "deleting" | "deleted">

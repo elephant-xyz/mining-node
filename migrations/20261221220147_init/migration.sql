@@ -3,9 +3,7 @@ CREATE TABLE `county` (
 	`state` text NOT NULL,
 	`county` text NOT NULL,
 	`script_county` text NOT NULL,
-	`copied_at` integer,
-	`compared_at` integer,
-	`differences` integer
+	`migrated_at` integer
 );
 --> statement-breakpoint
 CREATE TABLE `datasets` (
@@ -59,12 +57,26 @@ CREATE TABLE `records` (
 	`sha256` text NOT NULL,
 	`bytes` integer NOT NULL,
 	`registered_at` integer NOT NULL,
+	`runs` integer DEFAULT 0 NOT NULL,
 	`cleanup_phase` text,
 	`cleanup_attempt` integer,
 	`cleanup_already_missing` integer,
 	`cleanup_error` text,
 	`cleanup_retry_at` integer,
 	`cleanup_updated_at` integer
+);
+--> statement-breakpoint
+CREATE TABLE `requests` (
+	`source_id` text NOT NULL,
+	`config_commit` text NOT NULL,
+	`run_id` text NOT NULL,
+	`record_index` integer NOT NULL,
+	`record_key` text NOT NULL,
+	`row` text NOT NULL,
+	`attempts` integer DEFAULT 0 NOT NULL,
+	`next_retry_at` integer,
+	`last_error` text,
+	CONSTRAINT `requests_pk` PRIMARY KEY(`source_id`, `config_commit`, `run_id`, `record_index`)
 );
 --> statement-breakpoint
 CREATE TABLE `sources` (
