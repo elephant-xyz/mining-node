@@ -725,7 +725,6 @@ export function heartbeats(
         const blocked =
           tracker?.assembly?.status === "failed" ||
           asmJob?.phase === "failed" ||
-          !!asmJob?.lastError ||
           (asmJob?.blockedUntil ?? 0) > now;
         if (blocked) assemblyBlocked = true;
         const asmDone =
@@ -812,21 +811,24 @@ export function heartbeats(
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
 
+        const upstreamReady = datasetReadyById.get(datasetId) === true;
+        const runnable = (tc?.ready ?? 0) + (tc?.running ?? 0) > 0;
+        // Failed records retry on their own while the rest go on. Only a paused
+        // branch, or having nothing left but retries still in backoff, stops it.
         const blocked =
-          retrying > 0 ||
-          rejected > 0 ||
           blockedHere > 0 ||
-          !!tw?.retryOverflow ||
-          !!tw?.lastError ||
-          (tw?.nextRetryAt ?? 0) > now;
+          (upstreamReady &&
+            !runnable &&
+            retrying > 0 &&
+            (tw?.nextRetryAt ?? 0) > now);
         if (blocked) transformBlocked = true;
 
+        // `expected` includes ready, running and blocked records.
         const doneHere =
-          datasetReadyById.get(datasetId) === true &&
-          !blocked &&
-          (tc?.ready ?? 0) === 0 &&
-          (tc?.running ?? 0) === 0 &&
-          done + skipped >= expected;
+          upstreamReady &&
+          retrying === 0 &&
+          !tw?.retryOverflow &&
+          done + skipped + rejected >= expected;
         if (!doneHere) allTransformsDone = false;
       }
 
@@ -909,6 +911,7 @@ export function heartbeats(
             pub.pinCursor >= transformDoneCount;
           const emptyComplete =
             publishExpected === 0 &&
+            transformRejectedCount === 0 &&
             upstreamDone &&
             allTransformsDone &&
             pub?.stage === "empty";
