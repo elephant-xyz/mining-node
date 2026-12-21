@@ -1372,6 +1372,12 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
   const r5 = await beat();
   assert.equal(r5.length, 3);
   assert.ok(r5.every((x) => x.status === "STOPPED" && x.http === 200));
+  // The stopped groups keep the stages they reported while running.
+  for (const { beat } of ingress.sent) {
+    assert.ok(beat.stages && Object.keys(beat.stages).length, beat.data_group);
+    for (const stage of Object.values(beat.stages))
+      assert.ok(["STOPPED", "COMPLETED"].includes(stage.status));
+  }
   assert.ok(
     ingress.sent.every(
       (x) => x.beat.source === "https://assessor.pinal.example.org/",
