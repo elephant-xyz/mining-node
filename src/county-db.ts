@@ -1,4 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,11 +15,38 @@ import { assertFips } from "./input-state.ts";
 
 export type CountyDb = ReturnType<typeof openCountyDb>;
 
+const countyDbPath = (root: string, fips: string) =>
+  join(root, "counties", fips + ".sqlite");
+
+const migrated = new Set<string>();
+
+/**
+ * Whether the county's old progress has been moved into its database. Until
+ * then its work must stand still and must not open the database for writing:
+ * calls queued by the previous release arrive before the migration has run.
+ */
+export function countyMigrated(root: string, fips: string): boolean {
+  assertFips(fips);
+  const path = countyDbPath(root, fips);
+  if (migrated.has(path)) return true;
+  if (!existsSync(path)) return false;
+  const client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  try {
+    const done = client
+      .prepare("SELECT 1 FROM county WHERE migrated_at IS NOT NULL")
+      .get();
+    if (done) migrated.add(path);
+    return !!done;
+  } finally {
+    client.close();
+  }
+}
+
 /** Opens the county's database, creating it or bringing its tables up to date. */
 export function openCountyDb(root: string, fips: string) {
   assertFips(fips);
   mkdirSync(join(root, "counties"), { recursive: true });
-  const client = new DatabaseSync(join(root, "counties", fips + ".sqlite"), {
+  const client = new DatabaseSync(countyDbPath(root, fips), {
     timeout: 5000,
   });
   try {

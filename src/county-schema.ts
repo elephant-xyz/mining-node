@@ -105,6 +105,8 @@ export const steps = sqliteTable(
   "steps",
   {
     archiveId: text("archive_id").notNull(),
+    /** Copied from the record so counts for one version need no join. */
+    configCommit: text("config_commit").notNull(),
     consumerId: text("consumer_id").notNull(),
     kind: text().$type<"transform" | "assemble">().notNull(),
     datasetId: text("dataset_id").notNull(),
@@ -125,7 +127,12 @@ export const steps = sqliteTable(
   },
   (t) => [
     primaryKey({ columns: [t.archiveId, t.consumerId] }),
-    index("steps_work").on(t.consumerId, t.status),
+    index("steps_progress").on(
+      t.configCommit,
+      t.consumerId,
+      t.status,
+      t.nextRetryAt,
+    ),
   ],
 );
 

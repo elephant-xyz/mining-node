@@ -725,7 +725,6 @@ export function heartbeats(
         const blocked =
           tracker?.assembly?.status === "failed" ||
           asmJob?.phase === "failed" ||
-          !!asmJob?.lastError ||
           (asmJob?.blockedUntil ?? 0) > now;
         if (blocked) assemblyBlocked = true;
         const asmDone =
@@ -771,6 +770,7 @@ export function heartbeats(
       let transformRejectedCount = 0;
       let transformBlocked = false;
       let allTransformsDone = true;
+      let canAdvance = false;
       let allFiniteExpected = true;
 
       for (const transformId of groupTransforms) {
@@ -812,28 +812,27 @@ export function heartbeats(
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
 
-        const blocked =
-          retrying > 0 ||
-          rejected > 0 ||
-          blockedHere > 0 ||
-          !!tw?.retryOverflow ||
-          !!tw?.lastError ||
+        if (blockedHere > 0) transformBlocked = true;
+        const held =
+          (tc?.ready ?? 0) + (tc?.running ?? 0) === 0 &&
+          retrying > 0 &&
           (tw?.nextRetryAt ?? 0) > now;
-        if (blocked) transformBlocked = true;
-
+        // `expected` includes ready, running and blocked records.
         const doneHere =
           datasetReadyById.get(datasetId) === true &&
-          !blocked &&
-          (tc?.ready ?? 0) === 0 &&
-          (tc?.running ?? 0) === 0 &&
-          done + skipped >= expected;
+          retrying === 0 &&
+          !tw?.retryOverflow &&
+          done + skipped + rejected >= expected;
         if (!doneHere) allTransformsDone = false;
+        if (!doneHere && !held) canAdvance = true;
       }
 
-      const transformStatus: Status = transformBlocked
-        ? "BLOCKED"
-        : allTransformsDone
-          ? "COMPLETED"
+      // Failed records retry on their own while the rest go on. Only a paused
+      // branch, or a group with nothing left but retries in backoff, is stopped.
+      const transformStatus: Status = allTransformsDone
+        ? "COMPLETED"
+        : transformBlocked || (upstreamDone && !canAdvance)
+          ? "BLOCKED"
           : "RUNNING";
 
       const stages: NonNullable<Heartbeat["stages"]> = {
@@ -909,6 +908,7 @@ export function heartbeats(
             pub.pinCursor >= transformDoneCount;
           const emptyComplete =
             publishExpected === 0 &&
+            transformRejectedCount === 0 &&
             upstreamDone &&
             allTransformsDone &&
             pub?.stage === "empty";
