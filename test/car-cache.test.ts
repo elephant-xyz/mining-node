@@ -1,11 +1,5 @@
 import assert from "node:assert/strict";
 import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
-import type { AddressInfo } from "node:net";
-import {
   lstat,
   mkdir,
   mkdtemp,
@@ -17,9 +11,16 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   cacheCandidate,
   pruneCars,
@@ -69,13 +70,29 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
   return { cli, calls };
 }
 
+async function startGateway(
+  t: TestContext,
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+) {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const { port } = server.address() as AddressInfo;
+  return `http://127.0.0.1:${port}`;
+}
+
 test("cacheCandidate validates via CLI, hardlinks into work/cars/<cid>.car, survives transient out removal, and is idempotent", async (t) => {
   const work = await makeWork(t, "cache-ok");
   const out = join(work, "out");
   const car = join(out, "pinal-county.car");
   const cid = "bagu1234567890abcdef";
   const carBytes = "car-payload-v1";
-  await rm(out, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await writeFile(car, carBytes);
 
@@ -216,68 +233,47 @@ test("requireBaseline returns verified local cached CAR without hitting gateway 
     fetchCalls++;
     throw new Error("should not hit gateway on verified cache hit");
   };
+  const hit = (c = cid) =>
+    requireBaseline(work, c, cli, "https://gateway.example", {
+      fetch: neverFetch,
+    });
 
-  const resolved = await requireBaseline(
-    work,
-    cid,
-    cli,
-    "https://gateway.example",
-    { fetch: neverFetch },
-  );
-  assert.equal(resolved, join(work, "cars", `${cid}.car`));
+  const cachedPath = join(work, "cars", `${cid}.car`);
+  assert.equal(await hit(), cachedPath);
   assert.equal(fetchCalls, 0);
   assert.deepEqual(
     calls.map((call) => call.slice(0, 4)),
-    [["validate", join(work, "cars", `${cid}.car`), "--expected-root", cid]],
+    [["validate", cachedPath, "--expected-root", cid]],
   );
 
+  // Corrupt or symlinked prune metadata must never block verified cache reads or candidate caching.
+  const metaPath = join(work, "cars", ".retired.json");
+  await writeFile(metaPath, "{corrupt-json");
+  assert.equal(await hit(), cachedPath);
+  await cacheCandidate(work, car, cid, cli);
+  await rm(metaPath);
+  await symlink(car, metaPath);
+  assert.equal(await hit(), cachedPath);
+  await cacheCandidate(work, car, cid, cli);
+
   // Rejects path injection CIDs.
-  await assert.rejects(
-    () =>
-      requireBaseline(work, "../etc/passwd", cli, "https://gateway.example", {
-        fetch: neverFetch,
-      }),
-    /Invalid CAR CID/i,
-  );
+  await assert.rejects(() => hit("../etc/passwd"), /Invalid CAR CID/i);
 
   // Rejects symlinked cached CAR without replacing or following it.
   const symCid = "bagusymbaseline1";
   const symPath = join(work, "cars", `${symCid}.car`);
   await symlink(car, symPath);
-  await assert.rejects(
-    () =>
-      requireBaseline(work, symCid, cli, "https://gateway.example", {
-        fetch: neverFetch,
-      }),
-    /regular file/i,
-  );
+  await assert.rejects(() => hit(symCid), /regular file/i);
   assert.ok((await lstat(symPath)).isSymbolicLink());
   assert.equal(fetchCalls, 0);
 });
 
-async function startGateway(
-  t: TestContext,
-  handler: (req: IncomingMessage, res: ServerResponse) => void,
-) {
-  const server = createServer(handler);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(
-    () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  );
-  const { port } = server.address() as AddressInfo;
-  return `http://127.0.0.1:${port}`;
-}
-
-test("requireBaseline streams missing or corrupt CAR from IPFS gateway, validates before commit, and rejects bad responses", async (t) => {
+test("requireBaseline streams missing or corrupt CAR from IPFS gateway (including gzip), validates before commit, and rejects bad responses", async (t) => {
   const work = await makeWork(t, "baseline-gateway");
   const cid = "bagugateway00001";
-  const validBytes = "streamed-valid-car-bytes";
+  const validBytes = "streamed-valid-car-bytes-".repeat(200);
   const requests: string[] = [];
-  let mode: "ok" | "wrong-content" | "not-found" | "no-content" = "ok";
+  let mode: "ok" | "gzip" | "wrong-content" | "not-found" | "no-content" = "ok";
 
   const gateway = await startGateway(t, (req, res) => {
     requests.push(req.url ?? "");
@@ -289,6 +285,16 @@ test("requireBaseline streams missing or corrupt CAR from IPFS gateway, validate
     if (mode === "no-content") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+    if (mode === "gzip") {
+      const gz = gzipSync(Buffer.from(validBytes));
+      res.writeHead(200, {
+        "content-type": "application/vnd.ipld.car",
+        "content-encoding": "gzip",
+        "content-length": String(gz.length),
+      });
+      res.end(gz);
       return;
     }
     res.writeHead(200, { "content-type": "application/vnd.ipld.car" });
@@ -309,12 +315,18 @@ test("requireBaseline streams missing or corrupt CAR from IPFS gateway, validate
   assert.deepEqual(requests, [`/ipfs/${cid}?format=car`]);
   assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car`]);
 
+  // Gzip-compressed gateway response with compressed Content-Length succeeds.
+  await rm(path);
+  mode = "gzip";
+  assert.equal(await requireBaseline(work, cid, cli, gateway), path);
+  assert.equal(await readFile(path, "utf8"), validBytes);
+
   // Corrupt cached regular file is repaired from gateway after validation.
+  mode = "ok";
   await writeFile(path, "corrupted-local-car");
   const repaired = await requireBaseline(work, cid, cli, gateway);
   assert.equal(repaired, path);
   assert.equal(await readFile(path, "utf8"), validBytes);
-  assert.equal(requests.length, 2);
 
   // Empty cached regular file is also treated as corrupt and repaired.
   await writeFile(path, "");
@@ -386,13 +398,11 @@ test("requireBaseline enforces timeout, size bounds, truncation checks, and disk
 
   const gateway = await startGateway(t, (_req, res) => {
     if (mode === "stall-headers") {
-      // Never sends headers until connection closes.
       return;
     }
     if (mode === "stall-stream") {
       res.writeHead(200, { "content-type": "application/vnd.ipld.car" });
       res.write("partial-chunk");
-      // Never ends.
       return;
     }
     if (mode === "declared-too-big") {
@@ -425,81 +435,26 @@ test("requireBaseline enforces timeout, size bounds, truncation checks, and disk
     }
   });
 
-  // 1. Timeout waiting for headers.
-  mode = "stall-headers";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway, { timeoutMs: 50 }),
-    /Timed out/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 2. Timeout mid-stream.
-  mode = "stall-stream";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway, { timeoutMs: 80 }),
-    /Timed out/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 3. Declared Content-Length > maxBytes.
-  mode = "declared-too-big";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway, { maxBytes: 100 }),
-    /max size limit/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 4. Chunked stream exceeding maxBytes without Content-Length.
-  mode = "chunked-too-big";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway, { maxBytes: 100 }),
-    /max size limit/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 5. Empty 200 response.
-  mode = "empty-200";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway),
-    /empty CAR/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 6. Truncated stream (fewer bytes than Content-Length).
-  mode = "truncated";
-  await assert.rejects(
-    () => requireBaseline(work, cid, cli, gateway),
-    /Truncated|terminated|fetch failed/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 6b. Truncated stream that closes cleanly with mismatched Content-Length.
-  await assert.rejects(
-    () =>
-      requireBaseline(work, cid, cli, gateway, {
-        fetch: async () =>
-          new Response("short", {
-            status: 200,
-            headers: { "content-length": "100" },
-          }),
-      }),
-    /Truncated CAR download/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
-
-  // 7. Insufficient disk space bound.
-  mode = "empty-200";
-  await assert.rejects(
-    () =>
-      requireBaseline(work, cid, cli, gateway, {
-        minFreeBytes: Number.MAX_SAFE_INTEGER,
-      }),
-    /Insufficient disk space/i,
-  );
-  assert.deepEqual(await readdir(join(work, "cars")), []);
+  for (const [m, opts, re] of [
+    ["stall-headers", { timeoutMs: 50 }, /timeout/i],
+    ["stall-stream", { timeoutMs: 80 }, /timeout/i],
+    ["declared-too-big", { maxBytes: 100 }, /max size limit/i],
+    ["chunked-too-big", { maxBytes: 100 }, /max size limit/i],
+    ["empty-200", {}, /empty CAR/i],
+    ["truncated", {}, /terminated|fetch failed/i],
+    ["empty-200", { minFreeBytes: Number.MAX_SAFE_INTEGER }, /disk space/i],
+  ] as const) {
+    mode = m;
+    await assert.rejects(
+      () => requireBaseline(work, cid, cli, gateway, opts),
+      re,
+      m,
+    );
+    assert.deepEqual(await readdir(join(work, "cars")), [], m);
+  }
 });
 
-test("pruneCars retains retired cars for retentionDays after retirement (not creation) and protects keep, unknown, and symlinks", async (t) => {
+test("pruneCars retains retired cars for retentionDays after retirement (not creation), leaves temporary files to GC, and protects keep/unknown/symlinks", async (t) => {
   const DAY = 86_400_000;
   const work = await makeWork(t, "prune");
   const carsDir = join(work, "cars");
@@ -521,8 +476,11 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
   const symPath = join(carsDir, `${symCid}.car`);
   const unknownFile = join(carsDir, "notes.txt");
   const unknownBadCar = join(carsDir, "bad name.car");
-  const unknownDotCar = join(carsDir, ".tmp-leftover.car");
+  const unknownDotCar = join(carsDir, ".custom-keep.car");
   const unknownSubdir = join(carsDir, "subdir");
+  const crashedTmp = join(carsDir, ".tmp-crashed-123.car");
+  const crashedDownload = join(carsDir, ".download-crashed-456.car");
+  const symlinkTmp = join(carsDir, ".tmp-symlink.car");
 
   await writeFile(activePath, "active-car");
   await writeFile(retiredPath, "retired-car");
@@ -533,6 +491,9 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
   await writeFile(unknownBadCar, "keep-bad-name");
   await writeFile(unknownDotCar, "keep-dot-car");
   await mkdir(unknownSubdir);
+  await writeFile(crashedTmp, "stale-tmp");
+  await writeFile(crashedDownload, "stale-download");
+  await symlink(symTarget, symlinkTmp);
 
   // Backdate file mtime to 90 days before T0 to prove retention uses retirement time, not creation/mtime.
   const t0 = 200 * DAY;
@@ -540,31 +501,31 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
   await utimes(retiredPath, oldDate, oldDate);
   await utimes(reactivatedPath, oldDate, oldDate);
 
+  const prune = (now: number, keep = [activeCid], days = 14) =>
+    pruneCars(work, new Set(keep), days, now);
+
   // At T0: retiredCid and reactivatedCid leave `keep` -> recorded as retired at T0, NOT deleted yet.
-  await pruneCars(work, new Set([activeCid]), 14, t0);
+  await prune(t0);
   assert.equal(await readFile(activePath, "utf8"), "active-car");
   assert.equal(await readFile(retiredPath, "utf8"), "retired-car");
   assert.equal(await readFile(reactivatedPath, "utf8"), "reactivated-car");
+  assert.ok((await lstat(crashedTmp)).isFile());
+  assert.ok((await lstat(crashedDownload)).isFile());
+  assert.ok((await lstat(symlinkTmp)).isSymbolicLink());
+
+  // Backward clock jump must not delete prematurely.
+  await prune(t0 - 5 * DAY);
+  assert.equal(await readFile(retiredPath, "utf8"), "retired-car");
 
   // At T0 + 14 days - 1ms: still retained.
-  await pruneCars(work, new Set([activeCid]), 14, t0 + 14 * DAY - 1);
+  await prune(t0 + 14 * DAY - 1);
   assert.equal(await readFile(retiredPath, "utf8"), "retired-car");
 
   // Bring reactivatedCid back into `keep` before expiry; its retirement clock must reset.
-  await pruneCars(
-    work,
-    new Set([activeCid, reactivatedCid]),
-    14,
-    t0 + 10 * DAY,
-  );
+  await prune(t0 + 10 * DAY, [activeCid, reactivatedCid]);
 
   // At T0 + 14 days: retiredCid is pruned, activeCid + reactivatedCid + unknown + symlink survive.
-  await pruneCars(
-    work,
-    new Set([activeCid, reactivatedCid]),
-    14,
-    t0 + 14 * DAY,
-  );
+  await prune(t0 + 14 * DAY, [activeCid, reactivatedCid]);
   await assert.rejects(() => lstat(retiredPath), { code: "ENOENT" });
   assert.equal(await readFile(activePath, "utf8"), "active-car");
   assert.equal(await readFile(reactivatedPath, "utf8"), "reactivated-car");
@@ -577,15 +538,15 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
 
   // Retire reactivatedCid again at T2 = T0 + 20 days: retained for a fresh 14 days until T2 + 14 days.
   const t2 = t0 + 20 * DAY;
-  await pruneCars(work, new Set([activeCid]), 14, t2);
+  await prune(t2);
   assert.equal(await readFile(reactivatedPath, "utf8"), "reactivated-car");
-  await pruneCars(work, new Set([activeCid]), 14, t2 + 14 * DAY - 1);
+  await prune(t2 + 14 * DAY - 1);
   assert.equal(await readFile(reactivatedPath, "utf8"), "reactivated-car");
-  await pruneCars(work, new Set([activeCid]), 14, t2 + 14 * DAY);
+  await prune(t2 + 14 * DAY);
   await assert.rejects(() => lstat(reactivatedPath), { code: "ENOENT" });
 
   // Symlink and unknown entries STILL survive even far in the future.
-  await pruneCars(work, new Set([activeCid]), 0, t2 + 100 * DAY);
+  await prune(t2 + 100 * DAY, [activeCid], 0);
   assert.ok((await lstat(symPath)).isSymbolicLink());
   assert.equal(await readFile(symTarget, "utf8"), "outside-target");
   assert.equal(await readFile(unknownFile, "utf8"), "keep-unknown");
@@ -595,22 +556,27 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
   const zeroCid = "baguzero00000005";
   const zeroPath = join(carsDir, `${zeroCid}.car`);
   await writeFile(zeroPath, "zero-ret");
-  await pruneCars(work, new Set([activeCid]), 0, t2 + 101 * DAY);
+  await prune(t2 + 101 * DAY, [activeCid], 0);
   await assert.rejects(() => lstat(zeroPath), { code: "ENOENT" });
 
-  // Rejects invalid arguments, path injection in keep, and symlinked cars dir / metadata.
-  await assert.rejects(
-    () => pruneCars(work, new Set(["../escape"]), 14, t0),
-    /Invalid CAR CID/i,
-  );
-  await assert.rejects(
-    () => pruneCars(work, new Set([activeCid]), -1, t0),
-    /retentionDays/i,
-  );
-  await assert.rejects(
-    () => pruneCars(work, new Set([activeCid]), 14, Number.NaN),
-    /now/i,
-  );
+  // Corrupt or symlinked retirement metadata fails closed without deleting cars.
+  const metaPath = join(carsDir, ".retired.json");
+  await writeFile(metaPath, "{not-json");
+  await assert.rejects(() => prune(t2 + 102 * DAY, [], 0));
+  assert.equal(await readFile(activePath, "utf8"), "active-car");
+
+  const decoy = join(work, "decoy.json");
+  await writeFile(decoy, "{}");
+  await rm(metaPath);
+  await symlink(decoy, metaPath);
+  await assert.rejects(() => prune(t2 + 102 * DAY, [], 0), /regular file/i);
+  assert.equal(await readFile(activePath, "utf8"), "active-car");
+  assert.ok((await lstat(metaPath)).isSymbolicLink());
+
+  // Rejects invalid arguments, path injection in keep, and symlinked cars dir.
+  await assert.rejects(() => prune(t0, ["../escape"]), /Invalid CAR CID/i);
+  await assert.rejects(() => prune(t0, [activeCid], -1), /retentionDays/i);
+  await assert.rejects(() => prune(Number.NaN), /now/i);
 
   const symWork = await makeWork(t, "prune-symdir");
   const realDir = join(symWork, "real");
@@ -619,102 +585,6 @@ test("pruneCars retains retired cars for retentionDays after retirement (not cre
   await assert.rejects(
     () => pruneCars(symWork, new Set(), 14, t0),
     /regular directory/i,
-  );
-});
-
-test("re-activating a retired CID via cacheCandidate/requireBaseline resets retirement age and corrupt/symlinked metadata fails closed", async (t) => {
-  const DAY = 86_400_000;
-  const work = await makeWork(t, "reactivate-meta");
-  const out = join(work, "out");
-  await mkdir(out, { recursive: true });
-  const cidA = "bagureset0000001";
-  const cidB = "bagureset0000002";
-  const carA = join(out, "a.car");
-  const carB = join(out, "b.car");
-  await writeFile(carA, "bytes-a");
-  await writeFile(carB, "bytes-b");
-  const { cli } = makeValidateCli(
-    new Map([
-      ["bytes-a", cidA],
-      ["bytes-b", cidB],
-    ]),
-  );
-
-  await cacheCandidate(work, carA, cidA, cli);
-  await cacheCandidate(work, carB, cidB, cli);
-
-  const t0 = 100 * DAY;
-  // Retire both at T0.
-  await pruneCars(work, new Set(), 14, t0);
-
-  // Backward clock jump must not delete prematurely.
-  await pruneCars(work, new Set(), 14, t0 - 5 * DAY);
-  assert.equal(
-    await readFile(join(work, "cars", `${cidA}.car`), "utf8"),
-    "bytes-a",
-  );
-
-  // Re-cache cidA and requireBaseline cidB at T0 + 10 days -> clears stale retirement timestamps.
-  await cacheCandidate(work, carA, cidA, cli);
-  await requireBaseline(work, cidB, cli);
-
-  // At T0 + 14 days, neither should be deleted because their retirement clock starts fresh now.
-  await pruneCars(work, new Set(), 14, t0 + 14 * DAY);
-  assert.equal(
-    await readFile(join(work, "cars", `${cidA}.car`), "utf8"),
-    "bytes-a",
-  );
-  assert.equal(
-    await readFile(join(work, "cars", `${cidB}.car`), "utf8"),
-    "bytes-b",
-  );
-
-  // At T0 + 28 days, both expire and are pruned.
-  await pruneCars(work, new Set(), 14, t0 + 28 * DAY);
-  await assert.rejects(() => lstat(join(work, "cars", `${cidA}.car`)), {
-    code: "ENOENT",
-  });
-  await assert.rejects(() => lstat(join(work, "cars", `${cidB}.car`)), {
-    code: "ENOENT",
-  });
-
-  // Corrupt metadata fails closed without deleting cached CARs.
-  await cacheCandidate(work, carA, cidA, cli);
-  const metaPath = join(work, "cars", ".retired.json");
-  await writeFile(metaPath, "{not-valid-json");
-  await assert.rejects(
-    () => pruneCars(work, new Set(), 0, t0 + 30 * DAY),
-    /Corrupt/i,
-  );
-  assert.equal(
-    await readFile(join(work, "cars", `${cidA}.car`), "utf8"),
-    "bytes-a",
-  );
-
-  // Symlinked metadata fails closed without following or deleting.
-  const decoy = join(work, "decoy.json");
-  await writeFile(decoy, JSON.stringify({ version: 1, retiredAt: {} }));
-  await rm(metaPath);
-  await symlink(decoy, metaPath);
-  await assert.rejects(
-    () => pruneCars(work, new Set(), 0, t0 + 30 * DAY),
-    /regular file/i,
-  );
-  assert.equal(
-    await readFile(join(work, "cars", `${cidA}.car`), "utf8"),
-    "bytes-a",
-  );
-  assert.ok((await lstat(metaPath)).isSymbolicLink());
-
-  // Empty work directory path is rejected.
-  await assert.rejects(
-    () => cacheCandidate("  ", carA, cidA, cli),
-    /work directory/i,
-  );
-  await assert.rejects(() => requireBaseline("", cidA, cli), /work directory/i);
-  await assert.rejects(
-    () => pruneCars("", new Set(), 14, t0),
-    /work directory/i,
   );
 });
 

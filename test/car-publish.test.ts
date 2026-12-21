@@ -556,10 +556,7 @@ test("retiring old CARs waits for verification of the current Atlas root even on
   const cars = join(dir, "cars");
   const old = join(cars, "prior.car");
   await writeFile(old, "older");
-  await writeFile(
-    join(cars, ".retired.json"),
-    JSON.stringify({ version: 1, retiredAt: { prior: 0 } }),
-  );
+  await writeFile(join(cars, ".retired.json"), JSON.stringify({ prior: 0 }));
   await writeFile(join(cars, first.pending!.cid + ".car"), "corrupt");
   await run();
   assert.ok((await stat(old)).isFile());
