@@ -1,3 +1,4 @@
+import { publicationStorage } from "./build-space.ts";
 // MortgagePublisher: one Restate object per county that publishes its
 // Mortgage group to Atlas (see mortgage-publish.ts for the stage itself).
 // The fleet's reconcile loop nudges it at most once a minute; it publishes
@@ -235,7 +236,8 @@ export function mortgagePublisher(deps: {
       ctx.set("status", s);
       const result = await step("finish", async ({ o, clients, work }) => {
         // The block as it is now: a run can outlast a switch to a dry run or off.
-        const current = (await deps.load()).counties[c.county];
+        const cfg = await deps.load();
+        const current = cfg.counties[c.county];
         const now = !current?.prepare ? current?.publish : undefined;
         if (!now?.enabled) throw new Blocked("publishing was turned off");
         const saved = await readLast(work);
@@ -243,6 +245,7 @@ export function mortgagePublisher(deps: {
           ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
           : undefined;
         const done = await finish({
+          ...publicationStorage(cfg.garbageCollection),
           ...o,
           ...clients,
           repo: c.publish.atlasRepo,

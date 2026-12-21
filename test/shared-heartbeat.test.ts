@@ -505,11 +505,12 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   let ready5 = 5;
   let pub = pubStatus("Property Improvement", "property_improvement", 40);
   let providerNext = 0;
+  let fleetState = "assigned";
 
   const runOnce = async () => {
     const ingress = fakeIngress((path) => {
       if (path === "/HarvestFleet/studio/status")
-        return { counties: { sacramento: "assigned" } };
+        return { counties: { sacramento: fleetState } };
       if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
       if (path === "/SourceWorker/sacramento~permits_services1/status")
         return sw1;
@@ -602,6 +603,13 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   assert.equal(steady.stages?.upload?.status, "COMPLETED");
   assert.equal(steady.stages?.publish?.status, "COMPLETED");
   assert.equal(countStage(steady.stages?.publish).expected_count, 48);
+
+  fleetState = "disk-pressure";
+  const paused = await runOnce();
+  assert.equal(paused.status, "BLOCKED");
+  assert.equal(paused.stages?.prepare?.status, "BLOCKED");
+  assert.equal(paused.stages?.transform?.status, "COMPLETED");
+  fleetState = "assigned";
 
   // 3. ProviderPacer cooldown blocks prepare and overall status.
   providerNext = Date.now() + 120000;

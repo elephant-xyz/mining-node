@@ -40,6 +40,7 @@ import {
   publicationHandoffKey,
   type PublicationHandoffPage,
 } from "../src/publication-handoff.ts";
+import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -426,6 +427,7 @@ export async function setupSharedNode(
       gate: openGate,
       resolve: async () => ({ cli, version: "2.11.0-test" }),
       atlas,
+      diskProbe: async () => 500 * DECIMAL_GB,
     },
   );
   const h = createRuntimeHarness(
@@ -531,6 +533,30 @@ export function fakePublishCli(planReport: unknown) {
       for (const f of files)
         contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
       await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
+      if (args.includes("--no-output-zip")) {
+        assert.ok(
+          !args.includes("--base-car"),
+          "use a merge-aware CLI fixture for incremental updates",
+        );
+        const root = "bagu" + sha256(contents.join("\n")).slice(0, 16);
+        return {
+          ok: true,
+          report: {
+            car: { root },
+            base_cid: null,
+            identity_fields: args.flatMap((a, i) =>
+              a === "--identity-field" ? [args[i + 1]] : [],
+            ),
+            records: {
+              added: files.length,
+              updated: 0,
+              preserved: 0,
+              unchanged: 0,
+              total: files.length,
+            },
+          },
+        };
+      }
       await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
       await writeFile(
         cliFlag(args, "--output-csv"),
@@ -539,6 +565,17 @@ export function fakePublishCli(planReport: unknown) {
       return {
         ok: true,
         report: { command: "hash", ok: true, succeeded: files.length },
+      };
+    }
+    if (args[0] === "validate" && args[1].endsWith(".car")) {
+      const body = await readFile(args[1], "utf8");
+      const root = "bagu" + sha256(body).slice(0, 16);
+      const valid =
+        !args.includes("--expected-root") ||
+        cliFlag(args, "--expected-root") === root;
+      return {
+        ok: valid,
+        report: { valid, root, data_groups: body.split("\n").length },
       };
     }
     if (args[0] === "validate") return validateOk();

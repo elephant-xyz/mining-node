@@ -28,7 +28,9 @@ printf '%s' "$release" > "$root/releases/current"
 bash deploy/install-macos.sh
 ```
 
-The installer creates two per-user launch agents. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection. See [signed GitHub updates](docs/updates.md) for application and handler feeds.
+The installer creates two per-user launch agents. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. The supervised node automatically checks for signed `elephant-xyz/mining-node` releases every 15 minutes. Set `platform: false` to opt out. A standalone `npm start` has no supervisor and stays on its current version. See [signed GitHub updates](docs/updates.md) for custom feeds and upgrades from older versions.
+
+Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection.
 
 ### Isolated side-by-side run
 
@@ -634,13 +636,87 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
   - `artifacts/v1/<fips>/<configCommit>/sources/<sourceId>/s-<hash>.zip` — raw source input archives (automatically deleted by `InputCleanup` once every registered reader completes).
   - `artifacts/v1/<fips>/<configCommit>/datasets/<datasetId>/a-<hash>.zip` — assembled dataset archives (automatically deleted by `InputCleanup` once every downstream transform completes).
   - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted by `InputCleanup`).
-- **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, built CAR/table/Atlas outputs under `out/`, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
+- **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, build outputs under `out/`, a `cars/` cache for groups with incremental publishing, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
 - **Local source ledgers/receipts vs transient staging:**
   - `data/prepare-sources/<entry>/<sourceId>/<configCommit>/` mixes **persistent** local progress files — `.completed/list-fetched.jsonl` (fetched CSV row deduplication ledger), `.completed/<runId>.json` (run completion receipts), and `pending-handoff.json` (in-flight handoff state) — with **transient** per-run prepared ZIPs and working directories (`<runId>/prepared/*.zip`, `<runId>/records/*.json`, etc.). Prepared ZIPs and finished run directories are reclaimed automatically after durable handoff and completion, while `.completed/` ledgers and receipts stay on persistent local storage to prevent re-fetching rows/runs on the same pin.
   - `data/assembly-work/` and `data/transform-work/` hold transient scratch files during active assembly/transform runs and are removed automatically on completion or retry cleanup.
 - **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
 - **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (plus `data/prepare-sources/<entry>/` if resuming an in-progress acquisition on the same pin without re-fetching, and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
 - **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
+
+### Disk pressure and garbage collection
+
+The fleet checks free space on the work and archive volumes. The smaller available space controls acquisition. A GB means 1,000,000,000 bytes.
+
+| Free space                   | Fleet action                                                                                                          |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Below 100 GB                 | Start a cleanup pass on the next pressure check. Repeat while low.                                                    |
+| Below 10 GB                  | Also stop dispatching new acquisition batches. Already running work, transforms, publishing and cleanup can continue. |
+| At least 30 GB after a pause | Resume acquisition. Continue pressure cleanup until free space reaches 100 GB.                                        |
+
+The following top-level settings show the defaults. The cron schedule uses UTC. Set `garbageCollection.dryRun` to `true` to inspect scheduled sweep candidates while keeping the pressure controls active. Setting `enabled` to `false` disables this collector, its pressure controls and publication file retirement. Existing reader-based input cleanup and replacement of build workspaces still operate.
+
+```yaml
+garbageCollection:
+  enabled: true
+  dryRun: false
+  schedule: "0 * * * *"
+  diskPressure:
+    enabled: true
+    checkIntervalMinutes: 5
+    lowWatermarkGB: 100
+    criticalWatermarkGB: 10
+    resumeWatermarkGB: 30
+  retention:
+    abandonedScratchHours: 24
+    temporaryFilesHours: 24
+    previousCarDays: 3
+    logsDays: 7
+    cliVersions: 2
+    nodeVersions: 2
+    failedInputsDays: null
+  limits:
+    maxConcurrentDeletes: 4
+    batchSize: 1000
+```
+
+Use `POST /GarbageCollector/<nodeId>/status` on Restate ingress for the disk samples and last sweep. A `diskPressure.level` of `critical` pauses acquisition. The fleet reports `disk-pressure` for affected counties and their prepare stage reports `BLOCKED`. The node checks space again on the next reconciliation after a sweep. If a pressure sweep frees no bytes, the node waits an hour before another pressure sweep unless free space falls into the critical range. Scheduled sweeps continue independently.
+
+The result counts eligible and deleted items, logical bytes, skips and errors. Removing a hard link may free no physical space.
+
+The sweeper recognizes disposable group and hashed ZIPs, expired temporary files, abandoned transform attempts, rotated miner logs, obsolete managed CLI installs and old node releases. It skips locked workspaces and never follows symlinks. When deleting retired installations it unlinks npm executables in `node_modules/.bin` along with their containing release. It protects the running, pending and rollback releases, CLI binaries in use and possible mortgage replay pins. The supervised macOS layout uses `logs/` and `releases/` beside `data/` when `MINING_RELEASES` identifies that installation. Active logs, source ledgers, Restate state and failed inputs have no age-based deletion. Only `null` is supported for `failedInputsDays`.
+
+Publishers estimate the space needed for ZIPs, CAR generation and table export before hashing. Concurrent builds in the same process reserve their estimates on the same device. A build that would consume the critical reserve waits for a retry. Actual disk use can exceed the estimate, especially for compressed inputs. Successful live proposals discard disposable hash and table outputs. A dry-run publication keeps its results for inspection.
+
+### Publishing from the previous CAR
+
+Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. In this example each parcel has one County record and one Tax record containing its tax history.
+
+```yaml
+publications:
+  County: [property]
+  Tax: [taxes]
+
+publication_identities:
+  County: [parcel_identifier]
+  Tax: [parcel_identifier]
+```
+
+When the next year arrives, the county transform supplies the parcel's complete history again. The CLI replaces the whole record as supplied. Leave Tax out of `publication_identities` until the source and transform can provide that history.
+
+Use the exact publication label, including spaces and capitalization. Every transform feeding that group must produce the same ordered key. Each field must resolve to one distinct nonblank string or integer across the packed entities. Missing, ambiguous or duplicate keys stop the build. A changed key creates a new record. An omitted record stays in the CAR.
+
+`elephant-cli prepare --plan` returns the keys for selected groups in `publication_identities`. The fleet stores them as `plan.publicationIdentities` with the pinned `configCommit`. The publisher automatically uses incremental builds for these groups. Other groups keep full ZIP-based builds.
+
+Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and node configuration and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit starts a new acquisition pin.
+
+Remove any experimental `publish.carBaseline.identity` settings from node YAML. Use the same ordered fields in the manifest to preserve compatibility with existing CARs. Omit `carBaseline` entirely to use the default IPFS gateway (`https://ipfs.io`). The only node-local option is `publish.carBaseline.gateway`, an HTTPS base URL for recovery.
+
+The CLI reconstructs a temporary identity index from a verified DataGroupIndex v2 CAR. It merges new and replacement records and emits a complete CAR and regenerated tables. The node checks the reported base CID, identity fields, counts and output root before proposing the result. An authorized takeover of an existing Atlas group starts from its current CID. A missing or corrupt local CAR requires a verified copy from the IPFS gateway. A mismatch with the previously confirmed Atlas head stops publication.
+
+Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The catalog tracks publication attempts and handoffs, including the proof that a particular set of inputs produced a confirmed root. On a subsequent live publisher pass, only an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its validated transform ZIPs and adopted copies. Older CARs become eligible after the configured grace period, measured from when they are first superseded. The publisher handles retirement under its group lock, separately from the scheduled sweep. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers.
+
+After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. If the old plan would replay a superseded record whose ZIP has retired, the publisher blocks. Restore the exact archive or reacquire the record under a fresh configuration pin before retrying. Test identity choices in a dry run before enabling live publication.
 
 ### Shared-mode heartbeats
 

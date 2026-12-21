@@ -1,3 +1,4 @@
+import { publicationStorage, type PublicationStorage } from "./build-space.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -92,6 +93,7 @@ export async function publishSnapshot(
   beforeUpload: () => Promise<void>,
   client?: AtlasClient,
   log?: (line: string) => void,
+  storage?: PublicationStorage,
 ) {
   const { publish } = c;
   const transform = c.prepare?.transform;
@@ -107,6 +109,7 @@ export async function publishSnapshot(
     if (!dryRun) await cleanupMerged({ work, prepareRoot, repo, atlas, log });
     const { cli, version } = await resolve();
     return await publishValidated({
+      ...storage,
       county,
       state: c.state,
       fips,
@@ -169,6 +172,7 @@ export async function publishCounty(
     },
     undefined,
     log,
+    publicationStorage(config.garbageCollection),
   );
   log(
     `${county}: ${published.outcome}, ${published.records} records` +

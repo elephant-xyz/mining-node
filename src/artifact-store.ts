@@ -77,13 +77,15 @@ async function fsyncDir(dir: string) {
   }
 }
 
+export class MissingArtifact extends Error {}
+
 async function assertRegularFile(filePath: string, label: string) {
   let st;
   try {
     st = await lstat(filePath);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT")
-      throw Error(`Missing ${label}: ${filePath}`);
+      throw new MissingArtifact(`Missing ${label}: ${filePath}`);
     throw e;
   }
   if (!st.isFile()) throw Error(`${label} must be a regular file: ${filePath}`);
@@ -227,6 +229,21 @@ function filesystemBackend(root: string): StorageBackend {
   };
 }
 
+export async function retireAdoptedZip(
+  work: string,
+  name: string,
+  expected: ArtifactIntegrity,
+  beforeDelete: () => Promise<void>,
+) {
+  if (!/^[a-zA-Z0-9_-]+-[0-9]+\.zip$/.test(name))
+    throw Error("Invalid legacy record name");
+  return filesystemBackend(work).deleteFile(
+    "legacy-validated/" + name,
+    expected,
+    beforeDelete,
+  );
+}
+
 export function createArtifactStore(config: Config["storage"]) {
   const backend = filesystemBackend(config.root);
 
@@ -290,6 +307,17 @@ export function createArtifactStore(config: Config["storage"]) {
         "Corrupt artifact integrity mismatch for " + ref.location,
       );
       return ref;
+    },
+    async retireTransform(
+      ref: StorageArchiveRef,
+      params: TransformArtifactParams,
+      beforeDelete: () => Promise<void>,
+    ) {
+      const key = transformArtifactKey(params);
+      if (ref.kind !== "storage")
+        throw Error("Invalid transform storage reference");
+      assertArchiveRef(ref, key);
+      return backend.deleteFile(key, ref, beforeDelete);
     },
 
     async deleteInputArchive(

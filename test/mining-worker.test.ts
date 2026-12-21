@@ -269,7 +269,7 @@ test("the fleet's last verdict decides which stages keep going", () => {
   assert.equal(continues(null, c, "prepare"), true);
   assert.equal(continues({ draining: true }, c, "transform"), false);
   assert.equal(continues(fleet("assigned"), c, "prepare"), true);
-  for (const verdict of ["challenge", "cooldown"]) {
+  for (const verdict of ["challenge", "cooldown", "disk-pressure"]) {
     assert.equal(continues(fleet(verdict), c, "prepare"), false);
     assert.equal(continues(fleet(verdict), c, "transform"), true);
   }

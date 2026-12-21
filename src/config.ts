@@ -68,6 +68,10 @@ const timeZone = z.string().refine((t) => {
   }
 });
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const httpsGatewayBase = z.url({ protocol: /^https$/ }).refine((raw) => {
+  const url = new URL(raw);
+  return !url.username && !url.password && !url.search && !url.hash;
+}, "Invalid HTTPS gateway base URL");
 // Mortgage publishing to Atlas for one county. Off unless enabled; a dry run
 // (the default) builds and validates the county CAR and tables but uploads
 // nothing and opens no pull request. Tokens and storage keys come from the
@@ -106,6 +110,8 @@ const publish = z.strictObject({
   // Replace a mortgage group on the county's Atlas page this node did not publish.
   allowReplace: z.boolean().default(false),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
+  // Record identities belong to the pinned county manifest.
+  carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
 });
 const browser = z.discriminatedUnion("engine", [
   z.strictObject({
@@ -287,6 +293,14 @@ const source = z
         assembly: county.assembly ?? {},
       };
     }
+    if (publish?.carBaseline !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["publish", "carBaseline"],
+        message: "publish.carBaseline requires dataGroups",
+      });
+      return z.NEVER;
+    }
     if (county.sources !== undefined) {
       ctx.addIssue({
         code: "custom",
@@ -353,8 +367,49 @@ const source = z
       docTypes: county.docTypes ?? [],
     };
   });
+const gcRetention = z.strictObject({
+  abandonedScratchHours: z.int().positive().default(24),
+  temporaryFilesHours: z.int().positive().default(24),
+  previousCarDays: z.int().positive().default(3),
+  logsDays: z.int().positive().default(7),
+  cliVersions: z.int().positive().default(2),
+  nodeVersions: z.int().positive().default(2),
+  // A failed input can still be required by a reader. Only InputCleanup can release it.
+  failedInputsDays: z.null().default(null),
+});
+const gcDiskPressure = z
+  .strictObject({
+    enabled: z.boolean().default(true),
+    checkIntervalMinutes: z.int().positive().default(5),
+    lowWatermarkGB: z.number().positive().default(100),
+    criticalWatermarkGB: z.number().positive().default(10),
+    resumeWatermarkGB: z.number().positive().default(30),
+  })
+  .refine(
+    (d) =>
+      d.criticalWatermarkGB < d.resumeWatermarkGB &&
+      d.resumeWatermarkGB <= d.lowWatermarkGB,
+    "diskPressure requires criticalWatermarkGB < resumeWatermarkGB <= lowWatermarkGB",
+  );
+const gcLimits = z.strictObject({
+  maxConcurrentDeletes: z.int().positive().default(4),
+  batchSize: z.int().positive().default(1000),
+});
+const garbageCollection = z.strictObject({
+  enabled: z.boolean().default(true),
+  dryRun: z.boolean().default(false),
+  schedule: z
+    .string()
+    .refine(validCron, "Invalid cron expression")
+    .default("0 * * * *"),
+  retention: gcRetention.prefault({}),
+  diskPressure: gcDiskPressure.prefault({}),
+  limits: gcLimits.prefault({}),
+});
+export type GarbageCollectionConfig = z.infer<typeof garbageCollection>;
+
 const schema = z.strictObject({
-  platform: updatesSchema.optional(),
+  platform: z.union([z.boolean(), updatesSchema]).optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
   // Send a status heartbeat per county. The API key comes from the
@@ -371,9 +426,16 @@ const schema = z.strictObject({
     provider: z.literal("filesystem"),
     root: absolute,
   }),
+  garbageCollection: garbageCollection.optional(),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
+
+export function garbageCollectionConfig(
+  cfg: Pick<Config, "garbageCollection">,
+): GarbageCollectionConfig {
+  return cfg.garbageCollection ?? garbageCollection.parse({});
+}
 type ParsedCounty = z.infer<typeof source>;
 type SourceOverrideConfig = z.infer<typeof sourceOverride>;
 export type PacingPolicy = z.infer<typeof policy>;
