@@ -76,6 +76,7 @@ CREATE TABLE `requests` (
 	`attempts` integer DEFAULT 0 NOT NULL,
 	`next_retry_at` integer,
 	`last_error` text,
+	`archive_id` text,
 	CONSTRAINT `requests_pk` PRIMARY KEY(`source_id`, `config_commit`, `run_id`, `record_index`)
 );
 --> statement-breakpoint
@@ -113,4 +114,5 @@ CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`);--> statement-breakpoint
+CREATE UNIQUE INDEX `requests_archive` ON `requests` (`archive_id`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX `steps_progress` ON `steps` (`config_commit`,`consumer_id`,`status`,`next_retry_at`);

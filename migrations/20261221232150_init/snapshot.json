@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "37cf5bc3-3c66-4ebb-961b-a8522ed96021",
+  "id": "b8badb15-0b6a-42b2-98e5-d885734d90c2",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -673,6 +673,16 @@
       "entityType": "columns"
     },
     {
+      "table": "requests",
+      "name": "archive_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
       "table": "sources",
       "name": "source_id",
       "type": "text",
@@ -965,6 +975,20 @@
       ],
       "isUnique": false,
       "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "requests",
+      "name": "requests_archive",
+      "columns": [
+        {
+          "value": "archive_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"requests\".\"archive_id\" IS NOT NULL",
       "origin": "manual",
       "entityType": "indexes"
     },
