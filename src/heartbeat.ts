@@ -955,13 +955,15 @@ export function heartbeats(
             transformSkippedCount -
             transformRejectedCount
           : 0;
-        const unIngested = pubMatchesPin
-          ? Math.max(0, transformDoneCount - pub.pinCursor)
-          : 0;
-        const mined = pubMatchesPin ? pub.mined : { records: 0, published: 0 };
-        const publishExpected = pubMatchesPin
-          ? (mined?.records ?? 0) + unIngested + remainingUpstream
-          : transformDoneCount + remainingUpstream;
+        const mined = pubMatchesPin
+          ? pub.mined
+          : { records: 0, published: 0, pinCursor: 0 };
+        const unIngested = Math.max(
+          0,
+          transformDoneCount - (mined?.pinCursor ?? 0),
+        );
+        const publishExpected =
+          (mined?.records ?? 0) + unIngested + remainingUpstream;
 
         if (!mined) {
           // The publisher cannot read its catalog, so there is nothing to count.

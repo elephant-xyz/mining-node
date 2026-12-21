@@ -66,6 +66,8 @@ export type CatalogMinedCounts = {
   records: number;
   // Those whose current output is in the open or the merged proposal.
   published: number;
+  // How many outputs of the pin these counts cover.
+  pinCursor: number;
 };
 
 export type CatalogSnapshotSummary = {
@@ -520,11 +522,16 @@ export class SharedPublisherCatalog {
         `SELECT COUNT(*) AS records,
                 COUNT(CASE WHEN staged_work_id = pending_work_id
                              OR staged_work_id = published_work_id
-                           THEN 1 END) AS published
+                           THEN 1 END) AS published,
+                (SELECT pin_cursor FROM meta WHERE id = 1) AS pinCursor
          FROM slots WHERE staged_work_id IS NOT NULL`,
       )
       .get()!;
-    return { records: Number(row.records), published: Number(row.published) };
+    return {
+      records: Number(row.records),
+      published: Number(row.published),
+      pinCursor: Number(row.pinCursor),
+    };
   }
 
   legacyRecordsCount(): number {

@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -253,7 +260,11 @@ function pubStatus(
       uploadedSlots: slots,
       legacyRecords: 0,
     },
-    mined: { records: slots, published: slots },
+    mined: {
+      records: slots,
+      published: slots,
+      pinCursor: overrides.pinCursor ?? slots,
+    },
     pending: {
       pr: `https://github.com/elephant-xyz/atlas/pull/1`,
       cid: `bafy-${groupKey}`,
@@ -1213,7 +1224,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
     stage: "failed",
     error: "CAR upload failed",
     pinCursor: 10,
-    mined: { records: 10, published: 7 },
+    mined: { records: 10, published: 7, pinCursor: 10 },
     counts: {
       ...pub.counts,
       ingestedWorks: 10,
@@ -1276,7 +1287,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
     stage: "dry-run",
     activePin: COMMIT_B,
     pending: undefined,
-    mined: { records: 10, published: 0 },
+    mined: { records: 10, published: 0, pinCursor: 10 },
     counts: {
       ingestedWorks: 10,
       activeSlots: 10,
@@ -1745,6 +1756,7 @@ async function setupRealPublisherHeartbeat(
   await writeFile(listPath, "parcel_id\n100\n");
 
   let dryRun = false;
+  let stopAfter: RegExp | undefined;
   let generation = 1;
   let activeCommit = COMMIT_A;
   let extraCounties: Record<string, unknown> = {};
@@ -1784,7 +1796,13 @@ async function setupRealPublisherHeartbeat(
     "pinal",
     countyCfg(),
     cli,
-    undefined,
+    {
+      afterRun: (service, _key, name) => {
+        if (service !== "SharedPublisher" || !stopAfter?.test(name)) return;
+        stopAfter = undefined;
+        throw Error("node stopped");
+      },
+    },
     atlas,
     async () => makeCfg(),
   );
@@ -1905,6 +1923,11 @@ async function setupRealPublisherHeartbeat(
 
   return {
     root,
+    // The publisher stops after this step, with its state as it was then.
+    async stopPublisherAfter(step: RegExp) {
+      stopAfter = step;
+      await assert.rejects(runPublisher, /node stopped/);
+    },
     setDryRun(v: boolean) {
       dryRun = v;
     },
@@ -2037,8 +2060,11 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   assert.equal(inheritedOnly.last?.slotCount, 3);
   await expectDone(0);
 
-  // An inherited record mined again counts once, as ours.
+  // An inherited record mined again counts once, as ours, also in a beat sent
+  // while the publisher is still taking it in.
   await env.seedOutput({ runId: "r1", recordKey: "100", payload: "again" });
+  await env.stopPublisherAfter(/^ingest-page:/);
+  await expectDone(0);
   const first = await env.runPublisher();
   assert.equal(first.pending?.slotCount, 4);
   await expectDone(1);
@@ -2074,6 +2100,15 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   const repinned = await env.runPublisher();
   assert.equal(repinned.pending?.slotCount, 6);
   await expectDone(1);
+
+  // A damaged catalog still leaves the rest of the status readable.
+  const files = await readdir(env.root, { recursive: true });
+  const catalog = files.find((f) => f.endsWith("catalog.sqlite"))!;
+  await rm(join(env.root, catalog + "-wal"), { force: true });
+  await writeFile(join(env.root, catalog), "damaged");
+  const damaged = await env.beatOnce();
+  assert.equal(damaged.status, "BLOCKED");
+  assert.deepEqual(Object.keys(damaged.stages!), ["prepare", "transform"]);
 });
 
 test("real SharedPublisher + heartbeat: replacement upload/build failures never report upload COMPLETED, while upload-succeeded + proposal-failed distinguishes upload COMPLETED and preserves partial progress", async (t) => {
@@ -2381,7 +2416,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
   salesPub = pubStatus("Sales History", "sales_history", 4, {
     stage: "unchanged",
     pinCursor: 0,
-    mined: { records: 0, published: 0 },
+    mined: { records: 0, published: 0, pinCursor: 0 },
     pending: undefined,
     last: {
       pr: "https://github.com/elephant-xyz/atlas/pull/9",
@@ -3311,10 +3346,22 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   assert.deepEqual(staleSkip.stages?.transform, count("COMPLETED", 2, 0));
   assert.equal(staleSkip.stages?.publish?.status, "RUNNING");
 
+  // Just after the switch nothing has been built on COMMIT_B yet.
+  await env.stopPublisherAfter(/^count-outputs$/);
+  const switching = await env.beatOnce();
+  assert.equal(switching.status, "RUNNING");
+  assert.equal(switching.stages?.publish?.status, "RUNNING");
+
   assert.equal((await env.runPublisher()).stage, "unchanged");
   const syncedSkip = await env.beatOnce();
   assert.equal(syncedSkip.status, "COMPLETED");
   assert.deepEqual(syncedSkip.stages?.publish, count("COMPLETED", 0, 0));
+
+  // 5. Rejections and no valid output of this pin: older published slots do not make it complete.
+  env.setExtraOutcomes({ skipped: 1, rejected: 1 });
+  const onlyRejected = await env.beatOnce();
+  assert.equal(onlyRejected.status, "RUNNING");
+  assert.deepEqual(onlyRejected.stages?.publish, count("RUNNING", 0, 0));
 });
 
 test("README shared-mode YAML examples validate against readConfig and hcpa_sales params.url", async () => {

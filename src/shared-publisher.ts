@@ -1205,6 +1205,8 @@ export function sharedPublisher(deps: {
           scheduleRetry: true,
         });
       s.activePin = plan.configCommit;
+      // The last result was about the previous version.
+      s.stage = "ingesting";
       s.pinCursor = switched.pinCursor;
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
@@ -1900,6 +1902,28 @@ export function sharedPublisher(deps: {
     return succeed(ctx, s, "published", doneAt);
   }
 
+  async function readCatalog<T>(
+    key: string,
+    s: PublisherState | null,
+    fn: (catalog: SharedPublisherCatalog) => T,
+  ): Promise<T | undefined> {
+    const { fips, groupKey: gKey } = parseKey(key);
+    const catalog = await SharedPublisherCatalog.open(
+      workDirFor(deps.root, fips, gKey),
+      {
+        createIfMissing: false,
+        expected: s
+          ? expectedProgress(s, { allowClearedPending: true })
+          : undefined,
+      },
+    );
+    try {
+      return catalog ? fn(catalog) : undefined;
+    } finally {
+      catalog?.close();
+    }
+  }
+
   const self = r.object({
     name: "SharedPublisher",
     options: {
@@ -1913,25 +1937,12 @@ export function sharedPublisher(deps: {
         ): Promise<SharedPublisherStatus | null> => {
           const s = await ctx.get<PublisherState>("status");
           if (!s) return null;
-          const { fips, groupKey: gKey } = parseKey(ctx.key);
-          const mined = await ctx.run("count-mined", async () => {
-            try {
-              const catalog = await SharedPublisherCatalog.open(
-                workDirFor(deps.root, fips, gKey),
-                {
-                  createIfMissing: false,
-                  expected: expectedProgress(s, { allowClearedPending: true }),
-                },
-              );
-              try {
-                return catalog?.minedCounts();
-              } finally {
-                catalog?.close();
-              }
-            } catch (e) {
+          const mined = await ctx.run("count-mined", () =>
+            readCatalog(ctx.key, s, (c) => c.minedCounts()).catch((e) => {
               console.warn("Cannot read the catalog of", ctx.key, String(e));
-            }
-          });
+              return undefined;
+            }),
+          );
           return { ...publicStatus(s), mined };
         },
       ),
@@ -1940,24 +1951,14 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectSharedContext,
           input?: { offset?: number; limit?: number },
         ): Promise<RetainedWorksPage> => {
-          const { fips, groupKey: gKey } = parseKey(ctx.key);
-          const work = workDirFor(deps.root, fips, gKey);
           const { start, count } = clampPage(input?.offset, input?.limit);
           const s = await ctx.get<PublisherState>("status");
           return ctx.run("list-retained-works", async () => {
             try {
-              const catalog = await SharedPublisherCatalog.open(work, {
-                createIfMissing: false,
-                expected: s
-                  ? expectedProgress(s, { allowClearedPending: true })
-                  : undefined,
-              });
-              if (!catalog) return { items: [], nextOffset: null, total: 0 };
-              try {
-                return catalog.listRetainedWorks(start, count);
-              } finally {
-                catalog.close();
-              }
+              const page = await readCatalog(ctx.key, s, (c) =>
+                c.listRetainedWorks(start, count),
+              );
+              return page ?? { items: [], nextOffset: null, total: 0 };
             } catch (e) {
               if (e instanceof Blocked) throw new r.TerminalError(e.message);
               throw e;
