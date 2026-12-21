@@ -58,12 +58,27 @@ CREATE TABLE `records` (
 	`bytes` integer NOT NULL,
 	`registered_at` integer NOT NULL,
 	`runs` integer DEFAULT 0 NOT NULL,
+	`fetched_commit` text,
 	`cleanup_phase` text,
 	`cleanup_attempt` integer,
 	`cleanup_already_missing` integer,
 	`cleanup_error` text,
 	`cleanup_retry_at` integer,
 	`cleanup_updated_at` integer
+);
+--> statement-breakpoint
+CREATE TABLE `redos` (
+	`archive_id` text NOT NULL,
+	`consumer_id` text NOT NULL,
+	`status` text NOT NULL,
+	`attempts` integer DEFAULT 0 NOT NULL,
+	`unknown_attempts` integer,
+	`reason` text,
+	`last_error` text,
+	`retry_attempt` integer,
+	`next_retry_at` integer,
+	`updated_at` integer NOT NULL,
+	CONSTRAINT `redos_pk` PRIMARY KEY(`archive_id`, `consumer_id`)
 );
 --> statement-breakpoint
 CREATE TABLE `requests` (
@@ -107,6 +122,7 @@ CREATE TABLE `steps` (
 	`reprocessed_at` integer,
 	`updated_at` integer NOT NULL,
 	`completed_at` integer,
+	`made_commit` text,
 	CONSTRAINT `steps_pk` PRIMARY KEY(`archive_id`, `consumer_id`)
 );
 --> statement-breakpoint
@@ -114,5 +130,6 @@ CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`);--> statement-breakpoint
+CREATE INDEX `redos_progress` ON `redos` (`consumer_id`,`status`,`next_retry_at`);--> statement-breakpoint
 CREATE UNIQUE INDEX `requests_archive` ON `requests` (`archive_id`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX `steps_progress` ON `steps` (`config_commit`,`consumer_id`,`status`,`next_retry_at`);

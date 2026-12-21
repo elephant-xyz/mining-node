@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "b8badb15-0b6a-42b2-98e5-d885734d90c2",
+  "id": "cf00cc55-054a-49d2-8c44-839d62674fc6",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -18,6 +18,10 @@
     },
     {
       "name": "records",
+      "entityType": "tables"
+    },
+    {
+      "name": "redos",
       "entityType": "tables"
     },
     {
@@ -524,6 +528,16 @@
     },
     {
       "table": "records",
+      "name": "fetched_commit",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "records",
       "name": "cleanup_phase",
       "type": "text",
       "notNull": false,
@@ -577,6 +591,106 @@
       "name": "cleanup_updated_at",
       "type": "integer",
       "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "archive_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "consumer_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "attempts",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "unknown_attempts",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "reason",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "last_error",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "retry_attempt",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "next_retry_at",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "redos",
+      "name": "updated_at",
+      "type": "integer",
+      "notNull": true,
       "autoincrement": false,
       "default": null,
       "generated": null,
@@ -903,6 +1017,16 @@
       "entityType": "columns"
     },
     {
+      "table": "steps",
+      "name": "made_commit",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
       "table": "publications",
       "name": "publications_order",
       "columns": [
@@ -979,6 +1103,28 @@
       "entityType": "indexes"
     },
     {
+      "table": "redos",
+      "name": "redos_progress",
+      "columns": [
+        {
+          "value": "consumer_id",
+          "isExpression": false
+        },
+        {
+          "value": "status",
+          "isExpression": false
+        },
+        {
+          "value": "next_retry_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "requests",
       "name": "requests_archive",
       "columns": [
@@ -1022,6 +1168,13 @@
       "table": "datasets",
       "name": "datasets_pk",
       "columns": ["dataset_id", "config_commit"],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "table": "redos",
+      "name": "redos_pk",
+      "columns": ["archive_id", "consumer_id"],
       "nameExplicit": false,
       "entityType": "pks"
     },
