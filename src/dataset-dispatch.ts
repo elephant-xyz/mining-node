@@ -1741,7 +1741,6 @@ export function transformWorker(
               );
               let releaseWorkLock: (() => Promise<void>) | undefined;
               try {
-                await mkdir(workDir, { recursive: true });
                 releaseWorkLock = await lock(workDir);
                 const inputZip = join(workDir, "input.zip");
                 const outputZip = join(workDir, "output.zip");

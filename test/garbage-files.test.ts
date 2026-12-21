@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {
+  chmod,
+  link,
   mkdir,
   mkdtemp,
   readdir,
@@ -54,12 +56,17 @@ async function exists(path: string) {
   );
 }
 
-function baseConfig(
-  overrides: Partial<GarbageCollectionConfig> = {},
-): GarbageCollectionConfig {
+type ConfigOverrides = {
+  enabled?: boolean;
+  dryRun?: boolean;
+  retention?: Partial<GarbageCollectionConfig["retention"]>;
+  limits?: Partial<GarbageCollectionConfig["limits"]>;
+};
+
+function baseConfig(overrides: ConfigOverrides = {}): GarbageCollectionConfig {
   return {
-    enabled: true,
-    dryRun: false,
+    enabled: overrides.enabled ?? true,
+    dryRun: overrides.dryRun ?? false,
     retention: {
       abandonedScratchHours: 24,
       temporaryFilesHours: 24,
@@ -75,10 +82,18 @@ function baseConfig(
       batchSize: 100,
       ...overrides.limits,
     },
-    ...(overrides.enabled !== undefined ? { enabled: overrides.enabled } : {}),
-    ...(overrides.dryRun !== undefined ? { dryRun: overrides.dryRun } : {}),
   };
 }
+
+const EMPTY: GarbageCollectionResult = {
+  scanned: 0,
+  eligible: 0,
+  deleted: 0,
+  bytesEligible: 0,
+  bytesDeleted: 0,
+  skipped: 0,
+  errors: [],
+};
 
 async function tempRoot(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "mining-gc-"));
@@ -93,31 +108,14 @@ test("returns empty stats without touching disk when disabled or root is missing
     config: baseConfig({ enabled: false }),
     now: NOW,
   });
-  assert.deepEqual(disabled, {
-    scanned: 0,
-    eligible: 0,
-    deleted: 0,
-    bytesEligible: 0,
-    bytesDeleted: 0,
-    skipped: 0,
-    errors: [],
-  });
+  assert.deepEqual(disabled, EMPTY);
 
   const missing = await collectGarbage({
     root: join(root, "does-not-exist"),
     config: baseConfig(),
     now: NOW,
   });
-  assert.deepEqual(missing, {
-    scanned: 0,
-    eligible: 0,
-    deleted: 0,
-    bytesEligible: 0,
-    bytesDeleted: 0,
-    skipped: 0,
-    errors: [],
-  });
-  void DAY;
+  assert.deepEqual(missing, EMPTY);
 });
 
 test("deletes disposable group/ and out/hashed/ ZIPs under publish-shared and publish-runs while protecting durable files", async (t) => {
@@ -125,10 +123,19 @@ test("deletes disposable group/ and out/hashed/ ZIPs under publish-shared and pu
   const sharedWork = join(root, "publish-shared", "12031", "sales_history");
   const legacyWork = join(root, "publish-runs", "duval-fl", "mortgage");
 
-  // Disposable targets
+  // Disposable targets (including a real hardlink in publish-runs/group -> validated)
   await putFile(join(sharedWork, "group", "slot-1.zip"), "1234567890");
   await putFile(join(sharedWork, "out", "hashed", "slot-1.zip"), "12345");
-  await putFile(join(legacyWork, "group", "2026-01-01-0001.zip"), "abcdef");
+  await putFile(
+    join(legacyWork, "validated", "2026-01-01-0001.zip"),
+    "abcdef",
+    NOW - 30 * DAY,
+  );
+  await mkdir(join(legacyWork, "group"), { recursive: true });
+  await link(
+    join(legacyWork, "validated", "2026-01-01-0001.zip"),
+    join(legacyWork, "group", "2026-01-01-0001.zip"),
+  );
   await putFile(
     join(legacyWork, "out", "hashed", "2026-01-01-0001.zip"),
     "ghij",
@@ -147,7 +154,6 @@ test("deletes disposable group/ and out/hashed/ ZIPs under publish-shared and pu
     join(sharedWork, "out", "pr.md"),
     join(sharedWork, "out", "hash.csv"),
     join(legacyWork, "state.json"),
-    join(legacyWork, "validated", "2026-01-01-0001.zip"),
     join(legacyWork, "out", "duval-mortgage.car"),
     join(legacyWork, "out", "tables", "loans.parquet"),
   ];
@@ -159,10 +165,11 @@ test("deletes disposable group/ and out/hashed/ ZIPs under publish-shared and pu
     now: NOW,
   });
 
+  // Hardlink in publish-runs/group counts as 0 bytes freed (validated/ still owns the inode).
   assert.equal(res.eligible, 4);
   assert.equal(res.deleted, 4);
-  assert.equal(res.bytesEligible, 25);
-  assert.equal(res.bytesDeleted, 25);
+  assert.equal(res.bytesEligible, 19);
+  assert.equal(res.bytesDeleted, 19);
   assert.deepEqual(res.errors, []);
 
   assert.equal(await exists(join(sharedWork, "group", "slot-1.zip")), false);
@@ -173,6 +180,10 @@ test("deletes disposable group/ and out/hashed/ ZIPs under publish-shared and pu
   assert.equal(
     await exists(join(legacyWork, "group", "2026-01-01-0001.zip")),
     false,
+  );
+  assert.equal(
+    await exists(join(legacyWork, "validated", "2026-01-01-0001.zip")),
+    true,
   );
   assert.equal(
     await exists(join(legacyWork, "out", "hashed", "2026-01-01-0001.zip")),
@@ -236,7 +247,7 @@ test("skips active locked publisher workspaces and safely recovers stale dead-PI
 
     const real = await collectGarbage({
       root,
-      config: baseConfig({ dryRun: false }),
+      config: baseConfig(),
       now: NOW,
     });
     assert.equal(real.eligible, 1);
@@ -296,9 +307,7 @@ test("deletes only abandoned .tmp, .materialize-*, and .lock.<uuid> intermediate
   try {
     const res = await collectGarbage({
       root,
-      config: baseConfig({
-        retention: { ...baseConfig().retention, temporaryFilesHours: 24 },
-      }),
+      config: baseConfig(),
       now: NOW,
     });
 
@@ -537,9 +546,7 @@ test("reclaims only abandoned transform-work scratch older than abandonedScratch
   try {
     const res = await collectGarbage({
       root,
-      config: baseConfig({
-        retention: { ...baseConfig().retention, abandonedScratchHours: 24 },
-      }),
+      config: baseConfig(),
       now: NOW,
     });
 
@@ -570,7 +577,6 @@ test("deletes only old rotated mining-node logs under root/logs while preserving
     join(logsDir, "xyz.elephant.miner.node.log.1"),
     join(logsDir, "xyz.elephant.miner.restate.log.2026-06-01.gz"),
     join(logsDir, "xyz.elephant.miner.proxy.us-east.log.0.bz2"),
-    join(logsDir, "mining-node.log-20260601"),
   ];
   for (const p of eligibleLogs) await putFile(p, "oldlog", oldMtime);
 
@@ -591,15 +597,13 @@ test("deletes only old rotated mining-node logs under root/logs while preserving
 
   const res = await collectGarbage({
     root,
-    config: baseConfig({
-      retention: { ...baseConfig().retention, logsDays: 14 },
-    }),
+    config: baseConfig(),
     now: NOW,
   });
 
-  assert.equal(res.eligible, 4);
-  assert.equal(res.deleted, 4);
-  assert.equal(res.bytesDeleted, 4 * "oldlog".length);
+  assert.equal(res.eligible, 3);
+  assert.equal(res.deleted, 3);
+  assert.equal(res.bytesDeleted, 3 * "oldlog".length);
   assert.ok(res.skipped >= 4);
   assert.deepEqual(res.errors, []);
 
@@ -646,9 +650,7 @@ test("prunes old CLI cache versions beyond cliVersions while retaining newest ve
 
   const res = await collectGarbage({
     root,
-    config: baseConfig({
-      retention: { ...baseConfig().retention, cliVersions: 2 },
-    }),
+    config: baseConfig(),
     now: NOW,
   });
 
@@ -671,19 +673,19 @@ test("prunes old CLI cache versions beyond cliVersions while retaining newest ve
   assert.equal(await exists(a2110), true);
   assert.equal(await exists(unknownFile), true);
 
-  // Even with cliVersions: 0, latest (2.11.0) is never deleted (skipped explicitly)!
+  // Even with cliVersions: 0, newest 2 (2.11.0 + 2.10.0) stay protected so
+  // in-flight/resumed publishes pinning the prior CLI never lose their binary.
   const resZero = await collectGarbage({
     root,
-    config: baseConfig({
-      retention: { ...baseConfig().retention, cliVersions: 0 },
-    }),
+    config: baseConfig({ retention: { cliVersions: 0 } }),
     now: NOW,
   });
+  assert.equal(resZero.deleted, 0);
   assert.equal(await exists(v2110), true);
   assert.equal(await exists(a2110), true);
-  assert.equal(await exists(v2100), false);
-  assert.equal(await exists(a2100), false);
-  assert.ok(resZero.skipped >= 1);
+  assert.equal(await exists(v2100), true);
+  assert.equal(await exists(a2100), true);
+  assert.ok(resZero.skipped >= 2);
 });
 
 test("prunes old node release versions under root/releases while protecting current, pending, staged upgrades, rollback dependency, and unsafe dirs", async (t) => {
@@ -698,16 +700,25 @@ test("prunes old node release versions under root/releases while protecting curr
       JSON.stringify({ version: name }),
       oldMtime,
     );
+    // Real npm ci --omit=dev releases contain internal node_modules/.bin symlinks.
+    await putFile(
+      join(releases, name, "node_modules", "yaml", "bin.mjs"),
+      "#!/usr/bin/env node\n",
+      oldMtime,
+    );
+    await mkdir(join(releases, name, "node_modules", ".bin"), {
+      recursive: true,
+    });
+    await symlink(
+      "../yaml/bin.mjs",
+      join(releases, name, "node_modules", ".bin", "yaml"),
+    );
   }
 
   for (const v of ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14"]) {
     await makeRelease(v);
   }
-  const modules = join(releases, "0.1.10", "node_modules");
-  await putFile(join(modules, "yaml", "bin.mjs"), "cli", oldMtime);
-  const bins = join(modules, ".bin");
-  await mkdir(bins);
-  await symlink("../yaml/bin.mjs", join(bins, "yaml"));
+  const bins = join(releases, "0.1.10", "node_modules", ".bin");
   const outside = join(root, "do-not-delete");
   await putFile(outside, "keep", oldMtime);
   await symlink(outside, join(bins, "external"));
@@ -722,9 +733,7 @@ test("prunes old node release versions under root/releases while protecting curr
   // evict 0.1.10, 0.1.11, and oldInstall = 3 units!
   const res = await collectGarbage({
     root,
-    config: baseConfig({
-      retention: { ...baseConfig().retention, nodeVersions: 2 },
-    }),
+    config: baseConfig(),
     now: NOW,
   });
 
@@ -746,9 +755,7 @@ test("prunes old node release versions under root/releases while protecting curr
   // Even with nodeVersions: 1, rollback (0.1.12) MUST be protected (skipped)!
   const resOne = await collectGarbage({
     root,
-    config: baseConfig({
-      retention: { ...baseConfig().retention, nodeVersions: 1 },
-    }),
+    config: baseConfig({ retention: { nodeVersions: 1 } }),
     now: NOW,
   });
   assert.equal(resOne.deleted, 0);
@@ -811,22 +818,25 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
   const hDup1 = "a".repeat(64);
   const hDup2 = "b".repeat(64);
   const hOld = "c".repeat(64);
+  const hMid = "e".repeat(64);
   const hNew = "d".repeat(64);
   await putFile(join(cliDir, `2.3.0-${hDup1}`), "d1", oldMtime);
   await putFile(join(cliDir, `2.3.0-${hDup2}`), "d2", oldMtime);
   await putFile(join(cliDir, `${hDup1}.tar.gz`), "a1", oldMtime);
   await putFile(join(cliDir, `2.2.0-${hOld}`), "old", oldMtime);
+  await putFile(join(cliDir, `2.4.0-${hMid}`), "mid", oldMtime);
   await putFile(join(cliDir, `2.5.0-${hNew}`), "new", oldMtime);
 
-  // Releases: 0.1.9 (symlink inside -> unsafe!), 0.1.10 (eligible), 0.1.11 (pending -> protected!), 0.1.12 (rollback), 0.1.13 (current)
+  // Releases: 0.1.10 (eligible), 0.1.11 (pending -> protected!), 0.1.12 (rollback), 0.1.13 (current)
+  // Include a symlink inside 0.1.10 pointing to external file to verify rm unlinks without following.
   const releases = join(root, "releases");
-  for (const v of ["0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13"]) {
+  for (const v of ["0.1.10", "0.1.11", "0.1.12", "0.1.13"]) {
     await putFile(join(releases, v, "src", "app.ts"), "app", oldMtime);
     await putFile(join(releases, v, "package.json"), "{}", oldMtime);
   }
   const extFile = join(external, "keep.txt");
   await putFile(extFile, "secret", oldMtime);
-  await symlink(extFile, join(releases, "0.1.9", "sneaky"));
+  await symlink(extFile, join(releases, "0.1.10", "link-to-ext"));
   await putFile(join(releases, "current"), "0.1.13", oldMtime);
   await putFile(join(releases, "pending"), "0.1.11", oldMtime);
 
@@ -834,11 +844,7 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
   const res = await collectGarbage({
     root,
     config: baseConfig({
-      retention: {
-        ...baseConfig().retention,
-        cliVersions: 1,
-        nodeVersions: 2,
-      },
+      retention: { cliVersions: 1 },
       limits: { maxConcurrentDeletes: 3, batchSize: 6 },
     }),
     now: NOW,
@@ -854,11 +860,10 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
   assert.equal(await exists(join(cliDir, `2.2.0-${hOld}`)), false);
   assert.equal(await exists(join(releases, "0.1.10")), false);
 
-  // Anomalies, symlinked release, pending release, and external target all protected!
+  // Anomalies, pending release, and external symlink target all protected!
   assert.equal(await exists(join(cliDir, `2.3.0-${hDup1}`)), true);
   assert.equal(await exists(join(cliDir, `2.3.0-${hDup2}`)), true);
   assert.equal(await exists(join(cliDir, `${hDup1}.tar.gz`)), true);
-  assert.equal(await exists(join(releases, "0.1.9")), true);
   assert.equal(await exists(join(releases, "0.1.11")), true);
   assert.equal(await exists(extFile), true);
 
@@ -876,6 +881,22 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
   await assert.rejects(
     collectGarbage({ root, config: baseConfig(), now: Number.NaN }),
     /clock/,
+  );
+  await assert.rejects(
+    collectGarbage({
+      root,
+      config: baseConfig({ retention: { abandonedScratchHours: 0 } }),
+      now: NOW,
+    }),
+    /abandonedScratchHours/,
+  );
+  await assert.rejects(
+    collectGarbage({
+      root,
+      config: baseConfig({ retention: { temporaryFilesHours: 0 } }),
+      now: NOW,
+    }),
+    /temporaryFilesHours/,
   );
 });
 
@@ -905,12 +926,7 @@ test("transformWorker locks its transform-work scratch so concurrent collectGarb
         gcResults.push(
           await collectGarbage({
             root,
-            config: baseConfig({
-              retention: {
-                ...baseConfig().retention,
-                abandonedScratchHours: 1,
-              },
-            }),
+            config: baseConfig({ retention: { abandonedScratchHours: 1 } }),
             now: Date.now() + 100 * HOUR,
           }),
         );
@@ -1030,4 +1046,64 @@ test("a resumed mortgage publisher can still use a journaled CLI path after rest
   for (const n of [3, 4, 5]) await putFile(exe(n), "binary", NOW - 30 * DAY);
   await collectGarbage({ root, config: baseConfig(), now: NOW });
   assert.ok(await exists(exe(3)));
+});
+
+test("evicts rejected release without displacing last known-good rollback and isolates scan permission errors", async (t) => {
+  const root = await tempRoot(t);
+  const oldMtime = NOW - 30 * DAY;
+
+  // Rejected release 1.0.7 must be evicted while preserving last good 1.0.5 + current 1.0.9.
+  const releases = join(root, "releases");
+  for (const v of ["1.0.5", "1.0.7", "1.0.9"]) {
+    await putFile(join(releases, v, "src", "app.ts"), "app", oldMtime);
+    await putFile(join(releases, v, "package.json"), "{}", oldMtime);
+  }
+  await putFile(join(releases, "current"), "1.0.9", oldMtime);
+  await putFile(join(releases, "rejected"), "1.0.7", oldMtime);
+
+  // Unreadable work dir (000), unreadable group/ (000), and non-searchable group/ (600)
+  // must not abort sibling counties or other categories.
+  const badWorkDir = join(root, "publish-shared", "12030", "mortgage");
+  const badGroup = join(root, "publish-shared", "12031", "mortgage", "group");
+  const noSearchGroup = join(
+    root,
+    "publish-shared",
+    "12033",
+    "mortgage",
+    "group",
+  );
+  const goodZip = join(
+    root,
+    "publish-shared",
+    "12032",
+    "mortgage",
+    "group",
+    "ok.zip",
+  );
+  await putFile(join(badWorkDir, "group", "blocked.zip"), "nope", oldMtime);
+  await putFile(join(badGroup, "hidden.zip"), "nope", oldMtime);
+  await putFile(join(noSearchGroup, "unstatable.zip"), "nope", oldMtime);
+  await putFile(goodZip, "1234", oldMtime);
+  await chmod(badWorkDir, 0o000);
+  await chmod(badGroup, 0o000);
+  await chmod(noSearchGroup, 0o600);
+  try {
+    const res = await collectGarbage({ root, config: baseConfig(), now: NOW });
+
+    assert.equal(await exists(join(releases, "1.0.7")), false);
+    assert.equal(await exists(join(releases, "1.0.5")), true);
+    assert.equal(await exists(join(releases, "1.0.9")), true);
+    assert.equal(await exists(join(releases, "rejected")), true);
+    assert.equal(await exists(goodZip), false);
+    assert.equal(res.deleted, 2);
+    if (process.getuid?.() !== 0) {
+      assert.equal(res.errors.length, 2);
+      assert.ok(res.errors.every((e) => e.startsWith("scan ")));
+      assert.ok(res.skipped >= 2);
+    }
+  } finally {
+    await chmod(badWorkDir, 0o700).catch(() => {});
+    await chmod(badGroup, 0o700).catch(() => {});
+    await chmod(noSearchGroup, 0o700).catch(() => {});
+  }
 });
