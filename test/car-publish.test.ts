@@ -115,6 +115,7 @@ async function makePublisher(t: TestContext) {
   };
   const { cli, uploads } = fakePublishCli(report);
   const inputs: string[][] = [];
+  const validations: string[] = [];
   const client: Cli = async (args) => {
     if (args[0] === "hash" && args.includes("--no-output-zip")) {
       const changes = await Promise.all(
@@ -161,6 +162,7 @@ async function makePublisher(t: TestContext) {
       };
     }
     if (args[0] === "validate") {
+      validations.push(args[1]);
       const car = await readFile(args[1], "utf8");
       const root = "bagu" + sha256(car).slice(0, 16);
       return {
@@ -214,7 +216,18 @@ async function makePublisher(t: TestContext) {
     });
     return join(root, archive.location);
   };
-  return { root, cfg, dir, atlas, seed, run, inputs, uploads, repin };
+  return {
+    root,
+    cfg,
+    dir,
+    atlas,
+    seed,
+    run,
+    inputs,
+    uploads,
+    repin,
+    validations,
+  };
 }
 
 test("shared publisher builds from the merged CAR and only passes new ZIPs to hash", async (t) => {
@@ -329,10 +342,11 @@ test("changing an identifier or turning off incremental publication after a merg
 });
 
 test("a successful publication discards the input copies and table workspace but retains the CAR", async (t) => {
-  const { seed, run, dir } = await makePublisher(t);
+  const { seed, run, dir, validations } = await makePublisher(t);
   await seed("100", "100=one");
   const ready = await run();
   assert.equal(ready.stage, "published", ready.error);
+  assert.deepEqual(validations, [join(dir, "out", "pinal-county.car")]);
   assert.ok((await stat(join(dir, "out", "pinal-county.car"))).isFile());
   for (const path of ["group", "out/tables", "out/hashed"])
     await assert.rejects(stat(join(dir, path)), { code: "ENOENT" });

@@ -466,6 +466,21 @@ export async function lock(work: string) {
     }
   };
 }
+export function lockOwnerAlive(
+  path: string,
+  pid: number,
+  acquiring = false,
+): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return !acquiring && held.has(resolve(path));
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 async function acquire(path: string) {
   for (let i = 0; i < 2; i++) {
     try {
@@ -481,11 +496,8 @@ async function acquire(path: string) {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
-      let alive = false;
-      try {
-        alive = pid > 0 && pid !== process.pid && process.kill(pid, 0);
-      } catch {}
-      if (alive) throw Error("Another publish is running (pid " + pid + ")");
+      if (lockOwnerAlive(path, pid, true))
+        throw Error("Another publish is running (pid " + pid + ")");
       await rm(path, { force: true });
     }
   }

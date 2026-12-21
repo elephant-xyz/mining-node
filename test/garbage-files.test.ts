@@ -514,7 +514,8 @@ test("reclaims only abandoned transform-work scratch older than abandonedScratch
   await putFile(join(abandonedDir, "input.zip"), "123456", oldMtime);
   await putFile(join(abandonedDir, "output.zip"), "7890", oldMtime);
   await putFile(join(abandonedDir, "validate.csv"), "ab", oldMtime);
-  await putFile(join(abandonedDir, ".lock"), "99999999", oldMtime);
+  // A restarted container can reuse the former worker PID.
+  await putFile(join(abandonedDir, ".lock"), String(process.pid), oldMtime);
   await utimes(abandonedDir, new Date(oldMtime), new Date(oldMtime));
 
   // 2. Young attempt (old input.zip but young output.zip)

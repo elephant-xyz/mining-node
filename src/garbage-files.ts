@@ -9,7 +9,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isCliInUse } from "./elephant-cli.ts";
-import { lock } from "./mortgage-publish.ts";
+import { lock, lockOwnerAlive } from "./mortgage-publish.ts";
 
 import type { GarbageCollectionConfig as NodeGcConfig } from "./config.ts";
 
@@ -165,17 +165,6 @@ function isWithinRoot(canonicalRoot: string, realTarget: string): boolean {
   return realTarget === canonicalRoot || realTarget.startsWith(prefix);
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 type LockState = "free" | "stale" | "active" | "unsafe";
 
 async function readLockState(dir: string): Promise<LockState> {
@@ -191,7 +180,7 @@ async function readLockState(dir: string): Promise<LockState> {
     return "unsafe";
   }
   if (!/^[1-9]\d{0,9}$/.test(raw)) return "unsafe";
-  return isPidAlive(Number(raw)) ? "active" : "stale";
+  return lockOwnerAlive(lockPath, Number(raw)) ? "active" : "stale";
 }
 
 function isLockContention(error: unknown): boolean {

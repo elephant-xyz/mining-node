@@ -1433,7 +1433,7 @@ export function sharedPublisher(deps: {
             });
           });
         if (identity && !effectiveDryRun) {
-          await cacheCandidate(work, car, entry.cid, pinned);
+          await cacheCandidate(work, car, entry.cid, "validated-build");
           builds.record(entry.cid, summary.snapshotHash);
         }
         if (cleanup) {

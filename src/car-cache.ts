@@ -107,13 +107,17 @@ async function commitValidatedCar(
   stagedPath: string,
   destPath: string,
   cid: string,
-  cli: Cli,
+  cli: Cli | "validated-build",
 ): Promise<void> {
-  const res = await validateCar(carsDir, stagedPath, cid, cli);
-  if (!res.ok)
-    throw new InvalidCar(
-      `CAR validation failed for ${cid}: ${short(res.report)}`,
-    );
+  // Only the current build has just been validated, with the hash report
+  // and exported Atlas entry checked against the same root under this lock.
+  if (cli !== "validated-build") {
+    const res = await validateCar(carsDir, stagedPath, cid, cli);
+    if (!res.ok)
+      throw new InvalidCar(
+        `CAR validation failed for ${cid}: ${short(res.report)}`,
+      );
+  }
   await assertRegularOrMissing(destPath, "Cached CAR");
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
@@ -123,7 +127,7 @@ export async function cacheCandidate(
   work: string,
   car: string,
   cid: string,
-  cli: Cli,
+  cli: Cli | "validated-build",
 ): Promise<void> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
