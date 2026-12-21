@@ -17,6 +17,7 @@ import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
   cliFlag,
+  COMMIT_A,
   COMMIT_B,
   writeOwner,
   fakeAtlas,
@@ -290,6 +291,26 @@ test("a new manifest revision with the same key can extend the previous CAR with
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=first,200=second",
   );
+});
+
+test("rolling back a pin cannot replay a retired change over a newer confirmed CAR", async (t) => {
+  const { seed, run, atlas, repin, uploads } = await makePublisher(t);
+  const stored = await seed("100", "100=first");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await run();
+  await assert.rejects(stat(stored), { code: "ENOENT" });
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  await seed("100", "100=second");
+  const next = await run();
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  await run();
+  await repin(COMMIT_A, ["parcel_identifier"]);
+  const result = await run();
+  assert.equal(result.stage, "blocked", result.error);
+  assert.match(result.error!, /restore|reacquire/i);
+  assert.equal(result.nextRetryAt, undefined);
+  assert.equal(uploads.length, 4);
 });
 
 test("changing an identifier or turning off incremental publication after a merge cannot discard the baseline", async (t) => {

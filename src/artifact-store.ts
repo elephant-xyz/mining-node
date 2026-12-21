@@ -77,13 +77,15 @@ async function fsyncDir(dir: string) {
   }
 }
 
+export class MissingArtifact extends Error {}
+
 async function assertRegularFile(filePath: string, label: string) {
   let st;
   try {
     st = await lstat(filePath);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT")
-      throw Error(`Missing ${label}: ${filePath}`);
+      throw new MissingArtifact(`Missing ${label}: ${filePath}`);
     throw e;
   }
   if (!st.isFile()) throw Error(`${label} must be a regular file: ${filePath}`);

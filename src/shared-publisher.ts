@@ -14,6 +14,7 @@ import * as r from "@restatedev/restate-sdk";
 import {
   retireAdoptedZip,
   inspectArtifactFile,
+  MissingArtifact,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import {
@@ -1390,10 +1391,18 @@ export function sharedPublisher(deps: {
             await catalog.forEachSlot(
               async (slotId, entry) => {
                 verifySlotBinding(ctx.key, entry, county);
-                await deps.artifacts.materialize(
-                  entry.archive,
-                  join(groupDir, `${slotId}.zip`),
-                );
+                try {
+                  await deps.artifacts.materialize(
+                    entry.archive,
+                    join(groupDir, `${slotId}.zip`),
+                  );
+                } catch (error) {
+                  if (base && error instanceof MissingArtifact)
+                    throw new Blocked(
+                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or reacquire the record under a new pin.`,
+                    );
+                  throw error;
+                }
               },
               base ? "changes" : "effective",
             );
