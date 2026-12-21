@@ -2,12 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { randomInt } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimePorts } from "../src/main.ts";
+import { freePorts } from "./free-ports.ts";
 
 const appPath = join(import.meta.dirname, "..", "src", "app.ts");
 const missingConfig = join(import.meta.dirname, "does-not-exist.yaml");
@@ -108,7 +108,7 @@ test(
   { skip: !restateBinary, timeout: 60000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "miner-ports-restate-"));
-    const port = randomInt(25000, 44000);
+    const port = await freePorts();
     const ingress = "http://127.0.0.1:" + port;
     const admin = "http://127.0.0.1:" + (port + 1);
     const toml = (await readFile("deploy/restate.toml", "utf8"))

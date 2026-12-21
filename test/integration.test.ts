@@ -5,13 +5,14 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomInt, createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import { createArchive } from "../src/archive.ts";
 import { start } from "../src/main.ts";
 import { createServer } from "node:http2";
 import * as r from "@restatedev/restate-sdk";
+import { freePorts } from "./free-ports.ts";
 
 async function eventually<T>(read: () => Promise<T>, done: (v: T) => boolean) {
   for (let i = 0; i < 150; i++) {
@@ -28,7 +29,7 @@ test(
   { skip: !binary, timeout: 90000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "miner-"));
-    const port = randomInt(22000, 45000);
+    const port = await freePorts();
     const config = join(root, "config.yaml");
     const ingress = "http://127.0.0.1:" + port;
     const admin = "http://127.0.0.1:" + (port + 1);
