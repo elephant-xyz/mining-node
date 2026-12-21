@@ -15,6 +15,7 @@ import {
   steps,
 } from "../src/county-schema.ts";
 import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
+import { paced } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
@@ -24,6 +25,7 @@ import {
   COMMIT_A,
   createRuntimeHarness,
   handleFakeFetch,
+  openGate,
   pacing,
   pinalConfig,
   pinalPlan,
@@ -287,6 +289,13 @@ test("a push-back from the site starts nothing new and is not held against the r
   await n.advance();
   assert.ok(n.fetched.length > before);
   assert.ok(status.blockedUntil);
+});
+
+test("a download counts even if its slot could not be given back", async () => {
+  const got = { ok: true as const, report: {} };
+  const release = () => Promise.reject(Error("Pacer unavailable"));
+  const cli = paced(async () => got, { ...openGate(), release });
+  assert.equal(await cli([]), got);
 });
 
 test("an edited list fetches only its new rows, and going back to the first list misses nothing", async (t) => {

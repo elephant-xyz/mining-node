@@ -97,7 +97,10 @@ export function paced(cli: Cli, gate: Gate): Cli {
       }
       return response;
     } finally {
-      await gate.release(id, status, retryAfter);
+      // What was downloaded still counts: an unreturned slot frees itself.
+      await gate
+        .release(id, status, retryAfter)
+        .catch((e) => console.warn("Pacer release failed:", String(e)));
     }
   };
 }
