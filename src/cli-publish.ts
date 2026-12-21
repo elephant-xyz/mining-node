@@ -510,7 +510,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   const { car, tablesDir, updated, entry } = await withBuildSpace(
     o.work,
     inputBytes * 3,
-    o.reserveGB ?? 10,
+    o.reserveGB,
     () =>
       buildGroupCar({
         cli: o.cli,

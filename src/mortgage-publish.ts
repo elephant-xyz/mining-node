@@ -793,7 +793,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   await mkdir(out, { recursive: true });
   if (!keys.length) return { summary, keys, car: null };
 
-  return withBuildSpace(o.work, inputBytes * 3, o.reserveGB ?? 10, async () => {
+  return withBuildSpace(o.work, inputBytes * 3, o.reserveGB, async () => {
     const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
     const run = async (step: string, args: string[]) => {
       const r = await o.cli(args);

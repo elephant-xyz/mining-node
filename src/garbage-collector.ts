@@ -84,17 +84,6 @@ type SweepRequest = {
   startedAt: number;
 };
 
-type SweepCompletion = {
-  runId: string;
-  reason: GarbageSweepReason;
-  dryRun: boolean;
-  startedAt: number;
-  finishedAt: number;
-  result?: GarbageCollectionResult;
-  error?: string;
-  skippedDisabled?: boolean;
-};
-
 function disabledDiskStatus(now: number): GarbageCollectorDiskStatus {
   return {
     enabled: false,
@@ -177,6 +166,10 @@ export function garbageCollector(deps: {
 
   const sweep = r.object({
     name: "GarbageSweep",
+    options: {
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { minutes: 30 },
+    },
     handlers: {
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
@@ -392,7 +385,10 @@ export function garbageCollector(deps: {
       ),
       complete: r.handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: r.ObjectContext, input: SweepCompletion): Promise<void> => {
+        async (
+          ctx: r.ObjectContext,
+          input: GarbageCollectorRunSummary,
+        ): Promise<void> => {
           const state = await ctx.get<GarbageCollectorStatus>("status");
           if (!state || state.running?.runId !== input.runId) return;
           delete state.running;
@@ -401,16 +397,7 @@ export function garbageCollector(deps: {
               state.lastPressureSweepAt ?? 0,
               input.finishedAt,
             );
-          state.lastRun = {
-            runId: input.runId,
-            reason: input.reason,
-            dryRun: input.dryRun,
-            startedAt: input.startedAt,
-            finishedAt: input.finishedAt,
-            ...(input.result ? { result: input.result } : {}),
-            ...(input.error ? { error: input.error } : {}),
-            ...(input.skippedDisabled ? { skippedDisabled: true } : {}),
-          };
+          state.lastRun = input;
           save(ctx, state);
 
           if (

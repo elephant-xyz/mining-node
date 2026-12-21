@@ -25,6 +25,7 @@ import {
   type PublishState,
 } from "./cli-publish.ts";
 import {
+  garbageCollectionConfig,
   isSharedInputCounty,
   validateVerificationSubset,
   verificationSubsetDigest,
@@ -679,10 +680,7 @@ export function sharedPublisher(deps: {
 
   async function checkCleanup(assignment: FencedAssignment) {
     const cfg = await deps.load();
-    if (
-      cfg.garbageCollection?.enabled === false ||
-      cfg.garbageCollection?.dryRun
-    )
+    if (!publicationStorage(cfg.garbageCollection).cleanBuildFiles)
       throw new AssignmentAborted("Garbage collection settings changed");
     await verifyBeforeSideEffect(assignment, true, undefined, cfg);
   }
@@ -1229,7 +1227,7 @@ export function sharedPublisher(deps: {
         const builds = catalog.carBuilds(
           identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
         );
-        const gc = (await deps.load()).garbageCollection;
+        const gc = garbageCollectionConfig(await deps.load());
         const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
         const cleanup =
           !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
@@ -1287,7 +1285,7 @@ export function sharedPublisher(deps: {
           await pruneCars(
             work,
             keep,
-            gc?.retention.previousCarDays ?? 3,
+            gc.retention.previousCarDays,
             now,
             confirm,
           );
@@ -1759,7 +1757,7 @@ export function sharedPublisher(deps: {
           // be regenerated from the CAR once the proposal is durable.
           if (!publish.verificationId) {
             const gc = (await deps.load()).garbageCollection;
-            if (gc?.enabled !== false && !gc?.dryRun)
+            if (publicationStorage(gc).cleanBuildFiles)
               await rm(buildStep.tablesDir, {
                 recursive: true,
                 force: true,

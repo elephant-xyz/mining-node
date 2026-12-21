@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { Config } from "./config.ts";
+import { garbageCollectionConfig } from "./config.ts";
 import { rm, stat, statfs } from "node:fs/promises";
 
 // A second group may start materializing on this volume before the first
@@ -9,7 +9,7 @@ const reservations = new Map<number, number>();
 export async function withBuildSpace<T>(
   work: string,
   estimatedBytes: number,
-  reserveGB: number,
+  reserveGB = publicationStorage().reserveGB,
   build: () => Promise<T>,
 ) {
   const [{ dev }, { bavail, bsize }] = await Promise.all([
@@ -42,13 +42,12 @@ export type PublicationStorage = {
   cleanBuildFiles?: boolean;
 };
 
-export function publicationStorage(gc: Config["garbageCollection"]) {
+export function publicationStorage(gc = garbageCollectionConfig({})) {
+  const { enabled, diskPressure, dryRun } = gc;
   return {
     reserveGB:
-      gc?.enabled === false || gc?.diskPressure.enabled === false
-        ? 0
-        : (gc?.diskPressure.criticalWatermarkGB ?? 10),
-    cleanBuildFiles: gc?.enabled !== false && !gc?.dryRun,
+      enabled && diskPressure.enabled ? diskPressure.criticalWatermarkGB : 0,
+    cleanBuildFiles: enabled && !dryRun,
   };
 }
 
