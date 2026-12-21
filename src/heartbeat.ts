@@ -42,13 +42,6 @@ type CountStage = {
   expected_count: number;
   done_count: number;
 };
-type TransformCountStage = CountStage & {
-  completed_count?: number;
-  skipped_count?: number;
-  rejected_count?: number;
-  blocked_count?: number;
-  retrying_count?: number;
-};
 type DateStage = {
   status: Status;
   progress_type: "DATE";
@@ -63,7 +56,7 @@ export type Heartbeat = {
   status: Status;
   stages?: {
     prepare?: DateStage | CountStage;
-    transform?: TransformCountStage | DateStage;
+    transform?: CountStage | DateStage;
     upload?: CountStage | DateStage;
     publish?: CountStage | DateStage;
   };
@@ -774,8 +767,6 @@ export function heartbeats(
       let transformDoneCount = 0;
       let transformSkippedCount = 0;
       let transformRejectedCount = 0;
-      let transformBlockedCount = 0;
-      let transformRetryingCount = 0;
       let transformBlocked = false;
       let allTransformsDone = true;
       let allFiniteExpected = true;
@@ -818,8 +809,6 @@ export function heartbeats(
         transformDoneCount += done;
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
-        transformBlockedCount += blockedHere;
-        transformRetryingCount += retrying;
 
         const blocked =
           retrying > 0 ||
@@ -844,18 +833,14 @@ export function heartbeats(
         : allTransformsDone
           ? "COMPLETED"
           : "RUNNING";
-      const transformStage: TransformCountStage = {
-        ...countStage(transformExpected, transformDoneCount, transformStatus),
-        completed_count: transformDoneCount,
-        skipped_count: transformSkippedCount,
-        rejected_count: transformRejectedCount,
-        blocked_count: transformBlockedCount,
-        retrying_count: transformRetryingCount,
-      };
 
       const stages: NonNullable<Heartbeat["stages"]> = {
         prepare: prepareStage,
-        transform: transformStage,
+        transform: countStage(
+          transformExpected,
+          transformDoneCount,
+          transformStatus,
+        ),
       };
 
       let pubBlocked = false;
