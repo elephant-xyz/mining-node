@@ -6,6 +6,7 @@ import {
   chmod,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -141,7 +142,12 @@ async function setup(
   const key = datasetTrackerKey(plan.fips, DATASET, plan.configCommit);
 
   /** Stores one ZIP per row the way a finished fetch does. */
-  async function deliver(sourceId: string, rows: string[], first = 1) {
+  async function deliver(
+    sourceId: string,
+    rows: string[],
+    first = 1,
+    registeredAt = first,
+  ) {
     await mkdir(join(root, "staged"), { recursive: true });
     for (const [i, row] of rows.entries()) {
       const params = {
@@ -164,7 +170,7 @@ async function setup(
           recordKey: sourceRecordKey({ sourceId, row }),
           row,
           ...stored,
-          registeredAt: first + i,
+          registeredAt: registeredAt + i,
         })
         .run();
       for (const spec of sourceConsumersFromPlan(plan, sourceId))
@@ -178,27 +184,31 @@ async function setup(
     }
   }
 
+  const { assemble, sources, transforms } = datasetsForSource(
+    plan,
+    "permits",
+  )[0];
+  db.insert(datasets)
+    .values({
+      datasetId: DATASET,
+      configCommit: plan.configCommit,
+      sources,
+      transforms,
+      assembler: assemble,
+      completedSources: {},
+    })
+    .run();
+  const dataset = () =>
+    db.select().from(datasets).where(eq(datasets.datasetId, DATASET)).get()!;
+
   /** Records that a source finished its run. */
-  function complete(sourceId: string) {
-    for (const meta of datasetsForSource(plan, sourceId)) {
-      if (!meta.assemble) continue;
-      const where = eq(datasets.datasetId, meta.datasetId);
-      const row = db.select().from(datasets).where(where).get();
-      const completedSources = { ...row?.completedSources, [sourceId]: 1 };
-      if (row) db.update(datasets).set({ completedSources }).where(where).run();
-      else
-        db.insert(datasets)
-          .values({
-            datasetId: meta.datasetId,
-            configCommit: meta.configCommit,
-            sources: meta.sources,
-            transforms: meta.transforms,
-            assembler: meta.assemble,
-            completedSources,
-          })
-          .run();
-    }
-  }
+  const complete = (sourceId: string) =>
+    db
+      .update(datasets)
+      .set({
+        completedSources: { ...dataset().completedSources, [sourceId]: 1 },
+      })
+      .run();
 
   const run = () =>
     h.invoke("DatasetAssembler", key, "run", { c, plan, datasetId: DATASET });
@@ -236,8 +246,7 @@ async function setup(
     },
     status: () =>
       h.invoke<AssemblyJobState | null>("DatasetAssembler", key, "status"),
-    dataset: () =>
-      db.select().from(datasets).where(eq(datasets.datasetId, DATASET)).get()!,
+    dataset,
     joined: () =>
       db.select().from(records).where(eq(records.datasetId, DATASET)).all(),
     sourceRecords: (sourceId: string) =>
@@ -722,17 +731,58 @@ test("the assembler gets its own parameters and time limit, and an empty result 
   ]);
 });
 
-test("records that arrive after the join started stay for later", async (t) => {
+test("records that arrive after the join started stay for later, wherever they sort", async (t) => {
   const s = await setup(t);
   await s.start(30);
   await s.deliver("permits", ["P-9999"], 31);
+  // A clock that was set back can place a later record first.
+  while (s.dataset().job?.sourceOffset !== 25 || !s.dataset().job?.sourceIdx)
+    await s.run();
+  await s.deliver("permits", ["P-9998"], 32, 0);
+  while (s.dataset().job?.phase !== "ack") await s.run();
+  await s.deliver("permits", ["P-9997"], 33, -1);
+  await s.run();
   await s.drain();
+
   assert.equal((await s.status())?.phase, "done");
   assert.equal(s.joined().length, 30);
-  const late = s.sourceRecords("permits").find((r) => r.row === "P-9999")!;
-  assert.equal(s.assembleStep(late.archiveId).status, "pending");
-  assert.equal(zipOf(s, late), true);
+  const joined = new Set(s.joined().map((r) => r.recordKey));
+  for (const record of s.sourceRecords("permits")) {
+    const used = joined.has(record.row!);
+    assert.equal(
+      s.assembleStep(record.archiveId).status,
+      used ? "completed" : "pending",
+      record.row!,
+    );
+    assert.equal(zipOf(s, record), !used, record.row!);
+  }
   assert.equal(s.node.deleted.length, 30);
+});
+
+test("losing the scratch files before acknowledging keeps every source ZIP", async (t) => {
+  const s = await setup(t);
+  await s.start(1);
+  while (s.dataset().job?.phase !== "ack") await s.run();
+  const runDir = `assembly-work/12057/${COMMIT_A}/${DATASET}/asm-1`;
+  const pages = join(s.root, runDir, "manifest-pages");
+  await rename(pages, pages + ".gone");
+  await s.run();
+  assert.match((await s.status())?.lastError ?? "", /ENOENT/);
+  assert.equal(s.dataset().job?.phase, "ack");
+  assert.deepEqual(s.node.deleted, []);
+
+  await rename(pages + ".gone", pages);
+  s.h.sent.length = 0;
+  s.h.advanceClock(1000);
+  await s.run();
+  const { lastError, blockedUntil, commitRetries } = s.dataset().job!;
+  assert.deepEqual(
+    { lastError, blockedUntil, commitRetries },
+    { lastError: undefined, blockedUntil: undefined, commitRetries: undefined },
+  );
+  await s.drain();
+  assert.equal((await s.status())?.phase, "done");
+  assert.equal(s.node.deleted.length, 1);
 });
 
 test("before the county is migrated a queued call does nothing and the old job stays readable", async (t) => {
@@ -743,30 +793,6 @@ test("before the county is migrated a queued call does nothing and the old job s
   assert.equal(s.dataset().status, null);
   assert.equal(s.h.sent.length, 0);
   assert.deepEqual(await s.status(), old);
-});
-
-test("a job copied from the previous release continues at every point", async (t) => {
-  const s = await setup(t);
-  await s.start(30);
-  let turns = 0;
-  for (; (await s.status())?.phase !== "done"; turns++) {
-    // The previous release only knew page offsets.
-    const { cursor: _cursor, ...job } = s.dataset().job!;
-    s.db.update(datasets).set({ job }).run();
-    await s.run();
-  }
-  // Two pages per source to stage, manifest, join, two pages to store, two
-  // pages per source to acknowledge, clean up; the first page came from start.
-  assert.equal(turns, 12);
-  assert.deepEqual(
-    await Promise.all(
-      s.joined().map((r) => readFile(join(s.root, r.location), "utf8")),
-    ),
-    parcels(30).map((p) => `joined:${p}:2`),
-  );
-  for (const source of ["assessor", "permits"])
-    for (const { archiveId } of s.sourceRecords(source))
-      assert.equal(s.assembleStep(archiveId).status, "completed");
 });
 
 test("a job the previous release left between two writes continues correctly", async (t) => {

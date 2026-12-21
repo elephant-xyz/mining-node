@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
   and,
@@ -70,8 +70,6 @@ export type AssemblyJobState = {
   attempts: number;
   sourceIdx: number;
   sourceOffset: number;
-  /** Last source record handled, so the next page need not skip from the start. */
-  cursor?: string;
   snapshotCounts?: Record<string, number>;
   declaredCount?: number;
   indexSha256?: string;
@@ -88,7 +86,7 @@ export type AssemblyJobState = {
   updatedAt?: number;
 };
 
-type ManifestInputEntry = {
+export type ManifestInputEntry = {
   source_id: string;
   key: string;
   archive: string;
@@ -470,15 +468,16 @@ export function datasetAssembler(deps: {
         const [fips, datasetId, configCommit] = ctx.key.split("~");
         datasetTrackerKey(fips, datasetId, configCommit);
         // The migration reads the job of the previous release here.
-        const old = await ctx.get<AssemblyJobState>("job");
-        if (!countyMigrated(deps.root, fips)) return old;
-        const row = deps
-          .countyDb(fips)
-          .select({ job: datasets.job })
-          .from(datasets)
-          .where(datasetRow(datasetId, configCommit))
-          .get();
-        return row?.job ?? null;
+        if (!countyMigrated(deps.root, fips))
+          return ctx.get<AssemblyJobState>("job");
+        return (
+          deps
+            .countyDb(fips)
+            .select({ job: datasets.job })
+            .from(datasets)
+            .where(datasetRow(datasetId, configCommit))
+            .get()?.job ?? null
+        );
       }),
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
@@ -631,6 +630,9 @@ export function datasetAssembler(deps: {
           };
 
           const next = async () => {
+            delete job!.commitRetries;
+            delete job!.blockedUntil;
+            delete job!.lastError;
             job!.updatedAt = await ctx.date.now();
             await save(job!);
             ctx.objectSendClient(self, ctx.key).run(input);
@@ -647,7 +649,6 @@ export function datasetAssembler(deps: {
             job!.rebuildAttempts = (job!.rebuildAttempts ?? 0) + 1;
             job!.sourceIdx = 0;
             job!.sourceOffset = 0;
-            delete job!.cursor;
             delete job!.scratchFailed;
             await park(error, job!.rebuildAttempts);
           };
@@ -663,41 +664,18 @@ export function datasetAssembler(deps: {
             await save(job!, { status: "failed", lastError: error });
           };
 
-          /** The next records of the snapshot, for staging or acknowledging. */
-          const readInputs = (sourceId: string, offset: number) =>
-            db
-              .select({
-                archiveId: records.archiveId,
-                recordKey: records.recordKey,
-                location: records.location,
-                sha256: records.sha256,
-                bytes: records.bytes,
-              })
-              .from(records)
-              .where(
-                and(
-                  inputsOf(db, datasetId, sourceId, plan.configCommit),
-                  job!.cursor === undefined
-                    ? undefined
-                    : sql`(${records.registeredAt}, ${records.archiveId}) > (select registered_at, archive_id from ${records} where archive_id = ${job!.cursor})`,
-                ),
-              )
-              .orderBy(records.registeredAt, records.archiveId)
-              .limit(Math.min(PAGE_SIZE, snapshotCounts[sourceId] - offset))
-              .offset(job!.cursor === undefined ? offset : 0)
-              .all();
-
-          /** Where the page after these inputs starts; none left means 0. */
-          const nextOffset = (
-            sourceId: string,
-            offset: number,
-            page: { count: number; cursor?: string },
-          ) => {
-            const next = offset + page.count;
-            const more = page.count > 0 && next < snapshotCounts[sourceId];
-            job!.cursor = more ? page.cursor : undefined;
-            return more ? next : 0;
-          };
+          const pagePath = (sourceIdx: number, offset: number) =>
+            join(
+              pagesDir,
+              `${String(sourceIdx).padStart(4, "0")}-${String(offset).padStart(9, "0")}.json`,
+            );
+          /** Archive ids of one staged page: what the join really read. */
+          const stagedPage = async (sourceIdx: number, offset: number) =>
+            (
+              JSON.parse(
+                await readFile(pagePath(sourceIdx, offset), "utf8"),
+              ) as ManifestInputEntry[]
+            ).map((entry) => basename(entry.archive, ".zip"));
 
           const failStageOrAssemble = (error: string) =>
             job!.rebuildAttempts ? retryRebuild(error) : failAttempt(error);
@@ -711,7 +689,34 @@ export function datasetAssembler(deps: {
                 verifyOwner,
                 async () => {
                   await mkdir(pagesDir, { recursive: true });
-                  const inputs = readInputs(sourceId, job!.sourceOffset);
+                  const offset = job!.sourceOffset;
+                  const last =
+                    offset &&
+                    (await stagedPage(job!.sourceIdx, offset - PAGE_SIZE)).at(
+                      -1,
+                    );
+                  const inputs = db
+                    .select({
+                      archiveId: records.archiveId,
+                      recordKey: records.recordKey,
+                      location: records.location,
+                      sha256: records.sha256,
+                      bytes: records.bytes,
+                    })
+                    .from(records)
+                    .where(
+                      and(
+                        inputsOf(db, datasetId, sourceId, plan.configCommit),
+                        last
+                          ? sql`(${records.registeredAt}, ${records.archiveId}) > (select registered_at, archive_id from ${records} where archive_id = ${last})`
+                          : undefined,
+                      ),
+                    )
+                    .orderBy(records.registeredAt, records.archiveId)
+                    .limit(
+                      Math.min(PAGE_SIZE, snapshotCounts[sourceId] - offset),
+                    )
+                    .all();
                   const entries: ManifestInputEntry[] = [];
                   for (const item of inputs) {
                     const relArchive = `inputs/${sourceId}/${item.archiveId}.zip`;
@@ -727,29 +732,18 @@ export function datasetAssembler(deps: {
                       sha256: mat.sha256,
                     });
                   }
-                  await writeJson(
-                    join(
-                      pagesDir,
-                      `${String(job!.sourceIdx).padStart(4, "0")}-${String(job!.sourceOffset).padStart(9, "0")}.json`,
-                    ),
-                    entries,
-                  );
-                  return {
-                    count: inputs.length,
-                    cursor: inputs.at(-1)?.archiveId,
-                  };
+                  await writeJson(pagePath(job!.sourceIdx, offset), entries);
                 },
               );
               if (stageRes.outcome === "aborted") return;
               if (stageRes.outcome === "failed")
                 return void (await failStageOrAssemble(stageRes.error));
 
-              job.sourceOffset = nextOffset(
-                sourceId,
-                job.sourceOffset,
-                stageRes.value,
-              );
-              if (!job.sourceOffset) job.sourceIdx++;
+              job.sourceOffset += PAGE_SIZE;
+              if (job.sourceOffset >= snapshotCounts[sourceId]) {
+                job.sourceIdx++;
+                job.sourceOffset = 0;
+              }
               return void (await next());
             }
 
@@ -841,7 +835,6 @@ export function datasetAssembler(deps: {
               return void (await failClosed(
                 `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
               ));
-            delete job.commitRetries;
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
             job.indexBytes = asmRes.value.indexBytes;
@@ -1035,8 +1028,10 @@ export function datasetAssembler(deps: {
                 "acknowledge-page",
                 verifyOwner,
                 async (checkOwner) => {
-                  const inputs = readInputs(sourceId, job!.ackOffset);
-                  const ids = inputs.map((x) => x.archiveId);
+                  const ids = await stagedPage(
+                    job!.ackSourceIdx,
+                    job!.ackOffset,
+                  );
                   db.update(steps)
                     .set({
                       status: "completed",
@@ -1080,17 +1075,16 @@ export function datasetAssembler(deps: {
                     .all();
                   for (const { archiveId } of unread)
                     await deps.deleteInput(db, archiveId, checkOwner);
-                  return {
-                    count: inputs.length,
-                    cursor: inputs.at(-1)?.archiveId,
-                  };
                 },
               );
               if (ackRes.outcome === "aborted") return;
               if (ackRes.outcome === "failed")
                 return void (await retryPage(ackRes.error));
-              job.ackOffset = nextOffset(sourceId, job.ackOffset, ackRes.value);
-              if (!job.ackOffset) job.ackSourceIdx++;
+              job.ackOffset += PAGE_SIZE;
+              if (job.ackOffset >= snapshotCounts[sourceId]) {
+                job.ackSourceIdx++;
+                job.ackOffset = 0;
+              }
               return void (await next());
             }
             await ctx.run("cleanup-assembly-scratch", () =>

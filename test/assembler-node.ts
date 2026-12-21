@@ -13,6 +13,7 @@ import {
   datasetAssembler,
   type AssemblyRunInput,
   type DeleteInput,
+  type ManifestInputEntry,
 } from "../src/dataset-assembler.ts";
 import { datasetTrackerKey } from "../src/input-state.ts";
 import {
@@ -26,15 +27,7 @@ import {
 export const DATASET = "parcel_enriched";
 export const PHASES = ["stage", "assemble", "commit", "ack"];
 
-type Manifest = {
-  inputs: {
-    source_id: string;
-    key: string;
-    archive: string;
-    ref?: string;
-    sha256: string;
-  }[];
-};
+type Manifest = { inputs: ManifestInputEntry[] };
 
 /** Joins inputs that carry the same parcel, one output record per parcel. */
 export async function joinByParcel(args: string[]) {
