@@ -1677,7 +1677,7 @@ process.exit(2);
   );
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    ["franklin~county_roll", `39049~parcels~${COMMIT_B}`],
   );
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
   assert.equal(preparedRecords.length, 2);
