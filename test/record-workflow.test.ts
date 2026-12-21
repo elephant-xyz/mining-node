@@ -353,6 +353,29 @@ test("nothing is stored when the county changes hands during a run, and the feed
   assert.equal(n.step(id, "county").status, "completed");
 });
 
+test("results are dropped when the county changes hands just before they are stored", async (t) => {
+  let ownerFile = "";
+  const { cli } = transformCli();
+  const n = await pinal(t, cli, {
+    beforeRun: async (_service, _key, name) => {
+      if (name === "store-results" && ownerFile)
+        await writeOwner(ownerFile, "studio", 2);
+    },
+  });
+  ownerFile = n.ownerFile;
+  const [id] = await n.seed(["P-1"]);
+
+  await n.feed();
+  assert.equal(n.outputs("County").length, 0);
+  assert.equal(n.step(id, "county").status, "ready");
+  assert.equal(n.record(id).cleanupPhase, null);
+
+  ownerFile = "";
+  await writeOwner(n.ownerFile);
+  await n.feed();
+  assert.equal(n.outputs("County").length, 1);
+});
+
 test("a killed workflow neither stops the feeder nor blocks its own record", async (t) => {
   let killed: string | undefined;
   const { cli } = transformCli();
