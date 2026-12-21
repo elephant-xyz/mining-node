@@ -266,6 +266,13 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
   );
   cfg.counties.dallas = { ...county, enabled: false };
   assert.equal((await beat())[0].status, "STOPPED");
+  // The stopped beat still carries how far the county got.
+  assert.deepEqual(JSON.parse(sent.at(-1)!.body).input.stages.prepare, {
+    status: "STOPPED",
+    progress_type: "COUNT",
+    expected_count: 2,
+    done_count: 1,
+  });
   assert.deepEqual(await beat(), []);
 });
 
@@ -458,6 +465,29 @@ test("a publishing county reports transform, upload and publish counts", () => {
   );
 });
 
+test("a stopped publishing county keeps its counts, with unfinished stages STOPPED", () => {
+  const beat = heartbeatFor(
+    "203.0.113.7",
+    { ...publishing, enabled: false } as never,
+    undefined,
+    { cursor: "2026-06-30" },
+    counts,
+    now,
+    null,
+    { ...built, stage: "failed" },
+  );
+  assert.equal(beat?.status, "STOPPED");
+  assert.deepEqual(beat?.stages?.transform, {
+    status: "STOPPED",
+    progress_type: "COUNT",
+    expected_count: 12,
+    done_count: 10,
+  });
+  assert.equal(done(beat?.stages?.upload), 10);
+  assert.equal(done(beat?.stages?.publish), 10);
+  assert.equal(beat?.stages?.prepare?.status, "STOPPED");
+});
+
 test("a failed publish, or one blocked for over a day, reports BLOCKED", () => {
   const beat = (s: object) =>
     heartbeatFor(
@@ -534,6 +564,7 @@ async function workerBeat(
   input: "list" | "backfill" | "recent" = "backfill",
   uploaded = 0,
   days?: Parameters<typeof heartbeats>[7],
+  enabled = true,
 ) {
   const prepareOnly = mode === "prepare";
   const cfg = readConfig(
@@ -547,6 +578,7 @@ async function workerBeat(
       counties: {
         dallas: {
           ...county,
+          enabled,
           backfill: input === "backfill" ? county.backfill : undefined,
           recent:
             input === "recent"
@@ -731,6 +763,34 @@ test("list heartbeats use the full input for every enabled stage, even before th
     publish: waiting,
   });
   assert.equal(beat.status, "RUNNING");
+});
+
+test("a stopped list county keeps the counts its workers reached", async () => {
+  const beat = await workerBeat(
+    {
+      prepare: { expected: 20, prepared: 20 },
+      transform: { prepared: 20, validated: 12 },
+      publish: { published: 0, error: "Atlas refused" },
+    },
+    "publish",
+    undefined,
+    "list",
+    0,
+    undefined,
+    false,
+  );
+  assert.equal(beat.status, "STOPPED");
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(beat.stages!).map(([k, s]) => [k, [s.status, done(s)]]),
+    ),
+    {
+      prepare: ["COMPLETED", 20],
+      transform: ["STOPPED", 12],
+      upload: ["STOPPED", 0],
+      publish: ["STOPPED", 0],
+    },
+  );
 });
 
 test("an initializing list never reports completion at zero, even between worker calls", async () => {

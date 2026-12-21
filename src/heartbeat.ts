@@ -87,6 +87,24 @@ function countStage(expected: number, done = 0, status?: Status): CountStage {
 
 const midnight = (date: string) => date + "T00:00:00Z";
 
+// A stopped county keeps reporting what it had done, so the dashboard keeps
+// its numbers. Every stage that had not finished is STOPPED with it.
+export function asStopped(beat: Heartbeat): Heartbeat {
+  const stages = beat.stages
+    ? Object.fromEntries(
+        Object.entries(beat.stages).map(([key, s]) => [
+          key,
+          s.status === "COMPLETED" ? s : { ...s, status: "STOPPED" },
+        ]),
+      )
+    : undefined;
+  return {
+    ...beat,
+    status: "STOPPED",
+    ...(stages && { stages: stages as Heartbeat["stages"] }),
+  };
+}
+
 type Days = Awaited<ReturnType<typeof recordDays>>;
 
 // The oldest day back to which every record has finished a stage: walk back
@@ -143,8 +161,9 @@ export function heartbeatFor(
   else status = "RUNNING";
   // A failed publish, or one waiting on a person for over a day, needs
   // attention whatever mining is doing.
-  const publishing = c.enabled && c.publish?.enabled ? publish : null;
+  const publishing = c.publish?.enabled ? publish : null;
   if (
+    c.enabled &&
     publishing &&
     (publishing.stage === "failed" ||
       (publishing.stage === "blocked" &&
@@ -207,7 +226,7 @@ export function heartbeatFor(
       publish: stage(loans, current ? publishing.last!.loans : 0, dry),
     };
   }
-  return beat;
+  return c.enabled ? beat : asStopped(beat);
 }
 
 const ipv4 =
@@ -311,10 +330,10 @@ export function heartbeats(
     state?: string,
   ) {
     const [progress, counts, merge, publish] = await Promise.all([
-      c.enabled ? read<Progress>("/HarvestCounty/" + name + "/status") : null,
-      c.enabled ? read<Counts>("/DocumentLedger/" + name + "/status") : null,
+      read<Progress>("/HarvestCounty/" + name + "/status"),
+      read<Counts>("/DocumentLedger/" + name + "/status"),
       c.prepare ? null : merges.progress(name).catch(() => null),
-      c.enabled && c.publish?.enabled
+      c.publish?.enabled
         ? read<PublisherStatus>("/MortgagePublisher/" + name + "/status")
         : null,
     ]);
@@ -469,7 +488,7 @@ export function heartbeats(
       Object.values(stages).some((s) => s.status === "RUNNING")
     )
       beat.status = "RUNNING";
-    return beat;
+    return c.enabled ? beat : asStopped(beat);
   }
   async function sharedBeats(
     ip: string,
@@ -477,6 +496,8 @@ export function heartbeats(
     name: string,
     c: SharedInputCountyConfig,
     fleet: FleetStatus,
+    // Read the workers even though the county is stopped.
+    live = false,
   ): Promise<{ group: string; body: Heartbeat }[]> {
     let canonical: ReturnType<typeof canonicalCounty>;
     try {
@@ -502,12 +523,21 @@ export function heartbeats(
         ...(stages && { stages }),
       },
     });
-    if (!c.enabled) {
-      return c.dataGroups
-        .filter((group) => !stopped.has(stopKeyFor(group)))
-        .map((group) =>
-          makeBeat(group, "STOPPED", lastSource.get(stopKeyFor(group))),
-        );
+    if (!c.enabled && !live) {
+      const pending = c.dataGroups.filter(
+        (group) => !stopped.has(stopKeyFor(group)),
+      );
+      if (!pending.length) return [];
+      // The workers keep their state after a county stops: report it.
+      const last = await sharedBeats(ip, nodeId, name, c, fleet, true).catch(
+        () => [],
+      );
+      return pending.map((group) => {
+        const found = last.find((b) => b.group === group);
+        return found?.body.stages
+          ? { group, body: asStopped(found.body) }
+          : makeBeat(group, "STOPPED", lastSource.get(stopKeyFor(group)));
+      });
     }
 
     const fleetErr = isFleetError(fleet, name);
@@ -1030,10 +1060,9 @@ export function heartbeats(
       const c = { ...configured, fips: countyFips(name, configured) };
       if (c.owner !== cfg.nodeId || !c.fips) continue;
       if (!c.enabled && stopped.has(name)) continue;
-      const body =
-        c.prepare && c.enabled
-          ? await workerBeat(ip, name, c, fleet?.counties?.[name])
-          : await archiveBeat(ip, name, c, fleet?.counties?.[name]);
+      const body = c.prepare
+        ? await workerBeat(ip, name, c, fleet?.counties?.[name])
+        : await archiveBeat(ip, name, c, fleet?.counties?.[name]);
       if (!body) continue;
       await postBeat(name, c.enabled, name, body);
     }
