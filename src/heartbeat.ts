@@ -411,15 +411,13 @@ export function heartbeats(
     if ([...trackers.values()].includes(null)) return null;
     return {
       transforms: new Map(
-        Object.entries(plan.transforms).map(([id, { dataset }]) => {
-          return [
-            id,
-            {
-              counts: trackers.get(dataset)!.counts.transforms[id] ?? {},
-              nextRetryAt: workers.get(id)?.nextRetryAt ?? 0,
-            },
-          ];
-        }),
+        Object.entries(plan.transforms).map(([id, { dataset }]) => [
+          id,
+          {
+            counts: trackers.get(dataset)!.counts.transforms[id] ?? {},
+            nextRetryAt: workers.get(id)?.nextRetryAt ?? 0,
+          },
+        ]),
       ),
       assemblies: new Map(
         [...jobs].map(([id, job]) => {
@@ -960,81 +958,69 @@ export function heartbeats(
         const unIngested = pubMatchesPin
           ? Math.max(0, transformDoneCount - pub.pinCursor)
           : 0;
+        const mined = pubMatchesPin ? pub.mined : { records: 0, published: 0 };
         const publishExpected = pubMatchesPin
-          ? pub.counts.activeSlots + unIngested + remainingUpstream
+          ? (mined?.records ?? 0) + unIngested + remainingUpstream
           : transformDoneCount + remainingUpstream;
 
-        if (c.publish.dryRun) {
+        if (!mined) {
+          // The publisher cannot read its catalog, so there is nothing to count.
+          pubBlocked = true;
+        } else if (c.publish.dryRun) {
           stages.upload = countStage(publishExpected, 0, "STOPPED");
           stages.publish = countStage(publishExpected, 0, "STOPPED");
           pubDone = !pubBlocked && !pubBusy;
         } else {
+          const { records, published } = mined;
           const build = pubMatchesPin ? pub.lastBuild : undefined;
-          const matchesBuild = (meta: { cid: string; snapshotHash: string }) =>
+          const up = pubMatchesPin ? pub.lastUpload : undefined;
+          const uploadIsLatest =
+            !!up &&
             !!build &&
             build.configCommit === plan.configCommit &&
             build.pinCursor === pub!.pinCursor &&
-            meta.cid === build.cid &&
-            meta.snapshotHash === build.snapshotHash;
-          const metas = pubMatchesPin ? [pub.pending, pub.last] : [];
-          const latestPublishedSlots = metas.find(
-            (m) => m && matchesBuild(m),
-          )?.slotCount;
-          const up = pubMatchesPin ? pub.lastUpload : undefined;
-          const latestUploadedSlots =
-            latestPublishedSlots ??
-            (up && matchesBuild(up) ? up.slots : undefined);
-          const oldCoveredSlots =
-            metas.find((m) => m?.configCommit === plan.configCommit)
-              ?.slotCount ?? 0;
-          const partialUploaded = Math.max(oldCoveredSlots, up?.slots ?? 0);
-          const coveredSlots =
-            latestPublishedSlots ??
-            (oldCoveredSlots < publishExpected ? oldCoveredSlots : 0);
-          const uploadedSlots =
-            latestUploadedSlots ??
-            (partialUploaded < publishExpected ? partialUploaded : 0);
+            up.cid === build.cid &&
+            up.snapshotHash === build.snapshotHash;
+          // An older upload can hold every record but not its latest output.
+          const older = up?.minedRecords ?? 0;
+          const uploaded = uploadIsLatest
+            ? records
+            : Math.max(published, older < publishExpected ? older : 0);
+          const settled =
+            pub?.stage === "published" ||
+            pub?.stage === "unchanged" ||
+            pub?.stage === "empty";
           const readyForCommit =
             pubMatchesPin &&
             !pubBusy &&
             pub.stage !== "idle" &&
             pub.stage !== "dry-run" &&
             pub.pinCursor >= transformDoneCount;
-          const emptyComplete =
-            publishExpected === 0 &&
+          const nothingToPublish =
+            settled &&
             transformRejectedCount === 0 &&
             upstreamDone &&
-            allTransformsDone &&
-            pub?.stage === "empty";
+            allTransformsDone;
+          const complete = (done: number) =>
+            readyForCommit &&
+            (publishExpected ? done >= publishExpected : nothingToPublish);
 
           const publishStatus: Status = pubBlocked
             ? "BLOCKED"
-            : readyForCommit &&
-                (emptyComplete ||
-                  (publishExpected > 0 &&
-                    (latestPublishedSlots ?? 0) >= publishExpected &&
-                    (pub.stage === "published" || pub.stage === "unchanged")))
+            : settled && complete(published)
               ? "COMPLETED"
               : "RUNNING";
 
-          const uploadStatus: Status =
-            readyForCommit &&
-            (emptyComplete ||
-              (publishExpected > 0 &&
-                (latestUploadedSlots ?? 0) >= publishExpected))
-              ? "COMPLETED"
-              : pubBlocked
-                ? "BLOCKED"
-                : "RUNNING";
+          const uploadStatus: Status = complete(uploaded)
+            ? "COMPLETED"
+            : pubBlocked
+              ? "BLOCKED"
+              : "RUNNING";
 
-          stages.upload = countStage(
-            publishExpected,
-            uploadedSlots,
-            uploadStatus,
-          );
+          stages.upload = countStage(publishExpected, uploaded, uploadStatus);
           stages.publish = countStage(
             publishExpected,
-            coveredSlots,
+            published,
             publishStatus,
           );
           pubDone = publishStatus === "COMPLETED";

@@ -66,6 +66,7 @@ import {
   type CatalogLastMeta,
   type CatalogLegacyAdoption,
   type CatalogLegacyRecord,
+  type CatalogMinedCounts,
   type CatalogPendingMeta,
   type CatalogRetainedPage,
   type CatalogRetainedWork,
@@ -118,7 +119,10 @@ export type SharedPublishBuild = {
 export type SharedPublishUpload = Pick<
   SharedPublishBuild,
   "snapshotHash" | "cid" | "slots"
->;
+> & {
+  // The part of `slots` this node mined under the active pin.
+  minedRecords?: number;
+};
 
 export type SharedPublisherStatus = DueState & {
   county?: CanonicalCounty;
@@ -136,6 +140,8 @@ export type SharedPublisherStatus = DueState & {
   retryAttempt?: number;
   nextRetryAt?: number;
   counts: SharedPublisherCounts;
+  // Read from the catalog on request; missing if the catalog cannot be read.
+  mined?: CatalogMinedCounts;
   pending?: SharedPublishPending;
   last?: SharedPublishLast;
   lastBuild?: SharedPublishBuild;
@@ -1713,7 +1719,7 @@ export function sharedPublisher(deps: {
           },
         });
         catalog.insertCid(buildStep.cid);
-        return { ok: true as const };
+        return { ok: true as const, mined: catalog.minedCounts().records };
       }),
     );
 
@@ -1732,6 +1738,7 @@ export function sharedPublisher(deps: {
       snapshotHash: buildStep.snapshotHash,
       cid: buildStep.cid,
       slots: buildStep.records,
+      minedRecords: uploadStep.mined,
     };
     ctx.set("status", s);
 
@@ -1905,7 +1912,27 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectSharedContext,
         ): Promise<SharedPublisherStatus | null> => {
           const s = await ctx.get<PublisherState>("status");
-          return s ? publicStatus(s) : null;
+          if (!s) return null;
+          const { fips, groupKey: gKey } = parseKey(ctx.key);
+          const mined = await ctx.run("count-mined", async () => {
+            try {
+              const catalog = await SharedPublisherCatalog.open(
+                workDirFor(deps.root, fips, gKey),
+                {
+                  createIfMissing: false,
+                  expected: expectedProgress(s, { allowClearedPending: true }),
+                },
+              );
+              try {
+                return catalog?.minedCounts();
+              } finally {
+                catalog?.close();
+              }
+            } catch (e) {
+              console.warn("Cannot read the catalog of", ctx.key, String(e));
+            }
+          });
+          return { ...publicStatus(s), mined };
         },
       ),
       listRetainedWorks: r.handlers.object.shared(

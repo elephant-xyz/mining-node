@@ -17,6 +17,7 @@ export type CatalogPendingMeta = {
   cid: string;
   snapshotHash: string;
   configCommit?: string;
+  // The whole publication, with inherited records and earlier config versions.
   slotCount: number;
   changedCount: number;
   proposedAt: number;
@@ -58,6 +59,13 @@ export type CatalogMeta = {
   legacyAdoption?: CatalogLegacyAdoption;
   pending?: CatalogPendingMeta;
   last?: CatalogLastMeta;
+};
+
+// Only records this node mined under the active pin, each counted once.
+export type CatalogMinedCounts = {
+  records: number;
+  // Those whose current output is in the open or the merged proposal.
+  published: number;
 };
 
 export type CatalogSnapshotSummary = {
@@ -504,6 +512,19 @@ export class SharedPublisherCatalog {
     return this.count(
       "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
     );
+  }
+
+  minedCounts(): CatalogMinedCounts {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS records,
+                COUNT(CASE WHEN staged_work_id = pending_work_id
+                             OR staged_work_id = published_work_id
+                           THEN 1 END) AS published
+         FROM slots WHERE staged_work_id IS NOT NULL`,
+      )
+      .get()!;
+    return { records: Number(row.records), published: Number(row.published) };
   }
 
   legacyRecordsCount(): number {

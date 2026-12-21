@@ -253,6 +253,7 @@ function pubStatus(
       uploadedSlots: slots,
       legacyRecords: 0,
     },
+    mined: { records: slots, published: slots },
     pending: {
       pr: `https://github.com/elephant-xyz/atlas/pull/1`,
       cid: `bafy-${groupKey}`,
@@ -1212,6 +1213,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
     stage: "failed",
     error: "CAR upload failed",
     pinCursor: 10,
+    mined: { records: 10, published: 7 },
     counts: {
       ...pub.counts,
       ingestedWorks: 10,
@@ -1274,6 +1276,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
     stage: "dry-run",
     activePin: COMMIT_B,
     pending: undefined,
+    mined: { records: 10, published: 0 },
     counts: {
       ingestedWorks: 10,
       activeSlots: 10,
@@ -1317,6 +1320,18 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   const blockedPub = await runOnce();
   assert.equal(blockedPub.beat.status, "BLOCKED");
   assert.equal(blockedPub.beat.stages?.publish?.status, "BLOCKED");
+
+  // 10b. A publisher that cannot read its catalog sends no made-up counts.
+  pub = pubStatus("County", "county", 10, {
+    activePin: COMMIT_B,
+    mined: undefined,
+  });
+  const uncounted = await runOnce();
+  assert.equal(uncounted.beat.status, "BLOCKED");
+  assert.deepEqual(Object.keys(uncounted.beat.stages!), [
+    "prepare",
+    "transform",
+  ]);
 
   // 11. Pre-first-pin publisher failure (activePin undefined) -> BLOCKED.
   pub = {
@@ -1889,6 +1904,7 @@ async function setupRealPublisherHeartbeat(
   }
 
   return {
+    root,
     setDryRun(v: boolean) {
       dryRun = v;
     },
@@ -1966,6 +1982,98 @@ test("real SharedPublisher + heartbeat: same-pin replacement through repeated dr
   assert.equal(crossPinBeat.status, "COMPLETED");
   assert.equal(crossPinBeat.stages?.upload?.status, "COMPLETED");
   assert.equal(crossPinBeat.stages?.publish?.status, "COMPLETED");
+});
+
+test("real SharedPublisher + heartbeat: upload and publish count only records this node mined, each once", async (t) => {
+  let mergedPage: CountyPage | undefined;
+  let proposed = "";
+  let failHash = false;
+  let failPropose = false;
+  const env = await setupRealPublisherHeartbeat(t, {
+    wrapCli: (base) => async (args, timeout, envVars) =>
+      args[0] === "hash" && failHash
+        ? { ok: false, report: { error: "hash failed" } }
+        : base(args, timeout, envVars),
+    wrapAtlas: (base) => ({
+      ...base,
+      page: async (repo, path) => mergedPage ?? base.page(repo, path),
+      propose: (p) => {
+        if (failPropose) return Promise.reject(Error("Atlas API 500"));
+        proposed = p.content;
+        return base.propose!(p);
+      },
+      status: async (repo, pr) =>
+        mergedPage ? "merged" : base.status!(repo, pr),
+    }),
+  });
+  // Three records were published by the earlier mining system.
+  const legacy = join(env.root, "publish-runs", "pinal", "county");
+  await mkdir(join(legacy, "validated"), { recursive: true });
+  const names = ["100", "300", "400"].map((id) => `run1-${id}.zip`);
+  for (const name of names)
+    await writeFile(join(legacy, "validated", name), "inherited " + name);
+  await writeFile(
+    join(legacy, "state.json"),
+    JSON.stringify({
+      cids: ["bagulegacy"],
+      published: names,
+      last: { pr: "https://github.com/x/atlas/pull/9", cid: "bagulegacy" },
+    }),
+  );
+  await env.reconcile();
+  env.setExpectedRecords(3);
+  const expectDone = async (upload: number, publish = upload) => {
+    const { stages } = await env.beatOnce();
+    for (const [name, done] of [
+      ["upload", upload],
+      ["publish", publish],
+    ] as const) {
+      const stage = countStage(stages?.[name]);
+      assert.deepEqual([stage.done_count, stage.expected_count], [done, 3]);
+    }
+  };
+
+  const inheritedOnly = await env.runPublisher();
+  assert.equal(inheritedOnly.last?.slotCount, 3);
+  await expectDone(0);
+
+  // An inherited record mined again counts once, as ours.
+  await env.seedOutput({ runId: "r1", recordKey: "100", payload: "again" });
+  const first = await env.runPublisher();
+  assert.equal(first.pending?.slotCount, 4);
+  await expectDone(1);
+
+  // An upload whose proposal failed keeps its count while another record waits.
+  const seedNew = (recordIndex: number) =>
+    env.seedOutput({
+      runId: "r" + recordIndex,
+      recordKey: `${recordIndex}00`,
+      recordIndex,
+      payload: "new",
+    });
+  await seedNew(5);
+  failPropose = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  await expectDone(2, 1);
+  await seedNew(6);
+  failHash = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  await expectDone(2, 1);
+  failPropose = failHash = false;
+  const second = await env.runPublisher();
+  assert.equal(second.pending?.slotCount, 6);
+  await expectDone(3);
+  assert.equal((await env.beatOnce()).status, "COMPLETED");
+  mergedPage = JSON.parse(proposed) as CountyPage;
+  assert.equal((await env.runPublisher()).last?.slotCount, 6);
+  await expectDone(3);
+
+  // A new config version starts over, as prepare and transform do.
+  await env.repin(COMMIT_B, 2);
+  await env.seedOutput({ runId: "b1", recordKey: "100", payload: "again b" });
+  const repinned = await env.runPublisher();
+  assert.equal(repinned.pending?.slotCount, 6);
+  await expectDone(1);
 });
 
 test("real SharedPublisher + heartbeat: replacement upload/build failures never report upload COMPLETED, while upload-succeeded + proposal-failed distinguishes upload COMPLETED and preserves partial progress", async (t) => {
@@ -2268,10 +2376,12 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
     count("COMPLETED", 0, 0),
   );
 
-  // 3. All-skipped on new pin when 4 prior published slots remain unchanged -> COMPLETED (4/4).
+  // 3. All-skipped on new pin while 4 records of an earlier pin stay published -> COMPLETED (0/0),
+  //    because prepare and transform do not count those 4 either.
   salesPub = pubStatus("Sales History", "sales_history", 4, {
     stage: "unchanged",
     pinCursor: 0,
+    mined: { records: 0, published: 0 },
     pending: undefined,
     last: {
       pr: "https://github.com/elephant-xyz/atlas/pull/9",
@@ -2286,7 +2396,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
   assert.equal(preservedPrior.get("sales_history")?.status, "COMPLETED");
   assert.deepEqual(
     preservedPrior.get("sales_history")?.stages?.publish,
-    count("COMPLETED", 4, 4),
+    count("COMPLETED", 0, 0),
   );
 });
 
@@ -3192,7 +3302,7 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   assert.deepEqual(postPub.stages?.publish, count("COMPLETED", 1, 1));
 
   // 4. Repin to COMMIT_B where all records are skipped: stale publisher pin MUST stay RUNNING;
-  //    once publisher runs on COMMIT_B it confirms unchanged (1 prior slot preserved) -> COMPLETED!
+  //    once publisher runs on COMMIT_B it confirms unchanged -> COMPLETED with nothing of this pin to publish.
   await env.repin(COMMIT_B, 2);
   env.setExpectedRecords(2);
   env.setExtraOutcomes({ skipped: 2 });
@@ -3204,7 +3314,7 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   assert.equal((await env.runPublisher()).stage, "unchanged");
   const syncedSkip = await env.beatOnce();
   assert.equal(syncedSkip.status, "COMPLETED");
-  assert.deepEqual(syncedSkip.stages?.publish, count("COMPLETED", 1, 1));
+  assert.deepEqual(syncedSkip.stages?.publish, count("COMPLETED", 0, 0));
 });
 
 test("README shared-mode YAML examples validate against readConfig and hcpa_sales params.url", async () => {
