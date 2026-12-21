@@ -2304,7 +2304,12 @@ test("rejections, blocks and retries preserve valid progress without exposing ou
 
   let pinalCountyCounts = { completed: 6, skipped: 2, rejected: 2 };
   let pinalCountyPub = pubStatus("County", "county", 6);
-  let sacS5Counts = { completed: 2, skipped: 1, rejected: 2 };
+  let sacS1Counts: Partial<TransformCounts> = { completed: 5 };
+  let sacS5Counts: Partial<TransformCounts> = {
+    completed: 2,
+    skipped: 1,
+    rejected: 2,
+  };
   let sacS5Tw: TransformWorkerStatus = { pendingRetries: 0 };
   let hillCounts = { completed: 70, skipped: 20, rejected: 10 };
   let hillPub = pubStatus("County", "county", 70);
@@ -2376,7 +2381,7 @@ test("rejections, blocks and retries preserve valid progress without exposing ou
         });
       if (path === `/DatasetTracker/06067~permits_services1~${COMMIT_A}/status`)
         return trackerFor(sacPlan, "permits_services1", 5, {
-          permits_services1: { completed: 5 },
+          permits_services1: sacS1Counts,
         });
       if (path === `/DatasetTracker/06067~permits_services5~${COMMIT_A}/status`)
         return trackerFor(sacPlan, "permits_services5", 5, {
@@ -2517,6 +2522,19 @@ test("rejections, blocks and retries preserve valid progress without exposing ou
   assert.equal(hillDone.stages?.transform?.status, "COMPLETED");
   assert.equal(hillDone.stages?.publish?.status, "COMPLETED");
   assert.equal(countStage(hillDone.stages?.publish).expected_count, 80);
+
+  // 3. One producer has only a backed-off retry left: the group keeps RUNNING while its
+  //    sibling producer still has work, and BLOCKS once that is done too.
+  sacS1Counts = { completed: 2, ready: 3 };
+  sacS5Counts = { completed: 4, failed: 1 };
+  sacS5Tw = { pendingRetries: 1, nextRetryAt: Date.now() + 60000 };
+  const sibling = (await runOnce()).get("06067:property_improvement")!;
+  assert.equal(sibling.status, "RUNNING");
+  assert.deepEqual(sibling.stages?.transform, count("RUNNING", 10, 6));
+  sacS1Counts = { completed: 5 };
+  const retryOnly = (await runOnce()).get("06067:property_improvement")!;
+  assert.equal(retryOnly.status, "BLOCKED");
+  assert.deepEqual(retryOnly.stages?.transform, count("BLOCKED", 10, 9));
 });
 
 test("record outcomes never block a group whose mining can still advance", async () => {

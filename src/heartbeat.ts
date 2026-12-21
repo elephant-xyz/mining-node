@@ -770,6 +770,7 @@ export function heartbeats(
       let transformRejectedCount = 0;
       let transformBlocked = false;
       let allTransformsDone = true;
+      let canAdvance = false;
       let allFiniteExpected = true;
 
       for (const transformId of groupTransforms) {
@@ -811,31 +812,27 @@ export function heartbeats(
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
 
-        const upstreamReady = datasetReadyById.get(datasetId) === true;
-        const runnable = (tc?.ready ?? 0) + (tc?.running ?? 0) > 0;
-        // Failed records retry on their own while the rest go on. Only a paused
-        // branch, or having nothing left but retries still in backoff, stops it.
-        const blocked =
-          blockedHere > 0 ||
-          (upstreamReady &&
-            !runnable &&
-            retrying > 0 &&
-            (tw?.nextRetryAt ?? 0) > now);
-        if (blocked) transformBlocked = true;
-
+        if (blockedHere > 0) transformBlocked = true;
+        const held =
+          (tc?.ready ?? 0) + (tc?.running ?? 0) === 0 &&
+          retrying > 0 &&
+          (tw?.nextRetryAt ?? 0) > now;
         // `expected` includes ready, running and blocked records.
         const doneHere =
-          upstreamReady &&
+          datasetReadyById.get(datasetId) === true &&
           retrying === 0 &&
           !tw?.retryOverflow &&
           done + skipped + rejected >= expected;
         if (!doneHere) allTransformsDone = false;
+        if (!doneHere && !held) canAdvance = true;
       }
 
-      const transformStatus: Status = transformBlocked
-        ? "BLOCKED"
-        : allTransformsDone
-          ? "COMPLETED"
+      // Failed records retry on their own while the rest go on. Only a paused
+      // branch, or a group with nothing left but retries in backoff, is stopped.
+      const transformStatus: Status = allTransformsDone
+        ? "COMPLETED"
+        : transformBlocked || (upstreamDone && !canAdvance)
+          ? "BLOCKED"
           : "RUNNING";
 
       const stages: NonNullable<Heartbeat["stages"]> = {
