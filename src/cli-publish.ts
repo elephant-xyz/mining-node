@@ -12,6 +12,11 @@
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import {
+  cleanPublishedFiles,
+  withBuildSpace,
+  type PublicationStorage,
+} from "./build-space.ts";
+import {
   link,
   mkdir,
   readFile,
@@ -34,7 +39,7 @@ import {
   type CountyPage,
 } from "./mortgage-publish.ts";
 
-export type PublishOptions = {
+export type PublishOptions = PublicationStorage & {
   county: string;
   state: string;
   fips: string;
@@ -89,6 +94,14 @@ export async function listDir(dir: string) {
   }
 }
 
+type CarDelta = {
+  total: number;
+  added: number;
+  updated: number;
+  unchanged: number;
+  preserved: number;
+};
+
 export async function buildGroupCar(o: {
   cli: Cli;
   groupDir: string;
@@ -98,6 +111,7 @@ export async function buildGroupCar(o: {
   fips: string;
   groupKey: string;
   page: CountyPage | null;
+  incremental?: { identity: string[]; base?: { path: string; cid: string } };
 }) {
   const run = async (step: string, args: string[]) => {
     const res = await o.cli(args);
@@ -106,22 +120,68 @@ export async function buildGroupCar(o: {
   };
   const car = join(o.outDir, `${o.county}-${o.groupKey}.car`);
   const tablesDir = join(o.outDir, "tables");
-  await run("hash", [
+  const { incremental } = o;
+  const hash = (await run("hash", [
     "hash",
     o.groupDir,
-    "--output-zip",
-    join(o.outDir, "hashed"),
+    ...(incremental
+      ? [
+          "--no-output-zip",
+          ...incremental.identity.flatMap((field) => [
+            "--identity-field",
+            field,
+          ]),
+          ...(incremental.base
+            ? [
+                "--base-car",
+                incremental.base.path,
+                "--base-cid",
+                incremental.base.cid,
+              ]
+            : []),
+        ]
+      : ["--output-zip", join(o.outDir, "hashed")]),
     "--output-csv",
     join(o.outDir, "hash.csv"),
     "--output-car",
     car,
-  ]);
-  await run("validate", [
+  ])) as {
+    identity_fields?: string[];
+    base_cid?: string | null;
+    car?: { root?: string };
+    records?: CarDelta;
+  };
+  const report = (await run("validate", [
     "validate",
     car,
     "--output-csv",
     join(o.outDir, "car-validate.csv"),
-  ]);
+  ])) as { valid?: boolean; root?: string; data_groups?: number };
+  const delta = incremental ? hash?.records : undefined;
+  if (incremental) {
+    if (
+      !delta ||
+      !isDeepStrictEqual(hash.identity_fields, incremental.identity) ||
+      hash.base_cid !== (incremental.base?.cid ?? null) ||
+      !report?.valid ||
+      !report.root ||
+      report.root !== hash.car?.root ||
+      ![
+        delta.added,
+        delta.updated,
+        delta.unchanged,
+        delta.preserved,
+        delta.total,
+      ].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+      delta.total === 0 ||
+      delta.total !== report.data_groups ||
+      delta.total !==
+        delta.added + delta.updated + delta.unchanged + delta.preserved
+    )
+      throw Error(
+        "Incremental CAR hash report does not match the requested baseline, identities or validated CAR",
+      );
+  }
 
   const atlasPage = join(
     o.outDir,
@@ -161,7 +221,9 @@ export async function buildGroupCar(o: {
   }
   const entry = updated.groups?.[o.groupKey];
   if (!entry?.cid) throw Error(`export-tables wrote no ${o.groupKey} group`);
-  return { car, tablesDir, updated, entry };
+  if (incremental && entry.cid !== report.root)
+    throw Error("export-tables changed the validated CAR root");
+  return { car, tablesDir, updated, entry, records: delta?.total, delta };
 }
 
 export function formatGroupPr(o: {
@@ -439,19 +501,29 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   await rm(group, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await mkdir(group, { recursive: true });
-  for (const name of ready)
-    await link(join(o.work, "validated", name), join(group, name));
+  let inputBytes = 0;
+  for (const name of ready) {
+    const zip = join(o.work, "validated", name);
+    inputBytes += (await stat(zip)).size;
+    await link(zip, join(group, name));
+  }
 
-  const { car, tablesDir, updated, entry } = await buildGroupCar({
-    cli: o.cli,
-    groupDir: group,
-    outDir: out,
-    state: o.state,
-    county: o.county,
-    fips: o.fips,
-    groupKey: key,
-    page,
-  });
+  const { car, tablesDir, updated, entry } = await withBuildSpace(
+    o.work,
+    inputBytes * 3,
+    o.reserveGB,
+    () =>
+      buildGroupCar({
+        cli: o.cli,
+        groupDir: group,
+        outDir: out,
+        state: o.state,
+        county: o.county,
+        fips: o.fips,
+        groupKey: key,
+        page,
+      }),
+  );
   result.cid = entry.cid;
 
   const { title, body } = formatGroupPr({
@@ -511,6 +583,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   });
   state.pending = { pr, cid: entry.cid, names };
   await writeJson(join(o.work, "state.json"), state);
+  if (o.cleanBuildFiles !== false) await cleanPublishedFiles(out);
   o.log?.(`${o.county}: proposed ${pr}`);
   return { ...result, outcome: "published", pr };
 }

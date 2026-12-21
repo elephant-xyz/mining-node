@@ -738,3 +738,52 @@ test("record days group each run's records by date and remember failed transform
   assert.deepEqual(second.days["2026-12-15"].failed, []);
   assert.equal(second.days["2026-12-15"].validated.length, 2);
 });
+
+test("a single-group publish keeps validated outputs and defers hashing if the build cannot fit", async () => {
+  const s = await setup();
+  await s.addRun("r1", 1);
+  const { cli, calls } = fakeCli();
+  await assert.rejects(
+    publishPrepared({
+      ...base,
+      ...s,
+      cli,
+      atlas: fakeAtlas().atlas,
+      reserveGB: 999999,
+    }),
+    /Insufficient disk space/,
+  );
+  assert.equal(
+    calls.some(([name]) => name === "hash"),
+    false,
+  );
+  assert.equal((await readdir(join(s.work, "validated"))).length, 1);
+});
+
+test("successful legacy proposals reclaim the table and hash workspaces and keep validated inputs", async () => {
+  for (const cleanBuildFiles of [true, false]) {
+    const s = await setup();
+    await s.addRun("r1", 1);
+    const { cli } = fakeCli();
+    const { atlas } = fakeAtlas();
+    const out = join(s.work, "out");
+    const result = await publishPrepared({
+      ...base,
+      ...s,
+      cli,
+      cleanBuildFiles,
+      atlas: {
+        ...atlas,
+        propose: async (proposal) => {
+          for (const dir of ["tables", "hashed"])
+            await mkdir(join(out, dir), { recursive: true });
+          return atlas.propose!(proposal);
+        },
+      },
+    });
+    assert.equal(result.outcome, "published");
+    for (const dir of ["tables", "hashed"])
+      assert.equal((await readdir(out)).includes(dir), !cleanBuildFiles);
+    assert.deepEqual(await readdir(join(s.work, "validated")), ["r1-0001.zip"]);
+  }
+});

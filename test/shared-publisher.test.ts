@@ -1928,9 +1928,10 @@ test(
 
     const listPath = join(root, "pinal.csv");
     await writeFile(listPath, "parcel_id\n01234560A\n");
-    const baseCli = fakePublishCli(
-      pinalPlanReport(COMMIT_A, ["County", "Tax"]),
-    );
+    const baseCli = fakePublishCli({
+      ...pinalPlanReport(COMMIT_A, ["County", "Tax"]),
+      publication_identities: { County: ["parcel_identifier"] },
+    });
     const cli: Cli = async (args, timeout, env) => {
       if (args[0] === "prepare" && args[1] === "fetch")
         return handleFakeFetch(args, (row) => `raw:${row}`);
@@ -2008,8 +2009,30 @@ test(
         {},
       ))!;
       assert.equal(res.stage, "published");
+      // Only County declared a manifest identity. Tax still uses full ZIP builds.
+      assert.equal(
+        res.lastBuild?.records,
+        k === "04021~county" ? 1 : undefined,
+      );
       setPrStatus(res.pending!.pr, "merged");
     }
+
+    const confirmed = await post<SharedPublisherStatus>(
+      ingress,
+      "SharedPublisher/04021~county/run",
+      {},
+    );
+    assert.equal(confirmed?.stage, "unchanged", confirmed?.error);
+    assert.equal(confirmed?.lastBuild?.records, 1);
+    const cache = join(
+      root,
+      "publish-shared",
+      "04021",
+      "county",
+      "cars",
+      confirmed!.last!.cid + ".car",
+    );
+    assert.ok((await stat(cache)).isFile());
 
     const finalPage = pages.get("counties/AZ/pinal.json")!;
     assert.ok(finalPage.groups.county?.cid);

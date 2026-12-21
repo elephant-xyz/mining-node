@@ -333,6 +333,41 @@ test("accepts standard CLI envelope fields and rejects malformed plans, non-full
   assert.equal(accepted.fips, "04021");
   assert.equal(accepted.datasets.parcels.assemble, undefined);
 
+  // Older CLI plans omit this field. Group names match the publication
+  // labels and the order of a composite record key is significant.
+  assert.equal(Object.hasOwn(accepted, "publicationIdentities"), false);
+  const fields = {
+    County: ["county_code", "parcel_identifier"],
+    Tax: ["parcel_identifier"],
+  };
+  const withIdentities = (publication_identities: unknown) =>
+    parseCountyPlan(
+      { ...validReport(), publication_identities },
+      "pinal",
+      pinal,
+    );
+  assert.deepEqual(withIdentities(fields).publicationIdentities, fields);
+  for (const invalid of [
+    null,
+    {},
+    [],
+    { tax: ["parcel_identifier"] },
+    { "Sales History": ["parcel_identifier"] },
+    { Tax: "parcel_identifier" },
+    { Tax: [] },
+    { Tax: [""] },
+    { Tax: ["year", "year"] },
+    { Tax: ["tax.year"] },
+    { Tax: ["x".repeat(129)] },
+    { Tax: [42] },
+  ]) {
+    assert.throws(
+      () => withIdentities(invalid),
+      /publication_identities/,
+      JSON.stringify(invalid),
+    );
+  }
+
   // Reject failed envelopes, wrong command/operation/version, non-full SHAs, bad input,
   // unrelated groups, missing groups, bad references, and multi-source missing assembler.
   const badPlans: [string, (r: Record<string, unknown>) => void][] = [

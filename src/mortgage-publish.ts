@@ -15,6 +15,11 @@
 // The CLI runner, the build-validate-hash-export chain, the Atlas page lookup
 // and replace guard, the package loader and the held-loan report follow
 // Aya's draft (elephant-xyz/mining-node#7).
+import {
+  cleanPublishedFiles,
+  withBuildSpace,
+  type PublicationStorage,
+} from "./build-space.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -465,6 +470,21 @@ export async function lock(work: string) {
     }
   };
 }
+export function lockOwnerAlive(
+  path: string,
+  pid: number,
+  acquiring = false,
+): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return !acquiring && held.has(resolve(path));
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 async function acquire(path: string) {
   for (let i = 0; i < 2; i++) {
     try {
@@ -480,11 +500,8 @@ async function acquire(path: string) {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
-      let alive = false;
-      try {
-        alive = pid > 0 && pid !== process.pid && process.kill(pid, 0);
-      } catch {}
-      if (alive) throw Error("Another publish is running (pid " + pid + ")");
+      if (lockOwnerAlive(path, pid, true))
+        throw Error("Another publish is running (pid " + pid + ")");
       await rm(path, { force: true });
     }
   }
@@ -497,7 +514,7 @@ export const groupKey = (dataGroup: string) =>
 
 // ---- The stage ---------------------------------------------------------------
 
-export type Options = {
+export type Options = PublicationStorage & {
   state: string;
   county: string;
   dataGroup: string; // from the county input, e.g. Mortgage
@@ -747,6 +764,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   const keys: string[] = [];
   const fields: Record<string, number> = {};
   let read = 0;
+  let inputBytes = 0;
   for (const key of progress.plan.keys) {
     const s = progress.loans[key];
     const zip = join(o.work, "loans", key, "transformed.zip");
@@ -766,6 +784,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
     else summary.seedless++;
     // hash reads a directory of ZIPs. Include only validated loans in this plan.
     await link(zip, join(county, key + ".zip"));
+    inputBytes += (await stat(zip)).size;
     for (const loan of loanFields(zip)) {
       read++;
       for (const [field, value] of Object.entries(loan))
@@ -778,61 +797,71 @@ export async function assemble(o: Options, page: CountyPage | null) {
   await mkdir(out, { recursive: true });
   if (!keys.length) return { summary, keys, car: null };
 
-  const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
-  const run = async (step: string, args: string[]) => {
-    const r = await o.cli(args);
-    if (!r.ok)
-      throw Error(`${step} failed: ` + JSON.stringify(r.report).slice(0, 300));
-    return r.report;
-  };
-  await run("hash", [
-    "hash",
-    county,
-    "--output-zip",
-    join(out, "hashed"),
-    "--output-csv",
-    join(out, "hash.csv"),
-    "--output-car",
-    car,
-  ]);
-  await run("validate", [
-    "validate",
-    car,
-    "--output-csv",
-    join(out, "car-validate.csv"),
-  ]);
-  const atlasPage = join(out, "atlas", "counties", o.state, o.county + ".json");
-  await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
-  if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
-  await run("export-tables", [
-    "export-tables",
-    car,
-    "--output",
-    join(out, "tables"),
-    "--output-json",
-    join(out, "tables-export.json"),
-    "--atlas-page",
-    atlasPage,
-    "--county",
-    o.county,
-    "--state",
-    o.state,
-    "--fips",
-    o.fips,
-  ]);
-  const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
-  const group = updated.groups?.[groupKey(o.dataGroup)];
-  if (!group?.cid)
-    throw Error(`export-tables wrote no ${groupKey(o.dataGroup)} group`);
-  await writeJson(join(out, "summary.json"), summary);
-  return {
-    summary,
-    keys,
-    car,
-    tables: join(out, "tables"),
-    page: updated,
-    group,
-  };
+  return withBuildSpace(o.work, inputBytes * 3, o.reserveGB, async () => {
+    const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
+    const run = async (step: string, args: string[]) => {
+      const r = await o.cli(args);
+      if (!r.ok)
+        throw Error(
+          `${step} failed: ` + JSON.stringify(r.report).slice(0, 300),
+        );
+      return r.report;
+    };
+    await run("hash", [
+      "hash",
+      county,
+      "--output-zip",
+      join(out, "hashed"),
+      "--output-csv",
+      join(out, "hash.csv"),
+      "--output-car",
+      car,
+    ]);
+    await run("validate", [
+      "validate",
+      car,
+      "--output-csv",
+      join(out, "car-validate.csv"),
+    ]);
+    const atlasPage = join(
+      out,
+      "atlas",
+      "counties",
+      o.state,
+      o.county + ".json",
+    );
+    await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
+    if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
+    await run("export-tables", [
+      "export-tables",
+      car,
+      "--output",
+      join(out, "tables"),
+      "--output-json",
+      join(out, "tables-export.json"),
+      "--atlas-page",
+      atlasPage,
+      "--county",
+      o.county,
+      "--state",
+      o.state,
+      "--fips",
+      o.fips,
+    ]);
+    const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
+    const group = updated.groups?.[groupKey(o.dataGroup)];
+    if (!group?.cid)
+      throw Error(`export-tables wrote no ${groupKey(o.dataGroup)} group`);
+    await writeJson(join(out, "summary.json"), summary);
+    return {
+      summary,
+      keys,
+      car,
+      tables: join(out, "tables"),
+      page: updated,
+      group,
+    };
+  });
 }
 
 export type Assembled = Awaited<ReturnType<typeof assemble>>;
@@ -989,6 +1018,7 @@ export async function finish(
     title: pr.title,
     body: pr.body,
   });
+  if (o.cleanBuildFiles !== false) await cleanPublishedFiles(out);
   return {
     outcome: "published" as const,
     summary: a.summary,

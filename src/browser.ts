@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import puppeteer, { type HTTPRequest } from "puppeteer-core";
 import { attach, renderedForm } from "./interactive.ts";
 export type Reply = {
@@ -70,6 +71,8 @@ export async function openBrowser(
   operator = false,
   interactive?: { policy: string; clear: number },
 ) {
+  // Chrome can silently fall back to a temporary profile on a path conflict.
+  await mkdir(userDataDir, { recursive: true, mode: 0o700 });
   const linked = interactive
     ? await attach(userDataDir, interactive.policy, interactive.clear)
     : undefined;

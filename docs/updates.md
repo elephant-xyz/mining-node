@@ -57,7 +57,13 @@ Read the shared `NodeUpdater/<nodeId>/status` handler for the last attempt time 
 
 ## Application updates
 
-Set the optional top-level `platform` block with the same keys as `updates`. Use the application's GitHub repository, its own Ed25519 public key, and the absolute path of the supervisor's `MINING_RELEASES` directory. Each repository can use a different signing key. The Mac installer leaves both feeds off until configured.
+Supervised installations automatically follow signed releases from `elephant-xyz/mining-node`. The application includes the trusted Ed25519 public key. The supervisor supplies an absolute `MINING_RELEASES` directory and a communication channel for restarts. The Mac installer already supplies both. Standalone processes without the supervisor skip application updates.
+
+Omit `platform` or set `platform: true` for the official feed. Set `platform: false` to opt out. A custom `platform` block accepts the same three keys as `updates`. Supply the repository, an independently trusted public key and a directory matching `MINING_RELEASES`. A mismatch disables that feed. A staged version is valid only for the repository, key, directory and running version that checked it. County handler feeds are separate.
+
+Older installations that have no active application feed need a one-time upgrade to a release containing these defaults. Keep the existing working directory, downloads, Restate data and configuration. Operators already using an explicit feed can keep it. Use `platform: false` only on versions that support the boolean setting.
+
+For a supervised test of an unreleased checkout, set `platform: false` in its isolated config to keep the candidate pinned. The version in a checkout can be lower than the latest published release.
 
 Cut a release with `npm run release`, or with Run workflow on `main` in the Actions tab. It releases the current `main` once the checks pass. The release keeps the major and minor version from `package.json`, uses the workflow run number as the patch version and tags the commit `vX.Y.Z`. The PEM Ed25519 `RELEASE_SIGNING_KEY` lives in the repository's `releases` environment, which only `main` can use. GitHub Actions publishes `platform.json` and `mining-node.zip`. Only release changes compatible with the existing Restate service signatures, state and paused invocations through this channel. On startup the node compares Restate’s registered handler names with a dry run and refreshes the existing deployment for additions. A rollback can leave extra names in the registry. Removing handlers or changing signatures requires planned maintenance. The compatibility field is a publisher assertion. A breaking change needs a coordinated offline migration and an explicit change of compatibility generation.
 

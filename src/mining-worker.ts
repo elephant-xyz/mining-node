@@ -1,3 +1,4 @@
+import type { PublicationStorage } from "./build-space.ts";
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
 import { settingsOf, type County } from "./config.ts";
@@ -53,7 +54,10 @@ export function continues(fleet: FleetStatus | null, c: County, stage: Stage) {
   if (!verdict || verdict === "disabled") return false;
   if (fleet.settings && fleet.settings[c.county] !== settingsOf(c))
     return false;
-  return stage !== "prepare" || !["challenge", "cooldown"].includes(verdict);
+  return (
+    stage !== "prepare" ||
+    !["challenge", "cooldown", "disk-pressure"].includes(verdict)
+  );
 }
 export type Completion = {
   name: string;
@@ -106,6 +110,7 @@ export function miningWorker(deps: {
   gate: (c: County) => Gate;
   resolve?: ResolveCli;
   atlas?: AtlasClient;
+  publicationStorage?: () => Promise<PublicationStorage>;
   done: (ctx: r.ObjectContext, result: Completion) => void;
 }) {
   const resolve = sharedCli(deps.root, deps.resolve);
@@ -312,13 +317,15 @@ export function miningWorker(deps: {
             if (stage === "publish" && c.publish?.enabled) {
               s.armedAt ??= now;
               if (due(c.publish, s, now)) {
-                const published = await step(() =>
+                const published = await step(async () =>
                   publishSnapshot(
                     deps.root,
                     c,
                     resolve,
                     () => deps.verify(c),
                     deps.atlas,
+                    undefined,
+                    await deps.publicationStorage?.(),
                   ),
                 );
                 s.lastAttempt = now;

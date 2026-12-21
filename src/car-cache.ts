@@ -1,0 +1,331 @@
+// Durable content-addressed CAR cache under <work>/cars/<cid>.car.
+// All exported operations must run under the caller's publisher lock.
+import { randomUUID } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  statfs,
+  unlink,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
+
+const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MS_PER_DAY = 86_400_000;
+const RETIRED_META_FILE = ".retired.json";
+const DEFAULT_TIMEOUT_MS = 60 * 60_000;
+const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
+const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
+const DISK_RECHECK_BYTES = 16 * 1024 * 1024;
+
+export const DEFAULT_IPFS_GATEWAY = "https://ipfs.io";
+
+export type RequireBaselineOptions = {
+  previousOutput?: string;
+  timeoutMs?: number;
+  maxBytes?: number;
+  minFreeBytes?: number;
+  fetch?: typeof fetch;
+};
+
+function assertSafeCid(cid: string): void {
+  if (typeof cid !== "string" || !SAFE_CID.test(cid))
+    throw new Error(`Invalid CAR CID: ${JSON.stringify(cid)}`);
+}
+
+const ignoreEnoent = (e: unknown) => {
+  if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+  throw e;
+};
+
+const lstatOrNull = (filePath: string) => lstat(filePath).catch(ignoreEnoent);
+
+async function fsyncDir(dir: string): Promise<void> {
+  const fh = await open(dir, "r");
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
+async function ensureCarsDir(work: string): Promise<string> {
+  const carsDir = join(work, "cars");
+  await mkdir(carsDir, { recursive: true });
+  if (!(await lstat(carsDir)).isDirectory())
+    throw new Error(
+      `CAR cache directory is not a regular directory: ${carsDir}`,
+    );
+  return carsDir;
+}
+
+async function assertRegularOrMissing(
+  filePath: string,
+  label: string,
+): Promise<void> {
+  const st = await lstatOrNull(filePath);
+  if (st && !st.isFile())
+    throw new Error(`${label} is not a regular file: ${filePath}`);
+}
+
+async function validateCar(
+  carsDir: string,
+  path: string,
+  cid: string,
+  cli: Cli,
+) {
+  const csv = join(carsDir, `.validate-${randomUUID()}.csv`);
+  try {
+    const res = await cli([
+      "validate",
+      path,
+      "--expected-root",
+      cid,
+      "--output-csv",
+      csv,
+    ]);
+    const report = res.report as {
+      valid?: boolean;
+      root?: string;
+      errors?: { lexicon?: number };
+      error_count?: number;
+    };
+    // The CLI includes unavailable schemas in lexicon findings. Fetching
+    // the same intact root again cannot fix a schema-only failure.
+    if (
+      report?.root === cid &&
+      report.error_count &&
+      report.error_count === report.errors?.lexicon
+    )
+      throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
+    return {
+      ok: res.ok && report?.valid === true && report.root === cid,
+      report,
+    };
+  } finally {
+    await unlink(csv).catch(() => {});
+  }
+}
+
+class InvalidCar extends Error {}
+
+async function commitValidatedCar(
+  carsDir: string,
+  stagedPath: string,
+  destPath: string,
+  cid: string,
+  cli: Cli | "validated-build",
+): Promise<void> {
+  // Only the current build has just been validated, with the hash report
+  // and exported Atlas entry checked against the same root under this lock.
+  if (cli !== "validated-build") {
+    const res = await validateCar(carsDir, stagedPath, cid, cli);
+    if (!res.ok)
+      throw new InvalidCar(
+        `CAR validation failed for ${cid}: ${short(res.report)}`,
+      );
+  }
+  await assertRegularOrMissing(destPath, "Cached CAR");
+  await rename(stagedPath, destPath);
+  await fsyncDir(carsDir);
+}
+
+export async function cacheCandidate(
+  work: string,
+  car: string,
+  cid: string,
+  cli: Cli | "validated-build",
+): Promise<void> {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const destPath = join(carsDir, `${cid}.car`);
+  const stagePath = join(carsDir, `.tmp-${randomUUID()}.car`);
+  try {
+    await link(car, stagePath);
+    const st = await lstat(stagePath);
+    if (!st.isFile() || st.size <= 0)
+      throw new Error(`Candidate CAR must be a non-empty regular file: ${car}`);
+    await commitValidatedCar(carsDir, stagePath, destPath, cid, cli);
+  } finally {
+    await unlink(stagePath).catch(() => {});
+  }
+}
+
+function gatewayUrl(gateway: string, cid: string): URL {
+  const url = new URL(`ipfs/${cid}?format=car`, gateway.replace(/\/*$/, "/"));
+  if (!/^https?:$/.test(url.protocol))
+    throw new Error(`Unsupported IPFS gateway protocol: ${url.protocol}`);
+  return url;
+}
+
+async function freeDiskBytes(dir: string): Promise<number> {
+  const st = await statfs(dir);
+  return st.bavail * st.bsize;
+}
+
+async function downloadCarFromGateway(
+  carsDir: string,
+  cid: string,
+  gateway: string,
+  tempPath: string,
+  options?: RequireBaselineOptions,
+): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
+  const minFreeBytes = options?.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES;
+  const send = options?.fetch ?? fetch;
+  const url = gatewayUrl(gateway, cid);
+
+  const free = await freeDiskBytes(carsDir);
+  if (free < minFreeBytes)
+    throw new Error(`Insufficient disk space for CAR download (${cid})`);
+
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await send(url, { signal });
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(
+      `IPFS gateway GET ${url.pathname} failed: HTTP ${res.status}`,
+    );
+  }
+  if (!res.body) throw new Error(`IPFS gateway returned empty body for ${cid}`);
+  if (Number(res.headers.get("content-length")) > maxBytes) {
+    await res.body.cancel().catch(() => {});
+    throw new Error(`CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`);
+  }
+
+  let written = 0;
+  let nextDiskCheck = DISK_RECHECK_BYTES;
+  const body = res.body;
+  await pipeline(
+    async function* () {
+      for await (const chunk of body) {
+        written += chunk.byteLength;
+        if (written > maxBytes)
+          throw new Error(
+            `CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`,
+          );
+        if (free - written < minFreeBytes)
+          throw new Error(
+            `Insufficient disk space while downloading CAR ${cid}`,
+          );
+        if (written >= nextDiskCheck) {
+          if ((await freeDiskBytes(carsDir)) < minFreeBytes)
+            throw new Error(
+              `Insufficient disk space while downloading CAR ${cid}`,
+            );
+          nextDiskCheck = written + DISK_RECHECK_BYTES;
+        }
+        yield chunk;
+      }
+    },
+    createWriteStream(tempPath, { flags: "wx", flush: true }),
+    { signal },
+  );
+  if (written === 0)
+    throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
+}
+
+export async function requireBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway = DEFAULT_IPFS_GATEWAY,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const destPath = join(carsDir, `${cid}.car`);
+  const existing = await lstatOrNull(destPath);
+  if (existing) {
+    if (!existing.isFile())
+      throw new Error(`Cached CAR is not a regular file: ${destPath}`);
+    if (existing.size > 0) {
+      const checked = await validateCar(carsDir, destPath, cid, cli);
+      if (checked.ok) return destPath;
+    }
+  }
+
+  // Upgrade from a pre-cache node. The last output may be an unrelated
+  // dry run, so only adopt it after checking the entire CAR against Atlas.
+  if (!existing && options?.previousOutput) {
+    const file = await lstatOrNull(options.previousOutput);
+    if (file?.isFile() && file.size > 0) {
+      try {
+        await cacheCandidate(work, options.previousOutput, cid, cli);
+        return destPath;
+      } catch (error) {
+        if (!(error instanceof InvalidCar)) throw error;
+      }
+    }
+  }
+
+  const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
+  try {
+    await downloadCarFromGateway(carsDir, cid, gateway, tempPath, options);
+    await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
+    return destPath;
+  } finally {
+    await unlink(tempPath).catch(() => {});
+  }
+}
+
+export async function pruneCars(
+  work: string,
+  keep: ReadonlySet<string>,
+  retentionDays: number,
+  now: number,
+  beforeDelete?: () => Promise<void>,
+): Promise<void> {
+  for (const cid of keep) assertSafeCid(cid);
+  if (!Number.isFinite(retentionDays) || retentionDays < 0)
+    throw new Error(`Invalid retentionDays: ${retentionDays}`);
+  if (!Number.isFinite(now) || now < 0)
+    throw new Error(`Invalid now timestamp: ${now}`);
+
+  if (!(await lstatOrNull(join(work, "cars")))) return;
+  const carsDir = await ensureCarsDir(work);
+
+  const metaPath = join(carsDir, RETIRED_META_FILE);
+  await assertRegularOrMissing(metaPath, "CAR retirement metadata");
+  await assertRegularOrMissing(
+    metaPath + ".tmp",
+    "CAR retirement metadata temp",
+  );
+  const prev = await readJson<Record<string, number>>(metaPath, {});
+  if (
+    !prev ||
+    typeof prev !== "object" ||
+    Array.isArray(prev) ||
+    !Object.values(prev).every((t) => Number.isFinite(t) && t >= 0)
+  ) {
+    throw new Error(`Invalid CAR retirement metadata at ${metaPath}`);
+  }
+
+  const retentionMs = retentionDays * MS_PER_DAY;
+  const next: Record<string, number> = {};
+
+  for (const name of await readdir(carsDir)) {
+    const filePath = join(carsDir, name);
+    if (!name.endsWith(".car")) continue;
+    const cid = name.slice(0, -4);
+    if (!SAFE_CID.test(cid)) continue;
+    if (!(await lstatOrNull(filePath))?.isFile()) continue;
+    if (keep.has(cid)) continue;
+
+    const retiredAt = Object.hasOwn(prev, cid) ? prev[cid] : now;
+    if (now - retiredAt >= retentionMs) {
+      await beforeDelete?.();
+      beforeDelete = undefined;
+      await unlink(filePath).catch(ignoreEnoent);
+    } else next[cid] = retiredAt;
+  }
+
+  await writeJson(metaPath, next);
+}

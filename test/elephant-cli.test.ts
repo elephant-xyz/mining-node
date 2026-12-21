@@ -1,3 +1,5 @@
+import { collectGarbage } from "../src/garbage-files.ts";
+import { garbageCollectionConfig } from "../src/config.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -112,4 +114,15 @@ test("rejects pre-releases, missing or wrong digests, unexpected files and versi
   await assert.rejects(f.install(), /Expected elephant-cli 2.5.0/);
   f.release.tag_name = "v2.4.0";
   assert.equal((await f.install()).version, "2.4.0");
+});
+
+test("a running batch keeps its resolved CLI after two newer releases arrive", async (t) => {
+  const f = await fixture(t);
+  const original = await f.install();
+  for (const version of ["2.4.0", "2.5.0"]) {
+    await f.publish(version);
+    await f.install();
+  }
+  await collectGarbage({ root: f.root, config: garbageCollectionConfig({}) });
+  assert.match(await readFile(original.binary, "utf8"), /2\.3\.0/);
 });

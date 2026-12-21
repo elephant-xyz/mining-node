@@ -16,6 +16,17 @@ import { githubRelease, stage } from "./updates.ts";
 
 export type CliRelease = { version: string; binary: string; sha256: string };
 
+// A batch can hold the returned executable across several collection runs.
+// Release the process pins on restart, when those in-memory clients are gone.
+const resolvedBinaries = new Set<string>();
+export function isCliInUse(path: string) {
+  return (
+    resolvedBinaries.has(path) ||
+    (process.env.ELEPHANT_CLI_BIN &&
+      resolve(process.env.ELEPHANT_CLI_BIN) === path)
+  );
+}
+
 export function cliAsset(platform: string, arch: string) {
   const cpu = arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : null;
   // The static Linux build also works on hosts without glibc.
@@ -111,5 +122,6 @@ export async function ensureElephantCli(root: string): Promise<CliRelease> {
   } else {
     await checkVersion(binary, version);
   }
+  resolvedBinaries.add(binary);
   return { version, binary, sha256: hash };
 }

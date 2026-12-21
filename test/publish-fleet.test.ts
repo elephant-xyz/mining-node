@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readConfig, settingsOf } from "../src/config.ts";
 import { services } from "../src/services.ts";
+import {
+  platformCheckId,
+  updatesSchema,
+  verifiedPayload,
+} from "../src/updates.ts";
 
 type Handlers = Record<
   string,
@@ -48,6 +53,88 @@ function fakeFleet(key: string, replies: Record<string, unknown>) {
     objectSendClient: client(true),
   };
 }
+
+test("a supervised fleet checks signed official releases with an unchanged county config", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "platform-fleet-"));
+  const directory = join(root, "releases");
+  const original = process.env.MINING_RELEASES;
+  const send = process.send;
+  t.after(async () => {
+    if (original === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = original;
+    process.send = send;
+    await rm(root, { recursive: true, force: true });
+  });
+  const config = (platform?: unknown) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        counties: {},
+        platform,
+      }),
+    );
+  let cfg = config();
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = handlersOf(
+    runtime.definitions.find((d) => d.name === "HarvestFleet"),
+  );
+  async function check() {
+    const ctx = fakeFleet("studio", {});
+    await fleet.reconcile(ctx);
+    return ctx.sent.find(
+      (s) => s.to === "NodeUpdater" && s.method === "platform",
+    )?.input;
+  }
+
+  process.env.MINING_RELEASES = directory;
+  delete process.send;
+  assert.equal(await check(), undefined);
+  process.send = () => true;
+  const feed = updatesSchema.parse(await check());
+  assert.equal(feed.directory, directory);
+  assert.equal(feed.repository, "elephant-xyz/mining-node");
+  // The published platform.json for v0.1.144, verified offline with the built-in key.
+  const signed = Buffer.from(
+    JSON.stringify({
+      payload:
+        "eyJyZXBvc2l0b3J5IjoiZWxlcGhhbnQteHl6L21pbmluZy1ub2RlIiwidmVyc2lvbiI6IjAuMS4xNDQiLCJjb21wYXRpYmlsaXR5IjoxLCJzaGEyNTYiOiI2NWQ2ZTQzNTM0MGUwM2Q2YmRlMzhmOTNjY2FkMTBlZTY2NTYwNTYzZDA2YTNkYzE2YzA3ZWUyNTcwYmE3MmU3In0=",
+      signature:
+        "w7H/UXvHHOGKnHvGv13tzE5VayDCBALkTGpD/ObUIxhtFR7Tv1Zpmkz+MsCDaKBFjM8Z43ogdfDyBImQ+MraAg==",
+    }),
+  );
+  assert.equal(
+    JSON.parse(verifiedPayload(feed, signed).toString()).repository,
+    feed.repository,
+  );
+  const stage = { result: "staged", version: "0.2.1", checkedAt: Date.now() };
+  const stale = fakeFleet("studio", { "NodeUpdater/platformStatus": stage });
+  assert.equal(await fleet.reconcile(stale), null);
+  const ready = fakeFleet("studio", {
+    "NodeUpdater/platformStatus": { ...stage, checkId: platformCheckId(feed) },
+  });
+  ready.set("busy:duval", true);
+  assert.equal(await fleet.reconcile(ready), null);
+  ready.clear("busy:duval");
+  assert.equal(await fleet.reconcile(ready), stage.version);
+  cfg = config(false);
+  assert.equal(await check(), undefined);
+  assert.equal(await fleet.reconcile(ready), null);
+  cfg = config(true);
+  assert.deepEqual(await check(), feed);
+  const custom = { ...feed, repository: "operator/node" };
+  cfg = config(custom);
+  assert.deepEqual(await check(), custom);
+  assert.equal(await fleet.reconcile(ready), null);
+  process.env.MINING_RELEASES = join(root, "elsewhere");
+  assert.equal(await check(), undefined);
+  cfg = config();
+  process.env.MINING_RELEASES = "relative";
+  assert.equal(await check(), undefined);
+  delete process.env.MINING_RELEASES;
+  assert.equal(await check(), undefined);
+});
 
 test("the reconcile loop nudges an idle publisher once a minute and passes a finished backfill", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "fleet-"));

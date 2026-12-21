@@ -18,6 +18,7 @@ import {
 } from "../src/county-plan.ts";
 import { datasetTrackerKey } from "../src/input-state.ts";
 import type { AtlasClient, Cli } from "../src/mortgage-publish.ts";
+import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 import {
   ownerKey,
@@ -132,6 +133,7 @@ function boot(opts: {
         gate: openGate,
         resolve: async () => ({ cli: opts.cli, version: "2.11.0-test" }),
         atlas: opts.atlas,
+        diskProbe: async () => 500 * DECIMAL_GB,
       },
     ).definitions as unknown as ServiceDef[],
     opts.hooks,

@@ -1,3 +1,4 @@
+import { publicationStorage } from "./build-space.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ensureElephantCli } from "./elephant-cli.ts";
@@ -67,6 +68,7 @@ export async function dryRunCounty(
     );
     const last = await readLast(work);
     const result = await finish({
+      ...publicationStorage(config.garbageCollection),
       ...o,
       ...clients,
       repo: c.publish.atlasRepo,

@@ -41,7 +41,13 @@ import {
   type StorageArchiveRef,
 } from "./input-state.ts";
 import type { InputCleanupRequest } from "./input-cleanup.ts";
-import { groupKey, readJson, short, writeJson } from "./mortgage-publish.ts";
+import {
+  groupKey,
+  lock,
+  readJson,
+  short,
+  writeJson,
+} from "./mortgage-publish.ts";
 import {
   publicationHandoff,
   publicationHandoffKey,
@@ -1733,8 +1739,9 @@ export function transformWorker(
                 transformId,
                 archiveId + "-" + randomUUID(),
               );
+              let releaseWorkLock: (() => Promise<void>) | undefined;
               try {
-                await mkdir(workDir, { recursive: true });
+                releaseWorkLock = await lock(workDir);
                 const inputZip = join(workDir, "input.zip");
                 const outputZip = join(workDir, "output.zip");
                 const validateCsv = join(workDir, "validate.csv");
@@ -1843,6 +1850,7 @@ export function transformWorker(
                 await rm(workDir, { recursive: true, force: true }).catch(
                   () => {},
                 );
+                await releaseWorkLock?.().catch(() => {});
               }
             },
           );

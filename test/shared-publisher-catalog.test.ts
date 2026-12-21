@@ -350,3 +350,52 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   assert.equal(lsum.changedCount, 0);
   lcat2.close();
 });
+
+test("a CAR rebuild reads only changes since the confirmed publication, including still pending work", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-base-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+  catalog.saveLegacyAdoption({ adoption: { checked: true } });
+  await catalog.switchPin(COMMIT_A);
+  const add = (idx: number, id: number, version: number) =>
+    catalog.ingestPage({
+      pageOffset: idx,
+      pageLength: 1,
+      items: [{ idx, slot: makeSyntheticWork(id, COMMIT_A, version) }],
+    });
+  add(0, 1, 1);
+  add(1, 2, 1);
+  const published = await catalog.computeSnapshotSummary();
+  await catalog.recoverPublishedFromEffective({
+    cid: "base",
+    slotCount: 2,
+    snapshotHash: published.snapshotHash,
+    publishedAt: 1,
+  });
+  add(2, 2, 2);
+  await catalog.recordAttemptFromEffective(
+    {
+      cid: "pending",
+      slotCount: 2,
+      changedCount: 1,
+      snapshotHash: (await catalog.computeSnapshotSummary()).snapshotHash,
+    },
+    2,
+  );
+  await catalog.commitAttemptToPending("pending", "pr", 2);
+  await catalog.switchPin(COMMIT_B);
+  catalog.ingestPage({
+    pageOffset: 0,
+    pageLength: 1,
+    items: [{ idx: 0, slot: makeSyntheticWork(3, COMMIT_B, 1) }],
+  });
+  const changed: string[] = [];
+  await catalog.forEachSlot(async (_, entry) => {
+    changed.push(entry.workId);
+  }, "changes");
+  assert.deepEqual(changed, [
+    makeSyntheticWork(2, COMMIT_A, 2).workId,
+    makeSyntheticWork(3, COMMIT_B, 1).workId,
+  ]);
+});

@@ -383,6 +383,50 @@ export class SharedPublisherCatalog {
     this.db.close();
   }
 
+  // A successful identity-aware build is the proof needed to compact its
+  // exact input snapshot after Atlas confirms the same CID. Older catalog
+  // entries and unconfirmed attempts alone cannot authorize deletion.
+  carBuilds(scope: string | undefined) {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS car_builds (
+      cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
+      compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
+    ) WITHOUT ROWID`);
+    const first = this.db.prepare("SELECT scope FROM car_builds LIMIT 1").get();
+    if (first && first.scope !== scope)
+      throw new Blocked(
+        "CAR identity or Atlas destination changed. Restore the original publication settings.",
+      );
+    return {
+      record: (cid: string, snapshot: string) => {
+        if (!scope) throw new Blocked("Missing CAR identity");
+        this.db
+          .prepare(
+            "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
+          )
+          .run(cid, snapshot, scope);
+      },
+      needsCompaction: (last: CatalogLastMeta) =>
+        Boolean(
+          this.db
+            .prepare(
+              "SELECT 1 FROM car_builds WHERE cid=? AND snapshot_hash=? AND compacted=0",
+            )
+            .get(last.cid, last.snapshotHash),
+        ),
+      finish: (last: CatalogLastMeta) =>
+        this.db
+          .prepare(
+            "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
+          )
+          .run(last.cid, last.snapshotHash),
+      attempts: () =>
+        this.db
+          .prepare("SELECT cid FROM attempts")
+          .all()
+          .map((r) => String(r.cid)),
+    };
+  }
+
   private tx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
@@ -1197,7 +1241,12 @@ export class SharedPublisherCatalog {
     });
   }
 
-  async computeSnapshotSummary(): Promise<CatalogSnapshotSummary> {
+  async computeSnapshotSummary(
+    publishedOnly = false,
+  ): Promise<CatalogSnapshotSummary> {
+    const id = publishedOnly
+      ? "s.published_work_id"
+      : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
     const hash = createHash("sha256");
     let slotCount = 0;
     let legacyCount = 0;
@@ -1211,13 +1260,13 @@ export class SharedPublisherCatalog {
       archive_bytes: number | null;
     }>(
       `SELECT s.slot_id,
-              COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id) AS work_id,
+              ${id} AS work_id,
               s.published_work_id,
               w.archive_sha256,
               w.archive_bytes
        FROM slots s
        LEFT JOIN works w
-         ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
+         ON w.work_id = ${id}
        WHERE s.slot_id > ?
        ORDER BY s.slot_id ASC
        LIMIT ?`,
@@ -1254,7 +1303,7 @@ export class SharedPublisherCatalog {
     }>(
       `SELECT name, sha256, bytes, is_published
        FROM legacy_records
-       WHERE name > ?
+       WHERE name > ? ${publishedOnly ? "AND is_published=1" : ""}
        ORDER BY name ASC
        LIMIT ?`,
       "",
@@ -1279,21 +1328,44 @@ export class SharedPublisherCatalog {
     };
   }
 
-  async forEachEffectiveSlot(
+  buildInputBytes(deltaOnly: boolean) {
+    const filter = deltaOnly
+      ? " WHERE w.work_id IS NOT s.published_work_id"
+      : "";
+    const inputs = this.db
+      .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
+      ON w.work_id=COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)${filter}`)
+      .get()!;
+    const legacy = this.db
+      .prepare(
+        "SELECT SUM(bytes) AS bytes FROM legacy_records" +
+          (deltaOnly ? " WHERE is_published=0" : ""),
+      )
+      .get()!;
+    return Number(inputs.bytes) + Number(legacy.bytes);
+  }
+
+  async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
+    mode: "effective" | "changes" | "published" = "effective",
   ): Promise<void> {
+    const id =
+      mode === "published"
+        ? "s.published_work_id"
+        : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
     await this.forEachKeysetChunk<{
       slot_id: string;
       work_id: string | null;
+      archive_bytes: number;
+      archive_sha256: string;
       record_json: string | null;
     }>(
       `SELECT s.slot_id,
-              COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id) AS work_id,
-              w.record_json
+              ${id} AS work_id, w.archive_bytes,w.archive_sha256,w.record_json
        FROM slots s
        LEFT JOIN works w
-         ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
-       WHERE s.slot_id > ?
+         ON w.work_id = ${id}
+       WHERE s.slot_id > ? ${mode === "changes" ? "AND w.work_id IS NOT s.published_work_id" : ""}
        ORDER BY s.slot_id ASC
        LIMIT ?`,
       "",
@@ -1306,7 +1378,17 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               `Missing catalog work ${row.work_id} for ${row.slot_id}`,
             );
-          await fn(row.slot_id, JSON.parse(row.record_json) as CatalogWork);
+          const work = JSON.parse(row.record_json) as CatalogWork;
+          if (
+            work.workId !== row.work_id ||
+            work.slotId !== row.slot_id ||
+            work.archive.sha256 !== row.archive_sha256 ||
+            work.archive.bytes !== row.archive_bytes
+          )
+            throw new Blocked(
+              "Inconsistent catalog work for slot " + row.slot_id,
+            );
+          await fn(row.slot_id, work);
         }
       },
     );
@@ -1314,6 +1396,7 @@ export class SharedPublisherCatalog {
 
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
+    mode: "effective" | "changes" | "published" = "effective",
   ): Promise<void> {
     await this.forEachKeysetChunk<{
       name: string;
@@ -1322,7 +1405,7 @@ export class SharedPublisherCatalog {
     }>(
       `SELECT name, sha256, bytes
        FROM legacy_records
-       WHERE name > ?
+       WHERE name > ? ${mode === "effective" ? "" : mode === "changes" ? "AND is_published=0" : "AND is_published=1"}
        ORDER BY name ASC
        LIMIT ?`,
       "",
