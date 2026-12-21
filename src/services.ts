@@ -1,3 +1,4 @@
+import { publicationStorage } from "./build-space.ts";
 import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
@@ -510,6 +511,8 @@ export function services(
     }
   }
   const mining = miningWorker({
+    publicationStorage: async () =>
+      publicationStorage((await load()).garbageCollection),
     root,
     gate,
     verify,

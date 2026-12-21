@@ -2,7 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
@@ -337,6 +344,8 @@ test("publishing uploads the CAR and tables and proposes the Atlas page with the
     atlas: {
       page: async () => page,
       propose: async (p) => {
+        for (const dir of ["tables", "hashed"])
+          await mkdir(join(o.work, "out", dir), { recursive: true });
         proposals.push(p);
         return "https://github.com/elephant-xyz/atlas/pull/1";
       },
@@ -351,6 +360,8 @@ test("publishing uploads the CAR and tables and proposes the Atlas page with the
       .map((c) => c.args[1].split("/").at(-1)),
     ["duval-mortgage.car", "tables"],
   );
+  for (const dir of ["tables", "hashed"])
+    assert.equal((await readdir(join(o.work, "out"))).includes(dir), false);
   const [proposal] = proposals;
   assert.equal(proposal.branch, "mining-node/mortgage-fl-duval");
   const proposed = JSON.parse(proposal.content);
@@ -886,4 +897,23 @@ test("Atlas verification creates an isolated draft and never writes an existing 
   writes.length = 0;
   await assert.rejects(atlas.propose!(proposal), /already exists/);
   assert.deepEqual(writes, []);
+});
+
+test("mortgage build checks available space after planning before hashing", async (t) => {
+  const { root, o, calls } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await assert.rejects(
+    publishAll({
+      ...o,
+      repo: "example/atlas",
+      atlas: noPage,
+      dryRun: true,
+      reserveGB: 999999,
+    }),
+    /Insufficient disk space/,
+  );
+  assert.equal(
+    calls.some((c) => c.args[0] === "hash"),
+    false,
+  );
 });

@@ -1,0 +1,559 @@
+import { DatabaseSync } from "node:sqlite";
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
+import { buildGroupCar } from "../src/cli-publish.ts";
+import AdmZip from "adm-zip";
+import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
+import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
+import {
+  cliFlag,
+  fakeAtlas,
+  setupSharedNode,
+  pinalCountyCfg,
+  seedValidatedOutput,
+  sha256,
+  fakePublishCli,
+  pinalPlanReport,
+  tmpRoot,
+} from "./shared-input-harness.ts";
+
+test("CLI hash receives the confirmed root and composite key and emits only the merged CAR", async (t) => {
+  const root = await tmpRoot(t, "car-build-");
+  const outDir = join(root, "out"),
+    groupDir = join(root, "group");
+  await mkdir(groupDir);
+  await mkdir(outDir);
+  const path = join(root, "base.car");
+  await writeFile(path, "100");
+  await writeFile(join(groupDir, "change.zip"), "200");
+  const fake = fakePublishCli(pinalPlanReport());
+  let reportedBase = "expected";
+  const rootCid = "bagu" + sha256("100,200").slice(0, 16);
+  const cli: Cli = async (args) => {
+    if (args[0] === "hash") {
+      assert.equal(cliFlag(args, "--base-cid"), "expected");
+      assert.deepEqual(
+        args.flatMap((x, i) => (x === "--identity-field" ? [args[i + 1]] : [])),
+        ["parcel_identifier", "year"],
+      );
+      assert.ok(
+        args.includes("--no-output-zip") && !args.includes("--output-zip"),
+      );
+      const base = await readFile(cliFlag(args, "--base-car"), "utf8");
+      await writeFile(
+        cliFlag(args, "--output-car"),
+        base + "," + (await readFile(join(args[1], "change.zip"), "utf8")),
+      );
+      return {
+        ok: true,
+        report: {
+          identity_fields: ["parcel_identifier", "year"],
+          base_cid: reportedBase,
+          car: { root: rootCid },
+          records: {
+            total: 2,
+            added: 1,
+            updated: 0,
+            unchanged: 0,
+            preserved: 1,
+          },
+        },
+      };
+    }
+    if (args[0] === "validate")
+      return {
+        ok: true,
+        report: { data_groups: 2, valid: true, root: rootCid },
+      };
+    return fake.cli(args);
+  };
+  const build = () =>
+    buildGroupCar({
+      outDir,
+      groupDir,
+      cli,
+      page: null,
+      state: "AZ",
+      county: "pinal",
+      fips: "04021",
+      groupKey: "county",
+      incremental: {
+        identity: ["parcel_identifier", "year"],
+        base: { path, cid: "expected" },
+      },
+    });
+  const built = await build();
+  assert.equal(await readFile(built.car, "utf8"), "100,200");
+  assert.equal(built.records, 2);
+  reportedBase = "wrong";
+  await assert.rejects(build(), /hash report/);
+});
+
+async function makePublisher(t: TestContext) {
+  const root = await tmpRoot(t, "base-pub-");
+  const dir = join(root, "publish-shared", "04021", "county");
+  const list = join(root, "list.csv");
+  await writeFile(list, "parcel_id\n100\n");
+  const { cli, uploads } = fakePublishCli(pinalPlanReport());
+  const inputs: string[][] = [];
+  const client: Cli = async (args) => {
+    if (args[0] === "hash" && args.includes("--no-output-zip")) {
+      const changes = await Promise.all(
+        (await readdir(args[1])).map((f) => readFile(join(args[1], f), "utf8")),
+      );
+      inputs.push(changes);
+      const records = new Map<string, string>();
+      if (args.includes("--base-car")) {
+        const base = await readFile(cliFlag(args, "--base-car"), "utf8");
+        assert.equal(
+          "bagu" + sha256(base).slice(0, 16),
+          cliFlag(args, "--base-cid"),
+        );
+        for (const s of base.split(",")) records.set(s.split("=")[0], s);
+      }
+      const prior = records.size;
+      for (const s of changes) records.set(s.split("=")[0], s);
+      const added = records.size - prior;
+      const updated = changes.length - added;
+      await writeFile(
+        cliFlag(args, "--output-car"),
+        [...records.values()].sort().join(","),
+      );
+      return {
+        ok: true,
+        report: {
+          identity_fields: ["parcel_identifier"],
+          base_cid: args.includes("--base-cid")
+            ? cliFlag(args, "--base-cid")
+            : null,
+          car: {
+            root:
+              "bagu" +
+              sha256([...records.values()].sort().join(",")).slice(0, 16),
+          },
+          records: {
+            total: records.size,
+            added,
+            updated,
+            unchanged: 0,
+            preserved: prior - updated,
+          },
+        },
+      };
+    }
+    if (args[0] === "validate") {
+      const car = await readFile(args[1], "utf8");
+      const root = "bagu" + sha256(car).slice(0, 16);
+      return {
+        ok:
+          !args.includes("--expected-root") ||
+          cliFlag(args, "--expected-root") === root,
+        report: { data_groups: car.split(",").length, valid: true, root },
+      };
+    }
+    return cli(args);
+  };
+  const atlas = fakeAtlas();
+  const { cfg, h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(list),
+    client,
+    undefined,
+    atlas.atlas,
+  );
+  t.after(() => runtime.close());
+  const policy = { identity: { county: ["parcel_identifier"] } };
+  Object.assign(cfg.counties.pinal.publish!, { carBaseline: policy });
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const run = () =>
+    h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      "04021~county",
+      "run",
+      {},
+    );
+  const seed = async (recordKey: string, payload: string) => {
+    const { archive } = await seedValidatedOutput({
+      h,
+      root,
+      recordKey,
+      payload,
+      runId: payload,
+    });
+    return join(root, archive.location);
+  };
+  return { root, cfg, dir, atlas, seed, run, inputs, uploads, policy };
+}
+
+test("shared publisher builds from the merged CAR and only passes new ZIPs to hash", async (t) => {
+  const { seed, run, dir, inputs, atlas } = await makePublisher(t);
+  const stored = await seed("100", "100=before");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  assert.ok((await stat(stored)).isFile());
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await seed("101", "101=after");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.deepEqual(inputs, [["100=before"], ["101=after"]]);
+  assert.equal(
+    await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
+    "100=before,101=after",
+  );
+});
+
+test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
+  const { seed, run, atlas } = await makePublisher(t);
+  const one = await seed("100", "100=old");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "closed");
+  const retry = await run();
+  assert.equal(retry.stage, "published", retry.error);
+  assert.ok((await stat(one)).isFile());
+  atlas.setPrStatus(retry.pending!.pr, "merged");
+  const two = await seed("200", "200=new");
+  const result = await run();
+  assert.equal(result.stage, "published", result.error);
+  await assert.rejects(stat(one), { code: "ENOENT" });
+  assert.ok((await stat(two)).isFile());
+});
+
+test("an adopted legacy record is included once and retained until its CAR is confirmed", async (t) => {
+  const { root, seed, run, atlas, inputs, dir } = await makePublisher(t);
+  const legacy = join(root, "publish-runs", "pinal", "county", "validated");
+  await mkdir(legacy, { recursive: true });
+  const name = "run-0001.zip";
+  await writeFile(join(legacy, name), "100=original");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  assert.equal(
+    await readFile(join(dir, "legacy-validated", name), "utf8"),
+    "100=original",
+  );
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await seed("200", "200=additional");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.deepEqual(inputs, [["100=original"], ["200=additional"]]);
+  await assert.rejects(stat(join(dir, "legacy-validated", name)), {
+    code: "ENOENT",
+  });
+  assert.ok((await stat(join(legacy, name))).isFile());
+});
+
+test("changing an identifier or turning off incremental publication after a merge cannot discard the baseline", async (t) => {
+  const { cfg, seed, run, atlas, uploads, policy } = await makePublisher(t);
+  const stored = await seed("100", "100=original");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await run();
+  await assert.rejects(stat(stored), { code: "ENOENT" });
+  await seed("200", "200=new");
+  policy.identity.county = ["other"];
+  assert.equal((await run()).stage, "blocked");
+  Reflect.deleteProperty(cfg.counties.pinal.publish!, "carBaseline");
+  assert.equal((await run()).stage, "blocked");
+  assert.equal(uploads.length, 2);
+});
+
+test("a successful publication discards the input copies and table workspace but retains the CAR", async (t) => {
+  const { seed, run, dir } = await makePublisher(t);
+  await seed("100", "100=one");
+  const ready = await run();
+  assert.equal(ready.stage, "published", ready.error);
+  assert.ok((await stat(join(dir, "out", "pinal-county.car"))).isFile());
+  for (const path of ["group", "out/tables", "out/hashed"])
+    await assert.rejects(stat(join(dir, path)), { code: "ENOENT" });
+});
+
+test("publication defers a build before materialization when the reserved free space would be exhausted", async (t) => {
+  const { cfg, seed, run, inputs, uploads } = await makePublisher(t);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
+    },
+  });
+  await seed("100", "100=one");
+  const s = await run();
+  assert.equal(s.stage, "failed");
+  assert.match(s.error!, /insufficient.*space/i);
+  assert.ok(s.nextRetryAt);
+  assert.equal(inputs.length, 0);
+  assert.equal(uploads.length, 0);
+});
+
+const fixtures = process.env.ELEPHANT_CLI_FIXTURES;
+const binary = process.env.ELEPHANT_CLI_INCREMENTAL;
+test(
+  "real CLI rebuilds a published group from a verified CAR and replacement ZIP without the old input",
+  { skip: !fixtures || !binary },
+  async (t) => {
+    const root = await tmpRoot(t, "real-car-");
+    const client = elephantCli(binary!);
+    const cli: Cli = (args, timeout, env) =>
+      client(args, timeout, {
+        ...env,
+        ELEPHANT_OFFLINE: "1",
+        ELEPHANT_SCHEMA_CACHE_DIR: join(fixtures!, "lexicon"),
+      });
+    const run = async (
+      pass: string,
+      records: Record<string, string>,
+      base?: { path: string; cid: string },
+    ) => {
+      const groupDir = join(root, pass, "group");
+      const outDir = join(root, pass, "out");
+      await mkdir(groupDir, { recursive: true });
+      await mkdir(outDir);
+      const dir = join(fixtures!, "validate", "clean");
+      for (const [id, company] of Object.entries(records)) {
+        const zip = new AdmZip();
+        for (const name of await readdir(dir)) {
+          const text = (await readFile(join(dir, name), "utf8"))
+            .replaceAll("12345", id)
+            .replaceAll("Acme Property Management LLC", company);
+          zip.addFile(name, Buffer.from(text));
+        }
+        zip.writeZip(join(groupDir, id + ".zip"));
+      }
+      return buildGroupCar({
+        cli,
+        groupDir,
+        outDir,
+        state: "AZ",
+        county: "pinal",
+        fips: "04021",
+        groupKey: "property_management",
+        page: null,
+        incremental: { identity: ["parcel_identifier"], base },
+      });
+    };
+    const first = await run("first", { "12345": "A LLC", "12346": "B LLC" });
+    const cid = first.entry.cid;
+    await cacheCandidate(root, first.car, cid, cli);
+    await rm(join(root, "first"), { recursive: true });
+    const path = await requireBaseline(root, cid, cli, undefined, {
+      fetch: async () => {
+        throw Error("Unexpected network access");
+      },
+    });
+    const original = await readFile(path);
+    await writeFile(path, "bad");
+    await requireBaseline(root, cid, cli, undefined, {
+      fetch: async () => new Response(original),
+    });
+    assert.deepEqual(await readFile(path), original);
+    const base = { path, cid };
+    const changed = await run(
+      "next",
+      { "12345": "C LLC", "12347": "D LLC" },
+      base,
+    );
+    assert.equal(changed.records, 3);
+    assert.deepEqual(changed.delta, {
+      total: 3,
+      added: 1,
+      updated: 1,
+      unchanged: 0,
+      preserved: 1,
+    });
+    const full = await run("clean", {
+      "12345": "C LLC",
+      "12346": "B LLC",
+      "12347": "D LLC",
+    });
+    assert.equal(changed.entry.cid, full.entry.cid);
+    assert.equal(changed.entry.tables, full.entry.tables);
+    await assert.rejects(
+      run("wrong", { "12345": "E LLC" }, { ...base, cid: changed.entry.cid }),
+    );
+  },
+);
+
+test("an update delivered under another source key replaces by CAR identity and reports actual records", async (t) => {
+  const { seed, run, atlas, dir } = await makePublisher(t);
+  await seed("old-row", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await seed("changed-row", "100=two");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(
+    await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
+    "100=two",
+  );
+  assert.match(atlas.proposals[1].title, /1 records/);
+  assert.match(atlas.proposals[1].body, /0 added, 1 updated/);
+  assert.equal(next.lastBuild?.records, 1);
+});
+
+test("GC dry-run leaves published ZIPs and disposable files intact and can retry on next unchanged pass", async (t) => {
+  const { cfg, seed, run, atlas, dir } = await makePublisher(t);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: true,
+      diskPressure: { enabled: true, criticalWatermarkGB: 10 },
+    },
+  });
+  const stored = await seed("100", "100=one");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  assert.ok((await stat(stored)).isFile());
+  assert.ok((await stat(join(dir, "group"))).isDirectory());
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  assert.equal((await run()).stage, "unchanged");
+  await assert.rejects(stat(stored), { code: "ENOENT" });
+});
+
+test("a replacement staged before reconciliation cannot strand the prior published ZIP", async (t) => {
+  const { seed, run, atlas } = await makePublisher(t);
+  const previous = await seed("same", "100=before");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  const updated = await seed("same", "100=after");
+  const latest = await run();
+  assert.equal(latest.stage, "published", latest.error);
+  await assert.rejects(stat(previous), { code: "ENOENT" });
+  assert.equal(await readFile(updated, "utf8"), "100=after");
+});
+
+test("an invalid published ZIP cannot be silently deleted during baseline promotion", async (t) => {
+  const { seed, run, atlas } = await makePublisher(t);
+  const stored = await seed("100", "100=old");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await writeFile(stored, "altered");
+  const result = await run();
+  assert.equal(result.stage, "failed");
+  assert.match(result.error!, /integrity/);
+  assert.equal(await readFile(stored, "utf8"), "altered");
+});
+
+test("CAR publication aborts if the live Atlas baseline changes during upload", async (t) => {
+  const { seed, run, atlas, uploads } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await run();
+  await seed("200", "200=two");
+  const page = atlas.atlas.page;
+  atlas.atlas.page = async (...args) => {
+    const value = await page(...args);
+    if (uploads.length > 2 && value) value.groups.county.cid = "unrelated";
+    return value;
+  };
+  const next = await run();
+  assert.equal(next.stage, "blocked");
+  assert.equal(atlas.proposals.length, 1);
+});
+
+test("an unexpected slot replacement in the catalog cannot authorize deleting an unrelated ZIP", async (t) => {
+  const { seed, run, atlas, dir } = await makePublisher(t);
+  const original = await seed("100", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  try {
+    db.exec("UPDATE works SET archive_bytes = archive_bytes + 1");
+  } finally {
+    db.close();
+  }
+  const result = await run();
+  assert.equal(result.stage, "blocked");
+  assert.match(result.error!, /snapshot/i);
+  assert.ok((await stat(original)).isFile());
+});
+
+test("an existing Atlas group supplies the first baseline when adoption is authorized", async (t) => {
+  const { atlas, cfg, dir, seed, run } = await makePublisher(t);
+  const prior = "100=existing";
+  const cid = "bagu" + sha256(prior).slice(0, 16);
+  const publish = cfg.counties.pinal.publish!;
+  Object.assign(publish.carBaseline!, { gateway: "http://127.0.0.1:1" });
+  atlas.pages.set("counties/AZ/pinal.json", {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid, schema: "schema", tables: "tables" } },
+  });
+  await mkdir(join(dir, "cars"), { recursive: true });
+  await writeFile(join(dir, "cars", cid + ".car"), prior);
+  await seed("200", "200=new");
+  publish.allowReplace = false;
+  assert.equal((await run()).stage, "blocked");
+  publish.allowReplace = true;
+  const proposed = await run();
+  assert.equal(proposed.stage, "published", proposed.error);
+  assert.equal(
+    await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
+    "100=existing,200=new",
+  );
+});
+
+test("retiring old CARs waits for verification of the current Atlas root even on idle passes", async (t) => {
+  const { seed, run, atlas, dir, cfg } = await makePublisher(t);
+  Object.assign(cfg.counties.pinal.publish!.carBaseline!, {
+    gateway: "http://127.0.0.1:1",
+  });
+  await seed("100", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  const cars = join(dir, "cars");
+  const old = join(cars, "prior.car");
+  await writeFile(old, "older");
+  await writeFile(
+    join(cars, ".retired.json"),
+    JSON.stringify({ version: 1, retiredAt: { prior: 0 } }),
+  );
+  await writeFile(join(cars, first.pending!.cid + ".car"), "corrupt");
+  await run();
+  assert.ok((await stat(old)).isFile());
+  await writeFile(join(cars, first.pending!.cid + ".car"), "100=one");
+  assert.equal((await run()).stage, "unchanged");
+  await assert.rejects(stat(old), { code: "ENOENT" });
+});
+
+test("a confirmed output from before CAR caching is verified and reused without a gateway", async (t) => {
+  const { seed, run, atlas, dir, cfg } = await makePublisher(t);
+  Object.assign(cfg.counties.pinal.publish!.carBaseline!, {
+    gateway: "http://127.0.0.1:1",
+  });
+  await seed("100", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await rm(join(dir, "cars"), { recursive: true });
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  try {
+    db.exec("DROP TABLE car_builds");
+  } finally {
+    db.close();
+  }
+  await seed("200", "200=added");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(
+    await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
+    "100=one,200=added",
+  );
+  assert.equal(
+    await readFile(join(dir, "cars", first.pending!.cid + ".car"), "utf8"),
+    "100=one",
+  );
+});

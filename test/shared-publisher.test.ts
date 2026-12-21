@@ -1963,6 +1963,7 @@ test(
             ...pinalCountyCfg(
               listPath,
               {
+                carBaseline: { identity: { county: ["parcel_identifier"] } },
                 enabled: true,
                 dryRun: false,
                 schedule: { cron: "* * * * *", timeZone: "UTC" },
@@ -2010,6 +2011,23 @@ test(
       assert.equal(res.stage, "published");
       setPrStatus(res.pending!.pr, "merged");
     }
+
+    const confirmed = await post<SharedPublisherStatus>(
+      ingress,
+      "SharedPublisher/04021~county/run",
+      {},
+    );
+    assert.equal(confirmed?.stage, "unchanged", confirmed?.error);
+    assert.equal(confirmed?.lastBuild?.records, 1);
+    const cache = join(
+      root,
+      "publish-shared",
+      "04021",
+      "county",
+      "cars",
+      confirmed!.last!.cid + ".car",
+    );
+    assert.ok((await stat(cache)).isFile());
 
     const finalPage = pages.get("counties/AZ/pinal.json")!;
     assert.ok(finalPage.groups.county?.cid);
