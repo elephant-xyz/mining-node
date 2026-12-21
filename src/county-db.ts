@@ -8,7 +8,6 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,20 +57,17 @@ export function countyMigrated(root: string, fips: string): boolean {
 export function openCountyDb(root: string, fips: string) {
   assertFips(fips);
   const path = countyDbPath(root, fips);
+  let client: DatabaseSync | undefined;
   try {
     if (!existsSync(path)) create(path);
-    const client = new DatabaseSync(path, { timeout: 5000 });
-    try {
-      // Changing tables needs the database to itself, so only startup does it.
-      if (!isCurrent(appliedMigrations(client)))
-        throw Error("its tables are outdated, restart the node to update them");
-      client.exec(DURABLE);
-      return drizzle({ client });
-    } catch (e) {
-      client.close();
-      throw e;
-    }
+    client = new DatabaseSync(path, { timeout: 5000 });
+    // Changing tables needs the database to itself, so only startup does it.
+    if (!isCurrent(appliedMigrations(client)))
+      throw Error("its tables are outdated, restart the node to update them");
+    client.exec(DURABLE);
+    return drizzle({ client });
   } catch (e) {
+    client?.close();
     throw countyError(fips, e);
   }
 }
@@ -140,11 +136,11 @@ async function backUp(client: DatabaseSync, path: string, probe: DiskProbe) {
 }
 
 function removeOldBackups(dir: string, fips: string) {
-  const age = (file: string) => statSync(join(dir, file)).mtimeMs;
+  // Migration names start with a timestamp, so the newest sort last.
   const old = readdirSync(dir)
     .filter((f) => f.startsWith(fips + "-") && f.endsWith(".sqlite"))
-    .sort((a, b) => age(b) - age(a))
-    .slice(BACKUPS_KEPT);
+    .sort()
+    .slice(0, -BACKUPS_KEPT);
   for (const file of old) rmSync(join(dir, file));
 }
 

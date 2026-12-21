@@ -6,7 +6,6 @@ import {
   readdir,
   readFile,
   rm,
-  utimes,
   writeFile,
 } from "node:fs/promises";
 import { once } from "node:events";
@@ -234,7 +233,6 @@ test("only the newest backups of each county are kept, once an update succeeds",
   const root = await tempRoot(t);
   for (const fips of ["06067", "12031"])
     openCountyDb(root, fips).$client.close();
-  const folder = join(root, "counties", "backups");
   for (const day of [1, 2, 3]) {
     release(
       t,
@@ -243,9 +241,6 @@ test("only the newest backups of each county are kept, once an update succeeds",
     );
     await upgradeCountyDbs(root);
   }
-  // Backups made within one millisecond would have no order.
-  for (const [i, file] of (await backups(root)).sort().entries())
-    await utimes(join(folder, file), i, i);
   const held = await backups(root);
   assert.equal(held.length, 6);
 
