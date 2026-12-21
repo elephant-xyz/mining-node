@@ -11,20 +11,15 @@ import {
   type DiskProbe,
   type VolumeSpace,
 } from "./disk-pressure.ts";
-import { collectGarbage } from "./garbage-files.ts";
+import {
+  collectGarbage,
+  type GarbageCollectionResult,
+} from "./garbage-files.ts";
 import { previousRun } from "./publish-schedule.ts";
 
 const SWEEP_LEASE_MS = 3_600_000;
 
-export type GarbageCollectionResult = {
-  scanned: number;
-  eligible: number;
-  deleted: number;
-  bytesEligible: number;
-  bytesDeleted: number;
-  skipped: number;
-  errors: string[];
-};
+export type { GarbageCollectionResult };
 
 export type CollectGarbageFn = (input: {
   root: string;

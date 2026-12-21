@@ -7,26 +7,16 @@ import {
   rmdir,
   unlink,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { isCliInUse } from "./elephant-cli.ts";
 import { lock } from "./mortgage-publish.ts";
 
-export type GarbageCollectionConfig = {
-  enabled: boolean;
-  dryRun: boolean;
-  retention: {
-    abandonedScratchHours: number;
-    temporaryFilesHours: number;
-    previousCarDays: number;
-    logsDays: number;
-    cliVersions: number;
-    nodeVersions: number;
-    failedInputsDays: null;
-  };
-  limits: {
-    maxConcurrentDeletes: number;
-    batchSize: number;
-  };
-};
+import type { GarbageCollectionConfig as NodeGcConfig } from "./config.ts";
+
+export type GarbageCollectionConfig = Pick<
+  NodeGcConfig,
+  "enabled" | "dryRun" | "retention" | "limits"
+>;
 
 export type GarbageCollectionInput = {
   root: string;
@@ -53,6 +43,10 @@ const COUNTY_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const GROUP_KEY_RE = /^[a-z0-9_]+$/;
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const TRANSFORM_ATTEMPT_RE = new RegExp(`^[sa]-[0-9a-f]{64}-${UUID_RE}$`, "i");
+const CAR_TEMP_RE = new RegExp(
+  `^\\.(?:(?:download|tmp)-${UUID_RE}\\.car|validate-${UUID_RE}\\.csv|retired-${UUID_RE}\\.tmp)$`,
+  "i",
+);
 const MATERIALIZE_TMP_RE = new RegExp(`^\\.materialize-${UUID_RE}$`, "i");
 const LOCK_TMP_RE = new RegExp(`^\\.lock\\.${UUID_RE}$`, "i");
 const SQLITE_PROTECTED_RE = /^catalog\.sqlite(?:-(?:wal|shm|journal))?$/;
@@ -400,6 +394,7 @@ async function walkContainedTree(
 async function scanWorkspaceDir(
   dir: string,
   options: {
+    carCache?: boolean;
     allowZip: boolean;
     allowMaterialize: boolean;
     strictScratchDir: boolean;
@@ -419,7 +414,9 @@ async function scanWorkspaceDir(
   const candidates: FileDeleteUnit[] = [];
   for (const entry of entries) {
     const isZip = options.allowZip && entry.name.endsWith(".zip");
-    const isTemp = isAbandonedTempName(entry.name, options.allowMaterialize);
+    const isTemp = options.carCache
+      ? CAR_TEMP_RE.test(entry.name)
+      : isAbandonedTempName(entry.name, options.allowMaterialize);
     if (!isZip && !isTemp) {
       if (entry.isSymbolicLink() || options.strictScratchDir) {
         result.scanned++;
@@ -538,6 +535,21 @@ async function scanPublisherWorkspaces(
           result,
         )),
       );
+      if (kind === "publish-shared")
+        candidates.push(
+          ...(await scanWorkspaceDir(
+            join(workDir, "cars"),
+            {
+              carCache: true,
+              allowZip: false,
+              allowMaterialize: false,
+              strictScratchDir: false,
+              tempCutoffMs,
+              now,
+            },
+            result,
+          )),
+        );
       const outStat = await safeLstat(join(workDir, "out"));
       if (outStat?.isSymbolicLink()) {
         result.skipped++;
@@ -722,6 +734,13 @@ async function scanSingleCliCache(
     return null;
   }
 
+  // MortgagePublisher journals an executable path between Restate steps.
+  // Its workspace can outlive this process and cannot tell us which pin is live.
+  const mayResumeMortgage =
+    bucketKey === "cli:publish" &&
+    (await readdir(dirname(cacheDir), { withFileTypes: true })).some(
+      (entry) => entry.isDirectory() && !entry.name.startsWith("."),
+    );
   const entries = await readdir(cacheDir, { withFileTypes: true });
   const binaries: {
     version: string;
@@ -731,10 +750,6 @@ async function scanSingleCliCache(
   const archives = new Map<string, FileDeleteUnit>();
   const items: FileDeleteUnit[] = [];
   const tempCutoffMs = config.retention.temporaryFilesHours * MS_PER_HOUR;
-  const pinnedBin = process.env.ELEPHANT_CLI_BIN
-    ? resolve(process.env.ELEPHANT_CLI_BIN)
-    : null;
-
   for (const entry of entries) {
     result.scanned++;
     if (entry.isSymbolicLink() || !entry.isFile()) {
@@ -804,15 +819,13 @@ async function scanSingleCliCache(
 
   for (let i = 0; i < cleanVersions.length; i++) {
     const { bin } = cleanVersions[i];
-    if (
-      i < effectiveKeep ||
-      (pinnedBin && resolve(bin.unit.path) === pinnedBin)
-    ) {
+    if (i < effectiveKeep || isCliInUse(bin.unit.path)) {
       retainedHashes.add(bin.hash);
       if (i >= effectiveKeep) result.skipped++;
     } else {
       evictedHashes.add(bin.hash);
-      items.push(bin.unit);
+      if (mayResumeMortgage) result.skipped++;
+      else items.push(bin.unit);
     }
   }
 
@@ -1309,7 +1322,10 @@ async function executeBucket(
               item,
             );
             if (verdict === "missing") return;
-            if (verdict === "unsafe") {
+            if (
+              verdict === "unsafe" ||
+              (bucket.category === "cli" && isCliInUse(item.path))
+            ) {
               result.skipped++;
               return;
             }
@@ -1345,7 +1361,14 @@ export async function collectGarbage({
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return { ...emptyResult(), skipped: 1 };
   }
-  const canonicalRoot = await realpath(resolvedRoot);
+  // install-macos.sh starts the node in the installation root. Only the
+  // supervisor's explicit sibling releases path authorizes this layout.
+  const installRoot =
+    basename(resolvedRoot) === "data" &&
+    process.env.MINING_RELEASES === join(dirname(resolvedRoot), "releases")
+      ? dirname(resolvedRoot)
+      : resolvedRoot;
+  const canonicalRoot = await realpath(installRoot);
   const result = emptyResult();
 
   const buckets: CandidateBucket[] = [
@@ -1366,9 +1389,9 @@ export async function collectGarbage({
       result,
     )),
     ...(await scanTransformScratch(resolvedRoot, config, now, result)),
-    ...(await scanRotatedLogs(resolvedRoot, config, now, result)),
+    ...(await scanRotatedLogs(installRoot, config, now, result)),
     ...(await scanCliCaches(resolvedRoot, config, now, result)),
-    ...(await scanNodeReleases(resolvedRoot, config, now, result)),
+    ...(await scanNodeReleases(installRoot, config, now, result)),
   ];
 
   for (const bucket of buckets) {
@@ -1383,7 +1406,7 @@ export async function collectGarbage({
   await Promise.all(
     selected.map((bucket) =>
       executeBucket(
-        resolvedRoot,
+        installRoot,
         canonicalRoot,
         bucket,
         config,

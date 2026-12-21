@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   garbageCollectionConfig,
   readConfig,
@@ -17,8 +17,11 @@ import {
   type GarbageCollectorStatus,
 } from "../src/garbage-collector.ts";
 import { services } from "../src/services.ts";
+import { start } from "../src/main.ts";
+import { setTimeout as wait } from "node:timers/promises";
 import {
   COMMIT_A,
+  startRestate,
   createRuntimeHarness,
   openGate,
   pinalConfig,
@@ -80,7 +83,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
       garbageCollection: {
         dryRun: true,
         schedule: "15 */2 * * *",
-        retention: { logsDays: 14, failedInputsDays: 30 },
+        retention: { logsDays: 14, failedInputsDays: null },
         diskPressure: { lowWatermarkGB: 120, resumeWatermarkGB: 40 },
         limits: { batchSize: 250 },
       },
@@ -97,7 +100,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
       logsDays: 14,
       cliVersions: 2,
       nodeVersions: 2,
-      failedInputsDays: 30,
+      failedInputsDays: null,
     },
     diskPressure: {
       enabled: true,
@@ -132,6 +135,7 @@ test("rejects invalid garbageCollection schedules, watermarks, retention, limits
     { retention: { nodeVersions: 0 } },
     { retention: { failedInputsDays: 0 } },
     { retention: { failedInputsDays: -5 } },
+    { retention: { failedInputsDays: 30 } },
     { diskPressure: { checkIntervalMinutes: 0 } },
     { diskPressure: { lowWatermarkGB: 0 } },
     { diskPressure: { criticalWatermarkGB: 30, resumeWatermarkGB: 30 } },
@@ -973,3 +977,57 @@ test("HarvestFleet preserves in-progress shared and legacy acquisitions under su
   assert.equal(h.sent.filter((m) => m.to === "SourceWorker").length, 0);
   assert.equal(h.sent.filter((m) => m.to === "TransformWorker").length, 3);
 });
+
+test(
+  "real Restate dispatches pressure GC, reclaims a rotated log, and resumes admission at 30 GB",
+  { skip: !process.env.RESTATE_SERVER, timeout: 30000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "restate-gc-"));
+    const { port, ingress, admin } = await startRestate(
+      t,
+      process.env.RESTATE_SERVER!,
+      root,
+    );
+    const config = join(root, "config.yaml");
+    await writeFile(
+      config,
+      baseConfig({ storage: { provider: "filesystem", root }, counties: {} }),
+    );
+    const log = join(root, "logs", "xyz.elephant.miner.node.log.2.gz");
+    await mkdir(dirname(log), { recursive: true });
+    await writeFile(log, "old");
+    await utimes(log, 1, 1);
+    const app = await start({
+      config,
+      ingress,
+      admin,
+      interval: 200,
+      port: port + 3,
+      serviceOptions: {
+        root,
+        diskProbe: async () =>
+          await stat(log).then(
+            () => 9 * DECIMAL_GB,
+            () => 30 * DECIMAL_GB,
+          ),
+      },
+    });
+    t.after(() => app.close());
+    let status: GarbageCollectorStatus | undefined;
+    for (let i = 0; i < 100; i++) {
+      const response = await fetch(
+        ingress + "/GarbageCollector/studio/status",
+        { method: "POST" },
+      );
+      assert.ok(response.ok);
+      status = (await response.json()) as GarbageCollectorStatus;
+      if (status?.lastRun) break;
+      await wait(100);
+    }
+    assert.equal(status?.lastRun?.reason, "pressure");
+    assert.equal(status?.lastRun?.result?.deleted, 1, status?.lastRun?.error);
+    assert.equal(status?.diskPressure?.minAvailableGB, 30);
+    assert.equal(status?.acquisitionsPaused, false);
+    await assert.rejects(stat(log), { code: "ENOENT" });
+  },
+);

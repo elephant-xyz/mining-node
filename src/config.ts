@@ -404,7 +404,8 @@ const gcRetention = z.strictObject({
   logsDays: z.int().positive().default(7),
   cliVersions: z.int().positive().default(2),
   nodeVersions: z.int().positive().default(2),
-  failedInputsDays: z.int().positive().nullable().default(null),
+  // A failed input can still be required by a reader. Only InputCleanup can release it.
+  failedInputsDays: z.null().default(null),
 });
 const gcDiskPressure = z
   .strictObject({

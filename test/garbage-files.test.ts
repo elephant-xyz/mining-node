@@ -948,3 +948,76 @@ test("transformWorker locks its transform-work scratch so concurrent collectGarb
   // After transform finishes, its own finally block removes the scratch dir cleanly
   assert.equal(await exists(activeInputZip), false);
 });
+
+test("only the supervised installation can reclaim sibling logs and retired releases next to data", async (t) => {
+  const install = await tempRoot(t);
+  const root = join(install, "data");
+  const releases = join(install, "releases");
+  const log = join(install, "logs", "xyz.elephant.miner.node.log.3.gz");
+  await mkdir(root);
+  await putFile(log, "old log", NOW - 21 * DAY);
+  await putFile(join(releases, "current"), "0.1.3");
+  for (const version of ["0.1.1", "0.1.2", "0.1.3"]) {
+    await putFile(join(releases, version, "src", "app.ts"), "app");
+    await putFile(
+      join(releases, version, "package.json"),
+      JSON.stringify({ version }),
+    );
+  }
+  const args = { root, now: NOW, config: baseConfig() };
+  const original = process.env.MINING_RELEASES;
+  t.after(() => {
+    if (original === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = original;
+  });
+  process.env.MINING_RELEASES = join(install, "unrelated");
+  assert.equal((await collectGarbage(args)).deleted, 0);
+  process.env.MINING_RELEASES = releases;
+  const result = await collectGarbage(args);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.deleted, 2);
+  assert.equal(await exists(log), false);
+  assert.equal(await exists(join(releases, "0.1.1")), false);
+  assert.equal(await exists(join(releases, "0.1.2")), true);
+});
+
+test("CAR recovery scratch expires under the publisher lock without touching confirmed or pending roots", async (t) => {
+  const root = await tempRoot(t);
+  const work = join(root, "publish-shared", "04021", "county");
+  const cars = join(work, "cars");
+  const id = "12345678-1234-1234-1234-1234567890ab";
+  const expired = [
+    `.download-${id}.car`,
+    `.tmp-${id}.car`,
+    `.validate-${id}.csv`,
+    `.retired-${id}.tmp`,
+  ];
+  const keep = [
+    "root.car",
+    "pending.car",
+    ".retired.json",
+    ".unrecognized.tmp",
+  ];
+  for (const name of [...expired, ...keep])
+    await putFile(join(cars, name), "content", NOW - 48 * HOUR);
+  const args = { root, config: baseConfig(), now: NOW };
+  const release = await lock(work);
+  try {
+    assert.equal((await collectGarbage(args)).deleted, 0);
+  } finally {
+    await release();
+  }
+  const result = await collectGarbage(args);
+  assert.equal(result.deleted, expired.length);
+  assert.deepEqual((await readdir(cars)).sort(), keep.sort());
+});
+
+test("a resumed mortgage publisher can still use a journaled CLI path after restart", async (t) => {
+  const root = await tempRoot(t);
+  await mkdir(join(root, "publish", "duval"), { recursive: true });
+  const cli = join(root, "publish", ".elephant-cli");
+  const exe = (n: number) => join(cli, `2.${n}.0-${String(n).repeat(64)}`);
+  for (const n of [3, 4, 5]) await putFile(exe(n), "binary", NOW - 30 * DAY);
+  await collectGarbage({ root, config: baseConfig(), now: NOW });
+  assert.ok(await exists(exe(3)));
+});
