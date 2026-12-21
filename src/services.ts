@@ -120,13 +120,15 @@ export type ServiceOptions = {
   collectGarbage?: CollectGarbageFn;
 };
 
+export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
+
 export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
   options?: ServiceOptions,
 ) {
-  const root = options?.root ?? "data";
+  const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
   const pageRoot = join(initial.storage.root, ".pages");
