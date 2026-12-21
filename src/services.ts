@@ -76,6 +76,11 @@ import {
   sharedPublisherKey,
   type SharedPublishCompletion,
 } from "./shared-publisher.ts";
+import type { DiskProbe } from "./disk-pressure.ts";
+import {
+  garbageCollector,
+  type CollectGarbageFn,
+} from "./garbage-collector.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -104,6 +109,8 @@ export type ServiceOptions = {
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   sink?: SourceAcquisitionSink;
   atlas?: AtlasClient;
+  diskProbe?: DiskProbe;
+  collectGarbage?: CollectGarbageFn;
 };
 
 export function services(
@@ -118,6 +125,14 @@ export function services(
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
+  const gc = garbageCollector({
+    nodeId: initial.nodeId,
+    archiveRoot: initial.storage.root,
+    workRoot: root,
+    load,
+    probe: options?.diskProbe,
+    collect: options?.collectGarbage,
+  });
   const resolveSharedCli = sharedCli(root, options?.resolve);
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
@@ -517,14 +532,15 @@ export function services(
     gate,
     verify,
     // The fleet's status is a shared read: it never waits behind a reconcile.
-    check: async (ctx, c, stage) =>
-      continues(
-        (await ctx
-          .objectClient(fleet, initial.nodeId)
-          .status()) as FleetStatus | null,
-        c,
-        stage,
-      ),
+    check: async (ctx, c, stage) => {
+      const status = (await ctx
+        .objectClient(fleet, initial.nodeId)
+        .status()) as FleetStatus | null;
+      if (!continues(status, c, stage)) return false;
+      return (
+        stage !== "prepare" || status?.counties?.[c.county] !== "disk-pressure"
+      );
+    },
     resolve: options?.resolve,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
@@ -810,6 +826,10 @@ export function services(
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         await nudgePublishers(ctx, cfg);
+        const gcAdmission = await ctx
+          .objectClient(gc.collector, cfg.nodeId)
+          .check();
+        const diskPaused = Boolean(gcAdmission?.acquisitionsPaused);
         const legacyState = await readPacers(
           ctx,
           Object.values(cfg.counties).filter(
@@ -966,6 +986,10 @@ export function services(
                 states.push("running");
                 continue;
               }
+              if (diskPaused) {
+                states.push("disk-pressure");
+                continue;
+              }
               if (
                 ((await ctx.get<number>("after:source:" + workerKey)) ?? 0) >
                 now
@@ -1070,6 +1094,7 @@ export function services(
             counties[name] = [
               "assigned",
               "running",
+              "disk-pressure",
               "cooldown",
               "challenge",
             ].find((s) => states.includes(s))!;
@@ -1082,6 +1107,10 @@ export function services(
           }
           if (await ctx.get("busy:" + name)) {
             counties[name] = cooldown ? "cooldown" : "running";
+            continue;
+          }
+          if (!c.prepare && diskPaused) {
+            counties[name] = "disk-pressure";
             continue;
           }
           // Ownership comes from the configuration alone (config `owner` must
@@ -1103,10 +1132,12 @@ export function services(
             : "package error";
           if (pin && c.prepare) {
             if (challenged) counties[name] = "challenge";
+            else if (diskPaused) counties[name] = "disk-pressure";
             const now = await ctx.date.now();
             for (const stage of ["prepare", "transform", "publish"] as const) {
               if (
-                (stage === "prepare" && (challenged || cooldown)) ||
+                (stage === "prepare" &&
+                  (challenged || cooldown || diskPaused)) ||
                 (stage === "transform" && !c.prepare.transform) ||
                 (stage === "publish" && !c.publish?.enabled)
               )
@@ -1166,6 +1197,8 @@ export function services(
       cleaner,
       publicationHandoff,
       sharedPub,
+      gc.collector,
+      gc.sweep,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };

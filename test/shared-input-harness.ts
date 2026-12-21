@@ -40,6 +40,7 @@ import {
   publicationHandoffKey,
   type PublicationHandoffPage,
 } from "../src/publication-handoff.ts";
+import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -426,6 +427,7 @@ export async function setupSharedNode(
       gate: openGate,
       resolve: async () => ({ cli, version: "2.11.0-test" }),
       atlas,
+      diskProbe: async () => 500 * DECIMAL_GB,
     },
   );
   const h = createRuntimeHarness(
