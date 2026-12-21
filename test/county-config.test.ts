@@ -18,6 +18,7 @@ import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
 import { prepareCounty } from "../src/prepare-cli.ts";
 import { dryRunCounty } from "../src/publish-cli.ts";
 import { publishCounty } from "../src/publish-run.ts";
+import { permit, report } from "../src/pacer.ts";
 import { services } from "../src/services.ts";
 
 const base = (counties: Record<string, unknown>) =>
@@ -917,4 +918,30 @@ test("node storage only accepts a local root, even when Filebase publishes to IP
     provider: "filesystem",
     root: "/data",
   });
+});
+
+test("an omitted daily cap never stops a site, and a configured one still does", () => {
+  const entry = {
+    enabled: true,
+    owner: "studio",
+    state: "AZ",
+    site: "portal",
+    hosts: ["portal.example"],
+    backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+    prepare: { source: "portal.example" },
+  };
+  const open = base({ pinal: entry }).counties.pinal.pacing;
+  assert.equal(open.dailyCap, undefined);
+  let state = permit(undefined, open, 0, "r0").state;
+  for (let i = 1; i <= 20000; i++) {
+    report(state, `r${i - 1}`, 200, i * 1000 - 1);
+    const next = permit(state, open, i * 1000, `r${i}`);
+    assert.equal(next.id, `r${i}`);
+    state = next.state;
+  }
+  const capped = base({ pinal: { ...entry, pacing: { dailyCap: 1 } } }).counties
+    .pinal.pacing;
+  const first = permit(undefined, capped, 0, "a");
+  report(first.state, "a", 200, 1);
+  assert.equal(permit(first.state, capped, 1000, "b").wait, 86400000 - 1000);
 });

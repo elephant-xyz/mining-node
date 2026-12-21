@@ -47,8 +47,8 @@ export function permit(
       delete state.groups?.[key];
     }
   if (state.next > now) return { state, wait: state.next - now };
-  if (state.count >= p.dailyCap)
-    return { state, wait: (day + 1) * 86400000 - now };
+  const cap = p.dailyCap ?? Infinity;
+  if (state.count >= cap) return { state, wait: (day + 1) * 86400000 - now };
   const leases = Object.values(state.leases);
   if (leases.length >= p.concurrency)
     return { state, wait: Math.min(...leases) - now };
@@ -56,7 +56,7 @@ export function permit(
   const gap = (state.gap ??= p.minGapMs);
   state.next = Math.max(
     now + gap,
-    state.count >= p.dailyCap ? (day + 1) * 86400000 : 0,
+    state.count >= cap ? (day + 1) * 86400000 : 0,
   );
   state.leases[id] = now + leaseMs;
   return { state, id, gap };

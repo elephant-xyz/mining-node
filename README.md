@@ -89,8 +89,7 @@ counties:
       pass: initial
       startFrom: "2025-12-31"
       through: "2019-01-01"
-    pacing:
-      { minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0 }
+    pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
 ```
 
 - Obtain county access approval and the operator's explicit consent to any disclaimer before enabling. Never buy documents, automate verification or bypass an access restriction. Network changes do not require reconfiguration. Keep the site identity, active holds, remaining quota, cooldown and operator clearance across network changes and worker transfers. Never use a change of address to retry a blocked site.
@@ -171,8 +170,7 @@ counties:
       headless: true # true (recommended) | false | "virtual" (deprecated Xvfb)
       geoip: true
       # os: macos # optional: macos | linux | windows (defaults from host OS)
-    pacing:
-      { minGapMs: 1500, concurrency: 1, dailyCap: 10000, clearChallenge: 0 }
+    pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
 ```
 
 Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=True`, `telemetry=False`, and the configured `headless`, `geoip`, and `os` values. Do not combine `browser.engine: camoucat` with Chrome-only settings (`browserPath`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) or `login`. An optional `profileDir` enables a persistent Camoucat profile for the initial launch; omitting it uses a clean per-session profile. Automatic retries after a rejected profile always use a new clean per-session profile.
@@ -455,7 +453,7 @@ counties:
         list: /var/lib/elephant-miner/lists/pinal-parcels.csv
         batchSize: 10
         timeoutMs: 300000
-        pacing: { minGapMs: 1500, concurrency: 1, dailyCap: 10000 }
+        pacing: { minGapMs: 1500, concurrency: 1 }
     publish:
       enabled: true
       dryRun: false

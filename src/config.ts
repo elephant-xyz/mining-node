@@ -41,7 +41,8 @@ const clearChallenge = z.int().nonnegative();
 const policy = z.strictObject({
   group: pacingGroup.optional(),
   minGapMs: minGapMs.default(1000),
-  dailyCap: dailyCap.default(10000),
+  // No daily cap unless configured; adaptive gaps and 403/429 cooldowns still apply.
+  dailyCap: dailyCap.optional(),
   concurrency: concurrency.default(1),
   clearChallenge: clearChallenge.default(0),
 });
