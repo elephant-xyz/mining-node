@@ -320,6 +320,33 @@ test("an edited list fetches only its new rows, and going back to the first list
   assert.equal(new Set(saved.map((r) => r.recordKey)).size, 5);
 });
 
+test("an edited list replaces the old rows even if the node loses the county meanwhile", async (t) => {
+  let edited = false;
+  const n = await pinal(t, {
+    ids: ["1", "2", "3"],
+    source: { batchSize: 1 },
+    hooks: {
+      afterRun: async (service, _key, name) => {
+        if (service !== "SourceWorker" || name !== "save-progress" || !edited)
+          return;
+        edited = false;
+        await writeOwner(n.ownerFile, "other-node");
+      },
+    },
+  });
+  await n.advance();
+  await writeFile(n.listPath, csv("4"));
+  edited = true;
+  await n.advance();
+  assert.match((await n.status()).error ?? "", /Assignment changed/);
+
+  await writeOwner(n.ownerFile);
+  n.h.advanceClock(1000);
+  await n.advance();
+  assert.deepEqual(n.fetched, ["1", "4"]);
+  assert.deepEqual(n.db.select().from(requests).all(), []);
+});
+
 test("a list larger than one transaction, cut off while it was added, is completed before it counts as listed", async (t) => {
   const ids = Array.from({ length: 2500 }, (_, i) => String(i + 1));
   let cut = true;

@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import { and, count, eq, inArray, max, min, sql } from "drizzle-orm";
+import { and, count, eq, inArray, min, sql } from "drizzle-orm";
 import {
   listComplete,
   listId,
@@ -114,28 +114,24 @@ const asRequest = (run: Run, row: string, recordIndex: number) => ({
 
 /** Adds a listed window at once. Listed again, it skips what was fetched. */
 function addWindow(db: CountyDb, run: Run, rows: string[]) {
-  const fetchedInRun = and(
-    eq(records.sourceId, run.sourceId),
-    eq(records.configCommit, run.configCommit),
-    eq(records.runId, run.runId),
-  );
   db.transaction(
     (tx) => {
-      const fetched = new Set(
-        tx
-          .select({ key: records.recordKey })
-          .from(records)
-          .where(fetchedInRun)
-          .all()
-          .map(({ key }) => key),
-      );
-      const last = tx
-        .select({ index: max(records.recordIndex) })
+      const got = tx
+        .select({ key: records.recordKey, index: records.recordIndex })
         .from(records)
-        .where(fetchedInRun)
-        .get();
+        .where(
+          and(
+            eq(records.sourceId, run.sourceId),
+            eq(records.configCommit, run.configCommit),
+            eq(records.runId, run.runId),
+          ),
+        )
+        .orderBy(records.recordIndex)
+        .all();
+      const fetched = new Set(got.map(({ key }) => key));
+      const last = got.at(-1)?.index ?? 0;
       const fresh = rows
-        .map((row, i) => asRequest(run, row, (last?.index ?? 0) + i + 1))
+        .map((row, i) => asRequest(run, row, last + i + 1))
         .filter(({ recordKey }) => !fetched.has(recordKey));
       for (let i = 0; i < fresh.length; i += LIST_CHUNK)
         tx.insert(requests)
@@ -252,12 +248,12 @@ const firstOf = <T>(calls: Promise<T>[]): Promise<T> =>
 export function sourceWorker(
   deps: FetchDeps & {
     /** Whether the node wants no new work: low disk space or an update. */
-    paused?: (ctx: r.ObjectContext) => Promise<boolean>;
-    dispatchRecords?: (
+    paused: (ctx: r.ObjectContext) => Promise<boolean>;
+    dispatchRecords: (
       ctx: r.ObjectContext,
       msg: { c: SharedCounty; plan: CountyPlan },
     ) => void;
-    dispatchAssembly?: (ctx: r.ObjectContext, msg: AssemblyRunInput) => void;
+    dispatchAssembly: (ctx: r.ObjectContext, msg: AssemblyRunInput) => void;
     done: (ctx: r.ObjectContext, result: SourceCompletion) => void;
   },
 ) {
@@ -429,10 +425,7 @@ export function sourceWorker(
               });
 
             // A dedicated browser profile holds one session.
-            const width =
-              resolved.profileDir || resolved.operatorBrowser
-                ? 1
-                : resolved.pacing.concurrency;
+            const width = resolved.profileDir ? 1 : resolved.pacing.concurrency;
 
             /** Fetches a turn's worth of a run's rows, several at a time. */
             const fetchRows = async (runId: string): Promise<Outcome> => {
@@ -489,11 +482,7 @@ export function sourceWorker(
                     (stopped?.retryAfterSeconds ?? 0)
                 )
                   stopped = one.stopped;
-                if (
-                  waiting.length &&
-                  one.at - checked >= PAUSE_CHECK_MS &&
-                  deps.paused
-                ) {
+                if (waiting.length && one.at - checked >= PAUSE_CHECK_MS) {
                   checked = one.at;
                   if (await deps.paused(ctx)) waiting.length = 0;
                 }
@@ -503,7 +492,7 @@ export function sourceWorker(
               if (fetched) {
                 delete s.proxyFailures;
                 delete s.proxyRoute;
-                deps.dispatchRecords?.(ctx, { c, plan });
+                deps.dispatchRecords(ctx, { c, plan });
               }
               if (halted)
                 throw new r.TerminalError(
@@ -541,7 +530,7 @@ export function sourceWorker(
                     completeSource(deps.db(plan.fips), meta, sourceId, at),
                   )
                 )
-                  deps.dispatchAssembly?.(ctx, { c, plan, datasetId });
+                  deps.dispatchAssembly(ctx, { c, plan, datasetId });
               }
             };
 
@@ -640,14 +629,13 @@ export function sourceWorker(
                   const list = await readList(path);
                   if (list.id !== state.id) throw Error("List changed");
                   const rows = [...uniqueRows(list.rows)];
-                  await addList(deps.db(plan.fips), run, rows);
+                  const db = deps.db(plan.fips);
+                  await addList(db, run, rows);
+                  await dropOldLists(db, run);
                   return rows.length;
                 });
                 Object.assign(s, { list: runId, expected, listDone: false });
                 await saveProgress();
-                await step("drop-old-lists", () =>
-                  dropOldLists(deps.db(plan.fips), run),
-                );
               }
               return await runStatic(s.list!, () => {
                 s.listDone = true;
