@@ -70,3 +70,31 @@ Cut a release with `npm run release`, or with Run workflow on `main` in the Acti
 Restate polls the application feed every 15 minutes when running under the supervisor. It checks the repository, signature, version, compatibility and ZIP digest, then installs production dependencies using the lockfile with install scripts disabled. A candidate needs access to the npm registry or a populated npm cache. When all admitted county batches have finished the supervisor starts the candidate. A successful fleet reconcile within 60 seconds commits it. A startup failure restores the previous release and records the rejected version. The next release retries with a higher version. This check covers startup only. Keep the previous release and Restate data for recovery. Replace the supervisor and Restate server during controlled maintenance.
 
 Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure.
+
+## County databases
+
+Each county has one SQLite database, `data/counties/<fips>.sqlite` in the node's working directory. To change its tables:
+
+1. Edit `src/county-schema.ts`.
+2. Run `npm run db:generate`.
+3. Commit the new folder in `migrations/` and `src/county-migrations.ts` with the edit. Never edit or remove a migration that was released.
+
+A release may only add tables, columns and indexes. A new column must be nullable or have a default, and a unique index needs a new table. When a release fails its health check, the supervisor starts the previous one on the already updated databases, so that release must still work with them. CI fails when the migrations are missing or not additive.
+
+On deployment the new version updates every existing database before it accepts work. For each database with pending migrations it:
+
+1. checks for free space of twice the database size,
+2. writes a complete copy to `data/counties/backups/<fips>-<last migration it contains>.sqlite`,
+3. applies all pending migrations together, or none of them,
+4. keeps that county's three newest backups and deletes older ones.
+
+If any step fails, the database stays as it was, the start fails with the county's FIPS code in the error, and the supervisor restores the previous release. This work shares the 60-second health check: on an NVMe disk, a 1.1 GB database (500,000 records, 1.5 million steps) took 1 to 3 seconds for a backup and a new column, and up to 9 seconds with an index on all steps and little free memory.
+
+A damaged or unrelated file in `data/counties/` also stops the start. The node never replaces it. The start does not scan every page, because that can take most of the 60 seconds. Run `PRAGMA quick_check` on a copy if you suspect damage.
+
+To restore a backup by hand:
+
+1. Stop the node.
+2. Move `<fips>.sqlite`, `<fips>.sqlite-wal` and `<fips>.sqlite-shm` out of `data/counties/`, whichever exist. A leftover `-wal` file would damage the restored database.
+3. Copy the backup to `data/counties/<fips>.sqlite`.
+4. Start the node. It applies the migrations the backup lacks. Anything recorded after the backup was made is missing from it, so keep the files you moved.
