@@ -42,7 +42,7 @@ import {
   type PublicationHandoffPage,
   type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
-import { max, and, eq } from "drizzle-orm";
+import { countOutputs } from "../src/shared-publisher.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county as countyTable, publications } from "../src/county-schema.ts";
 import { canonicalCounty } from "../src/fips.ts";
@@ -751,23 +751,13 @@ export function writePublications(
         publicationHandoffKey(county.fips, rest.publicationGroup),
         { county, archive, producer, ...rest },
       );
-      const last = tx
-        .select({ position: max(publications.position) })
-        .from(publications)
-        .where(
-          and(
-            eq(publications.publicationGroup, rest.publicationGroup),
-            eq(publications.configCommit, rest.configCommit),
-          ),
-        )
-        .get()?.position;
       tx.insert(publications)
         .values({
           ...rest,
           ...ids,
           ...archive,
           ...producer,
-          position: (last ?? -1) + 1,
+          position: countOutputs(db, rest.publicationGroup, rest.configCommit),
           recordedAt: Date.parse("2026-12-19T10:00:00Z"),
         })
         .onConflictDoNothing()

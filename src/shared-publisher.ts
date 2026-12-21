@@ -392,7 +392,11 @@ const outputsOf = (publicationGroup: string, configCommit: string) =>
   );
 
 /** Positions start at 0 and have no gaps, so the last one tells the count. */
-function countOutputs(db: CountyDb, group: string, configCommit: string) {
+export function countOutputs(
+  db: CountyDb,
+  group: string,
+  configCommit: string,
+) {
   const last = db
     .select({ position: max(publications.position) })
     .from(publications)

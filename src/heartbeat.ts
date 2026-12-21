@@ -412,17 +412,11 @@ export function heartbeats(
     return {
       transforms: new Map(
         Object.entries(plan.transforms).map(([id, { dataset }]) => {
-          const counts = trackers.get(dataset)!.counts.transforms[id];
-          const worker = workers.get(id);
-          const failed = Math.max(
-            counts?.failed ?? 0,
-            worker?.pendingRetries ?? 0,
-          );
           return [
             id,
             {
-              counts: { ...counts, failed },
-              nextRetryAt: worker?.nextRetryAt ?? 0,
+              counts: trackers.get(dataset)!.counts.transforms[id] ?? {},
+              nextRetryAt: workers.get(id)?.nextRetryAt ?? 0,
             },
           ];
         }),
