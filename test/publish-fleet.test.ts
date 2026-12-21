@@ -273,3 +273,42 @@ test("a reconcile asks every site pacer at once rather than one site after anoth
     settingsOf({ ...cfg.counties.a, county: "a" }),
   );
 });
+
+test("shared and legacy completions queue only one reconcile and release every worker", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "fleet-queue-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {},
+    }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = handlersOf(
+    runtime.definitions.find((d) => d.name === "HarvestFleet"),
+  );
+  const ctx = fakeFleet("studio", {});
+  for (const key of [
+    "source:pinal~assessor",
+    "publish:04021~tax",
+    "duval-prepare",
+  ]) {
+    ctx.set("busy:cli:" + key, 1);
+    ctx.set("after:" + key, 1);
+  }
+  const source = { name: "pinal", sourceId: "assessor", again: true };
+  await fleet.sourceDone(ctx, source);
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~tax", again: true });
+  await fleet.miningDone(ctx, { name: "duval", stage: "prepare", again: true });
+  await fleet.done(ctx, { name: "other", again: true });
+  assert.deepEqual(
+    ctx.sent.map((s) => s.method),
+    ["reconcile"],
+  );
+  assert.deepEqual([...ctx.state.keys()], ["queued"]);
+  await fleet.reconcile(ctx);
+  await fleet.sourceDone(ctx, source);
+  assert.equal(ctx.sent.length, 2);
+});

@@ -5,7 +5,7 @@ import {
   transformPrepared,
   publishValidated,
 } from "./cli-publish.ts";
-import { readConfig, type County } from "./config.ts";
+import { isSharedInputCounty, readConfig, type County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
 import {
   Blocked,
@@ -23,6 +23,8 @@ import { verifiedPackage } from "./runner.ts";
 export type ResolveCli = () => ReturnType<typeof resolveCli>;
 
 export function paths(root: string, c: County) {
+  if (isSharedInputCounty(c))
+    throw Error(c.county + " uses dataGroups, not single-group CLI paths");
   const key = groupKey(c.dataGroup);
   return {
     work: join(root, "publish-runs", c.county, key),
@@ -38,7 +40,8 @@ export async function transformBatch(
   log?: (line: string) => void,
 ) {
   const source = c.prepare?.transform;
-  if (!source) throw Error(c.county + " needs prepare.transform");
+  if (!source || isSharedInputCounty(c))
+    throw Error(c.county + " needs prepare.transform");
   const { work, prepareRoot } = paths(root, c);
   const dir = join(work, "transform");
   const release = await lock(dir);
@@ -72,7 +75,7 @@ export async function transformBatch(
   }
 }
 
-function atlasClient({
+export function atlasClient({
   dryRun,
   verificationId,
 }: NonNullable<County["publish"]>): AtlasClient {
@@ -92,7 +95,7 @@ export async function publishSnapshot(
 ) {
   const { publish } = c;
   const transform = c.prepare?.transform;
-  if (!publish || !transform)
+  if (!publish || !transform || isSharedInputCounty(c))
     throw Error(c.county + " needs prepare.transform and publish");
   const { county, fips } = resolveCounty(c.county, c);
   if (!county || !fips) throw new Blocked("No FIPS code for " + c.county);

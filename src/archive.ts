@@ -287,21 +287,23 @@ function checkKey(key: string) {
   }
 }
 
-function filesystem(root: string) {
-  async function pathFor(key: string) {
-    let path = root;
-    for (const segment of key.split("/")) {
-      path = join(path, segment);
-      try {
-        if ((await lstat(path)).isSymbolicLink())
-          throw new Error("Archive key crosses a symlink");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-        throw error;
-      }
+export async function pathFor(root: string, key: string) {
+  let path = root;
+  for (const segment of key.split("/")) {
+    path = join(path, segment);
+    try {
+      if ((await lstat(path)).isSymbolicLink())
+        throw new Error("Archive key crosses a symlink");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw error;
     }
-    return join(root, key);
   }
+  return join(root, key);
+}
+
+function filesystem(root: string) {
+  const resolve = (key: string) => pathFor(root, key);
   async function* list(prefix: string, dir = ""): AsyncIterable<string> {
     let entries;
     try {
@@ -325,19 +327,19 @@ function filesystem(root: string) {
     list,
     async get(key: string) {
       try {
-        return await readFile(await pathFor(key));
+        return await readFile(await resolve(key));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw error;
       }
     },
     async verify(file: Entry) {
-      const stat = await lstat(await pathFor(file.key));
+      const stat = await lstat(await resolve(file.key));
       if (!stat.isFile() || stat.size !== file.bytes)
         throw new Error("Corrupt archived file");
     },
     async write(key: string, data: Buffer, replace: boolean) {
-      const path = await pathFor(key);
+      const path = await resolve(key);
       await mkdir(dirname(path), { recursive: true });
       // Publish only complete files. Hard linking is an atomic create-if-absent.
       const temp = join(dirname(path), ".archive-" + randomUUID());

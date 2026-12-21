@@ -17,7 +17,7 @@ import {
 import { due, type DueState } from "./publish-schedule.ts";
 import { dateRecords } from "./cli-publish.ts";
 import { listRows, readList } from "./cli-prepare.ts";
-import { prepareBatch, resolveCli } from "./prepare-cli.ts";
+import { prepareBatch, sharedCli } from "./prepare-cli.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type WorkerStatus = {
@@ -72,14 +72,14 @@ type Progress = WorkerStatus &
   };
 
 // One permit per CLI portal operation, shared with other counties on this site.
-function paced(cli: Cli, gate: Gate): Cli {
-  return async (args, timeout) => {
+export function paced(cli: Cli, gate: Gate): Cli {
+  return async (args, timeout, env) => {
     const id = await gate.acquire().catch(() => null);
     if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
     let status = 500;
     let retryAfter: string | undefined;
     try {
-      const response = await cli(args, timeout);
+      const response = await cli(args, timeout, env);
       const report = response.report as {
         error_kind?: string;
         retry_after?: string;
@@ -108,25 +108,7 @@ export function miningWorker(deps: {
   atlas?: AtlasClient;
   done: (ctx: r.ObjectContext, result: Completion) => void;
 }) {
-  // Share one verified release across counties and batches without a GitHub
-  // request per batch. A running batch keeps its own immutable executable.
-  let release: ReturnType<typeof resolveCli> | undefined;
-  let refreshAt = 0;
-  function resolve() {
-    if (!release || Date.now() >= refreshAt) {
-      refreshAt = Date.now() + 900000;
-      const previous = release;
-      release = (deps.resolve?.() ?? resolveCli(deps.root)).catch((e) => {
-        if (previous) {
-          console.warn("CLI refresh failed, keeping the last verified release");
-          return previous;
-        }
-        release = undefined;
-        throw e;
-      });
-    }
-    return release;
-  }
+  const resolve = sharedCli(deps.root, deps.resolve);
   async function prepare(
     ctx: r.ObjectContext,
     c: County,
@@ -300,7 +282,9 @@ export function miningWorker(deps: {
           const result: Completion = { name: c.county, stage, again: false };
           const prior = await ctx.get<Progress>("status");
           const s: Progress =
-            prior?.group === c.dataGroup ? prior : { group: c.dataGroup };
+            prior && prior.group === c.dataGroup
+              ? prior
+              : { group: c.dataGroup };
           try {
             if (!c.enabled || !c.prepare) return;
             const now = await ctx.date.now();

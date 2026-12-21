@@ -47,18 +47,24 @@ class LoanFailed extends Error {}
 export type Cli = (
   args: string[],
   timeoutMs?: number,
+  env?: NodeJS.ProcessEnv,
 ) => Promise<{ ok: boolean; report: unknown }>;
 export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
-  return async (args, timeoutMs = 3600000) => {
+  return async (args, timeoutMs = 3600000, env) => {
     try {
       const { stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
         timeout: timeoutMs,
+        ...(env ? { env: { ...process.env, ...env } } : {}),
       });
       return { ok: true, report: JSON.parse(stdout) };
     } catch (e) {
-      const error = e as { code?: number; stdout?: string; stderr?: string };
+      const error = e as {
+        code?: number | string;
+        stdout?: string;
+        stderr?: string;
+      };
       if (
         error.stdout &&
         (error.code === 1 ||
@@ -79,9 +85,12 @@ export function elephantCli(binary: string): Cli {
             return { ok: false, report };
         } catch {}
       }
-      throw Error(
+      const wrapped = new Error(
         `elephant-cli ${args[0]} could not run: ${String(error.stderr || e).slice(0, 300)}`,
-      );
+        { cause: e },
+      ) as NodeJS.ErrnoException;
+      if (typeof error.code === "string") wrapped.code = error.code;
+      throw wrapped;
     }
   };
 }

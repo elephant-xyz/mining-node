@@ -1,0 +1,1693 @@
+import { createHash } from "node:crypto";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import * as r from "@restatedev/restate-sdk";
+import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import {
+  buildGroupCar,
+  formatGroupPr,
+  listDir,
+  uploadGroupArtifacts,
+  type PublishState,
+} from "./cli-publish.ts";
+import {
+  isSharedInputCounty,
+  validateVerificationSubset,
+  verificationSubsetDigest,
+  type Config,
+  type CountyConfig,
+  type SharedInputCountyConfig,
+} from "./config.ts";
+import {
+  pinnedCli,
+  planFingerprint,
+  type CountyPlan,
+  type PinnedCountyPlan,
+} from "./county-plan.ts";
+import { canonicalCounty, resolveCounty } from "./fips.ts";
+import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
+import {
+  Blocked,
+  groupKey,
+  lock,
+  readJson,
+  writeJson,
+  type AtlasClient,
+  type CountyPage,
+} from "./mortgage-publish.ts";
+import {
+  publicationHandoff,
+  publicationHandoffKey,
+  validateHandoffInput,
+  type ValidatedOutputProducer,
+} from "./publication-handoff.ts";
+import { atlasClient, type ResolveCli } from "./publish-run.ts";
+import { due, type DueState } from "./publish-schedule.ts";
+import {
+  catalogDbPath,
+  SharedPublisherCatalog,
+  type CatalogLastMeta,
+  type CatalogLegacyAdoption,
+  type CatalogLegacyRecord,
+  type CatalogPendingMeta,
+  type CatalogRetainedPage,
+  type CatalogRetainedWork,
+  type CatalogWork,
+  type ExpectedCatalogProgress,
+} from "./shared-publisher-catalog.ts";
+
+const INGEST_PAGE_SIZE = 50;
+const MAX_INGEST_PAGES_PER_TURN = 4;
+const MAX_BACKOFF_MS = 86400000;
+
+export const sharedPublisherKey = publicationHandoffKey;
+
+export type SharedPublishStage =
+  | "idle"
+  | "ingesting"
+  | "building"
+  | "published"
+  | "dry-run"
+  | "unchanged"
+  | "empty"
+  | "failed"
+  | "blocked";
+
+export type SharedPublishPending = CatalogPendingMeta;
+export type SharedPublishLast = CatalogLastMeta;
+
+export type SharedPublisherCounts = {
+  ingestedWorks: number;
+  activeSlots: number;
+  publishedSlots: number;
+  pendingSlots: number;
+  uploadedSlots: number;
+  legacyRecords: number;
+};
+
+export type LegacyAdoptionSummary = CatalogLegacyAdoption;
+
+export type SharedPublishBuild = {
+  snapshotHash: string;
+  cid: string;
+  slots: number;
+  at: number;
+  configCommit: string;
+  pinCursor: number;
+};
+
+export type SharedPublishUpload = Pick<
+  SharedPublishBuild,
+  "snapshotHash" | "cid" | "slots"
+>;
+
+export type SharedPublisherStatus = DueState & {
+  county?: CanonicalCounty;
+  publicationGroup?: string;
+  groupKey: string;
+  stage: SharedPublishStage;
+  reason?: "schedule" | "manual";
+  activePin?: string;
+  errorPin?: string;
+  fenceBlocked?: boolean;
+  pinCursor: number;
+  cliVersion?: string;
+  error?: string;
+  failingSince?: number;
+  retryAttempt?: number;
+  nextRetryAt?: number;
+  counts: SharedPublisherCounts;
+  pending?: SharedPublishPending;
+  last?: SharedPublishLast;
+  lastBuild?: SharedPublishBuild;
+  lastUpload?: SharedPublishUpload;
+  legacyAdoption?: LegacyAdoptionSummary;
+  updatedAt?: number;
+};
+
+export type SharedPublishNudgeInput = {
+  expectedOwner?: string;
+  expectedGeneration?: number;
+  expectedConfigCommit?: string;
+  fromFleet?: boolean;
+};
+
+export type SharedPublishCompletion = {
+  pubKey: string;
+  again?: boolean;
+};
+
+export type RetainedWorkRef = CatalogRetainedWork;
+export type RetainedWorksPage = CatalogRetainedPage;
+
+type InFlightIngest = {
+  configCommit: string;
+  targetOffset: number;
+  reason: "schedule" | "manual";
+};
+
+type PublisherState = SharedPublisherStatus & {
+  inFlightIngest?: InFlightIngest;
+  forceDryRun?: boolean;
+};
+
+type FencedAssignment = {
+  entryName: string;
+  county: CanonicalCounty;
+  publicationGroup: string;
+  groupKey: string;
+  config: SharedInputCountyConfig;
+  publish: NonNullable<SharedInputCountyConfig["publish"]>;
+  fingerprint: string;
+  verificationSubset?: string;
+  subsetSize?: number;
+  plan: CountyPlan;
+};
+
+type StepFailure = {
+  ok: false;
+  kind: "aborted" | "blocked" | "failed";
+  error: string;
+};
+
+class AssignmentAborted extends Error {}
+
+function classifyStepError(e: unknown): StepFailure {
+  if (e instanceof AssignmentAborted)
+    return { ok: false, kind: "aborted", error: e.message };
+  if (e instanceof Blocked)
+    return { ok: false, kind: "blocked", error: e.message };
+  return {
+    ok: false,
+    kind: "failed",
+    error: e instanceof Error ? e.message : String(e),
+  };
+}
+
+function parseKey(key: string): { fips: string; groupKey: string } {
+  const parts = key.split("~");
+  if (parts.length !== 2 || !/^[a-z0-9_]+$/.test(parts[1]))
+    throw new r.TerminalError("Invalid SharedPublisher key: " + key);
+  assertFips(parts[0]);
+  return { fips: parts[0], groupKey: parts[1] };
+}
+
+function emptyStatus(gKey: string): PublisherState {
+  return {
+    groupKey: gKey,
+    stage: "idle",
+    pinCursor: 0,
+    counts: {
+      ingestedWorks: 0,
+      activeSlots: 0,
+      publishedSlots: 0,
+      pendingSlots: 0,
+      uploadedSlots: 0,
+      legacyRecords: 0,
+    },
+  };
+}
+
+function expectedProgress(
+  s: PublisherState,
+  options?: { allowClearedPending?: boolean },
+): ExpectedCatalogProgress {
+  return {
+    legacyChecked: Boolean(s.legacyAdoption?.checked),
+    activePin: s.activePin,
+    pinCursor: s.pinCursor,
+    ingestedWorks: s.counts.ingestedWorks,
+    hasPending: Boolean(s.pending),
+    hasLast: Boolean(s.last),
+    publishedSlots: s.counts.publishedSlots,
+    legacyRecords: s.counts.legacyRecords,
+    allowClearedPending: options?.allowClearedPending,
+  };
+}
+
+async function enforceWorkDirScope(
+  work: string,
+  verificationSubset?: string,
+): Promise<void> {
+  const scopeFile = join(work, "verification-scope.json");
+  const stored = await readJson<{ verificationSubset?: unknown } | undefined>(
+    scopeFile,
+    undefined,
+  );
+  if (stored !== undefined) {
+    if (
+      typeof stored.verificationSubset !== "string" ||
+      stored.verificationSubset !== verificationSubset
+    )
+      throw new Blocked(
+        "Verification subset scope mismatch in publisher work directory; use a dedicated working directory",
+      );
+    return;
+  }
+  if (!verificationSubset) return;
+  if (await lstat(catalogDbPath(work)).catch(() => null))
+    throw new Blocked(
+      "Cannot reuse county-wide publisher work directory for a verification subset; use a dedicated working directory",
+    );
+  await writeJson(scopeFile, { verificationSubset });
+}
+
+async function withCatalog<T>(
+  work: string,
+  expected: ExpectedCatalogProgress | undefined,
+  verificationSubset: string | undefined,
+  fn: (catalog: SharedPublisherCatalog) => Promise<T>,
+): Promise<T> {
+  const release = await lock(work);
+  try {
+    await enforceWorkDirScope(work, verificationSubset);
+    const catalog = (await SharedPublisherCatalog.open(work, {
+      createIfMissing: true,
+      expected,
+    }))!;
+    try {
+      return await fn(catalog);
+    } finally {
+      catalog.close();
+    }
+  } finally {
+    await release();
+  }
+}
+
+function computeLegacySnapshotHash(
+  legacyRecords: Record<string, CatalogLegacyRecord>,
+  names: readonly string[],
+): string {
+  const hash = createHash("sha256");
+  for (const name of [...names].sort()) {
+    const rec = legacyRecords[name];
+    if (!rec) throw new Blocked(`Missing legacy record ${name}`);
+    hash.update(JSON.stringify(["legacy", name, rec.sha256, rec.bytes]) + "\n");
+  }
+  return hash.digest("hex");
+}
+
+async function readLegacyAtlasPages(legacyDir: string) {
+  const pages: CountyPage[] = [];
+  const countiesDir = join(legacyDir, "out", "atlas", "counties");
+  for (const st of await listDir(countiesDir)) {
+    for (const file of await listDir(join(countiesDir, st))) {
+      if (!file.endsWith(".json")) continue;
+      const parsed = JSON.parse(
+        await readFile(join(countiesDir, st, file), "utf8"),
+      ) as Partial<CountyPage>;
+      if (
+        typeof parsed.state === "string" &&
+        typeof parsed.county === "string" &&
+        typeof parsed.fips === "string"
+      )
+        pages.push(parsed as CountyPage);
+    }
+  }
+  return pages;
+}
+
+async function inspectLegacyZip(filePath: string) {
+  try {
+    return await inspectArtifactFile(filePath, "legacy validated file");
+  } catch (e) {
+    throw new Blocked(e instanceof Error ? e.message : String(e));
+  }
+}
+
+function workDirFor(root: string, fips: string, gKey: string): string {
+  return join(root, "publish-shared", fips, gKey);
+}
+
+export const ownerKey = (name: string) => "progress/owners/" + name + ".json";
+
+export const ownerMarker = (c: CountyConfig) =>
+  Buffer.from(
+    JSON.stringify({
+      nodeId: c.owner,
+      generation: c.generation,
+      verificationSubset: verificationSubsetDigest(c),
+    }),
+  );
+
+function verifySlotBinding(
+  key: string,
+  entry: CatalogWork,
+  county: CanonicalCounty,
+) {
+  if (
+    entry.county.state !== county.state ||
+    entry.county.county !== county.county
+  )
+    throw new Blocked(
+      `Canonical binding mismatch for slot ${entry.slotId}: expected ${county.state}/${county.county} (${county.fips})`,
+    );
+  try {
+    const { workId, slotId } = validateHandoffInput(key, entry);
+    if (entry.workId !== workId)
+      throw Error(`Work ID mismatch for slot ${entry.slotId}`);
+    if (entry.slotId !== slotId)
+      throw Error(`Slot ID mismatch for work ${entry.workId}`);
+  } catch (e) {
+    throw new Blocked(e instanceof Error ? e.message : String(e));
+  }
+}
+
+function isPlannedProducer(
+  plan: CountyPlan,
+  publicationGroup: string,
+  producer: ValidatedOutputProducer,
+): boolean {
+  const transforms = plan.publications[publicationGroup];
+  return (
+    Boolean(transforms?.includes(producer.transformId)) &&
+    plan.transforms[producer.transformId]?.dataset === producer.datasetId
+  );
+}
+
+function publicStatus({
+  inFlightIngest: _ignored,
+  forceDryRun: _dryRun,
+  ...rest
+}: PublisherState): SharedPublisherStatus {
+  return rest;
+}
+
+export type LiveConfigDeps = {
+  nodeId: string;
+  storage: Config["storage"];
+  archive: { get(key: string): Promise<Buffer | null> };
+  load: () => Promise<Config>;
+};
+
+export type LiveCountyMatch = Omit<FencedAssignment, "plan" | "publish">;
+
+export const inactive = (reason: string) =>
+  ({ ok: false, kind: "inactive", reason }) as const;
+
+export async function resolveLiveConfig(
+  deps: LiveConfigDeps,
+  fips: string,
+  gKey: string,
+): Promise<
+  | { ok: true; match: LiveCountyMatch }
+  | { ok: false; kind: "inactive" | "blocked"; reason: string }
+> {
+  const cfg = await deps.load();
+  if (
+    cfg.nodeId !== deps.nodeId ||
+    JSON.stringify(cfg.storage) !== JSON.stringify(deps.storage)
+  )
+    return inactive("Node identity or storage changed");
+
+  const sharedMatches: {
+    entryName: string;
+    c: SharedInputCountyConfig;
+    canonical: CanonicalCounty;
+    publicationGroup: string;
+  }[] = [];
+  const legacyConflicts: string[] = [];
+
+  for (const [entryName, c] of Object.entries(cfg.counties)) {
+    if (!c.enabled && !c.publish?.enabled) continue;
+    if (isSharedInputCounty(c)) {
+      let canonical;
+      try {
+        canonical = canonicalCounty(entryName, c);
+      } catch {
+        continue;
+      }
+      if (canonical.fips !== fips) continue;
+      const matchedGroup = c.dataGroups.find((g) => groupKey(g) === gKey);
+      if (!matchedGroup) continue;
+      sharedMatches.push({
+        entryName,
+        c,
+        canonical: { state: c.state, ...canonical },
+        publicationGroup: matchedGroup,
+      });
+    } else {
+      const resolved = resolveCounty(entryName, c);
+      if (resolved.fips === fips && groupKey(c.dataGroup) === gKey)
+        legacyConflicts.push(entryName);
+    }
+  }
+
+  if (legacyConflicts.length && sharedMatches.length)
+    return {
+      ok: false,
+      kind: "blocked",
+      reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: legacy county (${legacyConflicts.join(", ")}) conflicts with shared-input county (${sharedMatches.map((m) => m.entryName).join(", ")})`,
+    };
+  if (sharedMatches.length > 1)
+    return {
+      ok: false,
+      kind: "blocked",
+      reason: `Ambiguous concurrent ownership for ${fips}/${gKey}: multiple county entries (${sharedMatches.map((m) => m.entryName).join(", ")})`,
+    };
+  if (!sharedMatches.length) return inactive("County/group not active");
+
+  const [{ entryName, c, canonical, publicationGroup }] = sharedMatches;
+  if (!c.enabled) return inactive("County is disabled");
+  if (c.owner !== cfg.nodeId) return inactive("Owner mismatch");
+  const subset = validateVerificationSubset(entryName, c);
+  const storedOwner = await deps.archive.get(ownerKey(entryName));
+  if (!storedOwner?.equals(ownerMarker(c)))
+    return inactive("Storage ownership marker mismatch");
+  return {
+    ok: true,
+    match: {
+      entryName,
+      county: canonical,
+      publicationGroup,
+      groupKey: gKey,
+      config: c,
+      fingerprint: planFingerprint(entryName, c),
+      ...(subset
+        ? { verificationSubset: subset.digest, subsetSize: subset.size }
+        : {}),
+    },
+  };
+}
+
+export function sharedPublisher(deps: {
+  root: string;
+  nodeId: string;
+  storage: Config["storage"];
+  archive: { get(key: string): Promise<Buffer | null> };
+  artifacts: ArtifactStore;
+  load: () => Promise<Config>;
+  resolve: ResolveCli;
+  readPinnedPlan: (
+    ctx: r.ObjectContext,
+    countyName: string,
+  ) => Promise<PinnedCountyPlan | null>;
+  atlas?: AtlasClient;
+  done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
+}) {
+  async function resolvePublisherConfig(
+    fips: string,
+    gKey: string,
+  ): Promise<
+    | { ok: true; match: Omit<FencedAssignment, "plan"> }
+    | { ok: false; kind: "inactive" | "blocked"; reason: string }
+  > {
+    const resolved = await resolveLiveConfig(deps, fips, gKey);
+    if (!resolved.ok) return resolved;
+    if (!resolved.match.config.publish?.enabled)
+      return inactive("Publishing is not enabled");
+    return {
+      ok: true,
+      match: { ...resolved.match, publish: resolved.match.config.publish },
+    };
+  }
+
+  async function fence(
+    ctx: r.ObjectContext,
+    fips: string,
+    gKey: string,
+    stepLabel: string,
+    expectations?: SharedPublishNudgeInput,
+  ): Promise<
+    | { ok: true; assignment: FencedAssignment }
+    | { ok: false; kind: "inactive" | "blocked"; reason: string }
+  > {
+    const resolved = await ctx.run("fence-config:" + stepLabel, () =>
+      resolvePublisherConfig(fips, gKey),
+    );
+    if (!resolved.ok) return resolved;
+    const { match } = resolved;
+    if (
+      (expectations?.expectedOwner &&
+        match.config.owner !== expectations.expectedOwner) ||
+      (expectations?.expectedGeneration !== undefined &&
+        match.config.generation !== expectations.expectedGeneration)
+    )
+      return inactive("Stale owner or generation fence");
+    const pinned = await deps.readPinnedPlan(ctx, match.entryName);
+    if (!pinned || pinned.fingerprint !== match.fingerprint)
+      return inactive("Active plan missing or superseded");
+    const { plan } = pinned;
+    if (
+      plan.fips !== fips ||
+      plan.state !== match.county.state ||
+      plan.county !== match.county.county ||
+      !Object.hasOwn(plan.publications, match.publicationGroup)
+    )
+      return {
+        ok: false,
+        kind: "blocked",
+        reason: `Active plan does not bind ${match.county.state}/${match.county.county} (${fips}) ${match.publicationGroup}`,
+      };
+    if (
+      expectations?.expectedConfigCommit &&
+      plan.configCommit !== expectations.expectedConfigCommit
+    )
+      return inactive("Stale config commit fence");
+    return { ok: true, assignment: { ...match, plan } };
+  }
+
+  // A verification draft writes a fresh branch, leaving the existing group
+  // and any production proposal untouched.
+  function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
+    return (
+      live.publish.allowReplace || live.publish.verificationId !== undefined
+    );
+  }
+
+  function foreignCidBlocked(
+    county: CanonicalCounty,
+    gKey: string,
+    foreignCid: string,
+  ) {
+    return `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`;
+  }
+
+  async function verifyBeforeSideEffect(
+    assignment: FencedAssignment,
+    requireLive: boolean,
+    foreignCid?: string | null,
+  ): Promise<Omit<FencedAssignment, "plan">> {
+    const resolved = await resolvePublisherConfig(
+      assignment.county.fips,
+      assignment.groupKey,
+    );
+    if (!resolved.ok) {
+      if (resolved.kind === "blocked") throw new Blocked(resolved.reason);
+      throw new AssignmentAborted(resolved.reason);
+    }
+    const live = resolved.match;
+    if (
+      live.entryName !== assignment.entryName ||
+      live.config.owner !== assignment.config.owner ||
+      live.config.generation !== assignment.config.generation ||
+      live.fingerprint !== assignment.fingerprint ||
+      live.publish.atlasRepo !== assignment.publish.atlasRepo ||
+      live.publish.verificationId !== assignment.publish.verificationId ||
+      (requireLive && live.publish.dryRun)
+    )
+      throw new AssignmentAborted("Assignment or publish settings changed");
+    if (requireLive && foreignCid && !canStageOverExistingGroup(live))
+      throw new Blocked(
+        foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
+      );
+    return live;
+  }
+
+  function recordFailure(
+    ctx: r.ObjectContext,
+    s: PublisherState,
+    assignment: FencedAssignment,
+    failure: StepFailure,
+    at: number,
+    options?: { updateAttempt?: boolean; scheduleRetry?: boolean },
+  ): { status: SharedPublisherStatus; again: boolean } {
+    if (failure.kind === "aborted") {
+      s.stage = "idle";
+      s.updatedAt = at;
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: false };
+    }
+    s.stage = failure.kind;
+    s.error = failure.error.slice(0, 500);
+    s.errorPin = assignment.plan.configCommit;
+    s.failingSince ??= at;
+    if (options?.updateAttempt) s.lastAttempt = at;
+    s.updatedAt = at;
+    if (failure.kind === "failed" && options?.scheduleRetry) {
+      s.retryAttempt = (s.retryAttempt ?? 0) + 1;
+      const delayMs = Math.min(
+        MAX_BACKOFF_MS,
+        assignment.config.retryMs * 2 ** (s.retryAttempt - 1),
+      );
+      s.nextRetryAt = at + delayMs;
+      ctx.objectSendClient(self, ctx.key).nudge(
+        {
+          expectedOwner: assignment.config.owner,
+          expectedGeneration: assignment.config.generation,
+          expectedConfigCommit: assignment.plan.configCommit,
+        },
+        r.rpc.sendOpts({ delay: delayMs }),
+      );
+    }
+    ctx.set("status", s);
+    return { status: publicStatus(s), again: false };
+  }
+
+  function succeed(
+    ctx: r.ObjectContext,
+    s: PublisherState,
+    stage: SharedPublishStage,
+    at: number,
+  ) {
+    s.stage = stage;
+    s.lastAttempt = at;
+    delete s.failingSince;
+    delete s.retryAttempt;
+    delete s.nextRetryAt;
+    delete s.forceDryRun;
+    s.updatedAt = at;
+    ctx.set("status", s);
+    return { status: publicStatus(s), again: false };
+  }
+
+  async function execute(
+    ctx: r.ObjectContext,
+    input: SharedPublishNudgeInput,
+    manual?: { forceDryRun?: boolean },
+  ): Promise<{ status: SharedPublisherStatus; again: boolean }> {
+    const { fips, groupKey: gKey } = parseKey(ctx.key);
+    const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
+    const now = await ctx.date.now();
+    const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
+      ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
+
+    const fenced = await fence(ctx, fips, gKey, "start", input);
+    if (!fenced.ok) {
+      if (fenced.kind === "blocked") {
+        s.stage = "blocked";
+        s.fenceBlocked = true;
+        s.error = fenced.reason.slice(0, 500);
+        s.failingSince ??= now;
+        s.updatedAt = now;
+        ctx.set("status", s);
+      }
+      return { status: publicStatus(s), again: false };
+    }
+    if (s.fenceBlocked) {
+      delete s.fenceBlocked;
+      if (s.stage === "blocked") {
+        s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
+        delete s.error;
+        if (s.stage === "idle") delete s.errorPin;
+        delete s.failingSince;
+      }
+    }
+    const assignment = fenced.assignment;
+    const { plan, county, publicationGroup, publish, verificationSubset } =
+      assignment;
+    const getAtlas = (dryRun: boolean) =>
+      deps.atlas ?? atlasClient({ ...publish, dryRun });
+    const work = workDirFor(deps.root, fips, gKey);
+    const openCatalog = <T>(
+      expected: ExpectedCatalogProgress | undefined,
+      fn: (catalog: SharedPublisherCatalog) => Promise<T>,
+    ) => withCatalog(work, expected, verificationSubset, fn);
+
+    s.county = county;
+    s.publicationGroup = publicationGroup;
+    s.armedAt ??= now;
+    s.updatedAt = now;
+
+    // Step 0: One-time safe legacy adoption from publish-runs/<config name>/<groupKey>.
+    if (!s.legacyAdoption?.checked) {
+      const adoption = await step("adopt-legacy", async () => {
+        const publishRunsRoot = join(deps.root, "publish-runs");
+        const candidates: {
+          dirName: string;
+          legacyDir: string;
+          atlasMatches: boolean;
+          validatedNames: string[];
+        }[] = [];
+
+        for (const dirName of (await listDir(publishRunsRoot)).sort()) {
+          const legacyDir = join(publishRunsRoot, dirName, gKey);
+          const hasState = await lstat(join(legacyDir, "state.json"))
+            .then((st) => st.isFile())
+            .catch(() => false);
+          const validatedNames = (await listDir(join(legacyDir, "validated")))
+            .filter((f) => f.endsWith(".zip"))
+            .sort();
+          if (!hasState && !validatedNames.length) continue;
+
+          const atlasPages = await readLegacyAtlasPages(legacyDir);
+          const conflictingPage = atlasPages.find(
+            (p) =>
+              p.fips !== county.fips ||
+              p.state !== county.state ||
+              p.county !== county.county,
+          );
+          if (conflictingPage) {
+            if (dirName === assignment.entryName)
+              throw new Blocked(
+                `Legacy directory publish-runs/${dirName}/${gKey} has Atlas county mismatch (${conflictingPage.state}/${conflictingPage.county} ${conflictingPage.fips} vs expected ${county.state}/${county.county} ${county.fips})`,
+              );
+            continue;
+          }
+          const atlasMatches = atlasPages.length > 0;
+          const matchesByName =
+            dirName === assignment.entryName ||
+            resolveCounty(dirName, { state: county.state }).fips ===
+              county.fips;
+          if (matchesByName || atlasMatches)
+            candidates.push({
+              dirName,
+              legacyDir,
+              atlasMatches,
+              validatedNames,
+            });
+        }
+
+        if (candidates.length > 0 && verificationSubset)
+          throw new Blocked(
+            "Cannot adopt legacy publish-runs into a verification subset scope; use a dedicated working directory",
+          );
+        if (candidates.length > 1)
+          throw new Blocked(
+            `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
+          );
+
+        return openCatalog(expectedProgress(s), async (catalog) => {
+          const summary = () => {
+            const meta = catalog.readMeta();
+            return {
+              ok: true as const,
+              adoption: meta.legacyAdoption!,
+              legacyCount: catalog.legacyRecordsCount(),
+              last: meta.last,
+              pending: meta.pending,
+            };
+          };
+          if (catalog.readMeta().legacyAdoption?.checked) return summary();
+          if (!candidates.length) {
+            catalog.saveLegacyAdoption({ adoption: { checked: true } });
+            return summary();
+          }
+
+          const [{ dirName, legacyDir, atlasMatches, validatedNames }] =
+            candidates;
+          if (dirName !== assignment.entryName) {
+            const marker = await deps.archive.get(ownerKey(dirName));
+            let ownerOk = !marker;
+            try {
+              const id = marker && JSON.parse(String(marker)).nodeId;
+              ownerOk ||= !id || id === assignment.config.owner;
+            } catch {}
+            if (!atlasMatches || !ownerOk)
+              throw new Blocked(
+                `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
+              );
+          }
+
+          const stateFile = join(legacyDir, "state.json");
+          let legacyState: PublishState = { cids: [] };
+          try {
+            const st = await lstat(stateFile).catch(() => null);
+            if (st && !st.isFile()) throw Error("not a regular file");
+            const parsed = await readJson<PublishState>(stateFile, {
+              cids: [],
+            });
+            if (!parsed || typeof parsed !== "object")
+              throw Error("not an object");
+            legacyState = {
+              ...parsed,
+              cids: Array.isArray(parsed.cids) ? parsed.cids : [],
+            };
+          } catch (e) {
+            throw new Blocked(
+              `Unreadable legacy state.json at ${stateFile}: ${String(e)}`,
+            );
+          }
+
+          const validatedDir = join(legacyDir, "validated");
+          const validatedSet = new Set(validatedNames);
+
+          for (const name of [
+            ...(legacyState.published ?? []),
+            ...(legacyState.pending?.names ?? []),
+          ]) {
+            if (!validatedSet.has(name))
+              throw new Blocked(
+                `Missing referenced validated file ${name} in publish-runs/${dirName}/${gKey}/validated; restore it before adopting`,
+              );
+          }
+
+          const destDir = join(work, "legacy-validated");
+          await mkdir(destDir, { recursive: true });
+          const legacyRecords: Record<string, CatalogLegacyRecord> = {};
+          for (const name of validatedNames) {
+            const srcPath = join(validatedDir, name);
+            const { sha256: fileSha, bytes } = await inspectLegacyZip(srcPath);
+            await copyFile(srcPath, join(destDir, name));
+            legacyRecords[name] = { sha256: fileSha, bytes };
+          }
+
+          const publishedLegacyNames = [
+            ...new Set(legacyState.published ?? []),
+          ].sort();
+          const last: SharedPublishLast | undefined = legacyState.last?.cid
+            ? {
+                pr: legacyState.last.pr,
+                cid: legacyState.last.cid,
+                snapshotHash: computeLegacySnapshotHash(
+                  legacyRecords,
+                  publishedLegacyNames,
+                ),
+                slotCount: publishedLegacyNames.length,
+                publishedAt: now,
+              }
+            : undefined;
+
+          const pendingLegacyNames = legacyState.pending
+            ? [
+                ...new Set([
+                  ...publishedLegacyNames,
+                  ...legacyState.pending.names,
+                ]),
+              ].sort()
+            : [];
+          const pending: SharedPublishPending | undefined = legacyState.pending
+            ? {
+                pr: legacyState.pending.pr,
+                cid: legacyState.pending.cid,
+                snapshotHash: computeLegacySnapshotHash(
+                  legacyRecords,
+                  pendingLegacyNames,
+                ),
+                slotCount: pendingLegacyNames.length,
+                changedCount: legacyState.pending.names.length,
+                proposedAt: now,
+              }
+            : undefined;
+
+          catalog.saveLegacyAdoption({
+            adoption: {
+              checked: true,
+              adopted: {
+                sourceWorkDir: legacyDir,
+                recordCount: validatedNames.length,
+                adoptedAt: now,
+              },
+            },
+            legacyRecords,
+            publishedLegacyNames,
+            pendingLegacyNames,
+            cids: [
+              ...legacyState.cids,
+              legacyState.last?.cid,
+              legacyState.pending?.cid,
+            ],
+            last,
+            pending,
+          });
+          return summary();
+        });
+      });
+      if (!adoption.ok) return recordFailure(ctx, s, assignment, adoption, now);
+      s.legacyAdoption = adoption.adoption;
+      s.counts.legacyRecords = adoption.legacyCount;
+      if (adoption.last) s.last = adoption.last;
+      if (adoption.pending) {
+        s.pending = adoption.pending;
+        s.counts.pendingSlots = adoption.pending.slotCount;
+      }
+      ctx.set("status", s);
+    }
+
+    if (s.inFlightIngest && s.inFlightIngest.configCommit !== plan.configCommit)
+      delete s.inFlightIngest;
+    const isRetryDue =
+      s.stage === "failed" &&
+      s.nextRetryAt !== undefined &&
+      now >= s.nextRetryAt;
+    const reason: "schedule" | "manual" | null = manual
+      ? "manual"
+      : s.inFlightIngest
+        ? s.inFlightIngest.reason
+        : isRetryDue
+          ? (s.reason ?? "schedule")
+          : due(publish, s, now)
+            ? "schedule"
+            : null;
+
+    if (!reason) {
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: false };
+    }
+
+    const forceDryRun = manual
+      ? Boolean(manual.forceDryRun)
+      : s.inFlightIngest || isRetryDue
+        ? Boolean(s.forceDryRun)
+        : false;
+    if (forceDryRun) s.forceDryRun = true;
+    else delete s.forceDryRun;
+    const effectiveDryRun = forceDryRun || publish.dryRun;
+
+    const atlasPath = `counties/${county.state}/${county.county}.json`;
+
+    async function reconcilePendingOnCatalog(
+      catalog: SharedPublisherCatalog,
+      atlas: AtlasClient,
+      prStatus: "closed" | "merged",
+      pendingRef: { pr: string; cid: string },
+      options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
+    ): Promise<{
+      outcome: "closed" | "merged";
+      last?: SharedPublishLast;
+      publishedSlots?: number;
+    }> {
+      if (prStatus === "closed") {
+        if (!options?.keepAttemptCid) await catalog.clearPending();
+        return { outcome: "closed" };
+      }
+      const page = await atlas.page(publish.atlasRepo, atlasPath);
+      const liveCid = page?.groups?.[gKey]?.cid;
+      const meta = catalog.readMeta();
+      if (liveCid && meta.pending?.cid === liveCid) {
+        const promoted = await catalog.promotePendingToPublished(
+          now,
+          pendingRef.pr,
+          options?.keepAttemptCid,
+        );
+        return { outcome: "merged", ...promoted };
+      }
+      if (
+        liveCid &&
+        liveCid !== options?.keepAttemptCid &&
+        catalog.readAttempt(liveCid)
+      ) {
+        const promoted = await catalog.promoteAttemptToPublished(
+          liveCid,
+          now,
+          pendingRef.pr,
+          options?.keepAttemptCid,
+        );
+        return { outcome: "merged", ...promoted };
+      }
+      if (!meta.pending && meta.last?.pr === pendingRef.pr) {
+        return {
+          outcome: "merged",
+          last: meta.last,
+          publishedSlots: catalog.publishedSlotsCount(),
+        };
+      }
+      if (liveCid && !catalog.hasCid(liveCid)) {
+        if (!options?.keepAttemptCid) await catalog.clearPending();
+        return { outcome: "closed" };
+      }
+      if (options?.strictMergeMatch !== false) {
+        throw Error(
+          `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
+        );
+      }
+      return { outcome: "closed" };
+    }
+
+    // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
+    if (s.pending && !effectiveDryRun) {
+      const prCheck = await step("check-pending-pr", async () => {
+        const atlas = getAtlas(false);
+        if (!atlas.status)
+          throw new Blocked(
+            "Checking a pull request needs a GitHub Atlas client",
+          );
+        const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
+        if (prStatus === "open")
+          return { ok: true as const, outcome: "open" as const };
+        return openCatalog(
+          expectedProgress(s, { allowClearedPending: true }),
+          async (catalog) => {
+            const res = await reconcilePendingOnCatalog(
+              catalog,
+              atlas,
+              prStatus,
+              s.pending!,
+            );
+            return { ok: true as const, ...res };
+          },
+        );
+      });
+      if (!prCheck.ok)
+        return recordFailure(ctx, s, assignment, prCheck, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
+        });
+      if (prCheck.outcome !== "open") {
+        delete s.pending;
+        s.counts.pendingSlots = 0;
+        if (prCheck.outcome === "closed") delete s.lastUpload;
+        if (prCheck.outcome === "merged" && prCheck.last) {
+          s.last = prCheck.last;
+          s.counts.publishedSlots =
+            prCheck.publishedSlots ?? s.counts.publishedSlots;
+        }
+      }
+      ctx.set("status", s);
+    }
+
+    // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
+    if (s.activePin !== plan.configCommit) {
+      const switched = await step("switch-pin", () =>
+        openCatalog(expectedProgress(s), async (catalog) => {
+          const meta = await catalog.switchPin(plan.configCommit);
+          return {
+            ok: true as const,
+            pinCursor: meta.pinCursor,
+            ingestedWorks: meta.ingestedWorks,
+            activeSlots: meta.activeSlots,
+          };
+        }),
+      );
+      if (!switched.ok)
+        return recordFailure(ctx, s, assignment, switched, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
+        });
+      s.activePin = plan.configCommit;
+      s.pinCursor = switched.pinCursor;
+      s.counts.ingestedWorks = switched.ingestedWorks;
+      s.counts.activeSlots = switched.activeSlots;
+      s.counts.uploadedSlots = 0;
+      delete s.lastUpload;
+      delete s.retryAttempt;
+      delete s.nextRetryAt;
+    }
+    s.reason = reason;
+    delete s.error;
+    delete s.errorPin;
+    ctx.set("status", s);
+
+    // Step 2: Bounded paged ingestion from PublicationHandoff.listOutputs for active pin only.
+    let cursor = s.pinCursor;
+    let targetOffset = s.inFlightIngest?.targetOffset;
+    let pagesRead = 0;
+    while (pagesRead < MAX_INGEST_PAGES_PER_TURN) {
+      if (targetOffset !== undefined && cursor >= targetOffset) break;
+      const limit =
+        targetOffset !== undefined
+          ? Math.min(INGEST_PAGE_SIZE, targetOffset - cursor)
+          : INGEST_PAGE_SIZE;
+      const page = await ctx
+        .objectClient(publicationHandoff, ctx.key)
+        .listOutputs({
+          configCommit: plan.configCommit,
+          offset: cursor,
+          limit,
+        });
+      if (targetOffset === undefined) {
+        targetOffset = page.total;
+        s.inFlightIngest = {
+          configCommit: plan.configCommit,
+          targetOffset,
+          reason,
+        };
+      }
+      if (!page.items.length) {
+        cursor = Math.max(cursor, targetOffset);
+        break;
+      }
+      const pageOffset = cursor;
+      const ingested = await step("ingest-page:" + pageOffset, () =>
+        openCatalog(expectedProgress(s), async (catalog) => {
+          const validated: { idx: number; slot: CatalogWork }[] = [];
+          for (let i = 0; i < page.items.length; i++) {
+            const rec = page.items[i];
+            if (rec.configCommit !== plan.configCommit)
+              throw new Blocked(
+                `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
+              );
+            const { owner: _o, generation: _g, ...slot } = rec;
+            verifySlotBinding(ctx.key, slot, county);
+            if (isPlannedProducer(plan, publicationGroup, rec.producer))
+              validated.push({ idx: pageOffset + i, slot });
+          }
+          const result = catalog.ingestPage({
+            pageOffset,
+            pageLength: page.items.length,
+            items: validated,
+          });
+          return { ok: true as const, ...result };
+        }),
+      );
+      if (!ingested.ok)
+        return recordFailure(ctx, s, assignment, ingested, now, {
+          updateAttempt: true,
+        });
+      cursor = ingested.nextCursor;
+      s.pinCursor = cursor;
+      s.counts.ingestedWorks = ingested.ingestedWorks;
+      s.counts.activeSlots = ingested.activeSlots;
+      pagesRead++;
+      if (page.nextOffset === null || cursor >= targetOffset) break;
+    }
+
+    if (targetOffset !== undefined && cursor < targetOffset) {
+      s.stage = "ingesting";
+      s.updatedAt = await ctx.date.now();
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: true };
+    }
+
+    delete s.inFlightIngest;
+    s.stage = "building";
+    ctx.set("status", s);
+
+    // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
+    const buildStep = await step("build-snapshot", async () => {
+      const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
+      const atlas = getAtlas(effectiveDryRun);
+      return openCatalog(expectedProgress(s), async (catalog) => {
+        let meta = catalog.readMeta();
+        let summary = await catalog.computeSnapshotSummary();
+        if (
+          !effectiveDryRun &&
+          live.subsetSize !== undefined &&
+          summary.totalRecords > live.subsetSize
+        )
+          throw new Blocked("Snapshot exceeds verification subset size");
+        if (!summary.totalRecords)
+          return { ok: true as const, action: "empty" as const, records: 0 };
+
+        const same =
+          !effectiveDryRun &&
+          meta.pending?.snapshotHash === summary.snapshotHash
+            ? meta.pending
+            : !summary.changedCount &&
+                meta.last?.snapshotHash === summary.snapshotHash
+              ? meta.last
+              : effectiveDryRun &&
+                  s.lastBuild?.snapshotHash === summary.snapshotHash
+                ? s.lastBuild
+                : null;
+        if (same)
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
+            cid: same.cid,
+            ...("pr" in same && same.pr ? { pr: same.pr } : {}),
+          };
+
+        const page = await atlas.page(publish.atlasRepo, atlasPath);
+        const publishedCid = page?.groups?.[gKey]?.cid;
+
+        // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
+        // promote its exact snapshot into published before building the next CAR.
+        let reconciledMerged:
+          | { last?: SharedPublishLast; publishedSlots: number }
+          | undefined;
+        if (
+          !effectiveDryRun &&
+          !meta.pending &&
+          publishedCid &&
+          publishedCid !== meta.last?.cid &&
+          catalog.readAttempt(publishedCid)
+        ) {
+          reconciledMerged = await catalog.promoteAttemptToPublished(
+            publishedCid,
+            now,
+          );
+          meta = catalog.readMeta();
+          summary = await catalog.computeSnapshotSummary();
+          if (
+            !summary.changedCount &&
+            meta.last?.snapshotHash === summary.snapshotHash
+          ) {
+            return {
+              ok: true as const,
+              action: "recovered-published" as const,
+              records: summary.totalRecords,
+              publishedSlots: reconciledMerged.publishedSlots,
+              snapshotHash: summary.snapshotHash,
+              cid: meta.last.cid,
+              pr: meta.last.pr,
+              last: meta.last,
+            };
+          }
+        }
+
+        const foreign =
+          publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
+        if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
+          throw new Blocked(foreignCidBlocked(county, gKey, foreign));
+
+        const out = join(work, "out");
+        const groupDir = join(work, "group");
+        await rm(out, { recursive: true, force: true });
+        await rm(groupDir, { recursive: true, force: true });
+        await mkdir(out, { recursive: true });
+        await mkdir(groupDir, { recursive: true });
+
+        await catalog.forEachEffectiveSlot(async (slotId, entry) => {
+          verifySlotBinding(ctx.key, entry, county);
+          await deps.artifacts.materialize(
+            entry.archive,
+            join(groupDir, `${slotId}.zip`),
+          );
+        });
+
+        await catalog.forEachLegacyRecord(async (name, rec) => {
+          const legacySrc = join(work, "legacy-validated", name);
+          const actual = await inspectLegacyZip(legacySrc);
+          if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
+            throw new Blocked(`Adopted legacy archive corrupted: ${name}`);
+          await copyFile(legacySrc, join(groupDir, `l-${name}`));
+        });
+
+        const { cli, version } = await deps.resolve();
+        const pinned = pinnedCli(cli, plan.configCommit);
+        const { car, tablesDir, updated, entry } = await buildGroupCar({
+          cli: pinned,
+          groupDir,
+          outDir: out,
+          state: county.state,
+          county: county.county,
+          fips: county.fips,
+          groupKey: gKey,
+          page,
+        });
+
+        const producers = [...(plan.publications[publicationGroup] ?? [])]
+          .sort()
+          .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
+          .join(", ");
+        const { title, body } = formatGroupPr({
+          state: county.state,
+          county: county.county,
+          fips: county.fips,
+          dataGroup: publicationGroup,
+          groupKey: gKey,
+          sourceLabel: verificationSubset
+            ? "verification subset (partial county coverage)"
+            : "shared-input outputs",
+          entry,
+          totalRecords: summary.totalRecords,
+          deltaNote: `${summary.changedCount} added or updated`,
+          previousCid: meta.last?.cid,
+          foreignCid: foreign,
+          metaRows: [
+            ["config commit", plan.configCommit],
+            ["producers", producers],
+          ],
+          cliVersion: version,
+          dryRun: effectiveDryRun,
+        });
+        await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
+
+        if (effectiveDryRun)
+          return {
+            ok: true as const,
+            action: "dry-run" as const,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
+            cid: entry.cid,
+            cliVersion: version,
+          };
+
+        if (meta.pending?.cid === entry.cid) {
+          const updatedPending = await catalog.updatePendingFromEffective(
+            summary.snapshotHash,
+            summary.totalRecords,
+            summary.changedCount,
+          );
+          return {
+            ok: true as const,
+            action: "unchanged" as const,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
+            cid: entry.cid,
+            pr: updatedPending?.pr ?? meta.pending.pr,
+            pending: updatedPending,
+            cliVersion: version,
+          };
+        }
+
+        if (!meta.pending && !foreign && publishedCid === entry.cid) {
+          const pr = meta.last?.cid === entry.cid ? meta.last.pr : undefined;
+          const recovered = await catalog.recoverPublishedFromEffective({
+            cid: entry.cid,
+            pr,
+            snapshotHash: summary.snapshotHash,
+            configCommit: plan.configCommit,
+            slotCount: summary.totalRecords,
+            publishedAt: now,
+          });
+          return {
+            ok: true as const,
+            action: "recovered-published" as const,
+            records: summary.totalRecords,
+            publishedSlots: recovered.publishedSlots,
+            snapshotHash: summary.snapshotHash,
+            cid: entry.cid,
+            pr,
+            last: recovered.last,
+            cliVersion: version,
+          };
+        }
+
+        return {
+          ok: true as const,
+          action: "ready-to-upload" as const,
+          records: summary.totalRecords,
+          changedCount: summary.changedCount,
+          snapshotHash: summary.snapshotHash,
+          cid: entry.cid,
+          foreign,
+          car,
+          tablesDir,
+          atlasPath,
+          updatedContent: JSON.stringify(updated, null, 2) + "\n",
+          title,
+          body,
+          cliVersion: version,
+          reconciled: reconciledMerged,
+        };
+      });
+    });
+
+    const at = await ctx.date.now();
+    if (!buildStep.ok)
+      return recordFailure(ctx, s, assignment, buildStep, at, {
+        updateAttempt: true,
+        scheduleRetry: true,
+      });
+
+    if ("cliVersion" in buildStep && buildStep.cliVersion)
+      s.cliVersion = buildStep.cliVersion;
+
+    const buildProof = (b: {
+      snapshotHash: string;
+      cid: string;
+      records: number;
+    }): SharedPublishBuild => ({
+      snapshotHash: b.snapshotHash,
+      cid: b.cid,
+      slots: b.records,
+      at,
+      configCommit: plan.configCommit,
+      pinCursor: s.pinCursor,
+    });
+
+    if (buildStep.action !== "ready-to-upload") {
+      if (buildStep.action !== "empty" && "cid" in buildStep && buildStep.cid)
+        s.lastBuild = buildProof(buildStep);
+      if (buildStep.action === "recovered-published") {
+        s.last = buildStep.last;
+        s.counts.publishedSlots = buildStep.publishedSlots;
+        return succeed(ctx, s, "unchanged", at);
+      }
+      if ("pending" in buildStep && buildStep.pending) {
+        s.pending = buildStep.pending;
+        s.counts.pendingSlots = buildStep.pending.slotCount;
+      }
+      return succeed(ctx, s, buildStep.action, at);
+    }
+
+    if (buildStep.reconciled?.last) {
+      s.last = buildStep.reconciled.last;
+      s.counts.publishedSlots = buildStep.reconciled.publishedSlots;
+    }
+    s.lastBuild = buildProof(buildStep);
+    delete s.lastUpload;
+    ctx.set("status", s);
+
+    const refenceLive = async (label: string) => {
+      const check = await fence(ctx, fips, gKey, label, {
+        expectedOwner: assignment.config.owner,
+        expectedGeneration: assignment.config.generation,
+        expectedConfigCommit: plan.configCommit,
+      });
+      if (
+        !check.ok ||
+        check.assignment.publish.dryRun ||
+        check.assignment.publish.verificationId !== publish.verificationId
+      ) {
+        const failure: StepFailure =
+          !check.ok && check.kind === "blocked"
+            ? { ok: false, kind: "blocked", error: check.reason }
+            : { ok: false, kind: "aborted", error: "Assignment changed" };
+        return recordFailure(ctx, s, assignment, failure, await ctx.date.now());
+      }
+      return null;
+    };
+
+    const abortedPreUpload = await refenceLive("pre-upload");
+    if (abortedPreUpload) return abortedPreUpload;
+
+    // Step 5: Upload CAR + tables and persist CID history before proposal.
+    const uploadStep = await step("upload-artifacts", () =>
+      openCatalog(expectedProgress(s), async (catalog) => {
+        const { cli } = await deps.resolve();
+        await uploadGroupArtifacts({
+          cli: pinnedCli(cli, plan.configCommit),
+          car: buildStep.car,
+          tablesDir: buildStep.tablesDir,
+          outDir: join(work, "out"),
+          beforeUpload: async () => {
+            await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
+          },
+        });
+        catalog.insertCid(buildStep.cid);
+        return { ok: true as const };
+      }),
+    );
+
+    if (!uploadStep.ok)
+      return recordFailure(
+        ctx,
+        s,
+        assignment,
+        uploadStep,
+        await ctx.date.now(),
+        { updateAttempt: true, scheduleRetry: true },
+      );
+
+    s.counts.uploadedSlots = buildStep.records;
+    s.lastUpload = {
+      snapshotHash: buildStep.snapshotHash,
+      cid: buildStep.cid,
+      slots: buildStep.records,
+    };
+    ctx.set("status", s);
+
+    // Step 6: Re-fence before Atlas PR proposal.
+    const abortedPrePropose = await refenceLive("pre-propose");
+    if (abortedPrePropose) return abortedPrePropose;
+
+    const proposeStep = await step("propose-pr", async () => {
+      const atlas = getAtlas(false);
+      if (!atlas.propose)
+        throw new Blocked("Publishing needs a GitHub Atlas client");
+
+      // Record durable attempt snapshot before calling atlas.propose (and check for concurrent PR resolution).
+      const preCheck = await openCatalog(
+        expectedProgress(s, { allowClearedPending: true }),
+        async (catalog) => {
+          const prevPending = catalog.readMeta().pending;
+          if (prevPending && atlas.status) {
+            const prevStatus = await atlas.status(
+              publish.atlasRepo,
+              prevPending.pr,
+            );
+            if (prevStatus !== "open") {
+              const reconciled = await reconcilePendingOnCatalog(
+                catalog,
+                atlas,
+                prevStatus,
+                prevPending,
+              );
+              return { kind: "reconciled" as const, ...reconciled };
+            }
+          }
+          const current = await catalog.computeSnapshotSummary();
+          if (current.snapshotHash !== buildStep.snapshotHash)
+            throw Error("Catalog snapshot changed before proposal; retrying");
+          await catalog.recordAttemptFromEffective(
+            {
+              cid: buildStep.cid,
+              snapshotHash: buildStep.snapshotHash,
+              configCommit: plan.configCommit,
+              slotCount: buildStep.records,
+              changedCount: buildStep.changedCount,
+            },
+            now,
+          );
+          return { kind: "ready" as const, prevPending };
+        },
+      );
+
+      if (preCheck.kind === "reconciled") {
+        return {
+          ok: true as const,
+          action: "reconciled" as const,
+          outcome: preCheck.outcome,
+          last: preCheck.last,
+          publishedSlots: preCheck.publishedSlots,
+        };
+      }
+
+      await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
+      const pr = await atlas.propose({
+        repo: publish.atlasRepo,
+        branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
+        path: buildStep.atlasPath,
+        content: buildStep.updatedContent,
+        title: buildStep.title,
+        body: buildStep.body,
+      });
+
+      return openCatalog(
+        expectedProgress(s, { allowClearedPending: true }),
+        async (catalog) => {
+          if (
+            preCheck.prevPending &&
+            pr !== preCheck.prevPending.pr &&
+            atlas.status
+          ) {
+            const prevStatus = await atlas.status(
+              publish.atlasRepo,
+              preCheck.prevPending.pr,
+            );
+            if (prevStatus === "merged") {
+              await reconcilePendingOnCatalog(
+                catalog,
+                atlas,
+                "merged",
+                preCheck.prevPending,
+                { keepAttemptCid: buildStep.cid, strictMergeMatch: false },
+              );
+            }
+          }
+          const pending = await catalog.commitAttemptToPending(
+            buildStep.cid,
+            pr,
+            now,
+          );
+          const meta = catalog.readMeta();
+          return {
+            ok: true as const,
+            action: "proposed" as const,
+            pending,
+            last: meta.last,
+            publishedSlots: catalog.publishedSlotsCount(),
+          };
+        },
+      );
+    });
+
+    const doneAt = await ctx.date.now();
+    if (!proposeStep.ok)
+      return recordFailure(ctx, s, assignment, proposeStep, doneAt, {
+        updateAttempt: true,
+        scheduleRetry: true,
+      });
+
+    if (proposeStep.action === "reconciled") {
+      delete s.pending;
+      delete s.lastUpload;
+      s.counts.pendingSlots = 0;
+      if (proposeStep.outcome === "merged" && proposeStep.last) {
+        s.last = proposeStep.last;
+        s.counts.publishedSlots =
+          proposeStep.publishedSlots ?? s.counts.publishedSlots;
+      }
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: s.pinCursor,
+        reason,
+      };
+      s.stage = "idle";
+      s.updatedAt = doneAt;
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: true };
+    }
+
+    if (proposeStep.last) {
+      s.last = proposeStep.last;
+      s.counts.publishedSlots = proposeStep.publishedSlots;
+    }
+    s.pending = { ...proposeStep.pending, proposedAt: doneAt };
+    s.counts.pendingSlots = buildStep.records;
+    return succeed(ctx, s, "published", doneAt);
+  }
+
+  const self = r.object({
+    name: "SharedPublisher",
+    options: {
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { hours: 2 },
+    },
+    handlers: {
+      status: r.handlers.object.shared(
+        async (
+          ctx: r.ObjectSharedContext,
+        ): Promise<SharedPublisherStatus | null> => {
+          const s = await ctx.get<PublisherState>("status");
+          return s ? publicStatus(s) : null;
+        },
+      ),
+      listRetainedWorks: r.handlers.object.shared(
+        async (
+          ctx: r.ObjectSharedContext,
+          input?: { offset?: number; limit?: number },
+        ): Promise<RetainedWorksPage> => {
+          const { fips, groupKey: gKey } = parseKey(ctx.key);
+          const work = workDirFor(deps.root, fips, gKey);
+          const { start, count } = clampPage(input?.offset, input?.limit);
+          const s = await ctx.get<PublisherState>("status");
+          return ctx.run("list-retained-works", async () => {
+            try {
+              const catalog = await SharedPublisherCatalog.open(work, {
+                createIfMissing: false,
+                expected: s
+                  ? expectedProgress(s, { allowClearedPending: true })
+                  : undefined,
+              });
+              if (!catalog) return { items: [], nextOffset: null, total: 0 };
+              try {
+                return catalog.listRetainedWorks(start, count);
+              } finally {
+                catalog.close();
+              }
+            } catch (e) {
+              if (e instanceof Blocked) throw new r.TerminalError(e.message);
+              throw e;
+            }
+          });
+        },
+      ),
+      nudge: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          input: SharedPublishNudgeInput,
+        ): Promise<void> => {
+          let again = false;
+          try {
+            const result = await execute(ctx, input ?? {});
+            again = result.again;
+          } finally {
+            if (input?.fromFleet || again)
+              deps.done?.(ctx, { pubKey: ctx.key, again });
+          }
+        },
+      ),
+      run: r.handlers.object.exclusive(
+        async (
+          ctx: r.ObjectContext,
+          request: { dryRun?: boolean } | null,
+        ): Promise<SharedPublisherStatus> => {
+          const result = await execute(
+            ctx,
+            {},
+            { forceDryRun: Boolean(request?.dryRun) },
+          );
+          if (result.again) deps.done?.(ctx, { pubKey: ctx.key, again: true });
+          return result.status;
+        },
+      ),
+    },
+  });
+
+  return self;
+}

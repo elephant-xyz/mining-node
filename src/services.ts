@@ -2,8 +2,30 @@ import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
+import { createArtifactStore } from "./artifact-store.ts";
 import { createRunner } from "./runner.ts";
-import { settingsOf, type Config, type County } from "./config.ts";
+import {
+  settingsOf,
+  isSharedInputCounty,
+  resolveSourceConfig,
+  resolveSourceProxy,
+  verificationSubsetDigest,
+  type Config,
+  type County,
+  type PacingPolicy,
+  type SharedInputCountyConfig,
+} from "./config.ts";
+import {
+  fingerprintVerificationSubset,
+  planCounty,
+  planFingerprint,
+  sourceWorkerKey,
+  validatePlannedCounty,
+  type CountyPlan,
+  type PinnedCountyPlan,
+  type SourceAcquisitionSink,
+} from "./county-plan.ts";
+import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
@@ -13,6 +35,7 @@ import {
   sitePacer,
   providerPacer,
   type SiteState,
+  type PacingTarget,
 } from "./pacer.ts";
 import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
 import {
@@ -22,6 +45,36 @@ import {
   type FleetStatus,
 } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
+import { sharedCli } from "./prepare-cli.ts";
+import type { ResolveCli } from "./publish-run.ts";
+import type { Gate } from "./runner.ts";
+import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
+import {
+  datasetTracker,
+  datasetTrackerKey,
+  inputArchive,
+} from "./input-state.ts";
+import {
+  inputCleanup,
+  type CleanupOwnerCheck,
+  type InputCleanupRequest,
+} from "./input-cleanup.ts";
+import {
+  datasetAssembler,
+  transformWorker,
+  transformWorkerKey,
+  type AssemblyRunInput,
+  type TransformWakeInput,
+} from "./dataset-dispatch.ts";
+import { publicationHandoff } from "./publication-handoff.ts";
+import type { AtlasClient } from "./mortgage-publish.ts";
+import {
+  ownerKey,
+  ownerMarker,
+  sharedPublisher,
+  sharedPublisherKey,
+  type SharedPublishCompletion,
+} from "./shared-publisher.ts";
 
 type Progress = {
   blockedUntil?: number;
@@ -44,19 +97,31 @@ function all<T>(calls: Promise<T>[]): Promise<T[]> {
     ? r.RestatePromise.all(calls as r.RestatePromise<T>[])
     : Promise.all(calls);
 }
+export type ServiceOptions = {
+  root?: string;
+  resolve?: ResolveCli;
+  gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
+  sink?: SourceAcquisitionSink;
+  atlas?: AtlasClient;
+};
+
 export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
+  options?: ServiceOptions,
 ) {
+  const root = options?.root ?? "data";
   const archive = createArchive(initial.storage);
+  const artifacts = createArtifactStore(initial.storage);
   const pageRoot =
     initial.storage.provider === "s3"
       ? join("data", "pages", initial.storage.bucket)
       : join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
-  async function verify(c: County) {
+  const resolveSharedCli = sharedCli(root, options?.resolve);
+  async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
     const current = cfg.counties[c.county];
     if (
@@ -68,13 +133,29 @@ export function services(
         county: c.county,
         sha256: c.sha256,
         packagePath: c.packagePath,
-      }) !== JSON.stringify(c)
+      }) !== JSON.stringify(c) ||
+      // Only shared pipelines bind work to a durable generation and subset.
+      (isSharedInputCounty(current) &&
+        !(await archive.get(ownerKey(c.county)))?.equals(ownerMarker(current)))
     )
       throw Error("Assignment changed");
+    if (sourceId !== undefined && isSharedInputCounty(current)) {
+      const expectedProxy = resolveSourceProxy(
+        cfg,
+        resolveSourceConfig(current, sourceId),
+      );
+      if (expectedProxy !== sourceProxy) throw Error("Assignment changed");
+    }
   }
   const starts = new Map<string, Promise<number>>();
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
+  const sourceGate = (target: PacingTarget, check: () => Promise<void>) =>
+    options?.gate
+      ? options.gate(target, check)
+      : requestGate(ingress, target, check, starts);
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
+    if (isSharedInputCounty(c))
+      throw Error(c.county + " uses dataGroups, not legacy document downloads");
     const access = gate(c);
     try {
       const t = Date.now();
@@ -400,7 +481,13 @@ export function services(
   async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
     const now = await ctx.date.now();
     for (const [name, c] of Object.entries(cfg.counties)) {
-      if (c.prepare || !c.publish?.enabled || c.owner !== cfg.nodeId) continue;
+      if (
+        c.prepare ||
+        isSharedInputCounty(c) ||
+        !c.publish?.enabled ||
+        c.owner !== cfg.nodeId
+      )
+        continue;
       const busy = await ctx.get<number>("publishing:" + name);
       // A run can take hours; a lost completion frees the county after a day.
       if (busy && now - busy < 86400000) continue;
@@ -427,7 +514,7 @@ export function services(
     }
   }
   const mining = miningWorker({
-    root: "data",
+    root,
     gate,
     verify,
     // The fleet's status is a shared read: it never waits behind a reconcile.
@@ -439,12 +526,202 @@ export function services(
         c,
         stage,
       ),
+    resolve: options?.resolve,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
+  const verifyCleanupOwner = async ({
+    countyName,
+    owner: expectedOwner,
+    generation,
+    verificationSubset,
+  }: CleanupOwnerCheck) => {
+    const cfg = await load();
+    if (
+      cfg.nodeId !== initial.nodeId ||
+      expectedOwner !== initial.nodeId ||
+      JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage)
+    )
+      return false;
+    const current = cfg.counties[countyName];
+    if (
+      !current?.enabled ||
+      !isSharedInputCounty(current) ||
+      current.owner !== expectedOwner ||
+      current.generation !== generation ||
+      verificationSubsetDigest(current, countyName) !== verificationSubset
+    )
+      return false;
+    const marker = await archive.get(ownerKey(countyName));
+    return Boolean(marker?.equals(ownerMarker(current)));
+  };
+  const cleaner = inputCleanup({
+    artifacts,
+    verifyOwner: verifyCleanupOwner,
+  });
+  const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
+    ctx.objectSendClient(cleaner, msg.archiveId).cleanup(msg);
+  const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
+    ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
+  const transforms = transformWorker({
+    root,
+    artifacts,
+    verify,
+    resolve: resolveSharedCli,
+    dispatchCleanup,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    load,
+    readPinnedPlan,
+  });
+  const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
+    ctx
+      .objectSendClient(
+        transforms,
+        transformWorkerKey(
+          msg.plan.fips,
+          msg.datasetId,
+          msg.transformId,
+          msg.plan.configCommit,
+        ),
+      )
+      .wake(msg);
+  const assembler = datasetAssembler({
+    root,
+    artifacts,
+    verify,
+    resolve: resolveSharedCli,
+    dispatchTransform,
+    dispatchCleanup,
+  });
+  const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
+    ctx
+      .objectSendClient(
+        assembler,
+        datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
+      )
+      .run(msg);
+  const sources = sourceWorker({
+    root,
+    artifacts,
+    gate: sourceGate,
+    verify,
+    resolve: resolveSharedCli,
+    sink: options?.sink,
+    dispatchTransform,
+    dispatchAssembly,
+    done: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
+  });
+  const sharedPub = sharedPublisher({
+    root,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    artifacts,
+    load,
+    resolve: resolveSharedCli,
+    readPinnedPlan,
+    atlas: options?.atlas,
+    done: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
+  });
+  // Batch the legacy fleet and each validated plan's actual source sites.
+  // A county default may never itself be a pacing target.
+  async function readPacers(
+    ctx: r.ObjectContext,
+    enabled: { site: string; pacing: PacingPolicy }[],
+  ) {
+    const sites = [...new Set(enabled.map((c) => c.site))];
+    const providers = [
+      ...new Set(enabled.flatMap((c) => c.pacing.group?.name ?? [])),
+    ];
+    const answers = await all<unknown>([
+      ...sites.map((s) => ctx.objectClient(pacer, s).status()),
+      ...providers.map((g) => ctx.objectClient(providerPacer, g).status()),
+    ]);
+    const siteState = new Map(
+      sites.map((s, i) => [s, answers[i] as SiteState | null]),
+    );
+    const providerNext = new Map(
+      providers.map((g, i) => [g, answers[sites.length + i] as number | null]),
+    );
+    return (
+      { site, pacing }: { site: string; pacing: PacingPolicy },
+      now: number,
+    ) => {
+      const state = siteState.get(site);
+      const challenged =
+        state?.challengedAt !== undefined &&
+        state.challengedAt >= pacing.clearChallenge;
+      const next = Math.max(
+        state?.next ?? 0,
+        pacing.group ? (providerNext.get(pacing.group.name) ?? 0) : 0,
+      );
+      return { challenged, cooldown: next - now > 15000 ? next : undefined };
+    };
+  }
+  async function claimOwner(
+    ctx: r.ObjectContext,
+    name: string,
+    c: SharedInputCountyConfig,
+  ) {
+    return ctx.run("claim-owner:" + name, async () => {
+      try {
+        const assigned = await archive.get(ownerKey(name));
+        if (!assigned) await archive.put(ownerKey(name), ownerMarker(c));
+        else if (!assigned.equals(ownerMarker(c))) return "owner mismatch";
+        return null;
+      } catch {
+        return "assignment error";
+      }
+    });
+  }
+  // A single queued pass observes all the completions ahead of it.
+  async function queueReconcile(ctx: r.ObjectContext): Promise<void> {
+    if (await ctx.get("queued")) return;
+    ctx.set("queued", true);
+    ctx.objectSendClient(fleet, ctx.key).reconcile();
+  }
   const fleet = r.object({
     name: "HarvestFleet",
     handlers: {
+      sourceDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { name, sourceId, again }: SourceCompletion,
+        ): Promise<void> => {
+          const workerKey = sourceWorkerKey(name, sourceId);
+          ctx.clear("busy:cli:source:" + workerKey);
+          if (again) {
+            ctx.clear("after:source:" + workerKey);
+            await queueReconcile(ctx);
+          }
+        },
+      ),
+      plan: r.handlers.object.shared(
+        async (ctx: r.ObjectSharedContext, name: string) =>
+          (await ctx.get<PinnedCountyPlan>("plan:" + name))?.plan ?? null,
+      ),
+      pinnedPlan: r.handlers.object.shared(
+        async (ctx: r.ObjectSharedContext, name: string) =>
+          (await ctx.get<PinnedCountyPlan>("plan:" + name)) ?? null,
+      ),
+      sharedPublishDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { pubKey, again }: SharedPublishCompletion,
+        ): Promise<void> => {
+          ctx.clear("busy:cli:publish:" + pubKey);
+          if (again) {
+            ctx.clear("after:publish:" + pubKey);
+            await queueReconcile(ctx);
+          }
+        },
+      ),
       miningDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -455,12 +732,7 @@ export function services(
           ctx.clear("busy:cli:" + key);
           if (again) ctx.clear("after:" + key);
           if (fetched) ctx.clear("after:" + name + "-transform");
-          if ((again || fetched) && !(await ctx.get("queued"))) {
-            // One queued pass sees every completion before it; more only
-            // grow the backlog on this exclusive object.
-            ctx.set("queued", true);
-            ctx.objectSendClient(fleet, ctx.key).reconcile();
-          }
+          if (again || fetched) await queueReconcile(ctx);
         },
       ),
       publishDone: r.handlers.object.exclusive(
@@ -479,10 +751,7 @@ export function services(
           { name, again }: { name: string; again: boolean },
         ): Promise<void> => {
           ctx.clear("busy:" + name);
-          if (again && !(await ctx.get("queued"))) {
-            ctx.set("queued", true);
-            ctx.objectSendClient(fleet, ctx.key).reconcile();
-          }
+          if (again) await queueReconcile(ctx);
         },
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
@@ -542,46 +811,276 @@ export function services(
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         await nudgePublishers(ctx, cfg);
-        // Ask every site and provider pacer at once: one at a time, a pass
-        // took seconds and held up every completion queued behind it.
-        const enabled = Object.values(cfg.counties).filter((c) => c.enabled);
-        const sites = [...new Set(enabled.map((c) => c.site))];
-        const providers = [
-          ...new Set(enabled.flatMap((c) => c.pacing.group?.name ?? [])),
-        ];
-        const answers = await all<unknown>([
-          ...sites.map((s) => ctx.objectClient(pacer, s).status()),
-          ...providers.map((g) => ctx.objectClient(providerPacer, g).status()),
-        ]);
-        const siteState = new Map(
-          sites.map((s, i) => [s, answers[i] as SiteState | null]),
-        );
-        const providerNext = new Map(
-          providers.map((g, i) => [
-            g,
-            answers[sites.length + i] as number | null,
-          ]),
+        const legacyState = await readPacers(
+          ctx,
+          Object.values(cfg.counties).filter(
+            (c) => c.enabled && !isSharedInputCounty(c),
+          ),
         );
         for (const [name, c] of Object.entries(cfg.counties)) {
           if (!c.enabled) {
             counties[name] = "disabled";
             continue;
           }
-          const site = siteState.get(c.site);
-          const challenged =
-            site?.challengedAt !== undefined &&
-            site.challengedAt >= c.pacing.clearChallenge;
+          if (isSharedInputCounty(c)) {
+            const now = await ctx.date.now();
+            let fingerprint: string;
+            let canonical: ReturnType<typeof canonicalCounty>;
+            try {
+              canonical = canonicalCounty(name, c);
+              fingerprint = planFingerprint(name, c);
+            } catch (e) {
+              counties[name] =
+                "plan error: " + (e instanceof Error ? e.message : String(e));
+              continue;
+            }
+            const currentSubset = fingerprintVerificationSubset(fingerprint);
+            let scopeConflict = false;
+            for (const key of await ctx.stateKeys()) {
+              if (!key.startsWith("plan:")) continue;
+              const pinned = await ctx.get<PinnedCountyPlan>(key);
+              if (
+                pinned &&
+                (key === "plan:" + name ||
+                  pinned.plan.fips === canonical.fips) &&
+                fingerprintVerificationSubset(pinned.fingerprint) !==
+                  currentSubset
+              ) {
+                scopeConflict = true;
+                break;
+              }
+            }
+            if (scopeConflict) {
+              counties[name] =
+                "config error: verification subset scope changed; use dedicated storage, state, Restate instance, and working directory";
+              continue;
+            }
+
+            const existing = await ctx.get<PinnedCountyPlan>("plan:" + name);
+            let plan: CountyPlan | null =
+              existing?.fingerprint === fingerprint ? existing.plan : null;
+
+            if (!plan) {
+              // Never mix revisions: wait until any busy source worker finishes before re-planning.
+              const busyPrefix = "busy:cli:source:" + name + "~";
+              let hasBusySource = false;
+              for (const key of await ctx.stateKeys()) {
+                if (!key.startsWith(busyPrefix)) continue;
+                if (((await ctx.get<number>(key)) ?? 0) > now)
+                  hasBusySource = true;
+                else ctx.clear(key);
+              }
+              if (hasBusySource) {
+                counties[name] = "draining";
+                continue;
+              }
+              const failed = await ctx.get<{
+                fingerprint: string;
+                after: number;
+                error: string;
+              }>("planFailure:" + name);
+              if (failed?.fingerprint === fingerprint && failed.after > now) {
+                counties[name] = failed.error;
+                continue;
+              }
+              const planned = await ctx.run("plan:" + name, async () => {
+                try {
+                  const { cli } = await resolveSharedCli();
+                  return {
+                    ok: true as const,
+                    plan: await planCounty(cli, name, c),
+                  };
+                } catch (e) {
+                  return {
+                    ok: false as const,
+                    error: e instanceof Error ? e.message : String(e),
+                  };
+                }
+              });
+              if (!planned.ok) {
+                const error = "plan error: " + planned.error.slice(0, 200);
+                ctx.set("planFailure:" + name, {
+                  fingerprint,
+                  after: now + c.retryMs,
+                  error,
+                });
+                counties[name] = error;
+                continue;
+              }
+              plan = planned.plan;
+              ctx.set("plan:" + name, { plan, fingerprint });
+              ctx.clear("planFailure:" + name);
+              ctx.clear("after:dispatch:" + name);
+              const afterPrefix = "after:source:" + name + "~";
+              for (const key of await ctx.stateKeys())
+                if (key.startsWith(afterPrefix)) ctx.clear(key);
+              for (const group of Object.keys(plan.publications))
+                ctx.clear(
+                  "after:publish:" + sharedPublisherKey(plan.fips, group),
+                );
+            }
+
+            const preflightError = await ctx.run(
+              "validate:" + name,
+              async () => {
+                try {
+                  await validatePlannedCounty(cfg, name, c, plan);
+                  return null;
+                } catch (e) {
+                  return e instanceof Error ? e.message : String(e);
+                }
+              },
+            );
+            if (preflightError) {
+              counties[name] = "config error: " + preflightError.slice(0, 200);
+              continue;
+            }
+
+            const claimError = await claimOwner(ctx, name, c);
+            if (claimError) {
+              counties[name] = claimError;
+              continue;
+            }
+
+            const sharedCounty = { ...c, county: name };
+            const states: string[] = [];
+            const targets = Object.keys(plan.sources).map((sourceId) =>
+              resolveSourceConfig(c, sourceId),
+            );
+            const sourceState = await readPacers(ctx, targets);
+            for (const resolved of targets) {
+              const { sourceId } = resolved;
+              const { challenged, cooldown } = sourceState(resolved, now);
+              if (challenged) {
+                states.push("challenge");
+                continue;
+              }
+              if (cooldown) {
+                states.push("cooldown");
+                continue;
+              }
+              const workerKey = sourceWorkerKey(name, sourceId);
+              if (
+                ((await ctx.get<number>("busy:cli:source:" + workerKey)) ?? 0) >
+                now
+              ) {
+                states.push("running");
+                continue;
+              }
+              if (
+                ((await ctx.get<number>("after:source:" + workerKey)) ?? 0) >
+                now
+              ) {
+                states.push("assigned");
+                continue;
+              }
+              const sourceProxy = resolveSourceProxy(cfg, resolved);
+              ctx.set("busy:cli:source:" + workerKey, now + 86400000);
+              ctx.set("after:source:" + workerKey, now + 60000);
+              ctx.objectSendClient(sources, workerKey).advance({
+                c: sharedCounty,
+                plan,
+                sourceId,
+                ...(sourceProxy ? { sourceProxy } : {}),
+              });
+              states.push("assigned");
+            }
+            if (
+              ((await ctx.get<number>("after:dispatch:" + name)) ?? 0) <= now
+            ) {
+              ctx.set("after:dispatch:" + name, now + 60000);
+              const plannedGroups = new Map<string, string>();
+              for (const [group, ids] of Object.entries(plan.publications))
+                for (const id of ids) plannedGroups.set(id, group);
+              for (const [datasetId, dataset] of Object.entries(
+                plan.datasets,
+              )) {
+                const tKey = datasetTrackerKey(
+                  plan.fips,
+                  datasetId,
+                  plan.configCommit,
+                );
+                const trackerStatus = await ctx
+                  .objectClient(datasetTracker, tKey)
+                  .status();
+                if (!trackerStatus) continue;
+                if (dataset.assemble && trackerStatus.assemblyReady) {
+                  const asmStatus = await ctx
+                    .objectClient(assembler, tKey)
+                    .status();
+                  if (
+                    asmStatus?.phase !== "done" &&
+                    asmStatus?.phase !== "failed" &&
+                    (asmStatus?.blockedUntil ?? 0) <= now
+                  )
+                    dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
+                }
+                for (const [transformId, tx] of Object.entries(
+                  plan.transforms,
+                )) {
+                  if (tx.dataset !== datasetId) continue;
+                  const publicationGroup = plannedGroups.get(transformId);
+                  const tc = trackerStatus.counts.transforms[transformId];
+                  if (!publicationGroup || !tc || tc.blocked > 0) continue;
+                  const active = tc.ready + tc.running;
+                  if (active === 0 && tc.failed === 0) continue;
+                  if (active === 0) {
+                    const twStatus = await ctx
+                      .objectClient(
+                        transforms,
+                        transformWorkerKey(
+                          plan.fips,
+                          datasetId,
+                          transformId,
+                          plan.configCommit,
+                        ),
+                      )
+                      .status();
+                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
+                  }
+                  dispatchTransform(ctx, {
+                    c: sharedCounty,
+                    plan,
+                    datasetId,
+                    transformId,
+                    publicationGroup,
+                  });
+                }
+              }
+            }
+            if (c.publish?.enabled) {
+              for (const publicationGroup of Object.keys(plan.publications)) {
+                const pubKey = sharedPublisherKey(plan.fips, publicationGroup);
+                if (
+                  ((await ctx.get<number>("busy:cli:publish:" + pubKey)) ?? 0) >
+                    now ||
+                  ((await ctx.get<number>("after:publish:" + pubKey)) ?? 0) >
+                    now
+                )
+                  continue;
+                ctx.set("busy:cli:publish:" + pubKey, now + 86400000);
+                ctx.set("after:publish:" + pubKey, now + 60000);
+                ctx.objectSendClient(sharedPub, pubKey).nudge({
+                  expectedOwner: c.owner,
+                  expectedGeneration: c.generation,
+                  expectedConfigCommit: plan.configCommit,
+                  fromFleet: true,
+                });
+              }
+            }
+            counties[name] = [
+              "assigned",
+              "running",
+              "cooldown",
+              "challenge",
+            ].find((s) => states.includes(s))!;
+            continue;
+          }
+          const { challenged, cooldown } = legacyState(c, await ctx.date.now());
           if (challenged && !c.prepare) {
             counties[name] = "challenge";
             continue;
           }
-          const group = c.pacing.group;
-          const next = Math.max(
-            site?.next ?? 0,
-            group ? (providerNext.get(group.name) ?? 0) : 0,
-          );
-          const cooldown =
-            next - (await ctx.date.now()) > 15000 ? next : undefined;
           if (await ctx.get("busy:" + name)) {
             counties[name] = cooldown ? "cooldown" : "running";
             continue;
@@ -660,6 +1159,14 @@ export function services(
       providerPacer,
       publisher,
       mining,
+      sources,
+      inputArchive,
+      datasetTracker,
+      assembler,
+      transforms,
+      cleaner,
+      publicationHandoff,
+      sharedPub,
     ],
     close: () => Promise.all(runners.map((runner) => runner.close())),
   };

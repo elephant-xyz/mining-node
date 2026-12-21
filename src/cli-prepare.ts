@@ -14,8 +14,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
+
+// ponytail: per-advance cache avoids O(N) re-reads of rows.jsonl and
+// list-fetched.jsonl on each limit:1 streaming step for huge county CSVs.
+export type PrepareSession = {
+  lines?: string[];
+  fetched?: Set<string>;
+  initialFailed?: number;
+  failedConsumed?: number;
+};
 
 export type PrepareOptions = {
   county: string;
@@ -24,13 +34,20 @@ export type PrepareOptions = {
   from: string; // YYYY-MM-DD, inclusive
   to: string; // YYYY-MM-DD, inclusive
   list?: object[]; // the records to fetch, instead of listing the dates
+  session?: PrepareSession;
   runDir: string;
   cli: Cli;
   cdpUrl?: string;
+  sourceProxy?: string;
   minGapMs: number;
   timeoutMs: number;
   limit?: number; // fetch at most this many records in this batch
   receipt: string;
+  onDelivered?: (record: {
+    recordIndex: number;
+    row: string;
+    archivePath: string;
+  }) => Promise<void>;
   log?: (line: string) => void;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -52,7 +69,11 @@ export type PrepareRun = {
   retryOnly: boolean; // wait for cooldown before that batch
   fetched: number; // this batch, or the total in the final summary
   failed: { record: number; error: string }[];
-  stopped?: { reason: "rate_limited"; retryAfterSeconds?: number };
+  stopped?: {
+    reason: "rate_limited" | "proxy_error";
+    retryAfterSeconds?: number;
+    error?: string;
+  };
 };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -73,7 +94,7 @@ export async function localCdpUrl(profileDir: string) {
   return "ws://127.0.0.1:" + port + path;
 }
 
-const name = (n: number) => String(n).padStart(4, "0");
+export const recordStem = (n: number) => String(n).padStart(4, "0");
 
 function rateLimit(report: unknown): PrepareRun["stopped"] {
   const failure = report as {
@@ -87,7 +108,55 @@ function rateLimit(report: unknown): PrepareRun["stopped"] {
     };
 }
 
-type Progress = {
+const PROXY_KIND_RE = /proxy|socks/i;
+const PROXY_ERROR_RE =
+  /--source-proxy|\bsocks5?h?\b|\bproxy (?:connect|unavailable|failed|refused|timeout|unreachable)/i;
+
+function isProxyReport(report: unknown): boolean {
+  const f = report as { error_kind?: unknown; error?: unknown } | null;
+  const err = String(f?.error ?? "").replace(/Command failed: [^\n]*/, "");
+  return (
+    PROXY_KIND_RE.test(String(f?.error_kind ?? "")) || PROXY_ERROR_RE.test(err)
+  );
+}
+
+function loopbackPortReachable(sourceProxy: string): Promise<boolean> {
+  const port = Number(sourceProxy.slice("socks5://127.0.0.1:".length));
+  return new Promise((resolve) => {
+    const socket = createConnection({
+      host: "127.0.0.1",
+      port,
+      timeout: 1000,
+    });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
+}
+
+async function stopReason(
+  report: unknown,
+  sourceProxy?: string,
+): Promise<PrepareRun["stopped"]> {
+  const limited = rateLimit(report);
+  if (limited || !sourceProxy) return limited;
+  const why = isProxyReport(report)
+    ? "failed"
+    : !(await loopbackPortReachable(sourceProxy))
+      ? `unreachable (${sourceProxy})`
+      : undefined;
+  if (why)
+    return {
+      reason: "proxy_error",
+      error: `Source proxy ${why}: ${short(report)}`.slice(0, 300),
+    };
+}
+
+export type Progress = {
   list: ListReport;
   next: number;
   ready?: number;
@@ -128,7 +197,7 @@ export async function readList(path: string) {
   };
 }
 
-async function fetchedRows(path: string) {
+export async function fetchedRows(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;
     return "";
@@ -147,6 +216,10 @@ export async function listRows(list: object[], completedDir: string) {
 
 export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   if (!o.list) validateRange(o);
+  if (o.session) {
+    o.session.initialFailed = 0;
+    o.session.failedConsumed = 0;
+  }
   const summaryPath = join(o.runDir, "run.json");
   // The publisher may remove a finished run before the scheduler journals
   // its cursor. Keep a durable receipt outside that run, and link it last.
@@ -173,6 +246,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     "--timeout-ms",
     String(o.timeoutMs),
     ...(o.cdpUrl ? ["--cdp-url", o.cdpUrl] : []),
+    ...(o.sourceProxy ? ["--source-proxy", o.sourceProxy] : []),
   ];
 
   const rowsPath = join(o.runDir, "rows.jsonl");
@@ -198,11 +272,14 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       .catch((e) => ({ ok: false, report: { error: String(e) } }));
   // An edited list must not publish a record twice, so fetch only new rows.
   const fetchedPath = join(dirname(o.receipt), "list-fetched.jsonl");
-  const fetched = o.list && (await fetchedRows(fetchedPath));
+  const fetched =
+    o.list && (o.session?.fetched ?? (await fetchedRows(fetchedPath)));
+  if (o.session && fetched) o.session.fetched = fetched;
+  let lines = saved ? o.session?.lines : undefined;
   if (!saved && o.list && fetched) {
-    const fresh = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
-    await writeFile(rowsPath, fresh.map((row) => row + "\n").join(""));
-    run.list.count = fresh.length;
+    lines = [...uniqueRows(o.list)].filter((row) => !fetched.has(row));
+    await writeFile(rowsPath, lines.map((row) => row + "\n").join(""));
+    run.list.count = lines.length;
   } else if (!saved) {
     const listed = await prepare(
       "list",
@@ -214,7 +291,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       rowsPath,
     );
     if (!listed.ok) {
-      run.stopped = rateLimit(listed.report);
+      run.stopped = await stopReason(listed.report, o.sourceProxy);
       log(
         `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
       );
@@ -229,7 +306,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       gaps: report.gaps ?? [],
     };
   }
-  const lines = (await readFile(rowsPath, "utf8"))
+  lines ??= (await readFile(rowsPath, "utf8"))
     .split("\n")
     .filter((line) => line.trim());
 
@@ -251,14 +328,16 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   const save = (ready?: number) =>
     writeJson(checkpoint, { list, next, failed: run.failed, ready, skipped });
   if (!saved) await save();
-  const staged = (n: number) => join(o.runDir, "records", name(n) + ".zip");
+  if (o.session) o.session.lines = lines;
+  const staged = (n: number) =>
+    join(o.runDir, "records", recordStem(n) + ".zip");
   const deliver = async (n: number) => {
-    await rename(staged(n), join(o.runDir, "prepared", name(n) + ".zip")).catch(
-      (e) => {
-        if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
-      },
-    );
+    const archivePath = join(o.runDir, "prepared", recordStem(n) + ".zip");
+    await rename(staged(n), archivePath).catch((e) => {
+      if (e.code !== "ENOENT" || n !== saved?.ready) throw e;
+    });
     const row = lines[n - 1];
+    await o.onDelivered?.({ recordIndex: n, row, archivePath });
     if (fetched && !fetched.has(row)) {
       await appendFile(fetchedPath, row + "\n");
       fetched.add(row);
@@ -266,8 +345,12 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
   };
   // Persist progress before the atomic handoff. A missing staged ZIP on
   // restart means it was delivered and may even have been cleaned up.
-  if (saved?.ready) await deliver(saved.ready);
+  if (saved?.ready) {
+    await deliver(saved.ready);
+    await save();
+  }
   // New rows first, then at most one attempt per outstanding failure.
+  if (o.session) o.session.initialFailed = run.failed.length;
   const total = lines.length - next + run.failed.length;
   let attempts = 0;
   for (let i = 0; i < total; i++) {
@@ -276,13 +359,16 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     // Another list may have delivered this row while this run was paused.
     if (fetched?.has(lines[n - 1])) {
       if (fresh) next++;
-      else run.failed.shift();
+      else {
+        run.failed.shift();
+        if (o.session) o.session.failedConsumed!++;
+      }
       skipped++;
       continue;
     }
     if (attempts++ >= (o.limit ?? Infinity)) break;
     if (next && o.minGapMs) await wait(o.minGapMs);
-    const record = join(o.runDir, "records", name(n) + ".json");
+    const record = join(o.runDir, "records", recordStem(n) + ".json");
     await writeFile(record, lines[n - 1]);
     await rm(staged(n), { force: true });
     const result = await prepare(
@@ -292,13 +378,19 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       "--output-zip",
       staged(n),
     );
-    if (!result.ok) run.stopped = rateLimit(result.report);
+    if (!result.ok)
+      run.stopped = await stopReason(result.report, o.sourceProxy);
     if (run.stopped) {
-      log(`${o.county}: rate limited at record ${n}; stopping this run`);
+      log(
+        `${o.county}: ${run.stopped.error ?? "rate limited"} at record ${n}; stopping this run`,
+      );
       break;
     }
     if (fresh) next++;
-    else run.failed.shift();
+    else {
+      run.failed.shift();
+      if (o.session) o.session.failedConsumed!++;
+    }
     if (result.ok) {
       await stat(staged(n));
       await save(n);
@@ -311,6 +403,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
       log(`${o.county}: ${o.from} record ${n} failed: ${error}`);
     }
   }
+  await save();
   run.more = next < lines.length || !!run.failed.length;
   run.retryOnly = !!run.stopped || (run.more && next === lines.length);
   if (!run.more) {
