@@ -23,6 +23,8 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm run typecheck
+      - name: Check that the county migrations match the tables
+        run: npm run db:generate && git diff --exit-code
       - name: Verify Restate and locate Chrome
         working-directory: ${{ runner.temp }}
         run: |

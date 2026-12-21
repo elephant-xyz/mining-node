@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type ServerHttp2Session } from "node:http2";
@@ -52,6 +51,7 @@ import {
   type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
+import { freePorts } from "./free-ports.ts";
 
 const txSpec = (
   transformId: string,
@@ -1280,7 +1280,7 @@ test(
   { skip: !restateBinary, timeout: 90000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "restate-durable-"));
-    const port = randomInt(25000, 45000);
+    const port = await freePorts();
     const ingress = "http://127.0.0.1:" + port;
     const admin = "http://127.0.0.1:" + (port + 1);
     const toml = (await readFile("deploy/restate.toml", "utf8"))
