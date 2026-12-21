@@ -33,6 +33,7 @@ import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import {
+  all,
   requestGate,
   sitePacer,
   providerPacer,
@@ -103,13 +104,6 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
-// Restate needs its own combinator for durable calls; test fakes return
-// plain promises.
-function all<T>(calls: Promise<T>[]): Promise<T[]> {
-  return calls.every(r.isRestatePromise)
-    ? r.RestatePromise.all(calls as r.RestatePromise<T>[])
-    : Promise.all(calls);
-}
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
