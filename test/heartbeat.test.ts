@@ -61,15 +61,25 @@ test("a mining county reports RUNNING with the backfill cursor as prepare progre
   );
 });
 
-test("challenges, cooldowns and holds report BLOCKED", () => {
+test("challenges and long holds report BLOCKED", () => {
   for (const [state, progress] of [
     ["challenge", {}],
+    ["assigned", { blockedUntil: now + 3600000 }],
+  ] as const)
+    assert.equal(
+      heartbeatFor("203.0.113.7", county, state, progress, counts, now)?.status,
+      "BLOCKED",
+    );
+});
+
+test("short rate-limit cooldowns keep reporting RUNNING", () => {
+  for (const [state, progress] of [
     ["cooldown", {}],
     ["assigned", { blockedUntil: now + 60000 }],
   ] as const)
     assert.equal(
       heartbeatFor("203.0.113.7", county, state, progress, counts, now)?.status,
-      "BLOCKED",
+      "RUNNING",
     );
 });
 
@@ -681,11 +691,17 @@ test("a busy or unreported CLI transformer has not yet confirmed its queue is em
 
 test("a prepare-only CLI county reports cooldown without calling unconfigured services", async () => {
   const beat = await workerBeat(
-    { prepare: { blockedUntil: Date.now() + 60000 } },
+    { prepare: { blockedUntil: Date.now() + 3600000 } },
     "prepare",
   );
   assert.equal(beat.status, "BLOCKED");
   assert.equal(beat.stages?.prepare?.status, "BLOCKED");
+  const brief = await workerBeat(
+    { prepare: { blockedUntil: Date.now() + 60000 } },
+    "prepare",
+  );
+  assert.equal(brief.status, "RUNNING");
+  assert.equal(brief.stages?.prepare?.status, "RUNNING");
   assert.equal(beat.stages?.transform, undefined);
   assert.equal(beat.stages?.publish, undefined);
 });

@@ -35,6 +35,8 @@ import {
 
 // Heartbeats run on their own timer, outside Restate, so the API key never
 // enters a journal and a failed heartbeat never affects mining.
+// Cooldowns shorter than this are routine rate-limit pauses, not blocks.
+const LONG = 15 * 60000;
 export type Status = "RUNNING" | "BLOCKED" | "STOPPED" | "COMPLETED";
 type CountStage = {
   status: Status;
@@ -138,10 +140,10 @@ export function heartbeatFor(
     !c.backfill || (!!progress?.cursor && progress.cursor < c.backfill.through);
   let status: Status;
   if (!c.enabled) status = "STOPPED";
+  // A short site cooldown is normal pacing: only a long one blocks.
   else if (
     fleetState === "challenge" ||
-    fleetState === "cooldown" ||
-    (progress?.blockedUntil ?? 0) > now
+    (progress?.blockedUntil ?? 0) > now + LONG
   )
     status = "BLOCKED";
   else if (backfillDone && !queued && !progress?.recent && !c.recent)
@@ -361,7 +363,7 @@ export function heartbeats(
     // Failed records leave the worker running; only a stop blocks a stage.
     const blocked = (w: WorkerStatus | null) =>
       (!!w?.error && w.error !== recordFailures) ||
-      (w?.blockedUntil ?? 0) > now;
+      (w?.blockedUntil ?? 0) > now + LONG;
     const status = (w: WorkerStatus | null) =>
       blocked(w)
         ? "BLOCKED"
