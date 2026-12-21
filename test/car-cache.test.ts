@@ -18,7 +18,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   cacheCandidate,
@@ -38,6 +38,13 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
   const cli: Cli = async (args) => {
     calls.push(args);
     assert.equal(args[0], "validate");
+    const csv = args.indexOf("--output-csv");
+    assert.ok(
+      csv > 1,
+      "validation diagnostics must stay out of the service cwd",
+    );
+    assert.equal(dirname(args[csv + 1]), dirname(args[1]));
+    await writeFile(args[csv + 1], "diagnostics");
     const rootIdx = args.indexOf("--expected-root");
     assert.ok(rootIdx > 1, "expected --expected-root flag");
     const carPath = args[1];
@@ -45,7 +52,10 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
     const body = await readFile(carPath, "utf8");
     const actualRoot = expectedByContent.get(body);
     if (actualRoot === expectedRoot) {
-      return { ok: true, report: { command: "validate", valid: true } };
+      return {
+        ok: true,
+        report: { command: "validate", valid: true, root: actualRoot },
+      };
     }
     return {
       ok: false,
@@ -80,7 +90,7 @@ test("cacheCandidate validates via CLI, hardlinks into work/cars/<cid>.car, surv
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "validate");
   assert.ok(calls[0][1].endsWith(".car"));
-  assert.deepEqual(calls[0].slice(2), ["--expected-root", cid]);
+  assert.deepEqual(calls[0].slice(2, 4), ["--expected-root", cid]);
 
   // Idempotent when called again with the same source car.
   await cacheCandidate(work, car, cid, cli);
@@ -216,9 +226,10 @@ test("requireBaseline returns verified local cached CAR without hitting gateway 
   );
   assert.equal(resolved, join(work, "cars", `${cid}.car`));
   assert.equal(fetchCalls, 0);
-  assert.deepEqual(calls, [
-    ["validate", join(work, "cars", `${cid}.car`), "--expected-root", cid],
-  ]);
+  assert.deepEqual(
+    calls.map((call) => call.slice(0, 4)),
+    [["validate", join(work, "cars", `${cid}.car`), "--expected-root", cid]],
+  );
 
   // Rejects path injection CIDs.
   await assert.rejects(
@@ -705,4 +716,18 @@ test("re-activating a retired CID via cacheCandidate/requireBaseline resets reti
     () => pruneCars("", new Set(), 14, t0),
     /work directory/i,
   );
+});
+
+test("a successful validator response for the wrong root cannot promote a CAR", async (t) => {
+  const work = await makeWork(t, "unverified");
+  const path = join(work, "wrong.car");
+  await writeFile(path, "bad");
+  await assert.rejects(
+    cacheCandidate(work, path, "expected", async () => ({
+      ok: true,
+      report: { valid: true, root: "other" },
+    })),
+    /validation failed/,
+  );
+  assert.deepEqual(await readdir(join(work, "cars")), []);
 });

@@ -22,14 +22,15 @@ import { short, type Cli } from "./mortgage-publish.ts";
 const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MS_PER_DAY = 86_400_000;
 const RETIRED_META_FILE = ".retired.json";
-const DEFAULT_TIMEOUT_MS = 5 * 60_000;
-const DEFAULT_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 60 * 60_000;
+const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const DISK_RECHECK_INTERVAL_BYTES = 16 * 1024 * 1024;
 
 export const DEFAULT_IPFS_GATEWAY = "https://ipfs.io";
 
 export type RequireBaselineOptions = {
+  previousOutput?: string;
   timeoutMs?: number;
   maxBytes?: number;
   minFreeBytes?: number;
@@ -104,6 +105,34 @@ async function copyRegularNoFollow(src: string, dst: string): Promise<void> {
   }
 }
 
+async function validateCar(
+  carsDir: string,
+  path: string,
+  cid: string,
+  cli: Cli,
+) {
+  const csv = join(carsDir, `.validate-${randomUUID()}.csv`);
+  try {
+    const res = await cli([
+      "validate",
+      path,
+      "--expected-root",
+      cid,
+      "--output-csv",
+      csv,
+    ]);
+    const report = res.report as { valid?: boolean; root?: string };
+    return {
+      ok: res.ok && report?.valid === true && report.root === cid,
+      report,
+    };
+  } finally {
+    await unlink(csv).catch(() => {});
+  }
+}
+
+class InvalidCar extends Error {}
+
 async function commitValidatedCar(
   carsDir: string,
   stagedPath: string,
@@ -111,9 +140,11 @@ async function commitValidatedCar(
   cid: string,
   cli: Cli,
 ): Promise<void> {
-  const res = await cli(["validate", stagedPath, "--expected-root", cid]);
+  const res = await validateCar(carsDir, stagedPath, cid, cli);
   if (!res.ok)
-    throw new Error(`CAR validation failed for ${cid}: ${short(res.report)}`);
+    throw new InvalidCar(
+      `CAR validation failed for ${cid}: ${short(res.report)}`,
+    );
   await assertNotSymlinkOrNonRegular(destPath, "Cached CAR");
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
@@ -335,10 +366,24 @@ export async function requireBaseline(
     if (existing.isSymbolicLink() || !existing.isFile())
       throw new Error(`Cached CAR is not a regular file: ${destPath}`);
     if (existing.size > 0) {
-      const checked = await cli(["validate", destPath, "--expected-root", cid]);
+      const checked = await validateCar(carsDir, destPath, cid, cli);
       if (checked.ok) {
         await clearRetirement(carsDir, cid);
         return destPath;
+      }
+    }
+  }
+
+  // Upgrade from a pre-cache node. The last output may be an unrelated
+  // dry run, so only adopt it after checking the entire CAR against Atlas.
+  if (!existing && options?.previousOutput) {
+    const file = await lstatOrNull(options.previousOutput);
+    if (file?.isFile() && file.size > 0) {
+      try {
+        await cacheCandidate(work, options.previousOutput, cid, cli);
+        return destPath;
+      } catch (error) {
+        if (!(error instanceof InvalidCar)) throw error;
       }
     }
   }
@@ -459,6 +504,7 @@ export async function pruneCars(
   keep: ReadonlySet<string>,
   retentionDays: number,
   now: number,
+  beforeDelete?: () => Promise<void>,
 ): Promise<void> {
   assertWorkDir(work);
   for (const cid of keep) assertSafeCid(cid);
@@ -500,6 +546,7 @@ export async function pruneCars(
     }
   }
 
+  if (toDelete.length) await beforeDelete?.();
   let deletedAny = false;
   for (const filePath of toDelete) {
     const st = await lstatOrNull(filePath);
