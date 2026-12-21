@@ -54,7 +54,10 @@ export function permit(
   if (state.count >= cap) return { state, wait: (day + 1) * 86400000 - now };
   const leases = Object.values(state.leases);
   if (leases.length >= p.concurrency)
-    return { state, wait: Math.min(...leases) - now };
+    // A slot is normally freed long before its lease expires, so ask again soon.
+    // ponytail: after a crash this waits out the leftover leases, holding up the
+    // other sites of a provider group; wait outside the queue if that matters.
+    return { state, wait: Math.min(100, Math.min(...leases) - now) };
   state.count++;
   const gap = (state.gap ??= p.minGapMs);
   state.next = Math.max(
