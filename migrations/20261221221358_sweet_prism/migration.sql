@@ -1,0 +1,2 @@
+CREATE INDEX `records_run` ON `records` (`source_id`,`config_commit`,`run_id`);--> statement-breakpoint
+CREATE INDEX `requests_next` ON `requests` (`source_id`,`config_commit`,`run_id`,`next_retry_at`,`record_index`);

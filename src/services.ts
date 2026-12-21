@@ -25,7 +25,6 @@ import {
   validatePlannedCounty,
   type CountyPlan,
   type PinnedCountyPlan,
-  type SourceAcquisitionSink,
 } from "./county-plan.ts";
 import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
@@ -57,6 +56,8 @@ import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
+import { openCountyDb, type CountyDb } from "./county-db.ts";
+import { fetchRecord, type SharedCounty } from "./fetch-record.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
 import {
   datasetTracker,
@@ -104,11 +105,17 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
+// Until record-workflow.ts brings the object itself.
+type RecordFeeder = {
+  run: (
+    ctx: r.ObjectContext,
+    input: { c: SharedCounty; plan: CountyPlan },
+  ) => Promise<void>;
+};
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
-  sink?: SourceAcquisitionSink;
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
@@ -617,14 +624,36 @@ export function services(
         datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
       )
       .run(msg);
-  const sources = sourceWorker({
+  const countyDbs = new Map<string, CountyDb>();
+  const countyDb = (fips: string) => {
+    let db = countyDbs.get(fips);
+    if (!db) countyDbs.set(fips, (db = openCountyDb(root, fips)));
+    return db;
+  };
+  const fetchDeps = {
     root,
+    db: countyDb,
     artifacts,
     gate: sourceGate,
     verify,
     resolve: resolveSharedCli,
-    sink: options?.sink,
-    dispatchTransform,
+  };
+  const sources = sourceWorker({
+    ...fetchDeps,
+    paused: async (ctx) => {
+      const status = (await ctx
+        .objectClient(fleet, initial.nodeId)
+        .status()) as FleetStatus | null;
+      if (status?.draining) return true;
+      const gcStatus = await ctx
+        .objectClient(gc.collector, initial.nodeId)
+        .status();
+      return gcStatus?.diskPressure?.level === "critical";
+    },
+    dispatchRecords: (ctx, msg) =>
+      ctx
+        .objectSendClient<RecordFeeder>({ name: "RecordFeeder" }, msg.plan.fips)
+        .run(msg),
     dispatchAssembly,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
@@ -1190,6 +1219,7 @@ export function services(
       publisher,
       mining,
       sources,
+      fetchRecord(fetchDeps),
       inputArchive,
       datasetTracker,
       assembler,
@@ -1200,6 +1230,9 @@ export function services(
       gc.collector,
       gc.sweep,
     ],
-    close: () => Promise.all(runners.map((runner) => runner.close())),
+    close: async () => {
+      await Promise.all(runners.map((runner) => runner.close()));
+      for (const db of countyDbs.values()) db.$client.close();
+    },
   };
 }

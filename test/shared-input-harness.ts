@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createServer } from "node:http2";
+import type { AddressInfo } from "node:net";
 import {
   mkdir,
   mkdtemp,
@@ -14,13 +16,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import * as r from "@restatedev/restate-sdk";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   readConfig,
   type Config,
   type SharedInputCountyConfig,
 } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
+import { county as countyTable } from "../src/county-schema.ts";
+import { canonicalCounty } from "../src/fips.ts";
 import {
   assembledArchiveKey,
   sourceArchiveKey,
@@ -45,7 +51,11 @@ import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
-export type ServiceDef = { name: string; object?: Record<string, HandlerFn> };
+export type ServiceDef = {
+  name: string;
+  object?: Record<string, HandlerFn>;
+  workflow?: Record<string, HandlerFn>;
+};
 export type HarnessHooks = {
   beforeRun?: (
     service: string,
@@ -75,9 +85,14 @@ export function createRuntimeHarness(
   definitions: ServiceDef[],
   hooks?: HarnessHooks,
 ) {
-  const byName = new Map(
-    definitions.filter((d) => d.object).map((d) => [d.name, d.object!]),
-  );
+  const byName = new Map([
+    // Delete once record-workflow.ts registers the real one.
+    ["RecordFeeder", { run: async () => null }] as const,
+    ...definitions.flatMap((d) => {
+      const handlers = d.object ?? d.workflow;
+      return handlers ? [[d.name, handlers] as const] : [];
+    }),
+  ]);
   const stores = new Map<string, Map<string, unknown>>();
   const sent: {
     to: string;
@@ -161,6 +176,7 @@ export function createRuntimeHarness(
         return out;
       },
       objectClient: makeClient(false),
+      workflowClient: makeClient(false),
       objectSendClient: makeClient(true),
     };
   };
@@ -396,6 +412,21 @@ export function fakeAssembleReport(params: {
 export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
   writeFile(file, JSON.stringify({ nodeId, generation }));
 
+/** As the one-time migration leaves a county: ready for the new workers. */
+export function markMigrated(root: string, name: string, cfg: Config) {
+  const { state } = cfg.counties[name];
+  const { fips, county, scriptCounty } = canonicalCounty(
+    name,
+    cfg.counties[name],
+  );
+  const db = openCountyDb(root, fips);
+  db.insert(countyTable)
+    .values({ fips, state, county, scriptCounty, migratedAt: 1 })
+    .onConflictDoNothing()
+    .run();
+  db.$client.close();
+}
+
 export async function setupSharedNode(
   root: string,
   countyName: string,
@@ -419,6 +450,7 @@ export async function setupSharedNode(
   await mkdir(join(root, "progress", "owners"), { recursive: true });
   const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
   await writeOwner(ownerFile);
+  markMigrated(root, countyName, cfg);
   const runtime = services(
     cfg,
     "http://127.0.0.1:18080",
@@ -1083,4 +1115,32 @@ export async function startRestate(
     await wait(100);
   }
   return { port, ingress, admin };
+}
+
+/**
+ * Answers for the object that will read fetched records, and counts its calls.
+ * Delete once record-workflow.ts registers the real one.
+ */
+export async function standInRecordFeeder(t: TestContext, admin: string) {
+  let calls = 0;
+  const feeder = r.object({
+    name: "RecordFeeder",
+    handlers: {
+      run: async () => {
+        calls++;
+      },
+    },
+  });
+  const server = createServer(r.createEndpointHandler({ services: [feeder] }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const uri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  const registered = await fetch(admin + "/deployments", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ uri }),
+  });
+  assert.ok(registered.ok);
+  return () => calls;
 }
