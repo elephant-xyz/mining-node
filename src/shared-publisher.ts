@@ -559,8 +559,7 @@ export function sharedPublisher(deps: {
   // and any production proposal untouched.
   function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
     return (
-      live.publish.allowReplace ||
-      (live.verificationSubset && live.publish.verificationId)
+      live.publish.allowReplace || live.publish.verificationId !== undefined
     );
   }
 

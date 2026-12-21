@@ -1004,7 +1004,12 @@ test("preserves unsuperseded open pending and published records across repins wh
   assert.ok(!carAfterClose.includes(sha256("parcel-200-v1")));
 });
 
-test("blocks foreign CID across idle ticks unless allowReplace is set, while allowing dry-run preview", async (t) => {
+test("blocks foreign CID until allowReplace", (t) =>
+  checkForeignGroup(t, false));
+test("blocks foreign CID until isolated draft verification", (t) =>
+  checkForeignGroup(t, true));
+
+async function checkForeignGroup(t: TestContext, draft: boolean) {
   const { root, listPath } = await tmpRoot(t, "foreign");
 
   const { cli, uploads } = fakePublishCli(pinalPlanReport());
@@ -1014,12 +1019,21 @@ test("blocks foreign CID across idle ticks unless allowReplace is set, while all
     pinalPage("county", "baguforeignnodecid"),
   );
 
-  const makeCfg = (dryRun: boolean, allowReplace: boolean) =>
+  const makeCfg = (
+    dryRun: boolean,
+    allowReplace: boolean,
+    verificationId?: string,
+  ) =>
     nodeCfg(root, {
       pinal: {
         enabled: true,
         owner: "studio",
-        ...pinalCountyCfg(listPath, { ...HOURLY_LIVE, dryRun, allowReplace }),
+        ...pinalCountyCfg(listPath, {
+          ...HOURLY_LIVE,
+          dryRun,
+          allowReplace,
+          verificationId,
+        }),
       },
     });
   let cfg = makeCfg(false, false);
@@ -1064,11 +1078,11 @@ test("blocks foreign CID across idle ticks unless allowReplace is set, while all
     /baguforeignnodecid/,
   );
 
-  cfg = makeCfg(false, true);
+  cfg = draft ? makeCfg(false, false, "pinal-check") : makeCfg(false, true);
   assert.equal((await tick(h, pubKey, 3600000)).stage, "published");
   assert.equal(uploads.length, 2);
   assert.match(atlasObj.proposals[0].body, /replaces.*baguforeignnodecid/);
-});
+}
 
 test("fences publish.allowReplace revocation before each upload and before Atlas proposal", async (t) => {
   for (const revokeAt of ["hash", "first-upload", "pre-propose"] as const) {

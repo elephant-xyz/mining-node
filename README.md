@@ -363,7 +363,8 @@ publish:
 Use a fresh lowercase slug for each verification. The node uploads the CAR
 and tables to IPFS and opens an Atlas **draft** under
 `mining-node-e2e/<verificationId>/`. An existing branch blocks submission.
-Leave the draft open and unmerged. Without `verificationId`, live publishing
+Shared-input drafts can stage a snapshot for an existing Atlas group while
+keeping `allowReplace: false`. Leave the draft open and unmerged. Without `verificationId`, live publishing
 uses the ordinary ready-for-review workflow. Do not switch between these
 modes in the same working directory.
 
