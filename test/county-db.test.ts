@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import {
+  access,
   mkdtemp,
   readdir,
   readFile,
@@ -16,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import {
+  countyMigrated,
   openCountyDb,
   upgradeCountyDbs,
   type CountyDb,
@@ -79,6 +81,20 @@ test("a county database keeps its data when it is opened again", async (t) => {
   const second = openCountyDb(root, "06067");
   t.after(() => second.$client.close());
   assert.equal(second.select().from(county).get()?.county, "Sacramento");
+});
+
+test("a county counts as migrated only once its marker is saved, and asking creates nothing", async (t) => {
+  const root = await tempRoot(t);
+  assert.equal(countyMigrated(root, "06067"), false);
+  await assert.rejects(access(join(root, "counties")), { code: "ENOENT" });
+
+  const db = openCountyDb(root, "06067");
+  t.after(() => db.$client.close());
+  assert.equal(countyMigrated(root, "06067"), false);
+  db.insert(county).values(sacramento).run();
+  assert.equal(countyMigrated(root, "06067"), false);
+  db.update(county).set({ migratedAt: 1 }).run();
+  assert.equal(countyMigrated(root, "06067"), true);
 });
 
 test("starting the node brings existing databases up to date", async (t) => {
@@ -201,13 +217,16 @@ test("the previous release still works on an updated database", async (t) => {
   openCountyDb(root, "06067").$client.close();
   release(t, "20990101000000_note", ADD_NOTE);
   await upgradeCountyDbs(root);
+  assert.equal(countyMigrated(root, "06067"), false);
 
   delete migrations["20990101000000_note"];
   await upgradeCountyDbs(root);
   const db = openCountyDb(root, "06067");
   t.after(() => db.$client.close());
-  db.insert(county).values(sacramento).run();
-  assert.equal(db.select().from(county).get()?.county, "Sacramento");
+  db.insert(county)
+    .values({ ...sacramento, migratedAt: 1 })
+    .run();
+  assert.equal(countyMigrated(root, "06067"), true);
   assert.equal((await backups(root)).length, 1);
 });
 
