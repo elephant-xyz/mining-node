@@ -353,6 +353,10 @@ async function writeAssemblyManifestFromPages(
       files.map((f) => readJson<ManifestInputEntry[]>(join(pagesDir, f), [])),
     )
   ).flat();
+  // The previous release could order records of the same moment differently, so
+  // a page continued from its last one can repeat a record and miss another.
+  if (new Set(inputs.map((entry) => entry.archive)).size !== inputs.length)
+    throw Error("An input was staged twice");
   const counts: Record<string, number> = Object.fromEntries(
     expectedSources.map((s) => [s, 0]),
   );
@@ -600,7 +604,7 @@ export function datasetAssembler(deps: {
           const outDir = join(runDir, "output");
 
           const cleanup = () =>
-            ctx.run("cleanup-failed-assembly", () =>
+            ctx.run("cleanup-assembly-scratch", () =>
               rm(runDir, { recursive: true, force: true }).catch(() => {}),
             );
 
@@ -643,6 +647,8 @@ export function datasetAssembler(deps: {
             await park(error, job!.commitRetries);
           };
 
+          // ponytail: a late record that sorts early makes the rebuild differ, and
+          // the job then fails closed. Store the snapshot's ids if that happens.
           const retryRebuild = async (error: string) => {
             await cleanup();
             job!.phase = "stage";
@@ -1087,12 +1093,8 @@ export function datasetAssembler(deps: {
               }
               return void (await next());
             }
-            await ctx.run("cleanup-assembly-scratch", () =>
-              rm(runDir, { recursive: true, force: true }).catch(() => {}),
-            );
+            await cleanup();
             job.phase = "done";
-            delete job.lastError;
-            delete job.blockedUntil;
             job.updatedAt = await ctx.date.now();
             await save(job);
           }

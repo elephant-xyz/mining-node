@@ -104,7 +104,6 @@ async function setup(
     .run();
   const artifacts = createArtifactStore(cfg.storage);
   const node = {
-    owned: true,
     ownedChecks: Infinity,
     joins: 0,
     deleted: [] as string[],
@@ -119,8 +118,7 @@ async function setup(
     artifacts,
     countyDb: () => db,
     verify: async () => {
-      if (!node.owned || node.ownedChecks-- <= 0)
-        throw Error("Assignment changed");
+      if (node.ownedChecks-- <= 0) throw Error("Assignment changed");
     },
     resolve: async () => ({ cli, version: "2.11.0-test" }),
     feedRecords: (ctx, msg) =>
@@ -210,6 +208,14 @@ async function setup(
       })
       .run();
 
+  /** Both sources finish with the same parcels. */
+  async function fill(count: number) {
+    for (const source of ["assessor", "permits"]) {
+      await deliver(source, parcels(count));
+      complete(source);
+    }
+  }
+
   const run = () =>
     h.invoke("DatasetAssembler", key, "run", { c, plan, datasetId: DATASET });
   /** Runs the assembler until it stops asking to continue right away. */
@@ -236,12 +242,9 @@ async function setup(
       await run();
       await drain();
     },
-    /** Both sources finish with the same parcels, and the join starts. */
+    fill,
     async start(count: number) {
-      await deliver("assessor", parcels(count));
-      await deliver("permits", parcels(count));
-      complete("assessor");
-      complete("permits");
+      await fill(count);
       await run();
     },
     status: () =>
@@ -340,10 +343,7 @@ const zipOf = (s: { root: string }, record: { location: string }) =>
 
 test("a source ZIP is deleted after the join only when no other dataset still reads it", async (t) => {
   const s = await setup(t);
-  await s.deliver("assessor", parcels(3));
-  await s.deliver("permits", parcels(3));
-  s.complete("assessor");
-  s.complete("permits");
+  await s.fill(3);
   // The pass-through dataset has finished with the first two parcels.
   const [first, second, third] = s.sourceRecords("assessor");
   for (const [record, status] of [
@@ -539,10 +539,10 @@ test("nothing moves while another node owns the county", async (t) => {
     const before = s.dataset();
     phases.add(before.job?.phase);
     if (before.job?.phase === "done") break;
-    s.node.owned = false;
+    s.node.ownedChecks = 0;
     await s.run();
     assert.deepEqual(s.dataset(), before);
-    s.node.owned = true;
+    s.node.ownedChecks = Infinity;
     await s.run();
   }
   assert.deepEqual([...phases], ["stage", "assemble", "commit", "ack", "done"]);
@@ -759,6 +759,25 @@ test("records that arrive after the join started stay for later, wherever they s
   assert.equal(s.node.deleted.length, 30);
 });
 
+test("a page staged in another order by the previous release does not leave a record out", async (t) => {
+  const s = await setup(t);
+  await s.start(30);
+  const runDir = `assembly-work/12057/${COMMIT_A}/${DATASET}/asm-1`;
+  const page = join(s.root, runDir, "manifest-pages", "0000-000000000.json");
+  const entries = JSON.parse(await readFile(page, "utf8")) as unknown[];
+  entries.push(...entries.splice(-2).reverse());
+  await writeFile(page, JSON.stringify(entries));
+
+  await s.drain();
+  assert.match(s.dataset().lastError ?? "", /staged twice/);
+  assert.equal(s.joined().length, 0);
+  await s.retryAfter(1000);
+  assert.equal((await s.status())?.phase, "done");
+  for (const source of ["assessor", "permits"])
+    for (const { archiveId } of s.sourceRecords(source))
+      assert.equal(s.assembleStep(archiveId).status, "completed");
+});
+
 test("losing the scratch files before acknowledging keeps every source ZIP", async (t) => {
   const s = await setup(t);
   await s.start(1);
@@ -841,10 +860,7 @@ test(
   { skip: !restateBinary, timeout: 90000 },
   async (t) => {
     const s = await setup(t);
-    await s.deliver("assessor", parcels(30));
-    await s.deliver("permits", parcels(30));
-    s.complete("assessor");
-    s.complete("permits");
+    await s.fill(30);
     const { port, ingress, admin } = await startRestate(
       t,
       restateBinary!,
