@@ -562,6 +562,10 @@ export function recordWorkflow(deps: Deps) {
       ingressPrivate: true,
       inactivityTimeout: { minutes: 30 },
       abortTimeout: { hours: 2 },
+      // Every run has its own key and is never asked for again, so a day's
+      // worth of them (the default) would only fill the disk.
+      workflowRetention: { hours: 1 },
+      journalRetention: { hours: 1 },
     },
     handlers: {
       run: async (
