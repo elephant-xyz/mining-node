@@ -897,6 +897,49 @@ export function openMigratedCounty(
   return db;
 }
 
+export type Answer = Awaited<ReturnType<Cli>>;
+
+/** A CLI whose transforms succeed unless `decide` answers for them. */
+export function transformCli(
+  decide: (
+    transform: string,
+    row: string,
+    args: string[],
+  ) => Promise<Answer | void> | Answer | void = () => {},
+) {
+  const calls: string[] = [];
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") return validateOk();
+    assert.equal(args[0], "transform");
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    calls.push(`${transform}:${row}`);
+    const answer = await decide(transform, row, args);
+    if (answer) return answer;
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
+    return fakeTransformReport(pinalMeta(transform, env));
+  };
+  return { cli, calls };
+}
+
+export const outcome = (
+  args: string[],
+  outcome: "skipped" | "rejected" | "blocked" | "retryable",
+  reason: string,
+) =>
+  fakeTransformOutcomeReport({
+    inputZip: cliFlag(args, "--input-zip"),
+    ...pinalMeta(cliFlag(args, "--transform")),
+    commit: COMMIT_A,
+    outcome,
+    reason,
+  });
+
+export const crash = (error: string) => ({
+  ok: false as const,
+  report: { error },
+});
+
 /** Reads what a test node stored for its records. */
 export const countyRows = (db: CountyDb) => ({
   outputs: (group: string) =>

@@ -40,7 +40,7 @@ export type InputCleanupOutcome = {
   error?: string;
 };
 
-type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
+export type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
 
 export const archiveRef = ({
   location,

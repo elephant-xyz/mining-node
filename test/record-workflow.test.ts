@@ -10,67 +10,27 @@ import { createArtifactStore } from "../src/artifact-store.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
+  transformCli,
+  outcome,
+  crash,
+  type Answer,
   cliFlag,
   countyRows,
   COMMIT_A,
   COMMIT_B,
   drainAll,
-  fakeTransformOutcomeReport,
-  fakeTransformReport,
   openMigratedCounty,
   pinalConfig,
-  pinalMeta,
   pinalPlan,
   seedRecords,
   setupSharedNode,
   tmpRoot,
-  validateOk,
   writeOwner,
   type HarnessHooks,
 } from "./shared-input-harness.ts";
 
-type Answer = Awaited<ReturnType<Cli>>;
-
-/** A CLI whose transforms succeed unless `decide` answers for them. */
-function transformCli(
-  decide: (
-    transform: string,
-    row: string,
-    args: string[],
-  ) => Promise<Answer | void> | Answer | void = () => {},
-) {
-  const calls: string[] = [];
-  const cli: Cli = async (args, _timeout, env) => {
-    if (args[0] === "validate") return validateOk();
-    assert.equal(args[0], "transform");
-    const transform = cliFlag(args, "--transform");
-    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
-    calls.push(`${transform}:${row}`);
-    const answer = await decide(transform, row, args);
-    if (answer) return answer;
-    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
-    return fakeTransformReport(pinalMeta(transform, env));
-  };
-  return { cli, calls };
-}
-
-const outcome = (
-  args: string[],
-  outcome: "skipped" | "rejected" | "blocked" | "retryable",
-  reason: string,
-) =>
-  fakeTransformOutcomeReport({
-    inputZip: cliFlag(args, "--input-zip"),
-    ...pinalMeta(cliFlag(args, "--transform")),
-    commit: COMMIT_A,
-    outcome,
-    reason,
-  });
-
 const from = (archiveId: string) => (o: typeof publications.$inferSelect) =>
   o.lineage.inputArchiveId === archiveId;
-
-const crash = (error: string) => ({ ok: false as const, report: { error } });
 
 async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
   const plan = pinalPlan(COMMIT_A);

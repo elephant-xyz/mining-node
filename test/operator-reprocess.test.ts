@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { eq } from "drizzle-orm";
@@ -12,23 +12,21 @@ import {
 import type { Cli } from "../src/mortgage-publish.ts";
 import { ownerKey } from "../src/shared-publisher.ts";
 import {
-  cliFlag,
+  transformCli,
+  outcome,
+  crash,
   countyRows,
   COMMIT_A,
   COMMIT_B,
   drainSent,
-  fakeTransformOutcomeReport,
-  fakeTransformReport,
   openMigratedCounty,
   pinalConfig,
-  pinalMeta,
   pinalPlan,
   planReport,
   reprocessReq,
   seedRecords,
   setupSharedNode,
   tmpRoot,
-  validateOk,
   writeOwner,
   type HarnessHooks,
 } from "./shared-input-harness.ts";
@@ -64,24 +62,17 @@ async function pinal(
     } as Record<string, unknown>,
     otherCounties: {},
   };
-  const calls: string[] = [];
-  const cli: Cli = async (args, _timeout, env) => {
-    if (args[0] === "prepare")
-      return { ok: true, report: planReport(node.plan) };
-    if (args[0] === "validate") return validateOk();
-    const transform = cliFlag(args, "--transform");
-    const inputZip = cliFlag(args, "--input-zip");
-    const row = await readFile(inputZip, "utf8");
-    calls.push(`${transform}:${row}`);
+  const { cli: transforms, calls } = transformCli((transform, row, args) => {
     const decision = decide(transform, row);
-    if (decision && "error" in decision)
-      return { ok: false, report: { error: decision.error } };
-    const meta = pinalMeta(transform, env);
-    if (decision)
-      return fakeTransformOutcomeReport({ inputZip, ...meta, ...decision });
-    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
-    return fakeTransformReport(meta);
-  };
+    if (!decision) return;
+    return "error" in decision
+      ? crash(decision.error)
+      : outcome(args, decision.outcome, decision.reason);
+  });
+  const cli: Cli = async (args, ...rest) =>
+    args[0] === "prepare"
+      ? { ok: true, report: planReport(node.plan) }
+      : transforms(args, ...rest);
   const { c, h, ownerFile } = await setupSharedNode(
     root,
     "pinal",

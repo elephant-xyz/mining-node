@@ -31,7 +31,12 @@ import {
   type GuardedOutcome,
   type TransformNonProducingOutcome,
 } from "./dataset-dispatch.ts";
-import { archiveRef, deleteInput, releaseInput } from "./input-cleanup.ts";
+import {
+  archiveRef,
+  deleteInput,
+  releaseInput,
+  type Tx,
+} from "./input-cleanup.ts";
 import {
   countyFromPlan,
   fail,
@@ -114,8 +119,6 @@ const plannedTransforms = (plan: CountyPlan): PlannedTransform[] =>
       };
     }),
   );
-
-type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
 
 /** Planned transforms that no blocked record is holding up. */
 function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
