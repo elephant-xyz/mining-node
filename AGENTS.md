@@ -33,6 +33,10 @@ the target host, from fresh live acquisition through scheduled publication
 and independent verification at the intended external destination.
 Separate successful component tests cannot be combined into an E2E pass.
 
+- Before starting an unreleased candidate under the supervisor, set
+  `platform: false` in its isolated test configuration so a published release
+  cannot replace it. Verify the running revision at the start and finish.
+  Report default-on updates separately as an isolated integration check.
 - Start the candidate node and CLI through the documented operator setup.
   Use the intended county configuration and real Restate scheduler. The
   service must have everything it needs after an unattended restart, including
