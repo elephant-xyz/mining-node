@@ -6,7 +6,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
-import type { AssemblyJobState } from "./dataset-dispatch.ts";
+import type { AssemblyJobState } from "./dataset-assembler.ts";
 import type {
   AssemblyStatus,
   ConsumerStatus,

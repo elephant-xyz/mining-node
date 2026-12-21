@@ -69,9 +69,11 @@ import {
 } from "./input-cleanup.ts";
 import {
   datasetAssembler,
+  type AssemblyRunInput,
+} from "./dataset-assembler.ts";
+import {
   transformWorker,
   transformWorkerKey,
-  type AssemblyRunInput,
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
