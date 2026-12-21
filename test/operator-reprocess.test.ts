@@ -855,164 +855,152 @@ test("reprocess enforces owner, generation, enabled, storage marker, conflict, s
   );
 });
 
-test(
-  "assembled dataset reprocess recovers rejected assembled archive without re-fetching sources or re-assembling",
-  {
-    skip: "joined datasets run end to end again once fetching and transforms use the county database",
-  },
-  async (t) => {
-    const root = await tmpRoot(t, "reprocess-assembled-");
-    const listA = join(root, "assessor.csv");
-    const listP = join(root, "permits.csv");
-    await writeFile(listA, "parcel_id\nH-1\n");
-    await writeFile(listP, "parcel_id\nH-1\n");
+// Runs again once fetching and transforms use the county database.
+test.skip("assembled dataset reprocess recovers rejected assembled archive without re-fetching sources or re-assembling", async (t) => {
+  const root = await tmpRoot(t, "reprocess-assembled-");
+  const listA = join(root, "assessor.csv");
+  const listP = join(root, "permits.csv");
+  await writeFile(listA, "parcel_id\nH-1\n");
+  await writeFile(listP, "parcel_id\nH-1\n");
 
-    const plan = hillsboroughPlan(COMMIT_A);
-    let fetches = 0;
-    let assemblies = 0;
-    let rejectEnrichedTax = true;
-    const txCalls: Record<string, number> = {};
-    const { cli: pubCli } = fakePublishCli(planReport(plan));
+  const plan = hillsboroughPlan(COMMIT_A);
+  let fetches = 0;
+  let assemblies = 0;
+  let rejectEnrichedTax = true;
+  const txCalls: Record<string, number> = {};
+  const { cli: pubCli } = fakePublishCli(planReport(plan));
 
-    const cli: Cli = async (args, timeout, env) => {
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        fetches++;
-        return handleFakeFetch(args, (row) => row);
-      }
-      if (args[0] === "prepare" && args[1] === "assemble") {
-        assemblies++;
-        const inputsPath = cliFlag(args, "--inputs");
-        const outDir = cliFlag(args, "--output");
-        const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
-          inputs: {
-            source_id: string;
-            key: string;
-            ref: string;
-            sha256: string;
-          }[];
-        };
-        const digest = sha256("H-1");
-        const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
-        await mkdir(join(outDir, "records", digest.slice(0, 2)), {
-          recursive: true,
+  const cli: Cli = async (args, timeout, env) => {
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      fetches++;
+      return handleFakeFetch(args, (row) => row);
+    }
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      assemblies++;
+      const inputsPath = cliFlag(args, "--inputs");
+      const outDir = cliFlag(args, "--output");
+      const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
+        inputs: {
+          source_id: string;
+          key: string;
+          ref: string;
+          sha256: string;
+        }[];
+      };
+      const digest = sha256("H-1");
+      const rel = `records/${digest.slice(0, 2)}/${digest}.zip`;
+      await mkdir(join(outDir, "records", digest.slice(0, 2)), {
+        recursive: true,
+      });
+      const payload = "assembled:H-1";
+      await writeFile(join(outDir, rel), payload);
+      await writeFile(
+        join(outDir, "index.jsonl"),
+        JSON.stringify({
+          record_key: "H-1",
+          archive: rel,
+          archive_sha256: sha256(payload),
+          captures: manifest.inputs.length,
+          sources: manifest.inputs.map((i) => ({
+            source_id: i.source_id,
+            key: i.key,
+            ref: i.ref,
+            sha256: i.sha256,
+          })),
+        }) + "\n",
+      );
+      return fakeAssembleReport({
+        state: "FL",
+        county: "Hillsborough",
+        dataset: "parcel_enriched",
+        assembler: "by_parcel",
+        inputsPath,
+        outDir,
+        commit: env!.ELEPHANT_CLI_CONFIGURATIONS_REF!,
+        count: 1,
+        sources: { assessor: 1, permits: 1 },
+      });
+    }
+    if (args[0] === "transform") {
+      const tid = cliFlag(args, "--transform");
+      txCalls[tid] = (txCalls[tid] ?? 0) + 1;
+      const inputZip = cliFlag(args, "--input-zip");
+      const meta = {
+        transform: tid,
+        dataset: tid === "county" ? "parcel_detail" : "parcel_enriched",
+        dataGroup:
+          tid === "county"
+            ? "County"
+            : tid === "enriched_tax"
+              ? "Tax"
+              : "Sales History",
+        state: "FL",
+        county: "Hillsborough",
+        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+      };
+      if (tid === "enriched_tax" && rejectEnrichedTax)
+        return outcomeReport({
+          inputZip,
+          ...meta,
+          outcome: "rejected",
+          reason: "NO_HOUSE_NUMBER",
         });
-        const payload = "assembled:H-1";
-        await writeFile(join(outDir, rel), payload);
-        await writeFile(
-          join(outDir, "index.jsonl"),
-          JSON.stringify({
-            record_key: "H-1",
-            archive: rel,
-            archive_sha256: sha256(payload),
-            captures: manifest.inputs.length,
-            sources: manifest.inputs.map((i) => ({
-              source_id: i.source_id,
-              key: i.key,
-              ref: i.ref,
-              sha256: i.sha256,
-            })),
-          }) + "\n",
-        );
-        return fakeAssembleReport({
-          state: "FL",
-          county: "Hillsborough",
-          dataset: "parcel_enriched",
-          assembler: "by_parcel",
-          inputsPath,
-          outDir,
-          commit: env!.ELEPHANT_CLI_CONFIGURATIONS_REF!,
-          count: 1,
-          sources: { assessor: 1, permits: 1 },
-        });
-      }
-      if (args[0] === "transform") {
-        const tid = cliFlag(args, "--transform");
-        txCalls[tid] = (txCalls[tid] ?? 0) + 1;
-        const inputZip = cliFlag(args, "--input-zip");
-        const meta = {
-          transform: tid,
-          dataset: tid === "county" ? "parcel_detail" : "parcel_enriched",
-          dataGroup:
-            tid === "county"
-              ? "County"
-              : tid === "enriched_tax"
-                ? "Tax"
-                : "Sales History",
-          state: "FL",
-          county: "Hillsborough",
-          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-        };
-        if (tid === "enriched_tax" && rejectEnrichedTax)
-          return outcomeReport({
-            inputZip,
-            ...meta,
-            outcome: "rejected",
-            reason: "NO_HOUSE_NUMBER",
-          });
-        const raw = await readFile(inputZip, "utf8");
-        await writeFile(cliFlag(args, "--output-zip"), `tx:${tid}:${raw}`);
-        return fakeTransformReport(meta);
-      }
-      if (args[0] === "validate") return validateOk();
-      return pubCli(args, timeout, env);
-    };
+      const raw = await readFile(inputZip, "utf8");
+      await writeFile(cliFlag(args, "--output-zip"), `tx:${tid}:${raw}`);
+      return fakeTransformReport(meta);
+    }
+    if (args[0] === "validate") return validateOk();
+    return pubCli(args, timeout, env);
+  };
 
-    const { c, h } = await setupSharedNode(
-      root,
-      "hillsborough",
-      hillsboroughConfig(listA, listP, 10),
-      cli,
-    );
-    await pinAndAdvance(h, c, ["assessor", "permits"]);
-    await drainAll(h);
-    assert.equal(fetches, 2);
-    assert.equal(assemblies, 1);
+  const { c, h } = await setupSharedNode(
+    root,
+    "hillsborough",
+    hillsboroughConfig(listA, listP, 10),
+    cli,
+  );
+  await pinAndAdvance(h, c, ["assessor", "permits"]);
+  await drainAll(h);
+  assert.equal(fetches, 2);
+  assert.equal(assemblies, 1);
 
-    const dsKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_A);
-    const assembledId = (await listWork(h, dsKey, "enriched_tax", ["rejected"]))
-      .items[0].archiveId;
-    const enrichedTaxKey = transformWorkerKey(
-      "12057",
-      "parcel_enriched",
-      "enriched_tax",
-      COMMIT_A,
-    );
+  const dsKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_A);
+  const assembledId = (await listWork(h, dsKey, "enriched_tax", ["rejected"]))
+    .items[0].archiveId;
+  const enrichedTaxKey = transformWorkerKey(
+    "12057",
+    "parcel_enriched",
+    "enriched_tax",
+    COMMIT_A,
+  );
 
-    // Raw source archive rejected when passed to assembled transform worker.
-    const srcList = await h.invoke<{ archiveIds: string[] }>(
-      "DatasetTracker",
-      dsKey,
-      "listSourceInputs",
-      { sourceId: "assessor" },
-    );
-    await assert.rejects(
-      reprocess(h, enrichedTaxKey, srcList.archiveIds[0], "op-wrong-src", {
-        county: "hillsborough",
-      }),
-      rejectsWith(409),
-    );
-
-    rejectEnrichedTax = false;
-    const res = await reprocess(h, enrichedTaxKey, assembledId, "op-asm-1", {
+  // Raw source archive rejected when passed to assembled transform worker.
+  const srcList = await h.invoke<{ archiveIds: string[] }>(
+    "DatasetTracker",
+    dsKey,
+    "listSourceInputs",
+    { sourceId: "assessor" },
+  );
+  await assert.rejects(
+    reprocess(h, enrichedTaxKey, srcList.archiveIds[0], "op-wrong-src", {
       county: "hillsborough",
-    });
-    assert.equal(res.woken, true);
-    await drainAll(h);
+    }),
+    rejectsWith(409),
+  );
 
-    assert.equal(fetches, 2);
-    assert.equal(assemblies, 1);
-    assert.deepEqual(txCalls, {
-      county: 1,
-      enriched_tax: 2,
-      enriched_sales: 1,
-    });
-    assert.equal(
-      (await archiveStatus(h, assembledId)).cleanup.phase,
-      "deleted",
-    );
-    assert.equal(await outputsCount(h, "12057", "Tax", COMMIT_A), 1);
-  },
-);
+  rejectEnrichedTax = false;
+  const res = await reprocess(h, enrichedTaxKey, assembledId, "op-asm-1", {
+    county: "hillsborough",
+  });
+  assert.equal(res.woken, true);
+  await drainAll(h);
+
+  assert.equal(fetches, 2);
+  assert.equal(assemblies, 1);
+  assert.deepEqual(txCalls, { county: 1, enriched_tax: 2, enriched_sales: 1 });
+  assert.equal((await archiveStatus(h, assembledId)).cleanup.phase, "deleted");
+  assert.equal(await outputsCount(h, "12057", "Tax", COMMIT_A), 1);
+});
 
 async function setupRejectedTax(
   t: test.TestContext,

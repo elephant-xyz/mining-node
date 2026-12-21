@@ -465,273 +465,254 @@ test("binds verification subset digest into planFingerprint without raw selector
   );
 });
 
-test(
-  "binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged",
-  {
-    skip: "joined datasets run end to end again once fetching and transforms use the county database",
-  },
-  async (t) => {
-    const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-subset-"));
-    t.after(() => rm(tmp, { recursive: true, force: true }));
-    const storageRoot = join(tmp, "storage");
-    const workRoot = join(tmp, "work");
-    const rawIds = ["RAW001", "RAW002"];
+// Runs again once fetching and transforms use the county database.
+test.skip("binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged", async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-subset-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const storageRoot = join(tmp, "storage");
+  const workRoot = join(tmp, "work");
+  const rawIds = ["RAW001", "RAW002"];
 
-    const normalCfg = makeConfig(
+  const normalCfg = makeConfig(
+    {
+      hillsborough: sharedCounty({ publish: { enabled: true, dryRun: false } }),
+    },
+    storageRoot,
+  );
+  const hillsSubset = (ids: string[]) =>
+    makeConfig(
       {
         hillsborough: sharedCounty({
-          publish: { enabled: true, dryRun: false },
-        }),
-      },
-      storageRoot,
-    );
-    const hillsSubset = (ids: string[]) =>
-      makeConfig(
-        {
-          hillsborough: sharedCounty({
-            sources: {
-              layer_a: { params: { verification_ids: ids } },
-              sales_zip: {
-                params: { url: "https://downloads.example.org/sales.zip" },
-              },
+          sources: {
+            layer_a: { params: { verification_ids: ids } },
+            sales_zip: {
+              params: { url: "https://downloads.example.org/sales.zip" },
             },
-            assembly: { parcels: { params: { verification_ids: ids } } },
-            publish: { enabled: true, dryRun: true },
-          }),
-        },
-        storageRoot,
-      );
-    const subsetCfg = hillsSubset(rawIds);
-
-    // 1. ownerMarker stays byte-for-byte unchanged for normal counties and stores only a digest for subset counties.
-    const normalMarker = ownerMarker(normalCfg.counties.hillsborough);
-    const subsetMarker = ownerMarker(subsetCfg.counties.hillsborough);
-    assert.equal(
-      normalMarker.toString("utf8"),
-      JSON.stringify({ nodeId: "studio", generation: 1 }),
-    );
-    assert.notEqual(
-      subsetMarker.toString("utf8"),
-      normalMarker.toString("utf8"),
-    );
-    assert.doesNotMatch(subsetMarker.toString("utf8"), /RAW001|RAW002/);
-    const parsedMarker = JSON.parse(subsetMarker.toString("utf8")) as {
-      verificationSubset?: string;
-    };
-    assert.match(parsedMarker.verificationSubset ?? "", /^[0-9a-f]{64}$/);
-
-    const hillsPlan = bulkAssembledPlan("Hillsborough", "12057", {
-      layer_a: { mode: "bulk", host: "services.example.org" },
-      sales_zip: { mode: "bulk", host: "downloads.example.org" },
-    });
-
-    const observedPrepareParams: Record<string, unknown> = {};
-    let observedAssembleParams: unknown;
-    const fakeCli: Cli = async (args) => {
-      if (args[0] === "prepare" && args.includes("--plan"))
-        return { ok: true, report: toCliPlanReport(hillsPlan) };
-      if (args[0] === "prepare" && args[1] === "fetch") {
-        const sourceId = cliFlag(args, "--source");
-        observedPrepareParams[sourceId] = await readParams(args);
-        await writeFile(cliFlag(args, "--output-zip"), `bulk:${sourceId}`);
-        return { ok: true, report: { command: "prepare", fetched: 1 } };
-      }
-      if (args[0] === "prepare" && args[1] === "assemble") {
-        observedAssembleParams = await readParams(args);
-        const outDir = cliFlag(args, "--output");
-        const inputsPath = cliFlag(args, "--inputs");
-        const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
-          inputs: Parameters<typeof indexSource>[0][];
-        };
-        await writeFakeAssemblyOutput(outDir, [
-          {
-            recordKey: "parcel-RAW001",
-            payload: `{"id":"RAW001"}`,
-            sources: manifest.inputs.map(indexSource),
           },
-        ]);
-        return fakeAssembleReport({
-          state: "FL",
-          county: "hillsborough",
-          dataset: "parcels",
-          assembler: "by_parcel",
-          inputsPath,
-          outDir,
-          commit: COMMIT_A,
-          count: 1,
-          sources: { layer_a: 1, sales_zip: 1 },
-        });
-      }
-      throw Error("Unexpected CLI call: " + args.join(" "));
-    };
-
-    let activeCfg = subsetCfg;
-    const h = boot({
-      initial: activeCfg,
-      load: async () => activeCfg,
-      root: workRoot,
-      cli: fakeCli,
-    });
-
-    // 2. Reconcile, acquire both bulk sources, and assemble — selectors pass verbatim.
-    await h.invoke("HarvestFleet", "studio", "reconcile");
-    const diskOwner = await readFile(
-      join(storageRoot, ownerKey("hillsborough")),
-      "utf8",
-    );
-    assert.equal(diskOwner, subsetMarker.toString("utf8"));
-    assert.doesNotMatch(diskOwner, /RAW001|RAW002/);
-
-    const sourceMsgs = h.sent.filter((m) => m.to === "SourceWorker");
-    assert.equal(sourceMsgs.length, 2);
-    for (const m of sourceMsgs) await h.invoke(m.to, m.key, m.method, m.input);
-    assert.deepEqual(observedPrepareParams.layer_a, {
-      verification_ids: rawIds,
-    });
-    assert.deepEqual(observedPrepareParams.sales_zip, {
-      url: "https://downloads.example.org/sales.zip",
-    });
-
-    const asmKey = datasetTrackerKey("12057", "parcels", COMMIT_A);
-    for (let i = 0; i < 12; i++) {
-      const asmMsg = h.sent.find((m) => m.to === "DatasetAssembler");
-      if (!asmMsg) break;
-      h.sent.splice(h.sent.indexOf(asmMsg), 1);
-      await h.invoke(asmMsg.to, asmMsg.key, asmMsg.method, asmMsg.input);
-    }
-    assert.deepEqual(observedAssembleParams, { verification_ids: rawIds });
-    assert.equal(
-      (await h.invoke<{ phase?: string }>("DatasetAssembler", asmKey, "status"))
-        ?.phase,
-      "done",
-    );
-    const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
-    assert.ok(cleanupMsgs.length > 0);
-
-    // 3a. Live reload removing verification_ids fails closed without overwriting pinnedPlan.
-    h.sent.length = 0;
-    activeCfg = normalCfg;
-    await h.invoke("HarvestFleet", "studio", "reconcile");
-    assert.match(
-      (await fleetCounties(h)).hillsborough,
-      /^config error:.*verification subset/i,
-    );
-    assert.equal(h.sent.length, 0);
-    const pinnedAfterRemove = await h.invoke<{ fingerprint: string } | null>(
-      "HarvestFleet",
-      "studio",
-      "pinnedPlan",
-      "hillsborough",
-    );
-    assert.equal(pinnedAfterRemove?.fingerprint, fp(subsetCfg, "hillsborough"));
-
-    // 3b. Changing selected IDs fails closed without leaking IDs.
-    activeCfg = hillsSubset(["RAW001", "RAW999"]);
-    await h.invoke("HarvestFleet", "studio", "reconcile");
-    const afterChange = (await fleetCounties(h)).hillsborough;
-    assert.match(afterChange, /^config error:.*verification subset/i);
-    assert.doesNotMatch(afterChange, /RAW001|RAW002|RAW999/);
-    assert.equal(h.sent.length, 0);
-
-    // 3c. Even if county entry is renamed and owner marker deleted, same Restate fails closed by canonical FIPS.
-    await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
-    activeCfg = makeConfig(
-      {
-        "hillsborough-full": sharedCounty({
-          fips: "12057",
-          publish: { enabled: true, dryRun: false },
+          assembly: { parcels: { params: { verification_ids: ids } } },
+          publish: { enabled: true, dryRun: true },
         }),
       },
       storageRoot,
     );
-    await h.invoke("HarvestFleet", "studio", "reconcile");
-    assert.match(
-      (await fleetCounties(h))["hillsborough-full"],
-      /^config error:.*verification subset/i,
-    );
-    assert.equal(h.sent.length, 0);
+  const subsetCfg = hillsSubset(rawIds);
 
-    // 3d. Fresh Restate restart pointing at storage with subset owner marker fails closed on owner mismatch.
-    await writeFile(join(storageRoot, ownerKey("hillsborough")), subsetMarker);
-    const hRestart = boot({
-      initial: normalCfg,
-      root: workRoot,
-      cli: fakeCli,
-    });
-    await hRestart.invoke("HarvestFleet", "studio", "reconcile");
-    assert.equal(
-      (await fleetCounties(hRestart)).hillsborough,
-      "owner mismatch",
-    );
-    assert.equal(hRestart.sent.length, 0);
+  // 1. ownerMarker stays byte-for-byte unchanged for normal counties and stores only a digest for subset counties.
+  const normalMarker = ownerMarker(normalCfg.counties.hillsborough);
+  const subsetMarker = ownerMarker(subsetCfg.counties.hillsborough);
+  assert.equal(
+    normalMarker.toString("utf8"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  assert.notEqual(subsetMarker.toString("utf8"), normalMarker.toString("utf8"));
+  assert.doesNotMatch(subsetMarker.toString("utf8"), /RAW001|RAW002/);
+  const parsedMarker = JSON.parse(subsetMarker.toString("utf8")) as {
+    verificationSubset?: string;
+  };
+  assert.match(parsedMarker.verificationSubset ?? "", /^[0-9a-f]{64}$/);
 
-    // 3e. Reverse: county-wide run rejects adding verification_ids on same Restate and on fresh Restate with same storage.
-    const normalStorage = join(tmp, "normal-storage");
-    const normalWork = join(tmp, "normal-work");
-    let normalActive = makeConfig(
-      {
-        hillsborough: sharedCounty({
-          publish: { enabled: true, dryRun: false },
-        }),
-      },
-      normalStorage,
-    );
-    const hNormal = boot({
-      initial: normalActive,
-      load: async () => normalActive,
-      root: normalWork,
-      cli: fakeCli,
-    });
-    await hNormal.invoke("HarvestFleet", "studio", "reconcile");
-    assert.equal(
-      await readFile(join(normalStorage, ownerKey("hillsborough")), "utf8"),
-      JSON.stringify({ nodeId: "studio", generation: 1 }),
-    );
-    hNormal.sent.length = 0;
-    normalActive = makeConfig(
-      { hillsborough: sharedCounty(subsetOverrides(rawIds)) },
-      normalStorage,
-    );
-    await hNormal.invoke("HarvestFleet", "studio", "reconcile");
-    assert.match(
-      (await fleetCounties(hNormal)).hillsborough,
-      /^config error:.*verification subset/i,
-    );
-    assert.equal(hNormal.sent.length, 0);
+  const hillsPlan = bulkAssembledPlan("Hillsborough", "12057", {
+    layer_a: { mode: "bulk", host: "services.example.org" },
+    sales_zip: { mode: "bulk", host: "downloads.example.org" },
+  });
 
-    const hFreshSubset = boot({
-      initial: normalActive,
-      root: normalWork,
-      cli: fakeCli,
-    });
-    await hFreshSubset.invoke("HarvestFleet", "studio", "reconcile");
-    assert.equal(
-      (await fleetCounties(hFreshSubset)).hillsborough,
-      "owner mismatch",
+  const observedPrepareParams: Record<string, unknown> = {};
+  let observedAssembleParams: unknown;
+  const fakeCli: Cli = async (args) => {
+    if (args[0] === "prepare" && args.includes("--plan"))
+      return { ok: true, report: toCliPlanReport(hillsPlan) };
+    if (args[0] === "prepare" && args[1] === "fetch") {
+      const sourceId = cliFlag(args, "--source");
+      observedPrepareParams[sourceId] = await readParams(args);
+      await writeFile(cliFlag(args, "--output-zip"), `bulk:${sourceId}`);
+      return { ok: true, report: { command: "prepare", fetched: 1 } };
+    }
+    if (args[0] === "prepare" && args[1] === "assemble") {
+      observedAssembleParams = await readParams(args);
+      const outDir = cliFlag(args, "--output");
+      const inputsPath = cliFlag(args, "--inputs");
+      const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
+        inputs: Parameters<typeof indexSource>[0][];
+      };
+      await writeFakeAssemblyOutput(outDir, [
+        {
+          recordKey: "parcel-RAW001",
+          payload: `{"id":"RAW001"}`,
+          sources: manifest.inputs.map(indexSource),
+        },
+      ]);
+      return fakeAssembleReport({
+        state: "FL",
+        county: "hillsborough",
+        dataset: "parcels",
+        assembler: "by_parcel",
+        inputsPath,
+        outDir,
+        commit: COMMIT_A,
+        count: 1,
+        sources: { layer_a: 1, sales_zip: 1 },
+      });
+    }
+    throw Error("Unexpected CLI call: " + args.join(" "));
+  };
+
+  let activeCfg = subsetCfg;
+  const h = boot({
+    initial: activeCfg,
+    load: async () => activeCfg,
+    root: workRoot,
+    cli: fakeCli,
+  });
+
+  // 2. Reconcile, acquire both bulk sources, and assemble — selectors pass verbatim.
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const diskOwner = await readFile(
+    join(storageRoot, ownerKey("hillsborough")),
+    "utf8",
+  );
+  assert.equal(diskOwner, subsetMarker.toString("utf8"));
+  assert.doesNotMatch(diskOwner, /RAW001|RAW002/);
+
+  const sourceMsgs = h.sent.filter((m) => m.to === "SourceWorker");
+  assert.equal(sourceMsgs.length, 2);
+  for (const m of sourceMsgs) await h.invoke(m.to, m.key, m.method, m.input);
+  assert.deepEqual(observedPrepareParams.layer_a, { verification_ids: rawIds });
+  assert.deepEqual(observedPrepareParams.sales_zip, {
+    url: "https://downloads.example.org/sales.zip",
+  });
+
+  const asmKey = datasetTrackerKey("12057", "parcels", COMMIT_A);
+  for (let i = 0; i < 12; i++) {
+    const asmMsg = h.sent.find((m) => m.to === "DatasetAssembler");
+    if (!asmMsg) break;
+    h.sent.splice(h.sent.indexOf(asmMsg), 1);
+    await h.invoke(asmMsg.to, asmMsg.key, asmMsg.method, asmMsg.input);
+  }
+  assert.deepEqual(observedAssembleParams, { verification_ids: rawIds });
+  assert.equal(
+    (await h.invoke<{ phase?: string }>("DatasetAssembler", asmKey, "status"))
+      ?.phase,
+    "done",
+  );
+  const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
+  assert.ok(cleanupMsgs.length > 0);
+
+  // 3a. Live reload removing verification_ids fails closed without overwriting pinnedPlan.
+  h.sent.length = 0;
+  activeCfg = normalCfg;
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.match(
+    (await fleetCounties(h)).hillsborough,
+    /^config error:.*verification subset/i,
+  );
+  assert.equal(h.sent.length, 0);
+  const pinnedAfterRemove = await h.invoke<{ fingerprint: string } | null>(
+    "HarvestFleet",
+    "studio",
+    "pinnedPlan",
+    "hillsborough",
+  );
+  assert.equal(pinnedAfterRemove?.fingerprint, fp(subsetCfg, "hillsborough"));
+
+  // 3b. Changing selected IDs fails closed without leaking IDs.
+  activeCfg = hillsSubset(["RAW001", "RAW999"]);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const afterChange = (await fleetCounties(h)).hillsborough;
+  assert.match(afterChange, /^config error:.*verification subset/i);
+  assert.doesNotMatch(afterChange, /RAW001|RAW002|RAW999/);
+  assert.equal(h.sent.length, 0);
+
+  // 3c. Even if county entry is renamed and owner marker deleted, same Restate fails closed by canonical FIPS.
+  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
+  activeCfg = makeConfig(
+    {
+      "hillsborough-full": sharedCounty({
+        fips: "12057",
+        publish: { enabled: true, dryRun: false },
+      }),
+    },
+    storageRoot,
+  );
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.match(
+    (await fleetCounties(h))["hillsborough-full"],
+    /^config error:.*verification subset/i,
+  );
+  assert.equal(h.sent.length, 0);
+
+  // 3d. Fresh Restate restart pointing at storage with subset owner marker fails closed on owner mismatch.
+  await writeFile(join(storageRoot, ownerKey("hillsborough")), subsetMarker);
+  const hRestart = boot({
+    initial: normalCfg,
+    root: workRoot,
+    cli: fakeCli,
+  });
+  await hRestart.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal((await fleetCounties(hRestart)).hillsborough, "owner mismatch");
+  assert.equal(hRestart.sent.length, 0);
+
+  // 3e. Reverse: county-wide run rejects adding verification_ids on same Restate and on fresh Restate with same storage.
+  const normalStorage = join(tmp, "normal-storage");
+  const normalWork = join(tmp, "normal-work");
+  let normalActive = makeConfig(
+    {
+      hillsborough: sharedCounty({ publish: { enabled: true, dryRun: false } }),
+    },
+    normalStorage,
+  );
+  const hNormal = boot({
+    initial: normalActive,
+    load: async () => normalActive,
+    root: normalWork,
+    cli: fakeCli,
+  });
+  await hNormal.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(
+    await readFile(join(normalStorage, ownerKey("hillsborough")), "utf8"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
+  );
+  hNormal.sent.length = 0;
+  normalActive = makeConfig(
+    { hillsborough: sharedCounty(subsetOverrides(rawIds)) },
+    normalStorage,
+  );
+  await hNormal.invoke("HarvestFleet", "studio", "reconcile");
+  assert.match(
+    (await fleetCounties(hNormal)).hillsborough,
+    /^config error:.*verification subset/i,
+  );
+  assert.equal(hNormal.sent.length, 0);
+
+  const hFreshSubset = boot({
+    initial: normalActive,
+    root: normalWork,
+    cli: fakeCli,
+  });
+  await hFreshSubset.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(
+    (await fleetCounties(hFreshSubset)).hillsborough,
+    "owner mismatch",
+  );
+  assert.equal(hFreshSubset.sent.length, 0);
+
+  // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
+  const replayCleanup = () =>
+    h.invoke<{ outcome: string }>(
+      cleanupMsgs[0].to,
+      cleanupMsgs[0].key,
+      cleanupMsgs[0].method,
+      cleanupMsgs[0].input,
     );
-    assert.equal(hFreshSubset.sent.length, 0);
+  await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
+  activeCfg = normalCfg;
+  assert.equal((await replayCleanup()).outcome, "owner_changed");
 
-    // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
-    const replayCleanup = () =>
-      h.invoke<{ outcome: string }>(
-        cleanupMsgs[0].to,
-        cleanupMsgs[0].key,
-        cleanupMsgs[0].method,
-        cleanupMsgs[0].input,
-      );
-    await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
-    activeCfg = normalCfg;
-    assert.equal((await replayCleanup()).outcome, "owner_changed");
-
-    // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
-    activeCfg = subsetCfg;
-    await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
-    await mkdir(join(storageRoot, ownerKey("hillsborough")), {
-      recursive: true,
-    });
-    await assert.rejects(replayCleanup);
-  },
-);
+  // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
+  activeCfg = subsetCfg;
+  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
+  await mkdir(join(storageRoot, ownerKey("hillsborough")), { recursive: true });
+  await assert.rejects(replayCleanup);
+});
 
 test("SharedPublisher isolates verification drafts, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-pub-"));
