@@ -67,6 +67,7 @@ import {
   type CleanupOwnerCheck,
   type InputCleanupRequest,
 } from "./input-cleanup.ts";
+import { openCountyDb, type CountyDb } from "./county-db.ts";
 import {
   datasetAssembler,
   type AssemblyRunInput,
@@ -608,13 +609,31 @@ export function services(
         ),
       )
       .wake(msg);
+  const countyDbs = new Map<string, CountyDb>();
+  const countyDb = (fips: string) => {
+    const db = countyDbs.get(fips) ?? openCountyDb(root, fips);
+    countyDbs.set(fips, db);
+    return db;
+  };
   const assembler = datasetAssembler({
     root,
     artifacts,
+    countyDb,
     verify,
     resolve: resolveSharedCli,
-    dispatchTransform,
-    dispatchCleanup,
+    // TODO on merge: RecordFeeder and the deletion of finished inputs come
+    // with src/record-workflow.ts.
+    feedRecords: (ctx, msg) =>
+      ctx.genericSend({
+        service: "RecordFeeder",
+        method: "run",
+        key: msg.plan.fips,
+        parameter: msg,
+        inputSerde: r.serde.json,
+      }),
+    deleteInput: async () => {
+      throw Error("Input deletion is not connected yet");
+    },
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -1029,11 +1048,7 @@ export function services(
                   datasetId,
                   plan.configCommit,
                 );
-                const trackerStatus = await ctx
-                  .objectClient(datasetTracker, tKey)
-                  .status();
-                if (!trackerStatus) continue;
-                if (dataset.assemble && trackerStatus.assemblyReady) {
+                if (dataset.assemble) {
                   const asmStatus = await ctx
                     .objectClient(assembler, tKey)
                     .status();
@@ -1044,6 +1059,10 @@ export function services(
                   )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
                 }
+                const trackerStatus = await ctx
+                  .objectClient(datasetTracker, tKey)
+                  .status();
+                if (!trackerStatus) continue;
                 for (const [transformId, tx] of Object.entries(
                   plan.transforms,
                 )) {
@@ -1206,6 +1225,9 @@ export function services(
       gc.collector,
       gc.sweep,
     ],
-    close: () => Promise.all(runners.map((runner) => runner.close())),
+    close: async () => {
+      for (const db of countyDbs.values()) db.$client.close();
+      await Promise.all(runners.map((runner) => runner.close()));
+    },
   };
 }

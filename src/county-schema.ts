@@ -96,6 +96,12 @@ export const records = sqliteTable(
   },
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
+    index("records_delivery").on(
+      t.sourceId,
+      t.configCommit,
+      t.registeredAt,
+      t.archiveId,
+    ),
     index("records_dataset").on(t.datasetId, t.configCommit),
   ],
 );

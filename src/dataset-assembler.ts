@@ -4,35 +4,45 @@ import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
+  and,
+  eq as is,
+  exists,
+  inArray,
+  isNull,
+  notExists,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
+import {
   hashStream,
   inspectArtifactFile,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
+import { countyMigrated, type CountyDb } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { datasets, records, steps } from "./county-schema.ts";
 import {
   asRecord,
   assertCanonicalReportCounty,
   backoff,
   checkNoReportError,
-  cleanupRequest,
   eq,
   errText,
   guardedRun,
   isOwner,
   PAGE_SIZE,
-  type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import {
-  datasetTracker,
+  assembleConsumerId,
+  assembledArchiveKey,
+  buildConsumer,
   datasetTrackerKey,
-  inputArchive,
   SHA256_HEX_RE,
-  type ArchiveRef,
   type DatasetMeta,
-  type StorageArchiveRef,
 } from "./input-state.ts";
-import type { InputCleanupRequest } from "./input-cleanup.ts";
 import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { SharedCounty } from "./source-worker.ts";
@@ -60,6 +70,8 @@ export type AssemblyJobState = {
   attempts: number;
   sourceIdx: number;
   sourceOffset: number;
+  /** Last source record handled, so the next page need not skip from the start. */
+  cursor?: string;
   snapshotCounts?: Record<string, number>;
   declaredCount?: number;
   indexSha256?: string;
@@ -100,7 +112,7 @@ type AssemblyIndexRecord = {
 export function validateAssemblyReport(
   raw: unknown,
   plan: CountyPlan,
-  meta: DatasetMeta,
+  meta: Pick<DatasetMeta, "datasetId" | "assemble" | "sources">,
   snapshotCounts: Record<string, number>,
 ): { count: number } {
   const report = asRecord(raw, "prepare assemble report");
@@ -395,13 +407,54 @@ function freshJob(
   };
 }
 
+/** Deletes one input ZIP and records it. A repeated call must be harmless. */
+export type DeleteInput = (
+  db: CountyDb,
+  archiveId: string,
+  verifyOwner: () => Promise<void>,
+) => Promise<void>;
+
+const datasetRow = (datasetId: string, configCommit: string) =>
+  and(
+    is(datasets.datasetId, datasetId),
+    is(datasets.configCommit, configCommit),
+  );
+
+/** Records of one source that this dataset reads. */
+function inputsOf(
+  db: CountyDb,
+  datasetId: string,
+  sourceId: string,
+  configCommit: string,
+): SQL | undefined {
+  return and(
+    is(records.sourceId, sourceId),
+    is(records.configCommit, configCommit),
+    exists(
+      db
+        .select({ one: sql`1` })
+        .from(steps)
+        .where(
+          and(
+            is(steps.archiveId, records.archiveId),
+            is(steps.consumerId, assembleConsumerId(datasetId)),
+          ),
+        ),
+    ),
+  );
+}
+
 export function datasetAssembler(deps: {
   root: string;
   artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
-  dispatchTransform: (ctx: r.ObjectContext, msg: TransformWakeInput) => void;
-  dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+  countyDb: (fips: string) => CountyDb;
+  feedRecords: (
+    ctx: r.ObjectContext,
+    msg: { c: SharedCounty; plan: CountyPlan },
+  ) => void;
+  deleteInput: DeleteInput;
 }) {
   const self: r.VirtualObjectDefinition<
     "DatasetAssembler",
@@ -413,9 +466,20 @@ export function datasetAssembler(deps: {
     name: "DatasetAssembler",
     options: { inactivityTimeout: { hours: 3 }, abortTimeout: { hours: 4 } },
     handlers: {
-      status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
-        ctx.get<AssemblyJobState>("job"),
-      ),
+      status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
+        const [fips, datasetId, configCommit] = ctx.key.split("~");
+        datasetTrackerKey(fips, datasetId, configCommit);
+        // The migration reads the job of the previous release here.
+        const old = await ctx.get<AssemblyJobState>("job");
+        if (!countyMigrated(deps.root, fips)) return old;
+        const row = deps
+          .countyDb(fips)
+          .select({ job: datasets.job })
+          .from(datasets)
+          .where(datasetRow(datasetId, configCommit))
+          .get();
+        return row?.job ?? null;
+      }),
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -437,47 +501,90 @@ export function datasetAssembler(deps: {
             : undefined;
           if (!plannedDataset?.assemble) return;
 
+          // Calls of the previous release can arrive before the migration ran.
+          if (
+            !(await ctx.run("check-migrated", async () =>
+              countyMigrated(deps.root, plan.fips),
+            ))
+          )
+            return;
+
           const verifyOwner = () => deps.verify(c);
           if (!(await isOwner(ctx, verifyOwner))) return;
 
           const now = await ctx.date.now();
-          let job = await ctx.get<AssemblyJobState>("job");
+          const db = deps.countyDb(plan.fips);
+          const thisDataset = datasetRow(datasetId, plan.configCommit);
+          const row = await ctx.run(
+            "load-job",
+            () => db.select().from(datasets).where(thisDataset).get() ?? null,
+          );
+          if (!row) return;
+          let job = row.job;
           if (job?.phase === "done" || job?.phase === "failed") return;
           if ((job?.blockedUntil ?? 0) > now) return;
-
-          const tracker = ctx.objectClient(datasetTracker, ctx.key);
-          const status = await tracker.status();
-          if (!status || !status.meta.assemble) return;
+          const { sources, assemble } = plannedDataset;
           if (
-            status.meta.configCommit !== plan.configCommit ||
-            status.meta.county.fips !== plan.fips ||
-            status.meta.datasetId !== datasetId
+            row.assembler !== assemble ||
+            JSON.stringify(row.sources) !== JSON.stringify(sources)
           )
             throw new r.TerminalError(
-              `DatasetTracker metadata mismatch on ${ctx.key}`,
+              `Conflicting dataset metadata for ${ctx.key}`,
             );
-          if (!status.assemblyReady) return;
-          if (status.assembly?.status === "completed") {
+          if (!sources.every((id) => Object.hasOwn(row.completedSources, id)))
+            return;
+
+          const save = (
+            next: AssemblyJobState,
+            fields?: Partial<typeof datasets.$inferInsert>,
+          ) =>
+            ctx.run("save-job", () => {
+              db.update(datasets)
+                .set({ job: next, updatedAt: next.updatedAt, ...fields })
+                .where(thisDataset)
+                .run();
+            });
+
+          if (row.status === "completed") {
             if (!job) return;
           } else if (
             !job?.phase ||
             !job.runId ||
-            ((status.assembly?.status === "ready" ||
-              status.assembly?.status === "failed") &&
-              job.committedRecords === 0)
+            (row.status !== "running" && job.committedRecords === 0)
           ) {
-            const asm = await tracker.setAssemblyStatus({ status: "running" });
-            job = freshJob(asm.attempts, {
-              runId: "asm-" + asm.attempts,
+            // A start that was cut short keeps its number and its snapshot.
+            const resumed = row.status === "running";
+            const attempts = (row.attempts ?? 0) + (resumed ? 0 : 1);
+            const snapshotCounts =
+              (resumed && row.snapshotCounts) ||
+              (await ctx.run("snapshot-inputs", () =>
+                Object.fromEntries(
+                  sources.map((id) => [
+                    id,
+                    db
+                      .$count(
+                        records,
+                        inputsOf(db, datasetId, id, plan.configCommit),
+                      )
+                      .sync(),
+                  ]),
+                ),
+              ));
+            job = freshJob(attempts, {
+              runId: "asm-" + attempts,
               phase: "stage",
-              snapshotCounts: asm.snapshotCounts,
+              snapshotCounts,
               updatedAt: now,
+            });
+            await save(job, {
+              status: "running",
+              attempts,
+              snapshotCounts,
+              lastError: null,
             });
           }
 
-          const meta = status.meta;
-          const snapshotCounts =
-            job.snapshotCounts ?? status.assembly?.snapshotCounts;
+          const snapshotCounts = job.snapshotCounts ?? row.snapshotCounts;
           if (!snapshotCounts)
             throw new r.TerminalError("Missing immutable assembly snapshot");
           const runId = job.runId!;
@@ -502,13 +609,14 @@ export function datasetAssembler(deps: {
             error: string,
             attempt: number,
             nextJob: AssemblyJobState = job!,
+            fields?: Partial<typeof datasets.$inferInsert>,
           ) => {
             const at = await ctx.date.now();
             const delay = backoff(c.retryMs, attempt);
             nextJob.blockedUntil = at + delay;
             nextJob.lastError = error;
             nextJob.updatedAt = at;
-            ctx.set("job", nextJob);
+            await save(nextJob, fields);
             ctx
               .objectSendClient(self, ctx.key)
               .run(input, r.rpc.sendOpts({ delay }));
@@ -516,17 +624,19 @@ export function datasetAssembler(deps: {
 
           const failAttempt = async (error: string) => {
             await cleanup();
-            await tracker.setAssemblyStatus({ status: "failed", error });
-            await park(error, job!.attempts, freshJob(job!.attempts));
+            await park(error, job!.attempts, freshJob(job!.attempts), {
+              status: "failed",
+              lastError: error,
+            });
           };
 
           const next = async () => {
             job!.updatedAt = await ctx.date.now();
-            ctx.set("job", job!);
+            await save(job!);
             ctx.objectSendClient(self, ctx.key).run(input);
           };
 
-          const retryCommitPage = async (error: string) => {
+          const retryPage = async (error: string) => {
             job!.commitRetries = (job!.commitRetries ?? 0) + 1;
             await park(error, job!.commitRetries);
           };
@@ -537,6 +647,7 @@ export function datasetAssembler(deps: {
             job!.rebuildAttempts = (job!.rebuildAttempts ?? 0) + 1;
             job!.sourceIdx = 0;
             job!.sourceOffset = 0;
+            delete job!.cursor;
             delete job!.scratchFailed;
             await park(error, job!.rebuildAttempts);
           };
@@ -545,72 +656,74 @@ export function datasetAssembler(deps: {
           // can never mix with already-registered partial results; recovery needs a new pin.
           const failClosed = async (error: string) => {
             await cleanup();
-            await tracker.setAssemblyStatus({ status: "failed", error });
             job!.phase = "failed";
             delete job!.blockedUntil;
             job!.lastError = error;
             job!.updatedAt = await ctx.date.now();
-            ctx.set("job", job!);
+            await save(job!, { status: "failed", lastError: error });
+          };
+
+          /** The next records of the snapshot, for staging or acknowledging. */
+          const readInputs = (sourceId: string, offset: number) =>
+            db
+              .select({
+                archiveId: records.archiveId,
+                recordKey: records.recordKey,
+                location: records.location,
+                sha256: records.sha256,
+                bytes: records.bytes,
+              })
+              .from(records)
+              .where(
+                and(
+                  inputsOf(db, datasetId, sourceId, plan.configCommit),
+                  job!.cursor === undefined
+                    ? undefined
+                    : sql`(${records.registeredAt}, ${records.archiveId}) > (select registered_at, archive_id from ${records} where archive_id = ${job!.cursor})`,
+                ),
+              )
+              .orderBy(records.registeredAt, records.archiveId)
+              .limit(Math.min(PAGE_SIZE, snapshotCounts[sourceId] - offset))
+              .offset(job!.cursor === undefined ? offset : 0)
+              .all();
+
+          /** Where the page after these inputs starts; none left means 0. */
+          const nextOffset = (
+            sourceId: string,
+            offset: number,
+            page: { count: number; cursor?: string },
+          ) => {
+            const next = offset + page.count;
+            const more = page.count > 0 && next < snapshotCounts[sourceId];
+            job!.cursor = more ? page.cursor : undefined;
+            return more ? next : 0;
           };
 
           const failStageOrAssemble = (error: string) =>
             job!.rebuildAttempts ? retryRebuild(error) : failAttempt(error);
 
           if (job.phase === "stage") {
-            if (job.sourceIdx < meta.sources.length) {
-              const sourceId = meta.sources[job.sourceIdx];
-              const page = await tracker.listSourceInputs({
-                sourceId,
-                offset: job.sourceOffset,
-                limit: PAGE_SIZE,
-              });
-              const stageItems: {
-                archiveId: string;
-                recordKey: string;
-                archive: ArchiveRef;
-              }[] = [];
-              for (const archiveId of page.archiveIds) {
-                const rec = await ctx
-                  .objectClient(inputArchive, archiveId)
-                  .status();
-                if (!rec)
-                  return void (await failStageOrAssemble(
-                    "Missing source InputArchive: " + archiveId,
-                  ));
-                if (
-                  rec.kind !== "source" ||
-                  rec.configCommit !== plan.configCommit ||
-                  rec.county.fips !== plan.fips ||
-                  rec.sourceId !== sourceId
-                )
-                  return void (await failStageOrAssemble(
-                    `Cross-pin/source InputArchive ${archiveId} rejected for ${sourceId}`,
-                  ));
-                stageItems.push({
-                  archiveId,
-                  recordKey: rec.recordKey,
-                  archive: rec.archive,
-                });
-              }
-
+            if (job.sourceIdx < sources.length) {
+              const sourceId = sources[job.sourceIdx];
               const stageRes = await guardedRun(
                 ctx,
                 "stage-page",
                 verifyOwner,
                 async () => {
                   await mkdir(pagesDir, { recursive: true });
+                  const inputs = readInputs(sourceId, job!.sourceOffset);
                   const entries: ManifestInputEntry[] = [];
-                  for (const item of stageItems) {
+                  for (const item of inputs) {
                     const relArchive = `inputs/${sourceId}/${item.archiveId}.zip`;
                     const mat = await deps.artifacts.materialize(
-                      item.archive,
+                      { kind: "storage", ...item },
                       join(runDir, relArchive),
                     );
                     entries.push({
                       source_id: sourceId,
                       key: item.recordKey,
                       archive: relArchive,
-                      ref: item.archive.location,
+                      ref: item.location,
                       sha256: mat.sha256,
                     });
                   }
@@ -621,18 +734,22 @@ export function datasetAssembler(deps: {
                     ),
                     entries,
                   );
+                  return {
+                    count: inputs.length,
+                    cursor: inputs.at(-1)?.archiveId,
+                  };
                 },
               );
               if (stageRes.outcome === "aborted") return;
               if (stageRes.outcome === "failed")
                 return void (await failStageOrAssemble(stageRes.error));
 
-              if (page.nextOffset !== null) {
-                job.sourceOffset = page.nextOffset;
-              } else {
-                job.sourceIdx++;
-                job.sourceOffset = 0;
-              }
+              job.sourceOffset = nextOffset(
+                sourceId,
+                job.sourceOffset,
+                stageRes.value,
+              );
+              if (!job.sourceOffset) job.sourceIdx++;
               return void (await next());
             }
 
@@ -645,7 +762,7 @@ export function datasetAssembler(deps: {
                   pagesDir,
                   manifestPath,
                   plan.configCommit,
-                  meta.sources,
+                  sources,
                   snapshotCounts,
                 ),
             );
@@ -697,7 +814,7 @@ export function datasetAssembler(deps: {
                 const { count } = validateAssemblyReport(
                   res.report,
                   plan,
-                  meta,
+                  { datasetId, assemble, sources },
                   snapshotCounts,
                 );
                 const indexIntegrity = await verifyAssembledIndex(
@@ -733,6 +850,7 @@ export function datasetAssembler(deps: {
           }
 
           if (job.phase === "commit") {
+            const storedAt = await ctx.date.now();
             const commitRes = await guardedRun(
               ctx,
               "commit-page",
@@ -792,111 +910,187 @@ export function datasetAssembler(deps: {
                   return { scratchError: errText(e) };
                 }
 
-                const entries: {
-                  recordKey: string;
-                  archive: StorageArchiveRef;
-                }[] = [];
+                const joined: (typeof records.$inferInsert)[] = [];
                 for (const { rec, abs, expected } of staged) {
                   await checkOwner();
-                  const committed = await deps.artifacts.putAssembledArchive(
-                    {
-                      fips: plan.fips,
-                      configCommit: plan.configCommit,
-                      datasetId,
-                      runId,
-                      recordKey: rec.record_key,
-                    },
+                  const identity = {
+                    configCommit: plan.configCommit,
+                    datasetId,
+                    runId,
+                    recordKey: rec.record_key,
+                  };
+                  const archiveId = assembledArchiveKey({
+                    fips: plan.fips,
+                    ...identity,
+                  });
+                  // Stored before a crash. Its transforms may have finished
+                  // and deleted the ZIP since, so do not bring it back.
+                  if (
+                    db.$count(records, is(records.archiveId, archiveId)).sync()
+                  )
+                    continue;
+                  const { archive } = await deps.artifacts.putAssembledArchive(
+                    { fips: plan.fips, ...identity },
                     abs,
                     expected,
                   );
-                  entries.push({
-                    recordKey: rec.record_key,
-                    archive: committed.archive,
+                  joined.push({
+                    archiveId,
+                    kind: "assembled",
+                    ...identity,
+                    location: archive.location,
+                    sha256: archive.sha256,
+                    bytes: archive.bytes,
+                    registeredAt: storedAt,
                   });
                 }
-                return {
-                  entries,
-                  nextByteOffset: page.nextByteOffset,
-                  eof: page.eof,
-                };
+                await checkOwner();
+                const {
+                  rebuildAttempts: _rebuilds,
+                  scratchFailed: _scratch,
+                  commitRetries: _retries,
+                  blockedUntil: _blocked,
+                  lastError: _error,
+                  ...rest
+                } = job!;
+                db.transaction((tx) => {
+                  for (const record of joined) {
+                    tx.insert(records).values(record).run();
+                    for (const target of row.transforms)
+                      tx.insert(steps)
+                        .values({
+                          archiveId: record.archiveId,
+                          configCommit: plan.configCommit,
+                          ...buildConsumer(
+                            { kind: "transform", datasetId, ...target },
+                            storedAt,
+                          ),
+                        })
+                        .run();
+                  }
+                  tx.update(datasets)
+                    .set({
+                      job: {
+                        ...rest,
+                        phase: page.eof ? "ack" : "commit",
+                        commitOffset: page.nextByteOffset,
+                        committedRecords: rest.committedRecords + staged.length,
+                        updatedAt: storedAt,
+                      },
+                      updatedAt: storedAt,
+                      ...(page.eof && {
+                        status: "completed" as const,
+                        lastError: null,
+                        completedAt: storedAt,
+                      }),
+                    })
+                    .where(thisDataset)
+                    .run();
+                });
+                return { stored: staged.length };
               },
             );
             if (commitRes.outcome === "aborted") return;
-            if (commitRes.outcome === "failed") {
-              return void (await (job.committedRecords > 0
-                ? retryCommitPage(commitRes.error)
-                : failAttempt(commitRes.error)));
-            }
-            if (commitRes.value.scratchError !== undefined) {
-              const err = commitRes.value.scratchError;
-              if (job.committedRecords === 0)
-                return void (await failAttempt(err));
+            const err =
+              commitRes.outcome === "failed"
+                ? commitRes.error
+                : commitRes.value.scratchError;
+            if (err !== undefined) {
+              // Ask the table: a crash can leave stored records that the job
+              // does not count yet, and a new run would join them again.
+              const anyStored = await ctx.run("any-stored", () =>
+                db
+                  .$count(
+                    records,
+                    and(
+                      is(records.datasetId, datasetId),
+                      is(records.configCommit, plan.configCommit),
+                      is(records.runId, runId),
+                    ),
+                  )
+                  .sync(),
+              );
+              if (!anyStored) return void (await failAttempt(err));
+              if (commitRes.outcome === "failed")
+                return void (await retryPage(err));
               if (!job.scratchFailed) {
                 job.scratchFailed = true;
-                return void (await retryCommitPage(err));
+                return void (await retryPage(err));
               }
               return void (await retryRebuild(err));
             }
 
-            const { entries, nextByteOffset, eof } = commitRes.value;
-            for (const entry of entries) {
-              await tracker.registerAssembledRecord({
-                runId,
-                recordKey: entry.recordKey,
-                archive: entry.archive,
-              });
-            }
-            if (entries.length > 0) {
-              for (const t of meta.transforms) {
-                deps.dispatchTransform(ctx, {
-                  c,
-                  plan,
-                  datasetId,
-                  transformId: t.transformId,
-                  publicationGroup: t.publicationGroup,
-                });
-              }
-            }
-
-            job.commitOffset = nextByteOffset;
-            job.committedRecords += entries.length;
-            if (eof) {
-              await tracker.setAssemblyStatus({ status: "completed" });
-              job.phase = "ack";
-            }
-            delete job.rebuildAttempts;
-            delete job.scratchFailed;
-            delete job.commitRetries;
-            delete job.blockedUntil;
-            delete job.lastError;
-            return void (await next());
+            if (commitRes.outcome === "ok" && commitRes.value.stored)
+              deps.feedRecords(ctx, { c, plan });
+            ctx.objectSendClient(self, ctx.key).run(input);
+            return;
           }
 
           if (job.phase === "ack") {
-            if (job.ackSourceIdx < meta.sources.length) {
-              const sourceId = meta.sources[job.ackSourceIdx];
-              const ack = await tracker.acknowledgeSourceInputs({
-                sourceId,
-                offset: job.ackOffset,
-                limit: PAGE_SIZE,
-              });
-              for (const item of ack.eligible) {
-                deps.dispatchCleanup(
-                  ctx,
-                  cleanupRequest(
-                    c,
-                    plan.configCommit,
-                    item.archiveId,
-                    item.archive,
-                  ),
-                );
-              }
-              if (ack.nextOffset !== null) {
-                job.ackOffset = ack.nextOffset;
-              } else {
-                job.ackSourceIdx++;
-                job.ackOffset = 0;
-              }
+            if (job.ackSourceIdx < sources.length) {
+              const sourceId = sources[job.ackSourceIdx];
+              const ackedAt = await ctx.date.now();
+              const ackRes = await guardedRun(
+                ctx,
+                "acknowledge-page",
+                verifyOwner,
+                async (checkOwner) => {
+                  const inputs = readInputs(sourceId, job!.ackOffset);
+                  const ids = inputs.map((x) => x.archiveId);
+                  db.update(steps)
+                    .set({
+                      status: "completed",
+                      lastError: null,
+                      updatedAt: ackedAt,
+                      completedAt: ackedAt,
+                    })
+                    .where(
+                      and(
+                        inArray(steps.archiveId, ids),
+                        is(steps.consumerId, assembleConsumerId(datasetId)),
+                      ),
+                    )
+                    .run();
+                  const unread = db
+                    .select({ archiveId: records.archiveId })
+                    .from(records)
+                    .where(
+                      and(
+                        inArray(records.archiveId, ids),
+                        or(
+                          isNull(records.cleanupPhase),
+                          is(records.cleanupPhase, "deleting"),
+                        ),
+                        notExists(
+                          db
+                            .select({ one: sql`1` })
+                            .from(steps)
+                            .where(
+                              and(
+                                is(steps.archiveId, records.archiveId),
+                                notInArray(steps.status, [
+                                  "completed",
+                                  "skipped",
+                                ]),
+                              ),
+                            ),
+                        ),
+                      ),
+                    )
+                    .all();
+                  for (const { archiveId } of unread)
+                    await deps.deleteInput(db, archiveId, checkOwner);
+                  return {
+                    count: inputs.length,
+                    cursor: inputs.at(-1)?.archiveId,
+                  };
+                },
+              );
+              if (ackRes.outcome === "aborted") return;
+              if (ackRes.outcome === "failed")
+                return void (await retryPage(ackRes.error));
+              job.ackOffset = nextOffset(sourceId, job.ackOffset, ackRes.value);
+              if (!job.ackOffset) job.ackSourceIdx++;
               return void (await next());
             }
             await ctx.run("cleanup-assembly-scratch", () =>
@@ -906,7 +1100,7 @@ export function datasetAssembler(deps: {
             delete job.lastError;
             delete job.blockedUntil;
             job.updatedAt = await ctx.date.now();
-            ctx.set("job", job);
+            await save(job);
           }
         },
       ),

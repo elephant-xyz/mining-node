@@ -456,7 +456,7 @@ export function isGenuineValidationFailure(
 export const backoff = (retryMs: number, attempt: number) =>
   Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (attempt - 1));
 
-export function cleanupRequest(
+function cleanupRequest(
   c: SharedCounty,
   configCommit: string,
   archiveId: string,
