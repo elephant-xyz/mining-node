@@ -390,7 +390,6 @@ async function setup(t: TestContext) {
     store: join(root, "store"),
     archive: createArchive(
       { provider: "filesystem", root: join(root, "store") },
-      join(root, "inv"),
       logs,
     ),
   };
@@ -511,7 +510,6 @@ test("the merge command merges older page sets once and skips them on rerun", as
   // Page sets stored before this change: pages and a receipt, no merge.
   const old = createArchive(
     { provider: "filesystem", root: store },
-    join(root, "inv"),
     join(root, "old"),
   );
   await old.save(row, parts, url, 1, 3);

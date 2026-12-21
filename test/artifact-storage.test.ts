@@ -12,13 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
-import { test, type TestContext } from "node:test";
-import {
-  GetObjectCommand,
-  PutObjectCommand,
-  S3Client,
-} from "@aws-sdk/client-s3";
+import { test } from "node:test";
 import {
   createArtifactStore,
   type ArtifactStore,
@@ -57,94 +51,6 @@ import {
 
 const sha256 = (data: Uint8Array | string) =>
   createHash("sha256").update(data).digest("hex");
-
-const preconditionFailed = () =>
-  Object.assign(new Error("PreconditionFailed"), {
-    name: "PreconditionFailed",
-    $metadata: { httpStatusCode: 412 },
-  });
-
-function chunkedBody(data: Buffer, chunkSize = 1024) {
-  async function* gen() {
-    for (let i = 0; i < data.length; i += chunkSize)
-      yield data.subarray(i, i + chunkSize);
-  }
-  const stream = Readable.from(gen());
-  // Ensure callers never buffer the full object via transformToByteArray().
-  (stream as unknown as Record<string, unknown>).transformToByteArray = () => {
-    throw Error("transformToByteArray must not be used for artifact streams");
-  };
-  return stream;
-}
-
-function mockS3(
-  t: TestContext,
-  bucket: string,
-  objects: Map<string, Buffer>,
-  hooks?: {
-    onArtifactPut?: (key: string, body: Readable) => Promise<void> | void;
-    afterArtifactWrite?: (key: string) => Promise<void> | void;
-    onArtifactGet?: (key: string) => void;
-  },
-) {
-  const uploadBodies: Readable[] = [];
-  t.mock.method(S3Client.prototype, "send", async (cmd: unknown) => {
-    if (cmd instanceof PutObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      const isArtifact = key.startsWith("artifacts/");
-      let data: Buffer;
-      if (isArtifact) {
-        assert.equal(cmd.input.IfNoneMatch, "*");
-        assert.equal(cmd.input.ContentType, "application/zip");
-        assert.ok(
-          cmd.input.Body instanceof Readable,
-          "Artifact S3 upload must stream from a Readable, not buffer",
-        );
-        uploadBodies.push(cmd.input.Body);
-        await hooks?.onArtifactPut?.(key, cmd.input.Body);
-        if (objects.has(key)) throw preconditionFailed();
-        const chunks: Buffer[] = [];
-        for await (const chunk of cmd.input.Body)
-          chunks.push(Buffer.from(chunk as Uint8Array));
-        data = Buffer.concat(chunks);
-        assert.equal(cmd.input.ContentLength, data.length);
-        assert.equal(
-          cmd.input.ChecksumSHA256,
-          Buffer.from(sha256(data), "hex").toString("base64"),
-        );
-      } else {
-        data = cmd.input.Body as Buffer;
-        if (objects.has(key) && cmd.input.IfNoneMatch === "*")
-          throw preconditionFailed();
-      }
-      objects.set(key, data);
-      if (isArtifact) await hooks?.afterArtifactWrite?.(key);
-      return {};
-    }
-    if (cmd instanceof GetObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      if (key.startsWith("artifacts/")) hooks?.onArtifactGet?.(key);
-      const existing = objects.get(key);
-      if (!existing) {
-        throw Object.assign(new Error("NoSuchKey"), {
-          name: "NoSuchKey",
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
-      if (key.startsWith("artifacts/")) {
-        return {
-          ContentLength: existing.length,
-          Body: chunkedBody(existing, 2048),
-        };
-      }
-      return { Body: { transformToByteArray: async () => existing } };
-    }
-    throw Error("Unexpected S3 command");
-  });
-  return { uploadBodies };
-}
 
 test("filesystem artifact store commits a source archive once with a safe key, replays idempotently, and materializes after local staging loss", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "artifact-fs-"));
@@ -375,81 +281,6 @@ test("filesystem store rejects conflicting writes, empty files, missing or corru
   assert.equal(largeMat.bytes, largeBuf.length);
   assert.equal(largeMat.sha256, sha256(largeBuf));
   assert.deepEqual(await readFile(largeDest), largeBuf);
-});
-
-test("mocked S3 store streams conditional puts, destroys upload streams on 412, checks conflicts, and verifies streamed materialization", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "artifact-s3-"));
-  const staging = join(root, "staging");
-  const work = join(root, "work");
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(staging, { recursive: true });
-  await mkdir(work, { recursive: true });
-
-  const bucket = "offline-artifacts-test";
-  const objects = new Map<string, Buffer>();
-  const { uploadBodies } = mockS3(t, bucket, objects);
-
-  const store = createArtifactStore({
-    provider: "s3",
-    bucket,
-    region: "us-east-2",
-  });
-
-  const payload = Buffer.alloc(6500, 0x42);
-  payload[0] = 0x50;
-  payload[payload.length - 1] = 0x4b;
-  const otherPayload = Buffer.from("PK\x03\x04s3-different-archive");
-  const file = join(staging, "archive.zip");
-  const otherFile = join(staging, "other.zip");
-  await writeFile(file, payload);
-  await writeFile(otherFile, otherPayload);
-
-  const params = {
-    fips: "04021",
-    configCommit: COMMIT_A,
-    sourceId: "assessor",
-    runId: "list-1",
-    recordIndex: 1,
-  };
-  const first = await store.putSourceArchive(params, file);
-  assert.equal(first.created, true);
-
-  const replay = await store.putSourceArchive(params, file);
-  assert.equal(replay.created, false);
-  assert.deepEqual(replay.archive, first.archive);
-  assert.equal(uploadBodies.at(-1)!.destroyed, true);
-
-  await assert.rejects(store.putSourceArchive(params, otherFile), /conflict/i);
-  assert.equal(uploadBodies.at(-1)!.destroyed, true);
-  assert.deepEqual(objects.get(first.archive.location), payload);
-
-  await rm(staging, { recursive: true, force: true });
-  const matPath = join(work, "s3-out.zip");
-  const mat = await store.materialize(first.archive, matPath);
-  assert.equal(mat.bytes, payload.length);
-  assert.equal(mat.sha256, sha256(payload));
-  assert.deepEqual(await readFile(matPath), payload);
-
-  await assert.rejects(
-    store.materialize(
-      {
-        ...first.archive,
-        location: `artifacts/v1/04021/${COMMIT_A}/sources/assessor/s-${"f".repeat(64)}.zip`,
-      },
-      join(work, "missing-s3.zip"),
-    ),
-    /missing artifact/i,
-  );
-  const tampered = Buffer.from(payload);
-  tampered[0] ^= 0xff;
-  objects.set(first.archive.location, tampered);
-  const keepPath = join(work, "keep-s3.zip");
-  await writeFile(keepPath, "untouched");
-  await assert.rejects(
-    store.materialize(first.archive, keepPath),
-    /corrupt|integrity/i,
-  );
-  assert.equal(await readFile(keepPath, "utf8"), "untouched");
 });
 
 test("typed 3.5 assembled and validated transform outputs avoid producer collisions, allow single-archive reuse, and preserve local ref compatibility", async (t) => {
@@ -794,40 +625,22 @@ test("SourceWorker commits prepared archives to configured filesystem storage se
   }
 });
 
-test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, registration, and staging loss without refetching, and blocks conflicts or owner changes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "sw-s3-crash-"));
+test("SourceWorker on disk tolerates crashes across fetch, commit, registration, and staging loss without refetching, and blocks conflicts or owner changes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sw-local-crash-"));
   const workRoot = join(root, "node-work");
   const csvPath = join(root, "pinal.csv");
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(workRoot, { recursive: true });
   await writeFile(csvPath, "parcel_id\n00101-A\n00102-B\n00103-C\n");
 
-  const bucket = "offline-source-worker-test";
-  const objects = new Map<string, Buffer>();
-  const ownerKey = "progress/owners/pinal.json";
-  objects.set(
-    ownerKey,
-    Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
-  );
-
-  let failPutOnceAfterWrite = false;
-  let putCalls = 0;
-  mockS3(t, bucket, objects, {
-    onArtifactPut: () => {
-      putCalls++;
-    },
-    afterArtifactWrite: () => {
-      if (failPutOnceAfterWrite) {
-        failPutOnceAfterWrite = false;
-        throw Error("simulated socket reset after S3 committed bytes");
-      }
-    },
-  });
-
+  const ownerKey = join(root, "progress/owners/pinal.json");
+  await mkdir(join(root, "progress/owners"), { recursive: true });
+  const owner = JSON.stringify({ nodeId: "studio", generation: 1 });
+  await writeFile(ownerKey, owner);
   const cfg = readConfig(
     JSON.stringify({
       nodeId: "studio",
-      storage: { provider: "s3", bucket, region: "us-east-2" },
+      storage: { provider: "filesystem", root },
       counties: {
         pinal: {
           enabled: true,
@@ -844,7 +657,7 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
     const flag = (k: string) => args[args.indexOf(k) + 1];
     fetches++;
     const raw = await readFile(flag("--input"), "utf8");
-    await writeFile(flag("--output-zip"), `S3ZIP:${raw}`);
+    await writeFile(flag("--output-zip"), `ZIP:${raw}`);
     return { ok: true, report: { command: "prepare", operation: "fetch" } };
   };
 
@@ -858,12 +671,12 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   });
   t.after(() => runtime.close());
   const h = createRuntimeHarness(runtime.definitions as ServiceDef[], {
-    beforeRun: (_svc, _key, name) => {
+    beforeRun: async (_svc, _key, name) => {
       if (name === "commit-artifact" && flipOwnerBeforeCommitOnce) {
         flipOwnerBeforeCommitOnce = false;
-        objects.set(
+        await writeFile(
           ownerKey,
-          Buffer.from(JSON.stringify({ nodeId: "other-node", generation: 2 })),
+          JSON.stringify({ nodeId: "other-node", generation: 2 }),
         );
       }
     },
@@ -913,12 +726,6 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
       )
     ).items;
 
-  failPutOnceAfterWrite = true;
-  await advance();
-  assert.equal(fetches, 1);
-  assert.equal(putCalls, 1);
-  assert.equal((await countyWork()).length, 0);
-
   h.advanceClock(2000);
   crashAfterCommitDeleteStagingOnce = true;
   await assert.rejects(
@@ -927,10 +734,8 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   );
   assert.equal(fetches, 1);
 
-  const putsBeforeFinalRetry = putCalls;
   await advance();
   assert.equal(fetches, 1);
-  assert.equal(putCalls, putsBeforeFinalRetry);
   const items1 = await countyWork();
   assert.equal(items1.length, 1);
   const arc1 = await h.invoke<InputArchiveStatus>(
@@ -943,25 +748,15 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
   const mat1 = await store.materialize(arc1.archive, join(root, "mat1.zip"));
   assert.equal(
     await readFile(mat1.path, "utf8"),
-    'S3ZIP:{"parcel_id":"00101-A"}',
+    'ZIP:{"parcel_id":"00101-A"}',
   );
 
-  const artifactsBeforeR2 = [...objects.keys()].filter((k) =>
-    k.startsWith("artifacts/"),
-  ).length;
   flipOwnerBeforeCommitOnce = true;
   await advance();
   assert.equal(fetches, 2);
-  assert.equal(
-    [...objects.keys()].filter((k) => k.startsWith("artifacts/")).length,
-    artifactsBeforeR2,
-  );
   assert.equal((await countyWork()).length, 1);
 
-  objects.set(
-    ownerKey,
-    Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
-  );
+  await writeFile(ownerKey, owner);
   const r2Key = sourceArtifactKey({
     fips: "04021",
     configCommit: COMMIT_A,
@@ -970,11 +765,11 @@ test("SourceWorker with mocked S3 tolerates crashes across fetch, commit, regist
     recordIndex: 2,
   });
   const conflictingBytes = Buffer.from("CONFLICTING-EVIDENCE");
-  objects.set(r2Key, conflictingBytes);
+  await writeFile(join(root, r2Key), conflictingBytes, { flag: "wx" });
   h.advanceClock(2000);
   await advance();
   assert.equal(fetches, 2);
-  assert.deepEqual(objects.get(r2Key), conflictingBytes);
+  assert.deepEqual(await readFile(join(root, r2Key)), conflictingBytes);
   assert.equal((await countyWork()).length, 1);
 });
 
@@ -1492,123 +1287,10 @@ test("SourceWorker on filesystem recovers from lost put response with staging lo
   );
 });
 
-test("SourceWorker on mocked S3 recovers from lost put response with staging loss, avoids normal-path readbacks, rejects tampered staging, and fails closed on missing or corrupt objects", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "sw-s3-lost-put-"));
+test("staged artifact tampering after inspection fails before commit", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "stage-tamper-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const bucket = "offline-s3-lost-put";
-  const objects = new Map<string, Buffer>();
-  let putCalls = 0;
-  let getCalls = 0;
-  let mode: "normal" | "lost-put" | "fail-before-write" | "corrupt-oversize" =
-    "normal";
-  let stagedToDrop: string | null = null;
-
-  mockS3(t, bucket, objects, {
-    onArtifactPut: async () => {
-      putCalls++;
-      if (mode === "fail-before-write") {
-        mode = "normal";
-        if (stagedToDrop) await rm(stagedToDrop);
-        throw Error("network failure before S3 stored object");
-      }
-    },
-    afterArtifactWrite: async (key) => {
-      if (mode === "lost-put") {
-        mode = "normal";
-        if (stagedToDrop) await rm(stagedToDrop);
-        throw Error("response lost after S3 committed bytes");
-      }
-      if (mode === "corrupt-oversize") {
-        mode = "normal";
-        objects.set(key, Buffer.alloc(16 * 1024, 0x78));
-        if (stagedToDrop) await rm(stagedToDrop);
-        throw Error("response lost after S3 write (corrupted)");
-      }
-    },
-    onArtifactGet: () => {
-      getCalls++;
-    },
-  });
-
-  const s3Case = (name: string, parcelId: string) =>
-    createSourceWorkerCase(
-      root,
-      name,
-      parcelId,
-      { provider: "s3", bucket, region: "us-east-2" },
-      ({ readPending }) => ({
-        hooks: {
-          beforeRun: async (_svc, _key, stepName) => {
-            if (stepName !== "commit-artifact") return;
-            const pending = await readPending();
-            stagedToDrop = pending[0]?.archivePath ?? null;
-          },
-        },
-      }),
-    );
-
-  // 1. Normal path commits once with zero S3 GetObject readbacks.
-  const normal = await s3Case("normal", "S3-0001");
-  await normal.advance();
-  assert.equal(normal.getFetches(), 1);
-  assert.equal(putCalls, 1);
-  assert.equal(getCalls, 0);
-  assert.equal((await normal.readyWork()).length, 1);
-
-  // 2. Lost S3 put response + staging loss recovers via verified streamed GetObject without re-putting or refetching.
-  putCalls = 0;
-  getCalls = 0;
-  mode = "lost-put";
-  const recovered = await s3Case("lost-put", "S3-0002");
-  await recovered.advance();
-  assert.equal(recovered.getFetches(), 1);
-  assert.equal(putCalls, 1);
-  assert.equal(getCalls, 0);
-  assert.equal((await recovered.readyWork()).length, 0);
-  recovered.h.advanceClock(2000);
-  await recovered.advance();
-  assert.equal(recovered.getFetches(), 1);
-  assert.equal(putCalls, 1);
-  assert.equal(getCalls, 1);
-  assert.equal((await recovered.status()).error, undefined);
-  const items = await recovered.readyWork();
-  assert.equal(items.length, 1);
-  const rec = await recovered.h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    items[0].archiveId,
-    "status",
-  );
-  const mat = await recovered.store.materialize(
-    rec.archive,
-    join(recovered.workRoot, "readback.zip"),
-  );
-  assert.equal(await readFile(mat.path, "utf8"), recovered.payload);
-
-  // 3. Failed put before S3 write + staging loss fails closed (Missing artifact).
-  mode = "fail-before-write";
-  const missing = await s3Case("missing-s3", "S3-0003");
-  await missing.advance();
-  missing.h.advanceClock(2000);
-  await missing.advance();
-  assert.equal(missing.getFetches(), 1);
-  assert.equal((await missing.readyWork()).length, 0);
-  assert.match((await missing.status()).error ?? "", /missing artifact/i);
-
-  // 4. Corrupt/oversize S3 object after lost put + staging loss fails closed and preserves object.
-  mode = "corrupt-oversize";
-  const corrupt = await s3Case("corrupt-s3", "S3-0004");
-  await corrupt.advance();
-  corrupt.h.advanceClock(2000);
-  await corrupt.advance();
-  assert.equal(corrupt.getFetches(), 1);
-  assert.equal((await corrupt.readyWork()).length, 0);
-  assert.match(
-    (await corrupt.status()).error ?? "",
-    /corrupt|integrity|mismatch/i,
-  );
-
-  // 5. Staged file tampering after expected integrity is captured fails closed before commit on both FS and S3.
   const tamperFile = join(root, "tamper.zip");
   const tamperParams = {
     fips: "04021",
@@ -1621,23 +1303,18 @@ test("SourceWorker on mocked S3 recovers from lost put response with staging los
     sha256: sha256("original-bytes"),
     bytes: Buffer.byteLength("original-bytes"),
   };
-  await writeFile(tamperFile, "different-size-bytes");
-  await assert.rejects(
-    recovered.store.putSourceArchive(tamperParams, tamperFile, original),
-    /changed before commit/i,
-  );
-  assert.equal(objects.has(sourceArtifactKey(tamperParams)), false);
-
   const fsStore = createArtifactStore({
     provider: "filesystem",
     root: join(root, "tamper-fs"),
   });
-  await writeFile(tamperFile, "XXXXXXXXXXXXXX");
-  await assert.rejects(
-    fsStore.putSourceArchive(tamperParams, tamperFile, original),
-    /changed before commit/i,
-  );
-  await assert.rejects(
-    access(join(root, "tamper-fs", sourceArtifactKey(tamperParams))),
-  );
+  for (const bytes of ["different-size-bytes", "XXXXXXXXXXXXXX"]) {
+    await writeFile(tamperFile, bytes);
+    await assert.rejects(
+      fsStore.putSourceArchive(tamperParams, tamperFile, original),
+      /changed before commit/i,
+    );
+    await assert.rejects(
+      access(join(root, "tamper-fs", sourceArtifactKey(tamperParams))),
+    );
+  }
 });

@@ -367,14 +367,10 @@ const schema = z.strictObject({
       intervalMs: z.int().min(10000).max(600000).default(60000),
     })
     .optional(),
-  storage: z.discriminatedUnion("provider", [
-    z.strictObject({ provider: z.literal("filesystem"), root: absolute }),
-    z.strictObject({
-      provider: z.literal("s3"),
-      bucket: z.string().min(3),
-      region: z.string().min(1),
-    }),
-  ]),
+  storage: z.strictObject({
+    provider: z.literal("filesystem"),
+    root: absolute,
+  }),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
