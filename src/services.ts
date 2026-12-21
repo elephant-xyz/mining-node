@@ -4,6 +4,7 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
+import { countyDbs } from "./county-db.ts";
 import { createRunner } from "./runner.ts";
 import {
   garbageCollectionConfig,
@@ -125,6 +126,7 @@ export function services(
   const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
+  const databases = countyDbs(root);
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
@@ -635,6 +637,7 @@ export function services(
     storage: initial.storage,
     archive,
     artifacts,
+    countyDbs: databases,
     load,
     resolve: resolveSharedCli,
     readPinnedPlan,
@@ -1200,6 +1203,10 @@ export function services(
       gc.collector,
       gc.sweep,
     ],
-    close: () => Promise.all(runners.map((runner) => runner.close())),
+    countyDbs: databases,
+    close: async () => {
+      databases.close();
+      await Promise.all(runners.map((runner) => runner.close()));
+    },
   };
 }

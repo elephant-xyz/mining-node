@@ -167,7 +167,7 @@ export async function start({
     }
   }
   void poll();
-  const beat = heartbeats(ingress, load);
+  const beat = heartbeats(ingress, load, runtime.countyDbs);
   async function pulse() {
     let interval = 60000;
     try {

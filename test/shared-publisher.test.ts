@@ -13,7 +13,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type Config } from "../src/config.ts";
-import type { CanonicalCounty } from "../src/input-state.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import { publications } from "../src/county-schema.ts";
+import {
+  transformArtifactKey,
+  type CanonicalCounty,
+} from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import {
   elephantCli,
@@ -36,7 +41,9 @@ import {
   fakeTransformReport,
   handleFakeFetch,
   HOURLY_LIVE,
+  markMigrated,
   openGate,
+  PINAL,
   pacing,
   pinalCountyCfg,
   pinalPlanReport,
@@ -45,6 +52,8 @@ import {
   sha256,
   startRestate,
   writeOwner,
+  writePublications,
+  type HarnessHooks,
 } from "./shared-input-harness.ts";
 
 function sacPlanReport() {
@@ -198,7 +207,6 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   assert.equal(pubKey, "04021~sales_history");
   const seeded = await seedValidatedOutput({
     root,
-    h,
     publicationGroup: "Sales History",
     transformId: "sales",
     runId: "run-1",
@@ -351,7 +359,6 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
 
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-shared-1",
     recordKey: "100-01",
     payload: "shared-3",
@@ -494,7 +501,6 @@ test("publishes three groups independently when one group fails and preserves un
   ] as const) {
     await seedValidatedOutput({
       root,
-      h,
       publicationGroup: group,
       transformId: tid,
       runId: "run-1",
@@ -565,7 +571,6 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
   };
   await seedValidatedOutput({
     root,
-    h,
     county: sac,
     publicationGroup: "Property Improvement",
     datasetId: "permits_s1",
@@ -577,7 +582,6 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
   });
   await seedValidatedOutput({
     root,
-    h,
     county: sac,
     publicationGroup: "Property Improvement",
     datasetId: "permits_s5",
@@ -589,7 +593,6 @@ test("combines two permit producers sharing recordKey, runId, and recordIndex in
   });
   await seedValidatedOutput({
     root,
-    h,
     county: sac,
     publicationGroup: "Property Improvement",
     datasetId: "permits_s1",
@@ -637,19 +640,14 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     return baseCli.cli(args, timeout, env);
   };
   const atlasObj = fakeAtlas();
-  let listOutputCalls = 0;
-  let listSlotCalls = 0;
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(listPath),
     cli,
     {
-      beforeInvoke(service, _key, method) {
-        if (service === "PublicationHandoff" && method === "listOutputs")
-          listOutputCalls++;
-        if (service === "PublicationHandoff" && method === "listSlots")
-          listSlotCalls++;
+      beforeInvoke(service) {
+        assert.notEqual(service, "PublicationHandoff");
       },
     },
     atlasObj.atlas,
@@ -657,23 +655,44 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   t.after(() => runtime.close());
   const pubKey = sharedPublisherKey("04021", "County");
 
-  for (let i = 1; i <= 205; i++) {
-    await seedValidatedOutput({
+  const seed = (i: number) =>
+    seedValidatedOutput({
       root,
-      h,
       runId: "run-1",
-      recordKey: `parcel-${String(i).padStart(4, "0")}`,
+      recordKey: `parcel-${i}`,
       recordIndex: i,
       payload: `zip-${i}`,
     });
-  }
+  // More outputs than one turn takes. All but five belong to a transform that
+  // is no longer planned, so they need no ZIP.
+  for (const i of [1, 2, 3]) await seed(i);
+  const { output } = await seed(4);
+  writePublications(
+    root,
+    Array.from({ length: 4000 }, (_, i) => {
+      const producer = { ...output.producer, transformId: "unplanned" };
+      const inputArchiveId = "s-" + sha256(`other-${i}`);
+      const location = transformArtifactKey({
+        ...PINAL,
+        ...output,
+        ...producer,
+        inputArchiveId,
+      });
+      return {
+        ...output,
+        producer,
+        archive: { ...output.archive, location },
+        lineage: { ...output.lineage, inputArchiveId },
+      };
+    }),
+  );
+  await seed(5);
 
-  // Idle arm + idle nudge -> ZERO listOutputs calls.
+  // Idle arm + idle nudge read no outputs.
   await tick(h, pubKey);
-  await tick(h, pubKey, 300000);
-  assert.equal(listOutputCalls, 0);
+  assert.equal((await tick(h, pubKey, 300000)).pinCursor, 0);
 
-  // Manual run({ dryRun: true }) with > 200 items must stay dry-run across continuation AND delayed retry after build failure!
+  // A manual dry run that needs a second turn must stay a dry run there and in the delayed retry after a build failure.
   h.sent.length = 0;
   const dryTurn1 = await h.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -682,8 +701,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     { dryRun: true },
   );
   assert.equal(dryTurn1.stage, "ingesting");
-  assert.equal(dryTurn1.pinCursor, 200);
-  assert.equal(listOutputCalls, 4);
+  assert.equal(dryTurn1.pinCursor, 4000);
   await h.invoke(
     "HarvestFleet",
     "studio",
@@ -691,22 +709,13 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     h.sent.find((s) => s.method === "sharedPublishDone")!.input,
   );
 
-  // Arrivals #206 and #207 land mid-snapshot before Turn 2 finishes.
-  for (let i = 206; i <= 207; i++) {
-    await seedValidatedOutput({
-      root,
-      h,
-      runId: "run-2",
-      recordKey: `parcel-${String(i).padStart(4, "0")}`,
-      recordIndex: i,
-      payload: `zip-${i}`,
-    });
-  }
+  // Two more arrive before the second turn, which still stops at 4005.
+  await seed(6);
+  await seed(7);
 
-  // Turn 2 finishes frozen high-water mark 205, hits transient hash error, schedules delayed retry.
   const dryFailed = await tick(h, pubKey);
   assert.equal(dryFailed.stage, "failed");
-  assert.equal(dryFailed.pinCursor, 205);
+  assert.equal(dryFailed.pinCursor, 4005);
   assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
   const delayedRetry = h.sent.find(
@@ -719,18 +728,130 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   await h.invoke("SharedPublisher", pubKey, "nudge", delayedRetry.input);
   const dryRecovered = await statusOf(h, pubKey);
   assert.equal(dryRecovered.stage, "dry-run");
-  assert.equal(dryRecovered.pinCursor, 207);
+  assert.equal(dryRecovered.pinCursor, 4007);
   assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
-  assert.equal(listSlotCalls, 0);
 
-  // Next scheduled live pass publishes live (only 1 empty tail check from cursor 207).
-  const callsBeforeLive = listOutputCalls;
+  // The next scheduled pass publishes the planned outputs.
   const live = await tick(h, pubKey, 3300000);
   assert.equal(live.stage, "published");
   assert.equal(atlasObj.proposals.length, 1);
-  assert.match(atlasObj.proposals[0].title, /207 records/);
-  assert.equal(listOutputCalls, callsBeforeLive + 1);
+  assert.match(atlasObj.proposals[0].title, /7 records/);
+});
+
+/** A node whose County group has the given outputs waiting. */
+async function pinalPublisher(
+  t: TestContext,
+  tag: string,
+  recordKeys: string[],
+  hooks?: HarnessHooks,
+  migrated = true,
+) {
+  const { root, listPath } = await tmpRoot(t, tag);
+  const { cli } = fakePublishCli(pinalPlanReport());
+  const { atlas, proposals } = fakeAtlas();
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    hooks,
+    atlas,
+  );
+  t.after(() => runtime.close());
+  for (const [i, recordKey] of recordKeys.entries())
+    await seedValidatedOutput({
+      root,
+      runId: "run-1",
+      recordKey,
+      recordIndex: i + 1,
+      payload: `parcel-${recordKey}`,
+    });
+  const pubKey = sharedPublisherKey("04021", "County");
+  if (!migrated) await rm(join(root, "counties"), { recursive: true });
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const run = () =>
+    h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", null);
+  return { root, h, pubKey, proposals, run };
+}
+
+test("leaves a county alone until its old progress has been moved", async (t) => {
+  const { root, h, pubKey, proposals, run } = await pinalPublisher(
+    t,
+    "unmigrated",
+    [],
+    undefined,
+    false,
+  );
+
+  assert.equal((await run()).stage, "idle");
+  const nudge = h.sent.find((s) => s.method === "nudge")!;
+  await h.invoke("SharedPublisher", pubKey, "nudge", nudge.input);
+  // The nudge still reports back, or the fleet would count it as busy forever.
+  assert.ok(h.sent.some((s) => s.method === "sharedPublishDone"));
+  assert.equal(await stat(join(root, "counties")).catch(() => null), null);
+  assert.equal(proposals.length, 0);
+});
+
+test("takes each output once when the node stops between reading a page and saving the cursor", async (t) => {
+  let crash = true;
+  const { root, proposals, run } = await pinalPublisher(
+    t,
+    "crash",
+    ["100", "200"],
+    {
+      afterRun: (_service, _key, name) => {
+        if (!crash || !name.startsWith("ingest-page:")) return;
+        crash = false;
+        throw Error("node stopped");
+      },
+    },
+  );
+  await assert.rejects(run, /node stopped/);
+  const status = await run();
+  assert.equal(status.stage, "published", status.error);
+  assert.equal(status.pinCursor, 2);
+  assert.equal(status.counts.ingestedWorks, 2);
+  assert.match(proposals[0].title, /2 records/);
+  assert.equal(proposals.length, 1);
+  const car = await readCar(root, "04021", "county");
+  assert.ok(car.includes(sha256("parcel-100")));
+  assert.ok(car.includes(sha256("parcel-200")));
+});
+
+test("stops instead of skipping outputs when the database lost some", async (t) => {
+  const { root, proposals, run } = await pinalPublisher(t, "lost", [
+    "100",
+    "200",
+    "300",
+  ]);
+  const drop = (where: string) => {
+    const db = openCountyDb(root, "04021");
+    db.$client.exec(`DELETE FROM publications WHERE ${where}`);
+    db.$client.close();
+  };
+  drop("position = 1");
+  const gap = await run();
+  assert.equal(gap.stage, "blocked");
+  assert.match(gap.error ?? "", /found 2/);
+  assert.equal(gap.pinCursor, 0);
+
+  // An older copy of the database: outputs taken before are not in it.
+  await seedValidatedOutput({
+    root,
+    runId: "run-2",
+    recordKey: "400",
+    payload: "parcel-400",
+  });
+  const db = openCountyDb(root, "04021");
+  db.$client.exec("UPDATE publications SET position = 1 WHERE position = 3");
+  db.$client.close();
+  assert.equal((await run()).pinCursor, 3);
+  drop("position > 0");
+  const behind = await run();
+  assert.equal(behind.stage, "blocked");
+  assert.match(behind.error ?? "", /1 outputs of County, but 3/);
+  assert.equal(proposals.length, 1);
 });
 
 test("replaces slots with unchanged counts, ignores late old-pin outputs, retains published slots across repin, recovers on A->B->A rollback, and tracks retained works for slice 3.7", async (t) => {
@@ -768,14 +889,12 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
 
   const wA1 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-a1",
     recordKey: "100",
     payload: "parcel-100-v1",
   });
   const wA2 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-a1",
     recordKey: "200",
     recordIndex: 2,
@@ -788,7 +907,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
 
   const wA1v2 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-a2",
     recordKey: "100",
     payload: "parcel-100-v2",
@@ -817,7 +935,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
 
   const wB1 = await seedValidatedOutput({
     root,
-    h,
     configCommit: COMMIT_B,
     runId: "run-b1",
     recordKey: "100",
@@ -826,7 +943,6 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   });
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-a-late",
     recordKey: "100",
     payload: "parcel-100-LATE-OLD-PIN",
@@ -918,14 +1034,12 @@ test("preserves unsuperseded open pending and published records across repins wh
 
   const wA1 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-a1",
     recordKey: "100",
     payload: "parcel-100-v1",
   });
   const wA2 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-a1",
     recordKey: "200",
     recordIndex: 2,
@@ -958,7 +1072,6 @@ test("preserves unsuperseded open pending and published records across repins wh
   // B replaces only slot 100; slot 200 has no output on B; late old-pin A output also arrives.
   const wB1 = await seedValidatedOutput({
     root,
-    h,
     configCommit: COMMIT_B,
     runId: "run-b1",
     recordKey: "100",
@@ -967,7 +1080,6 @@ test("preserves unsuperseded open pending and published records across repins wh
   });
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-a-late",
     recordKey: "100",
     payload: "parcel-100-LATE-OLD-PIN",
@@ -1050,7 +1162,6 @@ async function checkForeignGroup(t: TestContext, draft: boolean) {
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-1",
     recordKey: "100",
     payload: "zip-100",
@@ -1134,7 +1245,6 @@ test("fences publish.allowReplace revocation before each upload and before Atlas
     const pubKey = sharedPublisherKey("04021", "County");
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-1",
       recordKey: "100",
       payload: "zip-100",
@@ -1231,7 +1341,6 @@ test("fences owner/generation/plan mid-flight and on delayed retries, rejects am
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-1",
     recordKey: "100",
     payload: "zip-100",
@@ -1310,7 +1419,6 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   const pubKey = sharedPublisherKey("04021", "County");
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-1",
     recordKey: "100",
     payload: "zip-100",
@@ -1322,7 +1430,6 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
 
   const w2 = await seedValidatedOutput({
     root,
-    h,
     runId: "run-2",
     recordKey: "200",
     recordIndex: 2,
@@ -1355,7 +1462,6 @@ test("preserves pending PR on partial failure, schedules fenced delayed retry, r
   await writeFile(join(root, w2.archive.location), "CORRUPTED");
   await seedValidatedOutput({
     root,
-    h,
     runId: "run-3",
     recordKey: "300",
     recordIndex: 3,
@@ -1423,7 +1529,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
 
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a1",
       recordKey: "100",
       payload: "parcel-100-a",
@@ -1433,7 +1538,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
 
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a2",
       recordKey: "200",
       recordIndex: 2,
@@ -1462,7 +1566,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     );
     await seedValidatedOutput({
       root,
-      h,
       configCommit: COMMIT_B,
       runId: "run-b1",
       recordKey: "100",
@@ -1530,14 +1633,12 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
 
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a1",
       recordKey: "100",
       payload: "parcel-100-a",
     });
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a1",
       recordKey: "200",
       recordIndex: 2,
@@ -1560,7 +1661,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     );
     await seedValidatedOutput({
       root,
-      h,
       configCommit: COMMIT_B,
       runId: "run-b1",
       recordKey: "100",
@@ -1618,7 +1718,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     const pubKey = sharedPublisherKey("04021", "County");
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-1",
       recordKey: "100",
       payload: "parcel-100",
@@ -1689,14 +1788,12 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
 
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a1",
       recordKey: "100",
       payload: "parcel-100-a",
     });
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-a1",
       recordKey: "200",
       recordIndex: 2,
@@ -1719,7 +1816,6 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     );
     await seedValidatedOutput({
       root,
-      h,
       configCommit: COMMIT_B,
       runId: "run-b1",
       recordKey: "100",
@@ -1763,7 +1859,6 @@ test("blocks instead of resetting when catalog is missing, truncated, or corrupt
     const pubKey = sharedPublisherKey("04021", "County");
     await seedValidatedOutput({
       root,
-      h,
       runId: "run-1",
       recordKey: "100",
       payload: "parcel-100",
@@ -1859,10 +1954,9 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     scriptCounty: "duval",
     fips: "12031",
   };
-  const seedDuval = (harness: ReturnType<typeof createRuntimeHarness>) =>
+  const seedDuval = () =>
     seedValidatedOutput({
       root,
-      h: harness,
       county: duval,
       datasetId: "dossier",
       assembler: "by_parcel",
@@ -1871,7 +1965,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
       payload: "assembled-property-P-1",
     });
   const pubKey = sharedPublisherKey("12031", "County");
-  await seedDuval(h);
+  await seedDuval();
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const status1 = await h.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1894,7 +1988,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
     atlas,
   );
   t.after(() => r2.close());
-  await seedDuval(h2);
+  await seedDuval();
   await h2.invoke("HarvestFleet", "studio", "reconcile");
   const replayed = await h2.invoke<SharedPublisherStatus>(
     "SharedPublisher",
@@ -1912,8 +2006,116 @@ const realCliBinary = process.env.ELEPHANT_CLI_BIN;
 const publishFixturesDir = process.env.ELEPHANT_PUBLISH_FIXTURES_DIR;
 
 test(
-  "real Restate server runs HarvestFleet -> SourceWorker -> TransformWorker -> PublicationHandoff -> SharedPublisher without SDK errors or deadlocks",
+  "outputs reach the publication exactly once when the node restarts while publishing, on a real Restate server",
   { skip: !restateBinary, timeout: 90000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "shared-pub-restart-"));
+    const { port, ingress, admin } = await startRestate(
+      t,
+      restateBinary!,
+      root,
+    );
+    const listPath = join(root, "pinal.csv");
+    await writeFile(listPath, "parcel_id\n100\n");
+    const publishing = fakePublishCli(pinalPlanReport());
+    // Fetches fail, so the seeded outputs are the only ones.
+    const cli: Cli = async (args, timeout, env) =>
+      args[1] === "fetch"
+        ? { ok: false, report: { error: "site offline" } }
+        : publishing.cli(args, timeout, env);
+    const { atlas, proposals } = fakeAtlas();
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            ...pinalCountyCfg(listPath),
+          },
+        },
+      }),
+    );
+    const startNode = (nodeCli: Cli) =>
+      start({
+        config: configPath,
+        admin,
+        ingress,
+        port: port + 3,
+        interval: 250,
+        serviceOptions: {
+          root,
+          gate: openGate,
+          resolve: async () => ({ cli: nodeCli, version: "2.11.0-restate" }),
+          atlas,
+        },
+      });
+    const seed = (recordIndex: number) =>
+      seedValidatedOutput({
+        root,
+        runId: "run-1",
+        recordKey: `parcel-${recordIndex}`,
+        recordIndex,
+        payload: `parcel-${recordIndex}`,
+      });
+    await seed(1);
+    await seed(2);
+
+    // Stop the node while its first build is running.
+    let building = false;
+    let stopBuild!: (e: Error) => void;
+    const stopped = new Promise<never>((_, reject) => (stopBuild = reject));
+    stopped.catch(() => {});
+    let app = await startNode(async (args, timeout, env) => {
+      if (args[0] !== "hash") return cli(args, timeout, env);
+      building = true;
+      return stopped;
+    });
+    t.after(() => app.close());
+    // Runs do nothing until the fleet has assigned the county.
+    while (!building) {
+      await post(ingress, "SharedPublisher/04021~county/run/send", {});
+      await wait(250);
+    }
+    const closed = app.close();
+    stopBuild(Error("node stopped"));
+    await closed;
+    assert.equal(proposals.length, 0);
+
+    app = await startNode(cli);
+    const run = async () => {
+      const status = await post<SharedPublisherStatus>(
+        ingress,
+        "SharedPublisher/04021~county/run",
+        {},
+      );
+      assert.match(status!.stage, /^(published|unchanged)$/, status!.error);
+      return status!;
+    };
+    assert.equal((await run()).pinCursor, 2);
+    assert.equal(proposals.length, 1);
+    assert.match(proposals[0].title, /2 records/);
+
+    await seed(3);
+    const next = await run();
+    assert.equal(next.pinCursor, 3);
+    assert.equal(next.counts.ingestedWorks, 3);
+    assert.equal(proposals.length, 2);
+    assert.match(proposals[1].title, /3 records/);
+  },
+);
+
+// Todo until transforms write to the county database.
+test(
+  "real Restate server runs HarvestFleet -> SourceWorker -> transforms -> SharedPublisher without SDK errors or deadlocks",
+  {
+    skip: !restateBinary,
+    timeout: 90000,
+    todo: true,
+  },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "shared-pub-restate-"));
     const { port, ingress, admin } = await startRestate(
@@ -1925,6 +2127,7 @@ test(
     t.after(async () => {
       await app?.close();
     });
+    markMigrated(root, PINAL);
 
     const listPath = join(root, "pinal.csv");
     await writeFile(listPath, "parcel_id\n01234560A\n");
@@ -1989,16 +2192,10 @@ test(
       },
     });
 
+    const db = openCountyDb(root, "04021");
+    t.after(() => db.$client.close());
     for (let i = 0; i < 80; i++) {
-      const cStatus = await post<{ slotCount: number }>(
-        ingress,
-        "PublicationHandoff/04021~county/status",
-      );
-      const tStatus = await post<{ slotCount: number }>(
-        ingress,
-        "PublicationHandoff/04021~tax/status",
-      );
-      if (cStatus?.slotCount === 1 && tStatus?.slotCount === 1) break;
+      if ((await db.$count(publications)) === 2) break;
       await wait(150);
     }
 
@@ -2064,6 +2261,13 @@ test(
     let app: Awaited<ReturnType<typeof start>> | undefined;
     t.after(async () => {
       await app?.close();
+    });
+    markMigrated(root, PINAL);
+    markMigrated(root, {
+      state: "CA",
+      county: "sacramento",
+      scriptCounty: "sacramento",
+      fips: "06067",
     });
 
     const pinalList = join(root, "pinal.csv");

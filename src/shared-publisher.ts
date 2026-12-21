@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { and, eq, gte, lt, max } from "drizzle-orm";
 import {
   retireAdoptedZip,
   inspectArtifactFile,
@@ -39,6 +40,8 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
+import type { CountyDb, CountyDbs } from "./county-db.ts";
+import { publications } from "./county-schema.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
@@ -51,7 +54,6 @@ import {
   type CountyPage,
 } from "./mortgage-publish.ts";
 import {
-  publicationHandoff,
   publicationHandoffKey,
   validateHandoffInput,
   type ValidatedOutputProducer,
@@ -71,7 +73,7 @@ import {
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
 
-const INGEST_PAGE_SIZE = 50;
+const INGEST_PAGE_SIZE = 1000;
 const MAX_INGEST_PAGES_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
 
@@ -383,6 +385,71 @@ function isPlannedProducer(
   );
 }
 
+const outputsOf = (publicationGroup: string, configCommit: string) =>
+  and(
+    eq(publications.publicationGroup, publicationGroup),
+    eq(publications.configCommit, configCommit),
+  );
+
+/** Positions start at 0 and have no gaps, so the last one tells the count. */
+function countOutputs(db: CountyDb, group: string, configCommit: string) {
+  const last = db
+    .select({ position: max(publications.position) })
+    .from(publications)
+    .where(outputsOf(group, configCommit))
+    .get()?.position;
+  return (last ?? -1) + 1;
+}
+
+function readOutputs(
+  db: CountyDb,
+  county: CanonicalCounty,
+  group: string,
+  configCommit: string,
+  from: number,
+  to: number,
+): CatalogWork[] {
+  const rows = db
+    .select()
+    .from(publications)
+    .where(
+      and(
+        outputsOf(group, configCommit),
+        gte(publications.position, from),
+        lt(publications.position, to),
+      ),
+    )
+    .orderBy(publications.position)
+    .all();
+  // The cursor counts positions, so going past a gap would lose an output.
+  if (rows.length !== to - from)
+    throw new Blocked(
+      `Expected outputs ${from} to ${to - 1} of ${group}, found ${rows.length}`,
+    );
+  return rows.map((row) => ({
+    workId: row.workId,
+    slotId: row.slotId,
+    county,
+    publicationGroup: row.publicationGroup,
+    configCommit: row.configCommit,
+    archive: {
+      kind: "storage",
+      location: row.location,
+      sha256: row.sha256,
+      bytes: row.bytes,
+    },
+    producer: {
+      datasetId: row.datasetId,
+      transformId: row.transformId,
+      scriptPath: row.scriptPath,
+      scriptSha256: row.scriptSha256,
+    },
+    lineage: row.lineage,
+    cliVersion: row.cliVersion,
+    recordedAt: row.recordedAt,
+  }));
+}
+
 function publicStatus({
   inFlightIngest: _ignored,
   forceDryRun: _dryRun,
@@ -494,6 +561,7 @@ export function sharedPublisher(deps: {
   storage: Config["storage"];
   archive: { get(key: string): Promise<Buffer | null> };
   artifacts: ArtifactStore;
+  countyDbs: CountyDbs;
   load: () => Promise<Config>;
   resolve: ResolveCli;
   readPinnedPlan: (
@@ -720,6 +788,13 @@ export function sharedPublisher(deps: {
   ): Promise<{ status: SharedPublisherStatus; again: boolean }> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
+    // Calls queued by the previous release arrive before the migration has run.
+    if (
+      !(await ctx.run("county-migrated", async () =>
+        deps.countyDbs.migrated(fips),
+      ))
+    )
+      return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
       ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
@@ -1133,54 +1208,61 @@ export function sharedPublisher(deps: {
     delete s.errorPin;
     ctx.set("status", s);
 
-    // Step 2: Bounded paged ingestion from PublicationHandoff.listOutputs for active pin only.
-    let cursor = s.pinCursor;
-    let targetOffset = s.inFlightIngest?.targetOffset;
-    let pagesRead = 0;
-    while (pagesRead < MAX_INGEST_PAGES_PER_TURN) {
-      if (targetOffset !== undefined && cursor >= targetOffset) break;
-      const limit =
-        targetOffset !== undefined
-          ? Math.min(INGEST_PAGE_SIZE, targetOffset - cursor)
-          : INGEST_PAGE_SIZE;
-      const page = await ctx
-        .objectClient(publicationHandoff, ctx.key)
-        .listOutputs({
-          configCommit: plan.configCommit,
-          offset: cursor,
-          limit,
+    // Step 2: Bounded paged ingestion of the active pin's validated outputs.
+    if (!s.inFlightIngest) {
+      const counted = await step("count-outputs", async () => {
+        const total = countOutputs(
+          deps.countyDbs.get(fips),
+          publicationGroup,
+          plan.configCommit,
+        );
+        // New outputs would reuse positions already consumed and never publish.
+        if (total < s.pinCursor)
+          throw new Blocked(
+            `The county database has ${total} outputs of ${publicationGroup}, but ${s.pinCursor} were already taken from it; restore its latest copy`,
+          );
+        return { ok: true as const, total };
+      });
+      if (!counted.ok)
+        return recordFailure(ctx, s, assignment, counted, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
         });
-      if (targetOffset === undefined) {
-        targetOffset = page.total;
-        s.inFlightIngest = {
-          configCommit: plan.configCommit,
-          targetOffset,
-          reason,
-        };
-      }
-      if (!page.items.length) {
-        cursor = Math.max(cursor, targetOffset);
-        break;
-      }
-      const pageOffset = cursor;
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: counted.total,
+        reason,
+      };
+    }
+    const { targetOffset } = s.inFlightIngest;
+    for (
+      let pages = 0;
+      pages < MAX_INGEST_PAGES_PER_TURN && s.pinCursor < targetOffset;
+      pages++
+    ) {
+      const pageOffset = s.pinCursor;
+      // Reading and saving share one step: after a crash both run again, and
+      // the catalog skips what it already has.
       const ingested = await step("ingest-page:" + pageOffset, () =>
         openCatalog(expectedProgress(s), async (catalog) => {
-          const validated: { idx: number; slot: CatalogWork }[] = [];
-          for (let i = 0; i < page.items.length; i++) {
-            const rec = page.items[i];
-            if (rec.configCommit !== plan.configCommit)
-              throw new Blocked(
-                `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
-              );
-            const { owner: _o, generation: _g, ...slot } = rec;
+          const page = readOutputs(
+            deps.countyDbs.get(fips),
+            county,
+            publicationGroup,
+            plan.configCommit,
+            pageOffset,
+            Math.min(pageOffset + INGEST_PAGE_SIZE, targetOffset),
+          );
+          const items: { idx: number; slot: CatalogWork }[] = [];
+          for (const [i, slot] of page.entries()) {
             verifySlotBinding(ctx.key, slot, county);
-            if (isPlannedProducer(plan, publicationGroup, rec.producer))
-              validated.push({ idx: pageOffset + i, slot });
+            if (isPlannedProducer(plan, publicationGroup, slot.producer))
+              items.push({ idx: pageOffset + i, slot });
           }
           const result = catalog.ingestPage({
             pageOffset,
-            pageLength: page.items.length,
-            items: validated,
+            pageLength: page.length,
+            items,
           });
           return { ok: true as const, ...result };
         }),
@@ -1189,15 +1271,12 @@ export function sharedPublisher(deps: {
         return recordFailure(ctx, s, assignment, ingested, now, {
           updateAttempt: true,
         });
-      cursor = ingested.nextCursor;
-      s.pinCursor = cursor;
+      s.pinCursor = ingested.nextCursor;
       s.counts.ingestedWorks = ingested.ingestedWorks;
       s.counts.activeSlots = ingested.activeSlots;
-      pagesRead++;
-      if (page.nextOffset === null || cursor >= targetOffset) break;
     }
 
-    if (targetOffset !== undefined && cursor < targetOffset) {
+    if (s.pinCursor < targetOffset) {
       s.stage = "ingesting";
       s.updatedAt = await ctx.date.now();
       ctx.set("status", s);

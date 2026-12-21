@@ -208,7 +208,6 @@ async function makePublisher(t: TestContext) {
     );
   const seed = async (recordKey: string, payload: string) => {
     const { archive } = await seedValidatedOutput({
-      h,
       root,
       recordKey,
       payload,

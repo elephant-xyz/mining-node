@@ -426,6 +426,9 @@ test("blocks symlinks, unknown/unowned paths, and protected trees such as artifa
       "inputs.json",
     ),
     join(root, "restate-data", "restate.db.tmp"),
+    join(root, "counties", "12031.sqlite"),
+    join(root, "counties", "12031.sqlite-wal"),
+    join(root, "counties", "backups", "12031.sqlite"),
     join(root, "unowned", "group", "keep.zip"),
   ];
   for (const p of protectedFiles) await putFile(p, "keep", NOW - 30 * DAY);

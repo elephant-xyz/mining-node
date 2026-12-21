@@ -1,6 +1,9 @@
+import { count, eq, sql } from "drizzle-orm";
 import { day } from "./schedule.ts";
 import { recordDays, uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
+import type { CountyDb, CountyDbs } from "./county-db.ts";
+import { datasets, steps } from "./county-schema.ts";
 import { canonicalCounty, countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import { groupKey } from "./mortgage-publish.ts";
@@ -13,9 +16,16 @@ import {
 import {
   planFingerprint,
   sourceWorkerKey,
+  type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import { datasetTrackerKey, type DatasetTrackerStatus } from "./input-state.ts";
+import {
+  datasetTrackerKey,
+  transformConsumerId,
+  type AssemblyStatus,
+  type ConsumerStatus,
+  type DatasetTrackerStatus,
+} from "./input-state.ts";
 import {
   transformWorkerKey,
   type AssemblyJobState,
@@ -264,6 +274,70 @@ function isFleetError(fleet: FleetStatus, name: string): boolean {
   );
 }
 
+/** What happened to a county's records under its active config version. */
+type RecordProgress = {
+  /** Per transform: records in each status, and when the next retry is due. */
+  transforms: Map<
+    string,
+    { counts: Partial<Record<ConsumerStatus, number>>; nextRetryAt: number }
+  >;
+  assemblies: Map<
+    string,
+    {
+      ready: boolean;
+      status?: AssemblyStatus | null;
+      job: AssemblyJobState | null;
+    }
+  >;
+};
+
+function recordProgress(db: CountyDb, plan: CountyPlan): RecordProgress {
+  const rows = db
+    .select({
+      consumerId: steps.consumerId,
+      status: steps.status,
+      count: count(),
+      // A failed step without a time is due now.
+      nextRetryAt: sql<number>`min(coalesce(${steps.nextRetryAt}, 0))`,
+    })
+    .from(steps)
+    .where(eq(steps.configCommit, plan.configCommit))
+    .groupBy(steps.consumerId, steps.status)
+    .all();
+  const joined = db
+    .select()
+    .from(datasets)
+    .where(eq(datasets.configCommit, plan.configCommit))
+    .all();
+  return {
+    transforms: new Map(
+      Object.entries(plan.transforms).map(([id, { dataset }]) => {
+        const own = rows.filter(
+          (row) => row.consumerId === transformConsumerId(dataset, id),
+        );
+        return [
+          id,
+          {
+            counts: Object.fromEntries(own.map((r) => [r.status, r.count])),
+            nextRetryAt:
+              own.find((r) => r.status === "failed")?.nextRetryAt ?? 0,
+          },
+        ];
+      }),
+    ),
+    assemblies: new Map(
+      joined.map((d) => [
+        d.datasetId,
+        {
+          ready: d.sources.every((id) => Object.hasOwn(d.completedSources, id)),
+          status: d.status,
+          job: d.job,
+        },
+      ]),
+    ),
+  };
+}
+
 async function fetchMap<K, V>(
   keys: readonly K[],
   readValue: (key: K) => Promise<V>,
@@ -278,6 +352,7 @@ async function fetchMap<K, V>(
 export function heartbeats(
   ingress: string,
   load: () => Promise<Config>,
+  countyDbs: Pick<CountyDbs, "migrated" | "get">,
   key = process.env.HEARTBEAT_API_KEY,
   send: typeof fetch = fetch,
   detect = publicIp(send),
@@ -303,6 +378,69 @@ export function heartbeats(
     } catch {
       return null;
     }
+  }
+  // Until a county's progress has been moved into its database, the previous
+  // release's stores hold its last state. Null when they cannot tell.
+  async function oldRecordProgress(
+    plan: CountyPlan,
+  ): Promise<RecordProgress | null> {
+    const datasetKey = (id: string) =>
+      datasetTrackerKey(plan.fips, id, plan.configCommit) + "/status";
+    const datasetIds = Object.keys(plan.datasets);
+    const [trackers, jobs, workers] = await Promise.all([
+      fetchMap(datasetIds, (id) =>
+        read<DatasetTrackerStatus>("/DatasetTracker/" + datasetKey(id)),
+      ),
+      fetchMap(
+        datasetIds.filter((id) => plan.datasets[id].assemble),
+        (id) => read<AssemblyJobState>("/DatasetAssembler/" + datasetKey(id)),
+      ),
+      fetchMap(Object.keys(plan.transforms), (id) =>
+        read<TransformWorkerStatus>(
+          "/TransformWorker/" +
+            transformWorkerKey(
+              plan.fips,
+              plan.transforms[id].dataset,
+              id,
+              plan.configCommit,
+            ) +
+            "/status",
+        ),
+      ),
+    ]);
+    if ([...trackers.values()].includes(null)) return null;
+    return {
+      transforms: new Map(
+        Object.entries(plan.transforms).map(([id, { dataset }]) => {
+          const counts = trackers.get(dataset)!.counts.transforms[id];
+          const worker = workers.get(id);
+          const failed = Math.max(
+            counts?.failed ?? 0,
+            worker?.pendingRetries ?? 0,
+          );
+          return [
+            id,
+            {
+              counts: { ...counts, failed },
+              nextRetryAt: worker?.nextRetryAt ?? 0,
+            },
+          ];
+        }),
+      ),
+      assemblies: new Map(
+        [...jobs].map(([id, job]) => {
+          const tracker = trackers.get(id)!;
+          return [
+            id,
+            {
+              ready: tracker.assemblyReady,
+              status: tracker.assembly?.status,
+              job,
+            },
+          ];
+        }),
+      ),
+    };
   }
   async function archiveBeat(
     ip: string,
@@ -521,10 +659,25 @@ export function heartbeats(
         ? pinned.plan
         : null;
 
-    if (!plan)
-      return c.dataGroups.map((group) =>
-        makeBeat(group, fleetErr ? "BLOCKED" : "RUNNING"),
+    const withoutStages = (blocked = fleetErr) =>
+      c.dataGroups.map((group) =>
+        makeBeat(group, blocked ? "BLOCKED" : "RUNNING"),
       );
+    if (!plan) return withoutStages();
+
+    let migrated: boolean;
+    let progress: RecordProgress | null;
+    try {
+      migrated = countyDbs.migrated(plan.fips);
+      progress = migrated
+        ? recordProgress(countyDbs.get(plan.fips), plan)
+        : await oldRecordProgress(plan);
+    } catch (e) {
+      console.warn("Cannot read the database of", name, String(e));
+      return withoutStages(true);
+    }
+    // Zeros would look like lost work.
+    if (!progress) return withoutStages();
 
     const now = Date.now();
     const sourceIds = Object.keys(plan.sources);
@@ -541,20 +694,7 @@ export function heartbeats(
           .filter((g): g is string => g !== undefined),
       ),
     ];
-    const datasetIds = Object.keys(plan.datasets);
-    const assembledDatasetIds = datasetIds.filter(
-      (id) => plan.datasets[id].assemble,
-    );
-    const transformIds = Object.keys(plan.transforms);
-    const [
-      sourceMap,
-      siteMap,
-      providerMap,
-      trackerMap,
-      assemblerMap,
-      transformMap,
-      publisherMap,
-    ] = await Promise.all([
+    const [sourceMap, siteMap, providerMap, publisherMap] = await Promise.all([
       fetchMap(sourceIds, (sourceId) =>
         read<SourceWorkerStatus>(
           "/SourceWorker/" + sourceWorkerKey(name, sourceId) + "/status",
@@ -565,32 +705,6 @@ export function heartbeats(
       ),
       fetchMap(uniqueProviderGroups, (groupName) =>
         read<number>("/ProviderPacer/" + groupName + "/status"),
-      ),
-      fetchMap(datasetIds, (datasetId) =>
-        read<DatasetTrackerStatus>(
-          "/DatasetTracker/" +
-            datasetTrackerKey(plan.fips, datasetId, plan.configCommit) +
-            "/status",
-        ),
-      ),
-      fetchMap(assembledDatasetIds, (datasetId) =>
-        read<AssemblyJobState>(
-          "/DatasetAssembler/" +
-            datasetTrackerKey(plan.fips, datasetId, plan.configCommit) +
-            "/status",
-        ),
-      ),
-      fetchMap(transformIds, (transformId) =>
-        read<TransformWorkerStatus>(
-          "/TransformWorker/" +
-            transformWorkerKey(
-              plan.fips,
-              plan.transforms[transformId].dataset,
-              transformId,
-              plan.configCommit,
-            ) +
-            "/status",
-        ),
       ),
       fetchMap(c.publish?.enabled ? c.dataGroups : [], (group) =>
         read<SharedPublisherStatus>(
@@ -605,6 +719,7 @@ export function heartbeats(
       const raw = sourceMap.get(sourceId) ?? null;
       return raw?.configCommit === plan.configCommit ? raw : null;
     };
+    if (!migrated && !sourceIds.every(validSource)) return withoutStages();
 
     const out: { group: string; body: Heartbeat }[] = [];
     for (const group of c.dataGroups) {
@@ -720,19 +835,18 @@ export function heartbeats(
           datasetReadyById.set(datasetId, depsDone);
           continue;
         }
-        const tracker = trackerMap.get(datasetId);
-        const asmJob = assemblerMap.get(datasetId);
+        const assembly = progress.assemblies.get(datasetId);
         const blocked =
-          tracker?.assembly?.status === "failed" ||
-          asmJob?.phase === "failed" ||
-          (asmJob?.blockedUntil ?? 0) > now;
+          assembly?.status === "failed" ||
+          assembly?.job?.phase === "failed" ||
+          (assembly?.job?.blockedUntil ?? 0) > now;
         if (blocked) assemblyBlocked = true;
         const asmDone =
           depsDone &&
           !blocked &&
-          !!tracker?.assemblyReady &&
-          tracker.assembly?.status === "completed" &&
-          asmJob?.phase === "done";
+          !!assembly?.ready &&
+          assembly.status === "completed" &&
+          assembly.job?.phase === "done";
         datasetReadyById.set(datasetId, asmDone);
       }
 
@@ -776,20 +890,10 @@ export function heartbeats(
       for (const transformId of groupTransforms) {
         const datasetId = plan.transforms[transformId].dataset;
         const dataset = plan.datasets[datasetId];
-        const tracker = trackerMap.get(datasetId);
-        const tc = tracker?.counts.transforms[transformId];
-        const tw = transformMap.get(transformId);
-        const tcTotal = tc
-          ? tc.ready +
-            tc.running +
-            tc.failed +
-            tc.completed +
-            tc.skipped +
-            tc.rejected +
-            tc.blocked
-          : 0;
+        const { counts, nextRetryAt } = progress.transforms.get(transformId)!;
+        const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
 
-        let base = assemblerMap.get(datasetId)?.declaredCount ?? 0;
+        let base = progress.assemblies.get(datasetId)?.job?.declaredCount ?? 0;
         if (!dataset.assemble) {
           const sourceId = dataset.sources[0];
           const sw = validSource(sourceId);
@@ -797,31 +901,27 @@ export function heartbeats(
           if (!isFiniteDirect) allFiniteExpected = false;
           base = isFiniteDirect ? (sw?.expected ?? 0) : (sw?.prepared ?? 0);
         }
-        const expected = Math.max(
-          base,
-          tracker?.counts.readyRecords ?? 0,
-          tcTotal,
-        );
-        const done = tc?.completed ?? 0;
-        const skipped = tc?.skipped ?? 0;
-        const rejected = tc?.rejected ?? 0;
-        const blockedHere = tc?.blocked ?? 0;
-        const retrying = Math.max(tc?.failed ?? 0, tw?.pendingRetries ?? 0);
+        const expected = Math.max(base, total);
+        const done = counts.completed ?? 0;
+        const skipped = counts.skipped ?? 0;
+        const rejected = counts.rejected ?? 0;
+        const retrying = counts.failed ?? 0;
         transformExpected += expected;
         transformDoneCount += done;
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
 
-        if (blockedHere > 0) transformBlocked = true;
+        if (counts.blocked) transformBlocked = true;
         const held =
-          (tc?.ready ?? 0) + (tc?.running ?? 0) === 0 &&
+          !counts.pending &&
+          !counts.ready &&
+          !counts.running &&
           retrying > 0 &&
-          (tw?.nextRetryAt ?? 0) > now;
+          nextRetryAt > now;
         // `expected` includes ready, running and blocked records.
         const doneHere =
           datasetReadyById.get(datasetId) === true &&
           retrying === 0 &&
-          !tw?.retryOverflow &&
           done + skipped + rejected >= expected;
         if (!doneHere) allTransformsDone = false;
         if (!doneHere && !held) canAdvance = true;
@@ -964,6 +1064,11 @@ export function heartbeats(
       lastSource.set(stopKeyFor(group), sourceUrl);
       out.push(makeBeat(group, overallStatus, sourceUrl, stages));
     }
+    // Nothing is final until the old progress has been moved and checked.
+    if (!migrated)
+      for (const { body } of out)
+        for (const part of [body, ...Object.values(body.stages!)])
+          if (part.status === "COMPLETED") part.status = "RUNNING";
     return out;
   }
 
