@@ -4,14 +4,16 @@ import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { asc, eq, inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { county, publications, records, steps } from "../src/county-schema.ts";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
   cliFlag,
+  countyRows,
   COMMIT_A,
+  COMMIT_B,
   drainAll,
   fakeTransformOutcomeReport,
   fakeTransformReport,
@@ -81,6 +83,7 @@ async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
     hooks,
   );
   const db = openMigratedCounty(t, root, plan);
+  const rows = countyRows(db);
   return {
     root,
     c,
@@ -90,29 +93,9 @@ async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
     ownerFile,
     seed: (rows: string[], options?: Parameters<typeof seedRecords>[4]) =>
       seedRecords(root, db, plan, rows, options),
+    ...rows,
+    zip: (archiveId: string) => join(root, rows.record(archiveId).location),
     feed: () => h.invoke("RecordFeeder", plan.fips, "run", { c, plan }),
-    outputs: (group: string) =>
-      db
-        .select()
-        .from(publications)
-        .where(eq(publications.publicationGroup, group))
-        .orderBy(asc(publications.position))
-        .all(),
-    record: (archiveId: string) =>
-      db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
-    zip: (archiveId: string) =>
-      join(
-        root,
-        db.select().from(records).where(eq(records.archiveId, archiveId)).get()!
-          .location,
-      ),
-    step: (archiveId: string, transform: string) =>
-      db
-        .select()
-        .from(steps)
-        .where(eq(steps.archiveId, archiveId))
-        .all()
-        .find((s) => s.transformId === transform)!,
   };
 }
 
@@ -693,4 +676,23 @@ test("transforms that the plan no longer has are left alone", async (t) => {
   assert.deepEqual(calls, ["county:P-1"]);
   assert.equal(n.step(id, "tax").status, "ready");
   assert.equal(n.record(id).cleanupPhase, null);
+});
+
+test("a new config version does not wait for the old version's long queue", async (t) => {
+  const { cli } = transformCli((_transform, row, args) =>
+    row.startsWith("old-")
+      ? outcome(args, "skipped", "NO_QUALIFYING_SALE")
+      : undefined,
+  );
+  const n = await pinal(t, cli);
+  await n.seed(Array.from({ length: 520 }, (_, i) => "old-" + i));
+  await n.feed();
+  const plan = pinalPlan(COMMIT_B);
+  const [id] = await seedRecords(n.root, n.db, plan, ["new"]);
+
+  // This run is queued in front of the old version's continuation.
+  await n.h.invoke("RecordFeeder", plan.fips, "run", { c: n.c, plan });
+  await drainAll(n.h);
+
+  assert.equal(n.step(id, "tax").status, "completed");
 });

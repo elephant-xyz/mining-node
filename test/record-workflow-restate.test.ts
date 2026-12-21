@@ -13,11 +13,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { asc, eq } from "drizzle-orm";
-import { publications, records, steps } from "../src/county-schema.ts";
+import { eq } from "drizzle-orm";
+import { records, steps } from "../src/county-schema.ts";
 import { transformWorkerKey } from "../src/dataset-dispatch.ts";
 import {
   COMMIT_A,
+  countyRows,
   openMigratedCounty,
   PINAL_GROUPS,
   pinalConfig,
@@ -138,13 +139,7 @@ async function pinalNode(
     },
     seed: (rows: string[], firstIndex = 1) =>
       seedRecords(data, db, plan, rows, { firstIndex }),
-    outputs: (group: string) =>
-      db
-        .select()
-        .from(publications)
-        .where(eq(publications.publicationGroup, group))
-        .orderBy(asc(publications.position))
-        .all(),
+    ...countyRows(db),
     calls: async (): Promise<Call[]> =>
       (await readFile(join(root, "calls.jsonl"), "utf8"))
         .trim()

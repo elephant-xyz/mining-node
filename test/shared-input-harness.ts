@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
+import { and, asc, eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   readConfig,
@@ -23,7 +24,7 @@ import {
 } from "../src/config.ts";
 import { openCountyDb, type CountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import { county, records, steps } from "../src/county-schema.ts";
+import { county, publications, records, steps } from "../src/county-schema.ts";
 import {
   assembleConsumerId,
   assembledArchiveKey,
@@ -891,6 +892,27 @@ export function openMigratedCounty(
     .run();
   return db;
 }
+
+/** Reads what a test node stored for its records. */
+export const countyRows = (db: CountyDb) => ({
+  outputs: (group: string) =>
+    db
+      .select()
+      .from(publications)
+      .where(eq(publications.publicationGroup, group))
+      .orderBy(asc(publications.position))
+      .all(),
+  record: (archiveId: string) =>
+    db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
+  step: (archiveId: string, transform: string) =>
+    db
+      .select()
+      .from(steps)
+      .where(
+        and(eq(steps.archiveId, archiveId), eq(steps.transformId, transform)),
+      )
+      .get()!,
+});
 
 /** Stores fetched records the way the fetch step does: a ZIP and its steps. */
 export async function seedRecords(

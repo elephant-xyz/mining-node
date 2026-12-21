@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { readConfig } from "../src/config.ts";
 import { county, publications, records, steps } from "../src/county-schema.ts";
 import {
@@ -13,6 +13,7 @@ import type { Cli } from "../src/mortgage-publish.ts";
 import { ownerKey } from "../src/shared-publisher.ts";
 import {
   cliFlag,
+  countyRows,
   COMMIT_A,
   COMMIT_B,
   drainSent,
@@ -109,6 +110,7 @@ async function pinal(
     h,
     db,
     ownerFile,
+    ...countyRows(db),
     reconcile,
     seed: (rows: string[]) => seedRecords(root, db, plan, rows),
     feed: () => h.invoke("RecordFeeder", plan.fips, "run", { c, plan }),
@@ -126,22 +128,6 @@ async function pinal(
         "reprocess",
         reprocessReq(archiveId, requestId, overrides),
       ),
-    step: (archiveId: string, transform: string) =>
-      db
-        .select()
-        .from(steps)
-        .where(
-          and(eq(steps.archiveId, archiveId), eq(steps.transformId, transform)),
-        )
-        .get()!,
-    record: (archiveId: string) =>
-      db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
-    outputs: (group: string) =>
-      db
-        .select()
-        .from(publications)
-        .where(eq(publications.publicationGroup, group))
-        .all(),
   };
 }
 

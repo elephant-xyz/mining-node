@@ -31,7 +31,7 @@ import {
   type GuardedOutcome,
   type TransformNonProducingOutcome,
 } from "./dataset-dispatch.ts";
-import { deleteInput, releaseInput } from "./input-cleanup.ts";
+import { archiveRef, deleteInput, releaseInput } from "./input-cleanup.ts";
 import {
   countyFromPlan,
   fail,
@@ -351,13 +351,6 @@ async function transformRecord(
   }
 }
 
-const archiveRef = (record: RecordRow): StorageArchiveRef => ({
-  kind: "storage",
-  location: record.location,
-  sha256: record.sha256,
-  bytes: record.bytes,
-});
-
 /** Adds a validated output at the end of its group's list. */
 function storeOutput(
   tx: Tx,
@@ -631,11 +624,14 @@ export function recordFeeder(
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (ctx: r.ObjectContext, input: FeederInput): Promise<void> => {
-          const { c, plan } = input;
-          if (ctx.key !== plan.fips)
+          if (ctx.key !== input.plan.fips)
             throw new r.TerminalError(
-              `RecordFeeder key mismatch: expected ${plan.fips}, got ${ctx.key}`,
+              `RecordFeeder key mismatch: expected ${input.plan.fips}, got ${ctx.key}`,
             );
+          // A continuation takes over the newest input, which can be for a
+          // newer config version than the queue it started with.
+          if (!input.resumed) ctx.set("newest", input);
+          const { c, plan } = (await ctx.get<FeederInput>("newest")) ?? input;
           const start = await ctx.date.now();
           // A long queue is worked off in several runs. Runs that others sent
           // in the meantime leave it to the one that continues.
@@ -674,7 +670,7 @@ export function recordFeeder(
                 archiveId,
                 ctx
                   .workflowClient(deps.workflow, `${archiveId}~${runs}`)
-                  .run({ ...input, now })
+                  .run({ c, plan, now })
                   .map((result) => ({ archiveId, runs, result })),
               );
             if (running.size) idleUntil = now + IDLE_MS;
@@ -711,7 +707,7 @@ export function recordFeeder(
           ctx.set("idleUntil", idleUntil);
           if (turn < MAX_TURNS || !owned) return;
           ctx.set("resumeSent", await ctx.date.now());
-          ctx.objectSendClient(self, ctx.key).run({ ...input, resumed: true });
+          ctx.objectSendClient(self, ctx.key).run({ c, plan, resumed: true });
         },
       ),
     },

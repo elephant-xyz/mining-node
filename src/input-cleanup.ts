@@ -4,7 +4,10 @@ import type { ArtifactStore } from "./artifact-store.ts";
 import type { CountyDb } from "./county-db.ts";
 import { records, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
-import { expectedArchiveIdentity } from "./input-state.ts";
+import {
+  expectedArchiveIdentity,
+  type StorageArchiveRef,
+} from "./input-state.ts";
 
 export type InputCleanupRequest = {
   countyName: string;
@@ -25,8 +28,6 @@ export type InputCleanupOutcomeKind =
   | "already_deleted"
   | "retained"
   | "missing"
-  | "not_storage"
-  | "reference_mismatch"
   | "owner_changed"
   | "backoff"
   | "retry_scheduled";
@@ -40,6 +41,17 @@ export type InputCleanupOutcome = {
 };
 
 type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
+
+export const archiveRef = ({
+  location,
+  sha256,
+  bytes,
+}: typeof records.$inferSelect): StorageArchiveRef => ({
+  kind: "storage",
+  location,
+  sha256,
+  bytes,
+});
 
 /** A ZIP without any known reader stays: nothing proves it was used. */
 function readersOf(db: CountyDb | Tx, archiveId: string) {
@@ -126,12 +138,7 @@ export async function deleteInput(
     if (expectedKey !== archiveId)
       throw Error("Input archive identity mismatch: " + archiveId);
     const { alreadyMissing } = await deps.artifacts.deleteInputArchive(
-      {
-        kind: "storage",
-        location: record.location,
-        sha256: record.sha256,
-        bytes: record.bytes,
-      },
+      archiveRef(record),
       expectedLocation,
       checkOwner,
     );
