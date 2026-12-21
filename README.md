@@ -28,7 +28,18 @@ printf '%s' "$release" > "$root/releases/current"
 bash deploy/install-macos.sh
 ```
 
-The installer creates two per-user launch agents. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection. See [signed GitHub updates](docs/updates.md) for application and handler feeds.
+Install Kubo first with `brew install kubo`. The installer creates three per-user launch agents: Restate, the node's own IPFS node and the node. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection. See [signed GitHub updates](docs/updates.md) for application and handler feeds.
+
+### The node's IPFS node (Kubo)
+
+The node publishes to IPFS through its own Kubo daemon, `xyz.elephant.miner.ipfs`. Its repository is `~/.local/share/elephant-miner/ipfs`. The node's agent sets `IPFS_API=http://127.0.0.1:5001`, and elephant-cli adds and pins the CAR and tables there. The node then serves them to the network itself. Atlas validation fetches them through IPFS gateways, and after a merge Atlas copies them into Filebase. The node does not need Filebase credentials.
+
+- Keep the RPC API (5001) and gateway (8080) on loopback; the installer sets both. Only the swarm port (4001) faces the network.
+- Run the node on a network that allows NAT hole punching, such as ordinary office or home broadband. Carrier NAT, such as a phone hotspot, prevents gateways from fetching from the node. Forwarding TCP and UDP port 4001 to the Mac makes it directly reachable.
+- Keep the node online with its pins until Atlas lists the root in its index. Until then it holds the only copy.
+- Before each upload to a loopback `IPFS_API`, the node asks Kubo for its identity. If Kubo does not answer, the county reports `BLOCKED` and no upload is attempted.
+
+To add Kubo to an installed miner, run `brew install kubo`, then `bash deploy/install-kubo-macos.sh` from a reviewed checkout. Running it again is safe. It sets `IPFS_API` in the node's agent and prints the command that reloads the agent to apply it. Remove `FILEBASE_*` from the node's environment once the node publishes through Kubo.
 
 ### Isolated side-by-side run
 
@@ -218,7 +229,7 @@ The stage uses the `mortgage` package from the signed county-scripts release (`d
 
 `elephant-cli transform --input-zip <input.zip> --transform-zip <mortgage.zip> --data-group Mortgage --embed-captures --output-zip <output.zip>` runs OCR and writes the Mortgage group. The node adds a Seed group for loans with a known parcel and address. Other loans stay Seedless. The node runs `elephant-cli validate` on each ZIP, hashes the validated ZIPs into one county CAR, validates the CAR and exports the tables and Atlas page entry. When not a dry run, the CAR and tables are uploaded with `elephant-cli upload`. The node then opens or updates one ready-for-review pull request per county, on branch `mining-node/mortgage-<st>-<county>` of `atlasRepo`, with the `groups.mortgage` CIDs, loan count, change since the last publish and a field-completion summary. People review and merge it.
 
-- Upload credentials come from the node's environment: `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`, or `IPFS_API` and `IPFS_API_TOKEN`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
+- Uploads go to the node's own Kubo at `IPFS_API` (see [The node's IPFS node](#the-nodes-ipfs-node-kubo)). A hosted service still works with `IPFS_API` and `IPFS_API_TOKEN`, or `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
 - The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Enabling a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
 - Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A change to the CLI release or mortgage package triggers a fresh transform of all loans, including earlier failures. Otherwise only changed inputs are rebuilt. Nothing is uploaded while the CID equals the last publish.
 - If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
@@ -421,7 +432,7 @@ Opt into shared-input multi-group mode by setting `dataGroups` on a county entry
   - `ELEPHANT_CLI_BIN`: Set to an unreleased or locally verified `elephant-cli` binary path to bypass GitHub release checks; the node executes that binary as-is.
   - `ELEPHANT_CLI_CONFIGURATIONS_REF`: Inherited during `prepare --plan` when set (otherwise `elephant-cli` resolves its configured upstream ref). `planCounty` requires an immutable 40-character hex `config_commit` SHA and pins it in `HarvestFleet`, after which every `prepare`, `assemble`, `transform`, and publish CLI call explicitly sets `ELEPHANT_CLI_CONFIGURATIONS_REF=<configCommit>` so no mixed revisions can run.
   - Do **not** set `ELEPHANT_CLI_CONFIGURATIONS` for shared-input mode: a local checkout produces `config_commit: null`, which `planCounty` rejects, and conflicts with `ELEPHANT_CLI_CONFIGURATIONS_REF` execution pins.
-- Configure IPFS publication through `IPFS_API` and `IPFS_API_TOKEN`, or the existing Filebase credentials (`FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET`). The CLI uploads the CAR and tables to IPFS. Keep these credentials, `ATLAS_GITHUB_TOKEN` and `HEARTBEAT_API_KEY` in the service environment.
+- Configure IPFS publication through the node's own Kubo (`IPFS_API=http://127.0.0.1:5001`, see [The node's IPFS node](#the-nodes-ipfs-node-kubo)), or a hosted service with `IPFS_API` and `IPFS_API_TOKEN` or the Filebase credentials (`FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET`). The CLI uploads the CAR and tables to IPFS. Keep these credentials, `ATLAS_GITHUB_TOKEN` and `HEARTBEAT_API_KEY` in the service environment.
 - The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; keep `enabled: false` (or `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
 
 ### Configuration examples

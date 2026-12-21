@@ -29,6 +29,7 @@ import {
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
+import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
 
 // ---- Clients ---------------------------------------------------------------
@@ -52,6 +53,9 @@ export type Cli = (
 export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
   return async (args, timeoutMs = 3600000, env) => {
+    // An upload to this machine's Kubo needs that node running: report it as
+    // blocked rather than as a failed upload.
+    if (args[0] === "upload") await checkLocalIpfs({ ...process.env, ...env });
     try {
       const { stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
@@ -958,8 +962,9 @@ export async function finish(
   if (o.dryRun)
     return { outcome: "dry-run" as const, summary: a.summary, ...build };
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
-  // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
-  // node's environment.
+  // The target comes from the node's environment: the node's own Kubo at
+  // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
+  // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
   for (const [kind, file] of [
     ["car", a.car],
     ["tables", a.tables!],

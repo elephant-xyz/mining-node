@@ -214,8 +214,9 @@ export async function uploadGroupArtifacts(o: {
   outDir: string;
   beforeUpload?: () => Promise<void>;
 }) {
-  // Credentials (FILEBASE_* or IPFS_API and IPFS_API_TOKEN) come from the
-  // node's environment.
+  // The target comes from the node's environment: the node's own Kubo at
+  // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
+  // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
   for (const [kind, file] of [
     ["car", o.car],
     ["tables", o.tablesDir],

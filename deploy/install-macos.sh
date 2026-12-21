@@ -10,7 +10,7 @@ mkdir -p "$root"/{logs,releases,archive,bin} "$agents"
 test -x "$root/bin/restate-server"
 test -f "$root/releases/current"
 test -f "$root/releases/$(cat "$root/releases/current")/src/app.ts"
-for unit in restate node; do
+for unit in restate ipfs node; do
   test ! -e "$agents/xyz.elephant.miner.$unit.plist" || { echo "Existing agent $unit"; exit 1; }
 done
 cp deploy/supervisor.js "$root/bin/supervisor.mjs"
@@ -33,6 +33,7 @@ agent() {
   plutil -insert EnvironmentVariables.PATH -string "$(dirname "$node"):/usr/bin:/bin" "$plist"
   plutil -insert EnvironmentVariables.MINING_RELEASES -string "$root/releases" "$plist"
   plutil -insert EnvironmentVariables.RESTATE_LOGGING -string WARN "$plist"
+  plutil -insert EnvironmentVariables.IPFS_API -string http://127.0.0.1:5001 "$plist"
   plutil -insert StandardErrorPath -string "$root/logs/$name.log" "$plist"
   plutil -insert StandardOutPath -string "$root/logs/$name.log" "$plist"
   plutil -insert RunAtLoad -bool YES "$plist"
@@ -43,4 +44,6 @@ agent() {
 }
 agent restate "$root/bin/restate-server" -c "$root/server.toml" --no-logo --log-filter warn
 curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:19070/health >/dev/null
+# The node's own IPFS node. elephant-cli uploads the CAR and tables to it.
+bash "$(dirname "$0")/install-kubo-macos.sh"
 agent node "$node" "$root/bin/supervisor.mjs"
