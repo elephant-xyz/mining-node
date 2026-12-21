@@ -897,7 +897,7 @@ export async function seedRecords(
   root: string,
   db: CountyDb,
   plan: CountyPlan,
-  rows: string[],
+  rows: (string | Buffer)[],
   { sourceId = "assessor", runId = "run-1", firstIndex = 1 } = {},
 ) {
   const artifacts = createArtifactStore({ provider: "filesystem", root });
@@ -925,8 +925,8 @@ export async function seedRecords(
           sourceId,
           runId,
           recordIndex: params.recordIndex,
-          recordKey: sourceRecordKey({ sourceId, row }),
-          row,
+          recordKey: sourceRecordKey({ sourceId, row: String(row) }),
+          row: String(row),
           location: archive.location,
           sha256: archive.sha256,
           bytes: archive.bytes,

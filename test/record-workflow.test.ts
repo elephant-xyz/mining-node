@@ -534,3 +534,140 @@ test("a long queue is worked off in several feeder runs", async (t) => {
   await drainAll(n.h);
   assert.equal(calls.length, 1560);
 });
+
+test("an outcome that does not add up is never trusted and counts as an unexplained failure", async (t) => {
+  type Report = Record<string, unknown> & { script: Record<string, unknown> };
+  const skipWith = (change: (report: Report) => void) => (args: string[]) => {
+    const answer = structuredClone(
+      outcome(args, "skipped", "NO_QUALIFYING_SALE"),
+    ) as { ok: false; report: Report };
+    change(answer.report);
+    return answer;
+  };
+  const skipped = skipWith(() => {});
+  const transforms: Record<string, (args: string[]) => unknown> = {
+    "outcome with a successful exit": (args) => ({
+      ok: true,
+      report: skipped(args).report,
+    }),
+    "outcome next to an output": async (args) => {
+      await writeFile(cliFlag(args, "--output-zip"), "unexpected");
+      return skipped(args);
+    },
+    "output path that cannot be checked": async (args) => {
+      const workDir = dirname(cliFlag(args, "--output-zip"));
+      await rm(workDir, { recursive: true });
+      await writeFile(workDir, "not a directory");
+      return skipped(args);
+    },
+    "extra fields": skipWith((r) => Object.assign(r, { files: [] })),
+    "another commit": skipWith((r) => (r.script.commit = "b".repeat(40))),
+    "another input": skipWith((r) => (r.input_zip = "/wrong/input.zip")),
+    "free text as reason": skipWith(
+      (r) => (r.reason = "missing address for John Doe"),
+    ),
+    "another repository": skipWith((r) => (r.script.repository = "other/repo")),
+    "no repository": skipWith((r) => delete r.script.repository),
+    "another transform's script": skipWith(
+      (r) => (r.script.path = "states/AZ/Pinal/transforms/other/handler.js"),
+    ),
+    "wrong county spelling in the path": skipWith(
+      (r) => (r.script.path = "states/AZ/pinal/transforms/tax/handler.js"),
+    ),
+    "extra script field": skipWith((r) => (r.script.extra = "unexpected")),
+    "outcome only quoted in an error": () =>
+      crash('{"outcome":"skipped","reason":"NO_QUALIFYING_SALE"}'),
+  };
+  const invalid = {
+    command: "validate",
+    valid: false,
+    data_groups: 1,
+    error_count: 1,
+  };
+  const validations: Record<string, object> = {
+    "invalid without errors": { ...invalid, error_count: 0 },
+    "invalid with a crash": { ...invalid, error: "schema load failed" },
+    "invalid for another file": { ...invalid, input: "/wrong/output.zip" },
+  };
+  const { cli } = transformCli((transform, row, args) =>
+    transform === "tax" ? (transforms[row]?.(args) as Answer) : undefined,
+  );
+  const n = await pinal(t, async (args, ...rest) => {
+    if (args[0] === "validate") {
+      const [, transform, row] = (await readFile(args[1], "utf8")).split(":");
+      if (transform === "tax" && validations[row])
+        return { ok: false, report: validations[row] };
+    }
+    return cli(args, ...rest);
+  });
+  const names = [...Object.keys(transforms), ...Object.keys(validations)];
+  const ids = await n.seed(names);
+
+  await n.feed();
+
+  for (const [i, name] of names.entries()) {
+    const tax = n.step(ids[i], "tax");
+    assert.equal(tax.status, "rejected", name);
+    assert.equal(tax.reason, "RETRY_EXHAUSTED", name);
+    assert.equal(tax.unknownAttempts, 3, name);
+    assert.doesNotMatch(tax.lastError!, /John Doe/, name);
+    assert.equal(n.record(ids[i]).cleanupPhase, null, name);
+  }
+  assert.equal(n.outputs("Tax").length, 0);
+});
+
+test("a structured infrastructure error is retried without a limit, a lookalike is not", async (t) => {
+  const errors: Record<string, () => Error> = {
+    EAGAIN: () => Object.assign(Error("x"), { code: "EAGAIN" }),
+    cause: () =>
+      Error("cli could not run", {
+        cause: Object.assign(Error("x"), { code: "ETIMEDOUT" }),
+      }),
+    throttled: () => Object.assign(Error("x"), { $retryable: {} }),
+    "http 429": () =>
+      Object.assign(Error("x"), { $metadata: { httpStatusCode: 429 } }),
+    "only text": () => Error("EAGAIN ETIMEDOUT HTTP 429"),
+    ENOENT: () => Object.assign(Error("x"), { code: "ENOENT" }),
+  };
+  const attempts = new Map<string, number>();
+  const { cli } = transformCli((transform, row) => {
+    if (transform !== "tax") return;
+    const attempt = (attempts.get(row) ?? 0) + 1;
+    attempts.set(row, attempt);
+    if (attempt < 5) throw errors[row]();
+  });
+  const n = await pinal(t, cli);
+  const names = Object.keys(errors);
+  const ids = await n.seed(names);
+
+  await n.feed();
+
+  assert.deepEqual(
+    names.map((name, i) => [name, n.step(ids[i], "tax").status]),
+    [
+      ["EAGAIN", "completed"],
+      ["cause", "completed"],
+      ["throttled", "completed"],
+      ["http 429", "completed"],
+      ["only text", "rejected"],
+      ["ENOENT", "rejected"],
+    ],
+  );
+});
+
+test("transforms that the plan no longer has are left alone", async (t) => {
+  const { cli, calls } = transformCli();
+  const n = await pinal(t, cli);
+  const [id] = await n.seed(["P-1"]);
+  const plan = {
+    ...n.plan,
+    transforms: { county: n.plan.transforms.county },
+    publications: { County: ["county"] },
+  };
+
+  await n.h.invoke("RecordFeeder", plan.fips, "run", { c: n.c, plan });
+
+  assert.deepEqual(calls, ["county:P-1"]);
+  assert.equal(n.step(id, "tax").status, "ready");
+  assert.equal(n.record(id).cleanupPhase, null);
+});
