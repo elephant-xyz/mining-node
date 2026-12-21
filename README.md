@@ -678,7 +678,9 @@ garbageCollection:
     batchSize: 1000
 ```
 
-Use `POST /GarbageCollector/<nodeId>/status` on Restate ingress for the disk samples, pause state and last sweep. The result counts eligible and deleted items, logical bytes, skips and errors. Removing a hard link may free no physical space. The node measures available space again after a live pressure sweep.
+Use `POST /GarbageCollector/<nodeId>/status` on Restate ingress for the disk samples and last sweep. A `diskPressure.level` of `critical` pauses acquisition. The fleet reports `disk-pressure` for affected counties and their prepare stage reports `BLOCKED`. The node checks space again on the next reconciliation after a sweep. If a pressure sweep frees no bytes, the node waits an hour before another pressure sweep unless free space falls into the critical range. Scheduled sweeps continue independently.
+
+The result counts eligible and deleted items, logical bytes, skips and errors. Removing a hard link may free no physical space.
 
 The sweeper recognizes disposable group and hashed ZIPs, expired temporary files, abandoned transform attempts, rotated miner logs, obsolete managed CLI installs and old node releases. It skips locked workspaces and never follows symlinks. When deleting retired installations it unlinks npm executables in `node_modules/.bin` along with their containing release. It protects the running, pending and rollback releases, CLI binaries in use and possible mortgage replay pins. The supervised macOS layout uses `logs/` and `releases/` beside `data/` when `MINING_RELEASES` identifies that installation. Active logs, source ledgers, Restate state and failed inputs have no age-based deletion. Only `null` is supported for `failedInputsDays`.
 

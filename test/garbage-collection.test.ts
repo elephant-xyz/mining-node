@@ -16,6 +16,7 @@ import {
   type GarbageCollectionResult,
   type GarbageCollectorStatus,
 } from "../src/garbage-collector.ts";
+import type { GarbageCollectionInput } from "../src/garbage-files.ts";
 import { services } from "../src/services.ts";
 import { start } from "../src/main.ts";
 import { setTimeout as wait } from "node:timers/promises";
@@ -255,11 +256,7 @@ async function drainSent(h: ReturnType<typeof createRuntimeHarness>, max = 10) {
 
 test("GarbageCollector schedules UTC hourly collection without runaway loops and respects disabled and dryRun", async () => {
   let activeCfg: Config = readConfig(baseConfig());
-  const calls: {
-    root: string;
-    config: GarbageCollectionConfig;
-    now: number;
-  }[] = [];
+  const calls: GarbageCollectionInput[] = [];
   const gc = garbageCollector({
     nodeId: "studio",
     archiveRoot: "/tmp/archive",
@@ -279,7 +276,14 @@ test("GarbageCollector schedules UTC hourly collection without runaway loops and
   ]);
 
   // First check arms schedule at 10:00:00Z without firing immediately.
-  await h.invoke("GarbageCollector", "studio", "check");
+  const check = () =>
+    h.invoke<boolean>(
+      "GarbageCollector",
+      "studio",
+      "check",
+      garbageCollectionConfig(activeCfg),
+    );
+  assert.equal(await check(), false);
   assert.equal(h.sent.length, 0);
   const armed = await h.invoke<GarbageCollectorStatus>(
     "GarbageCollector",
@@ -287,17 +291,17 @@ test("GarbageCollector schedules UTC hourly collection without runaway loops and
     "status",
   );
   assert.equal(armed.enabled, true);
-  assert.equal(armed.acquisitionsPaused, false);
+  assert.equal(armed.diskPressure?.level, "normal");
   assert.equal(armed.lastRun, undefined);
 
   // 30 minutes later (10:30:00Z): still before 11:00:00Z UTC hourly slot.
   h.advanceClock(30 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   assert.equal(h.sent.length, 0);
 
   // At 11:00:00Z: fires exactly once for the 11:00 slot.
   h.advanceClock(30 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   assert.equal(h.sent.length, 1);
   assert.equal(h.sent[0].to, "GarbageSweep");
   await drainSent(h);
@@ -315,17 +319,22 @@ test("GarbageCollector schedules UTC hourly collection without runaway loops and
   assert.equal(afterHourly.lastRun?.dryRun, false);
   assert.equal(afterHourly.lastRun?.result?.deleted, 2);
 
+  assert.ok(
+    afterHourly.diskPressure?.checkedAt,
+    "preserve the actual disk sample timestamp",
+  );
+
   // Repeated checks inside the same hour do not re-trigger (no runaway loop).
   h.advanceClock(5 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   h.advanceClock(5 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   assert.equal(h.sent.length, 0);
 
   // Hot-reload dryRun: true -> next hourly slot reports eligible bytes with 0 deletions.
   activeCfg = readConfig(baseConfig({ garbageCollection: { dryRun: true } }));
   h.advanceClock(50 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   await drainSent(h);
   assert.equal(calls.length, 2);
   assert.equal(calls[1].config.dryRun, true);
@@ -343,7 +352,7 @@ test("GarbageCollector schedules UTC hourly collection without runaway loops and
   // Hot-reload enabled: false -> never runs collection on subsequent hourly slots.
   activeCfg = readConfig(baseConfig({ garbageCollection: { enabled: false } }));
   h.advanceClock(60 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  await check();
   assert.equal(h.sent.length, 0);
   assert.equal(calls.length, 2);
   const disabledStatus = await h.invoke<GarbageCollectorStatus>(
@@ -352,10 +361,10 @@ test("GarbageCollector schedules UTC hourly collection without runaway loops and
     "status",
   );
   assert.equal(disabledStatus.enabled, false);
-  assert.equal(disabledStatus.acquisitionsPaused, false);
+  assert.equal(disabledStatus.diskPressure, undefined);
 });
 
-test("GarbageCollector checks disk every 5min, triggers immediate GC below 100 GB, pauses below 10 GB across restarts until >= 30 GB", async () => {
+test("GarbageCollector checks disk every 5min, triggers immediate GC below 100 GB without idle thrashing, pauses below 10 GB across restarts until >= 30 GB", async () => {
   let activeCfg: Config = readConfig(baseConfig());
   let archiveFree = 200 * DECIMAL_GB;
   let workFree = 200 * DECIMAL_GB;
@@ -391,45 +400,43 @@ test("GarbageCollector checks disk every 5min, triggers immediate GC below 100 G
     gc1.collector as unknown as ServiceDef,
     gc1.sweep as unknown as ServiceDef,
   ]);
+  const check = (harness = h) =>
+    harness.invoke<boolean>(
+      "GarbageCollector",
+      "studio",
+      "check",
+      garbageCollectionConfig(activeCfg),
+    );
 
   // First check probes both archive and work (2 probe calls).
-  await h.invoke("GarbageCollector", "studio", "check");
+  assert.equal(await check(), false);
   assert.equal(probeCalls, 2);
   assert.equal(h.sent.length, 0);
 
   // Within 5 minutes (4m59s), does not re-probe disk.
   h.advanceClock(4 * 60_000 + 59_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  assert.equal(await check(), false);
   assert.equal(probeCalls, 2);
 
   // At 5 minutes, work drops to 80 GB (< 100 GB): triggers immediate GC, does not pause.
   workFree = 80 * DECIMAL_GB;
   h.advanceClock(1_000);
-  const lowAdmission = await h.invoke<{ acquisitionsPaused: boolean }>(
-    "GarbageCollector",
-    "studio",
-    "check",
-  );
+  assert.equal(await check(), false);
   assert.equal(probeCalls, 4);
-  assert.equal(lowAdmission.acquisitionsPaused, false);
   assert.equal(h.sent.length, 1);
   await drainSent(h);
   assert.equal(collectCalls, 1);
 
-  // Repeated checks before the next 5min interval do not trigger a runaway pressure GC loop.
-  h.advanceClock(60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  // When a pressure sweep reclaims 0 bytes, subsequent 5min checks re-probe disk but do NOT thrash GC every 5min.
+  h.advanceClock(5 * 60_000);
+  assert.equal(await check(), false);
+  assert.equal(probeCalls, 6);
   assert.equal(h.sent.length, 0);
 
-  // Next 5min check: archive drops to 8 GB (< 10 GB) -> pauses acquisitions + triggers GC.
+  // Escalating from low -> critical (< 10 GB) pauses acquisitions AND immediately triggers GC despite idle backoff.
   archiveFree = 8 * DECIMAL_GB;
-  h.advanceClock(4 * 60_000);
-  const critAdmission = await h.invoke<{ acquisitionsPaused: boolean }>(
-    "GarbageCollector",
-    "studio",
-    "check",
-  );
-  assert.equal(critAdmission.acquisitionsPaused, true);
+  h.advanceClock(5 * 60_000);
+  assert.equal(await check(), true);
   assert.equal(h.sent.length, 1);
   await drainSent(h);
   assert.equal(collectCalls, 2);
@@ -444,50 +451,31 @@ test("GarbageCollector checks disk every 5min, triggers immediate GC below 100 G
   ]);
   for (const [storeKey, map] of h.stores)
     hRestarted.stores.set(storeKey, new Map(structuredClone([...map])));
-  hRestarted.advanceClock(15 * 60_000);
+  // Advance past the 1h idle backoff so GC runs again after restart.
+  hRestarted.advanceClock(65 * 60_000);
 
-  const afterRestart = await hRestarted.invoke<{ acquisitionsPaused: boolean }>(
-    "GarbageCollector",
-    "studio",
-    "check",
-  );
-  assert.equal(afterRestart.acquisitionsPaused, true);
+  assert.equal(await check(hRestarted), true);
   assert.equal(hRestarted.sent.length, 1);
 
-  // GC frees 10 GB -> both volumes reach 30 GB (>= resumeWatermarkGB) -> pause clears after completion.
+  // GC frees 10 GB -> both volumes reach 30 GB (>= resumeWatermarkGB) -> next check immediately re-probes and clears pause.
   deleteBytes = 10 * DECIMAL_GB;
   await drainSent(hRestarted);
+  assert.equal(await check(hRestarted), false);
   const resumed = await hRestarted.invoke<GarbageCollectorStatus>(
     "GarbageCollector",
     "studio",
     "status",
   );
-  assert.equal(resumed.acquisitionsPaused, false);
   assert.equal(resumed.diskPressure?.level, "low");
 
   // Hot-reloading diskPressure.enabled: false immediately clears pause even when disk is critical.
   archiveFree = 5 * DECIMAL_GB;
   hRestarted.advanceClock(5 * 60_000);
-  await hRestarted.invoke("GarbageCollector", "studio", "check");
-  assert.equal(
-    (
-      await hRestarted.invoke<GarbageCollectorStatus>(
-        "GarbageCollector",
-        "studio",
-        "status",
-      )
-    ).acquisitionsPaused,
-    true,
-  );
+  assert.equal(await check(hRestarted), true);
   activeCfg = readConfig(
     baseConfig({ garbageCollection: { diskPressure: { enabled: false } } }),
   );
-  const unpaused = await hRestarted.invoke<{ acquisitionsPaused: boolean }>(
-    "GarbageCollector",
-    "studio",
-    "check",
-  );
-  assert.equal(unpaused.acquisitionsPaused, false);
+  assert.equal(await check(hRestarted), false);
 });
 
 test("GarbageCollector avoids concurrent sweeps, keeps check/status non-blocking during long GC, and recovers from sweep errors", async () => {
@@ -511,9 +499,16 @@ test("GarbageCollector avoids concurrent sweeps, keeps check/status non-blocking
     gc.collector as unknown as ServiceDef,
     gc.sweep as unknown as ServiceDef,
   ]);
+  const check = () =>
+    h.invoke<boolean>(
+      "GarbageCollector",
+      "studio",
+      "check",
+      garbageCollectionConfig(activeCfg),
+    );
 
   // First check dispatches one sweep (not yet executed, simulating an in-flight long GC).
-  await h.invoke("GarbageCollector", "studio", "check");
+  assert.equal(await check(), false);
   assert.equal(h.sent.length, 1);
   const firstSweep = h.sent.shift()!;
 
@@ -521,12 +516,7 @@ test("GarbageCollector avoids concurrent sweeps, keeps check/status non-blocking
   // check() completes immediately without waiting for sweep, updates pause state, and does NOT launch a second sweep.
   freeBytes = 5 * DECIMAL_GB;
   h.advanceClock(5 * 60_000);
-  const midSweepAdmission = await h.invoke<{ acquisitionsPaused: boolean }>(
-    "GarbageCollector",
-    "studio",
-    "check",
-  );
-  assert.equal(midSweepAdmission.acquisitionsPaused, true);
+  assert.equal(await check(), true);
   assert.equal(h.sent.length, 0);
   const midStatus = await h.invoke<GarbageCollectorStatus>(
     "GarbageCollector",
@@ -553,7 +543,7 @@ test("GarbageCollector avoids concurrent sweeps, keeps check/status non-blocking
     ).running,
   );
 
-  // First sweep fails -> error recorded and running lock released so next interval can retry.
+  // First sweep fails -> error recorded and running lock released so later checks can retry after backoff.
   shouldThrow = true;
   await h.invoke(
     firstSweep.to,
@@ -573,8 +563,8 @@ test("GarbageCollector avoids concurrent sweeps, keeps check/status non-blocking
 
   // If GC is hot-reloaded to disabled while a sweep is queued, GarbageSweep skips collectGarbage.
   shouldThrow = false;
-  h.advanceClock(5 * 60_000);
-  await h.invoke("GarbageCollector", "studio", "check");
+  h.advanceClock(65 * 60_000);
+  await check();
   assert.equal(h.sent.length, 1);
   activeCfg = readConfig(baseConfig({ garbageCollection: { enabled: false } }));
   await drainSent(h);
@@ -730,7 +720,7 @@ test("HarvestFleet pauses shared source, mining prepare, and legacy document acq
     "studio",
     "status",
   );
-  assert.equal(gcStatus.acquisitionsPaused, true);
+  assert.equal(gcStatus.diskPressure?.level, "critical");
   assert.ok(gcStatus.running);
   assert.equal(h.sent.filter((m) => m.to === "GarbageSweep").length, 1);
 
@@ -791,8 +781,8 @@ test("HarvestFleet pauses shared source, mining prepare, and legacy document acq
         "studio",
         "status",
       )
-    ).acquisitionsPaused,
-    false,
+    ).diskPressure?.level,
+    "low",
   );
   assert.equal(h.sent.filter((m) => m.to === "SourceWorker").length, 1);
   assert.equal(
@@ -980,13 +970,13 @@ test(
       );
       assert.ok(response.ok);
       status = (await response.json()) as GarbageCollectorStatus;
-      if (status?.lastRun) break;
+      if (status?.lastRun && status.diskPressure?.level === "low") break;
       await wait(100);
     }
     assert.equal(status?.lastRun?.reason, "pressure");
     assert.equal(status?.lastRun?.result?.deleted, 1, status?.lastRun?.error);
-    assert.equal(status?.diskPressure?.minAvailableGB, 30);
-    assert.equal(status?.acquisitionsPaused, false);
+    assert.equal(status?.diskPressure?.minAvailableBytes, 30 * DECIMAL_GB);
+    assert.equal(status?.diskPressure?.level, "low");
     await assert.rejects(stat(log), { code: "ENOENT" });
   },
 );

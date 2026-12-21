@@ -4,48 +4,39 @@ import {
   type Config,
   type GarbageCollectionConfig,
 } from "./config.ts";
+import { errText } from "./dataset-dispatch.ts";
 import {
   checkDiskPressure,
-  evaluateDiskPressure,
   type DiskPressureLevel,
   type DiskProbe,
   type VolumeSpace,
 } from "./disk-pressure.ts";
-import {
-  collectGarbage,
-  type GarbageCollectionResult,
-} from "./garbage-files.ts";
+import { collectGarbage } from "./garbage-files.ts";
 import { previousRun } from "./publish-schedule.ts";
 
-const SWEEP_LEASE_MS = 3_600_000;
+const SWEEP_LEASE_MS = 5_400_000;
+const IDLE_PRESSURE_BACKOFF_MS = 3_600_000;
 
-export type { GarbageCollectionResult };
-
-export type CollectGarbageFn = (input: {
-  root: string;
-  config: GarbageCollectionConfig;
-  now: number;
-}) => Promise<GarbageCollectionResult>;
-
+export type CollectGarbageFn = typeof collectGarbage;
+export type GarbageCollectionResult = Awaited<ReturnType<CollectGarbageFn>>;
 export type GarbageSweepReason = "schedule" | "pressure";
 
 export type GarbageCollectorDiskStatus = {
-  enabled: boolean;
   checkedAt: number;
   level: DiskPressureLevel;
-  paused: boolean;
-  triggerGc: boolean;
   minAvailableBytes?: number;
-  minAvailableGB?: number;
   volumes: VolumeSpace[];
   error?: string;
 };
 
-export type GarbageCollectorRunSummary = {
+type SweepRequest = {
   runId: string;
   reason: GarbageSweepReason;
-  dryRun: boolean;
   startedAt: number;
+};
+
+export type GarbageCollectorRunSummary = SweepRequest & {
+  dryRun: boolean;
   finishedAt: number;
   result?: GarbageCollectionResult;
   error?: string;
@@ -56,48 +47,14 @@ export type GarbageCollectorStatus = {
   enabled: boolean;
   dryRun: boolean;
   schedule: string;
-  acquisitionsPaused: boolean;
   armedAt?: number;
   checkedAt: number;
   lastScheduledSlot?: number;
-  lastPressureSweepAt?: number;
-  running?: {
-    runId: string;
-    reason: GarbageSweepReason;
-    dryRun: boolean;
-    startedAt: number;
-  };
+  nextPressureSweepAt?: number;
+  running?: SweepRequest & { dryRun: boolean };
   diskPressure?: GarbageCollectorDiskStatus;
   lastRun?: GarbageCollectorRunSummary;
 };
-
-export type GarbageCollectorAdmission = {
-  acquisitionsPaused: boolean;
-  level: DiskPressureLevel;
-  checkedAt: number;
-};
-
-type SweepRequest = {
-  nodeId: string;
-  runId: string;
-  reason: GarbageSweepReason;
-  startedAt: number;
-};
-
-function disabledDiskStatus(now: number): GarbageCollectorDiskStatus {
-  return {
-    enabled: false,
-    checkedAt: now,
-    level: "normal",
-    paused: false,
-    triggerGc: false,
-    volumes: [],
-  };
-}
-
-function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 300);
-}
 
 export function garbageCollector(deps: {
   nodeId: string;
@@ -109,66 +66,11 @@ export function garbageCollector(deps: {
 }) {
   const collectFn: CollectGarbageFn = deps.collect ?? collectGarbage;
 
-  async function readNodeConfig(ctx: r.ObjectContext): Promise<Config | null> {
-    const cfg = await ctx.run("read-config", async () =>
-      deps.load().catch(() => null),
-    );
-    if (!cfg) return null;
-    if (cfg.nodeId !== deps.nodeId || cfg.storage.root !== deps.archiveRoot)
-      throw new r.TerminalError(
-        "Restart needed for storage or identity change",
-      );
-    return cfg;
-  }
-
-  async function measureDisk(
-    ctx: r.ObjectContext,
-    stepName: string,
-    gc: GarbageCollectionConfig,
-    previouslyPaused: boolean,
-    now: number,
-  ): Promise<
-    | { ok: true; status: GarbageCollectorDiskStatus }
-    | { ok: false; error: string }
-  > {
-    return ctx.run(stepName, async () => {
-      try {
-        const evalResult = await checkDiskPressure({
-          archiveRoot: deps.archiveRoot,
-          workRoot: deps.workRoot,
-          config: gc.diskPressure,
-          previouslyPaused,
-          now,
-          probe: deps.probe,
-        });
-        return {
-          ok: true as const,
-          status: {
-            enabled: true,
-            checkedAt: evalResult.checkedAt,
-            level: evalResult.level,
-            paused: evalResult.paused,
-            triggerGc: evalResult.triggerGc,
-            minAvailableBytes: evalResult.minAvailableBytes,
-            minAvailableGB: evalResult.minAvailableGB,
-            volumes: evalResult.volumes,
-          },
-        };
-      } catch (error) {
-        return { ok: false as const, error: errorMessage(error) };
-      }
-    });
-  }
-
-  function save(ctx: r.ObjectContext, status: GarbageCollectorStatus) {
-    ctx.set("status", status);
-  }
-
   const sweep = r.object({
     name: "GarbageSweep",
     options: {
       inactivityTimeout: { minutes: 30 },
-      abortTimeout: { minutes: 30 },
+      abortTimeout: { hours: 1 },
     },
     handlers: {
       run: r.handlers.object.exclusive(
@@ -179,11 +81,20 @@ export function garbageCollector(deps: {
           let error: string | undefined;
           let skippedDisabled = false;
           try {
-            const cfg = await readNodeConfig(ctx);
+            const cfg = await ctx.run("read-config", async () =>
+              deps.load().catch(() => null),
+            );
             if (!cfg) {
               error = "Invalid configuration";
               return;
             }
+            if (
+              cfg.nodeId !== deps.nodeId ||
+              cfg.storage.root !== deps.archiveRoot
+            )
+              throw new r.TerminalError(
+                "Restart needed for storage or identity change",
+              );
             const gc = garbageCollectionConfig(cfg);
             dryRun = gc.dryRun;
             if (!gc.enabled) {
@@ -202,20 +113,18 @@ export function garbageCollector(deps: {
                   }),
                 };
               } catch (e) {
-                return { ok: false as const, error: errorMessage(e) };
+                return { ok: false as const, error: errText(e) };
               }
             });
             if (outcome.ok) result = outcome.result;
             else error = outcome.error;
           } catch (e) {
-            error = errorMessage(e);
+            error = errText(e);
           } finally {
             const finishedAt = await ctx.date.now();
-            ctx.objectSendClient(collector, input.nodeId).complete({
-              runId: input.runId,
-              reason: input.reason,
+            ctx.objectSendClient(collector, ctx.key).complete({
+              ...input,
               dryRun,
-              startedAt: input.startedAt,
               finishedAt,
               ...(result ? { result } : {}),
               ...(error ? { error } : {}),
@@ -235,100 +144,75 @@ export function garbageCollector(deps: {
       ),
       check: r.handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: r.ObjectContext): Promise<GarbageCollectorAdmission> => {
-          if (ctx.key !== deps.nodeId)
-            throw new r.TerminalError(
-              "Restart needed for storage or identity change",
-            );
+        async (
+          ctx: r.ObjectContext,
+          gc: GarbageCollectionConfig,
+        ): Promise<boolean> => {
           const now = await ctx.date.now();
-          const prev =
-            (await ctx.get<GarbageCollectorStatus>("status")) ?? null;
-          const cfg = await readNodeConfig(ctx);
-          if (!cfg) {
-            return {
-              acquisitionsPaused: prev?.acquisitionsPaused ?? false,
-              level: prev?.diskPressure?.level ?? "normal",
-              checkedAt: prev?.checkedAt ?? now,
-            };
-          }
-          const gc = garbageCollectionConfig(cfg);
-          const state: GarbageCollectorStatus = prev
-            ? { ...prev }
-            : {
-                enabled: gc.enabled,
-                dryRun: gc.dryRun,
-                schedule: gc.schedule,
-                acquisitionsPaused: false,
-                checkedAt: now,
-              };
-          state.enabled = gc.enabled;
-          state.dryRun = gc.dryRun;
-          state.schedule = gc.schedule;
-          state.checkedAt = now;
+          const prev = await ctx.get<GarbageCollectorStatus>("status");
+          const state: GarbageCollectorStatus = {
+            ...prev,
+            enabled: gc.enabled,
+            dryRun: gc.dryRun,
+            schedule: gc.schedule,
+            checkedAt: now,
+          };
 
           if (!gc.enabled) {
-            state.acquisitionsPaused = false;
             delete state.armedAt;
-            state.diskPressure = disabledDiskStatus(now);
-            save(ctx, state);
-            return {
-              acquisitionsPaused: false,
-              level: "normal",
-              checkedAt: now,
-            };
+            delete state.nextPressureSweepAt;
+            delete state.diskPressure;
+            ctx.set("status", state);
+            return false;
           }
 
+          const checkIntervalMs = gc.diskPressure.checkIntervalMinutes * 60_000;
+          const priorDisk = prev?.diskPressure;
           if (!gc.diskPressure.enabled) {
-            state.acquisitionsPaused = false;
-            state.diskPressure = disabledDiskStatus(now);
-          } else {
-            const checkIntervalMs =
-              gc.diskPressure.checkIntervalMinutes * 60_000;
-            const priorDisk = state.diskPressure;
-            const previouslyPaused = state.acquisitionsPaused;
-            const shouldProbe =
-              !priorDisk?.enabled ||
-              priorDisk.minAvailableBytes === undefined ||
-              now - priorDisk.checkedAt >= checkIntervalMs;
-            if (shouldProbe) {
-              const measured = await measureDisk(
-                ctx,
-                "disk-pressure",
-                gc,
-                previouslyPaused,
-                now,
-              );
-              if (measured.ok) {
-                state.diskPressure = measured.status;
-                state.acquisitionsPaused = measured.status.paused;
-              } else {
-                state.diskPressure = {
-                  enabled: true,
+            delete state.nextPressureSweepAt;
+            delete state.diskPressure;
+          } else if (
+            !priorDisk ||
+            (state.lastRun &&
+              state.lastRun.finishedAt >= priorDisk.checkedAt) ||
+            now - priorDisk.checkedAt >= checkIntervalMs
+          ) {
+            const previouslyPaused = priorDisk?.level === "critical";
+            const measured = await ctx.run("disk-pressure", async () => {
+              try {
+                return {
+                  ok: true as const,
+                  status: {
+                    checkedAt: now,
+                    ...(await checkDiskPressure({
+                      archiveRoot: deps.archiveRoot,
+                      workRoot: deps.workRoot,
+                      config: gc.diskPressure,
+                      previouslyPaused,
+                      probe: deps.probe,
+                    })),
+                  },
+                };
+              } catch (error) {
+                return { ok: false as const, error: errText(error) };
+              }
+            });
+            state.diskPressure = measured.ok
+              ? measured.status
+              : {
+                  level: "normal",
+                  volumes: [],
+                  ...priorDisk,
                   checkedAt: now,
-                  level: priorDisk?.level ?? "normal",
-                  paused: previouslyPaused,
-                  triggerGc: false,
-                  ...(priorDisk?.minAvailableBytes !== undefined
-                    ? {
-                        minAvailableBytes: priorDisk.minAvailableBytes,
-                        minAvailableGB: priorDisk.minAvailableGB,
-                      }
-                    : {}),
-                  volumes: priorDisk?.volumes ?? [],
                   error: measured.error,
                 };
-              }
-            } else {
-              // Re-evaluate cached bytes against live watermarks so hot reload takes effect immediately.
-              const decision = evaluateDiskPressure({
-                availableBytes: priorDisk.minAvailableBytes!,
-                config: gc.diskPressure,
-                previouslyPaused,
-              });
-              state.diskPressure = { ...priorDisk, ...decision };
-              state.acquisitionsPaused = decision.paused;
-            }
           }
+
+          if (
+            priorDisk?.level !== "critical" &&
+            state.diskPressure?.level === "critical"
+          )
+            delete state.nextPressureSweepAt;
 
           if (state.running && now - state.running.startedAt >= SWEEP_LEASE_MS)
             delete state.running;
@@ -342,45 +226,29 @@ export function garbageCollector(deps: {
             );
             const since = Math.max(state.armedAt, state.lastScheduledSlot ?? 0);
             const scheduleDue = lastSlot !== null && lastSlot > since;
-            const pressureIntervalMs =
-              gc.diskPressure.checkIntervalMinutes * 60_000;
+            const disk = state.diskPressure;
             const pressureDue =
-              gc.diskPressure.enabled &&
-              Boolean(state.diskPressure?.triggerGc) &&
-              (state.lastPressureSweepAt === undefined ||
-                now - state.lastPressureSweepAt >= pressureIntervalMs);
+              disk !== undefined &&
+              !disk.error &&
+              disk.level !== "normal" &&
+              now >= (state.nextPressureSweepAt ?? 0);
 
             if (scheduleDue || pressureDue) {
-              const reason: GarbageSweepReason = pressureDue
-                ? "pressure"
-                : "schedule";
-              const nextSeq = ((await ctx.get<number>("runSeq")) ?? 0) + 1;
-              ctx.set("runSeq", nextSeq);
-              const runId = `${ctx.key}-${nextSeq}`;
-              if (scheduleDue && lastSlot !== null)
-                state.lastScheduledSlot = lastSlot;
-              if (pressureDue) state.lastPressureSweepAt = now;
-              state.running = {
-                runId,
-                reason,
-                dryRun: gc.dryRun,
+              const request: SweepRequest = {
+                runId: `${ctx.key}-${now}`,
+                reason: pressureDue ? "pressure" : "schedule",
                 startedAt: now,
               };
-              ctx.objectSendClient(sweep, ctx.key).run({
-                nodeId: ctx.key,
-                runId,
-                reason,
-                startedAt: now,
-              });
+              if (scheduleDue) state.lastScheduledSlot = lastSlot;
+              if (pressureDue)
+                state.nextPressureSweepAt = now + checkIntervalMs;
+              state.running = { ...request, dryRun: gc.dryRun };
+              ctx.objectSendClient(sweep, ctx.key).run(request);
             }
           }
 
-          save(ctx, state);
-          return {
-            acquisitionsPaused: state.acquisitionsPaused,
-            level: state.diskPressure?.level ?? "normal",
-            checkedAt: now,
-          };
+          ctx.set("status", state);
+          return state.diskPressure?.level === "critical";
         },
       ),
       complete: r.handlers.object.exclusive(
@@ -392,39 +260,16 @@ export function garbageCollector(deps: {
           const state = await ctx.get<GarbageCollectorStatus>("status");
           if (!state || state.running?.runId !== input.runId) return;
           delete state.running;
-          if (input.reason === "pressure")
-            state.lastPressureSweepAt = Math.max(
-              state.lastPressureSweepAt ?? 0,
-              input.finishedAt,
-            );
           state.lastRun = input;
-          save(ctx, state);
 
-          if (
-            !input.dryRun &&
-            !input.skippedDisabled &&
-            ((input.result?.bytesDeleted ?? 0) > 0 || state.acquisitionsPaused)
-          ) {
-            const cfg = await readNodeConfig(ctx).catch(() => null);
-            if (cfg) {
-              const gc = garbageCollectionConfig(cfg);
-              if (gc.enabled && gc.diskPressure.enabled) {
-                const now = await ctx.date.now();
-                const measured = await measureDisk(
-                  ctx,
-                  "disk-pressure-after-gc",
-                  gc,
-                  state.acquisitionsPaused,
-                  now,
-                );
-                if (measured.ok) {
-                  state.diskPressure = measured.status;
-                  state.acquisitionsPaused = measured.status.paused;
-                  save(ctx, state);
-                }
-              }
-            }
-          }
+          const reclaimed =
+            !input.dryRun && (input.result?.bytesDeleted ?? 0) > 0;
+          if (input.reason === "pressure" && !reclaimed)
+            state.nextPressureSweepAt = Math.max(
+              state.nextPressureSweepAt ?? 0,
+              input.finishedAt + IDLE_PRESSURE_BACKOFF_MS,
+            );
+          ctx.set("status", state);
         },
       ),
     },

@@ -6,6 +6,7 @@ import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
 import { createRunner } from "./runner.ts";
 import {
+  garbageCollectionConfig,
   settingsOf,
   isSharedInputCounty,
   resolveSourceConfig,
@@ -536,10 +537,7 @@ export function services(
       const status = (await ctx
         .objectClient(fleet, initial.nodeId)
         .status()) as FleetStatus | null;
-      if (!continues(status, c, stage)) return false;
-      return (
-        stage !== "prepare" || status?.counties?.[c.county] !== "disk-pressure"
-      );
+      return continues(status, c, stage);
     },
     resolve: options?.resolve,
     done: (ctx, result) =>
@@ -826,10 +824,9 @@ export function services(
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         await nudgePublishers(ctx, cfg);
-        const gcAdmission = await ctx
+        const diskPaused = await ctx
           .objectClient(gc.collector, cfg.nodeId)
-          .check();
-        const diskPaused = Boolean(gcAdmission?.acquisitionsPaused);
+          .check(garbageCollectionConfig(cfg));
         const legacyState = await readPacers(
           ctx,
           Object.values(cfg.counties).filter(

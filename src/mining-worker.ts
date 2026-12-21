@@ -54,7 +54,10 @@ export function continues(fleet: FleetStatus | null, c: County, stage: Stage) {
   if (!verdict || verdict === "disabled") return false;
   if (fleet.settings && fleet.settings[c.county] !== settingsOf(c))
     return false;
-  return stage !== "prepare" || !["challenge", "cooldown"].includes(verdict);
+  return (
+    stage !== "prepare" ||
+    !["challenge", "cooldown", "disk-pressure"].includes(verdict)
+  );
 }
 export type Completion = {
   name: string;

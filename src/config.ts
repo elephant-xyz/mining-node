@@ -434,9 +434,7 @@ const schema = z.strictObject({
 export function garbageCollectionConfig(
   cfg: Pick<Config, "garbageCollection">,
 ): GarbageCollectionConfig {
-  return cfg.garbageCollection
-    ? structuredClone(cfg.garbageCollection)
-    : garbageCollection.parse({});
+  return cfg.garbageCollection ?? garbageCollection.parse({});
 }
 type ParsedCounty = z.infer<typeof source>;
 type SourceOverrideConfig = z.infer<typeof sourceOverride>;

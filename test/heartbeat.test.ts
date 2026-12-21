@@ -65,6 +65,7 @@ test("challenges, cooldowns and holds report BLOCKED", () => {
   for (const [state, progress] of [
     ["challenge", {}],
     ["cooldown", {}],
+    ["disk-pressure", {}],
     ["assigned", { blockedUntil: now + 60000 }],
   ] as const)
     assert.equal(

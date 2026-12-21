@@ -134,6 +134,7 @@ export function heartbeatFor(
   else if (
     fleetState === "challenge" ||
     fleetState === "cooldown" ||
+    fleetState === "disk-pressure" ||
     (progress?.blockedUntil ?? 0) > now
   )
     status = "BLOCKED";
@@ -257,6 +258,7 @@ function isFleetError(fleet: FleetStatus, name: string): boolean {
     s !== undefined &&
     (s.startsWith("plan error:") ||
       s.startsWith("config error:") ||
+      s === "disk-pressure" ||
       s === "owner mismatch" ||
       s === "assignment error")
   );
