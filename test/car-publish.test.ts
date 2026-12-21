@@ -412,6 +412,10 @@ test(
       },
     });
     const original = await readFile(path);
+    await assert.rejects(
+      cli(["validate", join(root, "absent.car"), "--expected-root", cid]),
+      /could not run/,
+    );
     await writeFile(path, "bad");
     await requireBaseline(root, cid, cli, undefined, {
       fetch: async () => new Response(original),

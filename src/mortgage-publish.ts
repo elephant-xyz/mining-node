@@ -70,15 +70,10 @@ export function elephantCli(binary: string): Cli {
         stdout?: string;
         stderr?: string;
       };
-      // A malformed CAR (e.g. a truncated header) exits 2 before producing
-      // a validation summary. The cache can still try verified IPFS recovery.
-      const checkingRoot =
-        args[0] === "validate" && args.includes("--expected-root");
       if (
         error.stdout &&
         (error.code === 1 ||
-          ((checkingRoot || ["transform", "prepare"].includes(args[0])) &&
-            error.code === 2))
+          (["transform", "prepare"].includes(args[0]) && error.code === 2))
       ) {
         try {
           const report = JSON.parse(error.stdout);
@@ -88,7 +83,6 @@ export function elephantCli(binary: string): Cli {
           // error_kind "rate_limited") exits 2 with its report on stdout.
           if (
             error.code === 1 ||
-            checkingRoot ||
             (args[0] === "prepare" && report.command === "prepare") ||
             report.error?.includes("--- stderr (tail) ---") ||
             report.error?.startsWith("Transform failed: Transform v2 timed out")
