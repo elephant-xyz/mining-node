@@ -11,6 +11,8 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
+import { isSharedInputCounty, readConfig } from "../src/config.ts";
+import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar } from "../src/cli-publish.ts";
 import AdmZip from "adm-zip";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
@@ -377,13 +379,54 @@ test(
   { skip: !fixtures || !binary },
   async (t) => {
     const root = await tmpRoot(t, "real-car-");
+    const cache = join(root, ".elephant-cli", "cli-configurations", COMMIT_A);
+    const county = join(cache, "states", "AZ", "Pinal");
+    for (const path of ["sources/assessor/prepare", "transforms/property"]) {
+      await mkdir(join(county, path), { recursive: true });
+      await writeFile(join(county, path, "handler.js"), "// plan only");
+    }
+    await writeFile(join(cache, ".complete"), COMMIT_A);
+    await writeFile(join(cache, ".cache-version"), "2");
+    await writeFile(
+      join(county, "manifest.yaml"),
+      `version: 1
+sources:
+  assessor: {mode: direct, host: assessor.example.org}
+datasets:
+  parcels: {sources: [assessor]}
+transforms:
+  property: {dataset: parcels}
+publications:
+  Property Management: [property]
+publication_identities:
+  Property Management: [parcel_identifier]
+`,
+    );
+    const cfg = readConfig(`nodeId: studio
+storage: {provider: filesystem, root: ${root}}
+counties:
+  pinal:
+    owner: studio
+    state: AZ
+    hosts: [assessor.example.org]
+    dataGroups: [Property Management]
+    sources: {assessor: {list: /tmp/pinal.csv}}
+`).counties.pinal;
+    assert.ok(isSharedInputCounty(cfg));
     const client = elephantCli(binary!);
     const cli: Cli = (args, timeout, env) =>
       client(args, timeout, {
         ...env,
+        HOME: root,
+        ELEPHANT_CLI_CONFIGURATIONS: "",
+        ELEPHANT_CLI_CONFIGURATIONS_REF: COMMIT_A,
         ELEPHANT_OFFLINE: "1",
         ELEPHANT_SCHEMA_CACHE_DIR: join(fixtures!, "lexicon"),
       });
+    const plan = await planCounty(cli, "pinal", cfg);
+    assert.equal(plan.configCommit, COMMIT_A);
+    const identity = plan.publicationIdentities?.["Property Management"];
+    assert.deepEqual(identity, ["parcel_identifier"]);
     const run = async (
       pass: string,
       records: Record<string, string>,
@@ -413,7 +456,7 @@ test(
         fips: "04021",
         groupKey: "property_management",
         page: null,
-        incremental: { identity: ["parcel_identifier"], base },
+        incremental: { identity, base },
       });
     };
     const first = await run("first", { "12345": "A LLC", "12346": "B LLC" });
