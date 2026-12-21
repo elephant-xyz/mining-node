@@ -84,6 +84,7 @@ Rules:
 - Change the version in `package.json` only to start a new minor or major line.
 - A release can only come from `main`. The `releases` environment, which holds the signing key, refuses every other ref.
 - Do not release a change that removes or renames a Restate handler or changes a handler signature. Nodes refuse it at startup and roll back. That kind of change needs planned maintenance, described in [docs/updates.md](docs/updates.md).
+- Change county database tables only by adding, and commit the generated migration with the change. See [docs/updates.md](docs/updates.md#county-databases).
 
 After a release:
 

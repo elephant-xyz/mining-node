@@ -33,6 +33,7 @@ import { planBatch } from "./batch.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import {
+  all,
   requestGate,
   sitePacer,
   providerPacer,
@@ -106,13 +107,6 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
-// Restate needs its own combinator for durable calls; test fakes return
-// plain promises.
-function all<T>(calls: Promise<T>[]): Promise<T[]> {
-  return calls.every(r.isRestatePromise)
-    ? r.RestatePromise.all(calls as r.RestatePromise<T>[])
-    : Promise.all(calls);
-}
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
@@ -123,13 +117,15 @@ export type ServiceOptions = {
   collectGarbage?: CollectGarbageFn;
 };
 
+export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
+
 export function services(
   initial: Config,
   ingress: string,
   load: () => Promise<Config>,
   options?: ServiceOptions,
 ) {
-  const root = options?.root ?? "data";
+  const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
   const pageRoot = join(initial.storage.root, ".pages");
