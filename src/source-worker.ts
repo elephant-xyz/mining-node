@@ -91,7 +91,7 @@ type StagedRecord = {
 };
 type CommittedRecord = StagedRecord & { archive: StorageArchiveRef };
 type BatchOutcome = Pick<PrepareRun, "more" | "retryOnly" | "stopped">;
-type SourceProgress = SourceWorkerStatus & {
+export type SourceProgress = SourceWorkerStatus & {
   retried?: boolean;
   list?: string;
   proxyRoute?: string;

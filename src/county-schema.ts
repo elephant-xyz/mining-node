@@ -1,0 +1,170 @@
+import {
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+import type { AssemblyJobState } from "./dataset-dispatch.ts";
+import type {
+  AssemblyStatus,
+  ConsumerStatus,
+  InputArchiveCleanupPhase,
+  PlannedTransformTarget,
+} from "./input-state.ts";
+import type { ValidatedOutputLineage } from "./publication-handoff.ts";
+import type { SourceProgress } from "./source-worker.ts";
+
+// One database per county. ZIPs stay on disk; these tables say what exists,
+// what was done with it and what is left. After editing this file run
+// `npm run db:generate` and commit the result. A release may only add tables,
+// columns and indexes: the previous release must still run on this database.
+
+/** Exactly one row: the county this database belongs to. */
+export const county = sqliteTable("county", {
+  fips: text().primaryKey(),
+  state: text().notNull(),
+  county: text().notNull(),
+  scriptCounty: text("script_county").notNull(),
+  /** Last complete copy from the Restate objects and progress files. */
+  copiedAt: integer("copied_at"),
+  /** Last comparison, and how many records differed then. */
+  comparedAt: integer("compared_at"),
+  differences: integer(),
+});
+
+/** Where each source's download stands, per config version. */
+export const sources = sqliteTable(
+  "sources",
+  {
+    sourceId: text("source_id").notNull(),
+    configCommit: text("config_commit").notNull(),
+    progress: text({ mode: "json" }).$type<SourceProgress>().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.sourceId, t.configCommit] })],
+);
+
+/** Every input ZIP: fetched from a source, or assembled from several. */
+export const records = sqliteTable(
+  "records",
+  {
+    archiveId: text("archive_id").primaryKey(),
+    kind: text().$type<"source" | "assembled">().notNull(),
+    configCommit: text("config_commit").notNull(),
+    sourceId: text("source_id"),
+    datasetId: text("dataset_id"),
+    runId: text("run_id").notNull(),
+    recordIndex: integer("record_index"),
+    recordKey: text("record_key").notNull(),
+    row: text(),
+    location: text().notNull(),
+    sha256: text().notNull(),
+    bytes: integer().notNull(),
+    registeredAt: integer("registered_at").notNull(),
+    cleanupPhase:
+      text("cleanup_phase").$type<
+        Extract<InputArchiveCleanupPhase, "deleting" | "deleted">
+      >(),
+    cleanupAttempt: integer("cleanup_attempt"),
+    cleanupAlreadyMissing: integer("cleanup_already_missing", {
+      mode: "boolean",
+    }),
+    cleanupError: text("cleanup_error"),
+    cleanupRetryAt: integer("cleanup_retry_at"),
+    cleanupUpdatedAt: integer("cleanup_updated_at"),
+  },
+  (t) => [
+    index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
+    index("records_dataset").on(t.datasetId, t.configCommit),
+  ],
+);
+
+/** What each record still has to go through: one row per planned reader. */
+export const steps = sqliteTable(
+  "steps",
+  {
+    archiveId: text("archive_id").notNull(),
+    consumerId: text("consumer_id").notNull(),
+    kind: text().$type<"transform" | "assemble">().notNull(),
+    datasetId: text("dataset_id").notNull(),
+    transformId: text("transform_id"),
+    publicationGroup: text("publication_group"),
+    assembler: text(),
+    status: text().$type<ConsumerStatus>().notNull(),
+    attempts: integer().notNull(),
+    unknownAttempts: integer("unknown_attempts"),
+    reason: text(),
+    lastError: text("last_error"),
+    retryAttempt: integer("retry_attempt"),
+    nextRetryAt: integer("next_retry_at"),
+    reprocessCount: integer("reprocess_count"),
+    reprocessedAt: integer("reprocessed_at"),
+    updatedAt: integer("updated_at").notNull(),
+    completedAt: integer("completed_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.archiveId, t.consumerId] }),
+    index("steps_work").on(t.consumerId, t.status),
+  ],
+);
+
+/** Joined datasets wait here until every source has delivered. */
+export const datasets = sqliteTable(
+  "datasets",
+  {
+    datasetId: text("dataset_id").notNull(),
+    configCommit: text("config_commit").notNull(),
+    sources: text({ mode: "json" }).$type<string[]>().notNull(),
+    transforms: text({ mode: "json" })
+      .$type<PlannedTransformTarget[]>()
+      .notNull(),
+    /** Completion time per finished source. */
+    completedSources: text("completed_sources", { mode: "json" })
+      .$type<Record<string, number>>()
+      .notNull(),
+    assembler: text(),
+    status: text().$type<AssemblyStatus>(),
+    attempts: integer(),
+    lastError: text("last_error"),
+    snapshotCounts: text("snapshot_counts", { mode: "json" }).$type<
+      Record<string, number>
+    >(),
+    updatedAt: integer("updated_at"),
+    completedAt: integer("completed_at"),
+    job: text({ mode: "json" }).$type<AssemblyJobState>(),
+  },
+  (t) => [primaryKey({ columns: [t.datasetId, t.configCommit] })],
+);
+
+/** Validated outputs, in the order each config version produced them. */
+export const publications = sqliteTable(
+  "publications",
+  {
+    workId: text("work_id").primaryKey(),
+    slotId: text("slot_id").notNull(),
+    publicationGroup: text("publication_group").notNull(),
+    configCommit: text("config_commit").notNull(),
+    position: integer().notNull(),
+    datasetId: text("dataset_id").notNull(),
+    transformId: text("transform_id").notNull(),
+    scriptPath: text("script_path").notNull(),
+    scriptSha256: text("script_sha256").notNull(),
+    location: text().notNull(),
+    sha256: text().notNull(),
+    bytes: integer().notNull(),
+    lineage: text({ mode: "json" }).$type<ValidatedOutputLineage>().notNull(),
+    owner: text().notNull(),
+    generation: integer().notNull(),
+    cliVersion: text("cli_version").notNull(),
+    recordedAt: integer("recorded_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("publications_order").on(
+      t.publicationGroup,
+      t.configCommit,
+      t.position,
+    ),
+    index("publications_slot").on(t.slotId),
+  ],
+);

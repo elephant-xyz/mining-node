@@ -15,13 +15,15 @@
     "format:check": "oxfmt --check .",
     "lint": "oxlint --deny-warnings .",
     "format": "oxfmt --write .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate && node deploy/bundle-migrations.js && oxfmt --write migrations src/county-migrations.ts"
   },
   "dependencies": {
     "@aws-sdk/client-ssm": "3.1189.0",
     "@restatedev/restate-sdk": "1.18.4",
     "adm-zip": "0.6.1",
     "cheerio": "1.2.0",
+    "drizzle-orm": "1.0.0-rc.6",
     "modern-tar": "0.8.7",
     "puppeteer-core": "26.1.0",
     "tough-cookie": "6.1.1",
@@ -31,6 +33,7 @@
   "devDependencies": {
     "@types/adm-zip": "0.5.8",
     "@types/node": "24.19.5",
+    "drizzle-kit": "1.0.0-rc.6",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
     "typescript": "5.9.3"
