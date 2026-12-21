@@ -606,8 +606,8 @@ export function sharedPublisher(deps: {
       live.config.generation !== assignment.config.generation ||
       live.fingerprint !== assignment.fingerprint ||
       live.publish.atlasRepo !== assignment.publish.atlasRepo ||
-      JSON.stringify(live.publish.carBaseline) !==
-        JSON.stringify(assignment.publish.carBaseline) ||
+      live.publish.carBaseline?.gateway !==
+        assignment.publish.carBaseline?.gateway ||
       live.publish.verificationId !== assignment.publish.verificationId ||
       (requireLive && live.publish.dryRun)
     )
@@ -749,6 +749,9 @@ export function sharedPublisher(deps: {
     const assignment = fenced.assignment;
     const { plan, county, publicationGroup, publish, verificationSubset } =
       assignment;
+    // Identities use the manifest label (e.g. "Sales History"), while
+    // the Atlas page and local workspace use the normalized group key.
+    const identity = plan.publicationIdentities?.[publicationGroup];
     const getAtlas = (dryRun: boolean) =>
       deps.atlas ?? atlasClient({ ...publish, dryRun });
     const work = workDirFor(deps.root, fips, gKey);
@@ -1222,7 +1225,6 @@ export function sharedPublisher(deps: {
         if (!summary.totalRecords)
           return { ok: true as const, action: "empty" as const, records: 0 };
 
-        const identity = publish.carBaseline?.identity[gKey];
         const builds = catalog.carBuilds(
           identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
         );
@@ -1700,7 +1702,7 @@ export function sharedPublisher(deps: {
       }
 
       await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
-      if (publish.carBaseline?.identity[gKey]) {
+      if (identity) {
         const current = await atlas.page(publish.atlasRepo, atlasPath);
         if (current?.groups?.[gKey]?.cid !== buildStep.expectedAtlasCid)
           throw new Blocked(

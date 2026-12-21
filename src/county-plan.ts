@@ -37,6 +37,13 @@ const datasetSchema = z
 const transformSchema = z.strictObject({
   dataset: logicalIdSchema,
 });
+const identityFields = z
+  .array(z.string().regex(/^[A-Za-z0-9_]{1,128}$/))
+  .min(1)
+  .refine(
+    (fields) => !hasDuplicates(fields),
+    "Duplicate publication identity field",
+  );
 const planEnvelopeSchema = z.object({
   command: z.literal("prepare"),
   operation: z.string().optional(),
@@ -55,6 +62,13 @@ const planEnvelopeSchema = z.object({
   datasets: z.record(logicalIdSchema, datasetSchema),
   transforms: z.record(logicalIdSchema, transformSchema),
   publications: z.record(z.string().min(1), z.array(logicalIdSchema).min(1)),
+  publication_identities: z
+    .record(z.string().min(1), identityFields)
+    .refine(
+      (groups) => Object.keys(groups).length > 0,
+      "Missing publication identities",
+    )
+    .optional(),
 });
 
 export type PlannedSource = z.infer<typeof sourceSchema>;
@@ -74,6 +88,7 @@ export type CountyPlan = {
   datasets: Record<string, PlannedDataset>;
   transforms: Record<string, PlannedTransform>;
   publications: Record<string, string[]>;
+  publicationIdentities?: Record<string, string[]>;
 };
 
 export type PinnedCountyPlan = {
@@ -229,6 +244,10 @@ export function parseCountyPlan(
   if (pubKeys.length !== requested.size)
     throw Error("Plan is missing one or more requested publication groups");
 
+  for (const group of Object.keys(plan.publication_identities ?? {}))
+    if (!Object.hasOwn(plan.publications, group))
+      throw Error("Unknown group in plan publication_identities: " + group);
+
   const referencedSources = new Set<string>();
   for (const [datasetId, dataset] of Object.entries(plan.datasets)) {
     if (hasDuplicates(dataset.sources))
@@ -280,6 +299,9 @@ export function parseCountyPlan(
     datasets: plan.datasets,
     transforms: plan.transforms,
     publications: plan.publications,
+    ...(plan.publication_identities && {
+      publicationIdentities: plan.publication_identities,
+    }),
   };
 }
 

@@ -1928,9 +1928,10 @@ test(
 
     const listPath = join(root, "pinal.csv");
     await writeFile(listPath, "parcel_id\n01234560A\n");
-    const baseCli = fakePublishCli(
-      pinalPlanReport(COMMIT_A, ["County", "Tax"]),
-    );
+    const baseCli = fakePublishCli({
+      ...pinalPlanReport(COMMIT_A, ["County", "Tax"]),
+      publication_identities: { County: ["parcel_identifier"] },
+    });
     const cli: Cli = async (args, timeout, env) => {
       if (args[0] === "prepare" && args[1] === "fetch")
         return handleFakeFetch(args, (row) => `raw:${row}`);
@@ -1963,7 +1964,6 @@ test(
             ...pinalCountyCfg(
               listPath,
               {
-                carBaseline: { identity: { county: ["parcel_identifier"] } },
                 enabled: true,
                 dryRun: false,
                 schedule: { cron: "* * * * *", timeZone: "UTC" },
@@ -2009,6 +2009,11 @@ test(
         {},
       ))!;
       assert.equal(res.stage, "published");
+      // Only County declared a manifest identity. Tax still uses full ZIP builds.
+      assert.equal(
+        res.lastBuild?.records,
+        k === "04021~county" ? 1 : undefined,
+      );
       setPrStatus(res.pending!.pr, "merged");
     }
 

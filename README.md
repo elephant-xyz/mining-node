@@ -686,22 +686,31 @@ Publishers estimate the space needed for ZIPs, CAR generation and table export b
 
 ### Publishing from the previous CAR
 
-Enable this per shared-input group only after installing a CLI with `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. Add the following to the county's existing `publish` block. The example assumes one record per parcel in the County group.
+Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. The following example covers a group with one record per parcel and another with one record per parcel and tax year.
 
 ```yaml
-carBaseline:
-  identity:
-    county: [parcel_identifier]
-  gateway: https://ipfs.io
+publications:
+  County: [property]
+  Tax: [taxes]
+
+publication_identities:
+  County: [parcel_identifier]
+  Tax: [parcel_identifier, tax_year]
 ```
 
-Use the normalized Atlas group key. Choose fields that uniquely and stably identify a record within that county and group. An annual group might need `[parcel_identifier, tax_year]`. Each field must resolve to a single distinct nonblank string or integer in the packed entities. Missing, ambiguous or duplicate identities stop the build. Changing an identifier produces an addition. Omitting a record preserves it.
+Use the exact publication label, including spaces and capitalization. Every transform feeding that group must produce the same ordered key. Each field must resolve to one distinct nonblank string or integer across the packed entities. Missing, ambiguous or duplicate keys stop the build. A changed key creates a new record. An omitted record stays in the CAR.
+
+`elephant-cli prepare --plan` returns the keys for selected groups in `publication_identities`. The fleet stores them as `plan.publicationIdentities` with the pinned `configCommit`. The publisher automatically uses incremental builds for these groups. Other groups keep full ZIP-based builds.
+
+Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and node configuration and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit starts a new acquisition pin.
+
+Remove any experimental `publish.carBaseline.identity` settings from node YAML. Use the same ordered fields in the manifest to preserve compatibility with existing CARs. Omit `carBaseline` entirely to use the default IPFS gateway (`https://ipfs.io`). The only node-local option is `publish.carBaseline.gateway`, an HTTPS base URL for recovery.
 
 The CLI reconstructs a temporary identity index from a verified DataGroupIndex v2 CAR. It merges new and replacement records and emits a complete CAR and regenerated tables. The node checks the reported base CID, identity fields, counts and output root before proposing the result. An authorized takeover of an existing Atlas group starts from its current CID. A missing or corrupt local CAR requires a verified copy from the IPFS gateway. A mismatch with the previously confirmed Atlas head stops publication.
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The catalog tracks publication attempts and handoffs, including the proof that a particular set of inputs produced a confirmed root. On a subsequent live publisher pass, only an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its validated transform ZIPs and adopted copies. Older CARs become eligible after the configured grace period, measured from when they are first superseded. The publisher handles retirement under its group lock, separately from the scheduled sweep. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers.
 
-Groups without an identity retain full ZIP-based builds. Once a live identity-based build is recorded, changing its key, disabling it or switching Atlas destinations requires a migration. Keep the existing settings and use a compatible CLI when rolling back. Test identity choices on a dry run before enabling live publication.
+After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. Test identity choices in a dry run before enabling live publication.
 
 ### Shared-mode heartbeats
 

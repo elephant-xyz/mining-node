@@ -166,7 +166,7 @@ test("rejects invalid garbageCollection schedules, watermarks, retention, limits
   assert.equal(garbageCollectionConfig(tight).diskPressure.lowWatermarkGB, 30);
 });
 
-test("validates optional shared county publish.carBaseline and rejects invalid entries or legacy usage", () => {
+test("shared publishers accept only a local CAR gateway and reject local record identity overrides", () => {
   const sharedCounty = (publish?: Record<string, unknown>) =>
     JSON.stringify({
       nodeId: "studio",
@@ -182,69 +182,28 @@ test("validates optional shared county publish.carBaseline and rejects invalid e
       },
     });
 
+  const gateway = "https://ipfs.example.org";
   const valid = readConfig(
-    sharedCounty({
-      enabled: true,
-      carBaseline: {
-        identity: {
-          county: ["parcel_id", "parcel_2026_key"],
-          sales_history: ["parcel_id", "sale_date"],
-        },
-        gateway: "https://ipfs.example.org/ipfs",
-      },
-    }),
+    sharedCounty({ enabled: true, carBaseline: { gateway } }),
   );
-  assert.deepEqual(valid.counties.pinal.publish?.carBaseline, {
-    identity: {
-      county: ["parcel_id", "parcel_2026_key"],
-      sales_history: ["parcel_id", "sale_date"],
-    },
-    gateway: "https://ipfs.example.org/ipfs",
-  });
-
-  // Gateway is optional; existing shared publish without carBaseline stays clean.
-  const withoutGateway = readConfig(
-    sharedCounty({
-      carBaseline: { identity: { county: ["parcel_id"] } },
-    }),
-  );
+  assert.deepEqual(valid.counties.pinal.publish?.carBaseline, { gateway });
   assert.equal(
-    withoutGateway.counties.pinal.publish?.carBaseline?.gateway,
+    readConfig(sharedCounty({ enabled: true })).counties.pinal.publish
+      ?.carBaseline,
     undefined,
   );
-
-  const invalidBaselines: unknown[] = [
-    { identity: {} },
-    { identity: { County: ["parcel_id"] } },
-    { identity: { "sales-history": ["parcel_id"] } },
-    { identity: { "sales history": ["parcel_id"] } },
-    { identity: { _county: ["parcel_id"] } },
-    { identity: { unknown_group: ["parcel_id"] } },
-    { identity: { county: [] } },
-    { identity: { county: [""] } },
-    { identity: { county: ["parcel_id", "parcel_id"] } },
-    { identity: { county: ["parcel.id"] } },
-    { identity: { county: ["parcel-id"] } },
-    { identity: { county: ["../parcel"] } },
-    { identity: { county: ["parcel_id"] }, gateway: "http://ipfs.example.org" },
-    {
-      identity: { county: ["parcel_id"] },
-      gateway: "https://user:pass@ipfs.example.org",
-    },
-    {
-      identity: { county: ["parcel_id"] },
-      gateway: "https://ipfs.example.org/ipfs?token=1",
-    },
-    {
-      identity: { county: ["parcel_id"] },
-      gateway: "https://ipfs.example.org/ipfs#frag",
-    },
-    { identity: { county: ["parcel_id"] }, extra: true },
-  ];
-  for (const carBaseline of invalidBaselines)
+  for (const carBaseline of [
+    { identity: { county: ["parcel_identifier"] } },
+    { gateway, identity: { county: ["parcel_identifier"] } },
+    { gateway: "http://ipfs.example.org" },
+    { gateway: "https://user@ipfs.example.org" },
+    { gateway: "https://ipfs.example.org?key=value" },
+    { gateway: "https://ipfs.example.org#fragment" },
+    { gateway, extra: true },
+  ])
     assert.throws(
       () => readConfig(sharedCounty({ carBaseline })),
-      `Expected invalid carBaseline to throw: ${JSON.stringify(carBaseline)}`,
+      /carBaseline/,
     );
 
   // Legacy counties cannot configure shared publish.carBaseline.
@@ -264,7 +223,7 @@ test("validates optional shared county publish.carBaseline and rejects invalid e
               packagePath: "/tmp/duval.zip",
               sha256: "a".repeat(64),
               publish: {
-                carBaseline: { identity: { mortgage: ["doc_id"] } },
+                carBaseline: { gateway },
               },
             },
           },

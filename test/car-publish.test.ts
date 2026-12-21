@@ -17,6 +17,8 @@ import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
   cliFlag,
+  COMMIT_B,
+  writeOwner,
   fakeAtlas,
   setupSharedNode,
   pinalCountyCfg,
@@ -104,7 +106,13 @@ async function makePublisher(t: TestContext) {
   const dir = join(root, "publish-shared", "04021", "county");
   const list = join(root, "list.csv");
   await writeFile(list, "parcel_id\n100\n");
-  const { cli, uploads } = fakePublishCli(pinalPlanReport());
+  const report = {
+    ...pinalPlanReport(),
+    publication_identities: { County: ["parcel_identifier"] } as
+      | { County: string[] }
+      | undefined,
+  };
+  const { cli, uploads } = fakePublishCli(report);
   const inputs: string[][] = [];
   const client: Cli = async (args) => {
     if (args[0] === "hash" && args.includes("--no-output-zip")) {
@@ -164,7 +172,7 @@ async function makePublisher(t: TestContext) {
     return cli(args);
   };
   const atlas = fakeAtlas();
-  const { cfg, h, runtime } = await setupSharedNode(
+  const { cfg, h, runtime, ownerFile } = await setupSharedNode(
     root,
     "pinal",
     pinalCountyCfg(list),
@@ -173,8 +181,18 @@ async function makePublisher(t: TestContext) {
     atlas.atlas,
   );
   t.after(() => runtime.close());
-  const policy = { identity: { county: ["parcel_identifier"] } };
-  Object.assign(cfg.counties.pinal.publish!, { carBaseline: policy });
+  const repin = async (commit: string, fields?: string[]) => {
+    await h.invoke("HarvestFleet", "studio", "sourceDone", {
+      name: "pinal",
+      sourceId: "assessor",
+      again: false,
+    });
+    report.config_commit = commit;
+    report.publication_identities = fields ? { County: fields } : undefined;
+    const generation = ++cfg.counties.pinal.generation;
+    await writeOwner(ownerFile, "studio", generation);
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+  };
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const run = () =>
     h.invoke<SharedPublisherStatus>(
@@ -190,10 +208,12 @@ async function makePublisher(t: TestContext) {
       recordKey,
       payload,
       runId: payload,
+      configCommit: report.config_commit,
+      generation: cfg.counties.pinal.generation,
     });
     return join(root, archive.location);
   };
-  return { root, cfg, dir, atlas, seed, run, inputs, uploads, policy };
+  return { root, cfg, dir, atlas, seed, run, inputs, uploads, repin };
 }
 
 test("shared publisher builds from the merged CAR and only passes new ZIPs to hash", async (t) => {
@@ -252,18 +272,38 @@ test("an adopted legacy record is included once and retained until its CAR is co
   assert.ok((await stat(join(legacy, name))).isFile());
 });
 
+test("a new manifest revision with the same key can extend the previous CAR without any local identity settings", async (t) => {
+  const { cfg, seed, run, atlas, dir, repin, inputs } = await makePublisher(t);
+  assert.equal(cfg.counties.pinal.publish!.carBaseline, undefined);
+  const staged = await seed("100", "100=first");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await run();
+  await assert.rejects(stat(staged), { code: "ENOENT" });
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  await seed("200", "200=second");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.activePin, COMMIT_B);
+  assert.deepEqual(inputs, [["100=first"], ["200=second"]]);
+  assert.equal(
+    await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
+    "100=first,200=second",
+  );
+});
+
 test("changing an identifier or turning off incremental publication after a merge cannot discard the baseline", async (t) => {
-  const { cfg, seed, run, atlas, uploads, policy } = await makePublisher(t);
+  const { seed, run, atlas, uploads, repin } = await makePublisher(t);
   const stored = await seed("100", "100=original");
   const first = await run();
   atlas.setPrStatus(first.pending!.pr, "merged");
   await run();
   await assert.rejects(stat(stored), { code: "ENOENT" });
+  await repin(COMMIT_B, ["other"]);
   await seed("200", "200=new");
-  policy.identity.county = ["other"];
-  assert.equal((await run()).stage, "blocked");
-  Reflect.deleteProperty(cfg.counties.pinal.publish!, "carBaseline");
-  assert.equal((await run()).stage, "blocked");
+  assert.match((await run()).error!, /CAR identity/);
+  await repin("c".repeat(40));
+  assert.match((await run()).error!, /CAR identity/);
   assert.equal(uploads.length, 2);
 });
 
@@ -485,7 +525,7 @@ test("an existing Atlas group supplies the first baseline when adoption is autho
   const prior = "100=existing";
   const cid = "bagu" + sha256(prior).slice(0, 16);
   const publish = cfg.counties.pinal.publish!;
-  Object.assign(publish.carBaseline!, { gateway: "http://127.0.0.1:1" });
+  publish.carBaseline = { gateway: "https://127.0.0.1:1" };
   atlas.pages.set("counties/AZ/pinal.json", {
     county: "pinal",
     state: "AZ",
@@ -508,9 +548,7 @@ test("an existing Atlas group supplies the first baseline when adoption is autho
 
 test("retiring old CARs waits for verification of the current Atlas root even on idle passes", async (t) => {
   const { seed, run, atlas, dir, cfg } = await makePublisher(t);
-  Object.assign(cfg.counties.pinal.publish!.carBaseline!, {
-    gateway: "http://127.0.0.1:1",
-  });
+  cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };
   await seed("100", "100=one");
   const first = await run();
   atlas.setPrStatus(first.pending!.pr, "merged");
@@ -532,9 +570,7 @@ test("retiring old CARs waits for verification of the current Atlas root even on
 
 test("a confirmed output from before CAR caching is verified and reused without a gateway", async (t) => {
   const { seed, run, atlas, dir, cfg } = await makePublisher(t);
-  Object.assign(cfg.counties.pinal.publish!.carBaseline!, {
-    gateway: "http://127.0.0.1:1",
-  });
+  cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };
   await seed("100", "100=one");
   const first = await run();
   atlas.setPrStatus(first.pending!.pr, "merged");

@@ -68,29 +68,10 @@ const timeZone = z.string().refine((t) => {
   }
 });
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
-const normalizedGroupKey = z
-  .string()
-  .regex(/^(?=.{1,63}$)[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/);
-const baselineIdentityFields = z
-  .array(z.string().regex(/^[A-Za-z0-9_]{1,128}$/))
-  .min(1)
-  .refine(
-    (fields) => new Set(fields).size === fields.length,
-    "carBaseline.identity fields must be distinct",
-  );
 const httpsGatewayBase = z.url({ protocol: /^https$/ }).refine((raw) => {
   const url = new URL(raw);
   return !url.username && !url.password && !url.search && !url.hash;
 }, "Invalid HTTPS gateway base URL");
-const carBaseline = z.strictObject({
-  identity: z
-    .record(normalizedGroupKey, baselineIdentityFields)
-    .refine(
-      (groups) => Object.keys(groups).length > 0,
-      "carBaseline.identity must define at least one group",
-    ),
-  gateway: httpsGatewayBase.optional(),
-});
 // Mortgage publishing to Atlas for one county. Off unless enabled; a dry run
 // (the default) builds and validates the county CAR and tables but uploads
 // nothing and opens no pull request. Tokens and storage keys come from the
@@ -129,7 +110,8 @@ const publish = z.strictObject({
   // Replace a mortgage group on the county's Atlas page this node did not publish.
   allowReplace: z.boolean().default(false),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
-  carBaseline: carBaseline.optional(),
+  // Record identities belong to the pinned county manifest.
+  carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
 });
 const browser = z.discriminatedUnion("engine", [
   z.strictObject({
@@ -296,18 +278,6 @@ const source = z
           message:
             "cannot combine dataGroups with dataGroup, prepare, or legacy handler settings",
         });
-      if (publish?.carBaseline) {
-        const allowed = new Set(
-          dataGroups.map((g) => g.toLowerCase().replaceAll(" ", "_")),
-        );
-        for (const key of Object.keys(publish.carBaseline.identity))
-          if (!allowed.has(key))
-            ctx.addIssue({
-              code: "custom",
-              path: ["publish", "carBaseline", "identity", key],
-              message: `carBaseline group ${key} is not in dataGroups`,
-            });
-      }
       const {
         dataGroup: _dataGroup,
         prepare: _prepare,
