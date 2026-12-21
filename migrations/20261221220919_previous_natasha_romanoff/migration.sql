@@ -1,0 +1,1 @@
+CREATE INDEX `records_cleanup` ON `records` (`cleanup_retry_at`) WHERE "records"."cleanup_phase" = 'deleting';

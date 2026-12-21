@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -97,6 +98,9 @@ export const records = sqliteTable(
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
     index("records_dataset").on(t.datasetId, t.configCommit),
+    index("records_cleanup")
+      .on(t.cleanupRetryAt)
+      .where(sql`${t.cleanupPhase} = 'deleting'`),
   ],
 );
 

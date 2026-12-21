@@ -64,7 +64,7 @@ import type { SharedCounty } from "./source-worker.ts";
 const PAGE_SIZE = 25;
 const MAX_SCAN_PAGES = 4;
 const MAX_TRACKED_RETRIES = 50;
-const MAX_UNKNOWN_TRANSFORM_ATTEMPTS = 3;
+export const MAX_UNKNOWN_TRANSFORM_ATTEMPTS = 3;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
 const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
@@ -204,7 +204,7 @@ export type TransformWorkerStatus = {
 
 class AssignmentAborted extends Error {}
 
-type GuardedOutcome<T> =
+export type GuardedOutcome<T> =
   | { outcome: "ok"; value: T }
   | { outcome: "aborted" }
   | { outcome: "failed"; error: string; transient?: boolean };
@@ -303,12 +303,12 @@ function assertCanonicalReportCounty(
 export const errText = (e: unknown) =>
   (e instanceof Error ? e.message : String(e)).slice(0, 300);
 
-async function guardedRun<T>(
-  ctx: r.ObjectContext,
+export function guardedRun<T>(
+  ctx: r.Context,
   name: string,
   verify: () => Promise<void>,
   fn: (checkOwner: () => Promise<void>) => Promise<T>,
-): Promise<GuardedOutcome<T>> {
+): r.RestatePromise<GuardedOutcome<T>> {
   return ctx.run<GuardedOutcome<T>>(name, async () => {
     const checkOwner = async () => {
       try {
@@ -427,7 +427,7 @@ const OUTCOME_REPORT_KEYS = new Set([
   "reason",
 ]);
 
-type TransformNonProducingOutcome =
+export type TransformNonProducingOutcome =
   | "skipped"
   | "rejected"
   | "blocked"
@@ -820,7 +820,7 @@ function cleanupRequest(
   };
 }
 
-const isOwner = (ctx: r.ObjectContext, verify: () => Promise<void>) =>
+export const isOwner = (ctx: r.Context, verify: () => Promise<void>) =>
   ctx.run("verify-owner", () =>
     verify().then(
       () => true,

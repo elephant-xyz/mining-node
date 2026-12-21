@@ -62,11 +62,7 @@ import {
   datasetTrackerKey,
   inputArchive,
 } from "./input-state.ts";
-import {
-  inputCleanup,
-  type CleanupOwnerCheck,
-  type InputCleanupRequest,
-} from "./input-cleanup.ts";
+import { inputCleanup, type InputCleanupRequest } from "./input-cleanup.ts";
 import {
   datasetAssembler,
   transformWorker,
@@ -75,6 +71,8 @@ import {
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
+import { recordFeeder, recordWorkflow } from "./record-workflow.ts";
+import { openCountyDb, type CountyDb } from "./county-db.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
   ownerKey,
@@ -141,6 +139,12 @@ export function services(
     collect: options?.collectGarbage,
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
+  const countyDbs = new Map<string, CountyDb>();
+  const countyDb = (fips: string) => {
+    let db = countyDbs.get(fips);
+    if (!db) countyDbs.set(fips, (db = openCountyDb(root, fips)));
+    return db;
+  };
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -549,37 +553,8 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
-  const verifyCleanupOwner = async ({
-    countyName,
-    owner: expectedOwner,
-    generation,
-    verificationSubset,
-  }: CleanupOwnerCheck) => {
-    const cfg = await load();
-    if (
-      cfg.nodeId !== initial.nodeId ||
-      expectedOwner !== initial.nodeId ||
-      JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage)
-    )
-      return false;
-    const current = cfg.counties[countyName];
-    if (
-      !current?.enabled ||
-      !isSharedInputCounty(current) ||
-      current.owner !== expectedOwner ||
-      current.generation !== generation ||
-      verificationSubsetDigest(current, countyName) !== verificationSubset
-    )
-      return false;
-    const marker = await archive.get(ownerKey(countyName));
-    return Boolean(marker?.equals(ownerMarker(current)));
-  };
-  const cleaner = inputCleanup({
-    artifacts,
-    verifyOwner: verifyCleanupOwner,
-  });
   const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
-    ctx.objectSendClient(cleaner, msg.archiveId).cleanup(msg);
+    ctx.objectSendClient(inputCleanup, msg.archiveId).cleanup(msg);
   const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
     ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
   const transforms = transformWorker({
@@ -594,6 +569,15 @@ export function services(
     load,
     readPinnedPlan,
   });
+  const recordDeps = {
+    root,
+    artifacts,
+    verify,
+    resolve: resolveSharedCli,
+    db: countyDb,
+  };
+  const recordRuns = recordWorkflow(recordDeps);
+  const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
   const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
     ctx
       .objectSendClient(
@@ -1198,12 +1182,17 @@ export function services(
       datasetTracker,
       assembler,
       transforms,
-      cleaner,
+      feeder,
+      recordRuns,
+      inputCleanup,
       publicationHandoff,
       sharedPub,
       gc.collector,
       gc.sweep,
     ],
-    close: () => Promise.all(runners.map((runner) => runner.close())),
+    close: async () => {
+      await Promise.all(runners.map((runner) => runner.close()));
+      for (const db of countyDbs.values()) db.$client.close();
+    },
   };
 }
