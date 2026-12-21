@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -55,11 +56,16 @@ export const requests = sqliteTable(
     attempts: integer().notNull().default(0),
     nextRetryAt: integer("next_retry_at"),
     lastError: text("last_error"),
+    /** Set to fetch this existing record again, see src/catch-up.ts. */
+    archiveId: text("archive_id"),
   },
   (t) => [
     primaryKey({
       columns: [t.sourceId, t.configCommit, t.runId, t.recordIndex],
     }),
+    uniqueIndex("requests_archive")
+      .on(t.archiveId)
+      .where(sql`${t.archiveId} IS NOT NULL`),
   ],
 );
 
