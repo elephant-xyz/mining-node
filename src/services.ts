@@ -11,7 +11,6 @@ import {
   isSharedInputCounty,
   resolveSourceConfig,
   resolveSourceProxy,
-  verificationSubsetDigest,
   type Config,
   type County,
   type PacingPolicy,
@@ -72,8 +71,12 @@ import {
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
-import { recordFeeder, recordWorkflow } from "./record-workflow.ts";
-import { openCountyDb, type CountyDb } from "./county-db.ts";
+import {
+  nextRecords,
+  recordFeeder,
+  recordWorkflow,
+} from "./record-workflow.ts";
+import { countyMigrated, openCountyDb, type CountyDb } from "./county-db.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
   ownerKey,
@@ -551,18 +554,6 @@ export function services(
     ctx.objectSendClient(inputCleanup, msg.archiveId).cleanup(msg);
   const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
     ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
-  const transforms = transformWorker({
-    root,
-    artifacts,
-    verify,
-    resolve: resolveSharedCli,
-    dispatchCleanup,
-    nodeId: initial.nodeId,
-    storage: initial.storage,
-    archive,
-    load,
-    readPinnedPlan,
-  });
   const recordDeps = {
     root,
     artifacts,
@@ -572,6 +563,18 @@ export function services(
   };
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
+  const transforms = transformWorker({
+    root,
+    db: countyDb,
+    verify,
+    dispatchRecords: (ctx, msg) =>
+      ctx.objectSendClient(feeder, msg.plan.fips).run(msg),
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    load,
+    readPinnedPlan,
+  });
   const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
     ctx
       .objectSendClient(
@@ -994,9 +997,6 @@ export function services(
               ((await ctx.get<number>("after:dispatch:" + name)) ?? 0) <= now
             ) {
               ctx.set("after:dispatch:" + name, now + 60000);
-              const plannedGroups = new Map<string, string>();
-              for (const [group, ids] of Object.entries(plan.publications))
-                for (const id of ids) plannedGroups.set(id, group);
               for (const [datasetId, dataset] of Object.entries(
                 plan.datasets,
               )) {
@@ -1020,38 +1020,18 @@ export function services(
                   )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
                 }
-                for (const [transformId, tx] of Object.entries(
-                  plan.transforms,
-                )) {
-                  if (tx.dataset !== datasetId) continue;
-                  const publicationGroup = plannedGroups.get(transformId);
-                  const tc = trackerStatus.counts.transforms[transformId];
-                  if (!publicationGroup || !tc || tc.blocked > 0) continue;
-                  const active = tc.ready + tc.running;
-                  if (active === 0 && tc.failed === 0) continue;
-                  if (active === 0) {
-                    const twStatus = await ctx
-                      .objectClient(
-                        transforms,
-                        transformWorkerKey(
-                          plan.fips,
-                          datasetId,
-                          transformId,
-                          plan.configCommit,
-                        ),
-                      )
-                      .status();
-                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
-                  }
-                  dispatchTransform(ctx, {
-                    c: sharedCounty,
-                    plan,
-                    datasetId,
-                    transformId,
-                    publicationGroup,
-                  });
-                }
               }
+              const { fips } = plan;
+              const hasWork = await ctx.run(
+                "find-records:" + name,
+                async () =>
+                  countyMigrated(root, fips) &&
+                  nextRecords(countyDb(fips), plan, now, 1).length > 0,
+              );
+              if (hasWork)
+                ctx
+                  .objectSendClient(feeder, fips)
+                  .run({ c: sharedCounty, plan });
             }
             if (c.publish?.enabled) {
               for (const publicationGroup of Object.keys(plan.publications)) {

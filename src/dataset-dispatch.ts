@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { and, eq as equals, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   hashStream,
@@ -26,34 +27,21 @@ import {
   fail,
   INPUT_ARCHIVE_ID_RE,
   inputArchive,
-  isEligibleStorageArchive,
-  isNonRetryingTransformStatus,
   REPROCESS_REQUEST_ID_RE,
-  RETRY_EXHAUSTED_REASON,
   SHA256_HEX_RE,
   TRANSFORM_REASON_RE,
   transformConsumerId,
-  VALIDATION_FAILED_REASON,
   type ArchiveRef,
   type DatasetMeta,
-  type InputArchiveStatus,
   type ReprocessableTransformStatus,
   type StorageArchiveRef,
 } from "./input-state.ts";
 import type { InputCleanupRequest } from "./input-cleanup.ts";
-import {
-  groupKey,
-  lock,
-  readJson,
-  short,
-  writeJson,
-} from "./mortgage-publish.ts";
-import {
-  publicationHandoff,
-  publicationHandoffKey,
-  publicationSlotKey,
-} from "./publication-handoff.ts";
+import { groupKey, readJson, short, writeJson } from "./mortgage-publish.ts";
+import { publicationSlotKey } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
+import { countyMigrated, type CountyDb } from "./county-db.ts";
+import { publications, records, steps } from "./county-schema.ts";
 import {
   inactive,
   resolveLiveConfig,
@@ -62,8 +50,6 @@ import {
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
-const MAX_SCAN_PAGES = 4;
-const MAX_TRACKED_RETRIES = 50;
 export const MAX_UNKNOWN_TRANSFORM_ATTEMPTS = 3;
 const MAX_BACKOFF_MS = 86400000;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
@@ -179,15 +165,11 @@ type RecordedReprocess = {
   result: TransformReprocessResult;
 };
 
+/** Left by older releases and only read now. */
 type TransformWorkerState = {
-  scanOffset: number;
   retries: TransformRetry[];
   retryOverflow?: boolean;
-  retrySweepOffset?: number;
   overflowDue?: number;
-  overflowAttempt?: number;
-  overflowSawFailure?: boolean;
-  scheduledWakeAt?: number;
   blocked?: TransformBranchBlock;
   lastError?: string;
   updatedAt?: number;
@@ -1419,10 +1401,12 @@ function parseReprocessRequest(
 export function transformWorker(
   deps: LiveConfigDeps & {
     root: string;
-    artifacts: ArtifactStore;
+    db: (fips: string) => CountyDb;
     verify: (c: SharedCounty) => Promise<void>;
-    resolve: ResolveCli;
-    dispatchCleanup: (ctx: r.ObjectContext, msg: InputCleanupRequest) => void;
+    dispatchRecords: (
+      ctx: r.ObjectContext,
+      msg: { c: SharedCounty; plan: CountyPlan },
+    ) => void;
     readPinnedPlan: (
       ctx: r.ObjectContext,
       countyName: string,
@@ -1444,8 +1428,6 @@ export function transformWorker(
   > = r.object({
     name: "TransformWorker",
     options: {
-      inactivityTimeout: { minutes: 30 },
-      abortTimeout: { hours: 2 },
       state: { preload: ["state"] },
     },
     handlers: {
@@ -1461,538 +1443,13 @@ export function transformWorker(
           updatedAt: state.updatedAt,
         };
       }),
+      // Kept for calls queued by older releases: RecordFeeder does this now.
       wake: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
-          ctx: r.ObjectContext,
-          input: TransformWakeInput,
-        ): Promise<void> => {
-          const { c, plan, datasetId, transformId, publicationGroup } = input;
-          const expectedKey = transformWorkerKey(
-            plan.fips,
-            datasetId,
-            transformId,
-            plan.configCommit,
-          );
-          if (ctx.key !== expectedKey)
-            throw new r.TerminalError(
-              `TransformWorker key mismatch: expected ${expectedKey}, got ${ctx.key}`,
-            );
-          if (
-            !planMatchesBranch(plan, datasetId, transformId, publicationGroup)
-          )
-            throw new r.TerminalError(
-              `Transform branch ${datasetId}/${transformId}/${publicationGroup} not in plan`,
-            );
-
-          const verifyOwner = () => deps.verify(c);
-          if (!(await isOwner(ctx, verifyOwner))) return;
-
-          const now = await ctx.date.now();
-          const state: TransformWorkerState =
-            (await ctx.get<TransformWorkerState>("state")) ?? {
-              scanOffset: 0,
-              retries: [],
-            };
-          if (state.blocked) return;
-          if (
-            state.scheduledWakeAt !== undefined &&
-            state.scheduledWakeAt <= now
-          )
-            delete state.scheduledWakeAt;
-
-          const trackerKey = datasetTrackerKey(
-            plan.fips,
-            datasetId,
-            plan.configCommit,
-          );
-          const tracker = ctx.objectClient(datasetTracker, trackerKey);
-          const trackedRetryIds = new Set(
-            state.retries.map((x) => x.archiveId),
-          );
-
-          let targetArchiveId: string | undefined;
-          let retryEntry: TransformRetry | undefined;
-          let hasMoreReady = false;
-          let advanceScanTo: number | undefined;
-          let advanceSweepTo: number | undefined;
-
-          const completeOverflowPass = (at: number) => {
-            if (state.overflowSawFailure) {
-              state.overflowAttempt = (state.overflowAttempt ?? 1) + 1;
-              state.overflowDue =
-                at + backoff(c.retryMs, state.overflowAttempt);
-            } else {
-              state.retryOverflow = false;
-              delete state.overflowAttempt;
-              delete state.overflowDue;
-            }
-            delete state.retrySweepOffset;
-            delete state.overflowSawFailure;
-          };
-
-          // 1. Scan DatasetTracker from scanOffset for ready/orphaned items first so
-          // new ready records are never blocked behind tracked or overflow retries.
-          for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
-            const page = await tracker.listTransformWork({
-              transformId,
-              statuses: ["ready", "running"],
-              offset: state.scanOffset,
-              limit: PAGE_SIZE,
-            });
-            if ((page.blocked ?? 0) > 0) return;
-            const actionable = page.items.filter(
-              (item) => !trackedRetryIds.has(item.archiveId),
-            );
-            const pageEnd = page.nextOffset ?? page.total;
-            if (actionable.length > 0) {
-              targetArchiveId = actionable[0].archiveId;
-              if (actionable.length > 1 || page.nextOffset !== null)
-                hasMoreReady = true;
-              advanceScanTo =
-                actionable.length === 1 ? pageEnd : actionable[0].index + 1;
-              break;
-            }
-            state.scanOffset = pageEnd;
-            if (page.nextOffset === null) break;
-            if (scans === MAX_SCAN_PAGES - 1) hasMoreReady = true;
-          }
-
-          // 2. Check due tracked retries (bounded to MAX_TRACKED_RETRIES slots).
-          if (!targetArchiveId) {
-            const dueIndex = state.retries.findIndex((x) => x.due <= now);
-            if (dueIndex >= 0) {
-              retryEntry = state.retries[dueIndex];
-              targetArchiveId = retryEntry.archiveId;
-            }
-          }
-
-          // 3. Bounded, fair overflow sweep on its own backoff schedule so permanent
-          // tracked failures never starve overflowed failures or running orphans.
-          // ponytail: walks the record index at <= 100 records/wake with shared pass
-          // backoff (<= 24h) to keep TransformWorker state O(MAX_TRACKED_RETRIES).
-          if (
-            !targetArchiveId &&
-            state.retryOverflow &&
-            (state.overflowDue ?? 0) <= now
-          ) {
-            state.retrySweepOffset ??= 0;
-            for (let scans = 0; scans < MAX_SCAN_PAGES; scans++) {
-              const page = await tracker.listTransformWork({
-                transformId,
-                statuses: ["failed", "running"],
-                offset: state.retrySweepOffset,
-                limit: PAGE_SIZE,
-              });
-              const pageEnd = page.nextOffset ?? page.total;
-              const candidates = page.items.filter(
-                (item) => !trackedRetryIds.has(item.archiveId),
-              );
-              if (candidates.length > 0) {
-                targetArchiveId = candidates[0].archiveId;
-                advanceSweepTo =
-                  candidates.length === 1 ? pageEnd : candidates[0].index + 1;
-                hasMoreReady = true;
-                break;
-              }
-              state.retrySweepOffset = pageEnd;
-              if (page.nextOffset === null) {
-                completeOverflowPass(now);
-                break;
-              }
-              if (scans === MAX_SCAN_PAGES - 1) hasMoreReady = true;
-            }
-          }
-
-          const finish = (at: number) => {
-            if (advanceScanTo !== undefined) state.scanOffset = advanceScanTo;
-            if (advanceSweepTo !== undefined)
-              state.retrySweepOffset = advanceSweepTo;
-            if (state.retries.length === 0 && !state.retryOverflow)
-              delete state.lastError;
-            state.updatedAt = at;
-            const nextDue = nextWorkerRetryAt(state);
-            if (hasMoreReady || (nextDue !== undefined && nextDue <= at)) {
-              delete state.scheduledWakeAt;
-              ctx.objectSendClient(self, ctx.key).wake(input);
-            } else if (
-              nextDue !== undefined &&
-              (state.scheduledWakeAt === undefined ||
-                nextDue < state.scheduledWakeAt)
-            ) {
-              state.scheduledWakeAt = nextDue;
-              ctx
-                .objectSendClient(self, ctx.key)
-                .wake(
-                  input,
-                  r.rpc.sendOpts({ delay: Math.max(1, nextDue - at) }),
-                );
-            }
-            ctx.set("state", state);
-          };
-
-          if (!targetArchiveId) return finish(now);
-
-          const archiveId = targetArchiveId;
-          const record: InputArchiveStatus | null = await ctx
-            .objectClient(inputArchive, archiveId)
-            .status();
-          if (!record)
-            throw new r.TerminalError("Missing InputArchive: " + archiveId);
-          if (
-            record.configCommit !== plan.configCommit ||
-            record.county.fips !== plan.fips
-          )
-            throw new r.TerminalError(
-              `Cross-pin/county InputArchive ${archiveId} rejected for ${ctx.key}`,
-            );
-
-          const consumerId = transformConsumerId(datasetId, transformId);
-          const consumer = record.consumers[consumerId];
-          if (
-            !consumer ||
-            consumer.kind !== "transform" ||
-            consumer.publicationGroup !== publicationGroup
-          )
-            throw new r.TerminalError(
-              `InputArchive ${archiveId} missing consumer ${consumerId} (${publicationGroup})`,
-            );
-
-          const removeRetry = () => {
-            state.retries = state.retries.filter(
-              (x) => x.archiveId !== archiveId,
-            );
-          };
-
-          const maybeDispatchCleanup = (updated: InputArchiveStatus) => {
-            if (!isEligibleStorageArchive(updated)) return;
-            deps.dispatchCleanup(
-              ctx,
-              cleanupRequest(
-                c,
-                plan.configCommit,
-                updated.archiveId,
-                updated.archive,
-              ),
-            );
-          };
-
-          const pauseBlocked = (
-            reason: string,
-            blockedAt: number,
-            updatedAt: number,
-          ) => {
-            removeRetry();
-            state.blocked = { reason, archiveId, blockedAt };
-            state.lastError = "blocked: " + reason;
-            state.updatedAt = updatedAt;
-            ctx.set("state", state);
-          };
-
-          if (isNonRetryingTransformStatus(consumer.status)) {
-            const updated = await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: consumer.status,
-              reason: consumer.reason,
-            });
-            if (consumer.status === "blocked") {
-              pauseBlocked(consumer.reason!, consumer.updatedAt, now);
-              return;
-            }
-            maybeDispatchCleanup(updated);
-            removeRetry();
-            return finish(now);
-          }
-
-          await tracker.setTransformStatus({
-            archiveId,
-            transformId,
-            status: "running",
-          });
-
-          type TransformStepValue =
-            | {
-                kind: "completed";
-                archive: StorageArchiveRef;
-                scriptPath: string;
-                scriptSha256: string;
-                cliVersion: string;
-              }
-            | {
-                kind: TransformNonProducingOutcome;
-                reason: string;
-                diagnostics?: string;
-              };
-
-          const stepResult = await guardedRun<TransformStepValue>(
-            ctx,
-            "transform-validate-commit",
-            verifyOwner,
-            async (checkOwner) => {
-              const workDir = join(
-                deps.root,
-                "transform-work",
-                plan.fips,
-                plan.configCommit,
-                datasetId,
-                transformId,
-                archiveId + "-" + randomUUID(),
-              );
-              let releaseWorkLock: (() => Promise<void>) | undefined;
-              try {
-                releaseWorkLock = await lock(workDir);
-                const inputZip = join(workDir, "input.zip");
-                const outputZip = join(workDir, "output.zip");
-                const validateCsv = join(workDir, "validate.csv");
-
-                await deps.artifacts.materialize(record.archive, inputZip);
-
-                const { cli, version } = await deps.resolve();
-                const pinned = pinnedCli(cli, plan.configCommit);
-                const timeoutMs = c.publish?.timeoutMs ?? 300000;
-
-                const t = await pinned(
-                  [
-                    "transform",
-                    "--state",
-                    plan.state,
-                    "--county",
-                    plan.scriptCounty,
-                    "--transform",
-                    transformId,
-                    "--input-zip",
-                    inputZip,
-                    "--output-zip",
-                    outputZip,
-                    "--embed-captures",
-                  ],
-                  timeoutMs,
-                );
-                if (!t.ok) {
-                  const classified = validateTransformOutcomeReport(
-                    t.report,
-                    plan,
-                    datasetId,
-                    transformId,
-                    publicationGroup,
-                    inputZip,
-                  );
-                  if (classified) {
-                    if (
-                      await lstat(outputZip).catch(
-                        (e: NodeJS.ErrnoException) => {
-                          if (e.code !== "ENOENT") throw e;
-                        },
-                      )
-                    )
-                      throw Error(
-                        "transform wrote output zip alongside non-producing outcome",
-                      );
-                    return {
-                      kind: classified.outcome,
-                      reason: classified.reason,
-                    };
-                  }
-                  throw Error("transform failed: " + short(t.report));
-                }
-                const { scriptPath, scriptSha256 } = validateTransformReport(
-                  t.report,
-                  plan,
-                  datasetId,
-                  transformId,
-                  publicationGroup,
-                  { inputZip, outputZip },
-                );
-                const st = await lstat(outputZip).catch(() => null);
-                if (!st?.isFile() || st.size <= 0)
-                  throw Error("transform produced missing or empty output zip");
-
-                const v = await pinned(
-                  ["validate", outputZip, "--output-csv", validateCsv],
-                  timeoutMs,
-                );
-                if (!v.ok) {
-                  if (isGenuineValidationFailure(v.report, outputZip)) {
-                    const vr = v.report as Record<string, unknown>;
-                    return {
-                      kind: "rejected",
-                      reason: VALIDATION_FAILED_REASON,
-                      diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
-                    };
-                  }
-                  throw Error("validate failed: " + short(v.report));
-                }
-                validateValidationReport(v.report, outputZip);
-
-                await checkOwner();
-                // ponytail: transformArtifactKey is deterministic without runId,
-                // relying on deterministic CLI ZIP output across crash-replay retries.
-                const committed = await deps.artifacts.putTransformOutput(
-                  {
-                    fips: plan.fips,
-                    configCommit: plan.configCommit,
-                    datasetId,
-                    transformId,
-                    publicationGroup,
-                    inputArchiveId: archiveId,
-                  },
-                  outputZip,
-                );
-                return {
-                  kind: "completed",
-                  archive: committed.archive,
-                  scriptPath,
-                  scriptSha256,
-                  cliVersion: version,
-                };
-              } finally {
-                await rm(workDir, { recursive: true, force: true }).catch(
-                  () => {},
-                );
-                await releaseWorkLock?.().catch(() => {});
-              }
-            },
-          );
-
-          const finishedAt = await ctx.date.now();
-          if (stepResult.outcome === "aborted") return;
-          if (!(await isOwner(ctx, verifyOwner))) return;
-
-          const scheduleRetry = (error: string) => {
-            const attempt =
-              (retryEntry?.attempt ??
-                (advanceSweepTo !== undefined
-                  ? (state.overflowAttempt ?? 1)
-                  : 0)) + 1;
-            removeRetry();
-            if (state.retries.length < MAX_TRACKED_RETRIES) {
-              state.retries.push({
-                archiveId,
-                attempt,
-                due: finishedAt + backoff(c.retryMs, attempt),
-              });
-            } else {
-              state.retryOverflow = true;
-              state.overflowAttempt ??= 1;
-              state.overflowDue ??= finishedAt + backoff(c.retryMs, 1);
-              if (state.retrySweepOffset !== undefined)
-                state.overflowSawFailure = true;
-            }
-            state.lastError = error;
-            return finish(finishedAt);
-          };
-
-          const settle = async (
-            status: "skipped" | "rejected",
-            reason: string,
-            extra?: { error?: string; unknownAttempts?: number },
-          ) => {
-            const updated = await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status,
-              reason,
-              ...extra,
-            });
-            maybeDispatchCleanup(updated);
-            removeRetry();
-            delete state.lastError;
-            return finish(finishedAt);
-          };
-
-          if (stepResult.outcome === "failed") {
-            const unknownAttempts = stepResult.transient
-              ? undefined
-              : (consumer.unknownAttempts ?? 0) + 1;
-            if ((unknownAttempts ?? 0) >= MAX_UNKNOWN_TRANSFORM_ATTEMPTS)
-              return settle("rejected", RETRY_EXHAUSTED_REASON, {
-                error: stepResult.error,
-                unknownAttempts,
-              });
-            await tracker.setTransformStatus({
-              archiveId,
-              transformId,
-              status: "failed",
-              error: stepResult.error,
-              unknownAttempts,
-            });
-            return scheduleRetry(stepResult.error);
-          }
-
-          if (stepResult.value.kind !== "completed") {
-            if (stepResult.value.kind === "retryable") {
-              const error = "retryable: " + stepResult.value.reason;
-              await tracker.setTransformStatus({
-                archiveId,
-                transformId,
-                status: "failed",
-                reason: stepResult.value.reason,
-                error,
-              });
-              return scheduleRetry(error);
-            }
-            if (stepResult.value.kind === "blocked") {
-              await tracker.setTransformStatus({
-                archiveId,
-                transformId,
-                status: "blocked",
-                reason: stepResult.value.reason,
-              });
-              pauseBlocked(stepResult.value.reason, finishedAt, finishedAt);
-              return;
-            }
-            return settle(stepResult.value.kind, stepResult.value.reason, {
-              error: stepResult.value.diagnostics,
-            });
-          }
-
-          const { archive, scriptPath, scriptSha256, cliVersion } =
-            stepResult.value;
-          // Durable handoff to slice 3.6 MUST succeed before marking transform completed!
-          const handoffKey = publicationHandoffKey(plan.fips, publicationGroup);
-          const assembler = plan.datasets[datasetId]?.assemble;
-          await ctx.objectClient(publicationHandoff, handoffKey).recordOutput({
-            county: record.county,
-            publicationGroup,
-            configCommit: plan.configCommit,
-            owner: c.owner,
-            generation: c.generation,
-            archive,
-            producer: {
-              datasetId,
-              transformId,
-              scriptPath,
-              scriptSha256,
-            },
-            lineage: {
-              inputArchiveId: archiveId,
-              inputKind: record.kind,
-              ...(record.sourceId ? { sourceId: record.sourceId } : {}),
-              ...(assembler ? { assembler } : {}),
-              runId: record.runId,
-              recordKey: record.recordKey,
-              ...(record.recordIndex !== undefined
-                ? { recordIndex: record.recordIndex }
-                : {}),
-              ...(record.archive.sha256
-                ? { inputSha256: record.archive.sha256 }
-                : {}),
-            },
-            cliVersion,
-          });
-
-          const updated = await tracker.setTransformStatus({
-            archiveId,
-            transformId,
-            status: "completed",
-          });
-          maybeDispatchCleanup(updated);
-
-          removeRetry();
-          delete state.lastError;
-          finish(finishedAt);
-        },
+          _ctx: r.ObjectContext,
+          _input: TransformWakeInput,
+        ): Promise<void> => {},
       ),
       reprocess: r.handlers.object.exclusive(
         async (
@@ -2002,6 +1459,11 @@ export function transformWorker(
           const { fips, datasetId, transformId, configCommit } =
             parseTransformWorkerKey(ctx.key);
           const request = parseReprocessRequest(rawInput, configCommit);
+          const migrated = await ctx.run("is-migrated", async () =>
+            countyMigrated(deps.root, fips),
+          );
+          if (!migrated)
+            fail(`County ${fips} is still being moved to its database`, 503);
 
           const pinned = await deps.readPinnedPlan(ctx, request.county);
           if (!pinned)
@@ -2068,97 +1530,111 @@ export function transformWorker(
             return { ...recorded.result, duplicate: true };
           }
 
-          const record = await ctx
-            .objectClient(inputArchive, request.archiveId)
-            .status();
-          if (!record) fail("Unknown InputArchive: " + request.archiveId, 404);
-          if (
-            record.configCommit !== configCommit ||
-            record.county.fips !== fips ||
-            (record.kind === "assembled" && record.datasetId !== datasetId)
-          )
-            fail(
-              `InputArchive ${request.archiveId} does not belong to ${ctx.key}`,
-              409,
-            );
-          if (
-            record.cleanup.phase === "deleting" ||
-            record.cleanup.phase === "deleted"
-          )
-            fail(
-              `Cannot reprocess archive ${request.archiveId}: input archive cleanup is ${record.cleanup.phase}`,
-              409,
-            );
+          const db = deps.db(fips);
           const consumerId = transformConsumerId(datasetId, transformId);
-          const consumer = Object.hasOwn(record.consumers, consumerId)
-            ? record.consumers[consumerId]
-            : undefined;
-          if (
-            !consumer ||
-            consumer.kind !== "transform" ||
-            consumer.publicationGroup !== publicationGroup
-          )
-            fail(
-              `InputArchive ${request.archiveId} missing transform consumer ${consumerId} (${publicationGroup})`,
-              404,
-            );
-
-          const slotId = publicationSlotKey({
-            fips,
-            publicationGroup,
-            datasetId,
-            transformId,
-            recordKey: record.recordKey,
-          });
-          const slotLookup = await ctx
-            .objectClient(
-              publicationHandoff,
-              publicationHandoffKey(fips, publicationGroup),
+          const stepRow = and(
+            equals(steps.archiveId, request.archiveId),
+            equals(steps.consumerId, consumerId),
+          );
+          const previousReason = await ctx.run("check-step", async () => {
+            const record = db
+              .select()
+              .from(records)
+              .where(equals(records.archiveId, request.archiveId))
+              .get();
+            if (!record) fail("Unknown input: " + request.archiveId, 404);
+            if (
+              record.configCommit !== configCommit ||
+              (record.kind === "assembled" && record.datasetId !== datasetId)
             )
-            .lookupSlot({ configCommit, slotId });
-          if (slotLookup === "present")
-            fail(
-              `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
-              409,
-            );
-          if (slotLookup === "unknown")
-            fail(
-              `Cannot verify absence of validated output for slot ${slotId} on pre-index pin ${configCommit}`,
-              409,
-            );
+              fail(
+                `Input ${request.archiveId} does not belong to ${ctx.key}`,
+                409,
+              );
+            if (record.cleanupPhase)
+              fail(
+                `Cannot reprocess archive ${request.archiveId}: input archive cleanup is ${record.cleanupPhase}`,
+                409,
+              );
+            const step = db.select().from(steps).where(stepRow).get();
+            if (step?.publicationGroup !== publicationGroup)
+              fail(
+                `Input ${request.archiveId} missing transform consumer ${consumerId} (${publicationGroup})`,
+                404,
+              );
+            const slotId = publicationSlotKey({
+              fips,
+              publicationGroup,
+              datasetId,
+              transformId,
+              recordKey: record.recordKey,
+            });
+            const output = db
+              .select({ workId: publications.workId })
+              .from(publications)
+              .where(
+                and(
+                  equals(publications.slotId, slotId),
+                  equals(publications.configCommit, configCommit),
+                ),
+              )
+              .get();
+            if (output)
+              fail(
+                `Validated output already exists for slot ${slotId} on pin ${configCommit}`,
+                409,
+              );
+            if (step.status !== request.expectedStatus)
+              fail(
+                `Consumer ${consumerId} on ${request.archiveId} is ${step.status}, expected ${request.expectedStatus}`,
+                412,
+              );
+            if (
+              request.expectedReason !== undefined &&
+              step.reason !== request.expectedReason
+            )
+              fail(
+                `Consumer ${consumerId} on ${request.archiveId} has reason ${step.reason ?? "none"}, expected ${request.expectedReason}`,
+                412,
+              );
+            return step.reason;
+          });
 
           if (!(await isOwner(ctx, () => deps.verify(liveCounty))))
             fail("Assignment changed", 403);
 
-          const trackerKey = datasetTrackerKey(fips, datasetId, configCommit);
-          const remainingBlocked = await ctx
-            .objectClient(datasetTracker, trackerKey)
-            .reprocessTransform({
-              archiveId: request.archiveId,
-              transformId,
-              expectedStatus: request.expectedStatus,
-              expectedReason: request.expectedReason,
-            });
-
-          const state: TransformWorkerState =
-            (await ctx.get<TransformWorkerState>("state")) ?? {
-              scanOffset: 0,
-              retries: [],
-            };
-          // ponytail: rewinds scanOffset to 0 so rare operator recoveries find any
-          // record at <= 100 items/wake without storing a per-record reverse index.
-          state.scanOffset = 0;
+          const now = await ctx.date.now();
+          // Nothing else changes a rejected or blocked step, so the checks above
+          // still hold.
+          const remainingBlocked = await ctx.run("reprocess-step", async () => {
+            db.update(steps)
+              .set({
+                status: "ready",
+                unknownAttempts: null,
+                reason: null,
+                lastError: null,
+                completedAt: null,
+                retryAttempt: null,
+                nextRetryAt: null,
+                reprocessCount: sql`coalesce(${steps.reprocessCount}, 0) + 1`,
+                reprocessedAt: now,
+                updatedAt: now,
+              })
+              .where(and(stepRow, equals(steps.status, request.expectedStatus)))
+              .run();
+            return db.$count(
+              steps,
+              and(
+                equals(steps.configCommit, configCommit),
+                equals(steps.consumerId, consumerId),
+                equals(steps.status, "blocked"),
+              ),
+            );
+          });
 
           const branchResumed =
             request.expectedStatus === "blocked" && remainingBlocked === 0;
-          if (branchResumed) {
-            delete state.blocked;
-            if (state.lastError?.startsWith("blocked: "))
-              delete state.lastError;
-          }
-
-          const now = await ctx.date.now();
-          const woken = !state.blocked && remainingBlocked === 0;
+          const woken = remainingBlocked === 0;
           const result: TransformReprocessResult = {
             duplicate: false,
             requestId: request.requestId,
@@ -2168,26 +1644,16 @@ export function transformWorker(
             publicationGroup,
             configCommit,
             previousStatus: request.expectedStatus,
-            previousReason: consumer.reason,
+            ...(previousReason ? { previousReason } : {}),
             branchResumed,
             woken,
             reprocessedAt: now,
           };
-          state.updatedAt = now;
-          ctx.set("state", state);
           ctx.set(reqKey, {
             fingerprint: reqFingerprint,
             result,
           } satisfies RecordedReprocess);
-          if (woken) {
-            ctx.objectSendClient(self, ctx.key).wake({
-              c: liveCounty,
-              plan,
-              datasetId,
-              transformId,
-              publicationGroup,
-            });
-          }
+          if (woken) deps.dispatchRecords(ctx, { c: liveCounty, plan });
           return result;
         },
       ),
