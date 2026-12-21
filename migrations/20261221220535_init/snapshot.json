@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "5c947f8b-0b7e-4211-81af-0f38fdf58bff",
+  "id": "37cf5bc3-3c66-4ebb-961b-a8522ed96021",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -714,6 +714,16 @@
     },
     {
       "table": "steps",
+      "name": "config_commit",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "steps",
       "name": "consumer_id",
       "type": "text",
       "notNull": true,
@@ -960,14 +970,22 @@
     },
     {
       "table": "steps",
-      "name": "steps_work",
+      "name": "steps_progress",
       "columns": [
+        {
+          "value": "config_commit",
+          "isExpression": false
+        },
         {
           "value": "consumer_id",
           "isExpression": false
         },
         {
           "value": "status",
+          "isExpression": false
+        },
+        {
+          "value": "next_retry_at",
           "isExpression": false
         }
       ],

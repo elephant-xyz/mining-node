@@ -1,4 +1,3 @@
-import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -98,9 +97,6 @@ export const records = sqliteTable(
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
     index("records_dataset").on(t.datasetId, t.configCommit),
-    index("records_cleanup")
-      .on(t.cleanupRetryAt)
-      .where(sql`${t.cleanupPhase} = 'deleting'`),
   ],
 );
 
@@ -109,7 +105,7 @@ export const steps = sqliteTable(
   "steps",
   {
     archiveId: text("archive_id").notNull(),
-    /** Copied from the record, so work can be found without reading records. */
+    /** Copied from the record so counts for one version need no join. */
     configCommit: text("config_commit").notNull(),
     consumerId: text("consumer_id").notNull(),
     kind: text().$type<"transform" | "assemble">().notNull(),
@@ -131,7 +127,7 @@ export const steps = sqliteTable(
   },
   (t) => [
     primaryKey({ columns: [t.archiveId, t.consumerId] }),
-    index("steps_work").on(
+    index("steps_progress").on(
       t.configCommit,
       t.consumerId,
       t.status,
