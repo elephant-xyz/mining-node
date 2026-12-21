@@ -702,6 +702,14 @@ test("prunes old node release versions under root/releases while protecting curr
   for (const v of ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14"]) {
     await makeRelease(v);
   }
+  const modules = join(releases, "0.1.10", "node_modules");
+  await putFile(join(modules, "yaml", "bin.mjs"), "cli", oldMtime);
+  const bins = join(modules, ".bin");
+  await mkdir(bins);
+  await symlink("../yaml/bin.mjs", join(bins, "yaml"));
+  const outside = join(root, "do-not-delete");
+  await putFile(outside, "keep", oldMtime);
+  await symlink(outside, join(bins, "external"));
   await putFile(join(releases, "current"), "0.1.13\n", oldMtime);
   // Unowned non-semver dir & abandoned .install-* dir
   await putFile(join(releases, "custom-backup", "note.txt"), "keep", oldMtime);
@@ -723,6 +731,7 @@ test("prunes old node release versions under root/releases while protecting curr
   assert.equal(res.deleted, 3);
   assert.deepEqual(res.errors, []);
 
+  assert.equal(await exists(outside), true);
   assert.equal(await exists(join(releases, "0.1.10")), false);
   assert.equal(await exists(join(releases, "0.1.11")), false);
   assert.equal(await exists(oldInstall), false);

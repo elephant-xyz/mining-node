@@ -359,16 +359,21 @@ async function walkContainedTree(
       throw e;
     }
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) return false;
       const full = join(current, entry.name);
       const st = await safeLstat(full);
-      if (!st || st.isSymbolicLink()) return false;
+      if (!st) return false;
+      // npm creates links here on every install. Treat them as unlink-only
+      // leaves in managed releases and never traverse the link target.
+      const binLink =
+        st.isSymbolicLink() &&
+        options.allowSubdirs &&
+        current.endsWith(sep + join("node_modules", ".bin"));
       if (st.isDirectory()) {
         if (!options.allowSubdirs) return false;
         if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
         if (!(await walk(full))) return false;
         dirs.push(full);
-      } else if (st.isFile()) {
+      } else if (st.isFile() || binLink) {
         if (options.allowFile && !options.allowFile(entry.name)) return false;
         const isLock = Boolean(
           options.ignoreRootLock &&
