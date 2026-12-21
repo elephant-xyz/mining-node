@@ -5,12 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Context, Service } from "@restatedev/restate-sdk";
-import {
-  S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
-  ListObjectsV2Command,
-} from "@aws-sdk/client-s3";
 import { createArchive, pageCheckpoint } from "../src/archive.ts";
 import type { Config, County } from "../src/config.ts";
 import { services } from "../src/services.ts";
@@ -24,11 +18,7 @@ async function collect(keys: AsyncIterable<string>) {
 async function local(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "archive-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return createArchive(
-    { provider: "filesystem", root },
-    join(root, ".inventory"),
-    join(root, ".merge"),
-  );
+  return createArchive({ provider: "filesystem", root }, join(root, ".merge"));
 }
 
 test("filesystem supports absent, immutable, replayed and explicitly replaced objects", async (t) => {
@@ -91,7 +81,7 @@ const digest = (bytes: Uint8Array | string) =>
 
 test("stores the flat EC2 receipt beside a single PDF without URL credentials, query or fragment", async (t) => {
   const archive = await local(t);
-  assert.equal(await archive.present(row, 1), false);
+  assert.equal(await archive.present(row), false);
   await archive.save(
     row,
     [pdf],
@@ -115,7 +105,7 @@ test("stores the flat EC2 receipt beside a single PDF without URL credentials, q
     fetchSeconds: 1.3,
     storedAt: new Date(receipt.storedAt).toISOString(),
   });
-  assert.equal(await archive.present(row, 1), true);
+  assert.equal(await archive.present(row), true);
 });
 
 const pages = [
@@ -186,7 +176,7 @@ test("a sanitized path collision or changed request identity cannot claim anothe
     { requestIdentifier: "different" },
     { recordDate: "2026-12-01" },
   ]) {
-    await assert.rejects(archive.present({ ...row, ...diff }, 1), /conflict/i);
+    await assert.rejects(archive.present({ ...row, ...diff }), /conflict/i);
     await assert.rejects(
       archive.save({ ...row, ...diff }, pages, url, 1),
       /conflict/i,
@@ -194,7 +184,7 @@ test("a sanitized path collision or changed request identity cannot claim anothe
   }
   assert.equal(await archive.get(prefix + pages[0].name), null);
   await assert.rejects(
-    archive.present({ ...row, county: "other/location" }, 1),
+    archive.present({ ...row, county: "other/location" }),
     /key|identity/i,
   );
 });
@@ -202,7 +192,7 @@ test("a sanitized path collision or changed request identity cannot claim anothe
 test("resumes an interrupted upload, preserves original receipt on retries and rejects changed parts", async (t) => {
   const archive = await local(t);
   await archive.put(prefix + pages[0].name, pages[0].bytes);
-  assert.equal(await archive.present(row, 1), false);
+  assert.equal(await archive.present(row), false);
   await archive.save(row, pages, url, 2);
   const original = await archive.get(index);
   await archive.save(row, pages, url, 3);
@@ -219,7 +209,7 @@ test("resumes an interrupted upload, preserves original receipt on retries and r
 test("concurrent retries agree on a single immutable receipt", async (t) => {
   const archive = await local(t);
   await Promise.all([1, 2, 3].map((n) => archive.save(row, [pdf], url, n)));
-  assert.equal(await archive.present(row, 1), true);
+  assert.equal(await archive.present(row), true);
 });
 
 test("malformed or inconsistent manifests stop both resume and save", async (t) => {
@@ -240,12 +230,12 @@ test("malformed or inconsistent manifests stop both resume and save", async (t) 
   ]) {
     const invalid = Buffer.from(JSON.stringify({ ...receipt, ...change }));
     await archive.put(index, invalid, true);
-    await assert.rejects(archive.present(row, 1), /manifest/i);
+    await assert.rejects(archive.present(row), /manifest/i);
     await assert.rejects(archive.save(row, pages, url, 1), /manifest/i);
     assert.deepEqual(await archive.get(index), invalid);
   }
   await archive.put(index, Buffer.from("{"), true);
-  await assert.rejects(archive.present(row, 1), /manifest/i);
+  await assert.rejects(archive.present(row), /manifest/i);
 });
 
 test("audit verifies individual content hashes, resume checks file metadata", async (t) => {
@@ -254,17 +244,11 @@ test("audit verifies individual content hashes, resume checks file metadata", as
   await archive.put(prefix + pages[1].name, pages[0].bytes, true);
   await assert.rejects(archive.audit(row), /corrupt|hash/i);
   await archive.put(prefix + pages[1].name, Buffer.alloc(1), true);
-  await assert.rejects(archive.present(row, 1), /corrupt/i);
+  await assert.rejects(archive.present(row), /corrupt/i);
   const empty = await local(t);
   await empty.put(index, (await archive.get(index))!);
-  await assert.rejects(empty.present(row, 1), { code: "ENOENT" });
+  await assert.rejects(empty.present(row), { code: "ENOENT" });
 });
-
-const s3Config = {
-  provider: "s3" as const,
-  bucket: "offline-test",
-  region: "us-east-2",
-};
 
 test("explicit audits accept legacy PDFs after a clerk label change", async (t) => {
   const archive = await local(t);
@@ -277,75 +261,6 @@ test("explicit audits accept legacy PDFs after a clerk label change", async (t) 
   receipt.files = null;
   await archive.put(index, Buffer.from(JSON.stringify(receipt)), true);
   await assert.rejects(archive.audit(row), /manifest/i);
-});
-
-test("S3 publishes conditional, checksummed objects and reads them back on conflict", async (t) => {
-  const objects = new Map<string, Buffer>();
-  t.mock.method(
-    S3Client.prototype,
-    "send",
-    async (cmd: PutObjectCommand | GetObjectCommand) => {
-      assert.equal(cmd.input.Bucket, s3Config.bucket);
-      const key = cmd.input.Key!;
-      const current = objects.get(key);
-      if (cmd instanceof PutObjectCommand) {
-        const body = cmd.input.Body as Buffer;
-        assert.equal(
-          cmd.input.ChecksumSHA256,
-          Buffer.from(digest(body), "hex").toString("base64"),
-        );
-        assert.equal(
-          cmd.input.ContentType,
-          key.endsWith(".pdf") ? "application/pdf" : "application/json",
-        );
-        if (key.endsWith(".pdf")) assert.equal(cmd.input.IfNoneMatch, "*");
-        if (current && cmd.input.IfNoneMatch === "*")
-          throw Object.assign(new Error(), {
-            $metadata: { httpStatusCode: 412 },
-          });
-        objects.set(key, body);
-        return {};
-      }
-      if (!current) throw Object.assign(new Error(), { name: "NoSuchKey" });
-      return { Body: { transformToByteArray: async () => current } };
-    },
-  );
-  const archive = createArchive(s3Config);
-  // A second writer can finish the PDF after our check, before our conditional PUT.
-  const raced = { ...row, instrumentNumber: "56", requestIdentifier: "raced" };
-  const racedKey = "documents/FL/orange/2026/56/document.pdf";
-  const other = Buffer.from("%PDF-1.7\nother\n%%EOF");
-  objects.set(racedKey, other);
-  await assert.rejects(archive.save(raced, [pdf], url, 1), /conflict/i);
-  assert.deepEqual(objects.get(racedKey), other);
-  await archive.save(row, [pdf], url, 1);
-  assert.equal(await archive.audit(row), true);
-  await archive.put(prefix + pdf.name, pdf.bytes);
-  await assert.rejects(archive.put(index, Buffer.from("{}")), /conflict/i);
-  await archive.put(index, Buffer.from("{}"), true);
-  assert.equal((await archive.get(index))?.toString(), "{}");
-});
-
-test("S3 lists every continuation page for the requested prefix", async (t) => {
-  t.mock.method(
-    S3Client.prototype,
-    "send",
-    async (cmd: ListObjectsV2Command) => {
-      assert.equal(cmd.input.Prefix, "runs/");
-      if (!cmd.input.ContinuationToken)
-        return {
-          Contents: [{ Key: "runs/1" }],
-          IsTruncated: true,
-          NextContinuationToken: "more",
-        };
-      assert.equal(cmd.input.ContinuationToken, "more");
-      return { Contents: [{ Key: "runs/2" }] };
-    },
-  );
-  assert.deepEqual(await collect(createArchive(s3Config).list("runs/")), [
-    "runs/1",
-    "runs/2",
-  ]);
 });
 
 test("omits the opaque Hillsborough key from the stored source URL", async (t) => {
@@ -406,12 +321,12 @@ test("a changed watermark can replace an interrupted PDF before the receipt comm
   await archive.put(key, older);
   await archive.save(row, [pdf], url, 1);
   assert.deepEqual(await archive.get(key), pdf.bytes);
-  assert.equal(await archive.present(row, 1), true);
+  assert.equal(await archive.present(row), true);
   await assert.rejects(
     archive.save(row, [{ ...pdf, bytes: older }], url, 2),
     /conflict/i,
   );
-  assert.equal(await archive.present(row, 1), true);
+  assert.equal(await archive.present(row), true);
 });
 
 test("restart reuses complete PNGs of a partial document and clears the checkpoint only after publication", async (t) => {
@@ -458,11 +373,13 @@ test("a worker retry skips the published document and clears only its generation
   await page(1, async () => png.bytes);
   await page(2, async () => png.bytes);
   // Simulate a crash after publication but before completing the checkpoint.
-  await createArchive(
-    cfg.storage,
-    join(root, ".inventory"),
-    join(root, ".merge"),
-  ).save(row, [png], url, 1, 1, c.generation);
+  await createArchive(cfg.storage, join(root, ".merge")).save(
+    row,
+    [png],
+    url,
+    1,
+    1,
+  );
   const app = services(cfg, "http://localhost", async () => cfg);
   t.after(async () => {
     await app.close();

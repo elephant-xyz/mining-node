@@ -1,4 +1,3 @@
-import { inventory } from "./inventory.ts";
 import { mergeLog } from "./merge-log.ts";
 import { pdfFromPngs } from "./pdf.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,14 +15,6 @@ import {
 import { types } from "node:util";
 import { crc32 } from "node:zlib";
 import { dirname, join } from "node:path";
-
-import {
-  S3Client,
-  paginateListObjectsV2,
-  GetObjectCommand,
-  PutObjectCommand,
-  type S3ServiceException,
-} from "@aws-sdk/client-s3";
 
 export type Row = {
   state: string;
@@ -218,63 +209,7 @@ function parseMerged(
 }
 export type MergeResult = "merged" | "already" | "pdf" | "missing";
 
-type Config =
-  | { provider: "filesystem"; root: string }
-  | { provider: "s3"; bucket: string; region: string };
-
-function s3(Bucket: string, region: string) {
-  const client = new S3Client({ region });
-  return {
-    async *list(Prefix: string) {
-      for await (const page of paginateListObjectsV2(
-        { client },
-        { Bucket, Prefix },
-      )) {
-        if (page.IsTruncated && !page.NextContinuationToken)
-          throw new Error("Incomplete S3 listing");
-        for (const item of page.Contents ?? []) if (item.Key) yield item.Key;
-      }
-    },
-    async get(Key: string) {
-      try {
-        const result = await client.send(new GetObjectCommand({ Bucket, Key }));
-        if (!result.Body) throw new Error("Missing S3 response body");
-        return Buffer.from(await result.Body.transformToByteArray());
-      } catch (error) {
-        if ((error as Error).name === "NoSuchKey") return null;
-        throw error;
-      }
-    },
-    async write(Key: string, Body: Buffer, replace: boolean) {
-      try {
-        await client.send(
-          new PutObjectCommand({
-            Bucket,
-            Key,
-            Body,
-            IfNoneMatch: replace ? undefined : "*",
-            ChecksumSHA256: createHash("sha256").update(Body).digest("base64"),
-            ContentType: Key.endsWith(".pdf")
-              ? "application/pdf"
-              : Key.endsWith(".png")
-                ? "image/png"
-                : Key.endsWith(".json")
-                  ? "application/json"
-                  : "application/octet-stream",
-          }),
-        );
-        return true;
-      } catch (error) {
-        if (
-          !replace &&
-          (error as S3ServiceException).$metadata?.httpStatusCode === 412
-        )
-          return false;
-        throw error;
-      }
-    },
-  };
-}
+type Config = { provider: "filesystem"; root: string };
 
 function checkKey(key: string) {
   if (
@@ -359,16 +294,9 @@ function filesystem(root: string) {
   };
 }
 
-export function createArchive(
-  config: Config,
-  directory = "data/inventory",
-  mergeDirectory = "data/merge",
-) {
+export function createArchive(config: Config, mergeDirectory = "data/merge") {
   const log = mergeLog(mergeDirectory);
-  const store =
-    config.provider === "filesystem"
-      ? filesystem(config.root)
-      : s3(config.bucket, config.region);
+  const store = filesystem(config.root);
   async function get(key: string) {
     checkKey(key);
     return store.get(key);
@@ -391,7 +319,7 @@ export function createArchive(
     if (!raw) return false;
     const manifest = parseManifest(raw, row);
     for (const file of manifest.files) {
-      if (!audit && "verify" in store) {
+      if (!audit) {
         await store.verify(file);
         continue;
       }
@@ -480,7 +408,6 @@ export function createArchive(
     sourceUrl: string,
     fetchSeconds: number,
     expectedParts = parts.length,
-    generation?: number,
   ) {
     if (
       !Number.isFinite(fetchSeconds) ||
@@ -515,39 +442,25 @@ export function createArchive(
       storedAt: new Date().toISOString(),
     };
     checkKey(base + "index.json");
-    const entry =
-      generation !== undefined && catalog
-        ? await catalog(base, generation)
-        : undefined;
-    if (entry ? entry.present : await existing(row, true, receipt.sha256))
-      return;
+    if (await existing(row, true, receipt.sha256)) return;
     for (const [i, file] of files.entries()) {
-      // An S3 object can appear between the listing and the write.
-      const write = () => store.write(file.key, buffers[i], false);
-      const written = pdf && entry ? await entry.record(write) : await write();
-      if (written) continue;
-      if (config.provider === "s3" && pdf) throw new Error("S3 PDF conflict");
+      if (await store.write(file.key, buffers[i], false)) continue;
       if ((await get(file.key))?.equals(buffers[i])) continue;
       if (await existing(row, true, receipt.sha256)) return;
       await put(file.key, buffers[i], true);
     }
-    const publish = () =>
-      store.write(
-        base + "index.json",
-        Buffer.from(JSON.stringify(receipt, null, 2)),
-        false,
-      );
-    const created =
-      !pdf && entry ? await entry.record(publish) : await publish();
-    if (entry) {
-      if (!created) throw new Error("S3 receipt conflict");
-    } else if (!created && !(await existing(row, true, receipt.sha256)))
+    const created = await store.write(
+      base + "index.json",
+      Buffer.from(JSON.stringify(receipt, null, 2)),
+      false,
+    );
+    if (!created && !(await existing(row, true, receipt.sha256)))
       throw new Error("Missing receipt after concurrent write");
     if (!pdf) await mergeAfterCommit(row, buffers);
   }
   const writes = new Map<string, Promise<void>>();
   async function save(...args: Parameters<typeof commit>) {
-    // Downloads overlap, but the inventory has a single writer per county.
+    // Serialize receipt commits for each county while downloads overlap.
     const key = args[0].county;
     const pending = writes.get(key);
     const write = (pending ?? Promise.resolve()).then(
@@ -561,21 +474,11 @@ export function createArchive(
       if (writes.get(key) === write) writes.delete(key);
     }
   }
-  const catalog =
-    config.provider === "s3"
-      ? inventory(directory, config.bucket, list)
-      : undefined;
-  async function present(row: Row, generation: number) {
-    if (!catalog) return existing(row, false);
-    const base = prefix(row);
-    checkKey(base + "index.json");
-    return (await catalog(base, generation)).present;
-  }
   return {
     get,
     put,
     list,
-    present,
+    present: (row: Row) => existing(row, false),
     audit: (row: Row) => existing(row, true),
     merge: (row: Row) => merge(row),
     save,

@@ -1,11 +1,3 @@
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-  S3Client,
-  type S3ServiceException,
-} from "@aws-sdk/client-s3";
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants as fsConstants,
@@ -235,106 +227,8 @@ function filesystemBackend(root: string): StorageBackend {
   };
 }
 
-const STRONG_ETAG_RE = /^"[^\s"\\,*\p{Cc}]+"$/u;
-
-const isS3NotFound = (e: unknown) =>
-  (e as S3ServiceException).$metadata?.httpStatusCode === 404;
-
-function s3Backend(bucket: string, region: string): StorageBackend {
-  const client = new S3Client({ region });
-
-  return {
-    async putFile(key, localPath, expected) {
-      const { sha256, bytes } =
-        expected ?? (await hashStream(createReadStream(localPath)));
-
-      // ponytail: single PutObject, 5 GiB ceiling; multipart when an archive exceeds it
-      const body = createReadStream(localPath);
-      try {
-        await client.send(
-          new PutObjectCommand({
-            Bucket: bucket,
-            Key: key,
-            Body: body,
-            ContentLength: bytes,
-            ChecksumSHA256: Buffer.from(sha256, "hex").toString("base64"),
-            IfNoneMatch: "*",
-            ContentType: "application/zip",
-          }),
-        );
-        return { sha256, bytes, created: true };
-      } catch (e) {
-        if ((e as S3ServiceException).$metadata?.httpStatusCode === 412)
-          return { sha256, bytes, created: false };
-        throw e;
-      } finally {
-        body.destroy();
-      }
-    },
-
-    async readStream(key) {
-      let result;
-      try {
-        result = await client.send(
-          new GetObjectCommand({ Bucket: bucket, Key: key }),
-        );
-      } catch (e) {
-        if ((e as Error).name === "NoSuchKey")
-          throw Error("Missing artifact: " + key);
-        throw e;
-      }
-      if (!result.Body) throw Error("Missing S3 response body for " + key);
-      return result.Body as Readable;
-    },
-
-    async deleteFile(key, expected, beforeDelete) {
-      let head;
-      try {
-        head = await client.send(
-          new HeadObjectCommand({
-            Bucket: bucket,
-            Key: key,
-            ChecksumMode: "ENABLED",
-          }),
-        );
-      } catch (e) {
-        if (isS3NotFound(e)) return { alreadyMissing: true };
-        throw e;
-      }
-      if (head.ContentLength !== expected.bytes)
-        throw Error(
-          `Artifact integrity mismatch before delete for ${key}: expected ${expected.bytes} bytes, got ${String(head.ContentLength)}`,
-        );
-      const expectedB64 = Buffer.from(expected.sha256, "hex").toString(
-        "base64",
-      );
-      if (head.ChecksumSHA256 !== expectedB64)
-        throw Error("Artifact integrity mismatch before delete for " + key);
-      if (!head.ETag || !STRONG_ETAG_RE.test(head.ETag))
-        throw Error("Missing or invalid S3 ETag before delete for " + key);
-      await beforeDelete?.();
-      try {
-        await client.send(
-          new DeleteObjectCommand({
-            Bucket: bucket,
-            Key: key,
-            IfMatch: head.ETag,
-          }),
-        );
-      } catch (e) {
-        if (isS3NotFound(e)) return { alreadyMissing: true };
-        throw e;
-      }
-      return { alreadyMissing: false };
-    },
-  };
-}
-
 export function createArtifactStore(config: Config["storage"]) {
-  const backend =
-    config.provider === "filesystem"
-      ? filesystemBackend(config.root)
-      : s3Backend(config.bucket, config.region);
+  const backend = filesystemBackend(config.root);
 
   async function verifyStored(
     key: string,

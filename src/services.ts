@@ -114,10 +114,7 @@ export function services(
   const root = options?.root ?? "data";
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
-  const pageRoot =
-    initial.storage.provider === "s3"
-      ? join("data", "pages", initial.storage.bucket)
-      : join(initial.storage.root, ".pages");
+  const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
   const resolveSharedCli = sharedCli(root, options?.resolve);
@@ -174,7 +171,6 @@ export function services(
         doc.sourceUrl,
         (Date.now() - t) / 1000,
         doc.expectedParts,
-        c.generation,
       );
       await checkpoint?.complete();
       return "stored";
@@ -205,7 +201,7 @@ export function services(
         }: { c: County; rows: Row[]; archiveOnly: boolean },
       ) => {
         const has = async (row: Row) => {
-          const hit = await archive.present(row, c.generation);
+          const hit = await archive.present(row);
           // Publication can succeed just before the worker exits.
           if (hit && c.browser?.engine === "camoucat")
             await pageCheckpoint(pageRoot, row, c.generation).complete();

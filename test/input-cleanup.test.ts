@@ -14,16 +14,8 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-  S3Client,
-} from "@aws-sdk/client-s3";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   assembleConsumerId,
@@ -375,319 +367,6 @@ test("filesystem deleteInputArchive guards inode identity, containment, and alre
   assert.deepEqual(gone, { alreadyMissing: true });
 });
 
-function mockS3ForCleanup(
-  t: TestContext,
-  bucket: string,
-  objects: Map<string, Buffer>,
-  options?: {
-    onHead?: (key: string) => Promise<void> | void;
-    headEtag?: (key: string, data: Buffer) => string | undefined;
-    onDelete?: (key: string, ifMatch?: string) => Promise<void> | void;
-  },
-) {
-  const calls: string[] = [];
-  const deleteIfMatches: (string | undefined)[] = [];
-  const etagFor = (data: Buffer) => `"${sha256(data)}"`;
-  t.mock.method(S3Client.prototype, "send", async (cmd: unknown) => {
-    if (cmd instanceof PutObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      calls.push("put:" + key);
-      let data: Buffer;
-      if (cmd.input.Body instanceof Readable) {
-        const chunks: Buffer[] = [];
-        for await (const chunk of cmd.input.Body)
-          chunks.push(Buffer.from(chunk as Uint8Array));
-        data = Buffer.concat(chunks);
-      } else {
-        data = Buffer.from(cmd.input.Body as Uint8Array);
-      }
-      if (objects.has(key) && cmd.input.IfNoneMatch === "*") {
-        throw Object.assign(new Error("PreconditionFailed"), {
-          name: "PreconditionFailed",
-          $metadata: { httpStatusCode: 412 },
-        });
-      }
-      objects.set(key, data);
-      return {};
-    }
-    if (cmd instanceof HeadObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      calls.push("head:" + key);
-      const data = objects.get(key);
-      if (!data) {
-        throw Object.assign(new Error("NotFound"), {
-          name: "NotFound",
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
-      const res = {
-        ETag: options?.headEtag ? options.headEtag(key, data) : etagFor(data),
-        ContentLength: data.length,
-        ChecksumSHA256: Buffer.from(sha256(data), "hex").toString("base64"),
-      };
-      await options?.onHead?.(key);
-      return res;
-    }
-    if (cmd instanceof GetObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      calls.push("get:" + key);
-      const data = objects.get(key);
-      if (!data) {
-        throw Object.assign(new Error("NoSuchKey"), {
-          name: "NoSuchKey",
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
-      if (key.startsWith("artifacts/")) {
-        return { ContentLength: data.length, Body: Readable.from([data]) };
-      }
-      return { Body: { transformToByteArray: async () => data } };
-    }
-    if (cmd instanceof DeleteObjectCommand) {
-      assert.equal(cmd.input.Bucket, bucket);
-      const key = cmd.input.Key!;
-      calls.push("delete:" + key);
-      deleteIfMatches.push(cmd.input.IfMatch);
-      await options?.onDelete?.(key, cmd.input.IfMatch);
-      const current = objects.get(key);
-      if (cmd.input.IfMatch !== undefined) {
-        if (!current) {
-          throw Object.assign(new Error("NoSuchKey"), {
-            name: "NoSuchKey",
-            $metadata: { httpStatusCode: 404 },
-          });
-        }
-        if (
-          cmd.input.IfMatch !== "*" &&
-          cmd.input.IfMatch !== etagFor(current)
-        ) {
-          throw Object.assign(new Error("PreconditionFailed"), {
-            name: "PreconditionFailed",
-            $metadata: { httpStatusCode: 412 },
-          });
-        }
-      }
-      objects.delete(key);
-      return {};
-    }
-    throw Error(
-      "Unexpected S3 command: " +
-        (cmd as { constructor?: { name?: string } })?.constructor?.name,
-    );
-  });
-  return { calls, deleteIfMatches };
-}
-
-test("mocked S3 deleteInputArchive verifies HeadObject integrity, deletes exact single key, handles NotFound, and refuses tampered or transform keys", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-store-s3-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const objects = new Map<string, Buffer>();
-  const s3 = mockS3ForCleanup(t, "test-bucket", objects);
-
-  const store = createArtifactStore({
-    provider: "s3",
-    bucket: "test-bucket",
-    region: "us-east-1",
-  });
-
-  const srcFile = join(root, "src.zip");
-  const asmFile = join(root, "asm.zip");
-  const txFile = join(root, "tx.zip");
-  const srcBytes = Buffer.from("PK\x03\x04s3-source-bytes");
-  const asmBytes = Buffer.from("PK\x03\x04s3-assembled-bytes");
-  const txBytes = Buffer.from("PK\x03\x04s3-validated-output");
-  await writeFile(srcFile, srcBytes);
-  await writeFile(asmFile, asmBytes);
-  await writeFile(txFile, txBytes);
-
-  const srcParams = {
-    fips: "04021",
-    configCommit: COMMIT_A,
-    sourceId: "assessor",
-    runId: "list-1",
-    recordIndex: 1,
-  };
-  const asmParams = {
-    fips: "04021",
-    configCommit: COMMIT_A,
-    datasetId: "parcel_enriched",
-    runId: "asm-1",
-    recordKey: "parcel-100",
-  };
-  const srcCommitted = await store.putSourceArchive(srcParams, srcFile);
-  const asmCommitted = await store.putAssembledArchive(asmParams, asmFile);
-  const txParams = {
-    fips: "04021",
-    configCommit: COMMIT_A,
-    datasetId: "parcel_detail",
-    transformId: "county",
-    publicationGroup: "County",
-    inputArchiveId: srcCommitted.archive.location
-      .split("/")
-      .at(-1)!
-      .replace(/\.zip$/, ""),
-  };
-  const txCommitted = await store.putTransformOutput(txParams, txFile);
-
-  // Tampered bytes in S3 fail HeadObject integrity check without calling DeleteObject.
-  objects.set(
-    srcCommitted.archive.location,
-    Buffer.from("PK\x03\x04wrong-bytes-size"),
-  );
-  await assert.rejects(
-    store.deleteInputArchive(
-      srcCommitted.archive,
-      sourceArtifactKey(srcParams),
-    ),
-    /integrity|mismatch/i,
-  );
-  assert.equal(objects.has(srcCommitted.archive.location), true);
-  assert.equal(s3.calls.filter((c) => c.startsWith("delete:")).length, 0);
-  objects.set(srcCommitted.archive.location, srcBytes);
-
-  // Normal S3 delete uses HeadObject ChecksumSHA256 without downloading GetObject.
-  s3.calls.length = 0;
-  const del1 = await store.deleteInputArchive(
-    srcCommitted.archive,
-    sourceArtifactKey(srcParams),
-  );
-  assert.deepEqual(del1, { alreadyMissing: false });
-  assert.equal(objects.has(srcCommitted.archive.location), false);
-  assert.deepEqual(s3.calls, [
-    "head:" + srcCommitted.archive.location,
-    "delete:" + srcCommitted.archive.location,
-  ]);
-
-  // Already-missing returns alreadyMissing: true without calling DeleteObject.
-  s3.calls.length = 0;
-  const del2 = await store.deleteInputArchive(
-    srcCommitted.archive,
-    sourceArtifactKey(srcParams),
-  );
-  assert.deepEqual(del2, { alreadyMissing: true });
-  assert.deepEqual(s3.calls, ["head:" + srcCommitted.archive.location]);
-
-  // Deletes exact assembled archive via HeadObject ChecksumSHA256 + DeleteObject.
-  s3.calls.length = 0;
-  const delAsm = await store.deleteInputArchive(
-    asmCommitted.archive,
-    assembledArtifactKey(asmParams),
-  );
-  assert.deepEqual(delAsm, { alreadyMissing: false });
-  assert.equal(objects.has(asmCommitted.archive.location), false);
-  assert.deepEqual(s3.calls, [
-    "head:" + asmCommitted.archive.location,
-    "delete:" + asmCommitted.archive.location,
-  ]);
-
-  // Refuses transform outputs; validated output remains intact in S3.
-  await assert.rejects(
-    store.deleteInputArchive(
-      txCommitted.archive,
-      transformArtifactKey(txParams),
-    ),
-    /input artifact key|refus|invalid/i,
-  );
-  assert.equal(objects.has(txCommitted.archive.location), true);
-});
-
-test("mocked S3 deleteInputArchive binds DeleteObject with concrete IfMatch ETag, fails closed on missing/invalid ETag or 412 race, and treats 404 on DeleteObject as alreadyMissing", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-store-s3-etag-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const objects = new Map<string, Buffer>();
-  let badEtag: string | undefined;
-  let useBadEtag = false;
-  let onHeadAction: ((key: string) => void) | undefined;
-  const s3 = mockS3ForCleanup(t, "test-bucket", objects, {
-    headEtag: (_key, data) => (useBadEtag ? badEtag : `"${sha256(data)}"`),
-    onHead: (key) => {
-      const action = onHeadAction;
-      onHeadAction = undefined;
-      action?.(key);
-    },
-  });
-
-  const store = createArtifactStore({
-    provider: "s3",
-    bucket: "test-bucket",
-    region: "us-east-1",
-  });
-
-  const srcFile = join(root, "src.zip");
-  const original = Buffer.from("PK\x03\x04s3-etag-original");
-  const replacement = Buffer.from("PK\x03\x04s3-etag-replaced");
-  await writeFile(srcFile, original);
-
-  const srcParams = {
-    fips: "04021",
-    configCommit: COMMIT_A,
-    sourceId: "assessor",
-    runId: "list-etag-1",
-    recordIndex: 1,
-  };
-  const { archive } = await store.putSourceArchive(srcParams, srcFile);
-
-  // Missing or invalid ETags fail closed without issuing DeleteObject.
-  for (const invalid of [
-    undefined,
-    "",
-    "   ",
-    "*",
-    '"*"',
-    '""',
-    'W/"weak-etag"',
-    "unquoted-etag",
-    '"a", "b"',
-  ]) {
-    useBadEtag = true;
-    badEtag = invalid;
-    s3.calls.length = 0;
-    await assert.rejects(
-      store.deleteInputArchive(archive, archive.location),
-      /etag/i,
-    );
-    assert.deepEqual(s3.calls, ["head:" + archive.location]);
-    assert.deepEqual(objects.get(archive.location), original);
-  }
-  useBadEtag = false;
-
-  // Replacement between HeadObject and DeleteObject triggers 412 via IfMatch and preserves replacement.
-  s3.calls.length = 0;
-  s3.deleteIfMatches.length = 0;
-  onHeadAction = (key) => {
-    objects.set(key, replacement);
-  };
-  await assert.rejects(
-    store.deleteInputArchive(archive, archive.location),
-    /precondition|changed|412/i,
-  );
-  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
-  assert.deepEqual(objects.get(archive.location), replacement);
-
-  // Disappearing between HeadObject and conditional DeleteObject (404) returns alreadyMissing: true.
-  objects.set(archive.location, original);
-  s3.deleteIfMatches.length = 0;
-  onHeadAction = (key) => {
-    objects.delete(key);
-  };
-  const gone = await store.deleteInputArchive(archive, archive.location);
-  assert.deepEqual(gone, { alreadyMissing: true });
-  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
-
-  // Valid matching ETag deletes with exact IfMatch header.
-  objects.set(archive.location, original);
-  s3.deleteIfMatches.length = 0;
-  const del = await store.deleteInputArchive(archive, archive.location);
-  assert.deepEqual(del, { alreadyMissing: false });
-  assert.deepEqual(s3.deleteIfMatches, [`"${sha256(original)}"`]);
-  assert.equal(objects.has(archive.location), false);
-});
-
 test("InputArchive serializes cleanup claim with consumer registration, preserves exact idempotent replays, rejects new readers after claim/delete, and excludes local refs", async () => {
   const h = createRuntimeHarness([inputArchive as unknown as ServiceDef]);
   const county = {
@@ -868,7 +547,7 @@ test("InputArchive serializes cleanup claim with consumer registration, preserve
   const now = Date.parse("2026-12-19T10:00:00Z");
   await h.invoke("InputArchive", arcId, "failCleanup", {
     attempt: 1,
-    error: "S3 503 SlowDown",
+    error: "temporary filesystem error",
     nextRetryAt: now + 5000,
   });
   const claimTooEarly = await h.invoke<ClaimCleanupResult>(
@@ -1949,40 +1628,37 @@ test("SourceWorker anchors staging validation at work root, rejects symlinked re
   }
 });
 
-test("mocked S3 cleanup handles transient failures, exponential backoff, lost delete reply, and lost ack reply across crashes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-s3-retry-"));
+test("local cleanup handles transient failures, exponential backoff, lost delete reply, and lost ack reply across crashes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cleanup-local-retry-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const csvPath = join(root, "parcels.csv");
-  await writeFile(csvPath, "parcel_id\nS3-001\n");
+  await writeFile(csvPath, "parcel_id\nFS-001\n");
 
-  const objects = new Map<string, Buffer>();
-  objects.set(
-    "progress/owners/pinal.json",
-    Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
+  await mkdir(join(root, "progress/owners"), { recursive: true });
+  await writeFile(
+    join(root, "progress/owners/pinal.json"),
+    JSON.stringify({ nodeId: "studio", generation: 1 }),
   );
   let deleteAttempt = 0;
-  mockS3ForCleanup(t, "cleanup-bucket", objects, {
-    onDelete: (key) => {
-      deleteAttempt++;
-      if (deleteAttempt === 1) {
-        throw Error("transient S3 503 before delete");
-      }
-      if (deleteAttempt === 2) {
-        // Delete actually succeeded on S3, then network dropped before reply arrived!
-        objects.delete(key);
-        throw Error("socket reset after S3 deleted object");
-      }
-    },
+  const unlink = fs.promises.unlink;
+  t.mock.method(fs.promises, "unlink", async (path: string) => {
+    if (!path.includes("/sources/") || !path.endsWith(".zip"))
+      return unlink(path);
+    deleteAttempt++;
+    if (deleteAttempt === 1) throw Error("transient filesystem error");
+    await unlink(path);
+    if (deleteAttempt === 2) throw Error("lost deletion acknowledgement");
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   });
 
   const cfg = readConfig(
     JSON.stringify({
       nodeId: "studio",
-      storage: {
-        provider: "s3",
-        bucket: "cleanup-bucket",
-        region: "us-east-1",
-      },
+      storage: { provider: "filesystem", root },
       counties: {
         pinal: {
           enabled: true,
@@ -2002,7 +1678,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
     root,
     gate: openGate,
     resolve: async () => ({
-      cli: pinalCli("S3"),
+      cli: pinalCli("FS"),
       version: "2.11.0-test",
     }),
   });
@@ -2040,7 +1716,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
     arcId,
     "status",
   );
-  assert.equal(objects.has(arc0.archive.location), true);
+  assert.equal(existsSync(join(root, arc0.archive.location)), true);
 
   for (const [tx, group] of [
     ["county", "County"],
@@ -2063,7 +1739,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   const msg = h.sent.find((m) => m.to === "InputCleanup")!;
   assert.ok(msg);
 
-  // Attempt 1: transient S3 failure -> retry scheduled with 1000ms backoff.
+  // Attempt 1: transient FS failure -> retry scheduled with 1000ms backoff.
   h.sent.length = 0;
   const r1 = await h.invoke<{ outcome: string; attempt: number }>(
     "InputCleanup",
@@ -2073,11 +1749,11 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   );
   assert.equal(r1.outcome, "retry_scheduled");
   assert.equal(r1.attempt, 1);
-  assert.equal(objects.has(arc0.archive.location), true);
+  assert.equal(existsSync(join(root, arc0.archive.location)), true);
   assert.equal(h.sent.length, 1);
   assert.equal(h.sent[0].delayMs, 1000);
 
-  // Early duplicate trigger before nextRetryAt -> backoff, no extra S3 delete call.
+  // Early duplicate trigger before nextRetryAt -> backoff, no extra FS delete call.
   const rEarly = await h.invoke<{ outcome: string }>(
     "InputCleanup",
     msg.key,
@@ -2087,7 +1763,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   assert.equal(rEarly.outcome, "backoff");
   assert.equal(deleteAttempt, 1);
 
-  // Attempt 2: S3 actually deletes bytes, then drops reply -> exponential backoff 2000ms.
+  // Attempt 2: FS actually deletes bytes, then drops reply -> exponential backoff 2000ms.
   h.advanceClock(1000);
   h.sent.length = 0;
   const r2 = await h.invoke<{ outcome: string; attempt: number }>(
@@ -2098,7 +1774,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   );
   assert.equal(r2.outcome, "retry_scheduled");
   assert.equal(r2.attempt, 2);
-  assert.equal(objects.has(arc0.archive.location), false);
+  assert.equal(existsSync(join(root, arc0.archive.location)), false);
   assert.equal(h.sent[0].delayMs, 2000);
 
   // Attempt 3: simulate crash right after delete-input-archive (lost ack reply!).
@@ -2130,7 +1806,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
   assert.equal(finalStatus.cleanup.phase, "deleted");
   assert.equal(finalStatus.cleanup.alreadyMissing, true);
 
-  // Validated transform outputs remain intact in S3.
+  // Validated transform outputs remain intact in FS.
   for (const group of ["County", "Tax", "Sales History"]) {
     const page = await h.invoke<PublicationHandoffPage>(
       "PublicationHandoff",
@@ -2138,7 +1814,7 @@ test("mocked S3 cleanup handles transient failures, exponential backoff, lost de
       "listOutputs",
       { configCommit: COMMIT_A },
     );
-    assert.equal(objects.has(page.items[0].archive.location), true);
+    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
   }
 });
 
@@ -2189,115 +1865,7 @@ async function preparePinalCleanup(
   return { arcId, arc, msg };
 }
 
-test("InputCleanup re-verifies owner/generation immediately before destructive delete after S3 HeadObject and filesystem hashing, and retries S3 412", async (t) => {
-  // Part A: S3 backend — owner flips after HeadObject before DeleteObject, and 412 preserves retry.
-  {
-    const root = await mkdtemp(join(tmpdir(), "cleanup-recheck-s3-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const csvPath = join(root, "parcels.csv");
-    await writeFile(csvPath, "parcel_id\nR-001\n");
-
-    const objects = new Map<string, Buffer>();
-    objects.set(
-      "progress/owners/pinal.json",
-      Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
-    );
-    let headAction: ((key: string) => void) | undefined;
-    const s3 = mockS3ForCleanup(t, "recheck-bucket", objects, {
-      onHead: (key) => {
-        const fn = headAction;
-        headAction = undefined;
-        fn?.(key);
-      },
-    });
-
-    const cfg = readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: {
-          provider: "s3",
-          bucket: "recheck-bucket",
-          region: "us-east-1",
-        },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            retryMs: 1000,
-            ...pinalConfig(csvPath, 1),
-          },
-        },
-      }),
-    );
-    const c = {
-      ...(cfg.counties.pinal as SharedInputCountyConfig),
-      county: "pinal",
-    };
-    const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-      root,
-      gate: openGate,
-      resolve: async () => ({
-        cli: pinalCli("S3R"),
-        version: "2.11.0-test",
-      }),
-    });
-    t.after(() => runtime.close());
-    const h = createRuntimeHarness(runtime.definitions as ServiceDef[]);
-    const {
-      arcId,
-      arc: arc0,
-      msg,
-    } = await preparePinalCleanup(h, c, pinalPlan(COMMIT_A));
-
-    // Generation flips after HeadObject completes, right before DeleteObject.
-    s3.calls.length = 0;
-    headAction = () => {
-      objects.set(
-        "progress/owners/pinal.json",
-        Buffer.from(JSON.stringify({ nodeId: "studio", generation: 2 })),
-      );
-    };
-    const aborted = await h.invoke<{ outcome: string }>(
-      "InputCleanup",
-      msg.key,
-      "cleanup",
-      msg.input,
-    );
-    assert.equal(aborted.outcome, "owner_changed");
-    assert.equal(
-      s3.calls.filter((call) => call.startsWith("delete:")).length,
-      0,
-      "DeleteObject must not run after post-HEAD ownership change",
-    );
-    assert.equal(objects.has(arc0.archive.location), true);
-
-    // Restore ownership and trigger S3 412 race -> schedules bounded retry, preserves replacement.
-    objects.set(
-      "progress/owners/pinal.json",
-      Buffer.from(JSON.stringify({ nodeId: "studio", generation: 1 })),
-    );
-    const replacement = Buffer.from("PK\x03\x04s3-replaced-midflight");
-    headAction = (key) => {
-      objects.set(key, replacement);
-    };
-    h.sent.length = 0;
-    const retried = await h.invoke<{ outcome: string; attempt: number }>(
-      "InputCleanup",
-      msg.key,
-      "cleanup",
-      msg.input,
-    );
-    assert.equal(retried.outcome, "retry_scheduled");
-    assert.deepEqual(objects.get(arc0.archive.location), replacement);
-    assert.equal(h.sent.length, 1);
-    assert.equal(
-      (await h.invoke<InputArchiveStatus>("InputArchive", arcId, "status"))
-        .cleanup.phase,
-      "deleting",
-    );
-  }
-
-  // Part B: Filesystem backend — generation flips after hashing completes, right before unlink.
+test("InputCleanup re-verifies owner and generation after hashing immediately before unlink", async (t) => {
   {
     const root = await mkdtemp(join(tmpdir(), "cleanup-recheck-fs-"));
     t.after(() => rm(root, { recursive: true, force: true }));

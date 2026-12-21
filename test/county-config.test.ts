@@ -902,3 +902,19 @@ test("shared-mode assembly config isolates per-dataset params and timeout from s
     }),
   );
 });
+
+test("node storage only accepts a local root, even when Filebase publishes to IPFS", () => {
+  const parse = (storage: object) =>
+    readConfig(JSON.stringify({ nodeId: "studio", storage, counties: {} }));
+  assert.throws(() =>
+    parse({ provider: "s3", bucket: "documents", region: "us-east-2" }),
+  );
+  assert.throws(() =>
+    parse({ provider: "filesystem", root: "/data", bucket: "documents" }),
+  );
+  assert.throws(() => parse({ provider: "filesystem", root: "relative" }));
+  assert.deepEqual(parse({ provider: "filesystem", root: "/data" }).storage, {
+    provider: "filesystem",
+    root: "/data",
+  });
+});
