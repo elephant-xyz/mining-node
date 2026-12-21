@@ -29,12 +29,12 @@ const indexPrefix = z
   .string()
   .regex(/^indexes\/[a-z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/$/)
   .optional();
+const minGapMs = z.int().nonnegative();
 const pacingGroup = z.strictObject({
   name: slug,
   // Legacy group gaps are accepted. The site supplies its learned gap.
-  minGapMs: z.int().min(100).max(15000).optional(),
+  minGapMs: minGapMs.max(15000).optional(),
 });
-const minGapMs = z.int().min(100);
 const dailyCap = z.int().positive();
 const concurrency = z.int().min(1).max(8);
 const clearChallenge = z.int().nonnegative();

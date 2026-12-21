@@ -309,7 +309,7 @@ test("resolves per-source pacing, list, params, and defaults while isolating sou
         sources: { assessor: src },
       },
     });
-  assert.throws(() => withSource({ pacing: { minGapMs: 50 } }));
+  assert.throws(() => withSource({ pacing: { minGapMs: -1 } }));
   assert.throws(() => withSource({ pacing: { concurrency: 0 } }));
   assert.throws(() => withSource({ pacing: { concurrency: 9 } }));
   assert.throws(() => withSource({ pacing: { unknown: 1 } }));
