@@ -688,7 +688,7 @@ Publishers estimate the space needed for ZIPs, CAR generation and table export b
 
 ### Publishing from the previous CAR
 
-Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. The following example covers a group with one record per parcel and another with one record per parcel and tax year.
+Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. In this example each parcel has one County record and one Tax record containing its tax history.
 
 ```yaml
 publications:
@@ -697,8 +697,10 @@ publications:
 
 publication_identities:
   County: [parcel_identifier]
-  Tax: [parcel_identifier, tax_year]
+  Tax: [parcel_identifier]
 ```
+
+When the next year arrives, the county transform supplies the parcel's complete history again. The CLI replaces the whole record as supplied. Leave Tax out of `publication_identities` until the source and transform can provide that history.
 
 Use the exact publication label, including spaces and capitalization. Every transform feeding that group must produce the same ordered key. Each field must resolve to one distinct nonblank string or integer across the packed entities. Missing, ambiguous or duplicate keys stop the build. A changed key creates a new record. An omitted record stays in the CAR.
 

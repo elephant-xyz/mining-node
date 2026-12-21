@@ -336,7 +336,10 @@ test("accepts standard CLI envelope fields and rejects malformed plans, non-full
   // Older CLI plans omit this field. Group names match the publication
   // labels and the order of a composite record key is significant.
   assert.equal(Object.hasOwn(accepted, "publicationIdentities"), false);
-  const fields = { Tax: ["parcel_identifier", "tax_year"] };
+  const fields = {
+    County: ["county_code", "parcel_identifier"],
+    Tax: ["parcel_identifier"],
+  };
   const withIdentities = (publication_identities: unknown) =>
     parseCountyPlan(
       { ...validReport(), publication_identities },
