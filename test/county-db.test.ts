@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { drizzle } from "drizzle-orm/node-sqlite";
 import {
   openCountyDb,
   upgradeCountyDbs,
@@ -105,6 +106,7 @@ test("a failed migration leaves the database as it was and stops the start", asy
   const root = await tempRoot(t);
   const before = openCountyDb(root, "06067");
   before.insert(county).values(sacramento).run();
+  const contents = [columns(before), before.select().from(county).all()];
   before.$client.close();
   release(t, "20990101000000_note", ADD_NOTE);
   release(
@@ -119,18 +121,10 @@ test("a failed migration leaves the database as it was and stops the start", asy
   delete migrations["20990102000000_broken"];
   const after = openCountyDb(root, "06067");
   t.after(() => after.$client.close());
-  assert.deepEqual(columns(after), [
-    "fips",
-    "state",
-    "county",
-    "script_county",
-    "copied_at",
-    "compared_at",
-    "differences",
-  ]);
-  assert.deepEqual(after.select().from(county).all(), [
-    { ...sacramento, copiedAt: null, comparedAt: null, differences: null },
-  ]);
+  assert.deepEqual(
+    [columns(after), after.select().from(county).all()],
+    contents,
+  );
 });
 
 test("a database is backed up before it changes, and only then", async (t) => {
@@ -150,23 +144,12 @@ test("a database is backed up before it changes, and only then", async (t) => {
     join(root, "counties", "backups", `06067-${initial}.sqlite`),
   );
   t.after(() => copy.close());
+  const saved = drizzle({ client: copy });
   assert.deepEqual(
-    copy
-      .prepare("SELECT * FROM county")
-      .all()
-      .map((row) => ({ ...row })),
-    [
-      {
-        fips: "06067",
-        state: "CA",
-        county: "Sacramento",
-        script_county: "sacramento",
-        copied_at: null,
-        compared_at: null,
-        differences: null,
-      },
-    ],
+    columns(saved),
+    columns(before).filter((c) => c !== "note"),
   );
+  assert.equal(saved.select().from(county).get()?.county, "Sacramento");
 });
 
 test("a backup that cannot be made stops the migration", async (t) => {
