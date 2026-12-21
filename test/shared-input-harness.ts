@@ -104,6 +104,7 @@ export function createRuntimeHarness(
     delayMs?: number;
   }[] = [];
   let now = Date.parse("2026-12-19T10:00:00Z");
+  let runningSteps = 0;
 
   const makeCtx = (service: string, key: string) => {
     const id = service + "::" + key;
@@ -167,26 +168,29 @@ export function createRuntimeHarness(
         const step = async () => {
           await hooks?.beforeRun?.(service, key, name);
           inRun = true;
+          runningSteps++;
           let out: unknown;
           try {
             if (hooks?.repeatRun?.(service, name)) await fn();
             out = await fn();
           } finally {
             inRun = false;
+            runningSteps--;
           }
           await hooks?.afterRun?.(service, key, name);
           return out;
         };
         return durable(step());
       },
-      // Fake time passes at once, but lets other work move first.
+      // Fake time stands still while a step runs, however slow the machine is.
       sleep: (ms: number) => {
         guard("sleep");
-        return durable(
-          wait(1).then(() => {
-            now += ms;
-          }),
-        );
+        const pass = async () => {
+          do await wait(1);
+          while (runningSteps);
+          now += ms;
+        };
+        return durable(pass());
       },
       objectClient: makeClient(false),
       workflowClient: makeClient(false),
