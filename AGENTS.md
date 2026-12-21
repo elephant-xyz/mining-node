@@ -1,5 +1,19 @@
 # Mining node
 
+## Defaults and data preservation
+
+Enable every feature by default. Supply working defaults so an existing
+installation picks up new functionality without a configuration edit. Use
+configuration for overrides and explicit opt-outs. Test the omitted setting
+as well as the override.
+
+Backward compatibility is optional. Preserving downloaded data is mandatory.
+An upgrade, rollback or configuration change must keep existing downloads
+intact and usable, including the state needed to find them and resume work.
+If a format changes, migrate or retain the existing data and verify recovery
+before removing the old copy. Never require wiping the archive or downloading
+the same records again to upgrade.
+
 ## Mandatory E2E before every merge
 
 **Nothing may be merged before full E2E passes.** This applies to every PR,
@@ -52,7 +66,7 @@ and personal data. Report blocked or untested paths separately.
 
 ## Releasing
 
-Merging to `main` ships nothing. Nodes update only from a published release, and a release is cut by hand. Cut one only when the user asks for it, because every node with a `platform` block restarts into it.
+Merging to `main` ships nothing. Cut a release by hand only when the user asks. Supervised nodes check for signed application releases by default, including installations without a `platform` block. A release can restart the entire fleet. Operators can set `platform: false` to opt out.
 
 To release the current `main`:
 

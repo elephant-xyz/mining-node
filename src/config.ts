@@ -409,7 +409,7 @@ const garbageCollection = z.strictObject({
 export type GarbageCollectionConfig = z.infer<typeof garbageCollection>;
 
 const schema = z.strictObject({
-  platform: updatesSchema.optional(),
+  platform: z.union([z.boolean(), updatesSchema]).optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
   // Send a status heartbeat per county. The API key comes from the

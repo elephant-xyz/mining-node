@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { generateKeyPairSync, sign, createHash } from "node:crypto";
 import AdmZip from "adm-zip";
 import { stagePlatform } from "../src/platform.ts";
@@ -71,49 +71,82 @@ import { fork } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
-test(
-  "the OS supervisor restores the previous version when the candidate fails its startup check",
-  { timeout: 12000 },
-  async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "boot-"));
-    const releases = join(root, "releases");
-    for (const name of ["stable", "0.1.1"])
-      await mkdir(join(releases, name, "src"), { recursive: true });
-    await writeFile(
-      join(releases, "stable/src/app.ts"),
-      "process.send('healthy');setInterval(()=>{},1000)",
-    );
-    await writeFile(join(releases, "0.1.1/src/app.ts"), "process.exit(1)");
-    await writeFile(join(releases, "current"), "stable");
-    await writeFile(join(releases, "pending"), "0.1.1");
-    const child = fork("deploy/supervisor.js", [], {
-      env: { ...process.env, MINING_RELEASES: releases },
-      stdio: "ignore",
-    });
-    t.after(async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        const closed = once(child, "exit");
-        child.kill();
-        await closed;
+for (const healthy of [true, false]) {
+  test(
+    `supervisor preserves downloads and state on ${healthy ? "upgrade" : "rollback"}`,
+    { timeout: 12000 },
+    async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "boot-"));
+      const releases = join(root, "releases");
+      const files = [
+        "archive/documents/file.pdf",
+        "data/prepare/input.zip",
+        "data/publish-shared/12031/mortgage/catalog.sqlite",
+        "restate-data/state",
+        "config.yaml",
+      ];
+      for (const file of files) {
+        await mkdir(dirname(join(root, file)), { recursive: true });
+        await writeFile(join(root, file), Buffer.from(file + "\0"));
       }
-      await rm(root, { recursive: true, force: true });
-    });
-    for (let i = 0; i < 60; i++) {
-      if (child.exitCode !== null) break;
-      if (await readFile(join(releases, "rejected"), "utf8").catch(() => null))
-        break;
-      await wait(75);
-    }
-    assert.equal(await readFile(join(releases, "current"), "utf8"), "stable");
-    assert.equal(await readFile(join(releases, "rejected"), "utf8"), "0.1.1");
-    assert.equal(child.exitCode, null);
-  },
-);
+      for (const name of ["stable", "0.1.1"])
+        await mkdir(join(releases, name, "src"), { recursive: true });
+      const ready = "process.send('healthy');setInterval(()=>{},1000);";
+      await writeFile(
+        join(releases, "stable/src/app.ts"),
+        `import { existsSync, writeFileSync } from "node:fs";
+         ${ready}
+         if (existsSync("releases/rejected")) writeFileSync("restored", "stable");
+         else process.send({ upgrade: "0.1.1" });`,
+      );
+      await writeFile(
+        join(releases, "0.1.1/src/app.ts"),
+        healthy ? ready : "process.exit(1)",
+      );
+      await writeFile(join(releases, "current"), "stable");
+      const child = fork(resolve("deploy/supervisor.js"), [], {
+        cwd: root,
+        env: { ...process.env, MINING_RELEASES: releases },
+        stdio: "ignore",
+      });
+      t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          const closed = once(child, "exit");
+          child.kill();
+          await closed;
+        }
+        await rm(root, { recursive: true, force: true });
+      });
+      const marker = (path: string) =>
+        readFile(join(root, path), "utf8").catch(() => null);
+      for (let i = 0; i < 100 && child.exitCode === null; i++) {
+        const finished = healthy
+          ? (await marker("releases/current")) === "0.1.1"
+          : (await marker("restored")) === "stable";
+        if (finished && !(await marker("releases/pending"))) break;
+        await wait(50);
+      }
+      assert.equal(child.exitCode, null);
+      assert.equal(
+        await marker("releases/current"),
+        healthy ? "0.1.1" : "stable",
+      );
+      assert.equal(await marker("releases/rejected"), healthy ? null : "0.1.1");
+      assert.equal(await marker("releases/pending"), null);
+      if (!healthy) assert.equal(await marker("restored"), "stable");
+      for (const file of files)
+        assert.deepEqual(
+          await readFile(join(root, file)),
+          Buffer.from(file + "\0"),
+        );
+    },
+  );
+}
 
-import { nodeUpdater } from "../src/updates.ts";
+import { nodeUpdater, platformCheckId } from "../src/updates.ts";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
-test("Restate reports a platform fetch failure without switching applications or leaking credentials", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => {
+test("Restate reports platform failures safely and throttles only checks of the same feed", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
     throw Error("private failure text");
   });
   const state = new Map();
@@ -134,14 +167,18 @@ test("Restate reports a platform fetch failure without switching applications or
   await object.platform(ctx, cfg);
   assert.deepEqual(await object.platformStatus(ctx), {
     checkedAt: 1000000,
+    checkId: platformCheckId(cfg),
     result: "failed",
   });
+  await object.platform(ctx, cfg);
+  assert.equal(fetch.mock.callCount(), 1);
+  await object.platform(ctx, { ...cfg, publicKey: "changed" });
+  assert.equal(fetch.mock.callCount(), 2);
 });
 
 test("the release build signs the exact application archive accepted by the updater", async (t) => {
   const { promisify } = await import("node:util");
   const { execFile } = await import("node:child_process");
-  const { resolve } = await import("node:path");
   const { verifiedPayload } = await import("../src/updates.ts");
   const directory = await mkdtemp(join(tmpdir(), "signing-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

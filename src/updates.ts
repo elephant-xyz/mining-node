@@ -23,6 +23,25 @@ export const updatesSchema = z.strictObject({
 });
 export type Updates = z.infer<typeof updatesSchema>;
 
+// Pin the release signing key in the installed application, independently of
+// the feed it authenticates. Only the supervisor can switch installed versions.
+export function platformFeed(
+  override: Updates | boolean = true,
+): Updates | undefined {
+  const directory = process.env.MINING_RELEASES;
+  if (!override || !process.send || !directory || !isAbsolute(directory))
+    return;
+  if (override !== true)
+    return override.directory === directory ? override : undefined;
+  return {
+    directory,
+    repository: "elephant-xyz/mining-node",
+    publicKey: `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAGCQqATUkDGKdek8V/weHkQQ0YlxTwqtvBRMLl8nKg5E=
+-----END PUBLIC KEY-----`,
+  };
+}
+
 const digest = (bytes: Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
 
@@ -209,8 +228,18 @@ type Status = {
 import { stagePlatform } from "./platform.ts";
 import versionInfo from "../package.json" with { type: "json" };
 export const runningVersion = versionInfo.version;
+// Restate keeps staged versions across restarts and changes of signing key.
+// Only act on a check made for the current install and running version.
+export function platformCheckId({ repository, directory, publicKey }: Updates) {
+  return digest(
+    Buffer.from(
+      JSON.stringify([repository, directory, publicKey, runningVersion]),
+    ),
+  );
+}
 type PlatformStatus = {
   checkedAt: number;
+  checkId?: string;
   result: "failed" | "staged" | "current";
   version?: string;
 };
@@ -222,7 +251,12 @@ export const nodeUpdater = r.object({
       async (ctx: r.ObjectContext, cfg: Updates) => {
         const previous = await ctx.get<PlatformStatus>("platform");
         const checkedAt = await ctx.date.now();
-        if (previous && checkedAt - previous.checkedAt < 900000) return;
+        const checkId = platformCheckId(cfg);
+        if (
+          previous?.checkId === checkId &&
+          checkedAt - previous.checkedAt < 900000
+        )
+          return;
         const status = await ctx.run(
           "check-runtime",
           async (): Promise<PlatformStatus> => {
@@ -233,10 +267,10 @@ export const nodeUpdater = r.object({
                 runningVersion,
               );
               return version
-                ? { checkedAt, result: "staged", version }
-                : { checkedAt, result: "current" };
+                ? { checkedAt, checkId, result: "staged", version }
+                : { checkedAt, checkId, result: "current" };
             } catch {
-              return { checkedAt, result: "failed" };
+              return { checkedAt, checkId, result: "failed" };
             }
           },
         );

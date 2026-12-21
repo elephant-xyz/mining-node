@@ -39,7 +39,13 @@ import {
   type SiteState,
   type PacingTarget,
 } from "./pacer.ts";
-import { nodeUpdater, resolvePackage, runningVersion } from "./updates.ts";
+import {
+  nodeUpdater,
+  platformCheckId,
+  platformFeed,
+  resolvePackage,
+  runningVersion,
+} from "./updates.ts";
 import {
   continues,
   miningWorker,
@@ -785,20 +791,21 @@ export function services(
             "Restart needed for storage or identity change",
           );
         const counties: Record<string, string> = {};
-        if (
-          cfg.platform &&
-          cfg.platform.directory === process.env.MINING_RELEASES &&
-          process.send
-        ) {
-          ctx.objectSendClient(nodeUpdater, cfg.nodeId).platform(cfg.platform);
+        const platform = platformFeed(cfg.platform);
+        if (platform) {
+          ctx.objectSendClient(nodeUpdater, cfg.nodeId).platform(platform);
           const stage = await ctx
             .objectClient(nodeUpdater, cfg.nodeId)
             .platformStatus();
-          if (stage?.version && stage.version !== runningVersion) {
+          if (
+            stage?.version &&
+            stage.checkId === platformCheckId(platform) &&
+            stage.version !== runningVersion
+          ) {
             const version = stage.version;
             const allowed = await ctx.run(
               "check-rejected",
-              async () => (await rejected(cfg.platform!.directory)) !== version,
+              async () => (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
               const now = await ctx.date.now();
