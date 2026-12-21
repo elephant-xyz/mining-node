@@ -88,6 +88,7 @@ CREATE TABLE `sources` (
 --> statement-breakpoint
 CREATE TABLE `steps` (
 	`archive_id` text NOT NULL,
+	`config_commit` text NOT NULL,
 	`consumer_id` text NOT NULL,
 	`kind` text NOT NULL,
 	`dataset_id` text NOT NULL,
@@ -112,4 +113,4 @@ CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`);--> statement-breakpoint
-CREATE INDEX `steps_work` ON `steps` (`consumer_id`,`status`);
+CREATE INDEX `steps_progress` ON `steps` (`config_commit`,`consumer_id`,`status`,`next_retry_at`);
