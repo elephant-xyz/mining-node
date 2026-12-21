@@ -90,7 +90,20 @@ async function validateCar(
       "--output-csv",
       csv,
     ]);
-    const report = res.report as { valid?: boolean; root?: string };
+    const report = res.report as {
+      valid?: boolean;
+      root?: string;
+      errors?: { lexicon?: number };
+      error_count?: number;
+    };
+    // The CLI includes unavailable schemas in lexicon findings. Fetching
+    // the same intact root again cannot fix a schema-only failure.
+    if (
+      report?.root === cid &&
+      report.error_count &&
+      report.error_count === report.errors?.lexicon
+    )
+      throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
     return {
       ok: res.ok && report?.valid === true && report.root === cid,
       report,

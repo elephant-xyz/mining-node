@@ -246,6 +246,27 @@ test("requireBaseline returns verified local cached CAR without hitting gateway 
     [["validate", cachedPath, "--expected-root", cid]],
   );
 
+  // A schema problem alone cannot be repaired by downloading the same bytes.
+  await assert.rejects(
+    requireBaseline(
+      work,
+      cid,
+      async () => ({
+        ok: false,
+        report: {
+          root: cid,
+          valid: false,
+          errors: { lexicon: 1 },
+          error_count: 1,
+        },
+      }),
+      undefined,
+      { fetch: neverFetch },
+    ),
+    /lexicon/i,
+  );
+  assert.equal(fetchCalls, 0);
+
   // Corrupt or symlinked prune metadata must never block verified cache reads or candidate caching.
   const metaPath = join(work, "cars", ".retired.json");
   await writeFile(metaPath, "{corrupt-json");
