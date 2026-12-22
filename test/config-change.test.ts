@@ -572,6 +572,16 @@ test("a source on another host keeps its records and lists again", async (t) => 
     },
   };
   addRequest(db, sacramento, "permits", "8");
+  const counted = {
+    sourceId: "permits",
+    mode: "list" as const,
+    expected: 5,
+    prepared: 3,
+  };
+  db.update(sources)
+    .set({ progress: { ...counted, configCommit: A, cursor: "2026-01-01" } })
+    .where(eq(sources.sourceId, "permits"))
+    .run();
   const before = workUnder(db, A);
 
   await adoptConfig(db, moved, sacramento);
@@ -587,7 +597,8 @@ test("a source on another host keeps its records and lists again", async (t) => 
     before.sources[0],
     {
       sourceId: "permits",
-      progress: { sourceId: "permits", mode: "list", relisting: true },
+      // The counts stay until there are new ones.
+      progress: { ...counted, relisting: true },
     },
   ]);
 });

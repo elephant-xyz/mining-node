@@ -651,7 +651,14 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
 - **Earlier releases** kept fetch progress in `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`. Those files are no longer written or read by the source workers; leave them in place as the backup of that progress.
 - **Reader-based cleanup:** The county database lists every planned reader of an input ZIP (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`) in `steps`. Once all of them have completed or skipped it, the node checks active ownership and the exact location, hash and size, then deletes the ZIP. A failed deletion is retried with exponential backoff and explained in `cleanup_error` and `cleanup_retry_at` of the `records` table.
 - **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus Restate state if preserving pacing/retry state) to the new owner, then enable on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
-- **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
+- **Configuration changes keep progress.** When the fleet pins another plan (a new `configCommit`, or other `dataGroups`), the county goes on with it. Sources, datasets and transforms are matched by their id in the plan:
+  - Downloads, finished and skipped steps, cursors, open requests and outputs stay, even if a script changed. Nothing finished is fetched or transformed again.
+  - Failed, blocked and rejected steps are tried again, since the change may be the fix.
+  - A new source starts from its beginning. A new transform runs on every record its source already has; if the input ZIP is deleted, the record is fetched again into the same record, after all records that are still missing.
+  - A source whose `mode` or `host` changed lists its records again and skips those it has.
+  - Ids that left the plan stop. Their rows and published data stay, and they go on if the id returns.
+  - Paths, archive ids and `publications.config_commit` keep the commit that made a file. The `config_commit` of the other tables, and `publications.listed_under`, name the version the work now belongs to.
+  - Until the move is done, which takes minutes for a very large county, the fleet reports `switching to the new configuration` and starts nothing for it. A failed move shows as `config error: ...` and is tried again after `retryMs`. The same runs once after a county's old progress has moved to its database: work of its older versions joins the pinned one.
 
 ### Disk pressure and garbage collection
 
@@ -717,7 +724,7 @@ Use the exact publication label, including spaces and capitalization. Every tran
 
 `elephant-cli prepare --plan` returns the keys for selected groups in `publication_identities`. The fleet stores them as `plan.publicationIdentities` with the pinned `configCommit`. The publisher automatically uses incremental builds for these groups. Other groups keep full ZIP-based builds.
 
-Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and node configuration and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit starts a new acquisition pin.
+Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and node configuration and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit [keeps the county's progress](#local-storage-cleanup-and-ownership-transfer).
 
 Remove any experimental `publish.carBaseline.identity` settings from node YAML. Use the same ordered fields in the manifest to preserve compatibility with existing CARs. Omit `carBaseline` entirely to use the default IPFS gateway (`https://ipfs.io`). The only node-local option is `publish.carBaseline.gateway`, an HTTPS base URL for recovery.
 
@@ -725,7 +732,7 @@ The CLI reconstructs a temporary identity index from a verified DataGroupIndex v
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The catalog tracks publication attempts and handoffs, including the proof that a particular set of inputs produced a confirmed root. On a subsequent live publisher pass, only an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its validated transform ZIPs and adopted copies. Older CARs become eligible after the configured grace period, measured from when they are first superseded. The publisher handles retirement under its group lock, separately from the scheduled sweep. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers.
 
-After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. If the old plan would replay a superseded record whose ZIP has retired, the publisher blocks. Restore the exact archive or reacquire the record under a fresh configuration pin before retrying. Test identity choices in a dry run before enabling live publication.
+After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. After a change of the pin the publisher reads the county's list of outputs again, and the newest output of each record counts, whichever version made it. If a changed output's ZIP is missing, the publisher blocks. Restore the exact archive or make the record again before retrying. Test identity choices in a dry run before enabling live publication.
 
 ### Shared-mode heartbeats
 
@@ -799,7 +806,7 @@ sqlite3 -readonly -box "$DB" "
 # 7. Validated outputs per group. The publisher's pinCursor counts how many it has taken
 sqlite3 -readonly -box "$DB" "
   SELECT publication_group, count(*) AS outputs FROM publications
-  WHERE config_commit = '<configCommit>' GROUP BY 1"
+  WHERE listed_under = '<configCommit>' GROUP BY 1"
 
 # 8. One input ZIP and its cleanup
 sqlite3 -readonly -box "$DB" "SELECT * FROM records WHERE archive_id = '<archiveId>'"
@@ -814,7 +821,7 @@ curl -sS -X POST -H 'content-type: application/json' -d '{"dryRun":true}' \
   "$INGRESS/SharedPublisher/04021~county/run"
 ```
 
-To explicitly reprocess one retained `rejected` (including `RETRY_EXHAUSTED` / `VALIDATION_FAILED`) record or resume a `blocked` transform branch on the **same pinned `configCommit`** (only after fixing the underlying issue; never refetches sources, re-assembles datasets, repeats sibling transforms, resurrects skipped/claimed/deleted inputs, or replaces validated outputs):
+To explicitly reprocess one retained `rejected` (including `RETRY_EXHAUSTED` / `VALIDATION_FAILED`) record or resume a `blocked` transform branch on the **pinned `configCommit`** (only after fixing the underlying issue; never refetches sources, re-assembles datasets, repeats sibling transforms, resurrects skipped/claimed/deleted inputs, or replaces validated outputs):
 
 ```bash
 curl -fsS -X POST -H 'content-type: application/json' \

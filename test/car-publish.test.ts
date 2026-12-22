@@ -206,12 +206,17 @@ async function makePublisher(t: TestContext) {
       "run",
       {},
     );
-  const seed = async (recordKey: string, payload: string) => {
+  const seed = async (
+    recordKey: string,
+    payload: string,
+    refetchedSha256?: string,
+  ) => {
     const { archive } = await seedValidatedOutput({
       root,
       recordKey,
       payload,
       runId: payload,
+      refetchedSha256,
       configCommit: report.config_commit,
       generation: cfg.counties.pinal.generation,
     });
@@ -250,7 +255,8 @@ test("shared publisher builds from the merged CAR and only passes new ZIPs to ha
 
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
   const { seed, run, atlas } = await makePublisher(t);
-  const one = await seed("100", "100=old");
+  // As a redo makes it, from an input that was downloaded again.
+  const one = await seed("100", "100=old", sha256("second download"));
   const first = await run();
   atlas.setPrStatus(first.pending!.pr, "closed");
   const retry = await run();

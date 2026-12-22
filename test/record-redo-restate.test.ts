@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -52,10 +51,11 @@ import {
 const restateBin = process.env.RESTATE_SERVER;
 const TAX = "transform:parcel_detail:tax";
 
+// The fleet looks at a source whose list is done once a minute.
 async function until(
   what: string,
   check: () => unknown,
-  seconds = 40,
+  seconds = 100,
 ): Promise<void> {
   for (const end = Date.now() + seconds * 1000; !(await check());)
     await wait(50).then(() =>
@@ -202,11 +202,14 @@ async function pinalNode(t: TestContext, parcels: string[]) {
         async (url, init) => {
           if (!String(url).startsWith("https://beats."))
             return fetch(url, init);
-          bodies.push(JSON.parse(String(init!.body)) as Heartbeat);
+          const { input } = JSON.parse(String(init!.body)) as {
+            input: Heartbeat;
+          };
+          bodies.push(input);
           return new Response("{}");
         },
       )();
-      const tax = bodies.find((b) => JSON.stringify(b).includes('"Tax"'));
+      const tax = bodies.find((b) => b.data_group === "tax");
       assert.ok(tax?.stages, JSON.stringify(bodies));
       return Object.fromEntries(
         Object.entries(tax.stages).map(([name, stage]) => [
@@ -236,7 +239,7 @@ const taxOf = (downloads: Record<string, number>) =>
 
 test(
   "on real Restate, finished records are redone beside normal work, and a stop leaves the rest as it was",
-  { skip: !restateBin, timeout: 180_000 },
+  { skip: !restateBin, timeout: 400_000 },
   async (t) => {
     const old = ["P1", "P2", "P3", "P4", "P5", "P6"];
     const n = await pinalNode(t, old);
@@ -300,11 +303,8 @@ test(
     const redone = { ...withNew, ...taxOf({ P1: 2, P2: 2, P3: 2 }) };
     assert.equal(n.outputs("Tax").length, 11);
     assert.deepEqual(await n.publish(), redone);
-    for (const output of n.outputs("Tax").slice(8)) {
+    for (const output of n.outputs("Tax").slice(8))
       assert.equal(output.configCommit, COMMIT_B);
-      // Published outputs leave the disk, also those of a second download.
-      assert.equal(existsSync(join(n.root, output.location)), false);
-    }
 
     // Stopped while the last two still run: their results are dropped.
     await until("the last two to run again", async () =>

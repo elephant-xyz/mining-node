@@ -228,11 +228,11 @@ async function moveSource(
   await moveRequests(move, sourceId, listsAgain ? undefined : from);
 
   if (!current) return;
-  const { prepared } = current.progress;
+  const { expected, prepared } = current.progress;
   const progress = {
     ...(listsAgain
       ? // Until all is listed once more, rows that have a record are skipped.
-        { sourceId, prepared, relisting: true }
+        { sourceId, expected, prepared, relisting: true }
       : current.progress),
     mode,
     configCommit: to,

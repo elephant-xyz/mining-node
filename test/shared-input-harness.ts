@@ -825,6 +825,8 @@ export async function seedValidatedOutput(params: {
   payload: string;
   generation?: number;
   seedSourceArchive?: boolean;
+  /** Set for the output of an input that was downloaded again. */
+  refetchedSha256?: string;
 }) {
   const county = params.county ?? PINAL;
   const publicationGroup = params.publicationGroup ?? "County";
@@ -894,6 +896,7 @@ export async function seedValidatedOutput(params: {
       transformId,
       publicationGroup,
       inputArchiveId,
+      refetchedSha256: params.refetchedSha256,
     },
     outLocal,
   );
@@ -919,6 +922,9 @@ export async function seedValidatedOutput(params: {
           recordKey: params.recordKey,
         }
       : {
+          ...(params.refetchedSha256
+            ? { refetchedSha256: params.refetchedSha256 }
+            : {}),
           inputArchiveId,
           inputKind: "source",
           sourceId,
