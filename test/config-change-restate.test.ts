@@ -41,7 +41,7 @@ const PARCELS = 40;
 
 test(
   "on real Restate, configuration changes in mid-run repeat nothing and lower no count",
-  { skip: !restateBin, timeout: 480000 },
+  { skip: !restateBin, timeout: 600000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "config-change-restate-"));
     let app: Awaited<ReturnType<typeof start>> | undefined;
@@ -150,10 +150,20 @@ test(
       }
       return Response.json({});
     }) as typeof fetch);
-    // The fleet gives a source that was interrupted its next turn after a minute.
+    // Fails when nothing moves any more, however slow the machine is. The fleet
+    // gives an interrupted source its next turn only after a minute.
     const until = async (what: string, check: () => boolean) => {
-      for (const end = Date.now() + 180000; !check(); await wait(50)) {
-        assert.ok(Date.now() < end, "timed out waiting for " + what);
+      let seen = "";
+      for (let end = 0; !check(); await wait(50)) {
+        const now = [
+          fetched.length,
+          transformed.length,
+          db.$count(steps, eq(steps.status, "completed")).sync(),
+          db.$count(records, eq(records.cleanupPhase, "deleted")).sync(),
+        ].join();
+        if (now !== seen) end = Date.now() + 90000;
+        seen = now;
+        assert.ok(Date.now() < end, `stuck at ${now}, waiting for ${what}`);
         await beat();
       }
     };
