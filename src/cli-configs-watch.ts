@@ -78,7 +78,7 @@ export function createCliConfigsWatcher(
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
     });
-    const token = process.env.GITHUB_TOKEN;
+    const token = process.env.GITHUB_TOKEN || process.env.ATLAS_GITHUB_TOKEN;
     if (token) h.set("Authorization", "Bearer " + token);
     if (etag) h.set("If-None-Match", etag);
     return h;
