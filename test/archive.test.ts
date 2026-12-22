@@ -356,6 +356,7 @@ test("a worker retry skips the published document and clears only its generation
   const cfg: Config = {
     nodeId: "test",
     storage: { provider: "filesystem", root },
+    heartbeat: false,
     counties: {},
   };
   const c = {

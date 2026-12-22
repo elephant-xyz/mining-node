@@ -178,7 +178,18 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
       heartbeat: { ipAddress: "203.0.113.7" },
     }),
   );
-  assert.equal(cfg.heartbeat?.intervalMs, 60000);
+  assert.deepEqual(cfg.heartbeat, {
+    ipAddress: "203.0.113.7",
+    intervalMs: 60000,
+  });
+  // On without a setting; false turns it off.
+  assert.deepEqual(readConfig(JSON.stringify(base)).heartbeat, {
+    intervalMs: 60000,
+  });
+  assert.equal(
+    readConfig(JSON.stringify({ ...base, heartbeat: false })).heartbeat,
+    false,
+  );
   assert.throws(() =>
     readConfig(
       JSON.stringify({
@@ -262,6 +273,14 @@ test("send without a key to the fixed URL, ignore an old configured one, and sto
   cfg.counties.dallas = { ...county, enabled: false };
   assert.equal((await beat())[0].status, "STOPPED");
   assert.deepEqual(await beat(), []);
+  // A node with heartbeat: false sends nothing.
+  const before = sent.length;
+  const off = readConfig(JSON.stringify({ ...old, heartbeat: false }));
+  assert.deepEqual(
+    await heartbeats("http://ingress", async () => off, noDbs, fake)(),
+    [],
+  );
+  assert.equal(sent.length, before);
 });
 
 test("publicIp keeps the last valid address and ignores bad answers", async () => {
