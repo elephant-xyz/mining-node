@@ -18,6 +18,7 @@ import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
   createTransformLimiter,
+  nextRecords,
   runnableSteps,
 } from "../src/record-workflow.ts";
 import {
@@ -30,8 +31,10 @@ import {
   COMMIT_A,
   COMMIT_B,
   drainAll,
+  fakeTransformReport,
   openMigratedCounty,
   pinalConfig,
+  pinalMeta,
   pinalPlan,
   seedRecords,
   setupSharedNode,
@@ -232,6 +235,118 @@ test("new records go before retries that are due", async (t) => {
 
   assert.equal(order.length, 16);
   assert.ok(order.slice(0, 8).every((row) => row.startsWith("new-")));
+});
+
+/** Gives a node a second dataset, last in the manifest: permits, read by tax. */
+async function withPermits(
+  t: TestContext,
+  decide: (row: string) => Promise<void> | void = () => {},
+  hooks?: HarnessHooks,
+) {
+  const { cli } = transformCli(async (transform, row, args) => {
+    await decide(row);
+    if (transform !== "tax") return;
+    await writeFile(cliFlag(args, "--output-zip"), "tx:" + row);
+    return fakeTransformReport({
+      ...pinalMeta(transform),
+      dataset: "permits",
+      commit: COMMIT_A,
+    });
+  });
+  const n = await pinal(t, cli, hooks);
+  n.plan.sources.permits = { mode: "list", host: "permits.pinal.example.org" };
+  n.plan.datasets.permits = { sources: ["permits"] };
+  n.plan.transforms.tax = { dataset: "permits" };
+  const rows = (name: string, count: number) =>
+    Array.from({ length: count }, (_, i) => `${name}-${i}`);
+  return {
+    ...n,
+    parcels: (count: number) => n.seed(rows("parcel", count)),
+    permits: (count: number) =>
+      n.seed(rows("permit", count), { sourceId: "permits" }),
+  };
+}
+
+test("a dataset's long queue leaves half of the places to the other dataset", async (t) => {
+  const started: string[] = [];
+  const n = await withPermits(t, (row) => {
+    if (!started.includes(row)) started.push(row);
+  });
+  await n.parcels(40);
+  await n.permits(20);
+
+  await n.feed();
+
+  const permits = (rows: string[]) =>
+    rows.filter((row) => row.startsWith("permit")).length;
+  assert.equal(permits(started.slice(0, 8)), 4);
+  assert.equal(permits(started), 20);
+  assert.equal(started.length, 60);
+  assert.ok(started.slice(44).every((row) => row.startsWith("parcel")));
+});
+
+test("killed records do not count as running, so their dataset keeps its places", async (t) => {
+  const started: string[] = [];
+  let killed: string[] = [];
+  const n = await withPermits(
+    t,
+    (row) => {
+      if (!started.includes(row)) started.push(row);
+    },
+    {
+      beforeRun: (service, key) => {
+        if (service === "RecordWorkflow" && killed.includes(key.split("~")[0]))
+          throw new TerminalError("killed", { errorCode: 409 });
+      },
+    },
+  );
+  await n.parcels(40);
+  killed = (await n.permits(20)).slice(0, 8);
+
+  await n.feed();
+
+  assert.equal(started.length, 52);
+  assert.ok(started.slice(-10).every((row) => row.startsWith("parcel")));
+});
+
+test("free places go to the dataset with the fewest running, and to the others once it has nothing to do", async (t) => {
+  const n = await withPermits(t);
+  const parcels = await n.parcels(40);
+  const permits = await n.permits(6);
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  /** How many of the picked records are permits. */
+  const pick = (limit: number, running: string[] = []) => {
+    const next = nextRecords(n.db, n.plan, now, limit, running);
+    assert.equal(next.length, limit);
+    return next.filter((r) => permits.includes(r.archiveId)).length;
+  };
+
+  assert.equal(pick(1, [...parcels.slice(0, 4), ...permits.slice(0, 3)]), 1);
+  assert.equal(pick(1, [...parcels.slice(0, 3), ...permits.slice(0, 4)]), 0);
+  assert.equal(pick(8), 4);
+
+  // Due retries of one dataset are not held up by another one's new records.
+  n.db
+    .update(steps)
+    .set({ status: "failed", nextRetryAt: now })
+    .where(inArray(steps.archiveId, permits))
+    .run();
+  assert.equal(pick(8), 4);
+
+  // A record that two datasets read counts for both.
+  n.plan.datasets.sales = { sources: ["assessor"] };
+  n.plan.transforms.sales_history = { dataset: "sales" };
+  n.db.delete(steps).where(inArray(steps.archiveId, parcels)).run();
+  n.db.delete(records).where(inArray(records.archiveId, parcels)).run();
+  await n.parcels(40);
+  assert.equal(pick(8), 4);
+
+  n.db
+    .update(steps)
+    .set({ status: "completed" })
+    .where(inArray(steps.archiveId, permits.slice(2)))
+    .run();
+  assert.equal(pick(8), 2);
 });
 
 test("a step that runs twice after a crash changes nothing the second time", async (t) => {

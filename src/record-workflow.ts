@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import {
   and,
+  countDistinct,
   eq,
   inArray,
   isNull,
@@ -203,36 +204,81 @@ const runnableAt = (now: number) => [
   and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
 ];
 
-/** Records of this version with something to do, leaving out `running`. */
+/** The next record for these transforms: new ones first, then due retries. */
+function firstRecord(
+  db: CountyDb,
+  { configCommit }: CountyPlan,
+  transforms: PlannedTransform[],
+  now: number,
+  taken: string[],
+) {
+  // One small query per status and transform, so each is a plain index lookup.
+  for (const runnable of runnableAt(now))
+    for (const { consumerId } of transforms) {
+      const record = db
+        .select({ archiveId: records.archiveId, runs: records.runs })
+        .from(steps)
+        .innerJoin(records, eq(records.archiveId, steps.archiveId))
+        .where(
+          and(
+            eq(steps.configCommit, configCommit),
+            eq(steps.consumerId, consumerId),
+            runnable,
+            notInArray(steps.archiveId, taken),
+          ),
+        )
+        .limit(1)
+        .get();
+      if (record) return record;
+    }
+}
+
+/**
+ * Records of this version with something to do, leaving out `running` and
+ * `killed`. Each free place goes to the dataset with the fewest records running,
+ * so that a long queue in one dataset never holds up another.
+ */
 export function nextRecords(
   db: CountyDb,
   plan: CountyPlan,
   now: number,
   limit: number,
   running: string[] = [],
+  killed: string[] = [],
 ) {
   const found = new Map<string, { archiveId: string; runs: number }>();
+  const taken = () => [...running, ...killed, ...found.keys()];
   const active = activeTransforms(db, plan);
-  // One small query per status and transform, so each is a plain index lookup.
-  for (const runnable of runnableAt(now))
-    for (const { consumerId } of active) {
-      if (found.size >= limit) return [...found.values()];
-      const rows = db
-        .select({ archiveId: records.archiveId, runs: records.runs })
+  const waiting = Map.groupBy(active, (t) => t.datasetId);
+  while (found.size < limit && waiting.size) {
+    const busy = new Map(
+      db
+        .select({
+          datasetId: steps.datasetId,
+          records: countDistinct(steps.archiveId),
+        })
         .from(steps)
-        .innerJoin(records, eq(records.archiveId, steps.archiveId))
         .where(
           and(
-            eq(steps.configCommit, plan.configCommit),
-            eq(steps.consumerId, consumerId),
-            runnable,
-            notInArray(steps.archiveId, [...running, ...found.keys()]),
+            inArray(steps.archiveId, [...running, ...found.keys()]),
+            // The + keeps SQLite off steps_progress, as in updateCatchUp().
+            sql`+${steps.configCommit} = ${plan.configCommit}`,
+            or(...runnableAt(now)),
           ),
         )
-        .limit(limit - found.size)
-        .all();
-      for (const row of rows) found.set(row.archiveId, row);
-    }
+        .groupBy(steps.datasetId)
+        .all()
+        .map((row) => [row.datasetId, row.records]),
+    );
+    // ponytail: a tie goes to the first in the manifest. With more datasets
+    // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
+    const [datasetId] = [...waiting.keys()].sort(
+      (a, b) => (busy.get(a) ?? 0) - (busy.get(b) ?? 0),
+    );
+    const next = firstRecord(db, plan, waiting.get(datasetId)!, now, taken());
+    if (next) found.set(next.archiveId, next);
+    else waiting.delete(datasetId);
+  }
   // Deletions that failed or were cut short. The partial index needs this text.
   const deletions = db
     .select({ archiveId: records.archiveId, runs: records.runs })
@@ -241,7 +287,7 @@ export function nextRecords(
       and(
         sql`${records.cleanupPhase} = 'deleting'`,
         or(isNull(records.cleanupRetryAt), lte(records.cleanupRetryAt, now)),
-        notInArray(records.archiveId, [...running, ...found.keys()]),
+        notInArray(records.archiveId, taken()),
       ),
     )
     .limit(limit - found.size)
@@ -251,7 +297,7 @@ export function nextRecords(
   if (found.size < limit)
     for (const redo of dueRedos(db, plan, active, now, {
       limit: limit - found.size,
-      running: [...running, ...found.keys()],
+      running: taken(),
     }))
       if (found.size < limit) found.set(redo.archiveId, redo);
   return [...found.values()];
@@ -784,7 +830,8 @@ export function recordFeeder(
                     plan,
                     now,
                     MAX_RUNNING_RECORDS - running.size,
-                    [...running.keys(), ...killed],
+                    [...running.keys()],
+                    killed,
                   )
                 : null,
             );
