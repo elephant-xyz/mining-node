@@ -252,7 +252,6 @@ type SiteStatus = {
 
 type FleetStatus = {
   counties?: Record<string, string>;
-  error?: string;
 } | null;
 
 export type BeatResult = {
@@ -263,7 +262,6 @@ export type BeatResult = {
 };
 
 function isFleetError(fleet: FleetStatus, name: string): boolean {
-  if (fleet?.error) return true;
   const s = fleet?.counties?.[name];
   return (
     s !== undefined &&

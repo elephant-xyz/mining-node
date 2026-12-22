@@ -117,12 +117,8 @@ export type PacingTarget = {
   pacing: PacingPolicy;
 };
 
-function resolvePacingTarget(
-  cfg: Config | null,
-  county: string,
-  sourceId?: string,
-) {
-  const c = cfg?.counties[county];
+function resolvePacingTarget(cfg: Config, county: string, sourceId?: string) {
+  const c = cfg.counties[county];
   if (!c) return null;
   if (sourceId !== undefined) {
     if (!isSharedInputCounty(c)) return null;
@@ -182,10 +178,9 @@ export function sitePacer(load: () => Promise<Config>) {
         ctx: r.ObjectContext,
         { county, sourceId }: { county: string; sourceId?: string },
       ) => {
-        const policy = ctx.run("policy", async () => {
-          const cfg = await load().catch(() => null);
-          return resolvePacingTarget(cfg, county, sourceId);
-        });
+        const policy = ctx.run("policy", async () =>
+          resolvePacingTarget(await load(), county, sourceId),
+        );
         const saved = ctx.get<State>("site");
         const now = ctx.date.now();
         // Waiting for both durable steps at once saves a round trip.

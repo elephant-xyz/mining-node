@@ -777,13 +777,7 @@ export function services(
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
         ctx.clear("queued");
-        const cfg = await ctx.run("read-config", async () =>
-          load().catch(() => null),
-        );
-        if (!cfg) {
-          ctx.set("status", { error: "Invalid configuration" });
-          return null;
-        }
+        const cfg = await ctx.run("read-config", load);
         if (
           ctx.key !== initial.nodeId ||
           cfg.nodeId !== initial.nodeId ||
@@ -1219,11 +1213,9 @@ export function services(
       // records waiting for a retry have nobody else to start it.
       feed: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
         if ((await ctx.get<FleetStatus>("status"))?.draining) return;
-        const cfg = await ctx.run("read-config", () =>
-          load().catch(() => null),
-        );
+        const cfg = await ctx.run("read-config", load);
         const now = await ctx.date.now();
-        for (const [county, c] of Object.entries(cfg?.counties ?? {})) {
+        for (const [county, c] of Object.entries(cfg.counties)) {
           if (!c.enabled || !isSharedInputCounty(c)) continue;
           const pinned = await ctx.get<PinnedCountyPlan>("plan:" + county);
           if (!pinned) continue;
@@ -1279,6 +1271,7 @@ export function services(
       gc.collector,
       gc.sweep,
     ],
+    fleet,
     countyDbs: databases,
     close: async () => {
       await migration.close();

@@ -13,6 +13,7 @@ import { start } from "../src/main.ts";
 import { createServer } from "node:http2";
 import * as r from "@restatedev/restate-sdk";
 import { freePorts } from "./free-ports.ts";
+import { changeCounties } from "./shared-input-harness.ts";
 
 async function eventually<T>(read: () => Promise<T>, done: (v: T) => boolean) {
   for (let i = 0; i < 150; i++) {
@@ -113,6 +114,7 @@ test(
       },
     };
     await writeFile(config, JSON.stringify(cfg));
+    const save = () => changeCounties({ config, ingress }, cfg.counties);
     // Simulate an earlier release at the same URI without the retry handler.
     const legacy = r.object({
       name: "DocumentLedger",
@@ -226,7 +228,7 @@ test(
       (s) => s?.counties?.demo === "challenge",
     );
     Object.assign(cfg.counties.demo, { pacing: { clearChallenge: 1 } });
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     const unpaused = await rpc("SitePacer/demo/acquire", { county: "demo" });
     assert.ok(!unpaused.blocked);
     await eventually(
@@ -234,7 +236,7 @@ test(
       (s) => s?.counties?.demo === "assigned",
     );
     cfg.counties.demo.enabled = false;
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     assert.ok(
       (await rpc("SitePacer/demo/acquire", { county: "demo" })).blocked,
     );
@@ -291,17 +293,17 @@ test(
       importIndex: "indexes/demo/legacy/",
     });
     cfg.counties.demo.enabled = true;
-    await writeFile(config, JSON.stringify(cfg));
     app = await start({
       config,
       admin,
       ingress,
       port: port + 3,
-      // No automatic polls during the import. A single reconcile must reach
-      // the first missing PDF beyond a full batch of archive hits.
+      // No automatic polls during the import. The one pass that the start
+      // command asks for must reach the first missing PDF beyond a full batch
+      // of archive hits.
       interval: 120000,
     });
-    await rpc("HarvestFleet/test/reconcile");
+    await save();
     const firstImport = await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => !!s.lastIndex,
@@ -343,7 +345,7 @@ test(
       (s) => s.gaps === 0,
     );
     cfg.counties.demo.enabled = false;
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     await drain();
     app = await start({
       config,
@@ -426,7 +428,7 @@ test(
         through: "2026-11-02",
       },
     });
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     const held = await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => permits > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
@@ -472,7 +474,7 @@ test(
         through: "2026-11-06",
       },
     });
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     try {
       await eventually(() => receipt("parallel-3"), Boolean);
       assert.ok(["parallel-1", "parallel-2"].includes(slow));
@@ -530,7 +532,7 @@ test(
       startFrom: "2026-11-05",
       through: "2026-11-05",
     });
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     const stopped = await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => s.blockedUntil === hold.next,
@@ -566,7 +568,7 @@ test(
       },
     });
     cfg.counties.demo.enabled = false;
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     try {
       await eventually(
         () => rpc("SitePacer/limited/status"),
@@ -606,7 +608,7 @@ test(
       pacing: { group },
     });
     Object.assign(cfg.counties, { east: shared("east"), west: shared("west") });
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     const east = await rpc("SitePacer/east/acquire", { county: "east" });
     assert.ok(east.id);
     const refused = await rpc("SitePacer/west/acquire", { county: "west" });
@@ -634,7 +636,7 @@ test(
       (await rpc("SitePacer/west/acquire", { county: "west" })).wait > 3500000,
     );
     for (const county of Object.values(cfg.counties)) county.enabled = false;
-    await writeFile(config, JSON.stringify(cfg));
+    await save();
     await eventually(
       () => rpc("HarvestFleet/test/status"),
       (s) => s?.counties?.west === "disabled",

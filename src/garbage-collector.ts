@@ -81,13 +81,7 @@ export function garbageCollector(deps: {
           let error: string | undefined;
           let skippedDisabled = false;
           try {
-            const cfg = await ctx.run("read-config", async () =>
-              deps.load().catch(() => null),
-            );
-            if (!cfg) {
-              error = "Invalid configuration";
-              return;
-            }
+            const cfg = await ctx.run("read-config", deps.load);
             if (
               cfg.nodeId !== deps.nodeId ||
               cfg.storage.root !== deps.archiveRoot

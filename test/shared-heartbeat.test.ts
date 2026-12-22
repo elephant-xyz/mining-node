@@ -16,7 +16,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
   isSharedInputCounty,
+  checkConfig,
   readConfig,
+  readYaml,
   resolveSourceConfig,
   type Config,
 } from "../src/config.ts";
@@ -42,6 +44,7 @@ import {
   type DatasetTrackerStatus,
   type TransformCounts,
 } from "../src/input-state.ts";
+import { countyCommand } from "../src/county-cli.ts";
 import { start } from "../src/main.ts";
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
 import {
@@ -55,6 +58,7 @@ import {
   type TransformWorkerStatus,
 } from "../src/dataset-dispatch.ts";
 import {
+  appliedSettings,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -1600,44 +1604,42 @@ test(
     };
 
     const configPath = join(root, "config.yaml");
-    const writeCfg = (enabled: boolean) =>
-      writeFile(
-        configPath,
-        JSON.stringify({
-          nodeId: "studio",
-          storage: { provider: "filesystem", root },
-          heartbeat: {
-            url: "https://fake-hb.local/invocations",
-            ipAddress: "203.0.113.7",
-          },
-          counties: {
-            pinal: {
-              enabled,
-              owner: "studio",
-              state: "AZ",
-              hosts: ["app1.pinal.gov"],
-              dataGroups: ["County", "Tax"],
-              retryMs: 3600000, // the failed record waits until the test makes it due
-              sources: {
-                assessor: {
-                  list: listPath,
-                  pacing: {
-                    minGapMs: 100,
-                    concurrency: 1,
-                    group: { name: "pinal-portal", minGapMs: 100 },
-                  },
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        heartbeat: {
+          url: "https://fake-hb.local/invocations",
+          ipAddress: "203.0.113.7",
+        },
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            state: "AZ",
+            hosts: ["app1.pinal.gov"],
+            dataGroups: ["County", "Tax"],
+            retryMs: 3600000, // the failed record waits until the test makes it due
+            sources: {
+              assessor: {
+                list: listPath,
+                pacing: {
+                  minGapMs: 100,
+                  concurrency: 1,
+                  group: { name: "pinal-portal", minGapMs: 100 },
                 },
               },
-              publish: {
-                enabled: true,
-                dryRun: false,
-                schedule: { cron: "0 0 1 1 *", timeZone: "UTC" },
-              },
+            },
+            publish: {
+              enabled: true,
+              dryRun: false,
+              schedule: { cron: "0 0 1 1 *", timeZone: "UTC" },
             },
           },
-        }),
-      );
-    await writeCfg(true);
+        },
+      }),
+    );
 
     app = await start({
       config: configPath,
@@ -1696,7 +1698,7 @@ test(
     assert.equal(recordOf()?.cleanupPhase, null);
 
     const hbSink = fakeHbSink();
-    const load = async () => readConfig(await readFile(configPath, "utf8"));
+    const load = () => appliedSettings(configPath);
     const beat = heartbeats(
       ingress,
       load,
@@ -1748,7 +1750,12 @@ test(
     assert.equal(byGroup2.get("county")?.status, "COMPLETED");
     assert.equal(byGroup2.get("tax")?.status, "COMPLETED");
 
-    await writeCfg(false);
+    await countyCommand(
+      { config: configPath, ingress },
+      "stop",
+      ["pinal"],
+      () => {},
+    );
     hbSink.sent.length = 0;
     await beat();
     assert.deepEqual(
@@ -3206,7 +3213,7 @@ test(
     const blockedArc = outcomes("taxes")[0].archiveId;
 
     const hbSink = fakeHbSink();
-    const load = async () => readConfig(await readFile(configPath, "utf8"));
+    const load = () => appliedSettings(configPath);
     const beat = heartbeats(
       ingress,
       load,
@@ -3419,7 +3426,7 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   assert.deepEqual(onlyRejected.stages?.publish, count("RUNNING", 0, 0));
 });
 
-test("README shared-mode YAML examples validate against readConfig and hcpa_sales params.url", async () => {
+test("README shared-mode YAML examples validate, and hcpa_sales params.url", async () => {
   const readme = await readFile(join(process.cwd(), "README.md"), "utf8");
   const startIdx = readme.indexOf("### Configuration examples");
   const endIdx = readme.indexOf("### Identity,", startIdx);
@@ -3429,12 +3436,19 @@ test("README shared-mode YAML examples validate against readConfig and hcpa_sale
   ].map((m) => m[1]);
   assert.equal(yamlBlocks.length, 3);
 
-  const prefix =
-    "nodeId: studio\nstorage:\n  provider: filesystem\n  root: /var/lib/elephant-miner/storage\n";
   const counties = new Map(
-    yamlBlocks.flatMap((block) =>
-      Object.entries(readConfig(prefix + block).counties),
-    ),
+    yamlBlocks.map((block) => {
+      const name = /^# counties\/(.+)\.yaml\n/.exec(block)![1];
+      const config = checkConfig({
+        nodeId: "studio",
+        storage: {
+          provider: "filesystem",
+          root: "/var/lib/elephant-miner/storage",
+        },
+        counties: { [name]: { ...readYaml(block), enabled: true } },
+      });
+      return [name, config.counties[name]] as const;
+    }),
   );
   assert.deepEqual(
     [...counties.keys()],

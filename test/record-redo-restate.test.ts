@@ -13,7 +13,6 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { eq } from "drizzle-orm";
-import { readConfig } from "../src/config.ts";
 import { countyDbs } from "../src/county-db.ts";
 import {
   county,
@@ -36,6 +35,8 @@ import type {
   SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import {
+  appliedSettings,
+  changeCounties,
   COMMIT_A,
   COMMIT_B,
   countyRows,
@@ -74,33 +75,32 @@ async function pinalNode(t: TestContext, parcels: string[]) {
   for (const name of ["calls", "held", "rejected"]) await write(name, []);
   const owner = join(root, "progress", "owners", "pinal.json");
   await mkdir(join(root, "progress", "owners"), { recursive: true });
-  const configure = async (generation: number) => {
-    await writeOwner(owner, "studio", generation);
-    await write("config.yaml", [
-      JSON.stringify({
-        nodeId: "studio",
-        platform: false,
-        storage: { provider: "filesystem", root },
-        heartbeat: { url: "https://beats.example.org", ipAddress: "10.0.0.1" },
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            generation,
-            retryMs: 1000,
-            ...pinalConfig(list),
-            // Never on its own: the test runs the publisher.
-            publish: {
-              enabled: true,
-              dryRun: false,
-              schedule: { cron: "0 0 29 2 *", timeZone: "UTC" },
-            },
-          },
-        },
-      }),
-    ]);
-  };
-  await configure(1);
+  const config = join(root, "config.yaml");
+  const counties = (generation: number) => ({
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      generation,
+      retryMs: 1000,
+      ...pinalConfig(list),
+      // Never on its own: the test runs the publisher.
+      publish: {
+        enabled: true,
+        dryRun: false,
+        schedule: { cron: "0 0 29 2 *", timeZone: "UTC" },
+      },
+    },
+  });
+  await writeOwner(owner, "studio", 1);
+  await write("config.yaml", [
+    JSON.stringify({
+      nodeId: "studio",
+      platform: false,
+      storage: { provider: "filesystem", root },
+      heartbeat: { url: "https://beats.example.org", ipAddress: "10.0.0.1" },
+      counties: counties(1),
+    }),
+  ]);
 
   let app: ChildProcess | undefined;
   const kill = async () => {
@@ -116,7 +116,7 @@ async function pinalNode(t: TestContext, parcels: string[]) {
     app = fork(join(import.meta.dirname, "redo-node.ts"), [
       root,
       JSON.stringify({
-        config: join(root, "config.yaml"),
+        config,
         admin,
         ingress,
         port: port + 3,
@@ -162,7 +162,8 @@ async function pinalNode(t: TestContext, parcels: string[]) {
         .filter((call) => call.startsWith(word) && call),
     async switchTo(commit: string) {
       await write("commit", [commit]);
-      await configure(2);
+      await writeOwner(owner, "studio", 2);
+      await changeCounties({ config, ingress }, counties(2));
       const planned = async () =>
         (
           await post<{ plan: { configCommit: string } } | null>(
@@ -195,8 +196,7 @@ async function pinalNode(t: TestContext, parcels: string[]) {
       const bodies: Heartbeat[] = [];
       await heartbeats(
         ingress,
-        async () =>
-          readConfig(await readFile(join(root, "config.yaml"), "utf8")),
+        () => appliedSettings(config),
         databases,
         "key",
         async (url, init) => {

@@ -1,11 +1,10 @@
 import * as r from "@restatedev/restate-sdk";
 import { createServer } from "node:http2";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
-import { readConfig, type Config } from "./config.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
+import { nodeSettings, openSettings } from "./settings.ts";
 
 const PORT_ENV = [
   "MINING_RESTATE_ADMIN_PORT",
@@ -39,19 +38,6 @@ export function runtimePorts(env: NodeJS.ProcessEnv) {
   };
 }
 
-/**
- * Reads the config file on every call, but parses it only after it changed:
- * steps ask for it many times a second. Each caller gets its own copy.
- */
-export function configLoader(path: string, parse = readConfig) {
-  let last: { text: string; config: Config } | undefined;
-  return async () => {
-    const text = await readFile(path, "utf8");
-    if (last?.text !== text) last = { text, config: parse(text) };
-    return structuredClone(last.config);
-  };
-}
-
 export async function start({
   config,
   admin,
@@ -67,7 +53,8 @@ export async function start({
   interval?: number;
   serviceOptions?: ServiceOptions;
 }) {
-  const load = configLoader(config);
+  const settings = await openSettings(config);
+  const { load } = settings;
   const initial = await load();
   // Before anything can use a county's tables. A failure ends this start, and
   // the supervisor restores the previous release.
@@ -77,7 +64,12 @@ export async function start({
     ...serviceOptions,
   });
   const server = createServer(
-    r.createEndpointHandler({ services: runtime.definitions }),
+    r.createEndpointHandler({
+      services: [
+        ...runtime.definitions,
+        nodeSettings(settings, initial.nodeId, runtime.fleet),
+      ],
+    }),
   );
   const sessions = new Set<import("node:http2").ServerHttp2Session>();
   server.on("session", (s) => {
@@ -174,6 +166,8 @@ export async function start({
       if (!res.ok) throw Error("Fleet unavailable " + res.status);
       const upgrade = await res.json();
       if (!healthy) {
+        // Not before: the previous release may still have to take over.
+        await settings.commit();
         process.send?.("healthy");
         healthy = true;
       }

@@ -1,12 +1,11 @@
 import { publicationStorage, type PublicationStorage } from "./build-space.ts";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   cleanupMerged,
   transformPrepared,
   publishValidated,
 } from "./cli-publish.ts";
-import { isSharedInputCounty, readConfig, type County } from "./config.ts";
+import { isSharedInputCounty, type County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
 import {
   Blocked,
@@ -20,6 +19,7 @@ import {
 import { builtIn, resolveCli } from "./prepare-cli.ts";
 import { stage } from "./updates.ts";
 import { verifiedPackage } from "./runner.ts";
+import { loadCounty } from "./settings.ts";
 
 export type ResolveCli = () => ReturnType<typeof resolveCli>;
 
@@ -141,7 +141,7 @@ export async function publishCounty(
   forceDryRun = false,
   log: (line: string) => void = console.log,
 ) {
-  const load = async () => readConfig(await readFile(configPath, "utf8"));
+  const load = () => loadCounty(configPath, county);
   const config = await load();
   const source = config.counties[county];
   if (!source?.prepare?.transform || !source.publish)

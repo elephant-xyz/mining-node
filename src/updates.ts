@@ -97,7 +97,7 @@ export async function resolvePackage(
 export async function stage(path: string, bytes: Buffer) {
   const tmp = path + "." + randomUUID();
   try {
-    await writeFile(tmp, bytes, { flag: "wx", mode: 0o600 });
+    await writeFile(tmp, bytes, { flag: "wx", mode: 0o600, flush: true });
     await rename(tmp, path);
   } finally {
     await rm(tmp, { force: true });

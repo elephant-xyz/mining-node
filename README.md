@@ -1,10 +1,10 @@
 # Elephant mining node
 
-The first release discovers mortgage recordings, downloads PDFs or page images, and keeps their original index records. A single Node.js process hosts seven Restate services. Operators control it through local YAML and use the Restate UI for inspection.
+The first release discovers mortgage recordings, downloads PDFs or page images, and keeps their original index records. A single Node.js process hosts seven Restate services. Operators describe each county in a YAML file, start and stop it with a command, and use the Restate UI for inspection.
 
 ## Standalone installation
 
-Use Node.js 24.10+ and Restate Server 1.8.1. Start with an empty county map. In a private working directory, keep this file as `config.yaml`.
+Use Node.js 24.10+ and Restate Server 1.8.1. In a private working directory, keep the settings that all counties share in `config.yaml`. Its `counties` stays empty: [each county has a file of its own](#settings-files-and-commands).
 
 ```yaml
 nodeId: mac-studio
@@ -14,7 +14,7 @@ storage:
 counties: {}
 ```
 
-For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
+For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. The node keeps files beside it, so that directory must be writable. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
 
 On macOS use the following first-install sequence from a reviewed checkout. Place the checksum-verified arm64 server in `$HOME/.local/share/elephant-miner/bin/restate-server` first.
 
@@ -65,41 +65,74 @@ node /path/to/mining-node/src/app.ts
 
 Inspect the isolated run against its overridden loopback ports (`http://127.0.0.1:29070` admin, `http://127.0.0.1:28080` ingress) and stop only the isolated node and Restate processes when finished.
 
-## Configure a county
+## Settings files and commands
 
-Replace the empty county map using an atomic file rename. This example stays disabled. The address and digest are placeholders.
+| File                   | Holds                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `config.yaml`          | Shared settings: `nodeId`, `storage`, `proxies`, `heartbeat`, `platform`, `updates`, `garbageCollection`      |
+| `counties/<name>.yaml` | The settings of one county. The file name is the county's name.                                               |
+| `config.applied.json`  | What the node runs on, and which counties are on. The node writes it: do not edit or delete it while it runs. |
 
-```yaml
-counties:
-  duval:
-    enabled: false
-    owner: mac-studio
-    generation: 1
-    state: FL
-    site: duval-acclaim
-    dataGroup: Mortgage # carried to transform, the Atlas group and the heartbeat
-    hosts: [or.duvalclerk.com]
-    packagePath: /absolute/path/to/duval.zip
-    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-    requiresDisclaimer: true
-    params: { disclaimerApproved: false }
-    docTypes: [MTG]
-    recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 30 }
-    backfill:
-      pass: initial
-      startFrom: "2025-12-31"
-      through: "2019-01-01"
-    pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
+Saving a file changes nothing. The node goes on with what it last applied, also after a restart, until you run a command from its working directory:
+
+```sh
+npm run county -- start duval    # check its file, then mine, or say what is wrong
+npm run county -- stop duval     # take no new work, keep all progress
+npm run county -- apply duval    # go on with the edited file; a stopped county stays stopped
+npm run county -- apply          # take the edited shared settings of config.yaml
+npm run county -- status         # what runs, with which settings, and which files differ
 ```
 
-- Obtain county access approval and the operator's explicit consent to any disclaimer before enabling. Never buy documents, automate verification or bypass an access restriction. Network changes do not require reconfiguration. Keep the site identity, active holds, remaining quota, cooldown and operator clearance across network changes and worker transfers. Never use a change of address to retry a blocked site.
+On a macOS install:
+
+```sh
+cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/county-cli.ts" status
+```
+
+- A command answers once its change is on disk, and starts a fleet pass. If it refuses, everything runs on as before. A broken file never affects a county that is already running.
+- Name several counties to change them together: `apply duval clay`. Counties on one site need this when their shared pacing changes, because a county is always checked against the others that are on.
+- Requests check the applied settings, so a stopped county sends none after the one in flight. Starting it again continues where it was. Right after a stop this can take a minute.
+- To forget a stopped county, delete its file and run `apply` with its name. Its data stays.
+- `status` shows a digest of each county's settings, `file: applied` or `file: not applied`, and the verdict of the last fleet pass.
+- Restart the node after applying another `nodeId` or `storage`. Counties do not run in between.
+- If the node is down, Restate keeps a command and the node carries it out when it is back.
+- With `MINING_CONFIG` or [ports of its own](#isolated-side-by-side-run), give the command the same environment variables as the node.
+
+An installation that has all counties in `config.yaml` moves to these files by itself, see [settings files](docs/updates.md#settings-files). From then on the node ignores the `counties` in `config.yaml`, including `enabled`.
+
+## Configure a county
+
+Save the county's settings as `counties/<name>.yaml`. The address and digest are placeholders. Nothing is mined before `start`.
+
+```yaml
+# counties/duval.yaml
+owner: mac-studio
+generation: 1
+state: FL
+site: duval-acclaim
+dataGroup: Mortgage # carried to transform, the Atlas group and the heartbeat
+hosts: [or.duvalclerk.com]
+packagePath: /absolute/path/to/duval.zip
+sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+requiresDisclaimer: true
+params: { disclaimerApproved: false }
+docTypes: [MTG]
+recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 30 }
+backfill:
+  pass: initial
+  startFrom: "2025-12-31"
+  through: "2019-01-01"
+pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
+```
+
+- Obtain county access approval and the operator's explicit consent to any disclaimer before starting it. Never buy documents, automate verification or bypass an access restriction. Network changes do not require reconfiguration. Keep the site identity, active holds, remaining quota, cooldown and operator clearance across network changes and worker transfers. Never use a change of address to retry a blocked site.
 - Only use reviewed ZIPs from [county-scripts](https://github.com/elephant-xyz/county-scripts). Each contains one trusted ESM file named `handler.js` with `open`, `list` and `fetch`. It has the process's permissions. The host supplies HTTP, Cheerio, session state, restricted browser navigation and downloads, and document staging. The browser needs `browserPath` and a dedicated `profileDir`. The default browser runs one page with scripted content and subresources disabled. Node-owned sessions rebuild on process restart. Keep secrets out of YAML and handler parameters because Restate journals inputs.
 - For an approved registered-user site, configure `login.url` with the exact HTTPS form action on an allowed host, `login.region` with the Parameter Store region, and `login.username` and `login.password` with distinct SecureString parameter paths. The node needs `ssm:GetParameters` only on those two resources. The IAM role must already have access to the key used to decrypt them. Never enter credential values in the config. Keep concurrency at 1. HTTP login sites cannot use a browser profile because Chrome has a separate cookie jar.
 - `tools.http.login(url, userField, passwordField, encodedForm)` fills the two fields and submits through the same paced session, returning only the HTTP status. The supported flow expects a 302 response. Each login requires `login.deniedPath` for the portal’s error redirect, such as `/Applications/WebSearch/Message.aspx`. Failed logins, denial redirects and the phrase “access denied” in the first 64 KiB of any HTTP response body pause the site for operator review. A 429 during sign-in also requires operator review. Other rate-limited requests use the normal cooldown. Keep a site disabled after a denied pilot until the operator confirms access.
 - Browser redirects are blocked by default. Maricopa can use `browserPdfRedirect: { from: "/recdocdata/unofficialpdfdocs.aspx", directory: "/UnOfficialDocs/pdf/" }` to allow one same-origin 302 to a PDF in that directory. Each request requires its own permit. Navigation, further redirects and other paths stay blocked.
-- Store the archive on a persistent local volume. The node requires an absolute `storage.root`. Restart after changing storage or node identity. An existing archive must be transferred separately before changing its root.
-- Stop and drain the old miner and disable its scheduled restart before enabling a county. Every node must have a unique identity and share the same authoritative archive. A county belongs to the node named by its `owner` setting; the node does not record or check ownership in storage. To move a county, disable it on the old node and drain it, then enable it on the new node with that node's `owner`. Never enable the same county on two nodes. Keep the same Restate state for the site. If it cannot be transferred, leave the site paused until its limits and holds have been reconciled.
-- The fleet reconciles in the background every five minutes. It reads the configuration, asks every site pacer for holds and cooldowns, starts idle or newly enabled workers, and records a verdict and a settings digest for each county. A single-group CLI worker with more to do starts its own next batch without waiting for that pass. Every tenth batch it reads the last verdict: it hands back to the fleet if the county was disabled, its site is under a challenge or cooldown (preparation only), or its settings changed. Each request also rechecks the local configuration, so disabling a county stops new requests at once. Set `enabled: false` to stop admissions. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. CLI preparation extends this to at least the workflow timeout plus two minutes. A challenge pauses the site and writes a warning. Advance `clearChallenge` for all counties on that site only after human review and clearance. An HTTP 429 triggers at least 15 minutes of cooldown.
+- Store the archive on a persistent local volume. The node requires an absolute `storage.root`. Run `apply` and restart after changing storage or node identity. An existing archive must be transferred separately before changing its root.
+- Stop and drain the old miner and disable its scheduled restart before starting a county. Every node must have a unique identity and share the same authoritative archive. A county belongs to the node named by its `owner` setting; the node does not record or check ownership in storage. To move a county, stop it on the old node and let it drain, then start it on the new node with that node's `owner`. Never run the same county on two nodes. Keep the same Restate state for the site. If it cannot be transferred, leave the site paused until its limits and holds have been reconciled.
+- The fleet reconciles in the background every five minutes and after each command. It takes the applied settings, asks every site pacer for holds and cooldowns, starts idle workers, and records a verdict and a settings digest for each county. A single-group CLI worker with more to do starts its own next batch without waiting for that pass. Every tenth batch it reads the last verdict: it hands back to the fleet if the county was stopped, its site is under a challenge or cooldown (preparation only), or its settings changed. Each request also rechecks the applied settings, so `stop` prevents new requests at once. Use the same site and pacing settings across counties sharing a portal. Each request has a five-minute permit. CLI preparation extends this to at least the workflow timeout plus two minutes. A challenge pauses the site and writes a warning. Only after human review and clearance, advance `clearChallenge` in the files of all counties on that site and `apply` them together. An HTTP 429 triggers at least 15 minutes of cooldown.
 - Each site learns its own spacing between request starts. `pacing.minGapMs` only sets where it starts (1,000 ms by default, 0 for no spacing). Every successful request shortens the gap by about 2%, down to nothing. A 403, 429 or 503 doubles it, counting from at least 250 ms, up to 60 seconds. A 503 also pauses the site for at least 250 ms. Other failures leave it unchanged. `GET /SitePacer/<site>/status` shows the current `gap`. Exhausting the daily quota pauses the site until UTC midnight. A refused permit holds the current date for retry.
 - Recent work runs by local time and covers days missed during outages. Historical dates are inclusive, newest first. Supply `backfill.importIndex: indexes/duval/job-name/` for a saved JSONL job instead of a portal backfill. Keep the date range and use a new `pass` for a deliberate rerun. A pass has its own cursor. Existing queued work survives changes. Configure the approved document codes. Indexes without codes must already be scoped to the approved types.
 
@@ -117,13 +150,13 @@ Set `operatorBrowser: true` only on a browser county with a dedicated profile an
 
 For a public records search that requires a form submission, set `browserSearchUrl` to the exact approved HTTPS search endpoint on an allowed host. This setting enables `page.submitSearch(body)` only in an operator browser. Each call checks that the worker tab is on the configured origin before requesting a permit. The form uses the current browser session. The handler cannot choose a destination or headers. Keep login, payment, disclaimer and verification forms out of this setting.
 
-Open the approved clerk site in the first tab, complete any verification personally and accept only approved terms. Leave Chrome open. After confirming normal access, increment only `pacing.clearChallenge` for the site. The worker starts a fresh handler session in that same browser. Redirects pause the site again. With a node-owned browser, a restart, a different package or another configuration change requires a fresh handoff. If Chrome closes during the initial blank-tab hold, the site stays paused. After confirming that the hold was for the initial handoff, advance once to reopen a blank browser and again only after completing the new handoff. Never advance the counter to get past a denial or a payment prompt.
+Open the approved clerk site in the first tab, complete any verification personally and accept only approved terms. Leave Chrome open. After confirming normal access, increment only `pacing.clearChallenge` for the site and `apply` it. The worker starts a fresh handler session in that same browser. Redirects pause the site again. With a node-owned browser, a restart, a different package or another configuration change requires a fresh handoff. If Chrome closes during the initial blank-tab hold, the site stays paused. After confirming that the hold was for the initial handoff, advance once to reopen a blank browser and again only after completing the new handoff. Never advance the counter to get past a denial or a payment prompt.
 
 ### Independent Chrome on macOS
 
 For an interactive clerk site, run `bash deploy/install-browser-macos.sh <site>` once as the logged-in operator. Use the site's exact configuration slug. This installs a LaunchAgent for visible Google Chrome with a private, non-default profile. Its randomly assigned DevTools listener must remain on loopback. Never expose it over the network. Use a dedicated Mac account and keep unrelated tabs and secrets out of this profile.
 
-Set `interactiveBrowser: true`, `operatorBrowser: true`, `browserPath` to the installed Chrome executable, `profileDir` to the absolute path of `~/.local/share/elephant-miner/profiles/interactive-<site>` and `pacing.concurrency: 1`. Only one enabled county may use this site or profile. Complete the same initial handoff as above. The node records the worker target, a digest identifying the browser and assignment, and the hold counter inside that profile. Chrome retains its own cookies. Deployments and handler updates disconnect and reuse the existing worker tab. Leave both tabs open.
+Set `interactiveBrowser: true`, `operatorBrowser: true`, `browserPath` to the installed Chrome executable, `profileDir` to the absolute path of `~/.local/share/elephant-miner/profiles/interactive-<site>` and `pacing.concurrency: 1`. Only one running county may use this site or profile. Complete the same initial handoff as above. The node records the worker target, a digest identifying the browser and assignment, and the hold counter inside that profile. Chrome retains its own cookies. Deployments and handler updates disconnect and reuse the existing worker tab. Leave both tabs open.
 
 For a configured search endpoint, `page.searchForm(url)` allows the same origin's scripts and styles to render a matching form. Each resource uses a site permit. Set `pacing.minGapMs` to at most 15,000 for interactive forms and budget 210 seconds for the page, including the wait between requests for the document, scripts and stylesheets. Submission uses the pinned endpoint. Ordinary downloads keep the restricted path. The worker returns to a blank page after each step.
 
@@ -131,9 +164,9 @@ A missing browser, replacement worker tab, new Chrome process, changed assignmen
 
 ## Camoucat browser backend
 
-Chrome remains the default browser engine everywhere when `browser` is omitted (or set to `browser: { engine: chrome }`). A county may opt into Camoucat at runtime through `config.yaml` (no build-time or deploy-time flags) for portals that require a full JavaScript and WebSocket browser session. Older node releases enforce a strict YAML schema and reject unknown keys, so upgrade the node runtime before adding `browser` to `config.yaml`.
+Chrome remains the default browser engine everywhere when `browser` is omitted (or set to `browser: { engine: chrome }`). A county may opt into Camoucat in its file (no build-time or deploy-time flags) for portals that require a full JavaScript and WebSocket browser session.
 
-When a county selects `browser.engine: camoucat`, the node spawns and supervises a small Python stdio JSON-RPC sidecar embedded in `src/camoucat.ts`. Keeping the sidecar embedded inside `src/*.ts` preserves signed `mining-node.zip` self-updates and opens no loopback or network ports. Normal shutdowns, config/handler reloads, and parent exit close Camoucat through its context manager; on an RPC timeout or forced kill, the sidecar is terminated and Firefox exits when its driver pipe closes.
+When a county selects `browser.engine: camoucat`, the node spawns and supervises a small Python stdio JSON-RPC sidecar embedded in `src/camoucat.ts`. Keeping the sidecar embedded inside `src/*.ts` preserves signed `mining-node.zip` self-updates and opens no loopback or network ports. Normal shutdowns, settings/handler changes, and parent exit close Camoucat through its context manager; on an RPC timeout or forced kill, the sidecar is terminated and Firefox exits when its driver pipe closes.
 
 ### Install Camoucat
 
@@ -150,27 +183,25 @@ Camoucat 0.5.12 recommends `headless: true` on macOS and Linux (`headless: false
 
 ### Configure a Camoucat county
 
-This example stays disabled (`enabled: false`). Reviewed handlers, operator consent, unique ownership, and `SitePacer` challenge holds apply, and Camoucat sessions stay serial (concurrency 1 per county). Each `page.goto()` and `page.fetch()` acquires a `SitePacer` permit (`minGapMs`, `dailyCap`, 429 cooldowns); in-page WebSocket requests driven via `page.evaluate()` do not automatically consume a permit.
+Reviewed handlers, operator consent, unique ownership, and `SitePacer` challenge holds apply, and Camoucat sessions stay serial (concurrency 1 per county). Each `page.goto()` and `page.fetch()` acquires a `SitePacer` permit (`minGapMs`, `dailyCap`, 429 cooldowns); in-page WebSocket requests driven via `page.evaluate()` do not automatically consume a permit.
 
 ```yaml
-counties:
-  example:
-    enabled: false
-    owner: mac-studio
-    generation: 1
-    state: TX
-    site: example-publicsearch
-    hosts: [example.tx.publicsearch.us]
-    packagePath: /absolute/path/to/handler.zip
-    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-    docTypes: [DT]
-    browser:
-      engine: camoucat
-      pythonPath: /absolute/path/to/camoucat-venv/bin/python3
-      headless: true # true (recommended) | false | "virtual" (deprecated Xvfb)
-      geoip: true
-      # os: macos # optional: macos | linux | windows (defaults from host OS)
-    pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
+# counties/example.yaml
+owner: mac-studio
+generation: 1
+state: TX
+site: example-publicsearch
+hosts: [example.tx.publicsearch.us]
+packagePath: /absolute/path/to/handler.zip
+sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+docTypes: [DT]
+browser:
+  engine: camoucat
+  pythonPath: /absolute/path/to/camoucat-venv/bin/python3
+  headless: true # true (recommended) | false | "virtual" (deprecated Xvfb)
+  geoip: true
+  # os: macos # optional: macos | linux | windows (defaults from host OS)
+pacing: { minGapMs: 1500, concurrency: 1, clearChallenge: 0 }
 ```
 
 Camoucat launches with `exclude_addons=[DefaultAddons.UBO]`, `main_world_eval=True`, `telemetry=False`, and the configured `headless`, `geoip`, and `os` values. Do not combine `browser.engine: camoucat` with Chrome-only settings (`browserPath`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) or `login`. An optional `profileDir` enables a persistent Camoucat profile for the initial launch; omitting it uses a clean per-session profile. Automatic retries after a rejected profile always use a new clean per-session profile.
@@ -186,14 +217,14 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 - **Readiness signal**: Target portals such as Texas PublicSearch no longer set `globalThis.socket`. Use `{ waitForWebSocket: "frame" }` for portals such as PublicSearch that exchange text messages on startup. Wait for a text reply from the server. The browser can announce the socket before a rejected handshake or send a greeting without receiving a reply. When Firefox reports a refusal, the worker records its status privately and applies the same access and rate controls as for HTTP. A silent socket or missing connection stops the page and defers the same work for `retryMs`. Use `{ waitForWebSocket: true }` when the portal needs interaction before its first message. This mode waits only for socket creation and uses the normal retry limit on timeout. Each `page.goto()` clears buffered WebSocket frames; when requesting multiple documents on one page, pass `{ since: lastSeq }` (from `websocketFrames()` or a prior `frame.seq`) to `waitForWebSocketFrame()`.
 - **Main-world evaluation (`mw:`)**: Firefox blocks isolated-world scripts from accessing page objects. `page.fetch(url)` runs inside the page's main world using Camoucat's `mw:` prefix (blocking 3xx redirects before contacting the target via `redirect: "manual"` and preserving exact binary bytes), and `page.evaluate(expression, arg)` defaults to main-world (`mw:`) unless `{ mainWorld: false }` is passed. `page.goto()` rejects any 3xx navigation redirect (same-host or off-host) and blanks the page; because Camoucat avoids Playwright catch-all request interception to preserve browser fingerprint checks, only pass approved `hosts` URLs to `goto()`.
 - **No `cf_clearance` handoff**: Raw non-browser WebSocket and HTTP clients are refused (HTTP 403 or managed challenges) and signed page images also return 403 outside the browser. Keep the admitted Camoucat browser session as the active channel for WebSocket frame capture (`page.websocketFrames`, `page.waitForWebSocketFrame`), in-session protocol calls (`page.evaluate`), signed page downloads (`page.fetch`), and diagnostic PNGs (`page.screenshot`).
-- **Verification during navigation**. With `waitForWebSocket`, the browser waits for automatic checks such as “Performing security verification” to clear within the navigation deadline. Opening a socket alone does not clear a check. A human prompt, a Turnstile widget, an access denial or an unresolved check starts the Camoucat profile-retry policy below. Camoucat pauses the site immediately on plain HTTP 401, 402 or 407 responses and payment prompts. After a final failure, keep the hold until an operator confirms free access and advances `clearChallenge`.
+- **Verification during navigation**. With `waitForWebSocket`, the browser waits for automatic checks such as “Performing security verification” to clear within the navigation deadline. Opening a socket alone does not clear a check. A human prompt, a Turnstile widget, an access denial or an unresolved check starts the Camoucat profile-retry policy below. Camoucat pauses the site immediately on plain HTTP 401, 402 or 407 responses and payment prompts. After a final failure, keep the hold until an operator confirms free access, advances `clearChallenge` and applies it.
 - **Profile retry on blocks**. Camoucat alone retries an HTTP 403 or detected verification/CAPTCHA by closing the browser and rerunning the entire `browser.step` callback with a fresh clean profile. It makes at most three retries after the initial attempt (four attempts total). Every request still acquires a site permit. A 403 with `Retry-After` holds immediately; other intermediate 403 responses defer only the automatic 15-minute cooldown between attempts. Rendered 401, 402, 407 or 429 checks, plain 429 responses, payment restrictions, redirects and transport errors do not trigger profile retries. A persistent `profileDir` is used only by the initial launch. If every attempt is rejected, the site pauses for operator review. A later reply resolves the earlier rejection; without one, a pacing, launch, transport, or handler failure preserves the operator hold. Make callbacks safe to rerun: establish required session state on each attempt, avoid appending results to outer arrays, and call `store.saveDocument` only after the final operation that can be rejected. The worker never clicks or solves a CAPTCHA, uses CAPTCHA solvers, or rotates proxies.
 
 ## Merging page images into one PDF
 
 Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and records it in `merged.json` (`key`, `bytes`, `sha256`, `pages`, and the receipt's `receiptSha256`). Both are written create-only, like the pages and `index.json`; nothing is ever overwritten. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
 
-To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads that config (or `MINING_CONFIG`) and uses the same storage credentials as the node. On a macOS install:
+To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads the applied settings and uses the same storage credentials as the node. On a macOS install:
 
 ```bash
 cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
@@ -205,20 +236,18 @@ It prints each PDF it writes and a summary. Documents whose receipt already reco
 
 ## Publishing mortgages to Atlas
 
-A county can publish its archived mortgages to Atlas as a Mortgage group. Publishing is off unless the county has a `publish` block with `enabled: true`, and it is a dry run unless `dryRun: false`. Upgrade the node before adding `publish`, since older releases reject unknown keys.
+A county can publish its archived mortgages to Atlas as a Mortgage group. Publishing is off unless the county has a `publish` block with `enabled: true`, and it is a dry run unless `dryRun: false`.
 
 ```yaml
-counties:
-  duval:
-    publish:
-      enabled: false
-      schedule: { weekday: sun, runAt: "03:00", timeZone: America/New_York } # or { cron: "0 3 * * 0", timeZone: ... }
-      onBackfillEnd: true # also publish once when the backfill pass finishes and drains
-      atlasRepo: elephant-xyz/atlas
-      dryRun: true
-      concurrency: 1 # loans transformed at once
-      package:
-        { packagePath: /absolute/path/to/mortgage.zip, sha256: "<sha256>" } # optional
+# counties/duval.yaml
+publish:
+  enabled: false
+  schedule: { weekday: sun, runAt: "03:00", timeZone: America/New_York } # or { cron: "0 3 * * 0", timeZone: ... }
+  onBackfillEnd: true # also publish once when the backfill pass finishes and drains
+  atlasRepo: elephant-xyz/atlas
+  dryRun: true
+  concurrency: 1 # loans transformed at once
+  package: { packagePath: /absolute/path/to/mortgage.zip, sha256: "<sha256>" } # optional
 ```
 
 Before each scheduled, backfill, manual or dry run, the node checks the [latest stable elephant-cli release](https://github.com/elephant-xyz/elephant-cli/releases/latest). It automatically installs the macOS or Linux build for arm64 or x64 under `data/publish/.elephant-cli/`, verifies the archive against GitHub's SHA-256 digest and checks `--version`. The whole run, including retries and uploads, uses that release. Previous versions stay available for runs in progress. The legacy `publish.elephantCli` setting is accepted but ignored. No system installation is required.
@@ -230,12 +259,12 @@ The stage uses the `mortgage` package from the signed county-scripts release (`d
 `elephant-cli transform --input-zip <input.zip> --transform-zip <mortgage.zip> --data-group Mortgage --embed-captures --output-zip <output.zip>` runs OCR and writes the Mortgage group. The node adds a Seed group for loans with a known parcel and address. Other loans stay Seedless. The node runs `elephant-cli validate` on each ZIP, hashes the validated ZIPs into one county CAR, validates the CAR and exports the tables and Atlas page entry. When not a dry run, the CAR and tables are uploaded with `elephant-cli upload`. The node then opens or updates one ready-for-review pull request per county, on branch `mining-node/mortgage-<st>-<county>` of `atlasRepo`, with the `groups.mortgage` CIDs, loan count, change since the last publish and a field-completion summary. People review and merge it.
 
 - Uploads go to the node's own Kubo at `IPFS_API` (see [The node's IPFS node](#the-nodes-ipfs-node-kubo)). A hosted service still works with `IPFS_API` and `IPFS_API_TOKEN`, or `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
-- The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Enabling a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
+- The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Starting a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
 - Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A change to the CLI release or mortgage package triggers a fresh transform of all loans, including earlier failures. Otherwise only changed inputs are rebuilt. Nothing is uploaded while the CID equals the last publish.
 - If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
 - `POST /MortgagePublisher/<county>/status` shows the stage, `cliVersion`, counts, last publish and last error. `POST /MortgagePublisher/<county>/run` publishes now. Send `{"dryRun": true}` to build without uploading.
 
-To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled:
+To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled. The command uses the applied settings, or the file of a county that was never started:
 
 ```bash
 cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
@@ -248,16 +277,19 @@ It transforms and validates up to `--limit` loans (all without it), builds and v
 To report each county's mining status, add a `heartbeat` block. The node looks up the five-digit FIPS code by state and county in `src/fips.ts`. CLI workflows use the same county for heartbeats and Atlas. An explicit `fips` overrides the lookup.
 
 ```yaml
+# config.yaml
 heartbeat:
   url: https://<account-domain>/system/flows/heartbeat-ingest/invocations
   intervalMs: 60000
-counties:
-  dallas-or:
-    state: TX
-    fips: "48113"
 ```
 
-The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is disabled. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
+```yaml
+# counties/dallas-or.yaml
+state: TX
+fips: "48113"
+```
+
+The node detects its public IPv4 from `checkip.amazonaws.com` and rechecks it hourly. Set `ipAddress` to send a fixed address instead; while no address is known, no heartbeat is sent. Set `HEARTBEAT_API_KEY` in the node's environment. Never put the key in YAML. Every interval, the node sends one heartbeat per owned county with a known FIPS code (or per canonical FIPS and selected publication group for `dataGroups` shared-input counties; see [Shared-input multi-group mining](#shared-input-multi-group-mining)): `RUNNING` while it works, `BLOCKED` during a challenge, cooldown or hold, `COMPLETED` once a finite run without a recent schedule has finished and drained, and one `STOPPED` after a county is stopped. For single-group `prepare:` CLI workflows, see [Progress and recovery](#progress-and-recovery) below. For archive workflows, the `prepare` stage reports backfill discovery as a `DATE`, with `target_date` at `backfill.through` and `done_date` at the current cursor. For a county that saves page images, it reports the PDF merge instead, as a `COUNT`: `expected_count` is the page sets stored and `done_count` how many are merged, read from `data/merge/`. It turns `COMPLETED` when every page set is merged. A county with publishing enabled also reports three `COUNT` stages from its publisher: `transform` (documents with a PDF, loans transformed and validated), `upload` (loans in the county CAR, loans uploaded) and `publish` (loans in the CAR, loans in the open Atlas pull request). In a dry run `upload` and `publish` are `STOPPED`. A failed publish turns the county `BLOCKED`. A publish blocked on a person, such as a missing token or a replace decision, does the same after a day. The reason is in the publisher's status. Heartbeats run outside Restate. A failed heartbeat is logged and never affects mining.
 
 ## Recovery and inspection
 
@@ -299,24 +331,22 @@ Run `npm run check` and `npm test`. The check runs Oxlint, Oxfmt and strict Type
 Add a `prepare` block to select the CLI workflow for a county. Counties without it keep their existing archive and mortgage publisher. Use the same node ownership, site, host and date settings as above. The CLI workflow does not require a separate top-level handler package, digest or document types.
 
 ```yaml
-counties:
-  duval:
-    enabled: true
-    owner: studio
-    state: FL
-    site: duval-permits
-    hosts: [permits.example.org]
-    dataGroup: Permit
-    backfill: { startFrom: "2026-12-01", through: "2026-01-01" }
-    recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 1 }
-    prepare:
-      source: permits.example.org # a script built into elephant-cli
-      params: {}
-      batchSize: 10
-    publish:
-      enabled: true
-      dryRun: true
-      atlasRepo: elephant-xyz/atlas
+# counties/duval.yaml
+owner: studio
+state: FL
+site: duval-permits
+hosts: [permits.example.org]
+dataGroup: Permit
+backfill: { startFrom: "2026-12-01", through: "2026-01-01" }
+recent: { timeZone: America/New_York, runAt: "02:00", lookbackDays: 1 }
+prepare:
+  source: permits.example.org # a script built into elephant-cli
+  params: {}
+  batchSize: 10
+publish:
+  enabled: true
+  dryRun: true
+  atlasRepo: elephant-xyz/atlas
 ```
 
 `prepare.source` names a script that elephant-cli has built in, so the node stores none. It is the last folder of the script's path in [cli-configurations](https://github.com/elephant-xyz/cli-configurations), `states/<STATE>/<County>/<Data_group>/<source host>/`. State and data group come from the county's `state` and `dataGroup` (`Property Improvement`, with a space). To find new records, the node asks the script's `list` for one date at a time. This needs an elephant-cli release with `--source`.
@@ -414,7 +444,7 @@ For legacy single-group `prepare:` CLI workflows, keep both directories on persi
 
 ### Manual runs
 
-From the node's working directory, use the same configuration for a bounded preparation run or a one-off build. Repeating a date range resumes its unfinished manual run. Once complete, repeating it starts a new run. Manual preparation uses the configured gap between fetches and bypasses the shared site pacer. Avoid using it while scheduled workers use that site. The manual publisher processes any outstanding transforms before building a snapshot. A live run requires both the county and publishing to be enabled.
+From the node's working directory, use the applied settings for a bounded preparation run or a one-off build. A county that was never started is read from its file. Repeating a date range resumes its unfinished manual run. Once complete, repeating it starts a new run. Manual preparation uses the configured gap between fetches and bypasses the shared site pacer. Avoid using it while scheduled workers use that site. The manual publisher processes any outstanding transforms before building a snapshot. A live run requires a started county with publishing enabled.
 
 ```bash
 npm run prepare-run -- duval --from 2026-12-01 --to 2026-12-01 --limit 5
@@ -433,163 +463,158 @@ Opt into shared-input multi-group mode by setting `dataGroups` on a county entry
   - `ELEPHANT_CLI_CONFIGURATIONS_REF`: Inherited during `prepare --plan` when set (otherwise `elephant-cli` resolves its configured upstream ref). `planCounty` requires an immutable 40-character hex `config_commit` SHA and pins it in `HarvestFleet`, after which every `prepare`, `assemble`, `transform`, and publish CLI call explicitly sets `ELEPHANT_CLI_CONFIGURATIONS_REF=<configCommit>` so no mixed revisions can run.
   - Do **not** set `ELEPHANT_CLI_CONFIGURATIONS` for shared-input mode: a local checkout produces `config_commit: null`, which `planCounty` rejects, and conflicts with `ELEPHANT_CLI_CONFIGURATIONS_REF` execution pins.
 - Configure IPFS publication through the node's own Kubo (`IPFS_API=http://127.0.0.1:5001`, see [The node's IPFS node](#the-nodes-ipfs-node-kubo)), or a hosted service with `IPFS_API` and `IPFS_API_TOKEN` or the Filebase credentials (`FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`, `FILEBASE_BUCKET`). The CLI uploads the CAR and tables to IPFS. Keep these credentials, `ATLAS_GITHUB_TOKEN` and `HEARTBEAT_API_KEY` in the service environment.
-- The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; keep `enabled: false` (or `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
+- The live examples below show `publish.enabled: true` and `dryRun: false` to illustrate production configuration shape; do not start the county (or keep `dryRun: true`) until operator consent, manifests, credentials, and CLI compatibility are verified.
 
 ### Configuration examples
 
 **1. Shared direct CSV (`AZ/Pinal` -> `County`, `Tax`, `Sales History`):** One `assessor` source fetches each parcel CSV row once and fans out to three transforms and three canonical publications.
 
 ```yaml
-counties:
-  pinal:
-    enabled: true
-    owner: studio
-    generation: 1
-    state: AZ
-    hosts: [app1.pinal.gov]
-    dataGroups: [County, Tax, Sales History]
-    sources:
-      assessor:
-        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
-        batchSize: 10
-        timeoutMs: 300000
-        pacing: { minGapMs: 1500, concurrency: 1 }
-    publish:
-      enabled: true
-      dryRun: false
-      atlasRepo: elephant-xyz/atlas
-      schedule: { cron: "0 * * * *", timeZone: UTC }
+# counties/pinal.yaml
+owner: studio
+generation: 1
+state: AZ
+hosts: [app1.pinal.gov]
+dataGroups: [County, Tax, Sales History]
+sources:
+  assessor:
+    list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+    batchSize: 10
+    timeoutMs: 300000
+    pacing: { minGapMs: 1500, concurrency: 1 }
+publish:
+  enabled: true
+  dryRun: false
+  atlasRepo: elephant-xyz/atlas
+  schedule: { cron: "0 * * * *", timeZone: UTC }
 ```
 
 **2. Two independent date-list feeds into one publication (`CA/Sacramento` -> `Property Improvement`):** `permits_services1` and `permits_services5` run independent source workers and transforms that both hand off to one canonical `Property Improvement` publisher.
 
 ```yaml
-counties:
-  sacramento:
-    enabled: true
-    owner: studio
-    generation: 1
-    state: CA
-    hosts: [services1.arcgis.com, services5.arcgis.com]
-    dataGroups: [Property Improvement]
-    sources:
-      permits_services1:
-        hosts: [services1.arcgis.com]
-        backfill:
-          pass: initial
-          startFrom: "2026-12-01"
-          through: "2026-01-01"
-        recent:
-          timeZone: America/Los_Angeles
-          runAt: "02:00"
-          lookbackDays: 7
-        pacing:
-          minGapMs: 1500
-          concurrency: 1
-          group: { name: arcgis-sacramento, minGapMs: 1500 }
-      permits_services5:
-        hosts: [services5.arcgis.com]
-        backfill:
-          pass: initial
-          startFrom: "2026-12-01"
-          through: "2026-01-01"
-        recent:
-          timeZone: America/Los_Angeles
-          runAt: "02:00"
-          lookbackDays: 7
-        pacing:
-          minGapMs: 1500
-          concurrency: 1
-          group: { name: arcgis-sacramento, minGapMs: 1500 }
-    publish:
-      enabled: true
-      dryRun: false
-      atlasRepo: elephant-xyz/atlas
+# counties/sacramento.yaml
+owner: studio
+generation: 1
+state: CA
+hosts: [services1.arcgis.com, services5.arcgis.com]
+dataGroups: [Property Improvement]
+sources:
+  permits_services1:
+    hosts: [services1.arcgis.com]
+    backfill:
+      pass: initial
+      startFrom: "2026-12-01"
+      through: "2026-01-01"
+    recent:
+      timeZone: America/Los_Angeles
+      runAt: "02:00"
+      lookbackDays: 7
+    pacing:
+      minGapMs: 1500
+      concurrency: 1
+      group: { name: arcgis-sacramento, minGapMs: 1500 }
+  permits_services5:
+    hosts: [services5.arcgis.com]
+    backfill:
+      pass: initial
+      startFrom: "2026-12-01"
+      through: "2026-01-01"
+    recent:
+      timeZone: America/Los_Angeles
+      runAt: "02:00"
+      lookbackDays: 7
+    pacing:
+      minGapMs: 1500
+      concurrency: 1
+      group: { name: arcgis-sacramento, minGapMs: 1500 }
+publish:
+  enabled: true
+  dryRun: false
+  atlasRepo: elephant-xyz/atlas
 ```
 
 **3. Bulk feeds with offline assembly (`FL/Hillsborough` -> `County`):** Four bulk sources download into durable storage, then `DatasetAssembler` runs the manifest's `by_parcel` assembler offline using separate `assembly.<dataset>.params` and `assembly.<dataset>.timeoutMs`. Because HCPA rotates dated `allsales_*.zip` filenames on `https://downloads.hcpafl.org/`, `sources.hcpa_sales.params.url` is required and never guessed — replace the dated `allsales_09_18_2026.zip` example below with the actual current official URL before running.
 
 ```yaml
-counties:
-  hillsborough:
-    enabled: true
-    owner: studio
-    generation: 1
-    state: FL
-    hosts: [services.arcgis.com, downloads.hcpafl.org]
-    dataGroups: [County]
-    sources:
-      hcpa_parcels:
-        hosts: [services.arcgis.com]
-        timeoutMs: 600000
-        pacing: { minGapMs: 1500, concurrency: 1 }
-      hcpa_owners:
-        hosts: [services.arcgis.com]
-        timeoutMs: 600000
-        pacing: { minGapMs: 1500, concurrency: 1 }
-      hcpa_exemptions:
-        hosts: [services.arcgis.com]
-        timeoutMs: 600000
-        pacing: { minGapMs: 1500, concurrency: 1 }
-      hcpa_sales:
-        hosts: [downloads.hcpafl.org]
-        params:
-          # Dated example (allsales_09_18_2026.zip); replace with the current official URL from https://downloads.hcpafl.org/
-          url: https://downloads.hcpafl.org/allsales_09_18_2026.zip
-        timeoutMs: 600000
-        pacing: { minGapMs: 1500, concurrency: 1 }
-    assembly:
-      parcels:
-        params:
-          tax_year: 2026
-          buckets: 64
-        timeoutMs: 3600000
-    publish:
-      enabled: true
-      dryRun: false
-      atlasRepo: elephant-xyz/atlas
+# counties/hillsborough.yaml
+owner: studio
+generation: 1
+state: FL
+hosts: [services.arcgis.com, downloads.hcpafl.org]
+dataGroups: [County]
+sources:
+  hcpa_parcels:
+    hosts: [services.arcgis.com]
+    timeoutMs: 600000
+    pacing: { minGapMs: 1500, concurrency: 1 }
+  hcpa_owners:
+    hosts: [services.arcgis.com]
+    timeoutMs: 600000
+    pacing: { minGapMs: 1500, concurrency: 1 }
+  hcpa_exemptions:
+    hosts: [services.arcgis.com]
+    timeoutMs: 600000
+    pacing: { minGapMs: 1500, concurrency: 1 }
+  hcpa_sales:
+    hosts: [downloads.hcpafl.org]
+    params:
+      # Dated example (allsales_09_18_2026.zip); replace with the current official URL from https://downloads.hcpafl.org/
+      url: https://downloads.hcpafl.org/allsales_09_18_2026.zip
+    timeoutMs: 600000
+    pacing: { minGapMs: 1500, concurrency: 1 }
+assembly:
+  parcels:
+    params:
+      tax_year: 2026
+      buckets: 64
+    timeoutMs: 3600000
+publish:
+  enabled: true
+  dryRun: false
+  atlasRepo: elephant-xyz/atlas
 ```
 
 ### Identity, per-source policies, assembly parameters, and schedules
 
-- **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one enabled shared-mode entry may claim a canonical FIPS, and it cannot overlap an enabled legacy entry on the same `(FIPS, dataGroup)`.
+- **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one running shared-mode entry may claim a canonical FIPS, and it cannot overlap a running legacy entry on the same `(FIPS, dataGroup)`.
 - **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100, default 100 records per turn), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency` (records fetched at the same time: 2 by default with no upper limit, always 1 for browser and login sessions), `clearChallenge`, `group`), `requiresDisclaimer`, `proxy` (shared-mode loopback SOCKS5 proxy name; see below), and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat`, SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, combining `proxy` with any browser setting (explicit or inherited), and shared `profileDir` across planned sources.
 - **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
 - **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
 
 ### Per-source SOCKS5 proxy (shared mode only)
 
-When a specific shared-mode source must traverse a pre-approved local SSH SOCKS5 relay (for example, an operator-managed tunnel to another host on the operator's network), declare named loopback proxies at the top level of `config.yaml` and attach them per source via `counties.<entry>.sources.<sourceId>.proxy`:
+When a specific shared-mode source must traverse a pre-approved local SSH SOCKS5 relay (for example, an operator-managed tunnel to another host on the operator's network), declare named loopback proxies at the top level of `config.yaml` and attach them per source via `sources.<sourceId>.proxy` in the county's file. Run `apply` for the proxy before the county that uses it:
 
 ```yaml
+# config.yaml
 proxies:
   mac-studio:
     url: socks5://127.0.0.1:1080
+```
 
-counties:
-  pinal:
-    enabled: false
-    owner: mac-mini
-    state: AZ
-    hosts: [app1.pinal.gov]
-    dataGroups: [County, Tax, Sales History]
-    sources:
-      assessor:
-        list: /var/lib/elephant-miner/lists/pinal-parcels.csv
-        proxy: mac-studio
-        pacing: { minGapMs: 1500, concurrency: 1 }
+```yaml
+# counties/pinal.yaml
+owner: mac-mini
+state: AZ
+hosts: [app1.pinal.gov]
+dataGroups: [County, Tax, Sales History]
+sources:
+  assessor:
+    list: /var/lib/elephant-miner/lists/pinal-parcels.csv
+    proxy: mac-studio
+    pacing: { minGapMs: 1500, concurrency: 1 }
 ```
 
 - **Strict validation and isolation:**
   - Proxy URLs must be exact canonical ASCII `socks5://127.0.0.1:<port>` (`1–65535`, no leading zeros, no credentials, no host aliases such as `localhost` or `[::1]`, no `socks5h://`/`http://`, and no path, query, fragment, or whitespace). Invalid values are rejected without echoing them in error output.
-  - `proxy` is allowed only on `counties.<entry>.sources.<sourceId>` in shared mode (never county-wide or legacy). Unknown proxy names and any explicit or inherited browser configuration (`browser`, `browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) are rejected.
+  - `proxy` is allowed only on `sources.<sourceId>` in shared mode (never county-wide or legacy). Unknown proxy names and any explicit or inherited browser configuration (`browser`, `browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`) are rejected.
   - To prevent silent direct fallback from a source-ID typo, preflight rejects an unused `sources.<id>` with `proxy` whenever its effective `hosts` overlap an active unproxied source's planned host. When narrowing `dataGroups` on a multi-host county, scope `sources.<id>.hosts` to each source's own host so unselected proxied sources do not block active direct sources (on a single-host county, remove the unselected override or proxy the active source too).
   - `SourceWorker` forwards `--source-proxy <url>` **only** to `elephant-cli prepare list` and `prepare fetch` (both normal and bulk paths) for that configured source. It never sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never injects proxy settings into `params.json`, and never leaks `--source-proxy` to `prepare --plan`, `prepare assemble`, `transform`, `validate`, publishing, heartbeats, CLI release checks, or unproxied sibling sources.
   - Older `elephant-cli` builds without `--source-proxy` fail closed with no direct fallback. Use an `elephant-cli` build that supports `--source-proxy` for SOCKS5 acquisition.
-- **Route outage, backoff, config reload, and recovery:**
+- **Route outage, backoff, changed proxies, and recovery:**
   - When a proxy route is down or rejected by the CLI, `SourceWorker` stops the affected batch on the first failed call without skipping records or advancing date cursors, records observable `error`, `blockedUntil`, and `proxyFailures` on `/SourceWorker/<entry>~<sourceId>/status`, and marks only dependent shared heartbeats `BLOCKED`.
   - Consecutive route outages back off exponentially (`retryMs * 2^(attempt-1)`, capped at 24h) without spinning or stalling unrelated sources or counties. Once the tunnel returns, the next due reconcile resumes automatically from the exact stopped record/date and clears `error`, `blockedUntil`, and `proxyFailures`.
-  - Reloading `proxies.<name>.url` in `config.yaml` fences any in-flight `SourceWorker` on the old port (`Assignment changed`), clears dead-route backoff when switching to a new route (without ever bypassing a `rate_limited` hold), and does not disrupt sources using other proxies.
+  - Applying another `proxies.<name>.url` from `config.yaml` fences any in-flight `SourceWorker` on the old port (`Assignment changed`), clears dead-route backoff when switching to a new route (without ever bypassing a `rate_limited` hold), and does not disrupt sources using other proxies.
 
 #### Local-only macOS `launchd` SSH tunnel setup (off by default)
 
@@ -650,7 +675,7 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
 - **Scratch files:** `data/transform-work/` (also used while listing and fetching) and `data/assembly-work/` hold files of work in progress. They are removed when that work ends; what a crash leaves behind is garbage-collected.
 - **Earlier releases** kept fetch progress in `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`. Those files are no longer written or read by the source workers; leave them in place as the backup of that progress.
 - **Reader-based cleanup:** The county database lists every planned reader of an input ZIP (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`) in `steps`. Once all of them have completed or skipped it, the node checks active ownership and the exact location, hash and size, then deletes the ZIP. A failed deletion is retried with exponential backoff and explained in `cleanup_error` and `cleanup_retry_at` of the `records` table.
-- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus Restate state if preserving pacing/retry state) to the new owner, then enable on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
+- **Owner transfer:** Stop the county and drain the old owner, advance `generation` in `progress/owners/<county>.json` and the county's file, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus Restate state if preserving pacing/retry state) and that file to the new owner, then start it on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
 - **Configuration changes keep progress.** When the fleet pins another plan (a new `configCommit`, or other `dataGroups`), the county goes on with it. Sources, datasets and transforms are matched by their id in the plan:
   - Downloads, finished and skipped steps, cursors, open requests and outputs stay, even if a script changed. Nothing finished is fetched or transformed again.
   - Failed, blocked and rejected steps are tried again, since the change may be the fix.
@@ -670,7 +695,7 @@ The fleet checks free space on the work and archive volumes. The smaller availab
 | Below 10 GB                  | Also stop dispatching new acquisition batches. Already running work, transforms, publishing and cleanup can continue. |
 | At least 30 GB after a pause | Resume acquisition. Continue pressure cleanup until free space reaches 100 GB.                                        |
 
-The following top-level settings show the defaults. The cron schedule uses UTC. Set `garbageCollection.dryRun` to `true` to inspect scheduled sweep candidates while keeping the pressure controls active. Setting `enabled` to `false` disables this collector, its pressure controls and publication file retirement. Existing reader-based input cleanup and replacement of build workspaces still operate.
+The following settings of `config.yaml` show the defaults. The cron schedule uses UTC. Set `garbageCollection.dryRun` to `true` to inspect scheduled sweep candidates while keeping the pressure controls active. Setting `enabled` to `false` disables this collector, its pressure controls and publication file retirement. Existing reader-based input cleanup and replacement of build workspaces still operate.
 
 ```yaml
 garbageCollection:
@@ -724,9 +749,9 @@ Use the exact publication label, including spaces and capitalization. Every tran
 
 `elephant-cli prepare --plan` returns the keys for selected groups in `publication_identities`. The fleet stores them as `plan.publicationIdentities` with the pinned `configCommit`. The publisher automatically uses incremental builds for these groups. Other groups keep full ZIP-based builds.
 
-Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and node configuration and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit [keeps the county's progress](#local-storage-cleanup-and-ownership-transfer).
+Install a compatible CLI and mining node before distributing manifests with the new field. The CLI must support the new plan field, `hash --base-car`, `--base-cid`, `--identity-field`, `--no-output-zip` and `validate --expected-root`. A running county keeps its pinned plan until it replans. To adopt a newer manifest, drain the county, advance the owner generation in both the storage marker and the county's file, `apply` it and check `HarvestFleet/<nodeId>/pinnedPlan` before publishing. A new configuration commit [keeps the county's progress](#local-storage-cleanup-and-ownership-transfer).
 
-Remove any experimental `publish.carBaseline.identity` settings from node YAML. Use the same ordered fields in the manifest to preserve compatibility with existing CARs. Omit `carBaseline` entirely to use the default IPFS gateway (`https://ipfs.io`). The only node-local option is `publish.carBaseline.gateway`, an HTTPS base URL for recovery.
+Remove any experimental `publish.carBaseline.identity` settings from the county's file. Use the same ordered fields in the manifest to preserve compatibility with existing CARs. Omit `carBaseline` entirely to use the default IPFS gateway (`https://ipfs.io`). The only node-local option is `publish.carBaseline.gateway`, an HTTPS base URL for recovery.
 
 The CLI reconstructs a temporary identity index from a verified DataGroupIndex v2 CAR. It merges new and replacement records and emits a complete CAR and regenerated tables. The node checks the reported base CID, identity fields, counts and output root before proposing the result. An authorized takeover of an existing Atlas group starts from its current CID. A missing or corrupt local CAR requires a verified copy from the IPFS gateway. A mismatch with the previously confirmed Atlas head stops publication.
 
@@ -736,7 +761,7 @@ After a live identity-based build, changing or removing that manifest key or swi
 
 ### Shared-mode heartbeats
 
-`heartbeats()` emits one beat per canonical five-digit FIPS and selected publication group (`data_group` in snake_case, e.g. `sales_history` or `property_improvement`; never falls back to `mortgage`). Multiple producers for one group aggregate into one beat, shared inputs are counted once per dependent group, and failures stay isolated to dependent groups. Disabling a county sends one `STOPPED` per group after successful HTTP delivery without suppressing sibling groups.
+`heartbeats()` emits one beat per canonical five-digit FIPS and selected publication group (`data_group` in snake_case, e.g. `sales_history` or `property_improvement`; never falls back to `mortgage`). Multiple producers for one group aggregate into one beat, shared inputs are counted once per dependent group, and failures stay isolated to dependent groups. Stopping a county sends one `STOPPED` per group after successful HTTP delivery without suppressing sibling groups.
 
 - **Prepare stage:** All-`direct`/`bulk` groups report `COUNT`; all-`list` groups report `DATE` (earliest `target_date`, lagging `done_date` once every source has progressed); mixed `direct`/`bulk` + `list` groups report `COUNT` combining finite totals with discovered date-list counts while keeping status governed by every source and assembly. For bulk assembly, `prepare` tracks source archive acquisition and stays `RUNNING` (or `BLOCKED` on assembly failure/backoff) until assembly completes, while `transform`, `upload`, and `publish` scale to the assembled record count.
 - Shared-mode `stages.transform` sends only `status`, `progress_type: "COUNT"`, `expected_count`, and `done_count`. Only validated successes increment `done_count`. Inspect outcome counts and per-record reasons locally through loopback Restate ingress. Heartbeats omit reason text, error diagnostics, archive and record IDs, private details, and secrets.
@@ -863,7 +888,7 @@ curl -fsS -X POST -H 'content-type: application/json' \
 ```
 
 - **Exact fields:** `requestId` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, unique per distinct operator recovery attempt; replaying the exact same `requestId` and payload under the same active owner, generation, and pinned plan is idempotent and returns `"duplicate": true` even after a repeat rejection/block, while reusing a `requestId` with different fields fails with HTTP `409`), `county`, `owner`, `generation`, `configCommit`, `archiveId`, `expectedStatus` (`"rejected"` or `"blocked"`), and optional `expectedReason`.
-- **Guards and behavior:** Fails closed with HTTP `400` (malformed input/key), `403` (disabled county, owner/generation/storage marker mismatch, or conflicting county ownership), `404` (unknown archive/consumer), `409` (stale/missing/mismatched pinned plan, `requestId` conflict, input already deleted or being deleted, or validated output already present for `(configCommit, slotId)`), `412` (status/reason precondition mismatch), or `503` (the county is still being moved to its database). On success, resets the unknown-error attempt budget to a fresh 3 attempts, resumes a paused transform **only** when `expectedStatus` is `"blocked"` and no other blocked records remain on it (`branchResumed: true`), and immediately starts `RecordFeeder` (`woken: true`) when nothing is blocked.
+- **Guards and behavior:** Fails closed with HTTP `400` (malformed input/key), `403` (stopped county, owner/generation/storage marker mismatch, or conflicting county ownership), `404` (unknown archive/consumer), `409` (stale/missing/mismatched pinned plan, `requestId` conflict, input already deleted or being deleted, or validated output already present for `(configCommit, slotId)`), `412` (status/reason precondition mismatch), or `503` (the county is still being moved to its database). On success, resets the unknown-error attempt budget to a fresh 3 attempts, resumes a paused transform **only** when `expectedStatus` is `"blocked"` and no other blocked records remain on it (`branchResumed: true`), and immediately starts `RecordFeeder` (`woken: true`) when nothing is blocked.
 
 #### Redoing finished records
 
