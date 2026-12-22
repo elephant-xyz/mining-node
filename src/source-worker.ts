@@ -119,6 +119,8 @@ const LIST_CHUNK = 1000;
 const TURN_ROWS = 100;
 const TURN_MS = 60_000;
 const PAUSE_CHECK_MS = 5_000;
+// How long a source goes from turn to turn before the fleet looks at it again.
+const ON_ITS_OWN_MS = 3_600_000;
 
 const inRun = ({ sourceId, configCommit, runId }: Run) =>
   and(
@@ -349,6 +351,9 @@ export function sourceWorker(
       msg: { c: SharedCounty; plan: CountyPlan },
     ) => void;
     dispatchAssembly: (ctx: r.ObjectContext, msg: AssemblyRunInput) => void;
+    /** Whether the last fleet pass would start no source, for the same reasons. */
+    onHold: () => boolean;
+    nextTurn: (ctx: r.ObjectContext, input: SourceInput) => void;
     done: (ctx: r.ObjectContext, result: SourceCompletion) => void;
   },
 ) {
@@ -402,6 +407,7 @@ export function sourceWorker(
           };
           let retryMs = c.retryMs;
           let retryable = false;
+          let next: SourceInput | undefined;
           try {
             if (!c.enabled || !planned) return;
             // The previous release's calls can arrive before its progress has.
@@ -455,6 +461,9 @@ export function sourceWorker(
               delete s.error;
             }
             const now = await ctx.date.now();
+            const { assignedAt = now } = input;
+            if (now - assignedAt < ON_ITS_OWN_MS)
+              next = { ...input, assignedAt };
             if ((s.blockedUntil ?? 0) > now) return void ctx.set("status", s);
             delete s.blockedUntil;
 
@@ -927,7 +936,14 @@ export function sourceWorker(
             s.blockedUntil = (await ctx.date.now()) + retryMs;
             await saveProgress();
           } finally {
-            if (!retryable) deps.done(ctx, result);
+            // The fleet can take a minute to answer, and the site would idle.
+            // Nothing is journaled before either call: after a rollback the
+            // previous release has to be able to replay this turn.
+            if (!retryable) {
+              if (result.again && next && !deps.onHold())
+                deps.nextTurn(ctx, next);
+              else deps.done(ctx, result);
+            }
           }
         },
       ),

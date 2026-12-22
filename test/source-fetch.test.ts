@@ -37,6 +37,7 @@ import {
   tmpRoot,
   writeOwner,
   type HarnessHooks,
+  type RuntimeHarness,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -574,6 +575,66 @@ test("losing the assignment or disk space in mid-turn starts nothing new and kee
   assert.deepEqual(full.fetched, ["1", "2"]);
   assert.equal(full.db.select().from(records).all().length, 2);
   assert.equal(checks, 1);
+});
+
+/** What a source does after a round: starts the next one, or asks the fleet. */
+const afterRound = (h: RuntimeHarness) => {
+  const { to, method, input } = h.sent.at(-1)!;
+  assert.ok(
+    ["SourceWorker/advance", "HarvestFleet/sourceDone"].includes(
+      `${to}/${method}`,
+    ),
+  );
+  return { goesOn: to === "SourceWorker", input };
+};
+
+test("a source goes on by itself for an hour, then asks the fleet", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4", "5"],
+    source: { batchSize: 1 },
+  });
+  const nextRound = async (afterMs: number) => {
+    const { goesOn, input } = afterRound(n.h);
+    assert.ok(goesOn);
+    n.h.advanceClock(afterMs);
+    await n.h.invoke("SourceWorker", "pinal~assessor", "advance", input);
+  };
+  await n.advance();
+  await nextRound(1_800_000);
+  await nextRound(1_799_000);
+  await nextRound(1000);
+  assert.deepEqual(afterRound(n.h), {
+    goesOn: false,
+    input: { name: "pinal", sourceId: "assessor", again: true },
+  });
+  assert.deepEqual(n.fetched, ["1", "2", "3", "4"]);
+
+  // With nothing left it does not wait for the hour.
+  await n.advance();
+  assert.deepEqual(afterRound(n.h), {
+    goesOn: false,
+    input: { name: "pinal", sourceId: "assessor", again: false },
+  });
+});
+
+test("a source goes on by itself only while the fleet would still start one", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1", "2", "3"],
+    source: { batchSize: 1 },
+  });
+  const pass = (level: string) => {
+    n.h.stores.set(
+      "GarbageCollector::studio",
+      new Map([["status", { diskPressure: { level } }]]),
+    );
+    return n.h.invoke("HarvestFleet", "studio", "reconcile");
+  };
+  await pass("critical");
+  await n.advance();
+  assert.equal(afterRound(n.h).goesOn, false);
+  await pass("low");
+  await n.advance();
+  assert.equal(afterRound(n.h).goesOn, true);
 });
 
 const datedPlan: CountyPlan = {

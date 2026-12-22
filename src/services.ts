@@ -169,6 +169,7 @@ export function services(
     }
   }
   const starts = new Map<string, Promise<number>>();
+  let onHold = false;
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
   const sourceGate = (target: PacingTarget, check: () => Promise<void>) =>
     options?.gate
@@ -622,6 +623,9 @@ export function services(
     },
     dispatchRecords: feedRecords,
     dispatchAssembly,
+    onHold: () => onHold,
+    nextTurn: (ctx, input) =>
+      ctx.objectSendClient(sources, ctx.key).advance(input),
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
@@ -828,6 +832,7 @@ export function services(
                   ctx.clear(key);
                 else busy = true;
               }
+              onHold = true;
               ctx.set("status", {
                 draining: true,
                 version,
@@ -844,6 +849,7 @@ export function services(
         const diskPaused = await ctx
           .objectClient(gc.collector, cfg.nodeId)
           .check(garbageCollectionConfig(cfg));
+        onHold = diskPaused;
         const legacyState = await readPacers(
           ctx,
           Object.values(cfg.counties).filter(

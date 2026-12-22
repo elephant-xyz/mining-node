@@ -135,6 +135,15 @@ const popSourceDone = (ctx: { sent: { method: string; input: unknown }[] }) => {
   return done.input;
 };
 
+/** The next round, which a source with more to fetch starts by itself. */
+const popNextRound = (ctx: { sent: { method: string; input: unknown }[] }) => {
+  assert.ok(!ctx.sent.some((s) => s.method === "sourceDone"));
+  const next = ctx.sent.findLast((s) => s.method === "advance");
+  assert.ok(next, "expected the source to go on");
+  ctx.sent.length = 0;
+  return next.input;
+};
+
 const COMMIT_A = "a".repeat(40);
 const COMMIT_B = "b".repeat(40);
 const openGate = () => ({
@@ -1425,19 +1434,17 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
     s1Status.error || s1Status.blockedUntil || (s1Status.prepared ?? 0) === 0,
   );
 
-  // Deliver completions: permits_services5 has another backfill day (again: true).
+  // Both go on to their other backfill day; after that services1 can only wait.
+  await sourceWorker.advance(w1, popNextRound(w1));
   await fleet.sourceDone(ctx, popSourceDone(w1));
-  await fleet.sourceDone(ctx, popSourceDone(w5));
 
-  // Challenge permits_services1's site ONLY; permits_services5 still schedules and fetches day 2!
+  // Challenge permits_services1's site ONLY; permits_services5 fetches day 2!
   siteStatuses["sacramento~permits_services1"] = { challengedAt: 0 };
   ctx.sent.length = 0;
+  ctx.tick(60000);
   await fleet.reconcile(ctx);
-  assert.deepEqual(
-    ctx.sent.map((s) => s.key),
-    ["sacramento~permits_services5"],
-  );
-  await sourceWorker.advance(w5, ctx.sent[0].input);
+  assert.equal(ctx.sent.length, 0);
+  await sourceWorker.advance(w5, popNextRound(w5));
   assert.deepEqual(fetchedBySource.get("permits_services5"), [
     "permits_services5:2026-12-02:1",
     "permits_services5:2026-12-01:1",
@@ -1446,7 +1453,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   // Clear challenge on s1, fix s1, and verify s1 recovers independently.
   failS1 = false;
   delete siteStatuses["sacramento~permits_services1"];
-  await fleet.sourceDone(ctx, w5.sent.at(-1)!.input);
+  await fleet.sourceDone(ctx, popSourceDone(w5));
   ctx.sent.length = 0;
   ctx.tick(60000);
   await fleet.reconcile(ctx);
@@ -1888,7 +1895,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
   await fleet.reconcile(fleetCtx);
   const advanceA = fleetCtx.sent.shift()!.input;
   await sourceWorker.advance(workerCtx, advanceA);
-  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  const nextA = popNextRound(workerCtx);
   const [recordA1, ...others] = await deliveries();
   assert.equal(others.length, 0);
   assert.equal(recordA1.pin, SHARED_PREFIX_A);
@@ -1902,6 +1909,11 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
     join(root, "progress", "owners", "pinal.json"),
     JSON.stringify({ nodeId: "studio", generation: 2 }),
   );
+  // The round that was already on its way fetches nothing and hands back.
+  await sourceWorker.advance(workerCtx, nextA);
+  assert.equal((await deliveries()).length, 1);
+  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  fleetCtx.tick(3_600_000);
   fleetCtx.sent.length = 0;
   await fleet.reconcile(fleetCtx);
   const advanceB = fleetCtx.sent.find(
