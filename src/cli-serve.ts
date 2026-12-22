@@ -4,15 +4,14 @@
 // generation (`fetch` for shared-input HTTP `prepare fetch`, `compute` for
 // non-OCR shared-input `transform` and per-record ZIP `validate`). All other
 // commands stay one-shot `execFile`.
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { availableParallelism } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 
 export type ServeRole = "fetch" | "compute";
 export type ServeCapability = "prepare.fetch" | "transform" | "validate";
 export type ServeRoute = { role: ServeRole; capability: ServeCapability };
-
 export type CliResult = { ok: boolean; report: unknown };
 
 export class CliTransportError extends Error {
@@ -29,7 +28,13 @@ export class CliTransportError extends Error {
   }
 }
 
-class HandshakeUnsupportedError extends Error {}
+class HandshakeUnsupportedError extends Error {
+  readonly timedOut: boolean;
+  constructor(message: string, timedOut = false) {
+    super(message);
+    this.timedOut = timedOut;
+  }
+}
 
 const CLI_BINARY = Symbol("elephantCliBinary");
 
@@ -50,20 +55,21 @@ export function cliBinaryOf(fn: unknown): string | undefined {
   return (fn as unknown as Record<symbol, string | undefined>)[CLI_BINARY];
 }
 
-// ---- Environment & Configuration -------------------------------------------
+// ---- Environment & Tuning --------------------------------------------------
 
 const DISABLED_VALUES = new Set(["0", "false", "off", "no"]);
 
 export function isServeEnabled(env?: NodeJS.ProcessEnv): boolean {
   const raw = env?.ELEPHANT_CLI_SERVE ?? process.env.ELEPHANT_CLI_SERVE;
-  if (raw === undefined) return true;
-  return !DISABLED_VALUES.has(raw.trim().toLowerCase());
+  return raw === undefined || !DISABLED_VALUES.has(raw.trim().toLowerCase());
 }
 
 export type ServeTuning = {
   fetchThreads?: number;
   computeThreads?: number;
   handshakeTimeoutMs?: number;
+  handshakeTimeoutRetryMs?: number;
+  clientTimeoutMarginMs?: number;
   maxFrameBytes?: number;
   maxRequests?: number;
   maxAgeMs?: number;
@@ -73,6 +79,7 @@ export type ServeTuning = {
   shutdownGraceMs?: number;
   killGraceMs?: number;
   readRssBytes?: (pid: number) => Promise<number | null>;
+  spawn?: typeof spawn;
 };
 
 let testOverrides: ServeTuning | null = null;
@@ -81,19 +88,7 @@ export function configureCliServeForTest(overrides: ServeTuning | null): void {
   testOverrides = overrides;
 }
 
-function parsePositiveInt(
-  raw: string | undefined,
-  fallback: number,
-  max: number,
-): number {
-  if (!raw || !/^[1-9]\d{0,9}$/.test(raw.trim())) return fallback;
-  const n = Number(raw.trim());
-  return Number.isSafeInteger(n) && n >= 1 ? Math.min(n, max) : fallback;
-}
-
-type ResolvedTuning = Required<Omit<ServeTuning, "readRssBytes">> & {
-  readRssBytes: (pid: number) => Promise<number | null>;
-};
+type ResolvedTuning = Required<ServeTuning>;
 
 async function readLinuxRssBytes(pid: number): Promise<number | null> {
   if (process.platform !== "linux") return null;
@@ -108,78 +103,42 @@ async function readLinuxRssBytes(pid: number): Promise<number | null> {
 
 function resolvedTuning(): ResolvedTuning {
   const o = testOverrides ?? {};
-  const defaultCompute = Math.min(8, Math.max(2, availableParallelism()));
   return {
-    fetchThreads:
-      o.fetchThreads ??
-      parsePositiveInt(process.env.ELEPHANT_CLI_SERVE_FETCH_THREADS, 16, 128),
-    computeThreads:
-      o.computeThreads ??
-      parsePositiveInt(
-        process.env.ELEPHANT_CLI_SERVE_COMPUTE_THREADS,
-        defaultCompute,
-        64,
-      ),
+    fetchThreads: o.fetchThreads ?? 128,
+    computeThreads: o.computeThreads ?? Math.max(8, availableParallelism()),
     handshakeTimeoutMs: o.handshakeTimeoutMs ?? 10_000,
+    handshakeTimeoutRetryMs: o.handshakeTimeoutRetryMs ?? 15 * 60 * 1000,
+    clientTimeoutMarginMs: o.clientTimeoutMarginMs ?? 15_000,
     maxFrameBytes: o.maxFrameBytes ?? 256 * 1024 * 1024,
-    maxRequests:
-      o.maxRequests ??
-      parsePositiveInt(
-        process.env.ELEPHANT_CLI_SERVE_MAX_REQUESTS,
-        10_000,
-        1_000_000,
-      ),
-    maxAgeMs:
-      o.maxAgeMs ??
-      parsePositiveInt(
-        process.env.ELEPHANT_CLI_SERVE_MAX_AGE_MS,
-        6 * 60 * 60 * 1000,
-        7 * 24 * 60 * 60 * 1000,
-      ),
-    maxRssBytes:
-      o.maxRssBytes ??
-      parsePositiveInt(process.env.ELEPHANT_CLI_SERVE_MAX_RSS_MB, 2048, 65536) *
-        1024 *
-        1024,
+    maxRequests: o.maxRequests ?? 10_000,
+    maxAgeMs: o.maxAgeMs ?? 6 * 60 * 60 * 1000,
+    maxRssBytes: o.maxRssBytes ?? 2 * 1024 ** 3,
     rssCheckInterval: o.rssCheckInterval ?? 100,
     idleTimeoutMs: o.idleTimeoutMs ?? 15 * 60 * 1000,
     shutdownGraceMs: o.shutdownGraceMs ?? 5_000,
     killGraceMs: o.killGraceMs ?? 2_000,
     readRssBytes: o.readRssBytes ?? readLinuxRssBytes,
+    spawn: o.spawn ?? spawn,
   };
 }
 
 // ---- Command Routing -------------------------------------------------------
 
 const OCR_TRANSFORM_RE = /(?:^|[-_])(?:mortgage|ocr)(?:$|[-_])/i;
-const VALIDATE_VALUE_FLAGS = new Set([
-  "--output-csv",
-  "-o",
-  "--expected-root",
-  "--max-errors",
-  "--schema-dir",
-  "--concurrency",
-  "--threads",
-  "--format",
-]);
 
 function hasFlag(args: readonly string[], flag: string): boolean {
   const prefix = flag + "=";
-  for (let i = 1; i < args.length; i++) {
-    const token = args[i];
-    if (token === "--") break;
-    if (token === flag || token.startsWith(prefix)) return true;
+  for (let i = 1; i < args.length && args[i] !== "--"; i++) {
+    if (args[i] === flag || args[i].startsWith(prefix)) return true;
   }
   return false;
 }
 
 function flagValue(args: readonly string[], flag: string): string | undefined {
   const prefix = flag + "=";
-  for (let i = 1; i < args.length; i++) {
-    const token = args[i];
-    if (token === "--") break;
-    if (token === flag) return args[i + 1];
-    if (token.startsWith(prefix)) return token.slice(prefix.length);
+  for (let i = 1; i < args.length && args[i] !== "--"; i++) {
+    if (args[i] === flag) return args[i + 1];
+    if (args[i].startsWith(prefix)) return args[i].slice(prefix.length);
   }
   return undefined;
 }
@@ -188,31 +147,18 @@ function flagValue(args: readonly string[], flag: string): string | undefined {
  * Decides whether a CLI invocation should run on a persistent `serve` worker
  * (`fetch` or `compute`) or stay one-shot `execFile` (`null`).
  *
- * Routed to `fetch`:
- *   - Shared-input HTTP `prepare fetch` (no `--cdp-url`, `--bidi-url`,
- *     `--prepare-zip`, or `--data-group`).
- *
- * Routed to `compute`:
- *   - Shared-input non-OCR `transform` (has `--transform <id>`, no
- *     `--transform-zip` or `--data-group`, and `<id>` is not mortgage/OCR so
- *     `mac-ocr` subprocess isolation is preserved).
- *   - Per-record ZIP `validate` (exactly one positional ending in `.zip`, no
- *     `.car` arguments, no `--expected-root`, and no `--output-csv -`).
- *
- * Kept one-shot (`null`):
- *   - `prepare --plan`, `prepare list`, `prepare assemble`, CDP/BiDi/legacy
- *     `prepare fetch`
- *   - Legacy `--transform-zip` / `--data-group` and mortgage/OCR transforms
- *   - CAR `validate`, `--output-csv -`, directory/non-ZIP `validate`
- *   - `hash`, `export-tables`, `upload`, `units`, `learn-selectors`, `update`
+ * - `fetch`: shared-input HTTP `prepare fetch` (no `--cdp-url`, `--bidi-url`,
+ *   `--prepare-zip`, or `--data-group`).
+ * - `compute`: shared-input non-OCR `transform` (has `--transform <id>`, no
+ *   `--transform-zip` or `--data-group`, `<id>` not mortgage/OCR to keep
+ *   `mac-ocr` subprocess isolation) and per-record ZIP `validate` (`args[1]`
+ *   ending in `.zip`, no `.car`, `--expected-root`, or `-` / `=-`).
  */
 export function routeCliCommand(args: readonly string[]): ServeRoute | null {
-  if (args.length === 0) return null;
   const cmd = args[0];
-
   if (cmd === "prepare") {
-    if (args[1] !== "fetch") return null;
     if (
+      args[1] !== "fetch" ||
       hasFlag(args, "--cdp-url") ||
       hasFlag(args, "--bidi-url") ||
       hasFlag(args, "--prepare-zip") ||
@@ -221,61 +167,29 @@ export function routeCliCommand(args: readonly string[]): ServeRoute | null {
       return null;
     return { role: "fetch", capability: "prepare.fetch" };
   }
-
   if (cmd === "transform") {
     if (hasFlag(args, "--transform-zip") || hasFlag(args, "--data-group"))
       return null;
-    const transformId = flagValue(args, "--transform");
-    if (!transformId || transformId.startsWith("-")) return null;
-    if (OCR_TRANSFORM_RE.test(transformId)) return null;
+    const id = flagValue(args, "--transform");
+    if (!id || id.startsWith("-") || OCR_TRANSFORM_RE.test(id)) return null;
     return { role: "compute", capability: "transform" };
   }
-
   if (cmd === "validate") {
-    const positionals: string[] = [];
-    let endOfFlags = false;
+    const input = args[1];
+    if (!input || input.startsWith("-") || !/\.zip$/i.test(input)) return null;
     for (let i = 1; i < args.length; i++) {
       const token = args[i];
-      if (!endOfFlags && token === "--") {
-        endOfFlags = true;
-        continue;
-      }
-      if (!endOfFlags && token.startsWith("-")) {
-        if (token === "--expected-root" || token.startsWith("--expected-root="))
-          return null;
-        if (token === "--output-csv" || token === "-o") {
-          const val = args[i + 1];
-          if (val === undefined || val === "-") return null;
-          if (/\.car$/i.test(val)) return null;
-          i++;
-          continue;
-        }
-        if (token.startsWith("--output-csv=")) {
-          const val = token.slice("--output-csv=".length);
-          if (val === "-") return null;
-          continue;
-        }
-        if (token.includes("=")) {
-          const eqIdx = token.indexOf("=");
-          if (/\.car$/i.test(token.slice(eqIdx + 1))) return null;
-          continue;
-        }
-        if (VALIDATE_VALUE_FLAGS.has(token)) {
-          const val = args[i + 1];
-          if (val !== undefined && /\.car$/i.test(val)) return null;
-          i++;
-          continue;
-        }
-        continue;
-      }
-      if (/\.car$/i.test(token)) return null;
-      positionals.push(token);
+      if (
+        token === "-" ||
+        token.endsWith("=-") ||
+        token === "--expected-root" ||
+        token.startsWith("--expected-root=") ||
+        /\.car$/i.test(token)
+      )
+        return null;
     }
-    if (positionals.length !== 1 || !/\.zip$/i.test(positionals[0]))
-      return null;
     return { role: "compute", capability: "validate" };
   }
-
   return null;
 }
 
@@ -330,63 +244,21 @@ function isUnsupportedInServe(report: unknown): boolean {
   );
 }
 
-function cleanEnvOverrides(
-  env?: NodeJS.ProcessEnv,
-): Record<string, string> | undefined {
-  if (!env) return undefined;
-  let out: Record<string, string> | undefined;
-  for (const [k, v] of Object.entries(env)) {
-    if (typeof v === "string") {
-      out ??= {};
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
 // ---- Single `elephant-cli serve` Worker Process ----------------------------
 
-const TRANSIENT_SPAWN_CODES = new Set([
-  "EAGAIN",
-  "EMFILE",
-  "ENFILE",
-  "ENOMEM",
-  "EBUSY",
-]);
-
-type HandshakeInfo = {
-  protocol: 1;
-  version?: string;
-  capabilities: Set<string> | null;
-};
-
-type ServeResponse = {
-  exitCode: number;
-  report: unknown;
-  stderr: string;
-};
-
+type ServeResponse = { exitCode: number; report: unknown; stderr: string };
 type PendingRequest = {
   resolve: (res: ServeResponse) => void;
   reject: (err: Error) => void;
   timer?: NodeJS.Timeout;
 };
 
-const MAX_STDERR_BYTES = 64 * 1024;
 const liveWorkers = new Set<ServeWorker>();
-let processHooksInstalled = false;
-let closingOnBeforeExit = false;
+let exitHookInstalled = false;
 
-function installProcessHooks() {
-  if (processHooksInstalled) return;
-  processHooksInstalled = true;
-  process.on("beforeExit", () => {
-    if (liveWorkers.size === 0 || closingOnBeforeExit) return;
-    closingOnBeforeExit = true;
-    void closeCliWorkers().finally(() => {
-      closingOnBeforeExit = false;
-    });
-  });
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
   process.on("exit", () => {
     for (const worker of liveWorkers) worker.killImmediately();
   });
@@ -394,12 +266,11 @@ function installProcessHooks() {
 
 class ServeWorker {
   readonly role: ServeRole;
-  readonly threads: number;
-  readonly startedAt: number;
-  readonly readyPromise: Promise<HandshakeInfo>;
+  readonly startedAt = Date.now();
+  readonly readyPromise: Promise<void>;
 
   capabilities: Set<string> | null = null;
-  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly child: ChildProcess;
   private readonly tuning: ResolvedTuning;
   private readonly onRetire: (worker: ServeWorker) => void;
   private state: "starting" | "ready" | "draining" | "closed" = "starting";
@@ -410,21 +281,16 @@ class ServeWorker {
   private rssExceeded = false;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly timedOutIds = new Set<number>();
-  private readonly writeQueue: string[] = [];
-  private writing = false;
-  private endStdinAfterFlush = false;
   private stdoutChunks: Buffer[] = [];
   private stdoutBytes = 0;
-  private stderrChunks: Buffer[] = [];
-  private stderrBytes = 0;
+  private stderrTail = "";
   private handshakeTimer: NodeJS.Timeout | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
   private graceTimer: NodeJS.Timeout | undefined;
   private killTimer: NodeJS.Timeout | undefined;
   private forceTimer: NodeJS.Timeout | undefined;
-  private resolveReady!: (info: HandshakeInfo) => void;
+  private resolveReady!: () => void;
   private rejectReady!: (err: Error) => void;
-  private readySettled = false;
   private resolveExit!: () => void;
   private readonly exitPromise: Promise<void>;
   private drainPromise: Promise<void> | undefined;
@@ -436,59 +302,45 @@ class ServeWorker {
     tuning: ResolvedTuning,
     onRetire: (worker: ServeWorker) => void,
   ) {
-    installProcessHooks();
+    installExitHook();
     this.role = role;
-    this.threads = threads;
     this.tuning = tuning;
     this.onRetire = onRetire;
-    this.startedAt = Date.now();
 
-    this.readyPromise = new Promise<HandshakeInfo>((res, rej) => {
+    this.readyPromise = new Promise<void>((res, rej) => {
       this.resolveReady = res;
       this.rejectReady = rej;
     });
-    // Prevent unhandled rejection if caller detaches before awaiting.
     this.readyPromise.catch(() => {});
 
     this.exitPromise = new Promise<void>((res) => {
       this.resolveExit = res;
     });
 
-    this.child = spawn(binary, ["serve", "--threads", String(threads)], {
+    this.child = tuning.spawn(binary, ["serve", "--threads", String(threads)], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     liveWorkers.add(this);
 
-    this.child.stdout.on("data", (chunk: Buffer) => this.onStdoutData(chunk));
-    this.child.stderr.on("data", (chunk: Buffer) => this.onStderrData(chunk));
-    this.child.stdin.on("error", (err) => {
-      if (this.state === "closed") return;
-      this.abort(
-        new CliTransportError(
-          `elephant-cli serve ${this.role} stdin error: ${err.message}`,
-          { code: (err as NodeJS.ErrnoException).code ?? "EPIPE", cause: err },
-        ),
-      );
-    });
+    // Attach error/lifecycle handlers before accessing stdio streams: under
+    // EMFILE, Node's spawn() returns a ChildProcess with undefined stdio and
+    // emits 'error' asynchronously.
     this.child.on("error", (err) => {
       const code = (err as NodeJS.ErrnoException).code;
-      if (this.state === "starting") {
-        const mapped =
-          code && TRANSIENT_SPAWN_CODES.has(code)
-            ? new CliTransportError(
-                `elephant-cli serve ${this.role} spawn failed: ${err.message}`,
-                { code, cause: err },
-              )
-            : err;
-        this.failStartup(mapped);
-        return;
-      }
-      this.abort(
-        new CliTransportError(
-          `elephant-cli serve ${this.role} process error: ${err.message}`,
-          { code: code ?? "EPIPE", cause: err },
-        ),
+      const wrapped = new CliTransportError(
+        `elephant-cli serve ${this.role} process error: ${err.message}`,
+        { code: code ?? "EPIPE", cause: err },
       );
+      if (this.state === "starting") {
+        this.failStartup(wrapped);
+      } else {
+        this.abort(wrapped);
+      }
+      if (!this.child.pid) {
+        this.exited = true;
+        liveWorkers.delete(this);
+        this.resolveExit();
+      }
     });
     this.child.on("exit", () => {
       this.exited = true;
@@ -498,10 +350,38 @@ class ServeWorker {
       this.onClose(code, signal);
     });
 
+    if (!this.child.stdin || !this.child.stdout || !this.child.stderr) {
+      this.exited = true;
+      liveWorkers.delete(this);
+      this.failStartup(
+        new CliTransportError(
+          `elephant-cli serve ${this.role} failed to open stdio pipes`,
+          { code: "EMFILE" },
+        ),
+      );
+      this.resolveExit();
+      return;
+    }
+
+    this.child.stdout.on("data", (chunk: Buffer) => this.onStdoutData(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-300);
+    });
+    this.child.stdin.on("error", (err) => {
+      if (this.state === "closed") return;
+      this.abort(
+        new CliTransportError(
+          `elephant-cli serve ${this.role} stdin error: ${err.message}`,
+          { code: (err as NodeJS.ErrnoException).code ?? "EPIPE", cause: err },
+        ),
+      );
+    });
+
     this.handshakeTimer = setTimeout(() => {
       this.failStartup(
         new HandshakeUnsupportedError(
-          `elephant-cli serve ${this.role} handshake timed out after ${tuning.handshakeTimeoutMs}ms`,
+          `handshake timed out after ${tuning.handshakeTimeoutMs}ms`,
+          true,
         ),
       );
     }, tuning.handshakeTimeoutMs);
@@ -549,11 +429,10 @@ class ServeWorker {
     timeoutMs: number,
     env?: NodeJS.ProcessEnv,
   ): Promise<ServeResponse> {
-    if (this.state !== "ready") {
+    if (this.state !== "ready" || !this.child.stdin) {
       return Promise.reject(
         new CliTransportError(
           `elephant-cli serve ${this.role} worker is ${this.state}`,
-          { code: "EPIPE" },
         ),
       );
     }
@@ -561,33 +440,25 @@ class ServeWorker {
     this.totalRequests++;
     this.clearIdleTimer();
 
-    const payload: Record<string, unknown> = { id, args };
-    const cleanEnv = cleanEnvOverrides(env);
-    if (cleanEnv) payload.env = cleanEnv;
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0)
-      payload.timeout_ms = Math.ceil(timeoutMs);
-
-    const line = JSON.stringify(payload) + "\n";
+    const timeout_ms =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.ceil(timeoutMs)
+        : undefined;
+    // JSON.stringify omits undefined keys at both top-level and inside `env`.
+    const line = JSON.stringify({ id, args, env, timeout_ms }) + "\n";
 
     return new Promise<ServeResponse>((resolveReq, rejectReq) => {
       const req: PendingRequest = { resolve: resolveReq, reject: rejectReq };
-      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-        req.timer = setTimeout(() => this.onRequestTimeout(id), timeoutMs);
+      if (timeout_ms !== undefined) {
+        // Give `serve` a margin past `timeout_ms` so CLI-enforced timeouts
+        // return their normal exit-2 report (preserving one-shot parity); the
+        // client watchdog fires only if the worker itself hangs.
+        const watchdogMs = timeout_ms + this.tuning.clientTimeoutMarginMs;
+        req.timer = setTimeout(() => this.onRequestTimeout(id), watchdogMs);
       }
       this.pending.set(id, req);
       this.updateRef();
-      try {
-        this.enqueueWrite(line);
-      } catch (err) {
-        this.pending.delete(id);
-        if (req.timer) clearTimeout(req.timer);
-        this.updateRef();
-        rejectReq(
-          err instanceof Error
-            ? err
-            : new CliTransportError(String(err), { code: "EPIPE" }),
-        );
-      }
+      this.child.stdin!.write(line, "utf8");
     });
   }
 
@@ -614,23 +485,20 @@ class ServeWorker {
       }, options.forceAfterMs);
       this.forceTimer.unref();
     }
-    if (this.drainPromise) return this.drainPromise;
-
-    this.state = "draining";
-    this.clearIdleTimer();
-    this.endStdinAfterFlush = true;
-    if (
-      !this.writing &&
-      this.writeQueue.length === 0 &&
-      !this.child.stdin.writableEnded &&
-      !this.child.stdin.destroyed
-    ) {
-      this.child.stdin.end();
+    if (!this.drainPromise) {
+      this.state = "draining";
+      this.clearIdleTimer();
+      const stdin = this.child.stdin;
+      if (stdin && !stdin.writableEnded && !stdin.destroyed) stdin.end();
+      this.updateRef();
+      this.drainPromise = this.exitPromise;
     }
-    this.updateRef();
     if (this.pending.size === 0) this.armExitGrace();
-    this.drainPromise = this.exitPromise;
     return this.drainPromise;
+  }
+
+  private isClosed(): boolean {
+    return this.state === "closed";
   }
 
   private onRequestTimeout(id: number) {
@@ -645,14 +513,12 @@ class ServeWorker {
       ),
     );
     this.onRetire(this);
+    this.updateRef();
     void this.drain();
   }
 
   private failStartup(err: Error) {
-    if (!this.readySettled) {
-      this.readySettled = true;
-      this.rejectReady(err);
-    }
+    this.rejectReady(err);
     this.abort(
       err instanceof CliTransportError
         ? err
@@ -668,19 +534,15 @@ class ServeWorker {
     this.clearAllTimers();
     this.onRetire(this);
     this.state = "closed";
-    this.writeQueue.length = 0;
 
-    if (!this.readySettled) {
-      this.readySettled = true;
-      this.rejectReady(err);
-    }
+    this.rejectReady(err);
     for (const [id, req] of this.pending) {
       this.pending.delete(id);
       if (req.timer) clearTimeout(req.timer);
       req.reject(err);
     }
     try {
-      this.child.stdin.destroy();
+      this.child.stdin?.destroy();
     } catch {}
     if (!this.exited) {
       try {
@@ -700,19 +562,16 @@ class ServeWorker {
     this.onRetire(this);
     const prevState = this.state;
     this.state = "closed";
-    const stderrTail = this.stderrText();
+    const tail = this.stderrTail.trim();
 
-    if (!this.readySettled) {
-      this.readySettled = true;
-      this.rejectReady(
-        new HandshakeUnsupportedError(
-          `elephant-cli serve ${this.role} exited before handshake (code=${code}, signal=${signal})${stderrTail ? `: ${stderrTail}` : ""}`,
-        ),
-      );
-    }
+    this.rejectReady(
+      new HandshakeUnsupportedError(
+        `exited before handshake (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`,
+      ),
+    );
     if (this.pending.size > 0) {
       const err = new CliTransportError(
-        `elephant-cli serve ${this.role} exited unexpectedly while ${this.pending.size} request(s) were in flight (code=${code}, signal=${signal}, state=${prevState})${stderrTail ? `: ${stderrTail}` : ""}`,
+        `elephant-cli serve ${this.role} exited unexpectedly while ${this.pending.size} request(s) were in flight (code=${code}, signal=${signal}, state=${prevState})${tail ? `: ${tail}` : ""}`,
         { code: "ECONNRESET" },
       );
       for (const [id, req] of this.pending) {
@@ -724,96 +583,32 @@ class ServeWorker {
     this.resolveExit();
   }
 
-  private enqueueWrite(line: string) {
-    if (this.state !== "ready") {
-      throw new CliTransportError(
-        `elephant-cli serve ${this.role} is not accepting writes (${this.state})`,
-        { code: "EPIPE" },
-      );
-    }
-    this.writeQueue.push(line);
-    if (!this.writing) this.flushWrites();
-  }
-
-  private isClosed(): boolean {
-    return this.state === "closed";
-  }
-
-  private flushWrites() {
-    if (this.writing || this.isClosed()) return;
-    this.writing = true;
-    try {
-      while (this.writeQueue.length > 0 && !this.isClosed()) {
-        if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
-          this.writing = false;
-          this.abort(
-            new CliTransportError(
-              `elephant-cli serve ${this.role} stdin closed unexpectedly`,
-              { code: "EPIPE" },
-            ),
-          );
-          return;
-        }
-        const line = this.writeQueue.shift()!;
-        const ok = this.child.stdin.write(line, "utf8");
-        if (!ok) {
-          this.child.stdin.once("drain", () => {
-            this.writing = false;
-            this.flushWrites();
-          });
-          return;
-        }
-      }
-      this.writing = false;
-      if (
-        this.endStdinAfterFlush &&
-        !this.child.stdin.writableEnded &&
-        !this.child.stdin.destroyed
-      ) {
-        this.child.stdin.end();
-      }
-    } catch (e) {
-      this.writing = false;
-      this.abort(
-        new CliTransportError(
-          `elephant-cli serve ${this.role} stdin write failed: ${String(e)}`,
-          { code: "EPIPE", cause: e },
-        ),
-      );
-    }
+  private checkFrameCap(bytes: number): boolean {
+    if (bytes <= this.tuning.maxFrameBytes) return true;
+    this.abort(
+      new CliTransportError(
+        `elephant-cli serve ${this.role} frame exceeded ${this.tuning.maxFrameBytes} bytes`,
+        { code: "ECONNRESET" },
+      ),
+    );
+    return false;
   }
 
   private onStdoutData(chunk: Buffer) {
-    if (this.state === "closed") return;
+    if (this.isClosed()) return;
     let offset = 0;
     while (offset < chunk.length) {
       const nl = chunk.indexOf(0x0a, offset);
       if (nl === -1) {
         const slice = offset === 0 ? chunk : chunk.subarray(offset);
         this.stdoutBytes += slice.length;
-        if (this.stdoutBytes > this.tuning.maxFrameBytes) {
-          this.abort(
-            new CliTransportError(
-              `elephant-cli serve ${this.role} frame exceeded ${this.tuning.maxFrameBytes} bytes`,
-              { code: "ECONNRESET" },
-            ),
-          );
-          return;
-        }
+        if (!this.checkFrameCap(this.stdoutBytes)) return;
         this.stdoutChunks.push(slice);
         return;
       }
       const tail = chunk.subarray(offset, nl);
       const frameBytes = this.stdoutBytes + tail.length;
-      if (frameBytes > this.tuning.maxFrameBytes) {
-        this.abort(
-          new CliTransportError(
-            `elephant-cli serve ${this.role} frame exceeded ${this.tuning.maxFrameBytes} bytes`,
-            { code: "ECONNRESET" },
-          ),
-        );
-        return;
-      }
+      if (!this.checkFrameCap(frameBytes)) return;
       let lineBuf: Buffer;
       if (this.stdoutChunks.length === 0) {
         lineBuf = tail;
@@ -824,9 +619,6 @@ class ServeWorker {
         this.stdoutBytes = 0;
       }
       offset = nl + 1;
-      if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
-        lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
-      }
       this.onStdoutLine(lineBuf.toString("utf8"));
       if (this.isClosed()) return;
     }
@@ -839,9 +631,7 @@ class ServeWorker {
         parsed = JSON.parse(line);
       } catch {
         this.failStartup(
-          new HandshakeUnsupportedError(
-            `elephant-cli serve ${this.role} emitted invalid handshake JSON`,
-          ),
+          new HandshakeUnsupportedError("invalid handshake JSON"),
         );
         return;
       }
@@ -855,9 +645,7 @@ class ServeWorker {
           obj.capabilities.every((c) => typeof c === "string"));
       if (!obj || obj.protocol !== 1 || !validCaps) {
         this.failStartup(
-          new HandshakeUnsupportedError(
-            `elephant-cli serve ${this.role} unsupported handshake protocol`,
-          ),
+          new HandshakeUnsupportedError("unsupported handshake protocol"),
         );
         return;
       }
@@ -869,12 +657,7 @@ class ServeWorker {
       this.capabilities = Array.isArray(obj.capabilities)
         ? new Set(obj.capabilities as string[])
         : null;
-      this.readySettled = true;
-      this.resolveReady({
-        protocol: 1,
-        version: typeof obj.version === "string" ? obj.version : undefined,
-        capabilities: this.capabilities,
-      });
+      this.resolveReady();
       this.updateRef();
       this.armIdleTimerIfIdle();
       return;
@@ -947,51 +730,15 @@ class ServeWorker {
     }
   }
 
-  private onStderrData(chunk: Buffer) {
-    if (chunk.length === 0) return;
-    if (chunk.length >= MAX_STDERR_BYTES) {
-      this.stderrChunks = [chunk.subarray(chunk.length - MAX_STDERR_BYTES)];
-      this.stderrBytes = MAX_STDERR_BYTES;
-      return;
-    }
-    this.stderrChunks.push(chunk);
-    this.stderrBytes += chunk.length;
-    while (
-      this.stderrBytes > MAX_STDERR_BYTES &&
-      this.stderrChunks.length > 0
-    ) {
-      const excess = this.stderrBytes - MAX_STDERR_BYTES;
-      const first = this.stderrChunks[0];
-      if (first.length <= excess) {
-        this.stderrChunks.shift();
-        this.stderrBytes -= first.length;
-      } else {
-        this.stderrChunks[0] = first.subarray(excess);
-        this.stderrBytes -= excess;
-      }
-    }
-  }
-
-  private stderrText(): string {
-    if (this.stderrBytes === 0) return "";
-    return Buffer.concat(this.stderrChunks, this.stderrBytes)
-      .toString("utf8")
-      .trim()
-      .slice(-300);
-  }
-
   private armExitGrace() {
     if (this.graceTimer || this.exited || this.state === "closed") return;
     this.graceTimer = setTimeout(() => {
-      if (this.exited || this.state === "closed") return;
-      try {
-        this.child.kill("SIGTERM");
-      } catch {}
-      this.killTimer = setTimeout(
-        () => this.killImmediately(),
-        this.tuning.killGraceMs,
+      this.abort(
+        new CliTransportError(
+          `elephant-cli serve ${this.role} did not exit within ${this.tuning.shutdownGraceMs}ms`,
+          { code: "ETIMEDOUT" },
+        ),
       );
-      this.killTimer.unref();
     }, this.tuning.shutdownGraceMs);
     this.graceTimer.unref();
   }
@@ -1046,37 +793,46 @@ class ServeWorker {
       this.child.stderr,
     ]) {
       const s = stream as unknown as { ref?: () => void; unref?: () => void };
-      s[method]?.();
+      s?.[method]?.();
     }
   }
 }
 
 // ---- Module-Level Binary-Identity Registry ---------------------------------
 
-type BinaryIdentity = {
-  key: string;
-  resolvedPath: string;
-};
-
+type BinaryIdentity = { key: string; resolvedPath: string };
 type BinaryGeneration = {
   identity: BinaryIdentity;
-  binary: string;
   confirmedSupported: boolean;
   workers: Partial<Record<ServeRole, ServeWorker>>;
 };
 
-const MAX_UNSUPPORTED_CACHE = 64;
-const unsupportedIdentities = new Set<string>();
+// Maps binary identity key -> expiry timestamp (Infinity for protocol mismatch,
+// finite TTL for handshake timeout so transient cold-boot stalls can recover).
+const unsupportedIdentities = new Map<string, number>();
 const generations = new Map<string, BinaryGeneration>();
 const activeKeyByPath = new Map<string, string>();
-const activeKeyByCacheDir = new Map<string, string>();
 
-function markUnsupported(identityKey: string) {
-  unsupportedIdentities.add(identityKey);
-  if (unsupportedIdentities.size > MAX_UNSUPPORTED_CACHE) {
-    const oldest = unsupportedIdentities.values().next().value;
-    if (oldest !== undefined) unsupportedIdentities.delete(oldest);
+function isMarkedUnsupported(identityKey: string): boolean {
+  const until = unsupportedIdentities.get(identityKey);
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  unsupportedIdentities.delete(identityKey);
+  return false;
+}
+
+function markUnsupported(
+  identity: BinaryIdentity,
+  reason: string,
+  ttlMs?: number,
+) {
+  const until = ttlMs === undefined ? Infinity : Date.now() + ttlMs;
+  if (!unsupportedIdentities.has(identity.key)) {
+    console.warn(
+      `elephant-cli serve unavailable for ${identity.resolvedPath} (${reason}); falling back to one-shot execFile`,
+    );
   }
+  unsupportedIdentities.set(identity.key, until);
 }
 
 async function resolveBinaryIdentity(
@@ -1103,13 +859,6 @@ function drainGeneration(
   if (activeKeyByPath.get(gen.identity.resolvedPath) === gen.identity.key) {
     activeKeyByPath.delete(gen.identity.resolvedPath);
   }
-  const parent = dirname(gen.identity.resolvedPath);
-  if (
-    basename(parent) === ".elephant-cli" &&
-    activeKeyByCacheDir.get(parent) === gen.identity.key
-  ) {
-    activeKeyByCacheDir.delete(parent);
-  }
   const workers = Object.values(gen.workers).filter(
     (w): w is ServeWorker => w !== undefined,
   );
@@ -1121,34 +870,19 @@ function drainGeneration(
   ).then(() => {});
 }
 
-function getOrCreateGeneration(
-  binary: string,
-  identity: BinaryIdentity,
-): BinaryGeneration {
+function getOrCreateGeneration(identity: BinaryIdentity): BinaryGeneration {
   const existing = generations.get(identity.key);
   if (existing) return existing;
 
-  // In-place replacement of ELEPHANT_CLI_BIN (same path, new mtime/size/inode)
+  // In-place replacement of ELEPHANT_CLI_BIN (same path, new mtime/size/inode).
   const prevPathKey = activeKeyByPath.get(identity.resolvedPath);
   if (prevPathKey && prevPathKey !== identity.key) {
     const prevGen = generations.get(prevPathKey);
     if (prevGen) void drainGeneration(prevGen);
   }
 
-  // Managed ensureElephantCli cache upgrade (new version-hash in .elephant-cli/)
-  const parent = dirname(identity.resolvedPath);
-  if (basename(parent) === ".elephant-cli") {
-    const prevDirKey = activeKeyByCacheDir.get(parent);
-    if (prevDirKey && prevDirKey !== identity.key) {
-      const prevGen = generations.get(prevDirKey);
-      if (prevGen) void drainGeneration(prevGen);
-    }
-    activeKeyByCacheDir.set(parent, identity.key);
-  }
-
   const gen: BinaryGeneration = {
     identity,
-    binary: identity.resolvedPath,
     confirmedSupported: false,
     workers: {},
   };
@@ -1165,7 +899,7 @@ function spawnWorkerForRole(
   const threads =
     role === "fetch" ? tuning.fetchThreads : tuning.computeThreads;
   const worker = new ServeWorker(
-    gen.binary,
+    gen.identity.resolvedPath,
     role,
     threads,
     tuning,
@@ -1209,10 +943,10 @@ export async function closeCliWorkers(forceAfterMs = 15_000): Promise<void> {
 }
 
 /**
- * Attempts to run `args` via the persistent `elephant-cli serve` worker for
- * `route`. Returns `{ fallback: true }` when `serve` is disabled, unsupported,
- * or returns `unsupported_in_serve`, so `elephantCli()` can transparently fall
- * back to one-shot `execFile`. Throws `CliTransportError` on worker transport
+ * Runs `args` via the persistent `elephant-cli serve` worker for `route`.
+ * Returns `{ fallback: true }` when `serve` is disabled, unsupported, or
+ * returns `unsupported_in_serve`, so `elephantCli()` transparently falls back
+ * to one-shot `execFile`. Throws `CliTransportError` on worker transport
  * failures (never returning a synthetic `{ ok: false, report }`).
  */
 export async function runViaServe(
@@ -1225,27 +959,21 @@ export async function runViaServe(
   if (!isServeEnabled(env)) return { fallback: true };
 
   const identity = await resolveBinaryIdentity(binary);
-  if (!identity) return { fallback: true };
-  if (unsupportedIdentities.has(identity.key)) return { fallback: true };
+  if (!identity || isMarkedUnsupported(identity.key)) return { fallback: true };
 
   const tuning = resolvedTuning();
-  const gen = getOrCreateGeneration(binary, identity);
+  const gen = getOrCreateGeneration(identity);
 
-  // Acquire a ready worker (at most one retry if the chosen worker retired
-  // cleanly before we ever wrote our request to stdin).
   let worker: ServeWorker | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     let candidate = gen.workers[route.role];
-    if (candidate) {
-      if (
-        !candidate.isAcceptingRequests() ||
-        (await candidate.shouldRecycle())
-      ) {
-        if (gen.workers[route.role] === candidate)
-          delete gen.workers[route.role];
-        void candidate.drain();
-        candidate = undefined;
-      }
+    if (
+      candidate &&
+      (!candidate.isAcceptingRequests() || (await candidate.shouldRecycle()))
+    ) {
+      if (gen.workers[route.role] === candidate) delete gen.workers[route.role];
+      void candidate.drain();
+      candidate = undefined;
     }
     candidate ??= spawnWorkerForRole(gen, route.role, tuning);
 
@@ -1255,7 +983,11 @@ export async function runViaServe(
     } catch (err) {
       if (gen.workers[route.role] === candidate) delete gen.workers[route.role];
       if (err instanceof HandshakeUnsupportedError && !gen.confirmedSupported) {
-        markUnsupported(identity.key);
+        markUnsupported(
+          identity,
+          err.message,
+          err.timedOut ? tuning.handshakeTimeoutRetryMs : undefined,
+        );
         void drainGeneration(gen);
         return { fallback: true };
       }
@@ -1283,7 +1015,6 @@ export async function runViaServe(
   if (!worker) {
     throw new CliTransportError(
       `elephant-cli serve ${route.role} worker unavailable before dispatch`,
-      { code: "EPIPE" },
     );
   }
 

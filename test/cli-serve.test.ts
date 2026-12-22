@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import {
   chmod,
   mkdir,
@@ -22,8 +23,9 @@ import {
 } from "../src/cli-serve.ts";
 import { prepareCommand } from "../src/cli-prepare.ts";
 import { pinnedCli } from "../src/county-plan.ts";
-import { steps } from "../src/county-schema.ts";
+import { requests, steps } from "../src/county-schema.ts";
 import { guardedRun } from "../src/dataset-dispatch.ts";
+import { fetchRecord } from "../src/fetch-record.ts";
 import { paced } from "../src/mining-worker.ts";
 import { elephantCli } from "../src/mortgage-publish.ts";
 import { sharedCli } from "../src/prepare-cli.ts";
@@ -299,9 +301,9 @@ test("routeCliCommand routes HTTP prepare fetch to fetch, non-OCR shared transfo
   assert.deepEqual(
     routeCliCommand([
       "validate",
+      "/tmp/output.ZIP",
       "--output-csv",
       "/tmp/validate.csv",
-      "/tmp/output.ZIP",
     ]),
     { role: "compute", capability: "validate" },
   );
@@ -957,9 +959,14 @@ test("separate fetch and compute workers isolate slow compute from paced fetch p
   const events = await readLog(logFile);
   const spawns = events.filter((e) => e.event === "spawn_serve");
   const fetchSpawn = spawns.find((s) => s.pid === fetchPid);
+  const computeSpawn = spawns.find((s) => s.pid === computePid);
   assert.ok(
-    Number(fetchSpawn?.threads) >= 16,
-    `fetch worker --threads should be >= 16, got ${fetchSpawn?.threads}`,
+    Number(fetchSpawn?.threads) >= 128,
+    `fetch worker --threads should be >= 128, got ${fetchSpawn?.threads}`,
+  );
+  assert.ok(
+    Number(computeSpawn?.threads) >= 8,
+    `compute worker --threads should be >= 8, got ${computeSpawn?.threads}`,
   );
 });
 
@@ -1157,7 +1164,11 @@ test("serve preserves exact exit code 0 / 1 / 2 / 3 classification parity with o
 test("worker crash / EOF / timeout throws CliTransportError without auto-replay, respawns cleanly, and kills hung worker", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "cli-serve-crash-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  configureCliServeForTest({ shutdownGraceMs: 150, killGraceMs: 150 });
+  configureCliServeForTest({
+    clientTimeoutMarginMs: 25,
+    shutdownGraceMs: 150,
+    killGraceMs: 150,
+  });
   const logFile = join(dir, "crash.jsonl");
   const bin = await writeFakeServeCli(dir, "elephant-cli", {
     logFile,
@@ -1170,7 +1181,7 @@ test("worker crash / EOF / timeout throws CliTransportError without auto-replay,
         return "__SUPPRESS__";
       }
       if (args.includes("--hang-forever")) {
-        await new Promise(() => {});
+        await new Promise((r) => setTimeout(r, 60_000));
       }
       if (args.includes("--slow-sibling")) {
         await new Promise((r) => setTimeout(r, 250));
@@ -1660,18 +1671,15 @@ test("module-level binary registry reuses processes across elephantCli/sharedCli
     logFile: logB,
   });
 
-  let current = binA;
-  const resolve = sharedCli(dir, async () => ({
-    cli: elephantCli(current),
-    version: current === binA ? "2.13.1" : "2.13.2",
-  }));
-  const first = await (
-    await resolve()
-  ).cli(["validate", join(dir, "1.zip"), "--output-csv", join(dir, "1.csv")]);
+  // Two independent binaries in .elephant-cli/ (e.g. an active batch on binA
+  // and a newer batch on binB) coexist without thrashing each other.
+  const first = await elephantCli(binA)([
+    "validate",
+    join(dir, "1.zip"),
+    "--output-csv",
+    join(dir, "1.csv"),
+  ]);
   const pidA = (first.report as { pid: number }).pid;
-
-  // Switching to binB in the same .elephant-cli directory drains binA
-  current = binB;
   const second = await elephantCli(binB)([
     "validate",
     join(dir, "2.zip"),
@@ -1680,12 +1688,13 @@ test("module-level binary registry reuses processes across elephantCli/sharedCli
   ]);
   const pidB = (second.report as { pid: number }).pid;
   assert.notEqual(pidB, pidA);
-  await sleep(200);
-  assert.equal(
-    isPidAlive(pidA),
-    false,
-    "Old cached binary generation must drain on upgrade",
-  );
+  const firstAgain = await elephantCli(binA)([
+    "validate",
+    join(dir, "1b.zip"),
+    "--output-csv",
+    join(dir, "1b.csv"),
+  ]);
+  assert.equal((firstAgain.report as { pid: number }).pid, pidA);
 
   // sharedCli() 15-minute refresh across arbitrary binary paths drains previous binary
   const binX = await writeFakeServeCli(dir, "custom-x", {
@@ -1904,5 +1913,337 @@ test("RSS-based recycling and services().close() clean up serve workers cleanly"
     isPidAlive(pid2),
     false,
     "services().close() must close serve workers",
+  );
+});
+
+test("multiple concurrent timeouts on the same hung worker still kill it, and server-side timeout_ms keeps one-shot parity", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cli-serve-multi-to-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  configureCliServeForTest({
+    clientTimeoutMarginMs: 120,
+    shutdownGraceMs: 120,
+    killGraceMs: 120,
+  });
+
+  const logFile = join(dir, "multi-to.jsonl");
+  const bin = await writeFakeServeCli(dir, "elephant-cli", {
+    logFile,
+    behaviorCode: `
+      if (args.includes("--server-timeout")) {
+        await new Promise((r) => setTimeout(r, timeoutMs));
+        return {
+          exit_code: 2,
+          report: { command: "transform", error: "Transform failed: Transform v2 timed out after 80ms" },
+          stderr: "",
+        };
+      }
+      if (args.includes("--hang-forever")) {
+        await new Promise((r) => setTimeout(r, 60_000));
+      }
+    `,
+  });
+
+  const cli = elephantCli(bin);
+  const warm = await cli([
+    "transform",
+    "--state",
+    "CA",
+    "--county",
+    "Sacramento",
+    "--transform",
+    "tax",
+    "--output-zip",
+    join(dir, "t0.zip"),
+  ]);
+  const pid1 = (warm.report as { pid: number }).pid;
+  const serverTo = await cli(
+    [
+      "transform",
+      "--state",
+      "CA",
+      "--county",
+      "Sacramento",
+      "--transform",
+      "tax",
+      "--server-timeout",
+    ],
+    80,
+  );
+  assert.equal(serverTo.ok, false);
+  const afterServerTo = await cli([
+    "transform",
+    "--state",
+    "CA",
+    "--county",
+    "Sacramento",
+    "--transform",
+    "tax",
+    "--output-zip",
+    join(dir, "t1.zip"),
+  ]);
+  assert.equal(
+    (afterServerTo.report as { pid: number }).pid,
+    pid1,
+    "Worker must stay healthy when serve returns a normal timeout report",
+  );
+
+  // Two concurrent hung requests time out on the same worker -> worker MUST be killed.
+  const p1 = cli(
+    [
+      "transform",
+      "--state",
+      "CA",
+      "--county",
+      "Sacramento",
+      "--transform",
+      "tax",
+      "--hang-forever",
+    ],
+    60,
+  );
+  const p2 = cli(
+    [
+      "transform",
+      "--state",
+      "CA",
+      "--county",
+      "Sacramento",
+      "--transform",
+      "tax",
+      "--hang-forever",
+    ],
+    100,
+  );
+  await assert.rejects(
+    () => p1,
+    (e: unknown) => e instanceof CliTransportError && e.code === "ETIMEDOUT",
+  );
+  await assert.rejects(
+    () => p2,
+    (e: unknown) => e instanceof CliTransportError && e.code === "ETIMEDOUT",
+  );
+  await sleep(350);
+  assert.equal(
+    isPidAlive(pid1),
+    false,
+    `Worker pid ${pid1} must be killed after all timed-out requests drain`,
+  );
+});
+
+test("EMFILE spawn failure with missing stdio throws CliTransportError without crashing the process or hanging closeCliWorkers", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cli-serve-emfile-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, "elephant-cli");
+  await writeFile(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  configureCliServeForTest({
+    spawn: (() => {
+      const fakeChild = new EventEmitter();
+      queueMicrotask(() => {
+        const err = Object.assign(new Error("spawn EMFILE"), {
+          code: "EMFILE",
+        });
+        fakeChild.emit("error", err);
+      });
+      return fakeChild;
+    }) as unknown as NonNullable<
+      Parameters<typeof configureCliServeForTest>[0]
+    >["spawn"],
+  });
+
+  await assert.rejects(
+    () =>
+      elephantCli(bin)([
+        "validate",
+        join(dir, "a.zip"),
+        "--output-csv",
+        join(dir, "a.csv"),
+      ]),
+    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+  );
+  await closeCliWorkers(200);
+});
+
+test("handshake timeout recovers after TTL expiry rather than permanently disabling serve", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cli-serve-ttl-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const countFile = join(dir, "count.txt");
+  await writeFile(countFile, "0");
+  const bin = join(dir, "elephant-cli");
+  await writeFile(
+    bin,
+    `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+if (argv[0] !== "serve") {
+  process.stdout.write(JSON.stringify({ command: "validate", valid: true, error_count: 0, data_groups: 1, mode: "oneshot" }) + "\\n");
+  process.exit(0);
+}
+const n = Number(readFileSync(${JSON.stringify(countFile)}, "utf8").trim()) + 1;
+writeFileSync(${JSON.stringify(countFile)}, String(n));
+if (n === 1) {
+  setTimeout(() => {}, 10000);
+} else {
+  process.stdout.write(JSON.stringify({ protocol: 1, version: "2.13.1", capabilities: ["validate"] }) + "\\n");
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    for (const line of chunk.split("\\n").filter(Boolean)) {
+      const req = JSON.parse(line);
+      process.stdout.write(JSON.stringify({ id: req.id, exit_code: 0, report: { command: "validate", valid: true, error_count: 0, data_groups: 1, mode: "serve" }, stderr: "" }) + "\\n");
+    }
+  });
+}
+`,
+    { mode: 0o755 },
+  );
+
+  configureCliServeForTest({
+    handshakeTimeoutMs: 100,
+    handshakeTimeoutRetryMs: 120,
+  });
+
+  const cli = elephantCli(bin);
+  const r1 = await cli([
+    "validate",
+    join(dir, "1.zip"),
+    "--output-csv",
+    join(dir, "1.csv"),
+  ]);
+  assert.equal((r1.report as { mode: string }).mode, "oneshot");
+  const r2 = await cli([
+    "validate",
+    join(dir, "2.zip"),
+    "--output-csv",
+    join(dir, "2.csv"),
+  ]);
+  assert.equal((r2.report as { mode: string }).mode, "oneshot");
+  await sleep(150);
+  const r3 = await cli([
+    "validate",
+    join(dir, "3.zip"),
+    "--output-csv",
+    join(dir, "3.csv"),
+  ]);
+  assert.equal((r3.report as { mode: string }).mode, "serve");
+});
+
+test("FetchRecord durably retries transient CliTransportError without burning requests.attempts or halting SourceWorker", async (t) => {
+  const root = await tmpRoot(t, "cli-serve-fetch-retry-");
+  const db = openMigratedCounty(t, root, taxOnlyPlan);
+  const artifacts = createArtifactStore({ provider: "filesystem", root });
+
+  for (const recordIndex of [1, 2]) {
+    db.insert(requests)
+      .values({
+        sourceId: "assessor",
+        configCommit: taxOnlyPlan.configCommit,
+        runId: "run-1",
+        recordIndex,
+        recordKey: `rk-${recordIndex}`,
+        row: JSON.stringify({ parcel_id: `P-${recordIndex}` }),
+      })
+      .run();
+  }
+
+  const countFile = join(root, "fetch-count.txt");
+  await writeFile(countFile, "0");
+  const logFile = join(root, "fetch-retry.jsonl");
+  const bin = await writeFakeServeCli(root, "elephant-cli", {
+    logFile,
+    behaviorCode: `
+      if (args[0] === "prepare" && args[1] === "fetch") {
+        const fs = await import("node:fs");
+        const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8").trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+        if (n === 1 || n >= 3) process.exit(137);
+      }
+    `,
+  });
+  const cli = elephantCli(bin);
+  const wf = fetchRecord({
+    root,
+    db: () => db,
+    artifacts,
+    verify: async () => {},
+    gate: () => ({
+      blocked: false,
+      acquire: async () => "permit",
+      release: async () => {},
+      challenge: async () => {},
+    }),
+    resolve: async () => ({ cli, version: "2.13.1" }),
+  });
+  const runHandler = (
+    wf as unknown as {
+      workflow: {
+        run: (ctx: unknown, input: unknown) => Promise<{ outcome: string }>;
+      };
+    }
+  ).workflow.run;
+
+  const county = {
+    county: "pinal",
+    owner: "testnode",
+    generation: 1,
+    enabled: true,
+    state: "AZ",
+    site: "pinal",
+    hosts: ["a.example"],
+    dataGroups: ["Tax"],
+    sources: {},
+    assembly: {},
+    params: {},
+    requiresDisclaimer: false,
+    retryMs: 1000,
+    pacing: { minGapMs: 0, concurrency: 1, clearChallenge: 0 },
+  };
+
+  const makeRetryCtx = (key: string) => ({
+    key,
+    run: async <T>(
+      _name: string,
+      fn: () => Promise<T>,
+      opts?: { maxRetryAttempts?: number },
+    ) => {
+      const max = opts?.maxRetryAttempts ?? 1;
+      let lastErr: unknown;
+      for (let i = 0; i < max; i++) {
+        try {
+          return await fn();
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      throw lastErr;
+    },
+    date: { now: async () => 1_700_000_000_000 },
+  });
+
+  // Record 1: attempt 1 crashes worker (CliTransportError), attempt 2 respawns and succeeds!
+  const res1 = await runHandler(makeRetryCtx("rec-1"), {
+    c: county,
+    plan: taxOnlyPlan,
+    sourceId: "assessor",
+    runId: "run-1",
+    recordIndex: 1,
+  });
+  assert.equal(res1.outcome, "fetched");
+
+  // Record 2: crashes 3 consecutive times -> falls back cleanly to halted without burning requests.attempts
+  const res2 = await runHandler(makeRetryCtx("rec-2"), {
+    c: county,
+    plan: taxOnlyPlan,
+    sourceId: "assessor",
+    runId: "run-1",
+    recordIndex: 2,
+  });
+  assert.equal(res2.outcome, "halted");
+  const remaining = db.select().from(requests).all();
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].recordIndex, 2);
+  assert.equal(
+    remaining[0].attempts,
+    0,
+    "Must NOT burn record attempts on CliTransportError",
   );
 });

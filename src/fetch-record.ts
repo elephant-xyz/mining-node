@@ -13,6 +13,7 @@ import {
   stopReason,
   type SiteStop,
 } from "./cli-prepare.ts";
+import { CliTransportError } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
@@ -144,6 +145,11 @@ type Download =
   | { outcome: "failed"; error: string; attempts: number }
   | { outcome: "gone" }
   | { outcome: "stopped"; stopped: SiteStop };
+
+const fetchTransportRetry = {
+  maxRetryAttempts: 3,
+  initialRetryInterval: { seconds: 1 },
+};
 
 export function fetchRecord(deps: FetchDeps) {
   const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
@@ -342,19 +348,42 @@ export function fetchRecord(deps: FetchDeps) {
         input: FetchInput,
       ): Promise<FetchResult> => {
         const { c, sourceId, sourceProxy, recordIndex } = input;
-        const step = <T>(name: string, work: () => T | Promise<T>) =>
-          ctx.run(name, async () => {
+        const step = async <T>(
+          name: string,
+          work: () => T | Promise<T>,
+          retry?: r.RunOptions<T | { outcome: "halted"; error: string }>,
+        ): Promise<T | { outcome: "halted"; error: string }> => {
+          const action = async () => {
             try {
               return await work();
             } catch (e) {
+              if (retry && e instanceof CliTransportError) throw e;
               const error = String(e).slice(0, 200);
               return { outcome: "halted" as const, error };
             }
-          });
-        const got = await step("fetch", async () => {
-          await deps.verify(c, sourceId, sourceProxy);
-          return download(input);
-        });
+          };
+          if (!retry) return ctx.run(name, action);
+          try {
+            return await ctx.run(name, action, retry);
+          } catch (e) {
+            if (
+              e instanceof r.TerminalError ||
+              e instanceof CliTransportError
+            ) {
+              const error = String(e).slice(0, 200);
+              return { outcome: "halted" as const, error };
+            }
+            throw e;
+          }
+        };
+        const got = await step(
+          "fetch",
+          async () => {
+            await deps.verify(c, sourceId, sourceProxy);
+            return download(input);
+          },
+          fetchTransportRetry,
+        );
         const at = await ctx.date.now();
         const result = { recordIndex, at };
         if (got.outcome !== "fetched" && got.outcome !== "failed")
