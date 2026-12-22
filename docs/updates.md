@@ -76,10 +76,10 @@ Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `p
 The first start of a version with the [`elephant-miner` command](../README.md#settings-files-and-commands) moves an installation that has all counties in `config.yaml`. It needs no edit, and the same counties go on with the same settings:
 
 1. The node starts on `config.yaml` as before.
-2. After its first successful fleet pass it writes each county to `counties/<name>.yaml`. It never replaces a file that is already there.
+2. After its first successful fleet pass, and once the supervisor has accepted the release, it writes each county to `counties/<name>.yaml`. It never replaces a file that is already there.
 3. Last, it writes `config.applied.json`. From then on that file counts, and `config.yaml` only for shared settings that you `apply`.
 
-If the start fails or is interrupted before step 3, nothing has changed: `config.yaml` still decides, and the next start goes through the steps again.
+If the start fails or is interrupted before step 3, nothing has changed: `config.yaml` still decides, and the next start goes through the steps again. If the files cannot be written, for example in a read-only folder, the counties go on, commands are refused, the log says why, and the node tries again after each fleet pass.
 
 `config.yaml` itself is never changed. The counties left in it are ignored, but keep them while the supervisor may still restore an older release: that release reads them, with `enabled` as it was at the upgrade. To go back to an older release later, stop the node and copy `config.applied.json` over `config.yaml` first, so that the older release gets the current settings. When you upgrade again, delete `config.applied.json` and move the `counties` folder away while the node is stopped, or the changes made in between are not used.
 

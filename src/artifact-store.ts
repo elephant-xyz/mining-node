@@ -68,7 +68,7 @@ async function streamToTemp(
   return { sha256: hash.digest("hex"), bytes };
 }
 
-async function fsyncDir(dir: string) {
+export async function fsyncDir(dir: string) {
   const fh = await open(dir, "r");
   try {
     await fh.sync();

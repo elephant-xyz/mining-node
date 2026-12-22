@@ -6,7 +6,6 @@ import {
   link,
   lstat,
   mkdir,
-  open,
   readdir,
   rename,
   statfs,
@@ -14,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { fsyncDir } from "./artifact-store.ts";
 import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
 
 const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -45,15 +45,6 @@ const ignoreEnoent = (e: unknown) => {
 };
 
 const lstatOrNull = (filePath: string) => lstat(filePath).catch(ignoreEnoent);
-
-async function fsyncDir(dir: string): Promise<void> {
-  const fh = await open(dir, "r");
-  try {
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-}
 
 async function ensureCarsDir(work: string): Promise<string> {
   const carsDir = join(work, "cars");

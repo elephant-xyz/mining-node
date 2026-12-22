@@ -1,6 +1,9 @@
 import * as r from "@restatedev/restate-sdk";
 import { createServer } from "node:http2";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
@@ -166,12 +169,16 @@ export async function start({
       if (!res.ok) throw Error("Fleet unavailable " + res.status);
       const upgrade = await res.json();
       if (!healthy) {
-        // Not before: the previous release may still have to take over.
-        await settings.commit();
         process.send?.("healthy");
         healthy = true;
       }
       if (upgrade) process.send?.({ upgrade });
+      // Until the supervisor removes `pending`, it may still restore the
+      // previous release, which knows only config.yaml.
+      const releases = process.env.MINING_RELEASES;
+      while (!stopped && releases && existsSync(join(releases, "pending")))
+        await wait(100);
+      if (!stopped) await settings.commit();
     } catch (e) {
       if (!stopped) console.error("Fleet reconcile failed", String(e));
     } finally {

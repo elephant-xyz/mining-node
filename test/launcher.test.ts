@@ -124,7 +124,7 @@ test("a node that moved gets a new launcher, and one with its own root no link",
 
 const binary = process.env.RESTATE_SERVER;
 test(
-  "an installed node puts the command in place by itself, and mines without it if it cannot",
+  "an installed node moves to county files once its update is accepted, and puts the command in place",
   { skip: !binary, timeout: 90_000 },
   async (t) => {
     const miner = await installed(t);
@@ -139,9 +139,9 @@ test(
       `{ nodeId: studio, platform: false, storage: { provider: filesystem, root: ${JSON.stringify(miner.root)} }, counties: {} }`,
     );
     const applied = join(miner.root, "config.applied.json");
-    /** Runs the node as launchd does, until its first pass is through. */
-    const startNode = async () => {
-      const node = fork(resolve("deploy/supervisor.js"), [], {
+    /** Runs the node as launchd does, or as the supervisor does. */
+    const startNode = (script = "deploy/supervisor.js") => {
+      const node = fork(resolve(script), [], {
         cwd: miner.root,
         env: {
           ...miner.ports,
@@ -161,20 +161,34 @@ test(
         await exit;
       };
       t.after(stop);
-      while (!existsSync(applied)) await wait(50);
-      return { stop, log: () => log };
+      return { stop, log: () => log, message: once(node, "message") };
     };
 
+    // An update the supervisor has not accepted yet can still be rolled back,
+    // to a release that knows only config.yaml.
+    const pending = join(miner.root, "releases/pending");
+    await writeFile(pending, "new");
+    const trial = startNode("src/app.ts");
+    assert.equal((await trial.message)[0], "healthy");
+    await wait(500);
+    assert.ok(!existsSync(applied));
+    await trial.stop();
+
     const command = join(miner.tools, "elephant-miner");
+    await rm(command);
     await writeFile(command, "a tool of the operator");
-    const first = await startNode();
+    await miner.use("old");
+    const first = startNode();
+    while (!existsSync(applied)) await wait(20);
+    assert.ok(!existsSync(pending));
     while (!first.log().includes("The elephant-miner command")) await wait(20);
     assert.ok(first.log().includes(`${command} is something else`));
     await first.stop();
 
     await rm(command);
     await rm(applied);
-    const second = await startNode();
+    const second = startNode();
+    while (!existsSync(applied)) await wait(20);
     while (!existsSync(command)) await wait(20);
     const { status, stdout } = miner.type(command, "status");
     assert.deepEqual([status, stdout], [0, "config.yaml: applied\n"]);

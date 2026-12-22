@@ -1,7 +1,7 @@
 // The operator edits config.yaml and counties/<name>.yaml. The node runs on the
 // settings it was last told to apply, kept in config.applied.json and in memory.
 import { existsSync } from "node:fs";
-import { mkdir, open, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
@@ -11,6 +11,7 @@ import {
   type YAMLParseError,
 } from "yaml";
 import { z } from "zod";
+import { fsyncDir } from "./artifact-store.ts";
 import {
   checkConfig,
   isSharedInputCounty,
@@ -61,12 +62,7 @@ async function compare(path: string, applied: object) {
 /** Replaces a file, which survives a power cut once this returns. */
 async function save(path: string, text: string) {
   await stage(path, Buffer.from(text));
-  const parent = await open(dirname(path));
-  try {
-    await parent.sync();
-  } finally {
-    await parent.close();
-  }
+  await fsyncDir(dirname(path));
 }
 
 function check(raw: RawConfig) {
@@ -83,22 +79,17 @@ function checkClashes(
   changed: string[],
   planned: Record<string, string[]>,
 ) {
-  const others = Object.fromEntries(
+  const candidates = Object.fromEntries(
     Object.entries(counties).filter(([name]) => changed.includes(name)),
   );
-  for (const [name, c] of Object.entries(counties)) {
-    if (!c.enabled || !isSharedInputCounty(c)) continue;
-    const sources = planned[name];
-    if (changed.includes(name))
+  for (const [name, c] of Object.entries(counties))
+    if (c.enabled && isSharedInputCounty(c))
       checkOtherCounties(
-        { counties },
+        { counties: changed.includes(name) ? counties : candidates },
         name,
         c,
-        sources ?? Object.keys(c.sources),
+        planned[name] ?? Object.keys(c.sources),
       );
-    else if (sources)
-      checkOtherCounties({ counties: others }, name, c, sources);
-  }
 }
 
 export type Command = "start" | "stop" | "apply";
@@ -187,7 +178,9 @@ export async function openSettings(configPath: string) {
       planned: Record<string, string[]> = {},
     ) {
       if (!committed)
-        throw Error("The node is still starting, try again in a minute");
+        throw Error(
+          "The node is still starting. Try again in a minute, or see its log",
+        );
       if (!names.length && command !== "apply") throw Error("Name a county");
       const { counties: _left, ...shared } = names.length
         ? raw

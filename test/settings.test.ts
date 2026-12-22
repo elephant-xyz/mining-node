@@ -360,6 +360,13 @@ test("a county the fleet would refuse beside a running one is not started", asyn
     /Inconsistent site policy for pinal~/,
   );
   await refuse("nowhere", SHARED(""), /Unknown canonical county nowhere/);
+
+  // Pinal itself may not be planned yet.
+  await assert.rejects(
+    settings.change("start", ["pinal-tax"]),
+    /overlaps legacy county pinal-tax on FIPS 04021/,
+  );
+  assert.equal(await settings.load(), before);
 });
 
 test("status shows what runs and which files are not applied, without their settings", async (t) => {
