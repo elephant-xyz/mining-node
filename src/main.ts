@@ -55,7 +55,10 @@ export async function start({
 }) {
   const load = async () => readConfig(await readFile(config, "utf8"));
   const initial = await load();
-  const runtime = services(initial, ingress, load, serviceOptions);
+  const runtime = services(initial, ingress, load, {
+    admin,
+    ...serviceOptions,
+  });
   const server = createServer(
     r.createEndpointHandler({ services: runtime.definitions }),
   );
