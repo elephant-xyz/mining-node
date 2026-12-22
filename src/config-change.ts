@@ -131,13 +131,16 @@ export async function adoptConfig(
   const move = { db, to: plan.configCommit, now: Date.now(), chunk };
   // From here on, calls that still carry another version do nothing.
   db.update(county).set({ configCommit: move.to }).run();
+  // First, so that new outputs line up behind the ones that are there.
+  for (const group of Object.keys(plan.publications))
+    await moveOutputs(move, group, previous);
   for (const sourceId of Object.keys(plan.sources))
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
-  // Last: work that was running meanwhile adds outputs where its record is.
+  // Again: work that was still running listed its outputs where its record was.
   for (const group of Object.keys(plan.publications))
-    await moveOutputs(move, group);
+    await moveOutputs(move, group, previous);
   // Now it must stay: the caller goes on with the new version. Writing once
   // with full sync also saves everything before it.
   db.run(sql`PRAGMA synchronous = FULL`);
@@ -543,12 +546,18 @@ async function moveJoin(
 }
 
 /**
- * Lists the outputs under the new version, at the end of its list. An output
- * stays listed until a newer one for the same parcel and transform exists.
+ * Lists the outputs under the new version. The publisher remembers how far it
+ * has read a version's list and lets later outputs replace earlier ones, so
+ * every output keeps its place. Only lists of several versions are strung
+ * together, without the outputs that another list has a newer one for.
  */
-async function moveOutputs(move: Move, group: string) {
+async function moveOutputs(
+  move: Move,
+  group: string,
+  previous: CountyPlan | undefined,
+) {
   const { db, to } = move;
-  const listed = (tx: CountyDb | Tx, commit: string) =>
+  const listed = (commit: string) =>
     and(
       eq(publications.publicationGroup, group),
       eq(publications.listedUnder, commit),
@@ -558,13 +567,20 @@ async function moveOutputs(move: Move, group: string) {
     publications,
     publications.listedUnder,
     eq(publications.publicationGroup, group),
-  );
+  )
+    .filter((v) => v !== to)
+    .sort(
+      (a, b) =>
+        Number(b === previous?.configCommit) -
+        Number(a === previous?.configCommit),
+    );
   const newer = alias(publications, "newer");
-  for (const commit of versions.filter((v) => v !== to))
+  for (const commit of versions)
     await inChunks(move, (tx) => {
       const page = tx
         .select({
           rowid: sql`${publications}.rowid`.mapWith(Number),
+          position: publications.position,
           outdated: sql<number>`${exists(
             tx
               .select({ one: sql`1` })
@@ -572,34 +588,50 @@ async function moveOutputs(move: Move, group: string) {
               .where(
                 and(
                   eq(newer.slotId, publications.slotId),
+                  ne(newer.listedUnder, publications.listedUnder),
+                  isActive(newer.listedUnder),
                   sql`(${newer.recordedAt}, ${newer}.rowid) > (${publications.recordedAt}, ${publications}.rowid)`,
                 ),
               ),
           )}`,
         })
         .from(publications)
-        .where(listed(tx, commit))
+        .where(listed(commit))
         .orderBy(publications.position)
         .limit(move.chunk)
         .all();
-      append(
-        page.filter((o) => !o.outdated),
-        to,
-      );
-      append(
-        page.filter((o) => o.outdated),
-        replaced(commit),
-      );
+      if (!page.length) return { done: true };
+      const { first, last } = ends(to);
+      // The list has a gap in front if a crash left these rows behind.
+      if (first === null || page.at(-1)!.position < first)
+        place(page, to, page[0].position);
+      else {
+        place(
+          page.filter((o) => !o.outdated),
+          to,
+          last! + 1,
+        );
+        place(
+          page.filter((o) => o.outdated),
+          replaced(commit),
+          (ends(replaced(commit)).last ?? -1) + 1,
+        );
+      }
       return { done: page.length < move.chunk };
 
-      function append(outputs: typeof page, target: string) {
-        const last = tx
-          .select({ position: max(publications.position) })
+      function ends(version: string) {
+        return tx
+          .select({
+            first: min(publications.position),
+            last: max(publications.position),
+          })
           .from(publications)
-          .where(listed(tx, target))
-          .get()?.position;
+          .where(listed(version))
+          .get()!;
+      }
+      function place(outputs: typeof page, version: string, start: number) {
         tx.run(sql`
-          UPDATE ${publications} SET listed_under = ${target}, position = ${(last ?? -1) + 1} + moved.key
+          UPDATE ${publications} SET listed_under = ${version}, position = ${start} + moved.key
           FROM json_each(${JSON.stringify(outputs.map((o) => o.rowid))}) AS moved
           WHERE ${publications}.rowid = moved.value`);
       }
