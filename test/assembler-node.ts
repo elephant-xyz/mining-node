@@ -1,0 +1,139 @@
+// A node with only the DatasetAssembler and fake neighbours. Run as a program
+// it serves them to Restate and kills itself once in every phase.
+import { existsSync, writeFileSync } from "node:fs";
+import { appendFile, readFile } from "node:fs/promises";
+import { createServer } from "node:http2";
+import { join } from "node:path";
+import * as r from "@restatedev/restate-sdk";
+import { createArtifactStore } from "../src/artifact-store.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import {
+  datasetAssembler,
+  type AssemblyRunInput,
+  type ManifestInputEntry,
+} from "../src/dataset-assembler.ts";
+import { datasetTrackerKey } from "../src/input-state.ts";
+import {
+  cliFlag,
+  fakeAssembleReport,
+  indexSource,
+  writeFakeAssemblyOutput,
+} from "./shared-input-harness.ts";
+
+export const DATASET = "parcel_enriched";
+export const PHASES = ["stage", "assemble", "commit", "ack"];
+
+type Manifest = { config_commit: string; inputs: ManifestInputEntry[] };
+
+/** Joins inputs that carry the same parcel, one output record per parcel. */
+export async function joinByParcel(args: string[], assembler = "by_parcel") {
+  const inputsPath = cliFlag(args, "--inputs");
+  const outDir = cliFlag(args, "--output");
+  const { inputs, config_commit: commit } = JSON.parse(
+    await readFile(inputsPath, "utf8"),
+  ) as Manifest;
+  const byParcel = new Map<string, Manifest["inputs"]>();
+  const sources: Record<string, number> = {};
+  for (const input of inputs) {
+    const body = await readFile(join(inputsPath, "..", input.archive), "utf8");
+    const parcel = body.split(":")[1];
+    byParcel.set(parcel, [...(byParcel.get(parcel) ?? []), input]);
+    sources[input.source_id] = (sources[input.source_id] ?? 0) + 1;
+  }
+  await writeFakeAssemblyOutput(
+    outDir,
+    [...byParcel].map(([recordKey, used]) => ({
+      recordKey,
+      payload: `joined:${recordKey}:${used.length}`,
+      sources: used.map(indexSource),
+    })),
+  );
+  return fakeAssembleReport({
+    state: "FL",
+    county: "Hillsborough",
+    dataset: DATASET,
+    assembler,
+    inputsPath,
+    outDir,
+    commit,
+    count: byParcel.size,
+    sources,
+  });
+}
+
+if (import.meta.main) {
+  const [root, port] = process.argv.slice(2);
+  const dieOnce = (phase: string) => {
+    const marker = join(root, "killed-in-" + phase);
+    if (existsSync(marker)) return;
+    writeFileSync(marker, "");
+    process.kill(process.pid, "SIGKILL");
+  };
+  const db = openCountyDb(root, "12057");
+  // The first transaction stores a page of joined records.
+  const transaction = db.transaction.bind(db);
+  db.transaction = ((...args: Parameters<typeof transaction>) => {
+    const result = transaction(...args);
+    dieOnce("commit");
+    return result;
+  }) as typeof db.transaction;
+  const artifacts = createArtifactStore({ provider: "filesystem", root });
+  const feeder = r.object({
+    name: "RecordFeeder",
+    handlers: {
+      run: async (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
+        ctx.run("note", () =>
+          appendFile(
+            join(root, "feeds"),
+            `${ctx.key} ${msg.c.county} ${msg.plan.configCommit}\n`,
+          ),
+        ),
+    },
+  });
+  const assembler = datasetAssembler({
+    root,
+    artifacts: {
+      ...artifacts,
+      materialize: async (...args) => {
+        const file = await artifacts.materialize(...args);
+        dieOnce("stage");
+        return file;
+      },
+      deleteInputArchive: async (...args) => {
+        const deleted = await artifacts.deleteInputArchive(...args);
+        dieOnce("ack");
+        return deleted;
+      },
+    },
+    countyDb: () => db,
+    verify: async () => {},
+    resolve: async () => ({
+      cli: async (args) => {
+        const report = await joinByParcel(args);
+        dieOnce("assemble");
+        return report;
+      },
+      version: "2.11.0-test",
+    }),
+    feedRecords: (ctx, msg) =>
+      ctx.objectSendClient(feeder, msg.plan.fips).run(msg as AssemblyRunInput),
+  });
+  // Stands in for the source worker, which starts the join.
+  const starter = r.service({
+    name: "Starter",
+    handlers: {
+      start: async (ctx: r.Context, msg: AssemblyRunInput) => {
+        const { fips, configCommit } = msg.plan;
+        ctx
+          .objectSendClient(
+            assembler,
+            datasetTrackerKey(fips, msg.datasetId, configCommit),
+          )
+          .run(msg);
+      },
+    },
+  });
+  createServer(
+    r.createEndpointHandler({ services: [assembler, feeder, starter] }),
+  ).listen(Number(port), "127.0.0.1", () => process.send?.("ready"));
+}

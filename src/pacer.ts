@@ -10,13 +10,16 @@ type State = {
   // The learned spacing between request starts, seeded from minGapMs.
   gap?: number;
 };
-// Each success shortens the gap a little; a rate limit doubles it.
-const floor = 250;
+// Each success shortens the gap a little; a push-back doubles it, counting
+// from at least this much so that a site without spacing slows down too.
+const pushBack = 250;
 const ceiling = 60000;
 function adapt(gap: number, status: number) {
-  if ([403, 429, 503].includes(status)) return Math.min(ceiling, gap * 2);
-  if (status >= 400) return gap;
-  return Math.max(Math.min(floor, gap), Math.round(gap * 0.98));
+  if ([403, 429, 503].includes(status))
+    return Math.min(ceiling, Math.max(pushBack, gap) * 2);
+  if (status < 200 || status >= 400) return gap;
+  // Rounding down keeps small gaps shrinking all the way to 0.
+  return Math.floor(gap * 0.98);
 }
 export function permit(
   s: State | undefined,
@@ -51,7 +54,10 @@ export function permit(
   if (state.count >= cap) return { state, wait: (day + 1) * 86400000 - now };
   const leases = Object.values(state.leases);
   if (leases.length >= p.concurrency)
-    return { state, wait: Math.min(...leases) - now };
+    // A slot is normally freed long before its lease expires, so ask again soon.
+    // ponytail: after a crash this waits out the leftover leases, holding up the
+    // other sites of a provider group; wait outside the queue if that matters.
+    return { state, wait: Math.min(100, Math.min(...leases) - now) };
   state.count++;
   const gap = (state.gap ??= p.minGapMs);
   state.next = Math.max(
@@ -66,7 +72,7 @@ function cooldown(status: number, now: number, retryAfter?: string) {
   const raw = retryAfter?.trim() ?? "";
   const until = /^\d+$/.test(raw) ? now + Number(raw) * 1000 : Date.parse(raw);
   return Math.max(
-    status === 503 ? 0 : now + 900000,
+    now + (status === 503 ? pushBack : 900000),
     Number.isSafeInteger(until) ? until : 0,
   );
 }
@@ -95,6 +101,14 @@ import {
   type PacingPolicy,
 } from "./config.ts";
 import type { Gate } from "./runner.ts";
+
+// Restate needs its own combinator for durable calls; test fakes return
+// plain promises.
+export function all<T>(calls: Promise<T>[]): Promise<T[]> {
+  return calls.every(r.isRestatePromise)
+    ? r.RestatePromise.all(calls as r.RestatePromise<T>[])
+    : Promise.all(calls);
+}
 
 export type PacingTarget = {
   county: string;
@@ -168,16 +182,21 @@ export function sitePacer(load: () => Promise<Config>) {
         ctx: r.ObjectContext,
         { county, sourceId }: { county: string; sourceId?: string },
       ) => {
-        const target = await ctx.run("policy", async () => {
+        const policy = ctx.run("policy", async () => {
           const cfg = await load().catch(() => null);
           return resolvePacingTarget(cfg, county, sourceId);
         });
+        const saved = ctx.get<State>("site");
+        const now = ctx.date.now();
+        // Waiting for both durable steps at once saves a round trip.
+        await all<unknown>([policy, now]);
+        const target = await policy;
         if (!target?.enabled || target.site !== ctx.key)
           return { blocked: true };
         const { state, ...decision } = permit(
-          (await ctx.get<State>("site")) ?? undefined,
+          (await saved) ?? undefined,
           target.pacing,
-          await ctx.date.now(),
+          await now,
           ctx.rand.uuidv4(),
           target.leaseMs,
         );
@@ -298,7 +317,7 @@ export function requestGate(
             this.blocked = false;
             return current;
           }
-          delay = decision.wait || Infinity;
+          delay = decision.wait ?? Infinity;
         }
       } finally {
         turn.resolve(next);

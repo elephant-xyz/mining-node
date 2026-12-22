@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { prepareRun } from "../src/cli-prepare.ts";
+import { prepareCommand, stopReason } from "../src/cli-prepare.ts";
 import {
   isSharedInputCounty,
   readConfig,
@@ -25,6 +25,7 @@ import {
   validatePlannedCounty,
   type CountyPlan,
 } from "../src/county-plan.ts";
+import { countyDbs } from "../src/county-db.ts";
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
@@ -37,6 +38,7 @@ import {
   fakePublishCli,
   fakeTransformReport,
   handleFakeFetch,
+  markCountyMigrated,
   pacing,
   pinalPlan,
   pinalPlanReport,
@@ -425,11 +427,15 @@ const PROXY_ENV_KEYS = [
 
 async function tick(h: ReturnType<typeof createRuntimeHarness>, ms = 0) {
   if (ms) h.advanceClock(ms);
+  let feed: (typeof h.sent)[number] | undefined;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   for (let i = 0; i < 60 && h.sent.length; i++) {
     const msg = h.sent.shift()!;
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+    // Watching for records takes a minute, which would upset the schedule.
+    if (msg.to === "RecordFeeder") feed = msg;
+    else await h.invoke(msg.to, msg.key, msg.method, msg.input);
   }
+  return feed;
 }
 
 async function fakeList(args: string[], row: Record<string, unknown>) {
@@ -625,7 +631,8 @@ test("SourceWorker wires explicit --source-proxy only to proxied prepare list an
     { "mac-studio": { url: proxyUrl } },
   );
 
-  await tick(h);
+  const feed = await tick(h);
+  await h.invoke("RecordFeeder", feed!.key, "run", feed!.input);
   // Advance clock so scheduled dry-run publishers run too.
   await tick(h, 65_000);
 
@@ -802,30 +809,45 @@ exit 99
   assert.equal((await fetchLines()).length, 1);
 
   // When an external ELEPHANT_CLI_BIN is provided (e.g. cli-25-verified), verify
-  // prepareRun fails closed against a closed loopback port (never touching live 1080).
+  // that it fails closed against a closed loopback port (never touching live 1080).
   if (process.env.ELEPHANT_CLI_BIN) {
     const dead = await bindLoopback(0);
     await closeServer(dead.server);
-    const cli = elephantCli(process.env.ELEPHANT_CLI_BIN);
-    const run = await prepareRun({
-      county: "pinal.assessor",
-      script: ["--state", "AZ", "--county", "pinal", "--source", "assessor"],
-      params: {},
-      from: "2026-12-01",
-      to: "2026-12-01",
-      list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }],
-      runDir: join(root, "real-old-cli-run"),
-      cli,
-      sourceProxy: `socks5://127.0.0.1:${dead.port}`,
-      minGapMs: 0,
-      timeoutMs: 10_000,
-      receipt: join(root, "real-old-cli-receipt.json"),
-    });
-    assert.equal(run.fetched, 0);
-    assert.equal(run.failed.length, 0);
-    assert.equal(run.stopped?.reason, "proxy_error");
+    const sourceProxy = `socks5://127.0.0.1:${dead.port}`;
+    const { report, ok } = await fetchPinal(
+      root,
+      process.env.ELEPHANT_CLI_BIN,
+      "P-1",
+      sourceProxy,
+    );
+    assert.equal(ok, false);
+    assert.equal(
+      (await stopReason(report, sourceProxy))?.reason,
+      "proxy_error",
+    );
   }
 });
+
+/** One `prepare fetch` through a proxy, exactly as a node calls it. */
+async function fetchPinal(
+  root: string,
+  bin: string,
+  parcel: string,
+  sourceProxy: string,
+) {
+  const prepare = await prepareCommand({
+    cli: elephantCli(bin),
+    script: ["--state", "AZ", "--county", "pinal", "--source", "assessor"],
+    params: {},
+    paramsPath: join(root, "params.json"),
+    timeoutMs: 10_000,
+    sourceProxy,
+  });
+  const input = join(root, parcel + ".json");
+  await writeFile(input, JSON.stringify({ parcel_id: parcel }));
+  const zip = join(root, parcel + ".zip");
+  return prepare("fetch", "--input", input, "--output-zip", zip);
+}
 
 async function bindLoopback(
   port = 0,
@@ -1015,6 +1037,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   const beat = heartbeats(
     "http://127.0.0.1:18080",
     async () => hbCfg,
+    countyDbs(root),
     "hb-key",
     fakeFetch,
   );
@@ -1047,7 +1070,7 @@ test("route outage is observable, backs off exponentially without spinning or st
 
   // Route returns healthy; advance past 2nd backoff (t+195s): automatic recovery!
   routeHealthy = true;
-  await tick(h, 65_000);
+  const feed = await tick(h, 65_000);
 
   const sRecovered = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(sRecovered.error, undefined);
@@ -1056,6 +1079,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   assert.equal(sRecovered.prepared, 2);
   assert.equal(sRecovered.cursor, "2026-11-30");
 
+  await h.invoke("RecordFeeder", feed!.key, "run", feed!.input);
   sentBeats.length = 0;
   await beat();
   const recoveredCountyBeat = sentBeats.find((b) => b.data_group === "county");
@@ -1267,26 +1291,12 @@ esac
   );
   await chmod(stubPath, 0o755);
 
-  const run = await prepareRun({
-    county: "pinal.assessor",
-    script: ["--state", "AZ", "--county", "pinal", "--source", "assessor"],
-    params: {},
-    from: "2026-12-01",
-    to: "2026-12-01",
-    list: [{ parcel_id: "P-1" }, { parcel_id: "P-2" }, { parcel_id: "P-3" }],
-    runDir: join(root, "r"),
-    cli: elephantCli(stubPath),
-    sourceProxy: proxyUrl,
-    minGapMs: 0,
-    timeoutMs: 10_000,
-    receipt: join(root, "rc.json"),
-  });
-  assert.equal(run.stopped, undefined);
-  assert.equal(run.fetched, 1);
-  assert.deepEqual(
-    run.failed.map((f) => f.record),
-    [1, 2],
-  );
+  for (const parcel of ["P-1", "P-2"]) {
+    const { ok, report } = await fetchPinal(root, stubPath, parcel, proxyUrl);
+    assert.equal(ok, false);
+    assert.equal(await stopReason(report, proxyUrl), undefined);
+  }
+  assert.equal((await fetchPinal(root, stubPath, "P-3", proxyUrl)).ok, true);
 });
 
 test("reusable macOS launchd SSH SOCKS5 proxy template stays loopback-only, unattended-safe, secret-free, and off by default", async () => {
@@ -1523,6 +1533,8 @@ process.exit(2);
       process.env.RESTATE_SERVER!,
       root,
     );
+    const cfg = readConfig(await readFile(configPath, "utf8"));
+    markCountyMigrated(root, "pinal", cfg);
     const app = await start({
       config: configPath,
       admin,
@@ -1543,36 +1555,18 @@ process.exit(2);
       fetch(ingress + path)
         .then((r) => (r.ok ? (r.json() as Promise<T>) : null))
         .catch(() => null);
-    type TrackerCounts = {
-      counts?: { transforms?: Record<string, { completed?: number }> };
-    };
     let proxiedStatus: SourceWorkerStatus | null = null;
     let directStatus: SourceWorkerStatus | null = null;
     let outageStatus: SourceWorkerStatus | null = null;
-    let proxiedTxDone = false;
-    let directTxDone = false;
     for (let i = 0; i < 150; i++) {
       [proxiedStatus, directStatus, outageStatus] = await Promise.all([
         getJson<SourceWorkerStatus>("/SourceWorker/pinal~proxied_src/status"),
         getJson<SourceWorkerStatus>("/SourceWorker/pinal~direct_src/status"),
         getJson<SourceWorkerStatus>("/SourceWorker/pinal~outage_src/status"),
       ]);
-      const [proxiedTracker, directTracker] = await Promise.all([
-        getJson<TrackerCounts>(
-          `/DatasetTracker/04021~proxied_ds~${COMMIT_A}/status`,
-        ),
-        getJson<TrackerCounts>(
-          `/DatasetTracker/04021~direct_ds~${COMMIT_A}/status`,
-        ),
-      ]);
-      proxiedTxDone =
-        proxiedTracker?.counts?.transforms?.county_tx?.completed === 1;
-      directTxDone = directTracker?.counts?.transforms?.tax_tx?.completed === 1;
       if (
         proxiedStatus?.listDone &&
         directStatus?.listDone &&
-        proxiedTxDone &&
-        directTxDone &&
         (outageStatus?.proxyFailures ?? 0) >= 1
       )
         break;
@@ -1584,8 +1578,6 @@ process.exit(2);
     assert.equal(proxiedStatus?.error, undefined);
     assert.equal(directStatus?.listDone, true);
     assert.equal(directStatus?.prepared, 1);
-    assert.equal(proxiedTxDone, true);
-    assert.equal(directTxDone, true);
     assert.equal(outageStatus?.listDone, false);
     assert.equal(outageStatus?.prepared, 0);
     assert.equal(outageStatus?.proxyFailures, 1);

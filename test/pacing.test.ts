@@ -2,7 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
 import { readConfig, type County } from "../src/config.ts";
-import { permit, report, requestGate, sitePacer } from "../src/pacer.ts";
+import {
+  permit,
+  providerPacer,
+  report,
+  requestGate,
+  sitePacer,
+} from "../src/pacer.ts";
 
 const policy = {
   minGapMs: 100,
@@ -236,11 +242,11 @@ test("the gap adapts to the site: successes shorten it, rate limits double it, o
     state = permit(state, start, now, "s" + i).state;
     report(state, "s" + i, 200, now);
   }
-  assert.equal(state.gap, 250);
+  assert.equal(state.gap, 0);
   now += 60000;
   state = permit(state, start, now, "e").state;
   report(state, "e", 500, now);
-  assert.equal(state.gap, 250);
+  assert.equal(state.gap, 0);
   now += 60000;
   state = permit(state, start, now, "l").state;
   report(state, "l", 429, now);
@@ -256,6 +262,99 @@ test("the gap adapts to the site: successes shorten it, rate limits double it, o
   const next = permit(state, start, now, "n");
   assert.equal(next.gap, 60000);
   assert.equal(permit(next.state, start, now + 1000, "m").wait, 59000);
+});
+
+test("a site resting at the former 250 ms minimum keeps shortening its gap to nothing", () => {
+  const fast = { ...policy, dailyCap: 100000 };
+  let state = { ...permit(undefined, fast, 0, "a").state, gap: 250 };
+  report(state, "a", 200, 1000);
+  assert.equal(state.gap, 245);
+  for (let i = 0; i < 200; i++) {
+    state = permit(state, fast, 2000 + i * 1000, "s" + i).state as typeof state;
+    report(state, "s" + i, 200, 2000 + i * 1000);
+  }
+  assert.equal(state.gap, 0);
+  // Nothing spaces the next requests, and an unspaced grant still says so.
+  for (const id of ["x", "y"]) {
+    const granted = permit(state, fast, 500000, id);
+    assert.deepEqual([granted.id, granted.gap], [id, 0]);
+    report(state, id, 200, 500000);
+  }
+});
+
+test("a site without spacing gets a real gap back on every kind of push-back", () => {
+  const open = { ...policy, minGapMs: 0, dailyCap: 100000 };
+  for (const status of [403, 429, 503]) {
+    let { state } = permit(undefined, open, 0, "a");
+    report(state, "a", status, 0);
+    assert.equal(state.gap, 500);
+    state = permit(state, open, 3600000, "b").state;
+    report(state, "b", status, 3600000);
+    assert.equal(state.gap, 1000);
+    state = permit(state, open, 7200000, "c").state;
+    report(state, "c", 200, 7200000);
+    assert.equal(state.gap, 980);
+  }
+});
+
+test("a request that got no answer does not count as a success", () => {
+  const { state } = permit(undefined, policy, 0, "a");
+  // The gates report a timeout or a dropped connection as status 0.
+  report(state, "a", 0, 10);
+  assert.equal(state.gap, 100);
+});
+
+test("a 503 without Retry-After still holds the site for the former minimum", () => {
+  const open = { ...policy, minGapMs: 0 };
+  const { state } = permit(undefined, open, 0, "a");
+  report(state, "a", 503, 10);
+  assert.equal(permit(state, open, 10, "b").wait, 250);
+  assert.equal(permit(state, open, 260, "b").gap, 500);
+});
+
+test("a site, a source and a provider group may start without spacing", () => {
+  const load = (minGapMs: number) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/data" },
+        counties: {
+          a: {
+            ...county,
+            site: "x",
+            pacing: { minGapMs, group: { name: "shared", minGapMs } },
+          },
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            state: "AZ",
+            hosts: ["assessor.example.org"],
+            dataGroups: ["County"],
+            sources: { assessor: { pacing: { minGapMs } } },
+          },
+        },
+      }),
+    );
+  const { a } = load(0).counties;
+  assert.equal(a.pacing.group?.minGapMs, 0);
+  assert.equal(permit(undefined, a.pacing, 0, "a").gap, 0);
+  assert.throws(() => load(-1), /minGapMs/);
+});
+
+test("a provider group grants unspaced requests at once and still honours a hold", async () => {
+  let next: number | null = null;
+  const ctx = {
+    date: { now: async () => 1000 },
+    get: async () => next,
+    set: (_: string, value: number) => (next = value),
+  } as unknown as ObjectContext;
+  const { object } = providerPacer as unknown as {
+    object: VirtualObject<typeof providerPacer>;
+  };
+  assert.equal(await object.reserve(ctx, 0), 0);
+  assert.equal(await object.reserve(ctx, 0), 0);
+  await object.extend(ctx, 5000);
+  assert.equal(await object.reserve(ctx, 0), 4000);
 });
 
 test("a site with no configured gap starts at one second", () => {
@@ -298,4 +397,25 @@ test("local admission waits the gap the pacer granted", async (t) => {
   await gate.acquire();
   const spent = performance.now() - begun;
   assert.ok(spent >= 35 && spent < 2000, "waited " + spent);
+});
+
+test("local admission reads a zero gap and a zero wait as no delay", async (t) => {
+  const answers = [{ id: "a", gap: 0 }, { wait: 0 }, { id: "b", gap: 0 }];
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json(answers.shift()),
+  );
+  const gate = requestGate(
+    "http://localhost",
+    {
+      county: "a",
+      site: "x",
+      pacing: { ...policy, minGapMs: 5000 },
+    } as County,
+    async () => {},
+    new Map(),
+  );
+  const begun = performance.now();
+  assert.equal(await gate.acquire(), "a");
+  assert.equal(await gate.acquire(), "b");
+  assert.ok(performance.now() - begun < 2000);
 });

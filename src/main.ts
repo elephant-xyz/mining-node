@@ -3,7 +3,8 @@ import { createServer } from "node:http2";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { readConfig } from "./config.ts";
-import { services, type ServiceOptions } from "./services.ts";
+import { upgradeCountyDbs } from "./county-db.ts";
+import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
 
 const PORT_ENV = [
@@ -55,7 +56,13 @@ export async function start({
 }) {
   const load = async () => readConfig(await readFile(config, "utf8"));
   const initial = await load();
-  const runtime = services(initial, ingress, load, serviceOptions);
+  // Before anything can use a county's tables. A failure ends this start, and
+  // the supervisor restores the previous release.
+  await upgradeCountyDbs(workRoot(serviceOptions), serviceOptions?.diskProbe);
+  const runtime = services(initial, ingress, load, {
+    admin,
+    ...serviceOptions,
+  });
   const server = createServer(
     r.createEndpointHandler({ services: runtime.definitions }),
   );
@@ -68,11 +75,13 @@ export async function start({
   await once(server, "listening");
   let timer: NodeJS.Timeout | undefined;
   let beatTimer: NodeJS.Timeout | undefined;
+  let feedTimer: NodeJS.Timeout | undefined;
   let stopped = false;
   const close = async () => {
     stopped = true;
     clearTimeout(timer);
     clearTimeout(beatTimer);
+    clearTimeout(feedTimer);
     const closed = once(server, "close");
     server.close();
     for (const s of sessions) s.close();
@@ -163,7 +172,21 @@ export async function start({
     }
   }
   void poll();
-  const beat = heartbeats(ingress, load);
+  async function feed() {
+    try {
+      const res = await fetch(
+        ingress + "/HarvestFleet/" + initial.nodeId + "/feed",
+        { method: "POST", signal: AbortSignal.timeout(60000) },
+      );
+      if (!res.ok) throw Error("Fleet unavailable " + res.status);
+    } catch (e) {
+      if (!stopped) console.error("Starting record feeders failed", String(e));
+    } finally {
+      if (!stopped) feedTimer = setTimeout(feed, 60000);
+    }
+  }
+  feedTimer = setTimeout(feed, 5000);
+  const beat = heartbeats(ingress, load, runtime.countyDbs);
   async function pulse() {
     let interval = 60000;
     try {

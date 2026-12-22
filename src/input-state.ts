@@ -497,6 +497,8 @@ export function transformOutputKey(params: {
   transformId: string;
   publicationGroup: string;
   inputArchiveId: string;
+  /** The record's run that made this output to replace an earlier one. */
+  redoRun?: number;
 }): string {
   assertFips(params.fips);
   assertFullCommit(params.configCommit);
@@ -518,6 +520,7 @@ export function transformOutputKey(params: {
       params.transformId,
       params.publicationGroup,
       params.inputArchiveId,
+      ...(params.redoRun === undefined ? [] : [`redo-${params.redoRun}`]),
     ])
   );
 }
@@ -534,6 +537,12 @@ export const assembledArtifactKey = (p: AssembledArtifactParams) =>
 
 export const transformArtifactKey = (p: TransformArtifactParams) =>
   `${ARTIFACT_STORAGE_PREFIX}${p.fips}/${p.configCommit}/transforms/${p.datasetId}/${p.transformId}/${transformOutputKey(p)}.zip`;
+
+/**
+ * The config version an artifact was made under, which is part of its id. The
+ * version its row is listed under can be a later one.
+ */
+export const storedCommit = (location: string) => location.split("/")[3];
 
 export function transformConsumerId(datasetId: string, transformId: string) {
   return `transform:${datasetId}:${transformId}`;
@@ -651,18 +660,17 @@ async function loadClaimedCleanup(
   return { done: false, record, cleanup: record.cleanup };
 }
 
-function expectedArchiveIdentity(
+export function expectedArchiveIdentity(
   input: Pick<
     InputArchiveRecord,
     | "kind"
-    | "county"
     | "configCommit"
     | "sourceId"
     | "datasetId"
     | "runId"
     | "recordIndex"
     | "recordKey"
-  >,
+  > & { county: Pick<CanonicalCounty, "fips"> },
 ) {
   if (input.kind === "source") {
     const params = {
@@ -690,7 +698,7 @@ function expectedArchiveIdentity(
   };
 }
 
-function buildConsumer(
+export function buildConsumer(
   spec: ArchiveConsumerSpec,
   now: number,
 ): ArchiveConsumer {

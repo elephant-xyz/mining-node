@@ -268,6 +268,26 @@ test("a 429 stops slot refills without charging the document a retry", async (t)
   assert.equal(access.blocked, true);
 });
 
+test("a source waits for a slot on a site it shares instead of giving up", async (t) => {
+  const pacing = { minGapMs: 0, concurrency: 1, clearChallenge: 0 };
+  const { state } = permit(undefined, pacing, Date.now(), "other source");
+  let refused = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const decision = permit(state, pacing, Date.now(), "ours");
+    if (!decision.id && ++refused === 2)
+      report(state, "other source", 200, Date.now());
+    return Response.json({ id: decision.id, wait: decision.wait });
+  });
+  const gate = requestGate(
+    "http://localhost",
+    { ...demo, pacing } as County,
+    async () => {},
+    new Map(),
+  );
+  assert.equal(await gate.acquire(), "ours");
+  assert.equal(refused, 2);
+});
+
 test("each request checks ownership then contacts only the shared site pacer", async (t) => {
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {

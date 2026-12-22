@@ -34,6 +34,8 @@ import {
   fakeAtlas,
   fakePublishCli,
   indexSource,
+  markCountyMigrated,
+  markMigrated,
   openGate,
   seedValidatedOutput,
   toCliPlanReport,
@@ -556,6 +558,7 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
   };
 
   let activeCfg = subsetCfg;
+  markCountyMigrated(workRoot, "hillsborough", subsetCfg);
   const h = boot({
     initial: activeCfg,
     load: async () => activeCfg,
@@ -593,8 +596,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
       ?.phase,
     "done",
   );
-  const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
-  assert.ok(cleanupMsgs.length > 0);
 
   // 3a. Live reload removing verification_ids fails closed without overwriting pinnedPlan.
   h.sent.length = 0;
@@ -693,24 +694,6 @@ test("binds subset scope into ownerMarker and fails closed across reload, restar
     "owner mismatch",
   );
   assert.equal(hFreshSubset.sent.length, 0);
-
-  // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
-  const replayCleanup = () =>
-    h.invoke<{ outcome: string }>(
-      cleanupMsgs[0].to,
-      cleanupMsgs[0].key,
-      cleanupMsgs[0].method,
-      cleanupMsgs[0].input,
-    );
-  await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
-  activeCfg = normalCfg;
-  assert.equal((await replayCleanup()).outcome, "owner_changed");
-
-  // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
-  activeCfg = subsetCfg;
-  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
-  await mkdir(join(storageRoot, ownerKey("hillsborough")), { recursive: true });
-  await assert.rejects(replayCleanup);
 });
 
 test("SharedPublisher isolates verification drafts, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {
@@ -736,13 +719,13 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     makeConfig({ duval: sharedCounty(overrides) }, storageRoot);
   const seed = (
     root: string,
-    h: ReturnType<typeof createRuntimeHarness>,
+    dataRoot: string,
     recordKey: string,
     payload: string,
   ) =>
     seedValidatedOutput({
       root,
-      h,
+      dataRoot,
       county: duvalCounty,
       publicationGroup: "County",
       datasetId: "parcels",
@@ -760,6 +743,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
   const bootPub = async (initial: Config, root: string) => {
     const pub = fakePublishCli(planReport);
     const atlas = fakeAtlas();
+    markMigrated(root, duvalCounty);
     const h = boot({ initial, root, cli: pub.cli, atlas: atlas.atlas });
     await h.invoke("HarvestFleet", "studio", "reconcile");
     return { h, pub, atlas };
@@ -771,7 +755,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     pub: pubCli1,
     atlas: atlas1,
   } = await bootPub(duvalCfg(storageA, subsetOverrides(rawIds)), workDir);
-  await seed(storageA, h1, "parcel-VERIF100", "sampled-record-1");
+  await seed(storageA, workDir, "parcel-VERIF100", "sampled-record-1");
   const dryStatus = await runPub(h1, { dryRun: false });
   assert.equal(dryStatus.stage, "dry-run");
   assert.equal(pubCli1.uploads.length, 0);
@@ -832,7 +816,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     duvalCfg(fullStorage, { publish: { enabled: true, dryRun: true } }),
     fullWork,
   );
-  await seed(fullStorage, h4, "parcel-FULL1", "full-record-1");
+  await seed(fullStorage, fullWork, "parcel-FULL1", "full-record-1");
   assert.equal((await runPub(h4)).stage, "dry-run");
 
   const { h: h5 } = await bootPub(
@@ -905,8 +889,16 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
         if (path === "/git/ref/heads/main")
           return Response.json({ object: { sha: "main" } });
         if (path === "/pulls") return Response.json([]);
+        if (path === "/git/commits/main")
+          return Response.json({ tree: { sha: "tree" } });
         if (path.startsWith("/contents/"))
-          return Response.json({ sha: "prior" });
+          return Response.json({
+            content: Buffer.from(
+              JSON.stringify({
+                groups: { county: { cid: "foreign" }, tax: { cid: "keep" } },
+              }),
+            ).toString("base64"),
+          });
         assert.equal(path, "/git/ref/heads/" + branch);
         return new Response(null, { status: 404 });
       }
@@ -914,14 +906,12 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
       writes.push(init.method + " " + path);
       if (path === "/git/refs")
         assert.equal(payload.ref, "refs/heads/" + branch);
-      else if (path.startsWith("/contents/")) {
-        assert.equal(payload.branch, branch);
-        const page = JSON.parse(
-          Buffer.from(payload.content, "base64").toString(),
-        );
+      else if (path === "/git/trees") {
+        assert.equal(payload.tree[0].path, "counties/FL/duval.json");
+        const page = JSON.parse(payload.tree[0].content);
         assert.equal(page.groups.tax.cid, "keep");
         assert.notEqual(page.groups.county.cid, "foreign");
-      } else {
+      } else if (path === "/pulls") {
         assert.equal(payload.draft, true);
         assert.equal(payload.head, branch);
         assert.match(payload.body, /verification subset/i);
@@ -930,12 +920,12 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
           html_url: "https://github.com/elephant-xyz/atlas/pull/1",
         });
       }
-      return Response.json({});
+      return Response.json({ sha: "new" });
     },
   );
   await hd.invoke("HarvestFleet", "studio", "reconcile");
-  await seed(storage, hd, "parcel-VERIF100", "first");
-  await seed(storage, hd, "parcel-VERIF200", "second");
+  await seed(storage, join(tmp, "draft-work"), "parcel-VERIF100", "first");
+  await seed(storage, join(tmp, "draft-work"), "parcel-VERIF200", "second");
   const draft = await runPub(hd);
   send.mock.restore();
   assert.equal(
@@ -945,8 +935,9 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
   );
   assert.equal(draftPub.uploads.length, 2);
   assert.deepEqual(writes, [
+    "POST /git/trees",
+    "POST /git/commits",
     "POST /git/refs",
-    "PUT /contents/counties/FL/duval.json",
     "POST /pulls",
   ]);
 
@@ -956,7 +947,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     join(tmp, "excess-work"),
   );
   for (const id of ["VERIF100", "VERIF200", "EXTRA"])
-    await seed(overflowStore, excess.h, "parcel-" + id, id);
+    await seed(overflowStore, join(tmp, "excess-work"), "parcel-" + id, id);
   const refused = await runPub(excess.h);
   assert.match(refused.error ?? "", /exceeds verification subset/i);
   assert.equal(excess.pub.uploads.length, 0);
@@ -991,7 +982,12 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
         },
       });
       await hFlip.invoke("HarvestFleet", "studio", "reconcile");
-      await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
+      await seed(
+        stepStorage,
+        stepWork,
+        `parcel-${stepName}`,
+        `live-${stepName}`,
+      );
       const flipStatus = await runPub(hFlip);
       assert.equal(flipStatus.stage, "idle");
       if (stepName === "upload-artifacts")

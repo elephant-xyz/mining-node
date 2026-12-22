@@ -13,6 +13,7 @@ import {
   resolveSourceConfig,
   settingsOf,
 } from "../src/config.ts";
+import { countyDbs } from "../src/county-db.ts";
 import { resolveCounty } from "../src/fips.ts";
 import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
 import { prepareCounty } from "../src/prepare-cli.ts";
@@ -195,6 +196,69 @@ test("validates dataGroups, logical source IDs, and rejects mixing legacy and sh
   );
 });
 
+test("shared sources fetch two records at once by default, any configured number, and browser or login sources stay at one", () => {
+  const county = (extra: object, pacing?: object) => ({
+    enabled: true,
+    owner: "studio",
+    state: "AZ",
+    hosts: ["assessor.example.org"],
+    dataGroups: ["County"],
+    ...(pacing ? { pacing } : {}),
+    ...extra,
+  });
+  const resolved = (extra: object, pacing?: object) => {
+    const c = base({ pinal: county(extra, pacing) }).counties.pinal;
+    assert.ok(isSharedInputCounty(c));
+    return resolveSourceConfig(c, "assessor").pacing;
+  };
+  const browser = {
+    browserPath: "/chrome",
+    profileDir: "/profile",
+    operatorBrowser: true,
+    interactiveBrowser: true,
+  };
+  assert.equal(resolved({}).concurrency, 2);
+  assert.equal(resolved({}, { minGapMs: 500 }).concurrency, 2);
+  assert.equal(resolved({}, { concurrency: 1 }).concurrency, 1);
+  assert.equal(resolved({}, { concurrency: 24 }).concurrency, 24);
+  assert.equal(
+    resolved({ sources: { assessor: { pacing: { concurrency: 12 } } } })
+      .concurrency,
+    12,
+  );
+  assert.equal(resolved(browser).concurrency, 1);
+  assert.deepEqual(
+    resolved({
+      sources: { assessor: { ...browser, pacing: { minGapMs: 900 } } },
+    }),
+    { minGapMs: 900, concurrency: 1, clearChallenge: 0 },
+  );
+  assert.throws(
+    () => resolved({ ...browser }, { concurrency: 2 }),
+    /serial operator browser/,
+  );
+
+  // Counties on the older flow keep their limit and default, and may still
+  // share a site with a shared-input source.
+  const older = (pacing?: object) => ({
+    enabled: true,
+    owner: "studio",
+    state: "AZ",
+    site: "portal",
+    hosts: ["assessor.example.org"],
+    dataGroup: "Permit",
+    prepare: { source: "assessor.example.org" },
+    backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+    ...(pacing ? { pacing } : {}),
+  });
+  assert.throws(() => base({ old: older({ concurrency: 9 }) }));
+  const both = base({
+    old: older(),
+    pinal: county({ sources: { assessor: { site: "portal" } } }),
+  });
+  assert.equal(both.counties.old.pacing.concurrency, 1);
+});
+
 test("resolves per-source pacing, list, params, and defaults while isolating source pacing sites", () => {
   const cfg = base({
     sacramento: {
@@ -309,9 +373,8 @@ test("resolves per-source pacing, list, params, and defaults while isolating sou
         sources: { assessor: src },
       },
     });
-  assert.throws(() => withSource({ pacing: { minGapMs: 50 } }));
+  assert.throws(() => withSource({ pacing: { minGapMs: -1 } }));
   assert.throws(() => withSource({ pacing: { concurrency: 0 } }));
-  assert.throws(() => withSource({ pacing: { concurrency: 9 } }));
   assert.throws(() => withSource({ pacing: { unknown: 1 } }));
   assert.throws(() => withSource({ unknown: true }));
 
@@ -739,24 +802,28 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
   );
   const posted: { county: string; data_group: string; status: string }[] = [];
   const hbIngressPaths: string[] = [];
-  const beat = heartbeats("http://ingress", async () => cfg, "key", (async (
-    url: string | URL,
-    init?: RequestInit,
-  ) => {
-    const rawUrl = String(url);
-    if (rawUrl === "https://hb.example.org/send") {
-      const body = JSON.parse(String(init?.body)) as {
-        input: { county: string; data_group: string; status: string };
-      };
-      posted.push(body.input);
+  const beat = heartbeats(
+    "http://ingress",
+    async () => cfg,
+    countyDbs(root),
+    "key",
+    (async (url: string | URL, init?: RequestInit) => {
+      const rawUrl = String(url);
+      if (rawUrl === "https://hb.example.org/send") {
+        const body = JSON.parse(String(init?.body)) as {
+          input: { county: string; data_group: string; status: string };
+        };
+        posted.push(body.input);
+        return new Response("{}");
+      }
+      const path = new URL(rawUrl).pathname;
+      hbIngressPaths.push(path);
+      if (path === "/HarvestFleet/studio/status") return Response.json(status);
+      if (path === "/HarvestFleet/studio/pinnedPlan")
+        return Response.json(null);
       return new Response("{}");
-    }
-    const path = new URL(rawUrl).pathname;
-    hbIngressPaths.push(path);
-    if (path === "/HarvestFleet/studio/status") return Response.json(status);
-    if (path === "/HarvestFleet/studio/pinnedPlan") return Response.json(null);
-    return new Response("{}");
-  }) as typeof fetch);
+    }) as typeof fetch,
+  );
   await beat();
   assert.deepEqual(
     posted.map((p) => [p.county, p.data_group, p.status]),

@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -13,31 +12,39 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import {
   parseCountyPlan,
   planCounty,
-  type AcquiredRecord,
   type CountyPlan,
 } from "../src/county-plan.ts";
-import { sourceArtifactKey } from "../src/input-state.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import { records } from "../src/county-schema.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
+import { freePorts } from "./free-ports.ts";
+import { markCountyMigrated } from "./shared-input-harness.ts";
 
-const durableSourcePath = (root: string, record: AcquiredRecord) =>
-  join(
-    root,
-    sourceArtifactKey({
-      fips: record.plan.fips,
-      configCommit: record.plan.configCommit,
-      sourceId: record.sourceId,
-      runId: record.runId,
-      recordIndex: record.recordIndex,
-    }),
+/** Every record a node has fetched, oldest first, with the ZIP it stored. */
+async function fetchedRecords(root: string, fips: string) {
+  const db = openCountyDb(root, fips);
+  const saved = db.select().from(records).all();
+  db.$client.close();
+  return Promise.all(
+    saved.map(async ({ configCommit, runId, row, location }) => ({
+      pin: configCommit,
+      runId,
+      row: JSON.parse(row!) as Record<string, string>,
+      location,
+      zip: JSON.parse(await readFile(join(root, location), "utf8")) as {
+        ref?: string;
+      },
+    })),
   );
+}
 
 type Handlers = Record<
   string,
@@ -50,7 +57,8 @@ const handlersOf = (
 ): Handlers => {
   const found = definitions.find((d) => d.name === name);
   assert.ok(found, `Missing service definition ${name}`);
-  return (found as unknown as { object: Handlers }).object;
+  const { object, workflow } = found as unknown as Record<string, Handlers>;
+  return object ?? workflow;
 };
 
 function fakeCtx(
@@ -89,9 +97,30 @@ function fakeCtx(
     date: { now: async () => current() },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
     objectClient: client(false),
+    workflowClient: client(false),
     objectSendClient: client(true),
   };
 }
+
+/** A SourceWorker's context, whose fetches run the node's own FetchRecord. */
+const sourceCtx = (
+  definitions: { name: string }[],
+  key: string,
+  clock?: () => number,
+) => {
+  const ctx: ReturnType<typeof fakeCtx> = fakeCtx(
+    key,
+    {
+      "FetchRecord/run": (id, input) =>
+        handlersOf(definitions, "FetchRecord").run(
+          fakeCtx(id, {}, ctx.now),
+          input,
+        ),
+    },
+    clock,
+  );
+  return ctx;
+};
 
 const popSourceDone = (ctx: { sent: { method: string; input: unknown }[] }) => {
   const done = ctx.sent.findLast((s) => s.method === "sourceDone");
@@ -210,6 +239,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const ctx = fakeCtx("studio");
 
+  markCountyMigrated(root, "pinal", cfg);
   // First reconcile plans once and schedules ONE source worker plus three canonical group publishers.
   await fleet.reconcile(ctx);
   assert.equal(planCalls, 1);
@@ -233,7 +263,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   const marker = join(root, "progress/owners/pinal.json");
   const claimed = await readFile(marker);
   await writeFile(marker, "{}");
-  const stale = fakeCtx("pinal~assessor", {}, ctx.now);
+  const stale = sourceCtx(runtime.definitions, "pinal~assessor", ctx.now);
   await sourceWorker.advance(stale, ctx.sent[0].input);
   assert.equal(fetchCalls.length, 0);
   assert.match(
@@ -242,8 +272,10 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   );
   await writeFile(marker, claimed);
 
+  // The lost assignment holds the source for a minute.
+  ctx.tick(60000);
   // Execute the scheduled SourceWorker and confirm real fetch runs with pinned commit env only.
-  const workerCtx = fakeCtx("pinal~assessor", {}, ctx.now);
+  const workerCtx = sourceCtx(runtime.definitions, "pinal~assessor", ctx.now);
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
   assert.equal(fetchCalls.length, 2);
   for (const call of fetchCalls) {
@@ -1279,6 +1311,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
     "SitePacer/status": (target) => siteStatuses[target] ?? null,
   });
 
+  markCountyMigrated(root, "sacramento", initial);
   // First reconcile schedules BOTH Sacramento feeds independently.
   await fleet.reconcile(ctx);
   assert.deepEqual(
@@ -1294,8 +1327,16 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   assert.equal(ctx.sent.length, 0);
 
   // Run both workers: permits_services1 fails, permits_services5 succeeds unblocked!
-  const w1 = fakeCtx("sacramento~permits_services1", {}, ctx.now);
-  const w5 = fakeCtx("sacramento~permits_services5", {}, ctx.now);
+  const w1 = sourceCtx(
+    runtime.definitions,
+    "sacramento~permits_services1",
+    ctx.now,
+  );
+  const w5 = sourceCtx(
+    runtime.definitions,
+    "sacramento~permits_services5",
+    ctx.now,
+  );
   await sourceWorker.advance(w1, send1.input);
   await sourceWorker.advance(w5, send5.input);
 
@@ -1516,7 +1557,7 @@ test("keeps independent per-source pacing for two source IDs on the same hostnam
   );
 });
 
-test("bulk mode acquires once through real subprocess env pinning, invokes 3.3/3.4/3.5 sink boundaries, and drains before re-planning on dataGroups change", async (t) => {
+test("bulk mode acquires once through real subprocess env pinning, drains before re-planning on dataGroups change, and keeps what it fetched", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-bulk-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -1585,7 +1626,7 @@ process.exit(2);
     );
 
   const initial = await load();
-  const preparedRecords: AcquiredRecord[] = [];
+  markCountyMigrated(root, "franklin", initial);
 
   const beforeRef = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
   const realSubprocessCli = elephantCli(fakeCliPath);
@@ -1594,11 +1635,6 @@ process.exit(2);
     root,
     resolve: async () => ({ cli: realSubprocessCli, version: "2.11.0-local" }),
     gate: openGate,
-    sink: {
-      onRecordPrepared: async (record) => {
-        preparedRecords.push(record);
-      },
-    },
   });
   t.after(() => runtime.close());
 
@@ -1609,12 +1645,17 @@ process.exit(2);
   await fleet.reconcile(ctx);
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    // The assembler is asked too and waits until its sources are complete.
+    ["franklin~county_roll", `39049~parcels~${COMMIT_A}`],
   );
   const firstAdvance = ctx.sent[0].input;
 
   // Execute bulk SourceWorker via real subprocess CLI.
-  const workerCtx = fakeCtx("franklin~county_roll", {}, ctx.now);
+  const workerCtx = sourceCtx(
+    runtime.definitions,
+    "franklin~county_roll",
+    ctx.now,
+  );
   await sourceWorker.advance(workerCtx, firstAdvance);
 
   // Verify per-process env isolation (parent process.env untouched) and subprocess received COMMIT_A.
@@ -1630,21 +1671,10 @@ process.exit(2);
   assert.equal(invocations[1].ref, COMMIT_A);
   assert.ok(!invocations[1].args.includes("--data-group"));
 
-  // Verify 3.3 / 3.4 / 3.5 boundary hook received exact metadata and staged archive exists.
-  assert.equal(preparedRecords.length, 1);
-  assert.equal(preparedRecords[0].sourceId, "county_roll");
-  assert.equal(preparedRecords[0].plan.configCommit, COMMIT_A);
-  assert.equal(
-    preparedRecords[0].plan.datasets.parcels.assemble,
-    "split_parcels",
-  );
-  assert.equal(
-    (JSON.parse(preparedRecords[0].row) as { request_identifier: string })
-      .request_identifier,
-    "county_roll",
-  );
-  assert.equal(existsSync(preparedRecords[0].archivePath), false);
-  assert.equal(existsSync(durableSourcePath(root, preparedRecords[0])), true);
+  const [first, ...others] = await fetchedRecords(root, "39049");
+  assert.equal(others.length, 0);
+  assert.equal(first.pin, COMMIT_A);
+  assert.equal(first.row.request_identifier, "county_roll");
 
   // Re-running SourceWorker on the same bulk run does NOT fetch a second time.
   await sourceWorker.advance(workerCtx, firstAdvance);
@@ -1665,8 +1695,8 @@ process.exit(2);
     COMMIT_A,
   );
 
-  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B
-  // and advancing the worker re-acquires with COMMIT_B!
+  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B,
+  // which goes on with the file that COMMIT_A fetched.
   await fleet.sourceDone(ctx, popSourceDone(workerCtx));
   await fleet.reconcile(ctx);
   assert.equal(
@@ -1676,23 +1706,24 @@ process.exit(2);
   );
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    ["franklin~county_roll", `39049~parcels~${COMMIT_B}`],
   );
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
-  assert.equal(preparedRecords.length, 2);
-  assert.equal(preparedRecords[1].plan.configCommit, COMMIT_B);
+  assert.deepEqual(await fetchedRecords(root, "39049"), [
+    { ...first, pin: COMMIT_B },
+  ]);
   const allInvocations = (await readFile(logPath, "utf8"))
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { args: string[]; ref: string | null });
-  assert.equal(allInvocations.at(-1)?.args[2], "fetch");
-  assert.equal(allInvocations.at(-1)?.ref, COMMIT_B);
+  assert.equal(allInvocations.at(-1)?.args[2], "--plan");
+  assert.equal(allInvocations.filter((x) => x.args[2] === "fetch").length, 1);
 });
 
 const SHARED_PREFIX_A = "abcdef012345" + "1".repeat(28);
 const SHARED_PREFIX_B = "abcdef012345" + "2".repeat(28);
 
-test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready checkpoints across pins sharing a 12-char prefix while preserving same-revision dedup", async (t) => {
+test("direct CSV repin fetches only missing rows with the new pin, and keeps paths apart across pins sharing a 12-char prefix", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-repin-direct-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "pinal.csv");
@@ -1721,13 +1752,7 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
 
   const initial = makeConfig();
   const calls: { op: string; ref?: string; parcel?: string }[] = [];
-  const deliveries: {
-    pin: string;
-    parcel: string;
-    archivePin: string;
-    archivePath: string;
-    durablePath: string;
-  }[] = [];
+  const deliveries = () => fetchedRecords(root, "04021");
 
   const cli: Cli = async (args, _timeout, env) => {
     const flag = (k: string) => args[args.indexOf(k) + 1];
@@ -1773,20 +1798,6 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
       root,
       resolve: async () => ({ cli, version: "2.11.0-local" }),
       gate: openGate,
-      sink: {
-        onRecordPrepared: async (record) => {
-          const payload = JSON.parse(
-            await readFile(record.archivePath, "utf8"),
-          ) as { ref: string; parcel: string };
-          deliveries.push({
-            pin: record.plan.configCommit,
-            parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
-            archivePin: payload.ref,
-            archivePath: record.archivePath,
-            durablePath: durableSourcePath(root, record),
-          });
-        },
-      },
     },
   );
   t.after(() => runtime.close());
@@ -1794,18 +1805,23 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
   const fleet = handlersOf(runtime.definitions, "HarvestFleet");
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const fleetCtx = fakeCtx("studio");
-  const workerCtx = fakeCtx("pinal~assessor", {}, fleetCtx.now);
+  const workerCtx = sourceCtx(
+    runtime.definitions,
+    "pinal~assessor",
+    fleetCtx.now,
+  );
 
+  markCountyMigrated(root, "pinal", initial);
   // Batch 1 under revision A fetches parcel 00001 only.
   await fleet.reconcile(fleetCtx);
   const advanceA = fleetCtx.sent.shift()!.input;
   await sourceWorker.advance(workerCtx, advanceA);
   await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
-  assert.equal(deliveries.length, 1);
-  assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
-  assert.equal(deliveries[0].archivePin, SHARED_PREFIX_A);
-  assert.equal(deliveries[0].parcel, "00001");
-  const archiveA1 = deliveries[0].archivePath;
+  const [recordA1, ...others] = await deliveries();
+  assert.equal(others.length, 0);
+  assert.equal(recordA1.pin, SHARED_PREFIX_A);
+  assert.equal(recordA1.zip.ref, SHARED_PREFIX_A);
+  assert.equal(recordA1.row.parcel_id, "00001");
 
   // Bump generation and update owner record so fleet re-plans to revision B.
   generation = 2;
@@ -1820,32 +1836,21 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
     (m) => m.to === "SourceWorker" && m.method === "advance",
   )!.input;
 
-  // Two batches under revision B must fetch both rows cleanly under B (no A replay, no stale ready replay).
-  await sourceWorker.advance(workerCtx, advanceB);
-  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  // Revision B goes on with the row that A left, and keeps the one A fetched.
   await sourceWorker.advance(workerCtx, advanceB);
   await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
 
-  for (const d of deliveries) {
-    assert.equal(
-      d.archivePin,
-      d.pin,
-      `archive for ${d.parcel} must belong to ${d.pin}, got ${d.archivePin}`,
-    );
-  }
-  const bDeliveries = deliveries.filter((d) => d.pin === SHARED_PREFIX_B);
+  const afterB = await deliveries();
   assert.deepEqual(
-    bDeliveries.map((d) => d.parcel),
-    ["00001", "00002"],
+    afterB.map((d) => [d.row.parcel_id, d.pin, d.zip.ref]),
+    [
+      ["00001", SHARED_PREFIX_B, SHARED_PREFIX_A],
+      ["00002", SHARED_PREFIX_B, SHARED_PREFIX_B],
+    ],
   );
-  assert.notEqual(bDeliveries[0].archivePath, archiveA1);
-  assert.equal(existsSync(archiveA1), false);
-  const durableA1 = deliveries[0].durablePath;
-  assert.equal(existsSync(durableA1), true);
-  assert.deepEqual(JSON.parse(await readFile(durableA1, "utf8")), {
-    ref: SHARED_PREFIX_A,
-    parcel: "00001",
-  });
+  assert.deepEqual(afterB[0], { ...recordA1, pin: SHARED_PREFIX_B });
+  const folder = (d: { location: string }) => dirname(d.location);
+  assert.notEqual(folder(afterB[1]), folder(afterB[0]));
 
   // Re-running completed revision B does zero extra fetches.
   const fetchesBefore = calls.filter((c) => c.op === "fetch").length;
@@ -1855,17 +1860,17 @@ test("direct CSV repin isolates interrupted batches, paths, ledgers, and ready c
   // Editing the CSV under the SAME revision B preserves same-revision dedup and fetches only the new row.
   await writeFile(listPath, "parcel_id\n00001\n00002\n00003\n");
   await sourceWorker.advance(workerCtx, advanceB);
-  const bParcelsAfterEdit = deliveries
+  const bParcelsAfterEdit = (await deliveries())
     .filter((d) => d.pin === SHARED_PREFIX_B)
-    .map((d) => d.parcel);
+    .map((d) => d.row.parcel_id);
   assert.deepEqual(bParcelsAfterEdit, ["00001", "00002", "00003"]);
   assert.equal(
     calls.filter((c) => c.op === "fetch" && c.ref === SHARED_PREFIX_B).length,
-    3,
+    2,
   );
 });
 
-test("completed direct CSV repin re-acquires under the new pin and recovers stale ready checkpoints only on the same pin", async (t) => {
+test("completed direct CSV repin re-acquires under the new pin, and a hold on one pin does not hold another", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-repin-ready-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "pinal.csv");
@@ -1906,8 +1911,11 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   });
 
   const fetches: { ref: string; parcel: string }[] = [];
-  const deliveries: { pin: string; parcel: string; archiveRef: string }[] = [];
-  let failSinkOnce = false;
+  const deliveries = async (pin: string) =>
+    (await fetchedRecords(root, "04021"))
+      .filter((d) => d.pin === pin)
+      .map((d) => [d.row.parcel_id, d.zip.ref]);
+  let limitOnce = false;
   const cli: Cli = async (args, _timeout, env) => {
     const flag = (k: string) => args[args.indexOf(k) + 1];
     const input = JSON.parse(await readFile(flag("--input"), "utf8")) as {
@@ -1915,6 +1923,10 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
     };
     const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
     fetches.push({ ref, parcel: input.parcel_id });
+    if (limitOnce) {
+      limitOnce = false;
+      return { ok: false, report: { error_kind: "rate_limited" } };
+    }
     await writeFile(
       flag("--output-zip"),
       JSON.stringify({ ref, parcel: input.parcel_id }),
@@ -1926,22 +1938,6 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
     root,
     resolve: async () => ({ cli, version: "2.11.0-local" }),
     gate: openGate,
-    sink: {
-      onRecordPrepared: async (record) => {
-        if (failSinkOnce) {
-          failSinkOnce = false;
-          throw Error("transient downstream sink failure");
-        }
-        const payload = JSON.parse(
-          await readFile(record.archivePath, "utf8"),
-        ) as { ref: string; parcel: string };
-        deliveries.push({
-          pin: record.plan.configCommit,
-          parcel: (JSON.parse(record.row) as { parcel_id: string }).parcel_id,
-          archiveRef: payload.ref,
-        });
-      },
-    },
   });
   t.after(() => runtime.close());
   await mkdir(join(root, "progress", "owners"), { recursive: true });
@@ -1951,33 +1947,31 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   );
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
-  const workerCtx = fakeCtx("pinal~assessor");
+  const workerCtx = sourceCtx(runtime.definitions, "pinal~assessor");
   const advance = (plan: CountyPlan) =>
     sourceWorker.advance(workerCtx, { c, plan, sourceId: "assessor" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
   const planC = makePlan(COMMIT_B);
+  markCountyMigrated(root, "pinal", cfg);
 
   // 1. Complete full CSV list under pin A.
   await advance(planA);
   await advance(planA);
-  assert.deepEqual(
-    deliveries.map((d) => [d.pin, d.parcel, d.archiveRef]),
-    [
-      [SHARED_PREFIX_A, "00001", SHARED_PREFIX_A],
-      [SHARED_PREFIX_A, "00002", SHARED_PREFIX_A],
-    ],
-  );
+  assert.deepEqual(await deliveries(SHARED_PREFIX_A), [
+    ["00001", SHARED_PREFIX_A],
+    ["00002", SHARED_PREFIX_A],
+  ]);
   // Re-running completed pin A does nothing.
   await advance(planA);
   assert.equal(fetches.length, 2);
 
-  // 2. Repin to pin B (sharing 12-char prefix) after A completed, with a sink crash on B's row 1
-  // leaving a ready:1 checkpoint on disk and blockedUntil in B's worker state.
-  failSinkOnce = true;
+  // 2. Repin to pin B (sharing 12-char prefix) after A completed; the site
+  // limits its first fetch, which holds B's worker.
+  limitOnce = true;
   await advance(planB);
   assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 1);
-  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 0);
+  assert.deepEqual(await deliveries(SHARED_PREFIX_B), []);
   const bStatusBlocked = (await sourceWorker.status(workerCtx)) as {
     configCommit?: string;
     blockedUntil?: number;
@@ -1986,12 +1980,9 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
   assert.equal(bStatusBlocked.configCommit, SHARED_PREFIX_B);
   assert.ok((bStatusBlocked.blockedUntil ?? 0) > workerCtx.now());
 
-  // 3. Pin C must NOT be blocked by B's blockedUntil or see B's stale ready checkpoint.
+  // 3. Pin C must NOT be blocked by B's blockedUntil.
   await advance(planC);
-  assert.deepEqual(
-    deliveries.filter((d) => d.pin === COMMIT_B),
-    [{ pin: COMMIT_B, parcel: "00001", archiveRef: COMMIT_B }],
-  );
+  assert.deepEqual(await deliveries(COMMIT_B), [["00001", COMMIT_B]]);
 
   // 4. Returning to pin B before blockedUntil expires stays blocked and mirrors B status.
   await advance(planB);
@@ -2000,27 +1991,23 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
       .configCommit,
     SHARED_PREFIX_B,
   );
-  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 0);
+  assert.deepEqual(await deliveries(SHARED_PREFIX_B), []);
 
-  // 5. After blockedUntil expires, same-pin retry on B recovers ready:1 WITHOUT re-fetching row 1,
-  // clears ready, and fetches + delivers row 2.
+  // 5. After blockedUntil expires, B fetches both rows.
   workerCtx.tick(61000);
+  await advance(planB);
   await advance(planB);
   assert.deepEqual(
     fetches.filter((f) => f.ref === SHARED_PREFIX_B).map((f) => f.parcel),
-    ["00001", "00002"],
+    ["00001", "00001", "00002"],
   );
-  assert.deepEqual(
-    deliveries.filter((d) => d.pin === SHARED_PREFIX_B),
-    [
-      { pin: SHARED_PREFIX_B, parcel: "00001", archiveRef: SHARED_PREFIX_B },
-      { pin: SHARED_PREFIX_B, parcel: "00002", archiveRef: SHARED_PREFIX_B },
-    ],
-  );
-  // Next advance on completed pin B does zero fetches and zero duplicate deliveries.
+  assert.deepEqual(await deliveries(SHARED_PREFIX_B), [
+    ["00001", SHARED_PREFIX_B],
+    ["00002", SHARED_PREFIX_B],
+  ]);
+  // Next advance on completed pin B does zero fetches.
   await advance(planB);
-  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
-  assert.equal(deliveries.filter((d) => d.pin === SHARED_PREFIX_B).length, 2);
+  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 3);
 
   // 6. Malformed/traversal configCommit fails closed before creating any directory or touching rev state.
   await advance(makePlan("../escape"));
@@ -2028,15 +2015,11 @@ test("completed direct CSV repin re-acquires under the new pin and recovers stal
     ((await sourceWorker.status(workerCtx)) as { error?: string }).error ?? "",
     /Invalid pinned config commit/,
   );
-  assert.equal(
-    existsSync(join(root, "prepare-sources", "pinal", "escape")),
-    false,
-  );
   await advance(planB);
-  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 2);
+  assert.equal(fetches.filter((f) => f.ref === SHARED_PREFIX_B).length, 3);
 });
 
-test("date-mode repin isolates cursors, recent windows, cached lists, receipts, and retries while preserving same-pin retries", async (t) => {
+test("date-mode repin isolates cursors, recent windows, listed rows and retries while preserving same-pin retries", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-repin-date-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -2060,6 +2043,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
                 through: "2026-12-01",
                 pass: "1",
               },
+              pacing: { minGapMs: 100, concurrency: 1 },
               batchSize: 2,
             },
           },
@@ -2090,13 +2074,10 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
   });
 
   const cliCalls: { op: string; ref: string; detail: string }[] = [];
-  const deliveries: {
-    pin: string;
-    id: string;
-    archiveRef: string;
-    archivePath: string;
-    durablePath: string;
-  }[] = [];
+  const deliveries = async (pin: string) =>
+    (await fetchedRecords(root, "06067")).filter((d) => d.pin === pin);
+  const ids = async (pin: string) =>
+    (await deliveries(pin)).map((d) => d.row.request_identifier);
   let failFirstBFetch = true;
   const cli: Cli = async (args, _timeout, env) => {
     const flag = (k: string) => args[args.indexOf(k) + 1];
@@ -2153,53 +2134,40 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
     root,
     resolve: async () => ({ cli, version: "2.11.0-local" }),
     gate: openGate,
-    sink: {
-      onRecordPrepared: async (record) => {
-        const payload = JSON.parse(
-          await readFile(record.archivePath, "utf8"),
-        ) as { ref: string; id: string };
-        deliveries.push({
-          pin: record.plan.configCommit,
-          id: (JSON.parse(record.row) as { request_identifier: string })
-            .request_identifier,
-          archiveRef: payload.ref,
-          archivePath: record.archivePath,
-          durablePath: durableSourcePath(root, record),
-        });
-      },
-    },
   });
   t.after(() => runtime.close());
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
-  const workerCtx = fakeCtx("sacramento~permits");
+  const workerCtx = sourceCtx(runtime.definitions, "sacramento~permits");
   const advance = (plan: CountyPlan) =>
     sourceWorker.advance(workerCtx, { c, plan, sourceId: "permits" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
+  markCountyMigrated(root, "sacramento", cfg);
   // 1. Complete recent window (2026-12-15) and backfill (2026-12-01) under pin A.
   await advance(planA);
   await advance(planA);
-  const aDeliveries = deliveries.filter((d) => d.pin === SHARED_PREFIX_A);
-  assert.deepEqual(
-    aDeliveries.map((d) => d.id),
-    ["A:2026-12-15:recent", "A:2026-12-01:1", "A:2026-12-01:2"],
-  );
+  const aDeliveries = await deliveries(SHARED_PREFIX_A);
+  assert.deepEqual(await ids(SHARED_PREFIX_A), [
+    "A:2026-12-15:recent",
+    "A:2026-12-01:1",
+    "A:2026-12-01:2",
+  ]);
   const aCallsAfterComplete = cliCalls.length;
   // Re-running completed pin A performs zero CLI calls.
   await advance(planA);
   assert.equal(cliCalls.length, aCallsAfterComplete);
 
   // 2. Repin to pin B (sharing 12-char prefix): must NOT skip recent or backfill,
-  // and must re-run `prepare list` fresh under B (never reusing A's rows.jsonl or .completed receipts).
+  // and must re-run `prepare list` fresh under B (never reusing A's rows).
   await advance(planB); // recent 2026-12-15
   await advance(planB); // backfill 2026-12-01: rec 1 fails, rec 2 succeeds
 
-  assert.deepEqual(
-    deliveries.filter((d) => d.pin === SHARED_PREFIX_B).map((d) => d.id),
-    ["B:2026-12-15:recent", "B:2026-12-01:2"],
-  );
+  assert.deepEqual(await ids(SHARED_PREFIX_B), [
+    "B:2026-12-15:recent",
+    "B:2026-12-01:2",
+  ]);
   // Before retry backoff elapses, pin B waits without calling CLI.
   const callsBeforeWait = cliCalls.length;
   await advance(planB);
@@ -2220,11 +2188,13 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
     cliCalls.filter((x) => x.op === "list" && x.ref === SHARED_PREFIX_B).length,
     bListCallsBeforeRetry,
   );
-  assert.deepEqual(
-    deliveries.filter((d) => d.pin === SHARED_PREFIX_B).map((d) => d.id),
-    ["B:2026-12-15:recent", "B:2026-12-01:2", "B:2026-12-01:1"],
-  );
-  for (const d of deliveries) assert.equal(d.archiveRef, d.pin);
+  assert.deepEqual(await ids(SHARED_PREFIX_B), [
+    "B:2026-12-15:recent",
+    "B:2026-12-01:2",
+    "B:2026-12-01:1",
+  ]);
+  for (const d of await fetchedRecords(root, "06067"))
+    assert.equal(d.zip.ref, d.pin);
 
   // Re-running completed pin B performs zero CLI calls.
   const callsAfterBDone = cliCalls.length;
@@ -2239,15 +2209,7 @@ test("date-mode repin isolates cursors, recent windows, cached lists, receipts, 
       .configCommit,
     SHARED_PREFIX_A,
   );
-  for (const d of aDeliveries) {
-    assert.equal(existsSync(d.archivePath), false);
-    assert.equal(existsSync(d.durablePath), true);
-    assert.equal(
-      (JSON.parse(await readFile(d.durablePath, "utf8")) as { ref: string })
-        .ref,
-      SHARED_PREFIX_A,
-    );
-  }
+  assert.deepEqual(await deliveries(SHARED_PREFIX_A), aDeliveries);
 });
 
 test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retries failed pins, and preserves earlier evidence", async (t) => {
@@ -2296,13 +2258,22 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
 
   let failFirstB = true;
   const fetches: string[] = [];
-  const deliveries: {
-    pin: string;
-    runId: string;
-    archiveRef: string;
-    archivePath: string;
-    durablePath: string;
-  }[] = [];
+  const deliveries = async () =>
+    (await fetchedRecords(root, "39049")).map((d) => [
+      d.pin,
+      d.zip.ref,
+      d.runId,
+    ]);
+  const deliveryA = [
+    SHARED_PREFIX_A,
+    SHARED_PREFIX_A,
+    "bulk-" + SHARED_PREFIX_A,
+  ];
+  const deliveryB = [
+    SHARED_PREFIX_B,
+    SHARED_PREFIX_B,
+    "bulk-" + SHARED_PREFIX_B,
+  ];
   const cli: Cli = async (args, _timeout, env) => {
     const flag = (k: string) => args[args.indexOf(k) + 1];
     const ref = env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? "";
@@ -2319,55 +2290,34 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
     root,
     resolve: async () => ({ cli, version: "2.11.0-local" }),
     gate: openGate,
-    sink: {
-      onRecordPrepared: async (record) => {
-        const payload = JSON.parse(
-          await readFile(record.archivePath, "utf8"),
-        ) as { ref: string };
-        deliveries.push({
-          pin: record.plan.configCommit,
-          runId: record.runId,
-          archiveRef: payload.ref,
-          archivePath: record.archivePath,
-          durablePath: durableSourcePath(root, record),
-        });
-      },
-    },
   });
   t.after(() => runtime.close());
 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
-  const workerCtx = fakeCtx("franklin~county_roll");
+  const workerCtx = sourceCtx(runtime.definitions, "franklin~county_roll");
   const advance = (plan: CountyPlan) =>
     sourceWorker.advance(workerCtx, { c, plan, sourceId: "county_roll" });
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
+  markCountyMigrated(root, "franklin", cfg);
   // Complete bulk acquisition under pin A.
   await advance(planA);
   // Re-running same pin A does zero extra fetches.
   await advance(planA);
   assert.deepEqual(fetches, [SHARED_PREFIX_A]);
-  assert.equal(deliveries.length, 1);
-  assert.equal(deliveries[0].pin, SHARED_PREFIX_A);
-  assert.equal(deliveries[0].archiveRef, SHARED_PREFIX_A);
-  assert.equal(deliveries[0].runId, "bulk-" + SHARED_PREFIX_A);
+  assert.deepEqual(await deliveries(), [deliveryA]);
 
   // Repin to pin B (same first 12 hex chars): attempt 1 fails, waits for backoff, then succeeds.
   await advance(planB);
-  assert.equal(deliveries.length, 1);
+  assert.deepEqual(await deliveries(), [deliveryA]);
   // Before retry backoff elapses, no retry attempt happens.
   await advance(planB);
   assert.deepEqual(fetches, [SHARED_PREFIX_A, SHARED_PREFIX_B]);
 
   workerCtx.tick(61000);
   await advance(planB);
-  assert.equal(deliveries.length, 2);
-  assert.equal(deliveries[1].pin, SHARED_PREFIX_B);
-  assert.equal(deliveries[1].archiveRef, SHARED_PREFIX_B);
-  assert.equal(deliveries[1].runId, "bulk-" + SHARED_PREFIX_B);
-  assert.notEqual(deliveries[0].runId, deliveries[1].runId);
-  assert.notEqual(deliveries[0].archivePath, deliveries[1].archivePath);
+  assert.deepEqual(await deliveries(), [deliveryA, deliveryB]);
 
   // Re-running completed pin B does zero extra fetches.
   await advance(planB);
@@ -2376,14 +2326,6 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
     SHARED_PREFIX_B,
     SHARED_PREFIX_B,
   ]);
-
-  // Earlier pin A durable archive remains intact while its local staging copy was reclaimed.
-  assert.equal(existsSync(deliveries[0].archivePath), false);
-  assert.equal(existsSync(deliveries[0].durablePath), true);
-  assert.deepEqual(
-    JSON.parse(await readFile(deliveries[0].durablePath, "utf8")),
-    { ref: SHARED_PREFIX_A },
-  );
 });
 
 const restateBinary = process.env.RESTATE_SERVER;
@@ -2392,7 +2334,7 @@ test(
   { skip: !restateBinary, timeout: 60000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "restate-plan-"));
-    const port = randomInt(25000, 45000);
+    const port = await freePorts();
     const ingress = "http://127.0.0.1:" + port;
     const admin = "http://127.0.0.1:" + (port + 1);
     const toml = (await readFile("deploy/restate.toml", "utf8"))
@@ -2561,6 +2503,9 @@ process.exit(2);
     );
 
     const beforeRef = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
+    const cfg = readConfig(await readFile(configPath, "utf8"));
+    markCountyMigrated(root, "pinal", cfg);
+    markCountyMigrated(root, "sacramento", cfg);
     const realCli = elephantCli(fakeCliPath);
     app = await start({
       config: configPath,

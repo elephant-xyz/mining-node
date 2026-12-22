@@ -206,13 +206,13 @@ async function makePublisher(t: TestContext) {
       "run",
       {},
     );
-  const seed = async (recordKey: string, payload: string) => {
+  const seed = async (recordKey: string, payload: string, redoRun?: number) => {
     const { archive } = await seedValidatedOutput({
-      h,
       root,
       recordKey,
       payload,
       runId: payload,
+      redoRun,
       configCommit: report.config_commit,
       generation: cfg.counties.pinal.generation,
     });
@@ -251,7 +251,7 @@ test("shared publisher builds from the merged CAR and only passes new ZIPs to ha
 
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
   const { seed, run, atlas } = await makePublisher(t);
-  const one = await seed("100", "100=old");
+  const one = await seed("100", "100=old", 2);
   const first = await run();
   atlas.setPrStatus(first.pending!.pr, "closed");
   const retry = await run();
@@ -321,10 +321,17 @@ test("rolling back a pin cannot replay a retired change over a newer confirmed C
   atlas.setPrStatus(next.pending!.pr, "merged");
   await run();
   await repin(COMMIT_A, ["parcel_identifier"]);
+  // The newest output stays the current one, whichever version made it.
   const result = await run();
-  assert.equal(result.stage, "blocked", result.error);
-  assert.match(result.error!, /restore|reacquire/i);
-  assert.equal(result.nextRetryAt, undefined);
+  assert.equal(result.stage, "unchanged", result.error);
+  assert.equal(result.activePin, COMMIT_A);
+
+  // A changed output whose ZIP is gone stops publication, not just itself.
+  await rm(await seed("100", "100=third"));
+  const missing = await run();
+  assert.equal(missing.stage, "blocked", missing.error);
+  assert.match(missing.error!, /restore/i);
+  assert.equal(missing.nextRetryAt, undefined);
   assert.equal(uploads.length, 4);
 });
 

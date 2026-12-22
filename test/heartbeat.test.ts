@@ -6,12 +6,16 @@ import {
   publicIp,
   type Heartbeat,
 } from "../src/heartbeat.ts";
+import { countyDbs } from "../src/county-db.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { mergeLog } from "../src/merge-log.ts";
 import type { WorkerStatus } from "../src/mining-worker.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// Counties with a single data group have no database.
+const noDbs = countyDbs("unused");
 
 const county = {
   enabled: true,
@@ -229,7 +233,13 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
   assert.deepEqual(
-    await heartbeats("http://ingress", async () => cfg, undefined, fake)(),
+    await heartbeats(
+      "http://ingress",
+      async () => cfg,
+      noDbs,
+      undefined,
+      fake,
+    )(),
     [],
   );
   const dir = await mkdtemp(join(tmpdir(), "merge-log-"));
@@ -238,6 +248,7 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
   const beat = heartbeats(
     "http://ingress",
     async () => cfg,
+    noDbs,
     "k",
     fake,
     undefined,
@@ -294,6 +305,7 @@ test("heartbeats use the detected address when none is configured", async () => 
   const none = heartbeats(
     "http://ingress",
     async () => cfg,
+    noDbs,
     "k",
     (async () => new Response("{}")) as unknown as typeof fetch,
     async () => undefined,
@@ -369,7 +381,7 @@ test("CLI heartbeats use the configured county but read progress by entry name",
     else requests.push(new URL(url).pathname);
     return Response.json({});
   }) as typeof fetch;
-  await heartbeats("http://ingress", async () => cfg, "key", send)();
+  await heartbeats("http://ingress", async () => cfg, noDbs, "key", send)();
   assert.ok(requests.includes("/MiningWorker/parcel-sales-prepare/status"));
   assert.deepEqual(
     beats.map((b) => [b.county, b.data_group]),
@@ -533,7 +545,7 @@ async function workerBeat(
   site?: string,
   input: "list" | "backfill" | "recent" = "backfill",
   uploaded = 0,
-  days?: Parameters<typeof heartbeats>[7],
+  days?: Parameters<typeof heartbeats>[8],
 ) {
   const prepareOnly = mode === "prepare";
   const cfg = readConfig(
@@ -581,6 +593,7 @@ async function workerBeat(
   await heartbeats(
     "http://ingress",
     async () => cfg,
+    noDbs,
     "key",
     send,
     undefined,

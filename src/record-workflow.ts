@@ -1,0 +1,785 @@
+import { randomUUID } from "node:crypto";
+import { lstat, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import * as r from "@restatedev/restate-sdk";
+import {
+  and,
+  eq,
+  inArray,
+  isNull,
+  lte,
+  max,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
+import type { ArtifactStore } from "./artifact-store.ts";
+import {
+  countyMigrated,
+  isCurrentVersion,
+  type CountyDb,
+} from "./county-db.ts";
+import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { publications, records, steps } from "./county-schema.ts";
+import {
+  backoff,
+  errText,
+  guardedRun,
+  isGenuineValidationFailure,
+  isOwner,
+  MAX_UNKNOWN_TRANSFORM_ATTEMPTS,
+  validateTransformOutcomeReport,
+  validateTransformReport,
+  validateValidationReport,
+  type GuardedOutcome,
+  type TransformNonProducingOutcome,
+} from "./dataset-dispatch.ts";
+import {
+  archiveRef,
+  deleteInput,
+  releaseInput,
+  type Tx,
+} from "./input-cleanup.ts";
+import {
+  countyFromPlan,
+  fail,
+  RETRY_EXHAUSTED_REASON,
+  transformConsumerId,
+  VALIDATION_FAILED_REASON,
+  type StorageArchiveRef,
+} from "./input-state.ts";
+import { lock, short } from "./mortgage-publish.ts";
+import {
+  publicationHandoffKey,
+  validateHandoffInput,
+} from "./publication-handoff.ts";
+import type { ResolveCli } from "./publish-run.ts";
+import { dueRedos, openRedo, storeRedo } from "./record-redo.ts";
+import type { SharedCounty } from "./source-worker.ts";
+
+const MAX_RUNNING_RECORDS = 8;
+/** Keeps one feeder run's journal small. */
+const MAX_TURNS = 500;
+const POLL_MS = 1000;
+const IDLE_MS = 60000;
+
+export type FeederInput = {
+  c: SharedCounty;
+  plan: CountyPlan;
+  /** Set by the feeder when it continues a long queue in a new run. */
+  resumed?: boolean;
+};
+
+type WorkflowInput = FeederInput & {
+  /** When the feeder picked the record. Later retries are left alone. */
+  now: number;
+};
+
+type Deps = {
+  root: string;
+  artifacts: ArtifactStore;
+  verify: (c: SharedCounty) => Promise<void>;
+  resolve: ResolveCli;
+  db: (fips: string) => CountyDb;
+};
+
+type RecordRow = typeof records.$inferSelect;
+
+type PlannedTransform = {
+  consumerId: string;
+  datasetId: string;
+  transformId: string;
+  publicationGroup: string;
+  /** Set if the step has an output already, which the new one replaces. */
+  redoRun?: number;
+};
+
+type TransformResult =
+  | {
+      kind: "completed";
+      archive: StorageArchiveRef;
+      scriptPath: string;
+      scriptSha256: string;
+      cliVersion: string;
+    }
+  | {
+      kind: TransformNonProducingOutcome;
+      reason: string;
+      diagnostics?: string;
+    };
+
+type StepResult = {
+  step: PlannedTransform;
+  result: GuardedOutcome<TransformResult>;
+};
+
+const plannedTransforms = (plan: CountyPlan): PlannedTransform[] =>
+  Object.entries(plan.publications).flatMap(([publicationGroup, ids]) =>
+    ids.map((transformId) => {
+      const datasetId = plan.transforms[transformId].dataset;
+      return {
+        consumerId: transformConsumerId(datasetId, transformId),
+        datasetId,
+        transformId,
+        publicationGroup,
+      };
+    }),
+  );
+
+/** Planned transforms that no blocked record is holding up. */
+function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
+  const planned = plannedTransforms(plan);
+  const blocked = db
+    .selectDistinct({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(
+      and(
+        eq(steps.configCommit, plan.configCommit),
+        inArray(
+          steps.consumerId,
+          planned.map((p) => p.consumerId),
+        ),
+        eq(steps.status, "blocked"),
+      ),
+    )
+    .all();
+  return planned.filter(
+    (p) => !blocked.some((b) => b.consumerId === p.consumerId),
+  );
+}
+
+/** Which steps can run at `now`: new ones first, then retries that are due. */
+const runnableAt = (now: number) => [
+  eq(steps.status, "ready"),
+  eq(steps.status, "running"),
+  and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
+  and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
+];
+
+/** Records of this version with something to do, leaving out `running`. */
+export function nextRecords(
+  db: CountyDb,
+  plan: CountyPlan,
+  now: number,
+  limit: number,
+  running: string[] = [],
+) {
+  const found = new Map<string, { archiveId: string; runs: number }>();
+  const active = activeTransforms(db, plan);
+  // One small query per status and transform, so each is a plain index lookup.
+  for (const runnable of runnableAt(now))
+    for (const { consumerId } of active) {
+      if (found.size >= limit) return [...found.values()];
+      const rows = db
+        .select({ archiveId: records.archiveId, runs: records.runs })
+        .from(steps)
+        .innerJoin(records, eq(records.archiveId, steps.archiveId))
+        .where(
+          and(
+            eq(steps.configCommit, plan.configCommit),
+            eq(steps.consumerId, consumerId),
+            runnable,
+            notInArray(steps.archiveId, [...running, ...found.keys()]),
+          ),
+        )
+        .limit(limit - found.size)
+        .all();
+      for (const row of rows) found.set(row.archiveId, row);
+    }
+  // Deletions that failed or were cut short. The partial index needs this text.
+  const deletions = db
+    .select({ archiveId: records.archiveId, runs: records.runs })
+    .from(records)
+    .where(
+      and(
+        sql`${records.cleanupPhase} = 'deleting'`,
+        or(isNull(records.cleanupRetryAt), lte(records.cleanupRetryAt, now)),
+        notInArray(records.archiveId, [...running, ...found.keys()]),
+      ),
+    )
+    .limit(limit - found.size)
+    .all();
+  for (const row of deletions) found.set(row.archiveId, row);
+  // Last, so that a redo never holds up a record that has no output yet.
+  if (found.size < limit)
+    for (const redo of dueRedos(db, plan, active, now, {
+      limit: limit - found.size,
+      running: [...running, ...found.keys()],
+    }))
+      if (found.size < limit) found.set(redo.archiveId, redo);
+  return [...found.values()];
+}
+
+export const runnableSteps = (
+  db: CountyDb,
+  plan: CountyPlan,
+  archiveId: string,
+  now: number,
+) =>
+  db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(
+      and(
+        eq(steps.archiveId, archiveId),
+        // The + keeps SQLite off steps_progress, as in updateCatchUp().
+        sql`+${steps.configCommit} = ${plan.configCommit}`,
+        or(...runnableAt(now)),
+      ),
+    );
+
+/** The record and its transforms to run now, in plan order. */
+function readJob(
+  db: CountyDb,
+  plan: CountyPlan,
+  archiveId: string,
+  run: number,
+  now: number,
+) {
+  const record = db
+    .select()
+    .from(records)
+    .where(and(eq(records.archiveId, archiveId), eq(records.runs, run)))
+    .get();
+  if (!record) return null;
+  const active = activeTransforms(db, plan);
+  const runnable = new Set(
+    runnableSteps(db, plan, archiveId, now)
+      .all()
+      .concat(dueRedos(db, plan, active, now, { archiveId }))
+      .map((s) => s.consumerId),
+  );
+  const completed = db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(and(eq(steps.archiveId, archiveId), eq(steps.status, "completed")))
+    .all()
+    .map((s) => s.consumerId);
+  const todo = active
+    .filter((p) => runnable.has(p.consumerId))
+    .map((p) =>
+      completed.includes(p.consumerId) ? { ...p, redoRun: run } : p,
+    );
+  return { record, todo };
+}
+
+/** Runs the pinned transform, validates its output and stores the ZIP. */
+async function transformRecord(
+  deps: Deps,
+  { c, plan }: FeederInput,
+  record: RecordRow,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
+  checkOwner: () => Promise<void>,
+): Promise<TransformResult> {
+  const { archiveId } = record;
+  const workDir = join(
+    deps.root,
+    "transform-work",
+    plan.fips,
+    plan.configCommit,
+    datasetId,
+    transformId,
+    archiveId + "-" + randomUUID(),
+  );
+  let releaseWorkLock: (() => Promise<void>) | undefined;
+  try {
+    releaseWorkLock = await lock(workDir);
+    const inputZip = join(workDir, "input.zip");
+    const outputZip = join(workDir, "output.zip");
+    const validateCsv = join(workDir, "validate.csv");
+
+    await deps.artifacts.materialize(archiveRef(record), inputZip);
+
+    const { cli, version } = await deps.resolve();
+    const pinned = pinnedCli(cli, plan.configCommit);
+    const timeoutMs = c.publish?.timeoutMs ?? 300000;
+
+    const t = await pinned(
+      [
+        "transform",
+        "--state",
+        plan.state,
+        "--county",
+        plan.scriptCounty,
+        "--transform",
+        transformId,
+        "--input-zip",
+        inputZip,
+        "--output-zip",
+        outputZip,
+        "--embed-captures",
+      ],
+      timeoutMs,
+    );
+    if (!t.ok) {
+      const classified = validateTransformOutcomeReport(
+        t.report,
+        plan,
+        datasetId,
+        transformId,
+        publicationGroup,
+        inputZip,
+      );
+      if (!classified) throw Error("transform failed: " + short(t.report));
+      const written = await lstat(outputZip).catch(
+        (e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e;
+        },
+      );
+      if (written)
+        throw Error(
+          "transform wrote output zip alongside non-producing outcome",
+        );
+      return { kind: classified.outcome, reason: classified.reason };
+    }
+    const { scriptPath, scriptSha256 } = validateTransformReport(
+      t.report,
+      plan,
+      datasetId,
+      transformId,
+      publicationGroup,
+      { inputZip, outputZip },
+    );
+    const st = await lstat(outputZip).catch(() => null);
+    if (!st?.isFile() || st.size <= 0)
+      throw Error("transform produced missing or empty output zip");
+
+    const v = await pinned(
+      ["validate", outputZip, "--output-csv", validateCsv],
+      timeoutMs,
+    );
+    if (!v.ok) {
+      if (isGenuineValidationFailure(v.report, outputZip)) {
+        const vr = v.report as Record<string, unknown>;
+        return {
+          kind: "rejected",
+          reason: VALIDATION_FAILED_REASON,
+          diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
+        };
+      }
+      throw Error("validate failed: " + short(v.report));
+    }
+    validateValidationReport(v.report, outputZip);
+
+    await checkOwner();
+    // ponytail: transformArtifactKey is deterministic without runId,
+    // relying on deterministic CLI ZIP output across crash-replay retries.
+    const committed = await deps.artifacts.putTransformOutput(
+      {
+        fips: plan.fips,
+        configCommit: plan.configCommit,
+        datasetId,
+        transformId,
+        publicationGroup,
+        inputArchiveId: archiveId,
+        redoRun,
+      },
+      outputZip,
+    );
+    return {
+      kind: "completed",
+      archive: committed.archive,
+      scriptPath,
+      scriptSha256,
+      cliVersion: version,
+    };
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await releaseWorkLock?.().catch(() => {});
+  }
+}
+
+/** Adds a validated output at the end of its group's list. */
+function storeOutput(
+  tx: Tx,
+  { c, plan }: FeederInput,
+  record: RecordRow,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
+  result: Extract<TransformResult, { kind: "completed" }>,
+  now: number,
+) {
+  const { archive, scriptPath, scriptSha256, cliVersion } = result;
+  const assembler = plan.datasets[datasetId]?.assemble;
+  const lineage = {
+    inputArchiveId: record.archiveId,
+    inputKind: record.kind,
+    ...(record.sourceId ? { sourceId: record.sourceId } : {}),
+    ...(assembler ? { assembler } : {}),
+    runId: record.runId,
+    recordKey: record.recordKey,
+    ...(record.recordIndex !== null ? { recordIndex: record.recordIndex } : {}),
+    inputSha256: record.sha256,
+    ...(redoRun === undefined ? {} : { redoRun }),
+  };
+  const producer = { datasetId, transformId, scriptPath, scriptSha256 };
+  const { configCommit } = plan;
+  const { workId, slotId } = validateHandoffInput(
+    publicationHandoffKey(plan.fips, publicationGroup),
+    {
+      county: countyFromPlan(plan),
+      publicationGroup,
+      configCommit,
+      archive,
+      producer,
+      lineage,
+      cliVersion,
+    },
+  );
+  const output = {
+    workId,
+    slotId,
+    publicationGroup,
+    configCommit,
+    ...producer,
+    location: archive.location,
+    sha256: archive.sha256,
+    bytes: archive.bytes,
+    lineage,
+    owner: c.owner,
+    generation: c.generation,
+    cliVersion,
+  };
+  const existing = tx
+    .select()
+    .from(publications)
+    .where(eq(publications.workId, workId))
+    .get();
+  if (existing) {
+    const {
+      position: _position,
+      recordedAt: _recordedAt,
+      listedUnder: _listedUnder,
+      ...prior
+    } = existing;
+    if (!isDeepStrictEqual(prior, output))
+      fail("Conflicting transform output for " + workId);
+    return;
+  }
+  const last = tx
+    .select({ position: max(publications.position) })
+    .from(publications)
+    .where(
+      and(
+        eq(publications.publicationGroup, publicationGroup),
+        eq(publications.listedUnder, configCommit),
+      ),
+    )
+    .get()?.position;
+  tx.insert(publications)
+    .values({
+      ...output,
+      listedUnder: configCommit,
+      position: (last ?? -1) + 1,
+      recordedAt: now,
+    })
+    .run();
+}
+
+/** What a step's row becomes after an attempt. */
+function stepAfter(
+  step: Pick<
+    typeof steps.$inferSelect,
+    "attempts" | "retryAttempt" | "unknownAttempts"
+  >,
+  result: Exclude<GuardedOutcome<TransformResult>, { outcome: "aborted" }>,
+  retryMs: number,
+  now: number,
+): Partial<typeof steps.$inferInsert> {
+  const base = {
+    attempts: step.attempts + 1,
+    reason: null,
+    lastError: null,
+    retryAttempt: null,
+    nextRetryAt: null,
+    updatedAt: now,
+  };
+  const retry = (lastError: string) => {
+    const retryAttempt = (step.retryAttempt ?? 0) + 1;
+    return {
+      ...base,
+      status: "failed" as const,
+      lastError,
+      retryAttempt,
+      nextRetryAt: now + backoff(retryMs, retryAttempt),
+    };
+  };
+  if (result.outcome === "failed") {
+    if (result.transient) return retry(result.error);
+    const unknownAttempts = (step.unknownAttempts ?? 0) + 1;
+    if (unknownAttempts < MAX_UNKNOWN_TRANSFORM_ATTEMPTS)
+      return { ...retry(result.error), unknownAttempts };
+    return {
+      ...base,
+      status: "rejected",
+      reason: RETRY_EXHAUSTED_REASON,
+      lastError: result.error,
+      unknownAttempts,
+    };
+  }
+  const { value } = result;
+  switch (value.kind) {
+    case "completed":
+      return { ...base, status: "completed", completedAt: now };
+    case "skipped":
+      return {
+        ...base,
+        status: "skipped",
+        reason: value.reason,
+        completedAt: now,
+      };
+    case "retryable":
+      return { ...retry("retryable: " + value.reason), reason: value.reason };
+    default:
+      return {
+        ...base,
+        status: value.kind,
+        reason: value.reason,
+        lastError: value.diagnostics ?? null,
+      };
+  }
+}
+
+/**
+ * Writes a finished run in one transaction. Repeating it changes nothing.
+ * Returns whether the input ZIP can go.
+ */
+function storeResults(
+  db: CountyDb,
+  input: FeederInput,
+  archiveId: string,
+  run: number,
+  results: StepResult[],
+  now: number,
+): boolean {
+  return db.transaction(
+    (tx) => {
+      const record = tx
+        .select()
+        .from(records)
+        .where(eq(records.archiveId, archiveId))
+        .get()!;
+      if (record.runs !== run) return record.cleanupPhase === "deleting";
+      const active = activeTransforms(tx, input.plan);
+      for (const { step: planned, result: attempt } of results) {
+        let result = attempt;
+        if (result.outcome === "aborted") continue;
+        const at = and(
+          eq(steps.archiveId, archiveId),
+          eq(steps.consumerId, planned.consumerId),
+        );
+        const step = tx.select().from(steps).where(at).get()!;
+        // The configuration changed during the run: the new one does this step.
+        if (
+          step.configCommit !== input.plan.configCommit ||
+          !isCurrentVersion(tx, input.plan.configCommit)
+        )
+          continue;
+        // A finished step only runs for a redo, which may have been stopped.
+        const isRedo = step.status === "completed" || step.status === "skipped";
+        const redo = isRedo && openRedo(tx, archiveId, planned.consumerId);
+        if (isRedo && !redo) continue;
+        if (result.outcome === "ok") {
+          // One record is enough to pause a transform. The others that ran at
+          // the same time stay as they were and run again after the pause.
+          if (
+            result.value.kind === "blocked" &&
+            !active.some((a) => a.consumerId === planned.consumerId)
+          )
+            continue;
+          if (result.value.kind === "completed")
+            try {
+              storeOutput(tx, input, record, planned, result.value, now);
+            } catch (e) {
+              // A conflicting output fails its own transform, not its siblings.
+              if (!(e instanceof r.TerminalError)) throw e;
+              result = { outcome: "failed", error: errText(e) };
+            }
+        }
+        const after = stepAfter(redo || step, result, input.c.retryMs, now);
+        if (redo) storeRedo(tx, redo, after);
+        else tx.update(steps).set(after).where(at).run();
+      }
+      tx.update(records)
+        .set({ runs: run + 1 })
+        .where(eq(records.archiveId, archiveId))
+        .run();
+      return releaseInput(tx, archiveId, now);
+    },
+    { behavior: "immediate" },
+  );
+}
+
+export function recordWorkflow(deps: Deps) {
+  return r.workflow({
+    name: "RecordWorkflow",
+    options: {
+      ingressPrivate: true,
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { hours: 2 },
+      // Every run has its own key and is never asked for again, so a day's
+      // worth of them (the default) would only fill the disk.
+      workflowRetention: { hours: 1 },
+      journalRetention: { hours: 1 },
+    },
+    handlers: {
+      run: async (
+        ctx: r.WorkflowContext,
+        input: WorkflowInput,
+      ): Promise<{ owned: boolean }> => {
+        const { c, plan } = input;
+        const verify = () => deps.verify(c);
+        const [archiveId, runText] = ctx.key.split("~");
+        const run = Number(runText);
+        const db = deps.db(plan.fips);
+        const job = await ctx.run("read-record", async () =>
+          readJob(db, plan, archiveId, run, input.now),
+        );
+        if (!job) return { owned: true };
+        const { record, todo } = job;
+        const outcomes = await r.RestatePromise.all(
+          todo.map((step) =>
+            guardedRun(ctx, "transform:" + step.transformId, verify, (check) =>
+              transformRecord(deps, input, record, step, check),
+            ),
+          ),
+        );
+        const now = await ctx.date.now();
+        const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
+        const { owned, released } = await ctx.run("store-results", async () => {
+          const owned = await verify().then(
+            () => true,
+            () => false,
+          );
+          // Without ownership only the run is counted, so the next one gets a
+          // new workflow key.
+          const kept = owned ? results : [];
+          return {
+            owned,
+            released: storeResults(db, input, archiveId, run, kept, now),
+          };
+        });
+        if (owned && released)
+          await ctx.run("delete-input", () =>
+            deleteInput(
+              { db, fips: plan.fips, artifacts: deps.artifacts, verify },
+              archiveId,
+              c.retryMs,
+              now,
+            ),
+          );
+        return { owned };
+      },
+    },
+  });
+}
+
+export function recordFeeder(
+  deps: Deps & { workflow: ReturnType<typeof recordWorkflow> },
+) {
+  const self: r.VirtualObjectDefinition<
+    "RecordFeeder",
+    { run: (ctx: r.ObjectContext, input: FeederInput) => Promise<void> }
+  > = r.object({
+    name: "RecordFeeder",
+    handlers: {
+      run: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (ctx: r.ObjectContext, input: FeederInput): Promise<void> => {
+          if (ctx.key !== input.plan.fips)
+            throw new r.TerminalError(
+              `RecordFeeder key mismatch: expected ${input.plan.fips}, got ${ctx.key}`,
+            );
+          // A continuation takes over the newest input, which can be for a
+          // newer config version than the queue it started with.
+          if (!input.resumed) ctx.set("newest", input);
+          const { c, plan } = (await ctx.get<FeederInput>("newest")) ?? input;
+          const start = await ctx.date.now();
+          // A long queue is worked off in several runs. Runs that others sent
+          // in the meantime leave it to the one that continues.
+          const resumeSent = await ctx.get<number>("resumeSent");
+          if (!input.resumed && start - (resumeSent ?? 0) < IDLE_MS) return;
+          ctx.clear("resumeSent");
+          const migrated = await ctx.run("is-migrated", async () =>
+            countyMigrated(deps.root, plan.fips),
+          );
+          if (!migrated || !(await isOwner(ctx, () => deps.verify(c)))) return;
+          const db = deps.db(plan.fips);
+          type Finished = {
+            archiveId: string;
+            runs: number;
+            /** Missing if the workflow was killed. */
+            result?: { owned: boolean };
+          };
+          const running = new Map<string, r.RestatePromise<Finished>>();
+          const killed: string[] = [];
+          // The last run already watched for new work until `idleUntil`, so runs
+          // queued behind it look once and end.
+          let idleUntil = (await ctx.get<number>("idleUntil")) ?? 0;
+          if (start - idleUntil > IDLE_MS) idleUntil = start + IDLE_MS;
+          let owned = true;
+          let turn = 0;
+          for (; owned && turn < MAX_TURNS; turn++) {
+            const now = await ctx.date.now();
+            const next = await ctx.run("next-records", async () =>
+              isCurrentVersion(db, plan.configCommit)
+                ? nextRecords(
+                    db,
+                    plan,
+                    now,
+                    MAX_RUNNING_RECORDS - running.size,
+                    [...running.keys(), ...killed],
+                  )
+                : null,
+            );
+            // The configuration changed: a run with the new plan goes on.
+            if (!next) break;
+            for (const { archiveId, runs } of next)
+              running.set(
+                archiveId,
+                ctx
+                  .workflowClient(deps.workflow, `${archiveId}~${runs}`)
+                  .run({ c, plan, now })
+                  .map((result) => ({ archiveId, runs, result })),
+              );
+            if (running.size) idleUntil = now + IDLE_MS;
+            else if (now >= idleUntil) break;
+            const waits: r.RestatePromise<Finished | null>[] = [
+              ...running.values(),
+            ];
+            if (running.size < MAX_RUNNING_RECORDS)
+              waits.push(ctx.sleep(POLL_MS).map(() => null));
+            const finished = await r.RestatePromise.race(waits);
+            if (!finished) continue;
+            const { archiveId, runs, result } = finished;
+            if (result) {
+              running.delete(archiveId);
+              owned = result.owned;
+            } else {
+              // Give the record a new workflow key for the next feeder run.
+              await ctx.run("skip-killed", async () => {
+                db.update(records)
+                  .set({ runs: runs + 1 })
+                  .where(
+                    and(
+                      eq(records.archiveId, archiveId),
+                      eq(records.runs, runs),
+                    ),
+                  )
+                  .run();
+              });
+              running.delete(archiveId);
+              killed.push(archiveId);
+            }
+          }
+          await r.RestatePromise.all([...running.values()]);
+          ctx.set("idleUntil", idleUntil);
+          if (turn < MAX_TURNS || !owned) return;
+          ctx.set("resumeSent", await ctx.date.now());
+          ctx.objectSendClient(self, ctx.key).run({ c, plan, resumed: true });
+        },
+      ),
+    },
+  });
+  return self;
+}

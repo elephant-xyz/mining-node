@@ -1,0 +1,1363 @@
+{
+  "state": [
+    {
+      "service_name": "DatasetAssembler",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "job",
+      "value_utf8": "{\"attempts\":1,\"sourceIdx\":2,\"sourceOffset\":0,\"commitOffset\":2464,\"committedRecords\":4,\"ackSourceIdx\":2,\"ackOffset\":0,\"runId\":\"asm-1\",\"phase\":\"done\",\"snapshotCounts\":{\"assessor\":2,\"permits\":2},\"updatedAt\":1797901774984,\"declaredCount\":4,\"indexSha256\":\"5fec01dfee45692c7d082fce1260a0838ec43f03e03ec77319f938f7a60d41cd\",\"indexBytes\":2464}"
+    },
+    {
+      "service_name": "DatasetAssembler",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "job",
+      "value_utf8": "{\"attempts\":1,\"sourceIdx\":2,\"sourceOffset\":0,\"commitOffset\":0,\"committedRecords\":0,\"ackSourceIdx\":0,\"ackOffset\":0,\"runId\":\"asm-1\",\"phase\":\"assemble\",\"snapshotCounts\":{\"assessor\":2,\"permits\":2},\"updatedAt\":1797901774397}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "counts",
+      "value_utf8": "{\"readyRecords\":6,\"transforms\":{\"county\":{\"ready\":0,\"running\":0,\"failed\":0,\"completed\":5,\"skipped\":1,\"rejected\":0,\"blocked\":0},\"tax\":{\"ready\":0,\"running\":0,\"failed\":1,\"completed\":5,\"skipped\":0,\"rejected\":0,\"blocked\":0},\"sales_history\":{\"ready\":1,\"running\":0,\"failed\":0,\"completed\":3,\"skipped\":0,\"rejected\":1,\"blocked\":1}}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"datasetId\":\"parcel_detail\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sources\":[\"assessor\"],\"transforms\":[{\"transformId\":\"county\",\"publicationGroup\":\"County\"},{\"transformId\":\"tax\",\"publicationGroup\":\"Tax\"},{\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\"}]}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:0",
+      "value_utf8": "\"s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:1",
+      "value_utf8": "\"s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:2",
+      "value_utf8": "\"s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:3",
+      "value_utf8": "\"s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:4",
+      "value_utf8": "\"s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "rec:5",
+      "value_utf8": "\"s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recReason:county:s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d",
+      "value_utf8": "\"NO_DATA\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recReason:sales_history:s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583",
+      "value_utf8": "\"SITE_CHANGED\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recReason:sales_history:s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872",
+      "value_utf8": "\"BAD_ROW\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f",
+      "value_utf8": "{\"county\":\"completed\",\"tax\":\"completed\",\"sales_history\":\"ready\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583",
+      "value_utf8": "{\"county\":\"completed\",\"tax\":\"completed\",\"sales_history\":\"blocked\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c",
+      "value_utf8": "{\"county\":\"completed\",\"tax\":\"completed\",\"sales_history\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872",
+      "value_utf8": "{\"county\":\"completed\",\"tax\":\"completed\",\"sales_history\":\"rejected\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708",
+      "value_utf8": "{\"county\":\"completed\",\"tax\":\"failed\",\"sales_history\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "04021~parcel_detail~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "recState:s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d",
+      "value_utf8": "{\"county\":\"skipped\",\"tax\":\"completed\",\"sales_history\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "counts",
+      "value_utf8": "{\"readyRecords\":2,\"transforms\":{\"county\":{\"ready\":0,\"running\":0,\"failed\":0,\"completed\":2,\"skipped\":0,\"rejected\":0,\"blocked\":0}}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_detail\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sources\":[\"assessor\"],\"transforms\":[{\"transformId\":\"county\",\"publicationGroup\":\"County\"}]}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:0",
+      "value_utf8": "\"s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:1",
+      "value_utf8": "\"s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f",
+      "value_utf8": "{\"county\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_detail~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b",
+      "value_utf8": "{\"county\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "assembly",
+      "value_utf8": "{\"assembler\":\"by_parcel\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774669,\"snapshotCounts\":{\"assessor\":2,\"permits\":2},\"completedAt\":1797901774669}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "counts",
+      "value_utf8": "{\"readyRecords\":4,\"transforms\":{\"tax\":{\"ready\":0,\"running\":0,\"failed\":0,\"completed\":2,\"skipped\":0,\"rejected\":2,\"blocked\":0}}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "hasSrcRef:assessor:s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "hasSrcRef:assessor:s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "hasSrcRef:permits:s-394b497c69fb4831c7aac32366ef364023294a7c07835082797e537e2a87fd73",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "hasSrcRef:permits:s-b39b2d949a160c4cb44e298823c014b848cf74e52ced7625235470c6a0d7d736",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_enriched\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"sources\":[\"assessor\",\"permits\"],\"assemble\":\"by_parcel\",\"transforms\":[{\"transformId\":\"tax\",\"publicationGroup\":\"Tax\"}]}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:0",
+      "value_utf8": "\"a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:1",
+      "value_utf8": "\"a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:2",
+      "value_utf8": "\"a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "rec:3",
+      "value_utf8": "\"a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recReason:tax:a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170",
+      "value_utf8": "\"BAD_ROW\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recReason:tax:a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc",
+      "value_utf8": "\"BAD_ROW\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4",
+      "value_utf8": "{\"tax\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170",
+      "value_utf8": "{\"tax\":\"rejected\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc",
+      "value_utf8": "{\"tax\":\"rejected\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "recState:a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5",
+      "value_utf8": "{\"tax\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "src:assessor",
+      "value_utf8": "{\"recordCount\":2,\"sourceComplete\":true,\"completedAt\":1797901773970}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "src:permits",
+      "value_utf8": "{\"recordCount\":2,\"sourceComplete\":true,\"completedAt\":1797901773941}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "srcRef:assessor:0",
+      "value_utf8": "\"s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "srcRef:assessor:1",
+      "value_utf8": "\"s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "srcRef:permits:0",
+      "value_utf8": "\"s-b39b2d949a160c4cb44e298823c014b848cf74e52ced7625235470c6a0d7d736\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12057~parcel_enriched~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "srcRef:permits:1",
+      "value_utf8": "\"s-394b497c69fb4831c7aac32366ef364023294a7c07835082797e537e2a87fd73\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "counts",
+      "value_utf8": "{\"readyRecords\":2,\"transforms\":{\"county\":{\"ready\":0,\"running\":0,\"failed\":0,\"completed\":2,\"skipped\":0,\"rejected\":0,\"blocked\":0}}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"datasetId\":\"parcel_detail\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"sources\":[\"assessor\"],\"transforms\":[{\"transformId\":\"county\",\"publicationGroup\":\"County\"}]}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "rec:0",
+      "value_utf8": "\"s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "rec:1",
+      "value_utf8": "\"s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "recState:s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9",
+      "value_utf8": "{\"county\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_detail~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "recState:s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3",
+      "value_utf8": "{\"county\":\"completed\"}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "assembly",
+      "value_utf8": "{\"assembler\":\"by_parcel\",\"status\":\"running\",\"attempts\":1,\"updatedAt\":1797901774155,\"snapshotCounts\":{\"assessor\":2,\"permits\":2}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "counts",
+      "value_utf8": "{\"readyRecords\":0,\"transforms\":{\"tax\":{\"ready\":0,\"running\":0,\"failed\":0,\"completed\":0,\"skipped\":0,\"rejected\":0,\"blocked\":0}}}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "hasSrcRef:assessor:s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "hasSrcRef:assessor:s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "hasSrcRef:permits:s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "hasSrcRef:permits:s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"datasetId\":\"parcel_enriched\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"sources\":[\"assessor\",\"permits\"],\"assemble\":\"by_parcel\",\"transforms\":[{\"transformId\":\"tax\",\"publicationGroup\":\"Tax\"}]}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "src:assessor",
+      "value_utf8": "{\"recordCount\":2,\"sourceComplete\":true,\"completedAt\":1797901774089}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "src:permits",
+      "value_utf8": "{\"recordCount\":2,\"sourceComplete\":true,\"completedAt\":1797901774062}"
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "srcRef:assessor:0",
+      "value_utf8": "\"s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "srcRef:assessor:1",
+      "value_utf8": "\"s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "srcRef:permits:0",
+      "value_utf8": "\"s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e\""
+    },
+    {
+      "service_name": "DatasetTracker",
+      "service_key": "12105~parcel_enriched~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "srcRef:permits:1",
+      "value_utf8": "\"s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035\""
+    },
+    {
+      "service_name": "HarvestFleet",
+      "service_key": "testnode",
+      "key": "plan:hillsborough",
+      "value_utf8": "{\"plan\":{\"version\":1,\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\",\"dataGroups\":[\"County\",\"Tax\"],\"sources\":{\"assessor\":{\"mode\":\"direct\",\"host\":\"assessor.hills.example.org\"},\"permits\":{\"mode\":\"direct\",\"host\":\"permits.hills.example.org\"}},\"datasets\":{\"parcel_detail\":{\"sources\":[\"assessor\"]},\"parcel_enriched\":{\"sources\":[\"assessor\",\"permits\"],\"assemble\":\"by_parcel\"}},\"transforms\":{\"county\":{\"dataset\":\"parcel_detail\"},\"tax\":{\"dataset\":\"parcel_enriched\"}},\"publications\":{\"County\":[\"county\"],\"Tax\":[\"tax\"]}},\"fingerprint\":\"[\\\"FL\\\",\\\"hillsborough\\\",\\\"12057\\\",[\\\"County\\\",\\\"Tax\\\"],1]\"}"
+    },
+    {
+      "service_name": "HarvestFleet",
+      "service_key": "testnode",
+      "key": "plan:pinal",
+      "value_utf8": "{\"plan\":{\"version\":1,\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\",\"dataGroups\":[\"County\",\"Tax\",\"Sales History\"],\"sources\":{\"assessor\":{\"mode\":\"direct\",\"host\":\"assessor.pinal.example.org\"}},\"datasets\":{\"parcel_detail\":{\"sources\":[\"assessor\"]}},\"transforms\":{\"county\":{\"dataset\":\"parcel_detail\"},\"tax\":{\"dataset\":\"parcel_detail\"},\"sales_history\":{\"dataset\":\"parcel_detail\"}},\"publications\":{\"County\":[\"county\"],\"Tax\":[\"tax\"],\"Sales History\":[\"sales_history\"]}},\"fingerprint\":\"[\\\"AZ\\\",\\\"pinal\\\",\\\"04021\\\",[\\\"County\\\",\\\"Tax\\\",\\\"Sales History\\\"],1]\"}"
+    },
+    {
+      "service_name": "HarvestFleet",
+      "service_key": "testnode",
+      "key": "plan:polk",
+      "value_utf8": "{\"plan\":{\"version\":1,\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\",\"dataGroups\":[\"County\",\"Tax\"],\"sources\":{\"assessor\":{\"mode\":\"direct\",\"host\":\"assessor.polk.example.org\"},\"permits\":{\"mode\":\"direct\",\"host\":\"permits.polk.example.org\"}},\"datasets\":{\"parcel_detail\":{\"sources\":[\"assessor\"]},\"parcel_enriched\":{\"sources\":[\"assessor\",\"permits\"],\"assemble\":\"by_parcel\"}},\"transforms\":{\"county\":{\"dataset\":\"parcel_detail\"},\"tax\":{\"dataset\":\"parcel_enriched\"}},\"publications\":{\"County\":[\"county\"],\"Tax\":[\"tax\"]}},\"fingerprint\":\"[\\\"FL\\\",\\\"polk\\\",\\\"12105\\\",[\\\"County\\\",\\\"Tax\\\"],1]\"}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"assembled\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_enriched\",\"runId\":\"asm-1\",\"recordKey\":\"r-b013b9c814ca7c4a90656a871bdfe0b2f4bc56459f2767845e816c6d284e6231\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4.zip\",\"sha256\":\"02e043a77569f31fff6ec6ee8db9b7798b8d0c16a087408e70c55226d921e0e5\",\"bytes\":111},\"archiveId\":\"a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4\",\"consumers\":{\"transform:parcel_enriched:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_enriched:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901775207,\"completedAt\":1797901775207}},\"registeredAt\":1797901774594,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901775253}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"assembled\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_enriched\",\"runId\":\"asm-1\",\"recordKey\":\"r-4351a026d8aae23d7d17c234dc91156c7a2c05416672d07d859d9c53d25e0801\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170.zip\",\"sha256\":\"82813e353ed6a9d62dfb92a83aa6dccbae41540cfdd17aa05dc2bfa4609f8967\",\"bytes\":124},\"archiveId\":\"a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170\",\"consumers\":{\"transform:parcel_enriched:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_enriched:tax\",\"status\":\"rejected\",\"attempts\":1,\"updatedAt\":1797901774816,\"reason\":\"BAD_ROW\"}},\"registeredAt\":1797901774517}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"assembled\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_enriched\",\"runId\":\"asm-1\",\"recordKey\":\"r-711f1dc2c27897b6909b2bae89d4124a4797f813da9e5d68b13fe8ab53983ca8\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc.zip\",\"sha256\":\"127a972733c0034fd0cd2b1cf11f16742b3b06e41648cd1f90880e069db6d990\",\"bytes\":124},\"archiveId\":\"a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc\",\"consumers\":{\"transform:parcel_enriched:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_enriched:tax\",\"status\":\"rejected\",\"attempts\":1,\"updatedAt\":1797901775013,\"reason\":\"BAD_ROW\"}},\"registeredAt\":1797901774553}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"assembled\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"datasetId\":\"parcel_enriched\",\"runId\":\"asm-1\",\"recordKey\":\"r-ea456cdca8db5f904d8bcc487447f611050722fa7deac3eafb63bc99f07fb5b9\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5.zip\",\"sha256\":\"b5dde7b920861a4c7a5ebe4dc7f823e86c22068213774b77f11f23e454839d3f\",\"bytes\":111},\"archiveId\":\"a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5\",\"consumers\":{\"transform:parcel_enriched:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_enriched:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901775368,\"completedAt\":1797901775368}},\"registeredAt\":1797901774637,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901775416}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"sourceId\":\"assessor\",\"runId\":\"list-276684e8a967\",\"recordIndex\":1,\"recordKey\":\"r-c74579c2e7c145d9dc851aeef2209b73c73a51663e6141c377a2d1ea0744329c\",\"row\":\"{\\\"parcel_id\\\":\\\"K1 join-hangs\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip\",\"sha256\":\"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\",\"bytes\":29},\"archiveId\":\"s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774096,\"completedAt\":1797901774096},\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"pending\",\"attempts\":0,\"updatedAt\":1797901773795}},\"registeredAt\":1797901773795}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":7,\"recordKey\":\"r-6f9b4606ce56775ce5676ec8521fc5720ee0ef263fa021da360408ab03922cf3\",\"row\":\"{\\\"parcel_id\\\":\\\"P7\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f.zip\",\"sha256\":\"b647a19391a381d788a7ff482c196793eb4f57fbe420c379f69266e9407356f8\",\"bytes\":18},\"archiveId\":\"s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901775174,\"completedAt\":1797901775174},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901775118,\"completedAt\":1797901775118},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"ready\",\"attempts\":0,\"updatedAt\":1797901774521}},\"registeredAt\":1797901774521}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"sourceId\":\"permits\",\"runId\":\"list-276684e8a967\",\"recordIndex\":2,\"recordKey\":\"r-cb4ab89a96ef8a096baa04db7220a9af9b20745b36752a10a6a8a159e63a1e0e\",\"row\":\"{\\\"parcel_id\\\":\\\"K2\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip\",\"sha256\":\"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\",\"bytes\":18},\"archiveId\":\"s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035\",\"consumers\":{\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"pending\",\"attempts\":0,\"updatedAt\":1797901773985}},\"registeredAt\":1797901773985}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-394b497c69fb4831c7aac32366ef364023294a7c07835082797e537e2a87fd73",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"sourceId\":\"permits\",\"runId\":\"list-0d637daed548\",\"recordIndex\":2,\"recordKey\":\"r-711f1dc2c27897b6909b2bae89d4124a4797f813da9e5d68b13fe8ab53983ca8\",\"row\":\"{\\\"parcel_id\\\":\\\"H2 tax-rejected\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sources/permits/s-394b497c69fb4831c7aac32366ef364023294a7c07835082797e537e2a87fd73.zip\",\"sha256\":\"25fbe4ac8beb1fb7d06ba0b3e6891b1d22195777cf62612d9fa65fdc7f80f8a1\",\"bytes\":31},\"archiveId\":\"s-394b497c69fb4831c7aac32366ef364023294a7c07835082797e537e2a87fd73\",\"consumers\":{\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"completed\",\"attempts\":0,\"updatedAt\":1797901774908,\"completedAt\":1797901774908}},\"registeredAt\":1797901773850,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774985}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":6,\"recordKey\":\"r-5f0b08b33ec359c54a6b2a4eed12416a0414fad1682ce7ada8e664d954236bd3\",\"row\":\"{\\\"parcel_id\\\":\\\"P6 sales_history-blocked\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583.zip\",\"sha256\":\"3166e6d8c35e6b327afccaac880080c13a89598de96309cf7b1804a683eaa722\",\"bytes\":40},\"archiveId\":\"s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774971,\"completedAt\":1797901774971},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774908,\"completedAt\":1797901774908},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"blocked\",\"attempts\":1,\"updatedAt\":1797901774934,\"reason\":\"SITE_CHANGED\"}},\"registeredAt\":1797901774406}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"sourceId\":\"assessor\",\"runId\":\"list-276684e8a967\",\"recordIndex\":2,\"recordKey\":\"r-b4dab89119ec342c9082d28b12bfbe04ad05bc5ebf73be8338f93129f43ffdd6\",\"row\":\"{\\\"parcel_id\\\":\\\"K2\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip\",\"sha256\":\"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\",\"bytes\":18},\"archiveId\":\"s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774341,\"completedAt\":1797901774341},\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"pending\",\"attempts\":0,\"updatedAt\":1797901773985}},\"registeredAt\":1797901773985}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"sourceId\":\"assessor\",\"runId\":\"list-0d637daed548\",\"recordIndex\":1,\"recordKey\":\"r-b013b9c814ca7c4a90656a871bdfe0b2f4bc56459f2767845e816c6d284e6231\",\"row\":\"{\\\"parcel_id\\\":\\\"H1\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sources/assessor/s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f.zip\",\"sha256\":\"776d141aa8e40a4c633ecf708b6121aee7bb8ca6c3ba048f51ee668bb0322c94\",\"bytes\":18},\"archiveId\":\"s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901773979,\"completedAt\":1797901773979},\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"completed\",\"attempts\":0,\"updatedAt\":1797901774757,\"completedAt\":1797901774757}},\"registeredAt\":1797901773679,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774863}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":1,\"recordKey\":\"r-9d50e90fe0b88a302186d9c9730d1f331fd3fb0770427bd2fa6011f869b8c3c9\",\"row\":\"{\\\"parcel_id\\\":\\\"P1\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c.zip\",\"sha256\":\"0415e517f7bf62f114242b5192db9e87f2eeedef96d0ebe3ea19691be973c96f\",\"bytes\":18},\"archiveId\":\"s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901773914,\"completedAt\":1797901773914},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901773955,\"completedAt\":1797901773955},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901773994,\"completedAt\":1797901773994}},\"registeredAt\":1797901773622,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774081}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"sourceId\":\"assessor\",\"runId\":\"list-0d637daed548\",\"recordIndex\":2,\"recordKey\":\"r-4351a026d8aae23d7d17c234dc91156c7a2c05416672d07d859d9c53d25e0801\",\"row\":\"{\\\"parcel_id\\\":\\\"H2 tax-rejected\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sources/assessor/s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b.zip\",\"sha256\":\"25fbe4ac8beb1fb7d06ba0b3e6891b1d22195777cf62612d9fa65fdc7f80f8a1\",\"bytes\":31},\"archiveId\":\"s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774260,\"completedAt\":1797901774260},\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"completed\",\"attempts\":0,\"updatedAt\":1797901774782,\"completedAt\":1797901774782}},\"registeredAt\":1797901773871,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774874}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-b39b2d949a160c4cb44e298823c014b848cf74e52ced7625235470c6a0d7d736",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"sourceId\":\"permits\",\"runId\":\"list-0d637daed548\",\"recordIndex\":1,\"recordKey\":\"r-ea456cdca8db5f904d8bcc487447f611050722fa7deac3eafb63bc99f07fb5b9\",\"row\":\"{\\\"parcel_id\\\":\\\"H1\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sources/permits/s-b39b2d949a160c4cb44e298823c014b848cf74e52ced7625235470c6a0d7d736.zip\",\"sha256\":\"776d141aa8e40a4c633ecf708b6121aee7bb8ca6c3ba048f51ee668bb0322c94\",\"bytes\":18},\"archiveId\":\"s-b39b2d949a160c4cb44e298823c014b848cf74e52ced7625235470c6a0d7d736\",\"consumers\":{\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"completed\",\"attempts\":0,\"updatedAt\":1797901774884,\"completedAt\":1797901774884}},\"registeredAt\":1797901773681,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774982}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":3,\"recordKey\":\"r-08db690da829c9956b507a493941c99b4b1870024120139d697aa2df9d968ba8\",\"row\":\"{\\\"parcel_id\\\":\\\"P3 sales_history-rejected\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872.zip\",\"sha256\":\"d609e324189cd4b9c18ad1050b30c8dcbc46c68a02272c646ee14fe3d52625f5\",\"bytes\":41},\"archiveId\":\"s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774524,\"completedAt\":1797901774524},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774471,\"completedAt\":1797901774471},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"rejected\",\"attempts\":1,\"updatedAt\":1797901774496,\"reason\":\"BAD_ROW\"}},\"registeredAt\":1797901773952}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":2,\"recordKey\":\"r-a947cca3e0876438ad2931f41f0ad1f0bbb30b77d0d0e2d2f3354de16fd6a58f\",\"row\":\"{\\\"parcel_id\\\":\\\"P2 tax-fails\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708.zip\",\"sha256\":\"a9d36c3c230f9192a01c39b54ad2abd7a9faf2cab20744f3a7802e7ff7c3c510\",\"bytes\":28},\"archiveId\":\"s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774216,\"completedAt\":1797901774216},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"failed\",\"attempts\":1,\"updatedAt\":1797901774173,\"unknownAttempts\":1,\"lastError\":\"transform failed: {\\\"command\\\":\\\"transform\\\",\\\"error\\\":\\\"transient error\\\"}\"},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774278,\"completedAt\":1797901774278}},\"registeredAt\":1797901773748}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordIndex\":5,\"recordKey\":\"r-ef3e5a0e30e1b132fabe4f20326373731999567aa9d5965e2527b3cfbff93559\",\"row\":\"{\\\"parcel_id\\\":\\\"P5 county-skipped\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d.zip\",\"sha256\":\"1a35242705202718f87e84621289cbf3b47bc388f1f5684b22c2bd6f92c1122f\",\"bytes\":33},\"archiveId\":\"s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d\",\"consumers\":{\"transform:parcel_detail:county\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"publicationGroup\":\"County\",\"consumerId\":\"transform:parcel_detail:county\",\"status\":\"skipped\",\"attempts\":1,\"updatedAt\":1797901774709,\"reason\":\"NO_DATA\",\"completedAt\":1797901774709},\"transform:parcel_detail:tax\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"publicationGroup\":\"Tax\",\"consumerId\":\"transform:parcel_detail:tax\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774684,\"completedAt\":1797901774684},\"transform:parcel_detail:sales_history\":{\"kind\":\"transform\",\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"publicationGroup\":\"Sales History\",\"consumerId\":\"transform:parcel_detail:sales_history\",\"status\":\"completed\",\"attempts\":1,\"updatedAt\":1797901774742,\"completedAt\":1797901774742}},\"registeredAt\":1797901774248,\"cleanup\":{\"phase\":\"deleted\",\"attempt\":1,\"alreadyMissing\":false,\"updatedAt\":1797901774811}}"
+    },
+    {
+      "service_name": "InputArchive",
+      "service_key": "s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e",
+      "key": "record",
+      "value_utf8": "{\"kind\":\"source\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"sourceId\":\"permits\",\"runId\":\"list-276684e8a967\",\"recordIndex\":1,\"recordKey\":\"r-357996bd1a940ce675d72c2f9b5c448e01eb37f13ec74135ee6e2ba6061d7a4c\",\"row\":\"{\\\"parcel_id\\\":\\\"K1 join-hangs\\\"}\",\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip\",\"sha256\":\"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\",\"bytes\":29},\"archiveId\":\"s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e\",\"consumers\":{\"assemble:parcel_enriched\":{\"kind\":\"assemble\",\"datasetId\":\"parcel_enriched\",\"assembler\":\"by_parcel\",\"consumerId\":\"assemble:parcel_enriched\",\"status\":\"pending\",\"attempts\":0,\"updatedAt\":1797901773798}},\"registeredAt\":1797901773798}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"slotCount\":5,\"totalWorks\":5,\"updatedAt\":1797901775140}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinCount:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "5"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-254bf1004db1ed4d070fab84dda660f391c7d996e2b3060f36ae18fb34d429f8",
+      "value_utf8": "\"t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-3aa32760194db649dd6a94aaad6392c82aa10925aa866338f8647f1c55d4d0bb",
+      "value_utf8": "\"t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-3be8dee527ddc864ada990380511fb3df829919e7a065695a4432992282a70f0",
+      "value_utf8": "\"t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-83ef1f754a3abd40e4e53a5e8d8314c1c9fdbae98b464f83fb651ab44a9c15bc",
+      "value_utf8": "\"t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-94fa4d681f2a543085bb26b0fac4f0d8a1769f8aa828c942f914797af1dd9040",
+      "value_utf8": "\"t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinSlotIndexed:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+      "value_utf8": "\"t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "value_utf8": "\"t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2",
+      "value_utf8": "\"t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value_utf8": "\"t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:4",
+      "value_utf8": "\"t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slot:o-254bf1004db1ed4d070fab84dda660f391c7d996e2b3060f36ae18fb34d429f8",
+      "value_utf8": "\"t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slot:o-3aa32760194db649dd6a94aaad6392c82aa10925aa866338f8647f1c55d4d0bb",
+      "value_utf8": "\"t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slot:o-3be8dee527ddc864ada990380511fb3df829919e7a065695a4432992282a70f0",
+      "value_utf8": "\"t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slot:o-83ef1f754a3abd40e4e53a5e8d8314c1c9fdbae98b464f83fb651ab44a9c15bc",
+      "value_utf8": "\"t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slot:o-94fa4d681f2a543085bb26b0fac4f0d8a1769f8aa828c942f914797af1dd9040",
+      "value_utf8": "\"t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-83ef1f754a3abd40e4e53a5e8d8314c1c9fdbae98b464f83fb651ab44a9c15bc\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-254bf1004db1ed4d070fab84dda660f391c7d996e2b3060f36ae18fb34d429f8\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slotIdx:2",
+      "value_utf8": "\"o-94fa4d681f2a543085bb26b0fac4f0d8a1769f8aa828c942f914797af1dd9040\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slotIdx:3",
+      "value_utf8": "\"o-3aa32760194db649dd6a94aaad6392c82aa10925aa866338f8647f1c55d4d0bb\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "slotIdx:4",
+      "value_utf8": "\"o-3be8dee527ddc864ada990380511fb3df829919e7a065695a4432992282a70f0\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "work:t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722.zip\",\"sha256\":\"3ea1546bddeff9c743e4c25d8cfacf4daaabd4068f0d3b10de69a94fea258b94\",\"bytes\":28},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/AZ/pinal/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-6f9b4606ce56775ce5676ec8521fc5720ee0ef263fa021da360408ab03922cf3\",\"recordIndex\":7,\"inputSha256\":\"b647a19391a381d788a7ff482c196793eb4f57fbe420c379f69266e9407356f8\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722\",\"slotId\":\"o-3be8dee527ddc864ada990380511fb3df829919e7a065695a4432992282a70f0\",\"recordedAt\":1797901775140}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "work:t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e.zip\",\"sha256\":\"ee1f8eb0bc369ad52fc1138a2d9276ef2b95a48ce59ddbce778b8a1b6aa94d63\",\"bytes\":51},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/AZ/pinal/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-08db690da829c9956b507a493941c99b4b1870024120139d697aa2df9d968ba8\",\"recordIndex\":3,\"inputSha256\":\"d609e324189cd4b9c18ad1050b30c8dcbc46c68a02272c646ee14fe3d52625f5\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e\",\"slotId\":\"o-94fa4d681f2a543085bb26b0fac4f0d8a1769f8aa828c942f914797af1dd9040\",\"recordedAt\":1797901774461}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "work:t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b.zip\",\"sha256\":\"c6ce52004a0edc725b19be0615f8442f3902d7ead01d94410915187ee4d30e8c\",\"bytes\":28},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/AZ/pinal/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-9d50e90fe0b88a302186d9c9730d1f331fd3fb0770427bd2fa6011f869b8c3c9\",\"recordIndex\":1,\"inputSha256\":\"0415e517f7bf62f114242b5192db9e87f2eeedef96d0ebe3ea19691be973c96f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b\",\"slotId\":\"o-83ef1f754a3abd40e4e53a5e8d8314c1c9fdbae98b464f83fb651ab44a9c15bc\",\"recordedAt\":1797901773862}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "work:t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4.zip\",\"sha256\":\"951c979b2aaf9bc011ddb6b02b5b7989a7fb0328549ea568dfa0f5683704401b\",\"bytes\":50},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/AZ/pinal/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-5f0b08b33ec359c54a6b2a4eed12416a0414fad1682ce7ada8e664d954236bd3\",\"recordIndex\":6,\"inputSha256\":\"3166e6d8c35e6b327afccaac880080c13a89598de96309cf7b1804a683eaa722\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4\",\"slotId\":\"o-3aa32760194db649dd6a94aaad6392c82aa10925aa866338f8647f1c55d4d0bb\",\"recordedAt\":1797901774907}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~county",
+      "key": "work:t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"County\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1.zip\",\"sha256\":\"aa5d2d0a611a962fed3e71f43c9d51fe8a2ee125f0fc0a9c0ded123e8eaddf1d\",\"bytes\":38},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/AZ/pinal/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-a947cca3e0876438ad2931f41f0ad1f0bbb30b77d0d0e2d2f3354de16fd6a58f\",\"recordIndex\":2,\"inputSha256\":\"a9d36c3c230f9192a01c39b54ad2abd7a9faf2cab20744f3a7802e7ff7c3c510\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1\",\"slotId\":\"o-254bf1004db1ed4d070fab84dda660f391c7d996e2b3060f36ae18fb34d429f8\",\"recordedAt\":1797901774156}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Sales History\",\"slotCount\":3,\"totalWorks\":3,\"updatedAt\":1797901774688}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinCount:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "3"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-1441e9c23029a8c1ac62f2cf3a320213ddf181a1fef7fbe3c28565b07e0b8ff3",
+      "value_utf8": "\"t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-39857695444d20bb778989dc8a561eb13db9ad7ec72b7f433f5af99f2c2f1a96",
+      "value_utf8": "\"t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-4bf9fe5aec6a39659ef3d0ddf4c6e9875dbb8824247954fac6cc4c16703636bd",
+      "value_utf8": "\"t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinSlotIndexed:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+      "value_utf8": "\"t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "value_utf8": "\"t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2",
+      "value_utf8": "\"t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slot:o-1441e9c23029a8c1ac62f2cf3a320213ddf181a1fef7fbe3c28565b07e0b8ff3",
+      "value_utf8": "\"t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slot:o-39857695444d20bb778989dc8a561eb13db9ad7ec72b7f433f5af99f2c2f1a96",
+      "value_utf8": "\"t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slot:o-4bf9fe5aec6a39659ef3d0ddf4c6e9875dbb8824247954fac6cc4c16703636bd",
+      "value_utf8": "\"t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-39857695444d20bb778989dc8a561eb13db9ad7ec72b7f433f5af99f2c2f1a96\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-1441e9c23029a8c1ac62f2cf3a320213ddf181a1fef7fbe3c28565b07e0b8ff3\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "slotIdx:2",
+      "value_utf8": "\"o-4bf9fe5aec6a39659ef3d0ddf4c6e9875dbb8824247954fac6cc4c16703636bd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "work:t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Sales History\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900.zip\",\"sha256\":\"653d1ca643e591e6bcf08e9fd4e1bbd72aa5875bc07a6971fa854d4d572e4e9b\",\"bytes\":35},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"scriptPath\":\"states/AZ/pinal/transforms/sales_history/handler.js\",\"scriptSha256\":\"6554dc2f6578f4d9782d99945d421b6780047a286021ad7a840fbedba8037c55\"},\"lineage\":{\"inputArchiveId\":\"s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-9d50e90fe0b88a302186d9c9730d1f331fd3fb0770427bd2fa6011f869b8c3c9\",\"recordIndex\":1,\"inputSha256\":\"0415e517f7bf62f114242b5192db9e87f2eeedef96d0ebe3ea19691be973c96f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900\",\"slotId\":\"o-39857695444d20bb778989dc8a561eb13db9ad7ec72b7f433f5af99f2c2f1a96\",\"recordedAt\":1797901773917}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "work:t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Sales History\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b.zip\",\"sha256\":\"a44cf6ea125e6eab829d102d33f4c36347e92e59c6428c179a935690aa78aab7\",\"bytes\":45},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"scriptPath\":\"states/AZ/pinal/transforms/sales_history/handler.js\",\"scriptSha256\":\"6554dc2f6578f4d9782d99945d421b6780047a286021ad7a840fbedba8037c55\"},\"lineage\":{\"inputArchiveId\":\"s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-a947cca3e0876438ad2931f41f0ad1f0bbb30b77d0d0e2d2f3354de16fd6a58f\",\"recordIndex\":2,\"inputSha256\":\"a9d36c3c230f9192a01c39b54ad2abd7a9faf2cab20744f3a7802e7ff7c3c510\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b\",\"slotId\":\"o-1441e9c23029a8c1ac62f2cf3a320213ddf181a1fef7fbe3c28565b07e0b8ff3\",\"recordedAt\":1797901774230}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~sales_history",
+      "key": "work:t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Sales History\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f.zip\",\"sha256\":\"cc17356cd31836239f2c9707fa45e849be009ca2d9fad1d16be25056b5903ea3\",\"bytes\":50},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"sales_history\",\"scriptPath\":\"states/AZ/pinal/transforms/sales_history/handler.js\",\"scriptSha256\":\"6554dc2f6578f4d9782d99945d421b6780047a286021ad7a840fbedba8037c55\"},\"lineage\":{\"inputArchiveId\":\"s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-ef3e5a0e30e1b132fabe4f20326373731999567aa9d5965e2527b3cfbff93559\",\"recordIndex\":5,\"inputSha256\":\"1a35242705202718f87e84621289cbf3b47bc388f1f5684b22c2bd6f92c1122f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f\",\"slotId\":\"o-4bf9fe5aec6a39659ef3d0ddf4c6e9875dbb8824247954fac6cc4c16703636bd\",\"recordedAt\":1797901774688}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"slotCount\":5,\"totalWorks\":5,\"updatedAt\":1797901775084}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinCount:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "5"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-17a6d353fda21b47c372b407aef57c03265d92533b22bb039852f0b1bbf89eb9",
+      "value_utf8": "\"t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-382bf222b881a550955868ece4b24228daef0c100ba8eb4e86d847c65259c8e6",
+      "value_utf8": "\"t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-756105da2b44bfd5965c1e1d31deb20c27c4db4caae8d9863404ad2933831529",
+      "value_utf8": "\"t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-941ef91029558dc3f6e4320f08b9ca7997797c23c103067c3a886140c138b356",
+      "value_utf8": "\"t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:o-bb466ef32fbcd730ca94c4365a8a411e740ad0d6acc6eaa559925b071d221ffb",
+      "value_utf8": "\"t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinSlotIndexed:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+      "value_utf8": "\"t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "value_utf8": "\"t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2",
+      "value_utf8": "\"t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:3",
+      "value_utf8": "\"t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "pinWork:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:4",
+      "value_utf8": "\"t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slot:o-17a6d353fda21b47c372b407aef57c03265d92533b22bb039852f0b1bbf89eb9",
+      "value_utf8": "\"t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slot:o-382bf222b881a550955868ece4b24228daef0c100ba8eb4e86d847c65259c8e6",
+      "value_utf8": "\"t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slot:o-756105da2b44bfd5965c1e1d31deb20c27c4db4caae8d9863404ad2933831529",
+      "value_utf8": "\"t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slot:o-941ef91029558dc3f6e4320f08b9ca7997797c23c103067c3a886140c138b356",
+      "value_utf8": "\"t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slot:o-bb466ef32fbcd730ca94c4365a8a411e740ad0d6acc6eaa559925b071d221ffb",
+      "value_utf8": "\"t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-382bf222b881a550955868ece4b24228daef0c100ba8eb4e86d847c65259c8e6\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-bb466ef32fbcd730ca94c4365a8a411e740ad0d6acc6eaa559925b071d221ffb\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slotIdx:2",
+      "value_utf8": "\"o-17a6d353fda21b47c372b407aef57c03265d92533b22bb039852f0b1bbf89eb9\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slotIdx:3",
+      "value_utf8": "\"o-756105da2b44bfd5965c1e1d31deb20c27c4db4caae8d9863404ad2933831529\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "slotIdx:4",
+      "value_utf8": "\"o-941ef91029558dc3f6e4320f08b9ca7997797c23c103067c3a886140c138b356\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "work:t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912.zip\",\"sha256\":\"99cce53fc2b673b55950db2a5113c5228dfcd4635b875978471e18ec91bf0cc2\",\"bytes\":25},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"scriptPath\":\"states/AZ/pinal/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"s-94348ada9fe85af02382bd7f8c0ced6d31f03a5c4862f7f91e45f3a15fbe335c\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-9d50e90fe0b88a302186d9c9730d1f331fd3fb0770427bd2fa6011f869b8c3c9\",\"recordIndex\":1,\"inputSha256\":\"0415e517f7bf62f114242b5192db9e87f2eeedef96d0ebe3ea19691be973c96f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912\",\"slotId\":\"o-382bf222b881a550955868ece4b24228daef0c100ba8eb4e86d847c65259c8e6\",\"recordedAt\":1797901773889}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "work:t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed.zip\",\"sha256\":\"503df80687fa7e6bf3c8c9a6e60b5ce5deeb1d7689d92616c5b19120922c791b\",\"bytes\":40},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"scriptPath\":\"states/AZ/pinal/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"s-c28bf23122e16b309910b9ffa08d280a430f5533cccadb64a1b82dd8bca7bb9d\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-ef3e5a0e30e1b132fabe4f20326373731999567aa9d5965e2527b3cfbff93559\",\"recordIndex\":5,\"inputSha256\":\"1a35242705202718f87e84621289cbf3b47bc388f1f5684b22c2bd6f92c1122f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed\",\"slotId\":\"o-17a6d353fda21b47c372b407aef57c03265d92533b22bb039852f0b1bbf89eb9\",\"recordedAt\":1797901774657}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "work:t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013.zip\",\"sha256\":\"80742214636859ad47b5fcf90d38393260e881647d218685c18580c87f525098\",\"bytes\":48},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"scriptPath\":\"states/AZ/pinal/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-08db690da829c9956b507a493941c99b4b1870024120139d697aa2df9d968ba8\",\"recordIndex\":3,\"inputSha256\":\"d609e324189cd4b9c18ad1050b30c8dcbc46c68a02272c646ee14fe3d52625f5\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013\",\"slotId\":\"o-bb466ef32fbcd730ca94c4365a8a411e740ad0d6acc6eaa559925b071d221ffb\",\"recordedAt\":1797901774424}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "work:t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51.zip\",\"sha256\":\"4d7b522b578725bbf9996fdb64f1f49850f299d77ddad140911a24c82af9d6ff\",\"bytes\":47},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"scriptPath\":\"states/AZ/pinal/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-5f0b08b33ec359c54a6b2a4eed12416a0414fad1682ce7ada8e664d954236bd3\",\"recordIndex\":6,\"inputSha256\":\"3166e6d8c35e6b327afccaac880080c13a89598de96309cf7b1804a683eaa722\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51\",\"slotId\":\"o-756105da2b44bfd5965c1e1d31deb20c27c4db4caae8d9863404ad2933831529\",\"recordedAt\":1797901774870}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "04021~tax",
+      "key": "work:t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41",
+      "value_utf8": "{\"county\":{\"state\":\"AZ\",\"county\":\"pinal\",\"scriptCounty\":\"pinal\",\"fips\":\"04021\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41.zip\",\"sha256\":\"0fb90f6aca94f40250cdbf23e3d405ce8f4ad3f4030d4d9ce9999d5940d459be\",\"bytes\":25},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"tax\",\"scriptPath\":\"states/AZ/pinal/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-eec84d8a09eb\",\"recordKey\":\"r-6f9b4606ce56775ce5676ec8521fc5720ee0ef263fa021da360408ab03922cf3\",\"recordIndex\":7,\"inputSha256\":\"b647a19391a381d788a7ff482c196793eb4f57fbe420c379f69266e9407356f8\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41\",\"slotId\":\"o-941ef91029558dc3f6e4320f08b9ca7997797c23c103067c3a886140c138b356\",\"recordedAt\":1797901775084}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"County\",\"slotCount\":2,\"totalWorks\":2,\"updatedAt\":1797901774203}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinCount:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "2"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinSlot:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:o-d9f242f86b5d11a41b2498df576ae0c611017e22a71bd85019759e0ef4b50792",
+      "value_utf8": "\"t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinSlot:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:o-f56e3922972aa8897e4064e92dfb9e71d1d242c42c451876580dd8a46d23b9f5",
+      "value_utf8": "\"t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinSlotIndexed:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinWork:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+      "value_utf8": "\"t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "pinWork:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1",
+      "value_utf8": "\"t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "slot:o-d9f242f86b5d11a41b2498df576ae0c611017e22a71bd85019759e0ef4b50792",
+      "value_utf8": "\"t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "slot:o-f56e3922972aa8897e4064e92dfb9e71d1d242c42c451876580dd8a46d23b9f5",
+      "value_utf8": "\"t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-f56e3922972aa8897e4064e92dfb9e71d1d242c42c451876580dd8a46d23b9f5\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-d9f242f86b5d11a41b2498df576ae0c611017e22a71bd85019759e0ef4b50792\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "work:t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"County\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_detail/county/t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0.zip\",\"sha256\":\"2bf0ea44fff4fd39948166f12539ce691c454496ad212d0ef7fc9ecd0ceaf825\",\"bytes\":28},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/FL/hillsborough/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-6d49220bb6336d1276ef64e1affdcbae857c1a266b24e5b0439f569ec4c0877f\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-0d637daed548\",\"recordKey\":\"r-b013b9c814ca7c4a90656a871bdfe0b2f4bc56459f2767845e816c6d284e6231\",\"recordIndex\":1,\"inputSha256\":\"776d141aa8e40a4c633ecf708b6121aee7bb8ca6c3ba048f51ee668bb0322c94\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0\",\"slotId\":\"o-f56e3922972aa8897e4064e92dfb9e71d1d242c42c451876580dd8a46d23b9f5\",\"recordedAt\":1797901773930}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~county",
+      "key": "work:t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"County\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_detail/county/t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd.zip\",\"sha256\":\"d295fc3808a07c9608f0832f80c2e27b0974458d01a3424fc1a309ccb8a16a7b\",\"bytes\":41},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/FL/hillsborough/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-9f5eefb4d801e2db08da1bbc2e487cce26648a9f9a150a23a145a6da9400a16b\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-0d637daed548\",\"recordKey\":\"r-4351a026d8aae23d7d17c234dc91156c7a2c05416672d07d859d9c53d25e0801\",\"recordIndex\":2,\"inputSha256\":\"25fbe4ac8beb1fb7d06ba0b3e6891b1d22195777cf62612d9fa65fdc7f80f8a1\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd\",\"slotId\":\"o-d9f242f86b5d11a41b2498df576ae0c611017e22a71bd85019759e0ef4b50792\",\"recordedAt\":1797901774203}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"Tax\",\"slotCount\":2,\"totalWorks\":2,\"updatedAt\":1797901775349}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinCount:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "2"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinSlot:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:o-83e7741e5e2d5b13ef54cf01b80f36eab25ccfa676214d70737d4f5c9288ca3d",
+      "value_utf8": "\"t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinSlot:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:o-d77e2dca13cc84796962247c487a9eb14868f23ff626fa026c98b8f4266525cf",
+      "value_utf8": "\"t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinSlotIndexed:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinWork:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+      "value_utf8": "\"t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "pinWork:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1",
+      "value_utf8": "\"t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "slot:o-83e7741e5e2d5b13ef54cf01b80f36eab25ccfa676214d70737d4f5c9288ca3d",
+      "value_utf8": "\"t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "slot:o-d77e2dca13cc84796962247c487a9eb14868f23ff626fa026c98b8f4266525cf",
+      "value_utf8": "\"t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-d77e2dca13cc84796962247c487a9eb14868f23ff626fa026c98b8f4266525cf\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-83e7741e5e2d5b13ef54cf01b80f36eab25ccfa676214d70737d4f5c9288ca3d\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "work:t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_enriched/tax/t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50.zip\",\"sha256\":\"e9a3c688307d7564291f6f7a696722bdb931c796f778a2cdbc7d834ad4090d26\",\"bytes\":118},\"producer\":{\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"scriptPath\":\"states/FL/hillsborough/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"a-3abf8ad03f09e8a8facb18fcf57fdc2d5f8ef24ab54abcb0d7777df711c12ee4\",\"inputKind\":\"assembled\",\"assembler\":\"by_parcel\",\"runId\":\"asm-1\",\"recordKey\":\"r-b013b9c814ca7c4a90656a871bdfe0b2f4bc56459f2767845e816c6d284e6231\",\"inputSha256\":\"02e043a77569f31fff6ec6ee8db9b7798b8d0c16a087408e70c55226d921e0e5\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50\",\"slotId\":\"o-d77e2dca13cc84796962247c487a9eb14868f23ff626fa026c98b8f4266525cf\",\"recordedAt\":1797901775169}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12057~tax",
+      "key": "work:t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"hillsborough\",\"scriptCounty\":\"hillsborough\",\"fips\":\"12057\"},\"publicationGroup\":\"Tax\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_enriched/tax/t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13.zip\",\"sha256\":\"fc47ffc15fed21712f96ee6099d5d88702691890f72e5746552fb73baf116a72\",\"bytes\":118},\"producer\":{\"datasetId\":\"parcel_enriched\",\"transformId\":\"tax\",\"scriptPath\":\"states/FL/hillsborough/transforms/tax/handler.js\",\"scriptSha256\":\"1ffc0406b9891fcd265a225e83a668fa045f1282588f80c8d11c029bad156d85\"},\"lineage\":{\"inputArchiveId\":\"a-dbfa1ecdd437456270bfbe80246c1cbd4c2ee53d596a8f1ce0ba57d1060262d5\",\"inputKind\":\"assembled\",\"assembler\":\"by_parcel\",\"runId\":\"asm-1\",\"recordKey\":\"r-ea456cdca8db5f904d8bcc487447f611050722fa7deac3eafb63bc99f07fb5b9\",\"inputSha256\":\"b5dde7b920861a4c7a5ebe4dc7f823e86c22068213774b77f11f23e454839d3f\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13\",\"slotId\":\"o-83e7741e5e2d5b13ef54cf01b80f36eab25ccfa676214d70737d4f5c9288ca3d\",\"recordedAt\":1797901775349}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "meta",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"publicationGroup\":\"County\",\"slotCount\":2,\"totalWorks\":2,\"updatedAt\":1797901774297}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinCount:cccccccccccccccccccccccccccccccccccccccc",
+      "value_utf8": "2"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinSlot:cccccccccccccccccccccccccccccccccccccccc:o-15dae65d0c32e0113a92731f80c3b43b333709e4069cc78c7f60b3847f350d47",
+      "value_utf8": "\"t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinSlot:cccccccccccccccccccccccccccccccccccccccc:o-1893c49f06d724e1e37d0bf6c7b3b5c7fb468cb66bc46d6082c180c274a602a2",
+      "value_utf8": "\"t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinSlotIndexed:cccccccccccccccccccccccccccccccccccccccc",
+      "value_utf8": "true"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinWork:cccccccccccccccccccccccccccccccccccccccc:0",
+      "value_utf8": "\"t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "pinWork:cccccccccccccccccccccccccccccccccccccccc:1",
+      "value_utf8": "\"t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "slot:o-15dae65d0c32e0113a92731f80c3b43b333709e4069cc78c7f60b3847f350d47",
+      "value_utf8": "\"t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "slot:o-1893c49f06d724e1e37d0bf6c7b3b5c7fb468cb66bc46d6082c180c274a602a2",
+      "value_utf8": "\"t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "slotIdx:0",
+      "value_utf8": "\"o-1893c49f06d724e1e37d0bf6c7b3b5c7fb468cb66bc46d6082c180c274a602a2\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "slotIdx:1",
+      "value_utf8": "\"o-15dae65d0c32e0113a92731f80c3b43b333709e4069cc78c7f60b3847f350d47\""
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "work:t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"publicationGroup\":\"County\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/transforms/parcel_detail/county/t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e.zip\",\"sha256\":\"182611a9b22448cb9610e9b77f6512b33c4999b0ceb5ace7d41bcfec8e26facf\",\"bytes\":28},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/FL/polk/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-276684e8a967\",\"recordKey\":\"r-b4dab89119ec342c9082d28b12bfbe04ad05bc5ebf73be8338f93129f43ffdd6\",\"recordIndex\":2,\"inputSha256\":\"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e\",\"slotId\":\"o-15dae65d0c32e0113a92731f80c3b43b333709e4069cc78c7f60b3847f350d47\",\"recordedAt\":1797901774297}"
+    },
+    {
+      "service_name": "PublicationHandoff",
+      "service_key": "12105~county",
+      "key": "work:t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd",
+      "value_utf8": "{\"county\":{\"state\":\"FL\",\"county\":\"polk\",\"scriptCounty\":\"polk\",\"fips\":\"12105\"},\"publicationGroup\":\"County\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"owner\":\"testnode\",\"generation\":1,\"archive\":{\"kind\":\"storage\",\"location\":\"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/transforms/parcel_detail/county/t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd.zip\",\"sha256\":\"a5f37ad142729155b0ea97bbfa04e38588fba025f66cf0fdd4675b2c9796a2f5\",\"bytes\":39},\"producer\":{\"datasetId\":\"parcel_detail\",\"transformId\":\"county\",\"scriptPath\":\"states/FL/polk/transforms/county/handler.js\",\"scriptSha256\":\"50f5d3a0117236c1735f05ec170f3e7ec7d89837c74355c4a9ea7c4bb897693c\"},\"lineage\":{\"inputArchiveId\":\"s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9\",\"inputKind\":\"source\",\"sourceId\":\"assessor\",\"runId\":\"list-276684e8a967\",\"recordKey\":\"r-c74579c2e7c145d9dc851aeef2209b73c73a51663e6141c377a2d1ea0744329c\",\"recordIndex\":1,\"inputSha256\":\"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\"},\"cliVersion\":\"2.11.0-local\",\"workId\":\"t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd\",\"slotId\":\"o-1893c49f06d724e1e37d0bf6c7b3b5c7fb468cb66bc46d6082c180c274a602a2\",\"recordedAt\":1797901774039}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "hillsborough~assessor",
+      "key": "rev:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"list\":\"list-0d637daed548\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "hillsborough~assessor",
+      "key": "status",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"list\":\"list-0d637daed548\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "hillsborough~permits",
+      "key": "rev:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "value_utf8": "{\"sourceId\":\"permits\",\"mode\":\"direct\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"list\":\"list-0d637daed548\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "hillsborough~permits",
+      "key": "status",
+      "value_utf8": "{\"sourceId\":\"permits\",\"mode\":\"direct\",\"configCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"list\":\"list-0d637daed548\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "pinal~assessor",
+      "key": "rev:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"list\":\"list-eec84d8a09eb\",\"expected\":9,\"prepared\":6,\"listDone\":false,\"running\":true}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "pinal~assessor",
+      "key": "status",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"list\":\"list-eec84d8a09eb\",\"expected\":9,\"prepared\":6,\"listDone\":false,\"running\":true}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "polk~assessor",
+      "key": "rev:cccccccccccccccccccccccccccccccccccccccc",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"list\":\"list-276684e8a967\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "polk~assessor",
+      "key": "status",
+      "value_utf8": "{\"sourceId\":\"assessor\",\"mode\":\"direct\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"list\":\"list-276684e8a967\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "polk~permits",
+      "key": "rev:cccccccccccccccccccccccccccccccccccccccc",
+      "value_utf8": "{\"sourceId\":\"permits\",\"mode\":\"direct\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"list\":\"list-276684e8a967\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "SourceWorker",
+      "service_key": "polk~permits",
+      "key": "status",
+      "value_utf8": "{\"sourceId\":\"permits\",\"mode\":\"direct\",\"configCommit\":\"cccccccccccccccccccccccccccccccccccccccc\",\"list\":\"list-276684e8a967\",\"expected\":2,\"prepared\":2,\"listDone\":true,\"retries\":[]}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "04021~parcel_detail~county~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":6,\"retries\":[],\"updatedAt\":1797901775233}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "04021~parcel_detail~sales_history~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":4,\"retries\":[],\"updatedAt\":1797901774893,\"blocked\":{\"reason\":\"SITE_CHANGED\",\"archiveId\":\"s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583\",\"blockedAt\":1797901774893},\"lastError\":\"blocked: SITE_CHANGED\"}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "04021~parcel_detail~tax~aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":6,\"retries\":[{\"archiveId\":\"s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708\",\"attempt\":1,\"due\":1797905374136}],\"updatedAt\":1797901775172,\"scheduledWakeAt\":1797905374136}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "12057~parcel_detail~county~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":2,\"retries\":[],\"updatedAt\":1797901774180}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "12057~parcel_enriched~tax~bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":4,\"retries\":[],\"updatedAt\":1797901775337}"
+    },
+    {
+      "service_name": "TransformWorker",
+      "service_key": "12105~parcel_detail~county~cccccccccccccccccccccccccccccccccccccccc",
+      "key": "state",
+      "value_utf8": "{\"scanOffset\":2,\"retries\":[],\"updatedAt\":1797901774277}"
+    }
+  ],
+  "files": {
+    "prepare-sources/polk/permits/cccccccccccccccccccccccccccccccccccccccc/pending-handoff.json": "[]\n",
+    "prepare-sources/polk/permits/cccccccccccccccccccccccccccccccccccccccc/.completed/list-276684e8a967.json": "{\n \"list\": {\n  \"count\": 2,\n  \"portal_total\": null,\n  \"listed_count\": null,\n  \"truncated\": false,\n  \"gaps\": []\n },\n \"complete\": true,\n \"fetched\": 2,\n \"more\": false,\n \"retryOnly\": false,\n \"failed\": []\n}\n",
+    "prepare-sources/polk/permits/cccccccccccccccccccccccccccccccccccccccc/.completed/list-fetched.jsonl": "{\"parcel_id\":\"K1 join-hangs\"}\n{\"parcel_id\":\"K2\"}\n",
+    "prepare-sources/polk/assessor/cccccccccccccccccccccccccccccccccccccccc/pending-handoff.json": "[]\n",
+    "prepare-sources/polk/assessor/cccccccccccccccccccccccccccccccccccccccc/.completed/list-276684e8a967.json": "{\n \"list\": {\n  \"count\": 2,\n  \"portal_total\": null,\n  \"listed_count\": null,\n  \"truncated\": false,\n  \"gaps\": []\n },\n \"complete\": true,\n \"fetched\": 2,\n \"more\": false,\n \"retryOnly\": false,\n \"failed\": []\n}\n",
+    "prepare-sources/polk/assessor/cccccccccccccccccccccccccccccccccccccccc/.completed/list-fetched.jsonl": "{\"parcel_id\":\"K1 join-hangs\"}\n{\"parcel_id\":\"K2\"}\n",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/pending-handoff.json": "[]\n",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/list-eec84d8a09eb/params.json": "{}",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/list-eec84d8a09eb/progress.json": "{\n \"list\": {\n  \"count\": 9,\n  \"portal_total\": null,\n  \"listed_count\": null,\n  \"truncated\": false,\n  \"gaps\": []\n },\n \"next\": 7,\n \"failed\": [\n  {\n   \"record\": 4,\n   \"error\": \"{\\\"error\\\":\\\"portal error\\\"}\"\n  }\n ],\n \"skipped\": 0\n}\n",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/list-eec84d8a09eb/rows.jsonl": "{\"parcel_id\":\"P1\"}\n{\"parcel_id\":\"P2 tax-fails\"}\n{\"parcel_id\":\"P3 sales_history-rejected\"}\n{\"parcel_id\":\"P4 fetch-fails\"}\n{\"parcel_id\":\"P5 county-skipped\"}\n{\"parcel_id\":\"P6 sales_history-blocked\"}\n{\"parcel_id\":\"P7\"}\n{\"parcel_id\":\"P8 fetch-hangs\"}\n{\"parcel_id\":\"P9\"}\n",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/list-eec84d8a09eb/records/0004.json": "{\"parcel_id\":\"P4 fetch-fails\"}",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/list-eec84d8a09eb/records/0008.json": "{\"parcel_id\":\"P8 fetch-hangs\"}",
+    "prepare-sources/pinal/assessor/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/.completed/list-fetched.jsonl": "{\"parcel_id\":\"P1\"}\n{\"parcel_id\":\"P2 tax-fails\"}\n{\"parcel_id\":\"P3 sales_history-rejected\"}\n{\"parcel_id\":\"P5 county-skipped\"}\n{\"parcel_id\":\"P6 sales_history-blocked\"}\n{\"parcel_id\":\"P7\"}\n",
+    "prepare-sources/hillsborough/permits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/pending-handoff.json": "[]\n",
+    "prepare-sources/hillsborough/permits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/.completed/list-0d637daed548.json": "{\n \"list\": {\n  \"count\": 2,\n  \"portal_total\": null,\n  \"listed_count\": null,\n  \"truncated\": false,\n  \"gaps\": []\n },\n \"complete\": true,\n \"fetched\": 2,\n \"more\": false,\n \"retryOnly\": false,\n \"failed\": []\n}\n",
+    "prepare-sources/hillsborough/permits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/.completed/list-fetched.jsonl": "{\"parcel_id\":\"H1\"}\n{\"parcel_id\":\"H2 tax-rejected\"}\n",
+    "prepare-sources/hillsborough/assessor/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/pending-handoff.json": "[]\n",
+    "prepare-sources/hillsborough/assessor/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/.completed/list-0d637daed548.json": "{\n \"list\": {\n  \"count\": 2,\n  \"portal_total\": null,\n  \"listed_count\": null,\n  \"truncated\": false,\n  \"gaps\": []\n },\n \"complete\": true,\n \"fetched\": 2,\n \"more\": false,\n \"retryOnly\": false,\n \"failed\": []\n}\n",
+    "prepare-sources/hillsborough/assessor/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/.completed/list-fetched.jsonl": "{\"parcel_id\":\"H1\"}\n{\"parcel_id\":\"H2 tax-rejected\"}\n",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/transforms/parcel_detail/county/t-27ec1650d9946700312e8b8eb44db58a64db218b5b4b14295fd423e6b7dd480e.zip": "tx:county:{\"parcel_id\":\"K2\"}",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/transforms/parcel_detail/county/t-3e43d424f1babb50e6df1f0aa6da0a1a9a2d294483d5dc105d1991da41cc6cbd.zip": "tx:county:{\"parcel_id\":\"K1 join-hangs\"}",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip": "{\"parcel_id\":\"K2\"}",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip": "{\"parcel_id\":\"K1 join-hangs\"}",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip": "{\"parcel_id\":\"K1 join-hangs\"}",
+    "artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip": "{\"parcel_id\":\"K2\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_enriched/tax/t-9c48e5b20bf149a167da98d59cbbfb51bca8a354c68f306258a4fe8db5697f50.zip": "tx:tax:{\"record\":\"r-b013b9c814ca7c4a90656a871bdfe0b2f4bc56459f2767845e816c6d284e6231\",\"note\":\"{\\\"parcel_id\\\":\\\"H1\\\"}\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_enriched/tax/t-ef7aee63ebd7aa4712e190149bdcc0ec39aa98009219300eae28bfafab8f3c13.zip": "tx:tax:{\"record\":\"r-ea456cdca8db5f904d8bcc487447f611050722fa7deac3eafb63bc99f07fb5b9\",\"note\":\"{\\\"parcel_id\\\":\\\"H1\\\"}\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_detail/county/t-8dc4f4400eb2a6ee5573e3bde89fb26aa6be96fdc842d24f7087eac66df884c0.zip": "tx:county:{\"parcel_id\":\"H1\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/transforms/parcel_detail/county/t-ade06ec7455233326773d44f7afe949b005a8adc04522f02e506fe3b6bffa9dd.zip": "tx:county:{\"parcel_id\":\"H2 tax-rejected\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-5402b92ee9239733d6b84bf316ac3d58651b8d282dcd94e4596828b595f77170.zip": "{\"record\":\"r-4351a026d8aae23d7d17c234dc91156c7a2c05416672d07d859d9c53d25e0801\",\"note\":\"{\\\"parcel_id\\\":\\\"H2 tax-rejected\\\"}\"}",
+    "artifacts/v1/12057/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/datasets/parcel_enriched/a-970c8c24188cdca942bc0983095d02d725545548c7328f149c917cb872f55bcc.zip": "{\"record\":\"r-711f1dc2c27897b6909b2bae89d4124a4797f813da9e5d68b13fe8ab53983ca8\",\"note\":\"{\\\"parcel_id\\\":\\\"H2 tax-rejected\\\"}\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-06ce993359495c7764557d06e71ea9b8ffc84b768d89822f631fb1d8135e4912.zip": "tx:tax:{\"parcel_id\":\"P1\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-33a2d3075943568d37eacf3b0a80b6dab01f0d7242ce0620544c114965ec91ed.zip": "tx:tax:{\"parcel_id\":\"P5 county-skipped\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-68536ec18ad61aab7adeda23bff3db1efdeacf2399f1a68853c55b82924b1013.zip": "tx:tax:{\"parcel_id\":\"P3 sales_history-rejected\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-b109a20a3d678e671bd91833183a5bb7d5a5cb450be7dcc503e0878b61391a51.zip": "tx:tax:{\"parcel_id\":\"P6 sales_history-blocked\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/tax/t-eeed971903a33b4eb4638215b967030ddba452023957b1635a4eb9665b115a41.zip": "tx:tax:{\"parcel_id\":\"P7\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-20c0820d20dfd92a7c89d251d29616c6f63e99ab1fc246b3d8eab6ea622a5900.zip": "tx:sales_history:{\"parcel_id\":\"P1\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-75ef04a5c8220ac0157934ce55672616e6395e43af131717cb8ae68fee749f2b.zip": "tx:sales_history:{\"parcel_id\":\"P2 tax-fails\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/sales_history/t-94cf8495073f6a617cc868f1a8b8fdcabe550d4937ceef5d66c77f591ffb1a1f.zip": "tx:sales_history:{\"parcel_id\":\"P5 county-skipped\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-3af679116009d593e06cd55410ebc99a48fbfaccedb2b3130a7976ca42b96722.zip": "tx:county:{\"parcel_id\":\"P7\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-969d4d4b473bb0a725303538580dcd15af811acb857f4a528aed7651e6d6602e.zip": "tx:county:{\"parcel_id\":\"P3 sales_history-rejected\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-a0d26d4e25882c6710fbc9bc4872a6ed9baf65416c5846a3611a11b76f93082b.zip": "tx:county:{\"parcel_id\":\"P1\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-a9f74f10c628c9db7b55e370c7654105db73d2261c152b1867c4acbd28b588e4.zip": "tx:county:{\"parcel_id\":\"P6 sales_history-blocked\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/transforms/parcel_detail/county/t-dde35bad19ffc64e235171401c0e40672380de4d7b707cd4bb9f6aba5e0033c1.zip": "tx:county:{\"parcel_id\":\"P2 tax-fails\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-0860ce9d2a3621b984c9876cb26945c5d62a4e3dce617b80f92f12a0cbcfd55f.zip": "{\"parcel_id\":\"P7\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-4d1cf1dece53a8a25c3f59b5854490bbf44df1eadb9f9649146cad27f89fe583.zip": "{\"parcel_id\":\"P6 sales_history-blocked\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-b5661bdbabd6cbd2b2ea5909ea089a5d127e307302e4adf5fe961b48c79d7872.zip": "{\"parcel_id\":\"P3 sales_history-rejected\"}",
+    "artifacts/v1/04021/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/assessor/s-bfc719376ac57660847dc151ccb48066e408278d3f2657651ea741d79a783708.zip": "{\"parcel_id\":\"P2 tax-fails\"}",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/inputs.json": "{\n \"version\": 1,\n \"config_commit\": \"cccccccccccccccccccccccccccccccccccccccc\",\n \"inputs\": [\n  {\n   \"source_id\": \"assessor\",\n   \"key\": \"r-c74579c2e7c145d9dc851aeef2209b73c73a51663e6141c377a2d1ea0744329c\",\n   \"archive\": \"inputs/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip\",\n   \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip\",\n   \"sha256\": \"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\"\n  },\n  {\n   \"source_id\": \"assessor\",\n   \"key\": \"r-b4dab89119ec342c9082d28b12bfbe04ad05bc5ebf73be8338f93129f43ffdd6\",\n   \"archive\": \"inputs/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip\",\n   \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip\",\n   \"sha256\": \"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\"\n  },\n  {\n   \"source_id\": \"permits\",\n   \"key\": \"r-357996bd1a940ce675d72c2f9b5c448e01eb37f13ec74135ee6e2ba6061d7a4c\",\n   \"archive\": \"inputs/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip\",\n   \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip\",\n   \"sha256\": \"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\"\n  },\n  {\n   \"source_id\": \"permits\",\n   \"key\": \"r-cb4ab89a96ef8a096baa04db7220a9af9b20745b36752a10a6a8a159e63a1e0e\",\n   \"archive\": \"inputs/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip\",\n   \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip\",\n   \"sha256\": \"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\"\n  }\n ]\n}\n",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/manifest-pages/0000-000000000.json": "[\n {\n  \"source_id\": \"assessor\",\n  \"key\": \"r-c74579c2e7c145d9dc851aeef2209b73c73a51663e6141c377a2d1ea0744329c\",\n  \"archive\": \"inputs/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip\",\n  \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip\",\n  \"sha256\": \"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\"\n },\n {\n  \"source_id\": \"assessor\",\n  \"key\": \"r-b4dab89119ec342c9082d28b12bfbe04ad05bc5ebf73be8338f93129f43ffdd6\",\n  \"archive\": \"inputs/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip\",\n  \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip\",\n  \"sha256\": \"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\"\n }\n]\n",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/manifest-pages/0001-000000000.json": "[\n {\n  \"source_id\": \"permits\",\n  \"key\": \"r-357996bd1a940ce675d72c2f9b5c448e01eb37f13ec74135ee6e2ba6061d7a4c\",\n  \"archive\": \"inputs/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip\",\n  \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip\",\n  \"sha256\": \"e796b2ce4c77a894425e335f14fcd00668dae06a231d59e55864d079bcab5302\"\n },\n {\n  \"source_id\": \"permits\",\n  \"key\": \"r-cb4ab89a96ef8a096baa04db7220a9af9b20745b36752a10a6a8a159e63a1e0e\",\n  \"archive\": \"inputs/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip\",\n  \"ref\": \"artifacts/v1/12105/cccccccccccccccccccccccccccccccccccccccc/sources/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip\",\n  \"sha256\": \"1641f3f236ed5eb43d55392265c1d34012251b6bf02bb9fab3cbb8e4910a9ce7\"\n }\n]\n",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/inputs/permits/s-2c36f9ed8f5d234556f35e62600f6cd9ce3bbb8a05ba92e278c0a42857a25035.zip": "{\"parcel_id\":\"K2\"}",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/inputs/permits/s-dc5f00b4d634604e47390eb544db4e1c21b191ed846e9fb0fb419c7a91ed925e.zip": "{\"parcel_id\":\"K1 join-hangs\"}",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/inputs/assessor/s-023b68c43f153ee7f1ae6d36197f7a25258a05a4776f0229dd90c2c0b6a044c9.zip": "{\"parcel_id\":\"K1 join-hangs\"}",
+    "assembly-work/12105/cccccccccccccccccccccccccccccccccccccccc/parcel_enriched/asm-1/inputs/assessor/s-5d1c41ce53c6137be52fd777ae1c21100e212ea3ddb4d17fd1e4f131d3a9b4d3.zip": "{\"parcel_id\":\"K2\"}"
+  }
+}
