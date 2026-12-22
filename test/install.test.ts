@@ -160,6 +160,44 @@ test("the one-line installer trusts the same release key as the node", async () 
 });
 
 test(
+  "the one-line installer names the node by itself, the same on every run",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "install-name-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const config = async (nodeId = "") => {
+      await rm(join(root, "config.yaml"), { force: true });
+      execFileSync(
+        "/bin/bash",
+        [
+          "-c",
+          // Every function of the installer, without running it.
+          'eval "$(sed "$ d" deploy/install.sh)"; root="$1"; write_config',
+          "-",
+          root,
+        ],
+        {
+          env: { PATH: "/usr/sbin:/usr/bin:/bin", ELEPHANT_NODE_ID: nodeId },
+          stdio: "pipe",
+        },
+      );
+      return execFileSync(
+        "/usr/bin/awk",
+        ["/^nodeId:/ {print $2}", join(root, "config.yaml")],
+        {
+          encoding: "utf8",
+        },
+      ).trim();
+    };
+    const name = await config();
+    assert.match(name, /^[a-z0-9][a-z0-9-]{0,56}-[0-9a-f]{6}$/);
+    assert.equal(await config(), name);
+    assert.equal(await config("office-mac-1"), "office-mac-1");
+    await assert.rejects(config("Bad Name"));
+  },
+);
+
+test(
   "the Kubo installer adds the IPFS agent to an installed miner and points its node at it",
   { skip: process.platform !== "darwin" },
   async (t) => {

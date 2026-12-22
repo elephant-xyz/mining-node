@@ -18,8 +18,7 @@ You need a Mac, a GitHub account with write access to `elephant-xyz/atlas`, and 
 3. **Answer its questions as they come.** Steps that are already done on your Mac are skipped.
    - **Mac password:** asked only if Homebrew has to be installed. Nothing appears while you type it; type it anyway and press <kbd>Return</kbd>.
    - **GitHub sign-in:** asked only if you are not signed in yet. If it asks to authenticate Git with your GitHub credentials, press <kbd>Return</kbd> for yes. Choose `Login with a web browser`, copy the one-time code it shows and press <kbd>Return</kbd>. In the browser page that opens, paste the code and approve. (Or choose `Paste an authentication token` and paste a token with the `repo` scope.)
-   - **Node name:** press <kbd>Return</kbd> to use your Mac's name, or type a name in lowercase letters, digits and dashes.
-4. **Wait for `==> Installed`.** It takes a few minutes. Lines such as `curl: (7) Failed to connect` while the node starts are normal.
+4. **Wait for `==> Installed`.** It takes a few minutes. It prints the node's name, such as `samans-macbook-pro-2aabcc`: give that name to whoever assigns your counties. Lines such as `curl: (7) Failed to connect` while the node starts are normal.
 5. **Check it is running.** In the same Terminal window, paste:
 
    ```sh
@@ -34,7 +33,7 @@ What the script does, in order:
 2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login; the script warns if the account cannot push to `elephant-xyz/atlas`.
 3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
 4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
-5. Asks for the node name (or set `ELEPHANT_NODE_ID`), writes `config.yaml` and runs `deploy/install-macos.sh`.
+5. Names the node after the Mac plus a short code from its hardware ID, so the name is unique and survives a reinstall (set `ELEPHANT_NODE_ID` to choose it), writes `config.yaml` and runs `deploy/install-macos.sh`.
 
 The node's launch agent reads `gh auth token` each time it starts, so no token is stored in its files. An `ATLAS_GITHUB_TOKEN` set in the agent's environment takes precedence. To test changes to the deploy scripts before they are released, set `ELEPHANT_DEPLOY_REF` to a branch: `... | ELEPHANT_DEPLOY_REF=<branch> bash`.
 

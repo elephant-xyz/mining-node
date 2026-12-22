@@ -144,21 +144,25 @@ install_release() {
   printf '%s' "$version"
 }
 
+# The node's name: the Mac's name and a short code from its hardware ID, so
+# it is unique among nodes and the same after a reinstall.
+node_name() {
+  local host uuid code
+  host=$(scutil --get LocalHostName 2>/dev/null | LC_ALL=C tr 'A-Z' 'a-z' |
+    LC_ALL=C tr -c 'a-z0-9-' '-' | sed -e 's/^-*//' -e 's/-*$//' | cut -c1-50 | sed 's/-*$//')
+  uuid=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/ {print $4}')
+  code=$(printf '%s' "${uuid:-$(hostname)}" | shasum -a 256 | cut -c1-6)
+  printf '%s-%s' "${host:-mac}" "$code"
+}
+
 write_config() {
-  local default node_id=${ELEPHANT_NODE_ID:-}
+  local node_id=${ELEPHANT_NODE_ID:-}
   [ -e "$root/config.yaml" ] && return
-  default=$(scutil --get LocalHostName 2>/dev/null | LC_ALL=C tr 'A-Z' 'a-z' |
-    LC_ALL=C tr -c 'a-z0-9-' '-' | sed -e 's/^-*//' -e 's/-*$//' | cut -c1-63)
-  default=${default:-mining-node}
-  if [ -z "$node_id" ] && has_tty; then
-    read -r -p "Name for this node [$default]: " node_id </dev/tty || true
-  fi
-  node_id=${node_id:-$default}
+  node_id=${node_id:-$(node_name)}
   [[ $node_id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] ||
     fail "The node name '$node_id' must be lowercase letters, digits and dashes."
   printf 'nodeId: %s\nstorage:\n  provider: filesystem\n  root: "%s/archive"\ncounties: {}\n' \
     "$node_id" "$root" >"$root/config.yaml"
-  echo "Node name: $node_id"
 }
 
 main() {
@@ -205,6 +209,8 @@ main() {
   say "Installed"
   cat <<EOF
 The node runs now and after every login, and updates itself.
+
+  Node name:       $(awk '/^nodeId:/ {print $2}' "$root/config.yaml")  (county files name it as their owner)
 
   Status:          $root/bin/elephant-miner status
   Add a county:    put its settings in $root/counties/<name>.yaml
