@@ -464,7 +464,6 @@ export async function setupSharedNode(
   atlas?: AtlasClient,
   loadOverride?: () => Promise<Config>,
   proxies?: Record<string, unknown>,
-  ownerCacheMs?: number,
 ) {
   const cfg = readConfig(
     JSON.stringify({
@@ -494,7 +493,6 @@ export async function setupSharedNode(
       resolve: async () => ({ cli, version: "2.11.0-test" }),
       atlas,
       diskProbe: async () => 500 * DECIMAL_GB,
-      ...(ownerCacheMs !== undefined ? { ownerCacheMs } : {}),
     },
   );
   const h = createRuntimeHarness(

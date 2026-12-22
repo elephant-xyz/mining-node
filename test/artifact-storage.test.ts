@@ -1035,18 +1035,16 @@ test("consuming putSourceArchive avoids byte copy on same filesystem, preserves 
   let exdevCalls = 0;
   const exdevStore = createArtifactStore(
     { provider: "filesystem", root: storageRoot },
-    {
-      link: async (src, dst) => {
-        if (dirname(String(src)) !== dirname(String(dst))) {
-          exdevCalls++;
-          const err = new Error(
-            "EXDEV: cross-device link",
-          ) as NodeJS.ErrnoException;
-          err.code = "EXDEV";
-          throw err;
-        }
-        return link(src, dst);
-      },
+    async (src, dst) => {
+      if (dirname(String(src)) !== dirname(String(dst))) {
+        exdevCalls++;
+        const err = new Error(
+          "EXDEV: cross-device link",
+        ) as NodeJS.ErrnoException;
+        err.code = "EXDEV";
+        throw err;
+      }
+      return link(src, dst);
     },
   );
   const exdevSrc = join(staging, "exdev.zip");

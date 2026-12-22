@@ -1,8 +1,14 @@
 import { publicationStorage } from "./build-space.ts";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
-import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
+import {
+  createArchive,
+  pageCheckpoint,
+  pathForStat,
+  type Row,
+} from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
 import { recordRedo } from "./record-redo.ts";
 import { createRunner } from "./runner.ts";
@@ -115,10 +121,7 @@ export type ServiceOptions = {
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
-  ownerCacheMs?: number;
 };
-
-const DEFAULT_OWNER_CACHE_MS = 2_000;
 
 export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
 
@@ -145,39 +148,37 @@ export function services(
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
   const switchConfig = configSwitcher(root);
-  const ownerCacheMs = Math.max(
-    0,
-    options?.ownerCacheMs ?? DEFAULT_OWNER_CACHE_MS,
-  );
-  const ownerCache = new Map<string, { bytes: Buffer; expiresAt: number }>();
+  const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
   const ownerReads = new Map<string, Promise<Buffer | null>>();
-  function readOwner(countyName: string) {
+  function readOwner(countyName: string): Promise<Buffer | null> {
     const pending = ownerReads.get(countyName);
     if (pending) return pending;
-    const read = archive.get(ownerKey(countyName)).finally(() => {
+    const read = (async () => {
+      const { path, stat } = await pathForStat(
+        initial.storage.root,
+        ownerKey(countyName),
+      );
+      if (!stat) {
+        ownerCache.delete(countyName);
+        return null;
+      }
+      const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      const cached = ownerCache.get(countyName);
+      if (cached?.version === version) return cached.bytes;
+      try {
+        const bytes = await readFile(path);
+        ownerCache.set(countyName, { version, bytes });
+        return bytes;
+      } catch (error) {
+        ownerCache.delete(countyName);
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+    })().finally(() => {
       if (ownerReads.get(countyName) === read) ownerReads.delete(countyName);
     });
     ownerReads.set(countyName, read);
     return read;
-  }
-  async function ownsCounty(countyName: string, expected: Buffer) {
-    const started = performance.now();
-    if (ownerCacheMs > 0) {
-      const cached = ownerCache.get(countyName);
-      if (cached && started < cached.expiresAt && cached.bytes.equals(expected))
-        return true;
-    }
-    const actual = await readOwner(countyName);
-    if (actual?.equals(expected)) {
-      if (ownerCacheMs > 0)
-        ownerCache.set(countyName, {
-          bytes: actual,
-          expiresAt: started + ownerCacheMs,
-        });
-      return true;
-    }
-    ownerCache.delete(countyName);
-    return false;
   }
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
@@ -194,7 +195,7 @@ export function services(
       }) !== JSON.stringify(c) ||
       // Only shared pipelines bind work to a durable generation and subset.
       (isSharedInputCounty(current) &&
-        !(await ownsCounty(c.county, ownerMarker(current))))
+        !(await readOwner(c.county))?.equals(ownerMarker(current)))
     )
       throw Error("Assignment changed");
     if (sourceId !== undefined && isSharedInputCounty(current)) {
@@ -722,7 +723,6 @@ export function services(
   ) {
     return ctx.run("claim-owner:" + name, async () => {
       try {
-        ownerCache.delete(name);
         const assigned = await archive.get(ownerKey(name));
         if (!assigned) await archive.put(ownerKey(name), ownerMarker(c));
         else if (!assigned.equals(ownerMarker(c))) return "owner mismatch";

@@ -327,12 +327,11 @@ test("pathFor and pathForStat resolve deep keys under symlinked roots and reject
   // Warm resolution through a symlinked root (like macOS /var -> /private/var).
   const hit = await pathForStat(linkedRoot, "a/b/c/d/existing.zip");
   assert.equal(hit.path, join(linkedRoot, "a/b/c/d/existing.zip"));
-  assert.equal(hit.parentExists, true);
   assert.equal(hit.stat?.isFile(), true);
+  assert.equal(typeof hit.stat?.ino, "bigint");
 
   const miss = await pathForStat(linkedRoot, "a/b/c/d/missing.zip");
   assert.equal(miss.path, join(linkedRoot, "a/b/c/d/missing.zip"));
-  assert.equal(miss.parentExists, true);
   assert.equal(miss.stat, null);
 
   // Broken leaf symlink and valid leaf symlink are both rejected.
@@ -367,12 +366,11 @@ test("pathFor and pathForStat resolve deep keys under symlinked roots and reject
   const futureRoot = join(base, "future-root");
   const notYet = await pathForStat(futureRoot, "x/y/z.zip");
   assert.equal(notYet.path, join(futureRoot, "x/y/z.zip"));
-  assert.equal(notYet.parentExists, false);
   assert.equal(notYet.stat, null);
   await mkdir(join(futureRoot, "x", "y"), { recursive: true });
+  await writeFile(join(futureRoot, "x", "y", "z.zip"), "ok");
   const created = await pathForStat(futureRoot, "x/y/z.zip");
-  assert.equal(created.parentExists, true);
-  assert.equal(created.stat, null);
+  assert.equal(created.stat?.isFile(), true);
 });
 
 test("rejects sparse page arrays and non-byte file payloads from handlers", async (t) => {

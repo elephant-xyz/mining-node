@@ -47,12 +47,7 @@ const invalid = {
 const from = (archiveId: string) => (o: typeof publications.$inferSelect) =>
   o.lineage.inputArchiveId === archiveId;
 
-async function pinal(
-  t: TestContext,
-  cli: Cli,
-  hooks?: HarnessHooks,
-  ownerCacheMs?: number,
-) {
+async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "record-workflow-");
   const { c, h, ownerFile } = await setupSharedNode(
@@ -61,10 +56,6 @@ async function pinal(
     { ...pinalConfig(join(root, "unused.csv")), retryMs: 1000 },
     cli,
     hooks,
-    undefined,
-    undefined,
-    undefined,
-    ownerCacheMs,
   );
   const db = openMigratedCounty(t, root, plan);
   const rows = countyRows(db);
@@ -294,7 +285,7 @@ test("nothing is stored when the county changes hands during a run, and the feed
     if (transform === "tax" && calls.length <= 3)
       await writeOwner(ownerFile, "studio", 2);
   });
-  const n = await pinal(t, cli, undefined, 0);
+  const n = await pinal(t, cli);
   ownerFile = n.ownerFile;
   const [id] = await n.seed(["P-1"]);
 
@@ -315,17 +306,12 @@ test("nothing is stored when the county changes hands during a run, and the feed
 test("results are dropped when the county changes hands just before they are stored", async (t) => {
   let ownerFile = "";
   const { cli } = transformCli();
-  const n = await pinal(
-    t,
-    cli,
-    {
-      beforeRun: async (_service, _key, name) => {
-        if (name === "store-results" && ownerFile)
-          await writeOwner(ownerFile, "studio", 2);
-      },
+  const n = await pinal(t, cli, {
+    beforeRun: async (_service, _key, name) => {
+      if (name === "store-results" && ownerFile)
+        await writeOwner(ownerFile, "studio", 2);
     },
-    0,
-  );
+  });
   ownerFile = n.ownerFile;
   const [id] = await n.seed(["P-1"]);
 

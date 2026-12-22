@@ -1,7 +1,7 @@
 import { mergeLog } from "./merge-log.ts";
 import { pdfFromPngs } from "./pdf.ts";
 import { createHash, randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import {
   link,
   lstat,
@@ -241,8 +241,7 @@ function realRootOf(absRoot: string): Promise<string | null> {
 
 export type ResolvedPath = {
   path: string;
-  stat: Stats | null;
-  parentExists: boolean;
+  stat: BigIntStats | null;
 };
 
 async function pathForSequential(
@@ -251,21 +250,19 @@ async function pathForSequential(
   segments: string[],
 ): Promise<ResolvedPath> {
   let path = root;
-  let stat: Stats | null = null;
-  let parentExists = false;
+  let stat: BigIntStats | null = null;
   for (let i = 0; i < segments.length; i++) {
     path = join(path, segments[i]);
     try {
-      const st = await lstat(path);
+      const st = await lstat(path, { bigint: true });
       if (st.isSymbolicLink()) throw new Error("Archive key crosses a symlink");
-      if (i === segments.length - 2) parentExists = st.isDirectory();
       if (i === segments.length - 1) stat = st;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
       throw error;
     }
   }
-  return { path: target, stat, parentExists };
+  return { path: target, stat };
 }
 
 export async function pathForStat(
@@ -275,9 +272,7 @@ export async function pathForStat(
   const segments = key.split("/");
   const target = join(root, key);
   const clean =
-    segments.length > 1 &&
-    segments.every((s) => s && s !== "." && s !== "..") &&
-    !key.includes("\\");
+    segments.length > 1 && segments.every((s) => s && s !== "." && s !== "..");
   if (clean) {
     const absRoot = resolve(root);
     const realRoot = await realRootOf(absRoot);
@@ -285,7 +280,7 @@ export async function pathForStat(
       const expectedParent = join(realRoot, ...segments.slice(0, -1));
       const [realParent, leaf] = await Promise.all([
         realpath(dirname(target)).catch(() => null),
-        lstat(target).then(
+        lstat(target, { bigint: true }).then(
           (stat) => ({ ok: true as const, stat }),
           (error: unknown) => ({ ok: false as const, error }),
         ),
@@ -296,9 +291,9 @@ export async function pathForStat(
         if (!leaf.ok) {
           if ((leaf.error as NodeJS.ErrnoException).code !== "ENOENT")
             throw leaf.error;
-          return { path: target, stat: null, parentExists: true };
+          return { path: target, stat: null };
         }
-        return { path: target, stat: leaf.stat, parentExists: true };
+        return { path: target, stat: leaf.stat };
       }
       if (realParent !== null) realRoots.delete(absRoot);
     }

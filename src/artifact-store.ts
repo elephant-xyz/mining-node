@@ -35,10 +35,6 @@ export type PutArtifactOptions = {
   label?: string;
 };
 
-export type ArtifactStoreOps = {
-  link?: typeof link;
-};
-
 export type DeleteInputArchiveResult = {
   alreadyMissing: boolean;
 };
@@ -148,12 +144,7 @@ async function inspectAndSyncStaged(
       }),
       expected?.bytes ?? size,
     );
-    if (bytes <= 0)
-      throw new StagedArtifactError(`${label} is empty: ${localPath}`);
-    if (
-      bytes !== size ||
-      (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
-    )
+    if (bytes !== size || (expected && sha256 !== expected.sha256))
       throw Error("Staged artifact changed before commit: " + localPath);
     await fh.sync();
     return { sha256, bytes, nlink: st.nlink };
@@ -195,11 +186,7 @@ function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
   );
 }
 
-function filesystemBackend(
-  root: string,
-  ops?: ArtifactStoreOps,
-): StorageBackend {
-  const linkFile = ops?.link ?? link;
+function filesystemBackend(root: string, linkFile = link): StorageBackend {
   const resolvedRoot = resolve(root);
   const rootPrefix = resolvedRoot.endsWith(sep)
     ? resolvedRoot
@@ -217,28 +204,17 @@ function filesystemBackend(
   async function copyToTarget(
     target: string,
     dir: string,
-    parentExists: boolean,
     localPath: string,
     expected?: ArtifactIntegrity,
   ) {
-    if (!parentExists) await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true });
     const temp = join(dir, ".artifact-" + randomUUID());
     try {
-      const write = () =>
-        streamToTemp(createReadStream(localPath), temp, {
-          flush: true,
-          maxBytes: expected?.bytes,
-        });
-      let streamed;
-      try {
-        streamed = await write();
-      } catch (e) {
-        if (!parentExists || (e as NodeJS.ErrnoException).code !== "ENOENT")
-          throw e;
-        await mkdir(dir, { recursive: true });
-        streamed = await write();
-      }
-      const { sha256, bytes } = streamed;
+      const { sha256, bytes } = await streamToTemp(
+        createReadStream(localPath),
+        temp,
+        { flush: true, maxBytes: expected?.bytes },
+      );
       if (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
         throw Error("Staged artifact changed before commit: " + localPath);
       let created = true;
@@ -259,69 +235,42 @@ function filesystemBackend(
     async putFile(key, localPath, expected, options) {
       const label = options?.label ?? "staged artifact";
       if (options?.consume) {
-        const [stagedRes, targetRes] = await Promise.allSettled([
+        const [{ sha256, bytes, nlink }, { path: target }] = await Promise.all([
           inspectAndSyncStaged(localPath, label, expected),
           containedPathStat(key),
         ]);
-        if (stagedRes.status === "rejected") throw stagedRes.reason;
-        if (targetRes.status === "rejected") throw targetRes.reason;
-        const { sha256, bytes, nlink } = stagedRes.value;
-        const { path: target, parentExists } = targetRes.value;
         const dir = dirname(target);
         if (nlink === 1n) {
-          if (!parentExists) await mkdir(dir, { recursive: true });
-          for (let attempt = 0; ; attempt++) {
-            try {
-              await linkFile(localPath, target);
-              await fsyncDir(dir);
-              return { sha256, bytes, created: true };
-            } catch (e) {
-              const code = (e as NodeJS.ErrnoException).code;
-              if (code === "EEXIST") {
-                await fsyncDir(dir);
-                return { sha256, bytes, created: false };
-              }
-              if (code === "EXDEV")
-                return copyToTarget(target, dir, true, localPath, {
-                  sha256,
-                  bytes,
-                });
-              if (code === "ENOENT" && parentExists && attempt === 0) {
-                await mkdir(dir, { recursive: true });
-                continue;
-              }
-              throw e;
-            }
+          await mkdir(dir, { recursive: true });
+          let created = true;
+          try {
+            await linkFile(localPath, target);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code === "EEXIST") created = false;
+            else if (code === "EXDEV")
+              return copyToTarget(target, dir, localPath, { sha256, bytes });
+            else throw e;
           }
+          await fsyncDir(dir);
+          return { sha256, bytes, created };
         }
-        return copyToTarget(target, dir, parentExists, localPath, {
-          sha256,
-          bytes,
-        });
+        return copyToTarget(target, dir, localPath, { sha256, bytes });
       }
 
       const st = await assertRegularFile(localPath, label);
       if (expected && st.size !== expected.bytes)
         throw Error("Staged artifact changed before commit: " + localPath);
-      const { path: target, parentExists } = await containedPathStat(key);
-      return copyToTarget(
-        target,
-        dirname(target),
-        parentExists,
-        localPath,
-        expected,
-      );
+      const target = await containedPath(key);
+      return copyToTarget(target, dirname(target), localPath, expected);
     },
 
     async readStream(key) {
       const { path: target, stat } = await containedPathStat(key);
       if (!stat) throw new MissingArtifact(`Missing artifact: ${target}`);
       if (!stat.isFile())
-        throw new StagedArtifactError(
-          `artifact must be a regular file: ${target}`,
-        );
-      if (stat.size <= 0)
-        throw new StagedArtifactError(`artifact is empty: ${target}`);
+        throw Error(`artifact must be a regular file: ${target}`);
+      if (stat.size <= 0n) throw Error(`artifact is empty: ${target}`);
       return createReadStream(target);
     },
 
@@ -397,9 +346,9 @@ export async function retireAdoptedZip(
 
 export function createArtifactStore(
   config: Config["storage"],
-  ops?: ArtifactStoreOps,
+  linkFile = link,
 ) {
-  const backend = filesystemBackend(config.root, ops);
+  const backend = filesystemBackend(config.root, linkFile);
 
   async function verifyStored(
     key: string,
