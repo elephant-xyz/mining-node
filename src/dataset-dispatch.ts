@@ -1,6 +1,7 @@
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as equals, sql } from "drizzle-orm";
 import { z } from "zod";
+import { CliTransportError } from "./cli-serve.ts";
 import {
   FULL_COMMIT_SHA,
   type CountyPlan,
@@ -137,6 +138,7 @@ const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 function isTransientInfraError(err: unknown): boolean {
   let cur: unknown = err;
   for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth++) {
+    if (cur instanceof CliTransportError) return true;
     const e = cur as Record<string, unknown>;
     if (
       TRANSIENT_INFRA_CODES.has(e.code as string) ||

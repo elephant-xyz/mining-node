@@ -9,6 +9,7 @@ import {
   readList,
   validateRange,
 } from "./cli-prepare.ts";
+import { cliBinaryOf, retireCliBinary } from "./cli-serve.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import type { County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
@@ -56,14 +57,33 @@ export function sharedCli(
     if (!release || Date.now() >= refreshAt) {
       refreshAt = Date.now() + 900000;
       const previous = release;
-      release = (resolve?.() ?? resolveCli(root)).catch((e) => {
-        if (previous) {
-          console.warn("CLI refresh failed, keeping the last verified release");
-          return previous;
-        }
-        release = undefined;
-        throw e;
-      });
+      release = (resolve?.() ?? resolveCli(root)).then(
+        (next) => {
+          if (previous) {
+            void previous.then(
+              (prev) => {
+                const prevBin = cliBinaryOf(prev.cli);
+                const nextBin = cliBinaryOf(next.cli);
+                if (prevBin && nextBin && prevBin !== nextBin) {
+                  void retireCliBinary(prevBin);
+                }
+              },
+              () => {},
+            );
+          }
+          return next;
+        },
+        (e) => {
+          if (previous) {
+            console.warn(
+              "CLI refresh failed, keeping the last verified release",
+            );
+            return previous;
+          }
+          release = undefined;
+          throw e;
+        },
+      );
     }
     return release;
   };

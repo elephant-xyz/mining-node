@@ -34,6 +34,12 @@ import {
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
+import {
+  isClassifiedCliFailure,
+  routeCliCommand,
+  runViaServe,
+  tagCliBinary,
+} from "./cli-serve.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
 
@@ -57,10 +63,15 @@ export type Cli = (
 ) => Promise<{ ok: boolean; report: unknown }>;
 export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
-  return async (args, timeoutMs = 3600000, env) => {
+  const cli: Cli = async (args, timeoutMs = 3600000, env) => {
     // An upload to this machine's Kubo needs that node running: report it as
     // blocked rather than as a failed upload.
     if (args[0] === "upload") await checkLocalIpfs({ ...process.env, ...env });
+    const route = routeCliCommand(args);
+    if (route) {
+      const served = await runViaServe(binary, args, timeoutMs, env, route);
+      if (!served.fallback) return served.result;
+    }
     try {
       const { stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
@@ -74,23 +85,14 @@ export function elephantCli(binary: string): Cli {
         stdout?: string;
         stderr?: string;
       };
-      if (
-        error.stdout &&
-        (error.code === 1 ||
-          (["transform", "prepare"].includes(args[0]) && error.code === 2))
-      ) {
+      if (error.stdout && typeof error.code === "number") {
         try {
           const report = JSON.parse(error.stdout);
           // Handler exceptions also exit 2. Keep document failures separate
           // from setup, schema and filesystem errors, which must be retried.
           // A failed prepare workflow (including an HTTP 429, reported as
           // error_kind "rate_limited") exits 2 with its report on stdout.
-          if (
-            error.code === 1 ||
-            (args[0] === "prepare" && report.command === "prepare") ||
-            report.error?.includes("--- stderr (tail) ---") ||
-            report.error?.startsWith("Transform failed: Transform v2 timed out")
-          )
+          if (isClassifiedCliFailure(args, error.code, report))
             return { ok: false, report };
         } catch {}
       }
@@ -102,6 +104,7 @@ export function elephantCli(binary: string): Cli {
       throw wrapped;
     }
   };
+  return tagCliBinary(cli, binary);
 }
 
 export type GroupEntry = {

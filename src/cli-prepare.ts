@@ -16,6 +16,7 @@ import {
 import { dirname, join } from "node:path";
 import { createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { CliTransportError } from "./cli-serve.ts";
 import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
 
 export type PrepareOptions = {
@@ -169,7 +170,10 @@ export async function prepareCommand(o: {
   return (operation, ...args) =>
     o
       .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
-      .catch((e) => ({ ok: false, report: { error: String(e) } }));
+      .catch((e) => {
+        if (e instanceof CliTransportError) throw e;
+        return { ok: false, report: { error: String(e) } };
+      });
 }
 
 export function listReport(raw: unknown): ListReport {
