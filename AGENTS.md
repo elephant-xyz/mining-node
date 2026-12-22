@@ -51,10 +51,12 @@ Separate successful component tests cannot be combined into an E2E pass.
   If draft creation cannot be guaranteed, stop before submission.
 - Independently retrieve the uploaded content by CID and check its integrity
   and records. Verify the intended county and group reference those CIDs on
-  the draft PR's head commit and check the Atlas verification results. Leave
-  the draft unmerged. This is the E2E endpoint. Production rollout and
-  post-merge cleanup are separate. Never merge, publish or deploy without
-  authorization.
+  the draft PR's head commit. This is the E2E endpoint. Atlas's own checks are
+  not required: they skip drafts.
+- Once the evidence is recorded, close every draft Atlas PR the test created,
+  unmerged. Close only those with this test's verification IDs. Production
+  rollout and post-merge cleanup are separate. Never merge, publish or deploy
+  without authorization.
 
 If the node gets HTTP 403 and a manually launched CLI succeeds with a temporary
 relay or an injected `HTTPS_PROXY`, **node E2E is blocked**. Identify the
@@ -65,7 +67,7 @@ tests. Disclose each bypass and the steps it leaves unverified.
 
 Report the host, node and CLI revisions, configuration pin, counties, sources,
 groups and tested endpoint. Include reproducible steps, record counts and
-traceable evidence such as run IDs, CIDs and PR checks. Redact credentials
+traceable evidence such as run IDs, CIDs and draft PRs. Redact credentials
 and personal data. Report blocked or untested paths separately.
 
 ## Releasing
