@@ -92,6 +92,8 @@ export type SourceCompletion = {
 
 export type SourceProgress = SourceWorkerStatus & {
   retried?: boolean;
+  /** The site it was listed on. */
+  host?: string;
   /** The run of the CSV list whose rows are all in `requests` or fetched. */
   list?: string;
   proxyRoute?: string;
@@ -379,6 +381,7 @@ export function sourceWorker(
           const s: SourceProgress = {
             sourceId,
             mode: planned?.mode,
+            host: planned?.host,
             configCommit,
           };
           let loaded = false;
@@ -738,12 +741,11 @@ export function sourceWorker(
               if (await catchUpDue()) {
                 const { error } = s;
                 const run = await fetchRows(CATCH_UP_RUN);
-                const all = CATCH_UP_RUN;
                 const { stopped } = await applyOutcome(
                   [],
                   undefined,
-                  all,
-                  all,
+                  CATCH_UP_RUN,
+                  CATCH_UP_RUN,
                   run,
                 );
                 s.error ??= error;

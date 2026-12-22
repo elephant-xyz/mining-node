@@ -27,7 +27,7 @@ export type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
 export const CATCH_UP_RUN = "catch-up";
 
 /** For use in a query with thousands of values, more than it may have parameters. */
-export const oneOf = (column: SQLWrapper, values: string[]) =>
+export const oneOf = (column: SQLWrapper, values: (string | number)[]) =>
   inArray(
     column,
     sql`(SELECT value FROM json_each(${JSON.stringify(values)}))`,

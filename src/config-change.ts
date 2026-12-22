@@ -14,6 +14,7 @@ import {
   eq,
   exists,
   gt,
+  gte,
   inArray,
   isNull,
   like,
@@ -219,11 +220,11 @@ async function moveSource(
   );
 
   const { mode, host } = plan.sources[sourceId];
-  const before = previous?.sources[sourceId];
+  const listedOn = current?.progress.host ?? previous?.sources[sourceId]?.host;
   const listsAgain =
     from !== to &&
     mode !== "bulk" &&
-    ((before && before.host !== host) ||
+    ((listedOn && listedOn !== host) ||
       (current?.progress.mode ?? mode) !== mode);
   await moveRequests(move, sourceId, listsAgain ? undefined : from);
 
@@ -235,6 +236,7 @@ async function moveSource(
         { sourceId, expected, prepared, relisting: true }
       : current.progress),
     mode,
+    host,
     configCommit: to,
   };
   db.transaction(
@@ -293,8 +295,8 @@ async function moveRecords(
     // In the order they were stored, which reads the disk least.
     let start = 0;
     await inChunks(move, (tx) => {
-      const page = tx.all<{ key: string; archiveId: string }>(sql`
-        SELECT record_key AS key, archive_id AS archiveId
+      const page = tx.all<{ key: string; run: string; archiveId: string }>(sql`
+        SELECT record_key AS key, run_id AS run, archive_id AS archiveId
         FROM ${records} NOT INDEXED
         WHERE rowid > ${start} AND rowid <= ${start + move.chunk}
           AND ${owner} AND ${eq(records.configCommit, version)}`);
@@ -321,8 +323,23 @@ async function moveRecords(
             .all()
             .map(({ key }) => key),
         );
-        moving = page.filter(({ key }) => !known.has(key));
-        const doubles = page.filter(({ key }) => known.has(key)).map(idOf);
+        // A bulk source has one file, whose key names the version it is from.
+        const hasFile = tx
+          .select({ one: sql`1` })
+          .from(records)
+          .where(
+            and(
+              owner,
+              eq(records.configCommit, to),
+              like(records.runId, "bulk-%"),
+            ),
+          )
+          .limit(1)
+          .get();
+        const isDouble = ({ key, run }: (typeof page)[number]) =>
+          known.has(key) || (!!hasFile && run.startsWith("bulk-"));
+        moving = page.filter((row) => !isDouble(row));
+        const doubles = page.filter(isDouble).map(idOf);
         for (const table of [records, steps, requests])
           tx.update(table)
             .set({ configCommit: replaced(version) })
@@ -450,7 +467,10 @@ async function moveRequests(
     tx.delete(requests)
       .where(
         and(
-          sql`rowid IN (SELECT value FROM json_each(${JSON.stringify(page.map(({ rowid }) => rowid))}))`,
+          oneOf(
+            sql`rowid`,
+            page.map(({ rowid }) => rowid),
+          ),
           isNull(requests.archiveId),
           exists(
             tx
@@ -460,10 +480,18 @@ async function moveRequests(
                 and(
                   eq(records.sourceId, requests.sourceId),
                   eq(records.configCommit, to),
-                  eq(records.recordKey, requests.recordKey),
                   or(
-                    eq(records.runId, requests.runId),
-                    like(requests.runId, "list-%"),
+                    and(
+                      eq(records.recordKey, requests.recordKey),
+                      or(
+                        eq(records.runId, requests.runId),
+                        like(requests.runId, "list-%"),
+                      ),
+                    ),
+                    and(
+                      like(records.runId, "bulk-%"),
+                      like(requests.runId, "bulk-%"),
+                    ),
                   ),
                 ),
               ),
@@ -510,19 +538,25 @@ async function moveJoin(
     ),
   );
   if (!current) return;
-  const next = {
-    sources: meta.sources,
-    transforms: meta.transforms,
-    assembler: meta.assemble,
-    ...(from === to
-      ? {}
-      : current.status === "completed" || current.job?.phase === "commit"
-        ? // It only has to store and delete files of the version that joined.
-          { job: current.job && { joinedBy: from, ...current.job } }
-        : startAgain()),
-  };
   db.transaction(
     (tx) => {
+      // Under the same version it may have gone on until now.
+      const { status, job } = tx
+        .select()
+        .from(datasets)
+        .where(and(ofDataset, eq(datasets.configCommit, from!)))
+        .get()!;
+      const reading = job?.phase === "stage" || job?.phase === "assemble";
+      const next = {
+        sources: meta.sources,
+        transforms: meta.transforms,
+        assembler: meta.assemble,
+        ...(status === "completed" || job?.phase === "commit"
+          ? // It only has to store and delete files of the version that joined.
+            from !== to && { job: job && { joinedBy: from, ...job } }
+          : // Records of older versions may have come in behind its back.
+            (from !== to || reading) && startAgain()),
+      };
       keepOne(tx, datasets, ofDataset, rows, current, to);
       tx.update(datasets)
         .set(next)
@@ -620,33 +654,36 @@ async function moveOutputs(
         .limit(move.chunk)
         .all();
       if (!page.length) return { done: true };
-      const { first, last } = ends(to);
-      // The list has a gap in front if a crash left these rows behind.
-      if (first === null || page.at(-1)!.position < first)
-        place(page, to, page[0].position);
-      else {
-        place(
-          page.filter((o) => !o.outdated),
-          to,
-          last! + 1,
-        );
-        place(
-          page.filter((o) => o.outdated),
-          replaced(commit),
-          (ends(replaced(commit)).last ?? -1) + 1,
-        );
-      }
+      // The list has a gap here if a switch that was cut short took these rows.
+      const last = lastIn(to);
+      const nextTaken = tx
+        .select({ position: min(publications.position) })
+        .from(publications)
+        .where(and(listed(to), gte(publications.position, page[0].position)))
+        .get()!.position;
+      const fits = page.filter(
+        (o) => last === null || (nextTaken !== null && o.position < nextTaken),
+      );
+      if (fits.length) place(fits, to, page[0].position);
+      const rest = page.slice(fits.length);
+      place(
+        rest.filter((o) => !o.outdated),
+        to,
+        (lastIn(to) ?? -1) + 1,
+      );
+      place(
+        rest.filter((o) => o.outdated),
+        replaced(commit),
+        (lastIn(replaced(commit)) ?? -1) + 1,
+      );
       return { done: page.length < move.chunk };
 
-      function ends(version: string) {
+      function lastIn(version: string) {
         return tx
-          .select({
-            first: min(publications.position),
-            last: max(publications.position),
-          })
+          .select({ last: max(publications.position) })
           .from(publications)
           .where(listed(version))
-          .get()!;
+          .get()!.last;
       }
       function place(outputs: typeof page, version: string, start: number) {
         tx.run(sql`

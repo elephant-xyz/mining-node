@@ -1094,6 +1094,43 @@ test("a page that the old version stores during the switch is refused", async (t
   assert.equal(s.node.joins, 1);
 });
 
+for (const busyWith of ["stage-page", "prepare-assemble"])
+  test(`parcels of an older version that come in during ${busyWith} are joined too`, async (t) => {
+    let calls = 0;
+    const s: Setup = await setup(t, {
+      hooks: {
+        beforeRun: async (_service, _key, name) => {
+          if (name !== busyWith || ++calls !== 1) return;
+          for (const source of ["assessor", "permits"]) {
+            // Sorts before everything that was read.
+            await s.deliver(source, ["P-OLD"], 61, 0);
+            const { archiveId } = s
+              .sourceRecords(source)
+              .find((r) => r.recordIndex === 61)!;
+            for (const table of [records, steps])
+              s.db
+                .update(table)
+                .set({ configCommit: COMMIT_B })
+                .where(eq(table.archiveId, archiveId))
+                .run();
+          }
+          await s.adopt(s.plan);
+        },
+      },
+    });
+    await s.start(60);
+    await s.drain();
+    assert.equal(s.dataset().status, "completed");
+    assert.deepEqual(
+      s
+        .joined()
+        .map((r) => r.recordKey)
+        .sort(),
+      [...parcels(60), "P-OLD"].sort(),
+    );
+    assert.equal(s.deleted().length, 61);
+  });
+
 test("a source added to a finished join does not hold up the deletion of what was read", async (t) => {
   const s = await setup(t, { cli: joinOfVersion });
   await s.start(30);

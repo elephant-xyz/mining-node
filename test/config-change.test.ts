@@ -39,10 +39,12 @@ import {
   validateHandoffInput,
 } from "../src/publication-handoff.ts";
 import { services } from "../src/services.ts";
+import {
+  COMMIT_A as A,
+  COMMIT_B as B,
+  COMMIT_C as C,
+} from "./shared-input-harness.ts";
 
-const A = "a".repeat(40);
-const B = "b".repeat(40);
-const C = "c".repeat(40);
 const FIPS = "06067";
 
 /** Sacramento as it was before the permits of the current year were added. */
@@ -275,12 +277,12 @@ function setProgress(
   progress: (typeof sources.$inferSelect)["progress"],
 ) {
   const { configCommit } = plan;
-  const mode = plan.sources[sourceId].mode;
+  const { mode, host } = plan.sources[sourceId];
   db.insert(sources)
     .values({
       sourceId,
       configCommit,
-      progress: { sourceId, mode, configCommit, ...progress },
+      progress: { sourceId, mode, host, configCommit, ...progress },
     })
     .run();
 }
@@ -547,6 +549,53 @@ test("a parcel fetched under two versions goes on as one", async (t) => {
   assert.equal(workUnder(db, A).records.length, 3);
 });
 
+for (const fetched of [true, false])
+  test(`a bulk file of an older version is ${fetched ? "set aside if the current one has its own" : "used instead of fetching it again"}`, async (t) => {
+    const db = await openTestCounty(t);
+    const bulk = (commit: string) => ({
+      ...under(commit, duval),
+      sources: {
+        ...duval.sources,
+        clerk: { ...duval.sources.clerk, mode: "bulk" as const },
+      },
+    });
+    // Its row names the run, so the file has another key under each version.
+    const parcel = (commit: string) => `file of ${commit}`;
+    const add = (commit: string) =>
+      addRecord(db, bulk(commit), "clerk", parcel(commit), {
+        runId: "bulk-" + commit,
+        index: 1,
+      });
+    const old = add(A);
+    setProgress(db, bulk(A), "clerk", { bulkDone: true });
+    setProgress(db, bulk(B), "clerk", { bulkDone: fetched });
+    const kept = fetched ? add(B) : old;
+    if (!fetched)
+      addRequest(db, bulk(B), "clerk", parcel(B), {
+        runId: "bulk-" + B,
+        recordIndex: 1,
+      });
+
+    await adoptConfig(db, bulk(B), bulk(B));
+
+    const now = db
+      .select()
+      .from(records)
+      .where(eq(records.configCommit, B))
+      .all();
+    assert.deepEqual(
+      now.map((r) => r.archiveId),
+      [kept],
+    );
+    // One step: the join reads the file once.
+    assert.deepEqual(
+      workUnder(db, B).steps.map((s) => s.archiveId),
+      [kept],
+    );
+    assert.equal(db.$count(requests).sync(), 0);
+    assert.equal(db.$count(records).sync(), fetched ? 2 : 1);
+  });
+
 test("a window that was mined again on purpose keeps both records and its open rows", async (t) => {
   const db = await openTestCounty(t);
   setProgress(db, sacramento, "permits", { pass: "2" });
@@ -598,9 +647,43 @@ test("a source on another host keeps its records and lists again", async (t) => 
     {
       sourceId: "permits",
       // The counts stay until there are new ones.
-      progress: { ...counted, relisting: true },
+      progress: { ...counted, host: "new.example.com", relisting: true },
     },
   ]);
+});
+
+test("a source that returns on another host lists again", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  const host = "permits.example.com";
+  db.update(sources)
+    .set({ progress: { mode: "list", host, cursor: "2026-01-01" } })
+    .where(eq(sources.sourceId, "permits"))
+    .run();
+  const { permits: _, ...others } = sacramento.sources;
+  const without: CountyPlan = {
+    ...under(B),
+    sources: others,
+    datasets: { parcels: sacramento.datasets.parcels },
+    transforms: { county: { dataset: "parcels" }, tax: { dataset: "parcels" } },
+    publications: { County: ["county"], Tax: ["tax"] },
+  };
+  await adoptConfig(db, without, sacramento);
+  const back = under(C);
+  await adoptConfig(
+    db,
+    {
+      ...back,
+      sources: {
+        ...others,
+        permits: { mode: "list", host: "new.example.com" },
+      },
+    },
+    without,
+  );
+  const { progress } = workUnder(db, C).sources[1];
+  assert.equal(progress.relisting, true);
+  assert.equal(progress.cursor, undefined);
 });
 
 test("a source that is mined in another way is listed again, except as one file", async (t) => {
@@ -619,6 +702,7 @@ test("a source that is mined in another way is listed again, except as one file"
   assert.deepEqual(progress(B), {
     sourceId: "permits",
     mode: "direct",
+    host: "permits.example.com",
     relisting: true,
   });
   // A bulk source has nothing to list: it fetches its file if it has none.
@@ -823,6 +907,24 @@ test("an unfinished join reads its inputs again with the new version and keeps w
   assert.deepEqual(row.completedSources, { clerk: 5, images: 6 });
 });
 
+test("a join that is still reading starts again when older records come in", async (t) => {
+  const db = await openTestCounty(t);
+  joinedCounty(
+    db,
+    [],
+    { status: "running", job: { ...freshJob, runId: "asm-1", phase: "stage" } },
+    under(B, duval),
+  );
+  addRecord(db, duval, "clerk", "3", { steps: { deeds: "pending" } });
+
+  await adoptConfig(db, under(B, duval), under(B, duval));
+
+  const [join] = workUnder(db, B).datasets;
+  assert.equal(join.status, "ready");
+  assert.equal(join.job, null);
+  assert.equal(join.snapshotCounts, null);
+});
+
 test("an unfinished join waits for a source that lists again or is new", async (t) => {
   const db = await openTestCounty(t);
   joinedCounty(db, [], { status: "ready" });
@@ -938,7 +1040,7 @@ test("the publisher's place in a list of outputs stays right when a change is ta
       assert.deepEqual(outputsUnder(db, B).map(place), before.map(place));
       addOutput(db, under(B), record, tax);
     }
-    await adoptConfig(db, sacramento, crashed ? sacramento : under(B));
+    await adoptConfig(db, sacramento, crashed ? sacramento : under(B), 1);
     const after = outputsUnder(db, A);
     // What came since is behind everything that was there.
     assert.deepEqual(
