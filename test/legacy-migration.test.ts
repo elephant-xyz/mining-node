@@ -944,6 +944,110 @@ counties:
     },
   });
   assert.equal(assembled.kind, "incompatible");
+
+  // Merged list-mode entries with differing backfill passes must be refused.
+  const passCfg = readConfig(`nodeId: studio
+heartbeat: false
+storage:
+  provider: filesystem
+  root: ${join(dir, "archive")}
+counties:
+  jefferson-m1:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-lm
+    hosts: [landmarkweb.jccal.org]
+    dataGroup: Mortgage
+    prepare:
+      source: landmarkweb.jccal.org
+    backfill: { startFrom: "2026-12-01", through: "2026-11-01", pass: pass-a }
+    pacing: { minGapMs: 100, concurrency: 1 }
+  jefferson-m2:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-lm
+    hosts: [landmarkweb.jccal.org]
+    dataGroup: Deeds
+    prepare:
+      source: landmarkweb.jccal.org
+    backfill: { startFrom: "2026-12-01", through: "2026-11-01", pass: pass-b }
+    pacing: { minGapMs: 100, concurrency: 1 }
+`);
+  const passEntries = ["jefferson-m1", "jefferson-m2"].map((name) => ({
+    name,
+    config: passCfg.counties[name] as Exclude<
+      (typeof passCfg.counties)[string],
+      { dataGroups: string[] }
+    >,
+  }));
+  const passMismatch = await buildLegacyMigrationCandidate({
+    cfg: passCfg,
+    rawConfig: {
+      nodeId: "studio",
+      heartbeat: false,
+      storage: { provider: "filesystem", root: join(dir, "archive") },
+      counties: {
+        "jefferson-m1": {
+          enabled: true,
+          owner: "studio",
+          state: "AL",
+          site: "jefferson-lm",
+          hosts: ["landmarkweb.jccal.org"],
+          dataGroup: "Mortgage",
+          prepare: { source: "landmarkweb.jccal.org" },
+          backfill: {
+            startFrom: "2026-12-01",
+            through: "2026-11-01",
+            pass: "pass-a",
+          },
+          pacing: { minGapMs: 100, concurrency: 1 },
+        },
+        "jefferson-m2": {
+          enabled: true,
+          owner: "studio",
+          state: "AL",
+          site: "jefferson-lm",
+          hosts: ["landmarkweb.jccal.org"],
+          dataGroup: "Deeds",
+          prepare: { source: "landmarkweb.jccal.org" },
+          backfill: {
+            startFrom: "2026-12-01",
+            through: "2026-11-01",
+            pass: "pass-b",
+          },
+          pacing: { minGapMs: 100, concurrency: 1 },
+        },
+      },
+    },
+    canonical,
+    entries: passEntries,
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => ({
+      ok: true,
+      report: planReport({
+        version: 1,
+        state: "AL",
+        county: "jefferson",
+        scriptCounty: "Jefferson",
+        fips: "01073",
+        configCommit: COMMIT_A,
+        dataGroups: ["Mortgage", "Deeds"],
+        sources: {
+          landmarkweb: { mode: "list", host: "landmarkweb.jccal.org" },
+        },
+        datasets: { landmarkweb: { sources: ["landmarkweb"] } },
+        transforms: {
+          mortgage: { dataset: "landmarkweb" },
+          deeds: { dataset: "landmarkweb" },
+        },
+        publications: { Mortgage: ["mortgage"], Deeds: ["deeds"] },
+      }),
+    }),
+  });
+  assert.equal(passMismatch.kind, "incompatible");
 });
 
 test("commitLegacyDbMigration refuses overwriting an independently migrated county DB", async (t) => {
@@ -1025,6 +1129,11 @@ counties:
     }),
     /already migrated independently/,
   );
+  // A refused migration must not leave orphan adoption hints behind.
+  assert.equal(
+    existsSync(legacyAdoptionHintPath(root, "01073", "county")),
+    false,
+  );
 
   // `continues()` stops prepare workers when fleet verdict is "migrating"
   // while letting transform drain continue.
@@ -1047,20 +1156,24 @@ counties:
   );
 });
 
-test("commitLegacyDbMigration re-seeds fresh rows on retry after a failed commit even under a newer configCommit", async (t) => {
+test("commitLegacyDbMigration re-seeds cleanly at same or newer commit and preserves date retries", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "legacy-reseed-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const root = join(dir, "data");
   const listPath = join(dir, "jefferson.csv");
   const row1 = JSON.stringify({ parcel_id: "0100000000000001" });
   const row2 = JSON.stringify({ parcel_id: "0100000000000002" });
-  await writeFile(listPath, "parcel_id\n0100000000000001\n0100000000000002\n");
+  const row3 = JSON.stringify({ parcel_id: "0100000000000003" });
+  await writeFile(
+    listPath,
+    "parcel_id\n0100000000000001\n0100000000000002\n0100000000000003\n",
+  );
 
   const prepDir = join(root, "prepare", "jefferson-county", "county");
   await mkdir(join(prepDir, ".completed"), { recursive: true });
   await writeFile(
     join(prepDir, ".completed", "list-fetched.jsonl"),
-    `${row1}\n`,
+    `${row2}\n${row3}\n`,
   );
 
   const cfg = readConfig(`nodeId: studio
@@ -1126,7 +1239,7 @@ counties:
       }),
     });
 
-  // First attempt seeds row1 under COMMIT_A (simulating failure after DB seed).
+  // First attempt seeds [row2, row3] under COMMIT_A (simulating failure after DB seed).
   const first = await makeProbe(COMMIT_A);
   assert.equal(first.kind, "candidate");
   await commitLegacyDbMigration({
@@ -1135,12 +1248,32 @@ counties:
     snapshots: {},
   });
 
-  // Meanwhile legacy fetched row2 and a new commit landed on main.
-  const COMMIT_NEW = "b".repeat(40);
+  // Same-commit retry after row1 (which sorts FIRST) was fetched must not drop
+  // row1 or duplicate row3 when archiveId indices shift.
   await writeFile(
     join(prepDir, ".completed", "list-fetched.jsonl"),
-    `${row1}\n${row2}\n`,
+    `${row2}\n${row3}\n${row1}\n`,
   );
+  await commitLegacyDbMigration({
+    root,
+    candidate: first.candidate,
+    snapshots: {},
+  });
+  {
+    const db = openCountyDb(root, "01073");
+    try {
+      const sameRecs = db.select().from(records).all();
+      assert.deepEqual(
+        sameRecs.map((r) => r.row),
+        [row1, row2, row3],
+      );
+    } finally {
+      db.$client.close();
+    }
+  }
+
+  // Retry under a newer commit replaces the prior commit's legacy seed cleanly.
+  const COMMIT_NEW = "b".repeat(40);
   const second = await makeProbe(COMMIT_NEW);
   assert.equal(second.kind, "candidate");
   await commitLegacyDbMigration({
@@ -1152,10 +1285,105 @@ counties:
   const db = openCountyDb(root, "01073");
   t.after(() => db.$client.close());
   assert.equal(db.select().from(countyTable).get()?.configCommit, COMMIT_NEW);
-  const newRecs = db
-    .select()
-    .from(records)
-    .all()
-    .filter((r) => r.configCommit === COMMIT_NEW);
-  assert.deepEqual(newRecs.map((r) => r.row).sort(), [row1, row2]);
+  assert.deepEqual(
+    db
+      .select()
+      .from(records)
+      .all()
+      .map((r) => r.row),
+    [row1, row2, row3],
+  );
+
+  // List-mode prepare preserves non-list date retries into SourceProgress.
+  const listRoot = join(dir, "list-data");
+  const listCfg = readConfig(`nodeId: studio
+heartbeat: false
+storage:
+  provider: filesystem
+  root: ${join(dir, "archive")}
+counties:
+  jefferson-lm:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-lm
+    hosts: [landmarkweb.jccal.org]
+    dataGroup: Mortgage
+    prepare:
+      source: landmarkweb.jccal.org
+    backfill: { startFrom: "2026-12-01", through: "2026-11-01", pass: initial }
+    pacing: { minGapMs: 100, concurrency: 1 }
+`);
+  const lmEntry = {
+    name: "jefferson-lm",
+    config: listCfg.counties["jefferson-lm"] as Exclude<
+      (typeof listCfg.counties)[string],
+      { dataGroups: string[] }
+    >,
+  };
+  const lmProbe = await buildLegacyMigrationCandidate({
+    cfg: listCfg,
+    rawConfig: {
+      nodeId: "studio",
+      heartbeat: false,
+      storage: { provider: "filesystem", root: join(dir, "archive") },
+      counties: {
+        "jefferson-lm": {
+          enabled: true,
+          owner: "studio",
+          state: "AL",
+          site: "jefferson-lm",
+          hosts: ["landmarkweb.jccal.org"],
+          dataGroup: "Mortgage",
+          prepare: { source: "landmarkweb.jccal.org" },
+          backfill: {
+            startFrom: "2026-12-01",
+            through: "2026-11-01",
+            pass: "initial",
+          },
+          pacing: { minGapMs: 100, concurrency: 1 },
+        },
+      },
+    },
+    canonical: {
+      state: "AL",
+      county: "jefferson",
+      scriptCounty: "Jefferson",
+      fips: "01073",
+    },
+    entries: [lmEntry],
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => ({
+      ok: true,
+      report: planReport(jeffersonPlan(["Mortgage"], COMMIT_A)),
+    }),
+  });
+  assert.equal(lmProbe.kind, "candidate");
+  const dateRetry = {
+    date: "2026-11-20",
+    run: "2026-11-20-backfill-initial",
+    due: 123456,
+    attempt: 2,
+  };
+  await commitLegacyDbMigration({
+    root: listRoot,
+    candidate: lmProbe.candidate,
+    snapshots: {
+      "jefferson-lm": {
+        prepareStatus: {
+          cursor: "2026-11-18",
+          pass: "initial",
+          retries: [
+            dateRetry,
+            { date: "list", run: "list-abc", due: 999, attempt: 1 },
+          ],
+        },
+      },
+    },
+  });
+  const lmDb = openCountyDb(listRoot, "01073");
+  t.after(() => lmDb.$client.close());
+  const lmSrc = lmDb.select().from(sources).all()[0];
+  assert.deepEqual(lmSrc?.progress.retries, [dateRetry]);
 });

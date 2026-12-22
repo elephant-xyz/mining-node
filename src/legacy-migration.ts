@@ -15,7 +15,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { fetchedRows, recordStem } from "./cli-prepare.ts";
 import { listDir, pendingTransforms } from "./cli-publish.ts";
 import {
@@ -44,6 +44,7 @@ import {
 } from "./county-schema.ts";
 import { resolveCounty } from "./fips.ts";
 import {
+  datasetsForSource,
   sourceArchiveKey,
   sourceArtifactKey,
   sourceConsumersFromPlan,
@@ -94,7 +95,10 @@ export type CandidateProbeResult =
   | { kind: "transient" };
 
 export type LegacySourceSnapshot = {
-  prepareStatus?: WorkerStatus & { pass?: string };
+  prepareStatus?: WorkerStatus & {
+    pass?: string;
+    retries?: { date: string; run: string; due: number; attempt: number }[];
+  };
   harvestProgress?: {
     cursor?: string;
     recent?: Window;
@@ -173,23 +177,12 @@ export function groupEligibleLegacyCounties(
   return byFips;
 }
 
-function groupsForSource(plan: CountyPlan, sourceId: string): Set<string> {
-  const datasetIds = new Set(
-    Object.entries(plan.datasets)
-      .filter(([, ds]) => ds.sources.includes(sourceId))
-      .map(([id]) => id),
+const groupsForSource = (plan: CountyPlan, sourceId: string) =>
+  new Set(
+    datasetsForSource(plan, sourceId).flatMap((d) =>
+      d.transforms.map((t) => t.publicationGroup),
+    ),
   );
-  const transformIds = new Set(
-    Object.entries(plan.transforms)
-      .filter(([, t]) => datasetIds.has(t.dataset))
-      .map(([id]) => id),
-  );
-  const groups = new Set<string>();
-  for (const [group, ids] of Object.entries(plan.publications)) {
-    if (ids.some((id) => transformIds.has(id))) groups.add(group);
-  }
-  return groups;
-}
 
 function mergeParams(entries: LegacyEntry[]): Record<string, unknown> | null {
   const merged: Record<string, unknown> = {};
@@ -261,6 +254,7 @@ function buildSourceOverride(
       };
     }
     if (backfills.length) {
+      if (!sameValue(backfills.map((b) => b.pass))) return null;
       override.backfill = {
         startFrom: backfills
           .map((b) => b.startFrom)
@@ -626,27 +620,18 @@ export async function commitLegacyDbMigration(o: {
   const { canonical, plan, entries, sourceEntries } = candidate;
   const { fips } = canonical;
 
-  // 1. Write SharedPublisher legacy adoption hints for every migrated group.
-  for (const entry of entries) {
-    const gKey = groupKey(entry.config.dataGroup);
-    await mkdir(join(root, "publish-shared", fips, gKey), { recursive: true });
-    const hint: LegacyAdoptionHint = {
-      version: 1,
-      kind: entry.config.prepare ? "prepare" : "mortgage",
-      entryName: entry.name,
-      owner: candidate.checkedCounty.owner,
-      fips,
-      groupKey: gKey,
-    };
-    await writeJson(legacyAdoptionHintPath(root, fips, gKey), hint);
-  }
-
-  // 2. Gather per-source state before opening the DB.
+  // 1. Gather per-source state before opening the DB.
   const directRowsBySource = new Map<string, string[]>();
   const progressBySource = new Map<string, SourceProgress>();
 
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const matched = sourceEntries[sourceId] ?? [];
+    const base: SourceProgress = {
+      sourceId,
+      mode: planned.mode,
+      host: planned.host,
+      configCommit: plan.configCommit,
+    };
     if (planned.mode === "direct") {
       let common: Set<string> | undefined;
       for (const entry of matched) {
@@ -657,15 +642,14 @@ export async function commitLegacyDbMigration(o: {
         }
       }
       directRowsBySource.set(sourceId, [...(common ?? [])].sort());
-      progressBySource.set(sourceId, {
-        sourceId,
-        mode: "direct",
-        host: planned.host,
-        configCommit: plan.configCommit,
-      });
+      progressBySource.set(sourceId, base);
     } else if (planned.mode === "list") {
       const cursors: string[] = [];
       const lastRecents: string[] = [];
+      const retriesByRun = new Map<
+        string,
+        { date: string; run: string; due: number; attempt: number }
+      >();
       let pass: string | undefined;
       let recent: (Window & { through: string }) | undefined;
       for (const entry of matched) {
@@ -676,6 +660,12 @@ export async function commitLegacyDbMigration(o: {
           if (ps?.lastRecent) lastRecents.push(ps.lastRecent);
           if (ps?.pass && !pass) pass = ps.pass;
           if (ps?.recent && !recent) recent = ps.recent;
+          for (const r of ps?.retries ?? []) {
+            if (r.run.startsWith("list-") || r.run.startsWith("bulk-"))
+              continue;
+            const prev = retriesByRun.get(r.run);
+            if (!prev || r.due < prev.due) retriesByRun.set(r.run, r);
+          }
         } else {
           const hp = snap?.harvestProgress;
           const cursor = snap?.harvestCursor ?? hp?.cursor;
@@ -689,29 +679,23 @@ export async function commitLegacyDbMigration(o: {
       const lastRecent = lastRecents.length
         ? lastRecents.sort().at(0)
         : undefined;
+      const retries = [...retriesByRun.values()];
       progressBySource.set(sourceId, {
-        sourceId,
-        mode: "list",
-        host: planned.host,
-        configCommit: plan.configCommit,
+        ...base,
         ...(pass ? { pass } : {}),
         ...(cursor ? { cursor } : {}),
         ...(lastRecent ? { lastRecent } : {}),
         ...(recent ? { recent } : {}),
+        ...(retries.length ? { retries } : {}),
       });
     } else {
-      progressBySource.set(sourceId, {
-        sourceId,
-        mode: "bulk",
-        host: planned.host,
-        configCommit: plan.configCommit,
-      });
+      progressBySource.set(sourceId, base);
     }
   }
 
-  // 3. Guard against clobbering an independently migrated county DB. If our own
+  // 2. Guard against clobbering an independently migrated county DB. If our own
   // earlier legacy-migration attempt created this DB (marker file present),
-  // re-seed cleanly so newer rows/cursors or a newer configCommit are captured.
+  // clear prior legacy-migrated rows and re-seed cleanly.
   const markerPath = legacySeedMarkerPath(root, fips);
   const db = openCountyDb(root, fips);
   try {
@@ -728,26 +712,54 @@ export async function commitLegacyDbMigration(o: {
       }
     }
 
+    // 3. Write SharedPublisher legacy adoption hints only after the DB guard passes.
+    for (const entry of entries) {
+      const gKey = groupKey(entry.config.dataGroup);
+      await mkdir(join(root, "publish-shared", fips, gKey), {
+        recursive: true,
+      });
+      const hint: LegacyAdoptionHint = {
+        version: 1,
+        kind: entry.config.prepare ? "prepare" : "mortgage",
+        entryName: entry.name,
+        owner: candidate.checkedCounty.owner,
+        fips,
+        groupKey: gKey,
+      };
+      await writeJson(legacyAdoptionHintPath(root, fips, gKey), hint);
+    }
+
+    const countyRow = {
+      state: canonical.state,
+      county: canonical.county,
+      scriptCounty: canonical.scriptCounty,
+      configCommit: plan.configCommit,
+    };
     db.transaction(
       (tx) => {
         tx.insert(countyTable)
-          .values({
-            fips,
-            state: canonical.state,
-            county: canonical.county,
-            scriptCounty: canonical.scriptCounty,
-            configCommit: plan.configCommit,
-          })
+          .values({ fips, ...countyRow })
           .onConflictDoUpdate({
             target: countyTable.fips,
-            set: {
-              state: canonical.state,
-              county: canonical.county,
-              scriptCounty: canonical.scriptCounty,
-              configCommit: plan.configCommit,
-            },
+            set: countyRow,
           })
           .run();
+
+        // Remove any prior legacy-migrated seed rows so re-seeding after
+        // additional legacy fetches cannot collide on index or leave orphans.
+        const staleIds = tx
+          .select({ archiveId: records.archiveId })
+          .from(records)
+          .where(eq(records.runId, LEGACY_MIGRATED_RUN))
+          .all()
+          .map((r) => r.archiveId);
+        if (staleIds.length) {
+          for (let i = 0; i < staleIds.length; i += SEED_CHUNK) {
+            const batch = staleIds.slice(i, i + SEED_CHUNK);
+            tx.delete(steps).where(inArray(steps.archiveId, batch)).run();
+            tx.delete(records).where(inArray(records.archiveId, batch)).run();
+          }
+        }
 
         for (const [sourceId, progress] of progressBySource) {
           tx.insert(sources)

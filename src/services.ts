@@ -1514,38 +1514,36 @@ export function services(
                 }
                 if (archiveSettling) continue;
 
-                // Check pause deadline so a permanently stuck drain or pending
-                // check never holds fetching and publishing indefinitely.
-                let pauseExpired = false;
-                for (const entry of candidate.entries) {
-                  const rawPause = await ctx.get<number | boolean>(
-                    "legacyPause:" + entry.name,
-                  );
-                  const since = typeof rawPause === "number" ? rawPause : now;
-                  if (now - since > MAX_PAUSE_MS) {
-                    pauseExpired = true;
-                    break;
-                  }
-                }
-                if (pauseExpired) {
+                const rejectCandidate = () => {
+                  for (const name of entryNames) armedPauses.delete(name);
                   ctx.set("legacyMigrRejected:" + fips, {
                     treeSha: candidate.countyTreeSha,
                     digest,
                     until: now + REJECT_TTL_MS,
                   });
                   ctx.clear("legacyMigrCandidate:" + fips);
+                };
+
+                // Check pause deadline and hold pause on new legacy fetches/nudges
+                // so a stuck drain never stalls fetching indefinitely.
+                const pauseSince = new Map<string, number | null>();
+                for (const entry of candidate.entries)
+                  pauseSince.set(
+                    entry.name,
+                    await ctx.get<number>("legacyPause:" + entry.name),
+                  );
+                if (
+                  [...pauseSince.values()].some(
+                    (since) => since !== null && now - since > MAX_PAUSE_MS,
+                  )
+                ) {
+                  rejectCandidate();
                   continue;
                 }
-
-                // Hold the pause on new legacy fetches/nudges while waiting
-                // for in-flight workers and draining untransformed downloads.
                 for (const entry of candidate.entries) {
                   armedPauses.add(entry.name);
                   counties[entry.name] = "migrating";
-                  const existingPause = await ctx.get<number | boolean>(
-                    "legacyPause:" + entry.name,
-                  );
-                  if (typeof existingPause !== "number")
+                  if (pauseSince.get(entry.name) === null)
                     ctx.set("legacyPause:" + entry.name, now);
                   if (entry.config.prepare) {
                     ctx.set(`after:${entry.name}-prepare`, now + 86400000);
@@ -1678,13 +1676,7 @@ export function services(
                   }
                 }
                 if (blockedRaw) {
-                  for (const name of entryNames) armedPauses.delete(name);
-                  ctx.set("legacyMigrRejected:" + fips, {
-                    treeSha: candidate.countyTreeSha,
-                    digest,
-                    until: now + REJECT_TTL_MS,
-                  });
-                  ctx.clear("legacyMigrCandidate:" + fips);
+                  rejectCandidate();
                   continue;
                 }
                 if (drainingRaw || deferredRaw) continue;
@@ -1764,15 +1756,7 @@ export function services(
                   },
                 );
                 if (!committed.ok) {
-                  if (!committed.transient) {
-                    for (const name of entryNames) armedPauses.delete(name);
-                    ctx.set("legacyMigrRejected:" + fips, {
-                      treeSha: candidate.countyTreeSha,
-                      digest,
-                      until: now + REJECT_TTL_MS,
-                    });
-                    ctx.clear("legacyMigrCandidate:" + fips);
-                  }
+                  if (!committed.transient) rejectCandidate();
                   continue;
                 }
 
