@@ -18,6 +18,7 @@ import {
   isSharedInputCounty,
   resolveSourceConfig,
   resolveSourceProxy,
+  resolveTransformConcurrency,
   type Config,
   type County,
   type PacingPolicy,
@@ -79,6 +80,7 @@ import {
 import { errText, transformWorker } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
 import {
+  createTransformLimiter,
   nextRecords,
   recordFeeder,
   recordWorkflow,
@@ -148,6 +150,16 @@ export function services(
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
   const switchConfig = configSwitcher(root);
+  const transformLimiter = createTransformLimiter(
+    resolveTransformConcurrency(initial.transformConcurrency),
+  );
+  const loadConfig = async () => {
+    const cfg = await load();
+    transformLimiter.setLimit(
+      resolveTransformConcurrency(cfg.transformConcurrency),
+    );
+    return cfg;
+  };
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
   async function readOwner(countyName: string) {
     const { path, stat } = await pathForStat(
@@ -163,7 +175,7 @@ export function services(
     return bytes;
   }
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
-    const cfg = await load();
+    const cfg = await loadConfig();
     const current = cfg.counties[c.county];
     if (
       !current?.enabled ||
@@ -579,6 +591,7 @@ export function services(
     verify,
     resolve: resolveSharedCli,
     db: databases.get,
+    limitTransform: transformLimiter.run,
   };
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
@@ -814,7 +827,7 @@ export function services(
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
         ctx.clear("queued");
-        const cfg = await ctx.run("read-config", load);
+        const cfg = await ctx.run("read-config", loadConfig);
         if (
           ctx.key !== initial.nodeId ||
           cfg.nodeId !== initial.nodeId ||

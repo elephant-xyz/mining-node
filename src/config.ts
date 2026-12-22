@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { availableParallelism } from "node:os";
 import { updatesSchema } from "./updates.ts";
 import { validCron, weekdays } from "./publish-schedule.ts";
 import { isAbsolute, resolve } from "node:path";
@@ -459,9 +460,23 @@ const schema = z.strictObject({
     root: absolute,
   }),
   garbageCollection: garbageCollection.optional(),
+  // Node-wide limit on simultaneous record transforms. Omitted: defaults to
+  // CPU parallelism on macOS and uncapped elsewhere. Set a positive integer to
+  // cap explicitly, or false to disable the cap.
+  transformConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
+
+export function resolveTransformConcurrency(
+  configured: Config["transformConcurrency"],
+  platform: NodeJS.Platform = process.platform,
+  parallelism = availableParallelism(),
+): number | null {
+  if (configured === false) return null;
+  if (typeof configured === "number") return configured;
+  return platform === "darwin" ? Math.max(1, parallelism) : null;
+}
 
 export function garbageCollectionConfig(
   cfg: Pick<Config, "garbageCollection">,

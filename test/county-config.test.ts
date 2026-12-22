@@ -11,6 +11,7 @@ import {
   readConfig,
   resolveAssemblyConfig,
   resolveSourceConfig,
+  resolveTransformConcurrency,
   settingsOf,
 } from "../src/config.ts";
 import { countyDbs } from "../src/county-db.ts";
@@ -1011,4 +1012,66 @@ test("an omitted daily cap never stops a site, and a configured one still does",
   const first = permit(undefined, capped, 0, "a");
   report(first.state, "a", 200, 1);
   assert.equal(permit(first.state, capped, 1000, "b").wait, 86400000 - 1000);
+});
+
+test("transformConcurrency defaults to CPU parallelism on macOS, uncapped on Linux, and supports explicit overrides and opt-out", () => {
+  const parse = (extra: Record<string, unknown> = {}) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        ...extra,
+        counties: {},
+      }),
+    );
+
+  // Omitted setting: macOS uses CPU parallelism, Linux stays uncapped.
+  const omitted = parse();
+  assert.equal(omitted.transformConcurrency, undefined);
+  assert.equal(
+    resolveTransformConcurrency(omitted.transformConcurrency, "darwin", 12),
+    12,
+  );
+  assert.equal(
+    resolveTransformConcurrency(omitted.transformConcurrency, "darwin", 18),
+    18,
+  );
+  assert.equal(
+    resolveTransformConcurrency(omitted.transformConcurrency, "darwin", 0),
+    1,
+  );
+  assert.equal(
+    resolveTransformConcurrency(omitted.transformConcurrency, "linux", 16),
+    null,
+  );
+
+  // Explicit numeric cap applies on every platform and round-trips.
+  const capped = parse({ transformConcurrency: 6 });
+  assert.equal(capped.transformConcurrency, 6);
+  assert.deepEqual(readConfig(JSON.stringify(capped)), capped);
+  assert.equal(
+    resolveTransformConcurrency(capped.transformConcurrency, "darwin", 18),
+    6,
+  );
+  assert.equal(
+    resolveTransformConcurrency(capped.transformConcurrency, "linux", 16),
+    6,
+  );
+
+  // Explicit false opts out of the macOS cap and round-trips.
+  const uncapped = parse({ transformConcurrency: false });
+  assert.equal(uncapped.transformConcurrency, false);
+  assert.deepEqual(readConfig(JSON.stringify(uncapped)), uncapped);
+  assert.equal(
+    resolveTransformConcurrency(uncapped.transformConcurrency, "darwin", 18),
+    null,
+  );
+  assert.equal(
+    resolveTransformConcurrency(uncapped.transformConcurrency, "linux", 16),
+    null,
+  );
+
+  // Reject invalid values.
+  for (const bad of [0, -1, 1.5, true, "8", null])
+    assert.throws(() => parse({ transformConcurrency: bad }));
 });

@@ -178,7 +178,10 @@ async function inspectAndSyncStaged(
       }),
       st.size,
     );
-    if (bytes !== st.size || (expected && sha256 !== expected.sha256))
+    if (
+      bytes !== st.size ||
+      (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
+    )
       throw Error("Staged artifact changed before commit: " + localPath);
     await fh.sync();
     return { sha256, bytes, nlink: st.nlink };
@@ -445,8 +448,11 @@ export function createArtifactStore(
       expected?: ArtifactIntegrity,
     ) => commitStorage(assembledArtifactKey(p), localPath, expected),
 
-    putTransformOutput: async (p: TransformArtifactParams, localPath: string) =>
-      commitStorage(transformArtifactKey(p), localPath),
+    putTransformOutput: async (
+      p: TransformArtifactParams,
+      localPath: string,
+      options?: PutArtifactOptions,
+    ) => commitStorage(transformArtifactKey(p), localPath, undefined, options),
 
     async verifyArchive(ref: StorageArchiveRef) {
       await verifyStored(
