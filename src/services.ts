@@ -149,36 +149,21 @@ export function services(
   const resolveSharedCli = sharedCli(root, options?.resolve);
   const switchConfig = configSwitcher(root);
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
-  const ownerReads = new Map<string, Promise<Buffer | null>>();
-  function readOwner(countyName: string): Promise<Buffer | null> {
-    const pending = ownerReads.get(countyName);
-    if (pending) return pending;
-    const read = (async () => {
-      const { path, stat } = await pathForStat(
-        initial.storage.root,
-        ownerKey(countyName),
-      );
-      if (!stat) {
-        ownerCache.delete(countyName);
-        return null;
-      }
-      const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-      const cached = ownerCache.get(countyName);
-      if (cached?.version === version) return cached.bytes;
-      try {
-        const bytes = await readFile(path);
-        ownerCache.set(countyName, { version, bytes });
-        return bytes;
-      } catch (error) {
-        ownerCache.delete(countyName);
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw error;
-      }
-    })().finally(() => {
-      if (ownerReads.get(countyName) === read) ownerReads.delete(countyName);
+  async function readOwner(countyName: string) {
+    const { path, stat } = await pathForStat(
+      initial.storage.root,
+      ownerKey(countyName),
+    );
+    if (!stat) return null;
+    const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const cached = ownerCache.get(countyName);
+    if (cached?.version === version) return cached.bytes;
+    const bytes = await readFile(path).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     });
-    ownerReads.set(countyName, read);
-    return read;
+    if (bytes) ownerCache.set(countyName, { version, bytes });
+    return bytes;
   }
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();

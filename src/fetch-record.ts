@@ -76,7 +76,6 @@ function sharedParamsFile(
   const cacheKey = `${resolve(root)}\0${hash}`;
   const cached = sharedParamsFiles.get(cacheKey);
   if (cached) return cached;
-  if (sharedParamsFiles.size >= 256) sharedParamsFiles.clear();
   const pending = (async () => {
     const target = await pathFor(root, `source-params/${hash}.json`);
     const dir = dirname(target);

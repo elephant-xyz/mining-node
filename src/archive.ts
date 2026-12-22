@@ -229,7 +229,6 @@ const realRoots = new Map<string, Promise<string | null>>();
 function realRootOf(absRoot: string): Promise<string | null> {
   const cached = realRoots.get(absRoot);
   if (cached) return cached;
-  if (realRoots.size >= 64) realRoots.clear();
   const pending = realpath(absRoot).catch((error) => {
     realRoots.delete(absRoot);
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -280,20 +279,14 @@ export async function pathForStat(
       const expectedParent = join(realRoot, ...segments.slice(0, -1));
       const [realParent, leaf] = await Promise.all([
         realpath(dirname(target)).catch(() => null),
-        lstat(target, { bigint: true }).then(
-          (stat) => ({ ok: true as const, stat }),
-          (error: unknown) => ({ ok: false as const, error }),
-        ),
+        lstat(target, { bigint: true }).catch((e: NodeJS.ErrnoException) => e),
       ]);
-      if (leaf.ok && leaf.stat.isSymbolicLink())
+      const stat = leaf instanceof Error ? null : leaf;
+      if (stat?.isSymbolicLink())
         throw new Error("Archive key crosses a symlink");
       if (realParent === expectedParent) {
-        if (!leaf.ok) {
-          if ((leaf.error as NodeJS.ErrnoException).code !== "ENOENT")
-            throw leaf.error;
-          return { path: target, stat: null };
-        }
-        return { path: target, stat: leaf.stat };
+        if (leaf instanceof Error && leaf.code !== "ENOENT") throw leaf;
+        return { path: target, stat };
       }
       if (realParent !== null) realRoots.delete(absRoot);
     }

@@ -18,7 +18,6 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   createArtifactStore,
-  MissingArtifact,
   StagedArtifactError,
 } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
@@ -958,7 +957,7 @@ test("consuming putSourceArchive avoids byte copy on same filesystem, preserves 
   );
   assert.deepEqual(await readFile(targetA), payload);
 
-  // 4. Empty, missing, and symlinked staged files fail with StagedArtifactError / MissingArtifact.
+  // 4. Empty, missing, and symlinked staged files fail with StagedArtifactError.
   const emptyZip = join(staging, "empty.zip");
   await writeFile(emptyZip, Buffer.alloc(0));
   await assert.rejects(
@@ -980,7 +979,7 @@ test("consuming putSourceArchive avoids byte copy on same filesystem, preserves 
       { consume: true, label: "fetched ZIP" },
     ),
     (e: unknown) =>
-      e instanceof MissingArtifact && /Missing fetched ZIP/.test(String(e)),
+      e instanceof StagedArtifactError && /Missing fetched ZIP/.test(String(e)),
   );
   const linkZip = join(staging, "sym.zip");
   await symlink(targetA, linkZip);

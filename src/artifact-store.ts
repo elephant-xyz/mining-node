@@ -83,8 +83,8 @@ export async function fsyncDir(dir: string) {
   }
 }
 
+export class MissingArtifact extends Error {}
 export class StagedArtifactError extends Error {}
-export class MissingArtifact extends StagedArtifactError {}
 
 async function assertRegularFile(filePath: string, label: string) {
   let st;
@@ -95,12 +95,8 @@ async function assertRegularFile(filePath: string, label: string) {
       throw new MissingArtifact(`Missing ${label}: ${filePath}`);
     throw e;
   }
-  if (!st.isFile())
-    throw new StagedArtifactError(
-      `${label} must be a regular file: ${filePath}`,
-    );
-  if (st.size <= 0)
-    throw new StagedArtifactError(`${label} is empty: ${filePath}`);
+  if (!st.isFile()) throw Error(`${label} must be a regular file: ${filePath}`);
+  if (st.size <= 0) throw Error(`${label} is empty: ${filePath}`);
   return st;
 }
 
@@ -118,7 +114,7 @@ async function inspectAndSyncStaged(
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT")
-      throw new MissingArtifact(`Missing ${label}: ${localPath}`);
+      throw new StagedArtifactError(`Missing ${label}: ${localPath}`);
     if (code === "ELOOP")
       throw new StagedArtifactError(
         `${label} must be a regular file: ${localPath}`,
@@ -126,15 +122,14 @@ async function inspectAndSyncStaged(
     throw e;
   }
   try {
-    const st = await fh.stat({ bigint: true });
+    const st = await fh.stat();
     if (!st.isFile())
       throw new StagedArtifactError(
         `${label} must be a regular file: ${localPath}`,
       );
-    if (st.size <= 0n)
+    if (st.size <= 0)
       throw new StagedArtifactError(`${label} is empty: ${localPath}`);
-    const size = Number(st.size);
-    if (expected && size !== expected.bytes)
+    if (expected && st.size !== expected.bytes)
       throw Error("Staged artifact changed before commit: " + localPath);
     const { sha256, bytes } = await hashStream(
       createReadStream(localPath, {
@@ -142,9 +137,9 @@ async function inspectAndSyncStaged(
         autoClose: false,
         highWaterMark: 256 * 1024,
       }),
-      expected?.bytes ?? size,
+      st.size,
     );
-    if (bytes !== size || (expected && sha256 !== expected.sha256))
+    if (bytes !== st.size || (expected && sha256 !== expected.sha256))
       throw Error("Staged artifact changed before commit: " + localPath);
     await fh.sync();
     return { sha256, bytes, nlink: st.nlink };
@@ -240,7 +235,7 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
           containedPathStat(key),
         ]);
         const dir = dirname(target);
-        if (nlink === 1n) {
+        if (nlink === 1) {
           await mkdir(dir, { recursive: true });
           let created = true;
           try {
@@ -376,11 +371,7 @@ export function createArtifactStore(
     if (!created) {
       await verifyStored(key, sha256, bytes, "Artifact conflict at " + key);
     }
-    if (options?.consume) {
-      await unlink(localPath).catch((e) => {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      });
-    }
+    if (options?.consume) await unlink(localPath);
     const archive: StorageArchiveRef = {
       kind: "storage",
       location: key,
