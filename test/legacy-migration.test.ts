@@ -292,7 +292,7 @@ counties:
   h.sent.splice(0);
 
   // Pass 2: Version is settled -> probes Manifest v1, caches candidate, pauses
-  // prepare/publish, and dispatches legacy transform drain for 0002.zip!
+  // prepare/publish, and keeps transform eligible in the main loop.
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const planCallsAfterProbe = planCalls;
   assert.ok(planCallsAfterProbe > 0);
@@ -302,24 +302,37 @@ counties:
   assert.equal(status2.counties["jefferson-county"], "migrating");
   assert.equal(status2.counties["jefferson-tax"], "migrating");
 
-  const transformCall = h.sent.find(
-    (m) => m.to === "MiningWorker" && m.key === "jefferson-county-transform",
+  // Advance past the 60s `after:` cooldown so the main loop dispatches ONLY
+  // `transform` (never `prepare` or `publish`, which are paused for 24h).
+  h.advanceClock(61_000);
+  h.sent.splice(0);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const transformCalls = h.sent.filter(
+    (m) =>
+      m.to === "MiningWorker" &&
+      (m.key === "jefferson-county-transform" ||
+        m.key === "jefferson-tax-transform"),
   );
-  assert.ok(transformCall);
-  await h.invoke(
-    "MiningWorker",
-    "jefferson-county-transform",
-    "advance",
-    transformCall.input,
+  const prepareCalls = h.sent.filter(
+    (m) =>
+      m.to === "MiningWorker" &&
+      (m.key === "jefferson-county-prepare" ||
+        m.key === "jefferson-tax-prepare"),
   );
+  assert.ok(transformCalls.length >= 1);
+  assert.equal(prepareCalls.length, 0);
+  h.sent.splice(0);
+  for (const call of transformCalls) {
+    await h.invoke("MiningWorker", call.key, "advance", call.input);
+  }
   assert.equal(transformedRawCount, 1);
   assert.equal(
     existsSync(join(countyPub, "validated", "list-abc-0002.zip")),
     true,
   );
-  const doneMsg = h.sent.find((m) => m.method === "miningDone");
-  assert.ok(doneMsg);
-  await h.invoke("HarvestFleet", "studio", "miningDone", doneMsg.input);
+  for (const doneMsg of h.sent.filter((m) => m.method === "miningDone")) {
+    await h.invoke("HarvestFleet", "studio", "miningDone", doneMsg.input);
+  }
   // Even if prepare reports again:true while paused, it must stay paused!
   await h.invoke("HarvestFleet", "studio", "miningDone", {
     name: "jefferson-county",
@@ -327,7 +340,7 @@ counties:
     again: true,
   });
 
-  // Pass 3: Reuses cached candidate (ZERO extra planCounty calls!), sees no
+  // Pass 4: Reuses cached candidate (ZERO extra planCounty calls!), sees no
   // remaining raw ZIPs, and commits DB migration, hints, and config!
   await h.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(planCalls, planCallsAfterProbe);
@@ -660,8 +673,63 @@ counties:
   await h.invoke("HarvestFleet", "studio", "publishDone", {
     name: "jefferson",
   });
-  // Pass 3: Pauses HarvestCounty; finish the pass-3 HarvestCounty dispatch via
-  // done (which transitions busy -> "migrating") and run Pass 4 to commit!
+  // Pass 3: Pauses HarvestCounty while its pass-3 advance is in flight.
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  // Simulate the in-flight pass-3 advance enqueueing a new row before calling
+  // done (which transitions busy -> "migrating"). The next reconcile must NOT
+  // deadlock: the trailing sweep must release the pause so HarvestCounty can
+  // resume and drain the newly queued row!
+  await h.invoke("DocumentLedger", "jefferson", "enqueue", {
+    lane: "history",
+    rows: [
+      {
+        state: "AL",
+        county: "jefferson",
+        recordDate: "2026-11-15",
+        instrumentNumber: "2",
+        requestIdentifier: "req-2",
+      },
+    ],
+  });
+  await h.invoke("HarvestFleet", "studio", "done", {
+    name: "jefferson",
+    again: false,
+  });
+  await h.invoke("HarvestFleet", "studio", "publishDone", {
+    name: "jefferson",
+  });
+  // Pass 4: Sees newly queued row while paused -> sweep releases busy:"migrating"!
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(
+    h.stores.get("HarvestFleet::studio")?.get("busy:jefferson"),
+    undefined,
+  );
+  assert.equal(
+    h.stores.get("HarvestFleet::studio")?.get("legacyPause:jefferson"),
+    undefined,
+  );
+
+  // Pass 5: Main loop dispatches HarvestCounty again to drain req-2!
+  h.sent.splice(0);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.ok(
+    h.sent.some((m) => m.to === "HarvestCounty" && m.key === "jefferson"),
+  );
+  await h.invoke("DocumentLedger", "jefferson", "finish", {
+    lane: "history",
+    head: 1,
+    outcomes: ["stored"],
+    retryMs: 60000,
+  });
+  await h.invoke("HarvestFleet", "studio", "done", {
+    name: "jefferson",
+    again: false,
+  });
+  await h.invoke("HarvestFleet", "studio", "publishDone", {
+    name: "jefferson",
+  });
+
+  // Pass 6 arms pause; finish its in-flight advance; Pass 7 commits!
   await h.invoke("HarvestFleet", "studio", "reconcile");
   await h.invoke("HarvestFleet", "studio", "done", {
     name: "jefferson",
@@ -854,6 +922,27 @@ counties:
     },
   });
   assert.equal(transient.kind, "transient");
+
+  // Assembled datasets are refused by unattended legacy migration.
+  const assembled = await buildLegacyMigrationCandidate({
+    cfg,
+    rawConfig,
+    canonical,
+    entries: [countyEntry],
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => {
+      const plan = jeffersonPlan(["County"]);
+      (
+        plan.datasets.jeffersonexpress as {
+          sources: string[];
+          assemble?: string;
+        }
+      ).assemble = "by_parcel";
+      return { ok: true, report: planReport(plan) };
+    },
+  });
+  assert.equal(assembled.kind, "incompatible");
 });
 
 test("commitLegacyDbMigration refuses overwriting an independently migrated county DB", async (t) => {

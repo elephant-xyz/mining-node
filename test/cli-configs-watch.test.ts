@@ -11,6 +11,7 @@ import {
 } from "../src/cli-configs-watch.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
+import { isTransientPlanError } from "../src/county-plan.ts";
 import { county as countyTable, records, steps } from "../src/county-schema.ts";
 import { services } from "../src/services.ts";
 import { ownerKey, ownerMarker } from "../src/shared-publisher.ts";
@@ -42,6 +43,19 @@ test("cliConfigAutoEnabled defaults on and respects opt-out and env pins", () =>
   );
   assert.equal(
     cliConfigAutoEnabled(true, { ELEPHANT_CLI_CONFIGURATIONS: "/tmp/local" }),
+    false,
+  );
+  assert.equal(
+    isTransientPlanError("Unsupported or failed CLI prepare --plan: timeout"),
+    true,
+  );
+  assert.equal(isTransientPlanError("CLI prepare --plan failed: {} "), false);
+  assert.equal(
+    isTransientPlanError("Dataset parcels references unknown source foo"),
+    false,
+  );
+  assert.equal(
+    isTransientPlanError("Publication references unknown transform bar"),
     false,
   );
 });

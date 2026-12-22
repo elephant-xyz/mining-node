@@ -178,23 +178,21 @@ export async function openSettings(configPath: string) {
      * stays as it is for the previous release, and is the one that counts
      * until the last step here.
      */
-    commit() {
-      return serialize(async () => {
-        if (committed) return;
-        await mkdir(folder, { recursive: true, mode: 0o700 });
-        const counties = parseDocument(text).get("counties") as YAMLMap;
-        for (const { key, value } of counties.items as {
-          key: unknown;
-          value: YAMLMap;
-        }[]) {
-          const path = countyPath(String(key));
-          if (existsSync(path)) continue;
-          value.delete("enabled");
-          await save(path, new Document(value).toString({ lineWidth: 0 }));
-        }
-        await use(raw, config);
-        committed = true;
-      });
+    async commit() {
+      if (committed) return;
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      const counties = parseDocument(text).get("counties") as YAMLMap;
+      for (const { key, value } of counties.items as {
+        key: unknown;
+        value: YAMLMap;
+      }[]) {
+        const path = countyPath(String(key));
+        if (existsSync(path)) continue;
+        value.delete("enabled");
+        await save(path, new Document(value).toString({ lineWidth: 0 }));
+      }
+      await use(raw, config);
+      committed = true;
     },
     /**
      * Start and apply take a county's file as it is now, and apply without a

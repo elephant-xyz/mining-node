@@ -30,6 +30,7 @@ import {
 } from "./config.ts";
 import { openCountyDb } from "./county-db.ts";
 import {
+  isTransientPlanError,
   pinnedCli,
   planCounty,
   validatePlannedCounty,
@@ -421,9 +422,7 @@ async function probePlan(
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (msg.startsWith("Unsupported or failed CLI prepare --plan:"))
-      return { kind: "transient" };
-    return { kind: "incompatible" };
+    return { kind: isTransientPlanError(msg) ? "transient" : "incompatible" };
   }
 }
 
@@ -461,6 +460,10 @@ export async function buildLegacyMigrationCandidate(o: {
   }
   if (probed.kind !== "plan") return { kind: "incompatible" };
   const { plan } = probed;
+  // Unattended migration only supports direct/list sources without offline
+  // multi-source assembly (legacy single-group data has no assembled inputs).
+  if (Object.values(plan.datasets).some((d) => Boolean(d.assemble)))
+    return { kind: "incompatible" };
 
   const allHosts = [...new Set(chosen.flatMap((e) => e.config.hosts))].sort();
 
@@ -815,24 +818,20 @@ export async function commitLegacyDbMigration(o: {
                 .run();
 
               for (const spec of consumers) {
-                const isTransform = spec.kind === "transform";
+                if (spec.kind !== "transform") continue;
                 tx.insert(steps)
                   .values({
                     archiveId,
                     configCommit: plan.configCommit,
-                    consumerId: isTransform
-                      ? `transform:${spec.datasetId}:${spec.transformId}`
-                      : `assemble:${spec.datasetId}`,
-                    kind: spec.kind,
+                    consumerId: `transform:${spec.datasetId}:${spec.transformId}`,
+                    kind: "transform",
                     datasetId: spec.datasetId,
-                    transformId: isTransform ? spec.transformId : null,
-                    publicationGroup: isTransform
-                      ? spec.publicationGroup
-                      : null,
-                    assembler: isTransform ? null : spec.assembler,
-                    status: isTransform ? "skipped" : "completed",
+                    transformId: spec.transformId,
+                    publicationGroup: spec.publicationGroup,
+                    assembler: null,
+                    status: "skipped",
                     attempts: 0,
-                    reason: isTransform ? LEGACY_ADOPTED_REASON : null,
+                    reason: LEGACY_ADOPTED_REASON,
                     updatedAt: now,
                     completedAt: now,
                   })

@@ -30,6 +30,7 @@ import {
 } from "./cli-configs-watch.ts";
 import {
   fingerprintVerificationSubset,
+  isTransientPlanError,
   pinnedCli,
   planCounty,
   planFingerprint,
@@ -1272,15 +1273,29 @@ export function services(
         // Placed after the existing loop and gated on a settled version pass so
         // passes started by the previous release replay identically and a rolled-
         // back release can never switch a county's config or adoption state.
-        if (cliConfigs && cliConfigAutoEnabled(cfg.cliConfigurations)) {
-          const lastFleet = await ctx.get<{
-            version?: string;
-            draining?: boolean;
-          }>("status");
-          const versionSettled =
-            lastFleet?.version === runningVersion && !lastFleet.draining;
-          if (versionSettled) {
-            const now = await ctx.date.now();
+        const lastFleet = await ctx.get<{
+          version?: string;
+          draining?: boolean;
+        }>("status");
+        const versionSettled =
+          lastFleet?.version === runningVersion && !lastFleet.draining;
+        if (versionSettled) {
+          const REJECT_TTL_MS = 3_600_000;
+          const MAX_DRAIN_FAILS = 3;
+          const now = await ctx.date.now();
+          const armedPauses = new Set<string>();
+          const releasePause = async (entryName: string) => {
+            ctx.clear("legacyPause:" + entryName);
+            ctx.clear(`after:${entryName}-prepare`);
+            ctx.clear(`after:${entryName}-publish`);
+            ctx.clear("publishNudge:" + entryName);
+            ctx.clear("migrDrainSent:" + entryName);
+            ctx.clear("migrDrainFails:" + entryName);
+            if ((await ctx.get("busy:" + entryName)) === "migrating")
+              ctx.clear("busy:" + entryName);
+          };
+
+          if (cliConfigs && cliConfigAutoEnabled(cfg.cliConfigurations)) {
             // 1. Auto-pull cli-configurations updates for running dataGroups counties.
             for (const [name, c] of Object.entries(cfg.counties)) {
               if (
@@ -1306,9 +1321,12 @@ export function services(
                 configCommit: string;
                 treeSha: string;
               }>("cliConfigTree:" + name);
-              const rejectedTree = await ctx.get<string>(
-                "cliConfigRejected:" + name,
-              );
+              const rejected = await ctx.get<{
+                treeSha: string;
+                until: number;
+              }>("cliConfigRejected:" + name);
+              const activeRejectedTree =
+                rejected && rejected.until > now ? rejected.treeSha : null;
               const refreshed = await ctx.run(
                 "check-cli-config:" + name,
                 async () => {
@@ -1331,7 +1349,7 @@ export function services(
                     if (!pinnedTreeSha) return null;
                     if (pinnedTreeSha === tree.countyTreeSha)
                       return { sameTree: tree.countyTreeSha };
-                    if (rejectedTree === tree.countyTreeSha) return null;
+                    if (activeRejectedTree === tree.countyTreeSha) return null;
                     let cli: Awaited<
                       ReturnType<typeof resolveSharedCli>
                     >["cli"];
@@ -1345,11 +1363,7 @@ export function services(
                       );
                     } catch (e) {
                       const msg = errText(e);
-                      if (
-                        msg.startsWith("CLI prepare --plan failed:") ||
-                        msg.startsWith("Malformed CLI prepare --plan") ||
-                        msg.startsWith("Plan ")
-                      ) {
+                      if (!isTransientPlanError(msg)) {
                         console.warn(
                           `Skipping incompatible cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
                           msg,
@@ -1371,8 +1385,6 @@ export function services(
                       );
                       return { rejectedTreeSha: tree.countyTreeSha };
                     }
-                    if (nextPlan.configCommit === plan.configCommit)
-                      return { sameTree: tree.countyTreeSha };
                     return { nextPlan, treeSha: tree.countyTreeSha };
                   } catch (e) {
                     console.warn(
@@ -1394,7 +1406,10 @@ export function services(
                     treeSha: refreshed.sameTree,
                   });
               } else if ("rejectedTreeSha" in refreshed) {
-                ctx.set("cliConfigRejected:" + name, refreshed.rejectedTreeSha);
+                ctx.set("cliConfigRejected:" + name, {
+                  treeSha: refreshed.rejectedTreeSha,
+                  until: now + REJECT_TTL_MS,
+                });
               } else {
                 ctx.set("adopting:" + name, {
                   plan: refreshed.nextPlan,
@@ -1417,6 +1432,7 @@ export function services(
                 const rejected = await ctx.get<{
                   treeSha: string;
                   digest: string;
+                  until: number;
                 }>("legacyMigrRejected:" + fips);
                 const cached = await ctx.get<{
                   treeSha: string;
@@ -1437,9 +1453,11 @@ export function services(
                         cached?.treeSha === tree.countyTreeSha &&
                         cached.digest === digest
                       )
-                        return { candidate: cached.candidate, reused: true };
+                        return { reused: true as const };
                       if (
-                        rejected?.treeSha === tree.countyTreeSha &&
+                        rejected &&
+                        rejected.until > now &&
+                        rejected.treeSha === tree.countyTreeSha &&
                         rejected.digest === digest
                       )
                         return null;
@@ -1456,7 +1474,7 @@ export function services(
                       if (res.kind === "transient") return null;
                       if (res.kind === "incompatible")
                         return { reject: tree.countyTreeSha };
-                      return { candidate: res.candidate, reused: false };
+                      return { candidate: res.candidate };
                     } catch (e) {
                       console.warn(
                         `Deferring legacy migration check for ${fips}:`,
@@ -1471,12 +1489,14 @@ export function services(
                   ctx.set("legacyMigrRejected:" + fips, {
                     treeSha: checked.reject,
                     digest,
+                    until: now + REJECT_TTL_MS,
                   });
                   ctx.clear("legacyMigrCandidate:" + fips);
                   continue;
                 }
-                const { candidate } = checked;
-                if (!checked.reused)
+                const candidate =
+                  "reused" in checked ? cached!.candidate : checked.candidate;
+                if (!("reused" in checked))
                   ctx.set("legacyMigrCandidate:" + fips, {
                     treeSha: candidate.countyTreeSha,
                     digest,
@@ -1486,7 +1506,9 @@ export function services(
 
                 // Phase 1a: For legacy archive/mortgage entries, wait for
                 // DocumentLedger queues, HarvestCounty gaps, and active recent
-                // windows to settle before pausing HarvestCounty.
+                // windows to settle. Not adding to `armedPauses` ensures any
+                // previously armed pause is released by the sweep below so
+                // HarvestCounty can resume and drain them.
                 let archiveSettling = false;
                 const snapshots: Record<string, LegacySourceSnapshot> = {};
                 for (const entry of candidate.entries) {
@@ -1524,22 +1546,25 @@ export function services(
                 }
                 if (archiveSettling) continue;
 
-                // Pause new legacy fetches/nudges using existing fleet keys
-                // (preserves exact journal order for earlier steps).
-                for (const entry of candidate.entries) {
-                  counties[entry.name] = "migrating";
-                  ctx.set("legacyPause:" + entry.name, true);
-                  if (entry.config.prepare) {
-                    ctx.set(`after:${entry.name}-prepare`, now + 86400000);
-                    ctx.set(`after:${entry.name}-publish`, now + 86400000);
-                  } else {
-                    if ((await ctx.get("busy:" + entry.name)) !== true)
-                      ctx.set("busy:" + entry.name, "migrating");
-                    ctx.set("publishNudge:" + entry.name, now + 86400000);
+                // Wait for any already-running legacy worker to finish while
+                // holding the pause on new legacy fetches/nudges.
+                const armPause = async () => {
+                  for (const entry of candidate.entries) {
+                    armedPauses.add(entry.name);
+                    counties[entry.name] = "migrating";
+                    ctx.set("legacyPause:" + entry.name, true);
+                    if (entry.config.prepare) {
+                      ctx.set(`after:${entry.name}-prepare`, now + 86400000);
+                      ctx.set(`after:${entry.name}-publish`, now + 86400000);
+                    } else {
+                      if ((await ctx.get("busy:" + entry.name)) !== true)
+                        ctx.set("busy:" + entry.name, "migrating");
+                      ctx.set("publishNudge:" + entry.name, now + 86400000);
+                    }
                   }
-                }
+                };
+                await armPause();
 
-                // Wait for any already-running legacy worker to finish.
                 let legacyBusy = false;
                 for (const entry of candidate.entries) {
                   if (entry.config.prepare) {
@@ -1560,22 +1585,9 @@ export function services(
                 }
                 if (legacyBusy) continue;
 
-                const releasePause = () => {
-                  for (const entry of candidate.entries) {
-                    ctx.clear("legacyPause:" + entry.name);
-                    if (entry.config.prepare) {
-                      ctx.clear(`after:${entry.name}-prepare`);
-                      ctx.clear(`after:${entry.name}-publish`);
-                    } else {
-                      ctx.clear("busy:" + entry.name);
-                      ctx.clear("publishNudge:" + entry.name);
-                      ctx.clear("migrDrainSent:" + entry.name);
-                    }
-                  }
-                };
-
-                // Phase 1b: Drain untransformed raw downloads using the
-                // dedicated worker objects (never inside HarvestFleet).
+                // Phase 1b: Drain untransformed raw downloads. The main loop
+                // already dispatches MiningWorker/*-transform respecting `after:`
+                // backoff; for archive/mortgage we dispatch MortgagePublisher.
                 let drainingRaw = false;
                 let blockedRaw = false;
                 let deferredRaw = false;
@@ -1604,13 +1616,6 @@ export function services(
                         blockedRaw = true;
                         break;
                       }
-                      const key = entry.name + "-transform";
-                      ctx.set("busy:cli:" + key, now + 86400000);
-                      ctx.set("after:" + key, now + 60000);
-                      ctx.objectSendClient(mining, key).advance({
-                        c: { ...entry.config, county: entry.name },
-                        stage: "transform",
-                      });
                       drainingRaw = true;
                     }
                   } else {
@@ -1675,6 +1680,15 @@ export function services(
                         pubStatus.stage === "failed"
                       ) {
                         ctx.clear("migrDrainSent:" + entry.name);
+                        const fails =
+                          ((await ctx.get<number>(
+                            "migrDrainFails:" + entry.name,
+                          )) ?? 0) + 1;
+                        ctx.set("migrDrainFails:" + entry.name, fails);
+                        if (fails >= MAX_DRAIN_FAILS) {
+                          blockedRaw = true;
+                          break;
+                        }
                         deferredRaw = true;
                         break;
                       } else {
@@ -1688,10 +1702,11 @@ export function services(
                   }
                 }
                 if (blockedRaw) {
-                  releasePause();
+                  for (const name of entryNames) armedPauses.delete(name);
                   ctx.set("legacyMigrRejected:" + fips, {
                     treeSha: candidate.countyTreeSha,
                     digest,
+                    until: now + REJECT_TTL_MS,
                   });
                   ctx.clear("legacyMigrCandidate:" + fips);
                   continue;
@@ -1757,15 +1772,30 @@ export function services(
                       });
                       return { ok: true as const };
                     } catch (e) {
+                      const msg = errText(e);
+                      const transient =
+                        msg.includes("Release pending") ||
+                        msg.includes("Settings are not committed yet");
                       console.warn(
-                        `Legacy migration deferred for ${fips}:`,
-                        errText(e),
+                        `Legacy migration ${transient ? "deferred" : "rejected"} for ${fips}:`,
+                        msg,
                       );
-                      return { ok: false as const, error: errText(e) };
+                      return { ok: false as const, transient };
                     }
                   },
                 );
-                if (!committed.ok) continue;
+                if (!committed.ok) {
+                  if (!committed.transient) {
+                    for (const name of entryNames) armedPauses.delete(name);
+                    ctx.set("legacyMigrRejected:" + fips, {
+                      treeSha: candidate.countyTreeSha,
+                      digest,
+                      until: now + REJECT_TTL_MS,
+                    });
+                    ctx.clear("legacyMigrCandidate:" + fips);
+                  }
+                  continue;
+                }
 
                 const fp = planFingerprint(
                   candidate.targetName,
@@ -1782,20 +1812,30 @@ export function services(
                 ctx.clear("legacyMigrRejected:" + fips);
                 ctx.clear("legacyMigrCandidate:" + fips);
                 for (const oldName of entryNames) {
-                  for (const stage of ["prepare", "transform", "publish"]) {
+                  armedPauses.delete(oldName);
+                  await releasePause(oldName);
+                  for (const stage of ["prepare", "transform", "publish"])
                     ctx.clear(`busy:cli:${oldName}-${stage}`);
-                    ctx.clear(`after:${oldName}-${stage}`);
-                  }
-                  ctx.clear("legacyPause:" + oldName);
-                  ctx.clear("busy:" + oldName);
+                  ctx.clear(`after:${oldName}-transform`);
                   ctx.clear("publishing:" + oldName);
-                  ctx.clear("publishNudge:" + oldName);
-                  ctx.clear("migrDrainSent:" + oldName);
                 }
                 await queueReconcile(ctx);
               }
             }
           }
+
+          // Sweep any legacyPause:* not actively armed on this pass (e.g.
+          // unsettled archive queue, rejected/failed migration, removed entry,
+          // shrunk subset, or cliConfigurations flipped to false).
+          let releasedAny = false;
+          for (const key of await ctx.stateKeys()) {
+            if (!key.startsWith("legacyPause:")) continue;
+            const pausedName = key.slice("legacyPause:".length);
+            if (armedPauses.has(pausedName)) continue;
+            await releasePause(pausedName);
+            releasedAny = true;
+          }
+          if (releasedAny) await queueReconcile(ctx);
         }
 
         const settings: Record<string, string> = {};
