@@ -1815,6 +1815,7 @@ export function sharedPublisher(deps: {
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
         path: buildStep.atlasPath,
+        group: gKey,
         content: buildStep.updatedContent,
         title: buildStep.title,
         body: buildStep.body,
