@@ -66,6 +66,8 @@ export type MigrationInput = {
   root: string;
   storage: Config["storage"];
   county: CanonicalCounty;
+  /** Its present name in the configuration. */
+  name?: string;
 };
 
 /** Where the old progress and the database disagree: ids and field names only. */
@@ -893,7 +895,13 @@ async function readOldStores(
         .all()
         .map((row) => String(row.config_commit)),
     );
-    for (const [county, plan] of await countyPlans(o)) {
+    // A renamed county began again under its present name, with the same files.
+    const isPresent = ([name]: [string, unknown]) => Number(name === o.name);
+    const plans = [...(await countyPlans(o))].sort(
+      (a, b) => isPresent(b) - isPresent(a),
+    );
+    const read = new Set<string>();
+    for (const [county, plan] of plans) {
       const versions = new Map<string, Map<string, SourceProgress>>();
       const ofSource = (sourceId: string) =>
         entry(versions, sourceId, () => new Map<string, SourceProgress>());
@@ -909,6 +917,7 @@ async function readOldStores(
           continue;
         }
         const configCommit = name.slice(4);
+        if (read.has(`${sourceId}~${configCommit}`)) continue;
         const { running: _running, ...progress } = value as SourceProgress;
         ofSource(sourceId).set(configCommit, progress);
         insert(tables.sources, { sourceId, configCommit, progress });
@@ -918,19 +927,20 @@ async function readOldStores(
       for (const [sourceId, progress] of versions) {
         // After a switch by hand both versions have the same files. The rows
         // still to fetch are taken from the version in use, if it has begun.
-        const begun = progress.has(plan.configCommit);
+        const begun =
+          progress.has(plan.configCommit) ||
+          read.has(`${sourceId}~${plan.configCommit}`);
         const all = new Set([
           ...(begun ? [plan.configCommit] : []),
           ...progress.keys(),
           ...folders(join(dir, sourceId)),
         ]);
         for (const configCommit of all) {
+          const id = `${sourceId}~${configCommit}`;
+          if (read.has(id)) continue;
+          read.add(id);
           if (!progress.size) {
-            report(
-              "SourceWorker",
-              `${sourceId}~${configCommit}`,
-              "missing progress",
-            );
+            report("SourceWorker", id, "missing progress");
             continue;
           }
           commits.add(configCommit);
@@ -1321,7 +1331,7 @@ export function countyDatabase(deps: {
   let worker: Worker | undefined;
   // Copying a large county takes minutes of synchronous work, so it gets its
   // own thread. One county at a time.
-  const inThread = (county: CanonicalCounty) => {
+  const inThread = (county: CanonicalCounty, name?: string) => {
     const run = last.then(
       () =>
         new Promise<MigrationResult>((resolve, reject) => {
@@ -1332,6 +1342,7 @@ export function countyDatabase(deps: {
             root,
             storage,
             county,
+            name,
           };
           worker = new Worker(new URL(import.meta.url), {
             workerData: { migrateCounty },
@@ -1355,7 +1366,11 @@ export function countyDatabase(deps: {
         { ingressPrivate: true },
         async (
           ctx: r.ObjectContext,
-          input: { county: CanonicalCounty; requestedAt: number },
+          input: {
+            county: CanonicalCounty;
+            name?: string;
+            requestedAt: number;
+          },
         ): Promise<void> => {
           const prior = await ctx.get<MigrationStatus>("status");
           // Every fleet pass asks; skip what was asked during the last attempt.
@@ -1367,7 +1382,7 @@ export function countyDatabase(deps: {
           const startedAt = await ctx.date.now();
           ctx.set("status", { state: "running", startedAt });
           const result = await ctx.run("migrate", () =>
-            inThread(input.county).catch((e): MigrationResult => ({
+            inThread(input.county, input.name).catch((e): MigrationResult => ({
               state: "failed",
               reason: errText(e),
             })),

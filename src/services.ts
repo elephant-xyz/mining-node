@@ -910,6 +910,7 @@ export function services(
               if (last?.version === runningVersion && !last.draining)
                 ctx.objectSendClient(migration.definition, fips).migrate({
                   county: { state: c.state, ...canonical },
+                  name,
                   requestedAt: now,
                 });
               counties[name] = "migrating";

@@ -178,8 +178,9 @@ async function oldNode(t: TestContext) {
     beforeQuery: admin.beforeQuery,
     beforeKill: admin.beforeKill,
     cutAnswers: admin.cutAnswers,
-    migrate: (county = pinal) =>
+    migrate: (county = pinal, name?: string) =>
       migrateCounty({
+        name,
         admin: admin.url,
         root,
         storage: { provider: "filesystem", root },
@@ -484,6 +485,32 @@ test("leftover calls of this county are stopped first, and no others", async (t)
       .map((r) => r.id),
     ["read", "other", "legacy", "other-wake", "other-clean", "fleet", "this"],
   );
+});
+
+test("a renamed county goes on from the progress of its present name", async (t) => {
+  for (const [name, expected] of [
+    ["pinal", 9],
+    ["pinal-az", 77],
+  ] as const) {
+    const node = await oldNode(t);
+    // The release before began again under this name, at the same version.
+    node.admin.exec(`INSERT INTO state
+      SELECT service_name, replace(service_key, 'pinal~', 'pinal-az~'), 'plan:pinal-az', value_utf8
+        FROM state WHERE key = 'plan:pinal'
+      UNION ALL SELECT service_name, 'pinal-az~assessor', key, json_set(value_utf8, '$.expected', 77)
+        FROM state WHERE service_key = 'pinal~assessor'`);
+    const folder = join(node.root, "prepare-sources/pinal");
+    await cp(folder, folder + "-az", { recursive: true });
+
+    const result = await node.migrate(pinal, name);
+    assert.deepEqual(result.samples ?? [], []);
+    assert.equal(result.state, "migrated");
+    assert.equal(result.counts?.requests, 3);
+    assert.deepEqual(
+      node.open().all("SELECT progress ->> 'expected' FROM sources"),
+      [[expected]],
+    );
+  }
 });
 
 test("a leftover call that ends by itself is not a problem", async (t) => {

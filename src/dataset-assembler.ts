@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
@@ -436,6 +437,35 @@ function inputsOf(
   );
 }
 
+/** Records that were stored later than this one, by its archive id. */
+const after = (last: string | undefined) =>
+  last
+    ? sql`(${records.registeredAt}, ${records.archiveId}) > (select registered_at, archive_id from ${records} where archive_id = ${last})`
+    : undefined;
+
+/** In slices: counting a large source at once stops the node for seconds. */
+export async function countInputs(
+  db: CountyDb,
+  inputs: SQL | undefined,
+  slice = 5000,
+) {
+  let count = 0;
+  let last: string | undefined;
+  for (;;) {
+    const page = db
+      .select({ archiveId: records.archiveId })
+      .from(records)
+      .where(and(inputs, after(last)))
+      .orderBy(records.registeredAt, records.archiveId)
+      .limit(slice)
+      .all();
+    count += page.length;
+    if (page.length < slice) return count;
+    last = page.at(-1)!.archiveId;
+    await breathe();
+  }
+}
+
 export function datasetAssembler(deps: {
   root: string;
   artifacts: ArtifactStore;
@@ -553,19 +583,15 @@ export function datasetAssembler(deps: {
             const attempts = (row.attempts ?? 0) + (resumed ? 0 : 1);
             const snapshotCounts =
               (resumed && row.snapshotCounts) ||
-              (await ctx.run("snapshot-inputs", () =>
-                Object.fromEntries(
-                  sources.map((id) => [
-                    id,
-                    db
-                      .$count(
-                        records,
-                        inputsOf(db, datasetId, id, plan.configCommit),
-                      )
-                      .sync(),
-                  ]),
-                ),
-              ));
+              (await ctx.run("snapshot-inputs", async () => {
+                const counts: Record<string, number> = {};
+                for (const id of sources)
+                  counts[id] = await countInputs(
+                    db,
+                    inputsOf(db, datasetId, id, plan.configCommit),
+                  );
+                return counts;
+              }));
             // What a join left behind that an older version did not finish.
             await ctx.run("cleanup-old-scratch", async () => {
               const work = join(deps.root, "assembly-work", plan.fips);
@@ -700,11 +726,11 @@ export function datasetAssembler(deps: {
                 async () => {
                   await mkdir(pagesDir, { recursive: true });
                   const offset = job!.sourceOffset;
-                  const last =
-                    offset &&
-                    (await stagedPage(job!.sourceIdx, offset - PAGE_SIZE)).at(
-                      -1,
-                    );
+                  const last = offset
+                    ? (await stagedPage(job!.sourceIdx, offset - PAGE_SIZE)).at(
+                        -1,
+                      )
+                    : undefined;
                   const inputs = db
                     .select({
                       archiveId: records.archiveId,
@@ -717,9 +743,7 @@ export function datasetAssembler(deps: {
                     .where(
                       and(
                         inputsOf(db, datasetId, sourceId, plan.configCommit),
-                        last
-                          ? sql`(${records.registeredAt}, ${records.archiveId}) > (select registered_at, archive_id from ${records} where archive_id = ${last})`
-                          : undefined,
+                        after(last),
                       ),
                     )
                     .orderBy(records.registeredAt, records.archiveId)
