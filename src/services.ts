@@ -597,9 +597,6 @@ export function services(
     resolve: resolveSharedCli,
     feedRecords: (ctx, msg) =>
       ctx.objectSendClient(feeder, msg.plan.fips).run(msg),
-    deleteInput: async () => {
-      throw Error("Input deletion is not connected yet");
-    },
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
