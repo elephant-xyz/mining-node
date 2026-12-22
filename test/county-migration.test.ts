@@ -460,6 +460,7 @@ test("leftover calls of this county are stopped first, and no others", async (t)
   // These stay.
   call("read", "SourceWorker", "pinal~assessor", "status", "running");
   call("other", "SourceWorker", "hillsborough~assessor", "advance", "running");
+  call("legacy", "SourceWorker", "pinal-mortgage~assessor", "advance");
   call("other-wake", "TransformWorker", `12057~parcel_detail~tax~${B}`, "wake");
   call("other-clean", "InputCleanup", "s-" + "0".repeat(64), "cleanup");
   call("fleet", "HarvestFleet", "testnode", "reconcile", "running");
@@ -471,7 +472,7 @@ test("leftover calls of this county are stopped first, and no others", async (t)
       .prepare("SELECT id FROM sys_invocation WHERE status <> 'completed'")
       .all()
       .map((r) => r.id),
-    ["read", "other", "other-wake", "other-clean", "fleet", "this"],
+    ["read", "other", "legacy", "other-wake", "other-clean", "fleet", "this"],
   );
 });
 
@@ -1671,10 +1672,7 @@ test("a new county starts beside a disabled entry for the same place", async (t)
     },
   });
   fleet.admin.exec(`DELETE FROM state WHERE service_key LIKE '04021%'
-    OR service_key LIKE 'pinal%' OR key = 'plan:pinal' OR value_utf8 LIKE '%"04021"%';
-    INSERT INTO sys_invocation VALUES
-      ('legacy', 'MiningWorker', 'pinal-mortgage', 'mine', 'running', NULL),
-      ('source', 'SourceWorker', 'pinal-mortgage~assessor', 'advance', 'pending', NULL)`);
+    OR service_key LIKE 'pinal%' OR key = 'plan:pinal' OR value_utf8 LIKE '%"04021"%'`);
   await rm(join(fleet.root, "prepare-sources/pinal"), { recursive: true });
   const legacy = [
     "busy:cli:source:pinal-mortgage~assessor",
@@ -1706,13 +1704,6 @@ test("a new county starts beside a disabled entry for the same place", async (t)
   assert.deepEqual(
     [...state.keys()].filter((key) => key.includes("pinal-mortgage")),
     legacy,
-  );
-  assert.deepEqual(
-    fleet.admin
-      .prepare("SELECT id FROM sys_invocation WHERE status <> 'completed'")
-      .all()
-      .map(({ id }) => id),
-    ["legacy", "source"],
   );
 });
 
