@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "b8badb15-0b6a-42b2-98e5-d885734d90c2",
+  "id": "3faaa2ab-b4cb-4ff8-ad56-724b7597f5f1",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -76,6 +76,16 @@
       "table": "county",
       "name": "migrated_at",
       "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "county",
+      "name": "config_commit",
+      "type": "text",
       "notNull": false,
       "autoincrement": false,
       "default": null,
@@ -245,6 +255,16 @@
     {
       "table": "publications",
       "name": "config_commit",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "publications",
+      "name": "listed_under",
       "type": "text",
       "notNull": true,
       "autoincrement": false,
@@ -911,7 +931,7 @@
           "isExpression": false
         },
         {
-          "value": "config_commit",
+          "value": "listed_under",
           "isExpression": false
         },
         {
@@ -971,6 +991,10 @@
         {
           "value": "config_commit",
           "isExpression": false
+        },
+        {
+          "value": "record_key",
+          "isExpression": false
         }
       ],
       "isUnique": false,
@@ -984,6 +1008,20 @@
       "columns": [
         {
           "value": "archive_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"requests\".\"archive_id\" IS NOT NULL",
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "requests",
+      "name": "requests_catch_up",
+      "columns": [
+        {
+          "value": "record_index",
           "isExpression": false
         }
       ],

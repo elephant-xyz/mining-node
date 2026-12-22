@@ -119,6 +119,35 @@ test("a record whose ZIP is gone is fetched again into the same record, for the 
   assert.equal(db.$count(requests).sync(), 0);
 });
 
+test("a record gets its own place next to the requests that are already open", async (t) => {
+  const { db, archiveId, step, update } = await fetchedParcel(t);
+  step("sales", "pending");
+  const rowid = db.$client.prepare("SELECT rowid FROM records").get() as {
+    rowid: number;
+  };
+  // The same number under another version must stay free too: a config change
+  // brings the requests of several versions together.
+  for (const [i, configCommit] of [A, B].entries())
+    db.insert(requests)
+      .values({
+        sourceId: "assessor",
+        configCommit,
+        runId: CATCH_UP_RUN,
+        recordIndex: rowid.rowid + i,
+        recordKey: "other-" + i,
+        row: "{}",
+        archiveId: "other-" + i,
+      })
+      .run();
+
+  update();
+
+  const open = db.select().from(requests).all();
+  assert.equal(open.length, 3);
+  assert.ok(open.some((r) => r.archiveId === archiveId));
+  assert.equal(new Set(open.map((r) => r.recordIndex)).size, 3);
+});
+
 test("a record nobody waits for is not fetched again", async (t) => {
   const { db, step, update } = await fetchedParcel(t);
   step("county", "completed");

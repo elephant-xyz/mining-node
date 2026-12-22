@@ -27,6 +27,7 @@ import {
   type PinnedCountyPlan,
   type SourceAcquisitionSink,
 } from "./county-plan.ts";
+import { configSwitcher } from "./config-change.ts";
 import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
@@ -137,6 +138,7 @@ export function services(
     collect: options?.collectGarbage,
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
+  const switchConfig = configSwitcher(root);
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -876,8 +878,13 @@ export function services(
             }
 
             const existing = await ctx.get<PinnedCountyPlan>("plan:" + name);
+            // Set while the county's work moves to a new plan. Until that ends
+            // neither plan may run, not even if the old settings come back.
+            let adopting = await ctx.get<PinnedCountyPlan>("adopting:" + name);
             let plan: CountyPlan | null =
-              existing?.fingerprint === fingerprint ? existing.plan : null;
+              !adopting && existing?.fingerprint === fingerprint
+                ? existing.plan
+                : null;
 
             if (!plan) {
               // Never mix revisions: wait until any busy source worker finishes before re-planning.
@@ -902,31 +909,54 @@ export function services(
                 counties[name] = failed.error;
                 continue;
               }
-              const planned = await ctx.run("plan:" + name, async () => {
-                try {
-                  const { cli } = await resolveSharedCli();
-                  return {
-                    ok: true as const,
-                    plan: await planCounty(cli, name, c),
-                  };
-                } catch (e) {
-                  return {
-                    ok: false as const,
-                    error: e instanceof Error ? e.message : String(e),
-                  };
-                }
-              });
-              if (!planned.ok) {
-                const error = "plan error: " + planned.error.slice(0, 200);
+              const tryLater = (error: string) => {
                 ctx.set("planFailure:" + name, {
                   fingerprint,
                   after: now + c.retryMs,
                   error,
                 });
                 counties[name] = error;
+              };
+              if (adopting?.fingerprint !== fingerprint) {
+                const planned = await ctx.run("plan:" + name, async () => {
+                  try {
+                    const { cli } = await resolveSharedCli();
+                    return {
+                      ok: true as const,
+                      plan: await planCounty(cli, name, c),
+                    };
+                  } catch (e) {
+                    return {
+                      ok: false as const,
+                      error: e instanceof Error ? e.message : String(e),
+                    };
+                  }
+                });
+                if (!planned.ok) {
+                  tryLater("plan error: " + planned.error.slice(0, 200));
+                  continue;
+                }
+                adopting = { plan: planned.plan, fingerprint };
+                ctx.set("adopting:" + name, adopting);
+              }
+              const next = adopting.plan;
+              const switched = await ctx.run("switch:" + name, async () => {
+                try {
+                  return { done: await switchConfig(next, existing?.plan) };
+                } catch (e) {
+                  return { error: e instanceof Error ? e.message : String(e) };
+                }
+              });
+              if (switched.error !== undefined) {
+                tryLater("config error: " + switched.error.slice(0, 200));
                 continue;
               }
-              plan = planned.plan;
+              if (!switched.done) {
+                counties[name] = "switching to the new configuration";
+                continue;
+              }
+              plan = next;
+              ctx.clear("adopting:" + name);
               ctx.set("plan:" + name, { plan, fingerprint });
               ctx.clear("planFailure:" + name);
               ctx.clear("after:dispatch:" + name);

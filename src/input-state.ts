@@ -696,7 +696,7 @@ function expectedArchiveIdentity(
   };
 }
 
-function buildConsumer(
+export function buildConsumer(
   spec: ArchiveConsumerSpec,
   now: number,
 ): ArchiveConsumer {
