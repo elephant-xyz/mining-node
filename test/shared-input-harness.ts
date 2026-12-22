@@ -38,8 +38,14 @@ import {
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
 import {
   publicationHandoffKey,
+  validateHandoffInput,
   type PublicationHandoffPage,
+  type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
+import { countOutputs } from "../src/shared-publisher.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import { county as countyTable, publications } from "../src/county-schema.ts";
+import { canonicalCounty } from "../src/fips.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
@@ -396,6 +402,17 @@ export function fakeAssembleReport(params: {
 export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
   writeFile(file, JSON.stringify({ nodeId, generation }));
 
+/** Counties work only after their old progress has been moved. */
+export function markMigrated(root: string, county: CanonicalCounty) {
+  const db = openCountyDb(root, county.fips);
+  const migratedAt = Date.parse("2026-12-19T09:00:00Z");
+  db.insert(countyTable)
+    .values({ ...county, migratedAt })
+    .onConflictDoUpdate({ target: countyTable.fips, set: { migratedAt } })
+    .run();
+  db.$client.close();
+}
+
 export async function setupSharedNode(
   root: string,
   countyName: string,
@@ -419,6 +436,11 @@ export async function setupSharedNode(
   await mkdir(join(root, "progress", "owners"), { recursive: true });
   const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
   await writeOwner(ownerFile);
+  const c = {
+    ...(cfg.counties[countyName] as SharedInputCountyConfig),
+    county: countyName,
+  };
+  markMigrated(root, { state: c.state, ...canonicalCounty(countyName, c) });
   const runtime = services(
     cfg,
     "http://127.0.0.1:18080",
@@ -435,10 +457,6 @@ export async function setupSharedNode(
     runtime.definitions as unknown as ServiceDef[],
     hooks,
   );
-  const c = {
-    ...(cfg.counties[countyName] as SharedInputCountyConfig),
-    county: countyName,
-  };
   return { cfg, c, h, ownerFile, runtime };
 }
 
@@ -719,9 +737,42 @@ export function pinalCountyCfg(
   };
 }
 
+/** Adds validated outputs at the next positions, as finished transforms do. */
+export function writePublications(
+  root: string,
+  outputs: RecordValidatedOutputInput[],
+) {
+  const { county } = outputs[0];
+  markMigrated(root, county);
+  const db = openCountyDb(root, county.fips);
+  const ids = db.transaction((tx) =>
+    outputs.map(({ county: _county, archive, producer, ...rest }) => {
+      const ids = validateHandoffInput(
+        publicationHandoffKey(county.fips, rest.publicationGroup),
+        { county, archive, producer, ...rest },
+      );
+      tx.insert(publications)
+        .values({
+          ...rest,
+          ...ids,
+          ...archive,
+          ...producer,
+          position: countOutputs(db, rest.publicationGroup, rest.configCommit),
+          recordedAt: Date.parse("2026-12-19T10:00:00Z"),
+        })
+        .onConflictDoNothing()
+        .run();
+      return ids;
+    }),
+  );
+  db.$client.close();
+  return ids;
+}
+
 export async function seedValidatedOutput(params: {
   root: string;
-  h: ReturnType<typeof createRuntimeHarness>;
+  /** Where the databases are, when ZIPs are stored elsewhere. */
+  dataRoot?: string;
   county?: CanonicalCounty;
   publicationGroup?: string;
   configCommit?: string;
@@ -807,46 +858,39 @@ export async function seedValidatedOutput(params: {
     },
     outLocal,
   );
-  const res = await params.h.invoke<{
-    created: boolean;
-    record: { workId: string; slotId: string };
-  }>(
-    "PublicationHandoff",
-    publicationHandoffKey(county.fips, publicationGroup),
-    "recordOutput",
-    {
-      county,
-      publicationGroup,
-      configCommit,
-      owner: "studio",
-      generation: params.generation ?? 1,
-      archive: committed.archive,
-      producer: {
-        datasetId,
-        transformId,
-        scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
-        scriptSha256: sha256(`script:${transformId}`),
-      },
-      lineage: params.assembler
-        ? {
-            inputArchiveId,
-            inputKind: "assembled",
-            assembler: params.assembler,
-            runId: params.runId,
-            recordKey: params.recordKey,
-          }
-        : {
-            inputArchiveId,
-            inputKind: "source",
-            sourceId,
-            runId: params.runId,
-            recordKey: params.recordKey,
-            recordIndex,
-          },
-      cliVersion: "2.11.0-test",
+  const output: RecordValidatedOutputInput = {
+    county,
+    publicationGroup,
+    configCommit,
+    owner: "studio",
+    generation: params.generation ?? 1,
+    archive: committed.archive,
+    producer: {
+      datasetId,
+      transformId,
+      scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
+      scriptSha256: sha256(`script:${transformId}`),
     },
-  );
-  return { ...res.record, archive: committed.archive, sourceArchivePath };
+    lineage: params.assembler
+      ? {
+          inputArchiveId,
+          inputKind: "assembled",
+          assembler: params.assembler,
+          runId: params.runId,
+          recordKey: params.recordKey,
+        }
+      : {
+          inputArchiveId,
+          inputKind: "source",
+          sourceId,
+          runId: params.runId,
+          recordKey: params.recordKey,
+          recordIndex,
+        },
+    cliVersion: "2.11.0-test",
+  };
+  const [ids] = writePublications(params.dataRoot ?? params.root, [output]);
+  return { ...ids, output, archive: committed.archive, sourceArchivePath };
 }
 
 export async function tmpRoot(t: TestContext, prefix: string) {

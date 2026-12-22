@@ -150,6 +150,24 @@ const reprocess = (
     reprocessReq(archiveId, requestId, overrides),
   );
 
+/** `reprocess` still looks for an existing output in the old store. */
+async function seedOldOutput(
+  h: RuntimeHarness,
+  params: Parameters<typeof seedValidatedOutput>[0],
+) {
+  const seeded = await seedValidatedOutput(params);
+  await h.invoke(
+    "PublicationHandoff",
+    publicationHandoffKey(
+      seeded.output.county.fips,
+      seeded.output.publicationGroup,
+    ),
+    "recordOutput",
+    seeded.output,
+  );
+  return seeded;
+}
+
 test("operator reprocess recovers retained rejected record on same pin without refetch or repeating siblings, then cleans up input", async (t) => {
   const root = await tmpRoot(t, "reprocess-rejected-");
   const listPath = join(root, "pinal.csv");
@@ -685,8 +703,7 @@ test("reprocess refuses skipped, completed, ready, failed, claimed/deleted input
 
   // Validated output already present for the same slot on the same pin -> 409.
   const rejRec = await archiveStatus(h, rejId);
-  await seedValidatedOutput({
-    h,
+  await seedOldOutput(h, {
     root,
     county: rejRec.county,
     publicationGroup: "Sales History",
@@ -1041,8 +1058,7 @@ async function setupRejectedTax(
     recordKey: string,
     payload: string,
   ) =>
-    seedValidatedOutput({
-      h,
+    seedOldOutput(h, {
       root,
       county: recs[0].county,
       publicationGroup: "Tax",

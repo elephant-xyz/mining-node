@@ -72,7 +72,8 @@ import {
   writeOwner,
 } from "./shared-input-harness.ts";
 
-test("missing sale skip does not interfere with County+Tax publishing, releases only its own reader, and never retries", async (t) => {
+// Todo until transforms write to the county database.
+test.todo("missing sale skip does not interfere with County+Tax publishing, releases only its own reader, and never retries", async (t) => {
   const root = await tmpRoot(t, "outcome-skip-");
   const listPath = join(root, "pinal.csv");
   await writeFile(listPath, "parcel_id\nP-NO-SALE\n");

@@ -650,7 +650,7 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
   - `data/prepare-sources/<entry>/<sourceId>/<configCommit>/` mixes **persistent** local progress files — `.completed/list-fetched.jsonl` (fetched CSV row deduplication ledger), `.completed/<runId>.json` (run completion receipts), and `pending-handoff.json` (in-flight handoff state) — with **transient** per-run prepared ZIPs and working directories (`<runId>/prepared/*.zip`, `<runId>/records/*.json`, etc.). Prepared ZIPs and finished run directories are reclaimed automatically after durable handoff and completion, while `.completed/` ledgers and receipts stay on persistent local storage to prevent re-fetching rows/runs on the same pin.
   - `data/assembly-work/` and `data/transform-work/` hold transient scratch files during active assembly/transform runs and are removed automatically on completion or retry cleanup.
 - **Reader-based cleanup:** Each `InputArchive` records every planned reader (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`). Only when all readers complete (`cleanupEligible: true`, `retainedBy: []`) does `InputCleanup` verify active ownership and exact `location`/`sha256`/`bytes` before deleting the input archive. Failed deletions retry with exponential backoff and expose `cleanup.lastError` and `cleanup.nextRetryAt`.
-- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/publish-shared/<fips>/<groupKey>/` (plus `data/prepare-sources/<entry>/` if resuming an in-progress acquisition on the same pin without re-fetching, and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node.
+- **Owner transfer:** Pause (`enabled: false`) and drain the old owner, advance `generation` in `progress/owners/<county>.json` and `config.yaml`, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus `data/prepare-sources/<entry>/` if resuming an in-progress acquisition on the same pin without re-fetching, and Restate state if preserving pacing/retry state) to the new owner, then enable on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
 - **First acquisition and adding groups:** Shared-input mode covers first acquisition. Because completed source and assembled inputs are deleted once all originally selected readers finish, adding new `dataGroups` after input deletion requires a new `configCommit` so inputs are acquired under the new pin.
 
 ### Disk pressure and garbage collection
@@ -693,7 +693,7 @@ Use `POST /GarbageCollector/<nodeId>/status` on Restate ingress for the disk sam
 
 The result counts eligible and deleted items, logical bytes, skips and errors. Removing a hard link may free no physical space.
 
-The sweeper recognizes disposable group and hashed ZIPs, expired temporary files, abandoned transform attempts, rotated miner logs, obsolete managed CLI installs and old node releases. It skips locked workspaces and never follows symlinks. When deleting retired installations it unlinks npm executables in `node_modules/.bin` along with their containing release. It protects the running, pending and rollback releases, CLI binaries in use and possible mortgage replay pins. The supervised macOS layout uses `logs/` and `releases/` beside `data/` when `MINING_RELEASES` identifies that installation. Active logs, source ledgers, Restate state and failed inputs have no age-based deletion. Only `null` is supported for `failedInputsDays`.
+The sweeper recognizes disposable group and hashed ZIPs, expired temporary files, abandoned transform attempts, rotated miner logs, obsolete managed CLI installs and old node releases. It skips locked workspaces and never follows symlinks. When deleting retired installations it unlinks npm executables in `node_modules/.bin` along with their containing release. It protects the running, pending and rollback releases, CLI binaries in use and possible mortgage replay pins. The supervised macOS layout uses `logs/` and `releases/` beside `data/` when `MINING_RELEASES` identifies that installation. Active logs, county databases and their backups, source ledgers, Restate state and failed inputs have no age-based deletion. Only `null` is supported for `failedInputsDays`.
 
 Publishers estimate the space needed for ZIPs, CAR generation and table export before hashing. Concurrent builds in the same process reserve their estimates on the same device. A build that would consume the critical reserve waits for a retry. Actual disk use can exceed the estimate, especially for compressed inputs. Successful live proposals discard disposable hash and table outputs. A dry-run publication keeps its results for inspection.
 
@@ -734,32 +734,31 @@ After a live identity-based build, changing or removing that manifest key or swi
 - **Prepare stage:** All-`direct`/`bulk` groups report `COUNT`; all-`list` groups report `DATE` (earliest `target_date`, lagging `done_date` once every source has progressed); mixed `direct`/`bulk` + `list` groups report `COUNT` combining finite totals with discovered date-list counts while keeping status governed by every source and assembly. For bulk assembly, `prepare` tracks source archive acquisition and stays `RUNNING` (or `BLOCKED` on assembly failure/backoff) until assembly completes, while `transform`, `upload`, and `publish` scale to the assembled record count.
 - Shared-mode `stages.transform` sends only `status`, `progress_type: "COUNT"`, `expected_count`, and `done_count`. Only validated successes increment `done_count`. Inspect outcome counts and per-record reasons locally through loopback Restate ingress. Heartbeats omit reason text, error diagnostics, archive and record IDs, private details, and secrets.
 - **Skips, rejections, blocks, retries, and publisher scaling:**
-  - Skipped records never enter `PublicationHandoff` or create dummy slots. Once upstream sources and assembly finish and all expected records have completed, been skipped or been rejected, `transform` reports `COMPLETED` even if `done_count` is below `expected_count`.
-  - `upload` and `publish` scale to valid outputs only (excluding settled `skipped` and `rejected` records from remaining upstream expectations so valid outputs are never miscounted). An all-skipped group with no prior published slots reports `upload` and `publish` as `RUNNING` (`0/0`) until `SharedPublisher` confirms `stage: "empty"` on the active pin, then settles to `COMPLETED` (`0/0`) with no upload or Atlas PR; prior published slots from an earlier pin remain covered via `stage: "unchanged"`.
+  - Skipped records never enter `publications` or create dummy slots. Once upstream sources and assembly finish and all expected records have completed, been skipped or been rejected, `transform` reports `COMPLETED` even if `done_count` is below `expected_count`.
+  - `upload` and `publish` scale to valid outputs only (excluding settled `skipped` and `rejected` records from remaining upstream expectations so valid outputs are never miscounted). An all-skipped group with no prior published slots reports `upload` and `publish` as `RUNNING` (`0/0`) until `SharedPublisher` confirms `stage: "empty"` on the active pin, then settles to `COMPLETED` (`0/0`) with no upload or Atlas PR. If slots from an earlier pin are still published, `stage: "unchanged"` settles it the same way.
+  - `upload` and `publish` count the same records as `prepare` and `transform`: those this node mined under the active pin, each once, and done only when their latest output is in the CAR or the Atlas PR. Records inherited from an earlier mining system or an earlier pin raise neither number, although the publication still contains them. An inherited record mined again counts once. An upload whose proposal failed keeps its count until the next upload, unless records were only replaced since. If the publisher cannot read its catalog on the active pin, the beat is `BLOCKED` and leaves both stages out.
   - `BLOCKED` means the group's mining cannot advance. A paused transform branch sets both `transform` and overall status to `BLOCKED`. So does a finished acquisition whose only remaining transform work is retries still in backoff; the status returns to `RUNNING` when a retry is due.
-  - Rejected records (including `VALIDATION_FAILED` and `RETRY_EXHAUSTED`) are settled data-quality outcomes and never set `BLOCKED`. Neither do failed records awaiting retry, `retryOverflow` or `lastError` while acquisition or other records can still advance. A group with retries left never reports `COMPLETED`. Use the local outcome counts below to monitor rejections.
+  - Rejected records (including `VALIDATION_FAILED` and `RETRY_EXHAUSTED`) are settled data-quality outcomes and never set `BLOCKED`. Neither do failed records awaiting retry while acquisition or other records can still advance. A group with retries left never reports `COMPLETED`. Use the local outcome counts below to monitor rejections.
   - Unrelated sibling groups and already-published valid outputs retain their own status. A group with rejections and no valid output never triggers `empty` completion, so with live publishing `publish` and the overall status stay `RUNNING`.
   - Operator reprocessing clears stale `blocked`/`rejected` status, reasons, and idle worker errors, and the group reports `RUNNING` while reprocessed records run.
 - **Completion and dry-run guards:** Missing or stale `HarvestFleet` plans, `0/0` uninitialized state, delayed or failed assembly, queued/retrying/blocked transforms, stale `SourceWorker`/`SharedPublisher` pins, `pinCursor` lag, site/provider holds, and `dryRun -> live` transitions never report false `COMPLETED`. Recurring `recent` schedules keep overall status `RUNNING` unless blocked. When `publish.dryRun: true`, `upload` and `publish` report `STOPPED`.
+
+- **While a county's progress moves into its database** after an upgrade, the beat reports the last counts from the previous release and never `COMPLETED`. If those counts are unavailable, the beat has no `stages`. A database that cannot be read reports `BLOCKED` without `stages`.
 
 ### Operator inspection and recovery
 
 All shared-mode state is inspectable read-only over loopback Restate ingress (`http://127.0.0.1:18080`) using the exact Restate object keys (`groupKey` lowercases spaces to `_`, e.g. `sales_history`, `property_improvement`):
 
-| Path                                                                      | Body                                                            | Information                                                                                                                                                                                         |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/HarvestFleet/<nodeId>/status`                                           | _(none)_                                                        | Last reconcile, county state, plan/config/owner errors                                                                                                                                              |
-| `/HarvestFleet/<nodeId>/pinnedPlan`                                       | `"<entry>"`                                                     | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                            |
-| `/SourceWorker/<entry>~<sourceId>/status`                                 | _(none)_                                                        | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `proxyFailures`, `error`                                                          |
-| `/SitePacer/<site>/status`                                                | _(none)_                                                        | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                  |
-| `/ProviderPacer/<group>/status`                                           | _(none)_                                                        | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                   |
-| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/status`                | _(none)_                                                        | Source prerequisites, `assemblyReady`, `missingSources`, `assembly` status/attempts/`lastError`, per-transform `{ ready, running, failed, completed, skipped, rejected, blocked }` counts           |
-| `/DatasetTracker/<fips>~<datasetId>~<configCommit>/listTransformWork`     | `{"transformId":"<id>","statuses":[...],"offset":0,"limit":25}` | Paged `{ items: [{ archiveId, status, index, reason? }], nextOffset, total, blocked }` with exact bounded reason codes for `skipped`/`rejected`/`blocked`/retryable `failed` items                  |
-| `/DatasetAssembler/<fips>~<datasetId>~<configCommit>/status`              | _(none)_                                                        | Assembly `phase` (`stage`/`assemble`/`commit`/`ack`/`done`/`failed`), `declaredCount`, `committedRecords`, `blockedUntil`, `lastError`                                                              |
-| `/TransformWorker/<fips>~<datasetId>~<transformId>~<configCommit>/status` | _(none)_                                                        | Branch pause state (`blocked: { reason, archiveId, blockedAt }`), retry backlog (`pendingRetries`, `retryOverflow`), `nextRetryAt`, `lastError`                                                     |
-| `/PublicationHandoff/<fips>~<groupKey>/status`                            | _(none)_                                                        | Canonical `slotCount`, `totalWorks`, `updatedAt`                                                                                                                                                    |
-| `/SharedPublisher/<fips>~<groupKey>/status`                               | _(none)_                                                        | `stage`, `activePin`, `errorPin`, `fenceBlocked`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption`  |
-| `/InputArchive/<archiveId>/status`                                        | _(none)_                                                        | Per-consumer status/`reason`/`attempts`/`unknownAttempts`/`lastError`/`reprocessCount`/`reprocessedAt`, `cleanupEligible`, `retainedBy`, `cleanup` (`phase`, `attempt`, `lastError`, `nextRetryAt`) |
+| Path                                        | Body        | Information                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/HarvestFleet/<nodeId>/status`             | _(none)_    | Last reconcile, county state, plan/config/owner errors                                                                                                                                                                                                                                                                                                                             |
+| `/HarvestFleet/<nodeId>/pinnedPlan`         | `"<entry>"` | Active `{ plan, fingerprint }`, pinned `configCommit`, `fips`, graph IDs                                                                                                                                                                                                                                                                                                           |
+| `/SourceWorker/<entry>~<sourceId>/status`   | _(none)_    | Active `configCommit`, `expected`/`prepared`, `listDone`/`bulkDone`, `cursor`/`recent`/`retries`, `blockedUntil`, `proxyFailures`, `error`                                                                                                                                                                                                                                         |
+| `/SitePacer/<site>/status`                  | _(none)_    | Per-source leases, challenge hold (`challengedAt`), cooldown (`next`), daily quota                                                                                                                                                                                                                                                                                                 |
+| `/ProviderPacer/<group>/status`             | _(none)_    | Shared provider-group cooldown timestamp (`next`)                                                                                                                                                                                                                                                                                                                                  |
+| `/SharedPublisher/<fips>~<groupKey>/status` | _(none)_    | `stage`, `activePin`, `errorPin`, `fenceBlocked`, `pinCursor`, `counts`, open PR (`pending`) distinct from merged PR (`last`), `lastBuild`, `lastUpload`, `error`, `nextRetryAt`, `legacyAdoption`. `mined` counts this node's own `records` and how many are `published` (in the open or merged PR); `slotCount` and `slots` are the full publication size with inherited records |
+
+What happened to each record is in the county's database, `data/counties/<fips>.sqlite`. Open it with `sqlite3 -readonly`; the node can keep running. `DatasetTracker`, `DatasetAssembler`, `TransformWorker`, `PublicationHandoff` and `InputArchive` keep the state from before the move to the database and no longer change.
 
 Example inspection flow (discover `configCommit` and IDs from `pinnedPlan`, then inspect workers, exact outcome reasons, open vs merged PRs, and archive cleanup):
 
@@ -776,29 +775,34 @@ curl -sS -X POST "$INGRESS/SourceWorker/pinal~assessor/status"
 curl -sS -X POST "$INGRESS/SitePacer/pinal~assessor/status"
 curl -sS -X POST "$INGRESS/ProviderPacer/arcgis-sacramento/status"
 
-# 3. Dataset dependencies, per-outcome counts, assembly progress, and transform pause/retry state
-curl -sS -X POST "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/status"
-curl -sS -X POST "$INGRESS/DatasetAssembler/12057~parcels~<configCommit>/status"
-curl -sS -X POST "$INGRESS/TransformWorker/04021~parcels~taxes~<configCommit>/status"
-
-# 4. Canonical publisher status (pending = open PR, last = merged PR)
+# 3. Publisher status (pending = open PR, last = merged PR)
 curl -sS -X POST "$INGRESS/SharedPublisher/04021~county/status"
-curl -sS -X POST "$INGRESS/PublicationHandoff/04021~county/status"
 
-# 5. Discover archiveIds and exact reason codes by outcome, plus private diagnostics and cleanup status
-curl -sS -X POST -H 'content-type: application/json' \
-  -d '{"transformId":"taxes","statuses":["rejected","blocked","failed"],"offset":0,"limit":25}' \
-  "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/listTransformWork"
-curl -sS -X POST -H 'content-type: application/json' \
-  -d '{"transformId":"sales","statuses":["skipped"],"offset":0,"limit":25}' \
-  "$INGRESS/DatasetTracker/04021~parcels~<configCommit>/listTransformWork"
-curl -sS -X POST -H 'content-type: application/json' \
-  -d '{"sourceId":"hcpa_parcels","offset":0,"limit":25}' \
-  "$INGRESS/DatasetTracker/12057~parcels~<configCommit>/listSourceInputs"
-curl -sS -X POST -H 'content-type: application/json' \
-  -d '{"configCommit":"<configCommit>","offset":0,"limit":25}' \
-  "$INGRESS/PublicationHandoff/04021~county/listOutputs"
-curl -sS -X POST "$INGRESS/InputArchive/<archiveId>/status"
+DB="data/counties/04021.sqlite"
+
+# 4. Records per transform and outcome, and the next retry
+sqlite3 -readonly -box "$DB" "
+  SELECT consumer_id, status, count(*) AS records,
+         datetime(min(next_retry_at) / 1000, 'unixepoch') AS next_retry
+  FROM steps WHERE config_commit = '<configCommit>' GROUP BY 1, 2"
+
+# 5. Why records failed, were rejected or block a transform
+sqlite3 -readonly -box "$DB" "
+  SELECT consumer_id, status, reason, last_error, archive_id FROM steps
+  WHERE config_commit = '<configCommit>' AND status IN ('blocked', 'rejected', 'failed') LIMIT 25"
+
+# 6. Joined datasets: finished sources and assembly state
+sqlite3 -readonly -box "$DB" "
+  SELECT dataset_id, status, completed_sources, last_error, job FROM datasets
+  WHERE config_commit = '<configCommit>'"
+
+# 7. Validated outputs per group. The publisher's pinCursor counts how many it has taken
+sqlite3 -readonly -box "$DB" "
+  SELECT publication_group, count(*) AS outputs FROM publications
+  WHERE config_commit = '<configCommit>' GROUP BY 1"
+
+# 8. One input ZIP and its cleanup
+sqlite3 -readonly -box "$DB" "SELECT * FROM records WHERE archive_id = '<archiveId>'"
 ```
 
 To trigger a publisher pass manually (note: mutates publisher state, and `{"dryRun":true}` leaves `stage` at `dry-run` until the next live pass):

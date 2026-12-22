@@ -4,6 +4,7 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
+import { countyDbs } from "./county-db.ts";
 import { createRunner } from "./runner.ts";
 import {
   garbageCollectionConfig,
@@ -68,7 +69,6 @@ import {
   type CleanupOwnerCheck,
   type InputCleanupRequest,
 } from "./input-cleanup.ts";
-import { openCountyDb, type CountyDb } from "./county-db.ts";
 import {
   datasetAssembler,
   type AssemblyRunInput,
@@ -128,6 +128,7 @@ export function services(
   const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
+  const databases = countyDbs(root);
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
@@ -605,16 +606,10 @@ export function services(
         ),
       )
       .wake(msg);
-  const countyDbs = new Map<string, CountyDb>();
-  const countyDb = (fips: string) => {
-    const db = countyDbs.get(fips) ?? openCountyDb(root, fips);
-    countyDbs.set(fips, db);
-    return db;
-  };
   const assembler = datasetAssembler({
     root,
     artifacts,
-    countyDb,
+    countyDb: databases.get,
     verify,
     resolve: resolveSharedCli,
     // TODO on merge: RecordFeeder and the deletion of finished inputs come
@@ -656,6 +651,7 @@ export function services(
     storage: initial.storage,
     archive,
     artifacts,
+    countyDbs: databases,
     load,
     resolve: resolveSharedCli,
     readPinnedPlan,
@@ -1221,8 +1217,9 @@ export function services(
       gc.collector,
       gc.sweep,
     ],
+    countyDbs: databases,
     close: async () => {
-      for (const db of countyDbs.values()) db.$client.close();
+      databases.close();
       await Promise.all(runners.map((runner) => runner.close()));
     },
   };
