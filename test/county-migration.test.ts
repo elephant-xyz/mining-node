@@ -31,6 +31,7 @@ import type { CountyPlan } from "../src/county-plan.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { start } from "../src/main.ts";
 import { services } from "../src/services.ts";
+import { runningVersion } from "../src/updates.ts";
 import {
   cliFlag,
   createRuntimeHarness,
@@ -1382,6 +1383,8 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
     ["after:source:pinal~assessor", Number.MAX_SAFE_INTEGER],
     ["busy:cli:publish:04021~tax", Number.MAX_SAFE_INTEGER],
     ["busy:cli:source:other~assessor", Number.MAX_SAFE_INTEGER],
+    // The previous release names its successor before it restarts into it.
+    ["status", { draining: true, version: runningVersion, checkedAt: 1 }],
   ]);
   fleet.stores.set("HarvestFleet::studio", state);
   // A release that fails its first pass is rolled back: nothing has moved yet.

@@ -926,8 +926,12 @@ export function services(
                   ctx.clear(key);
               // After one whole pass of this version, so that a release which
               // fails its startup check is rolled back with nothing moved.
-              const last = await ctx.get<{ version?: string }>("status");
-              if (last?.version === runningVersion)
+              // The release before leaves this version too, with "draining".
+              const last = await ctx.get<{
+                version?: string;
+                draining?: boolean;
+              }>("status");
+              if (last?.version === runningVersion && !last.draining)
                 ctx.objectSendClient(migration.definition, fips).migrate({
                   county: { state: c.state, ...canonical },
                   requestedAt: now,
