@@ -440,16 +440,20 @@ const schema = z.strictObject({
   platform: z.union([z.boolean(), updatesSchema]).optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
-  // Send a status heartbeat per county to HEARTBEAT_URL.
+  // Send a status heartbeat per county to HEARTBEAT_URL. On unless set to
+  // false, so every node shows on the dashboard without a setting.
   heartbeat: z
-    .strictObject({
-      // Ignored. Older config files still have it.
-      url: z.string().optional(),
-      // The miner's public IPv4. Leave it out to have the node detect it.
-      ipAddress: z.ipv4().optional(),
-      intervalMs: z.int().min(10000).max(600000).default(60000),
-    })
-    .optional(),
+    .union([
+      z.literal(false),
+      z.strictObject({
+        // Ignored. Older config files still have it.
+        url: z.string().optional(),
+        // The miner's public IPv4. Leave it out to have the node detect it.
+        ipAddress: z.ipv4().optional(),
+        intervalMs: z.int().min(10000).max(600000).default(60000),
+      }),
+    ])
+    .default({ intervalMs: 60000 }),
   storage: z.strictObject({
     provider: z.literal("filesystem"),
     root: absolute,

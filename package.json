@@ -12,7 +12,7 @@
     "publish-run": "node src/publish-run.ts",
     "release": "gh workflow run test.yml --ref main",
     "check": "npm run lint && npm run format:check && npm run typecheck",
-    "test": "node --test test/*.test.ts",
+    "test": "MINING_HEARTBEAT=off node --test test/*.test.ts",
     "format:check": "oxfmt --check .",
     "lint": "oxlint --deny-warnings .",
     "format": "oxfmt --write .",

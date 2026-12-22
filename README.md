@@ -48,7 +48,7 @@ The installer creates three per-user launch agents: Restate, the node's own IPFS
 
 Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection.
 
-For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. The node keeps files beside it, so that directory must be writable. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
+For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. `npm test` sets `MINING_HEARTBEAT=off`, which keeps a node started by a test from sending heartbeats; set it for any other node that must stay off the dashboard. The node keeps files beside it, so that directory must be writable. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
 
 ### The node's IPFS node (Kubo)
 
@@ -65,7 +65,7 @@ To add Kubo to an installed miner, run `brew install kubo`, then `bash deploy/in
 
 To run a second node alongside an installed miner without touching installed LaunchAgents (`xyz.elephant.miner.*`), `~/.local/share/elephant-miner/`, or production ports (`15122`, `19070`, `18080`, `19080`), isolate every directory, identity, and port:
 
-- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or set `MINING_CONFIG`), its own local `data/` directory (created under that working directory), and a separate archive `storage.root`. Set a unique `nodeId` (and matching `owner`, or `counties: {}` with `heartbeat`, `updates`, and `platform` omitted for a local smoke check) so it never contends for county ownership with the installed node.
+- **Working directory, config, data, and ownership:** Create a separate working directory with its own `config.yaml` (or set `MINING_CONFIG`), its own local `data/` directory (created under that working directory), and a separate archive `storage.root`. Set a unique `nodeId` (and matching `owner`, or `counties: {}` with `heartbeat: false` and `updates` and `platform` omitted for a local smoke check) so it never contends for county ownership with the installed node.
 - **Separate Restate server and four distinct loopback ports:** Copy `deploy/restate.toml` into the isolated working directory so its relative `base-dir` (`restate-data`) lives inside that directory (or set an explicit isolated `base-dir`), keep `bind-ip = "127.0.0.1"`, and change all three Restate ports (`bind-port`, `[admin] bind-address`, `[ingress] bind-address`) plus a fourth distinct loopback port for the worker.
 - **Runtime port overrides and normal start:** `src/app.ts` accepts optional `MINING_RESTATE_ADMIN_PORT`, `MINING_RESTATE_INGRESS_PORT`, and `MINING_WORKER_PORT` environment variables. When all three are unset, defaults remain `127.0.0.1:19070`, `127.0.0.1:18080`, and `127.0.0.1:19080`. To override, set all three together to distinct canonical decimal ports in `1..65535` matching the isolated Restate loopback addresses; partial, duplicate, non-canonical, or host-qualified values fail before reading config or binding sockets, and non-loopback hosts are never accepted. Start the isolated Restate server and run `node /path/to/mining-node/src/app.ts` from the isolated working directory:
 
@@ -288,7 +288,7 @@ It transforms and validates up to `--limit` loans (all without it), builds and v
 
 ## Status heartbeats
 
-To report each county's mining status, add a `heartbeat` block. The node looks up the five-digit FIPS code by state and county in `src/fips.ts`. CLI workflows use the same county for heartbeats and Atlas. An explicit `fips` overrides the lookup.
+The node reports each county's mining status to the Elephant dashboard by default. Set `heartbeat: false` to turn this off, or add a `heartbeat` block to change its settings. The node looks up the five-digit FIPS code by state and county in `src/fips.ts`. CLI workflows use the same county for heartbeats and Atlas. An explicit `fips` overrides the lookup.
 
 ```yaml
 # config.yaml

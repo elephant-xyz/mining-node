@@ -204,7 +204,8 @@ export async function start({
   async function pulse() {
     let interval = 60000;
     try {
-      interval = (await load()).heartbeat?.intervalMs ?? interval;
+      const hb = (await load()).heartbeat;
+      if (hb) interval = hb.intervalMs;
       await beat();
     } catch (e) {
       if (!stopped) console.warn("Heartbeat skipped", String(e));
@@ -212,6 +213,8 @@ export async function start({
       if (!stopped) beatTimer = setTimeout(pulse, interval);
     }
   }
-  beatTimer = setTimeout(pulse, 5000);
+  // MINING_HEARTBEAT=off keeps test runs off the live dashboard.
+  if (process.env.MINING_HEARTBEAT !== "off")
+    beatTimer = setTimeout(pulse, 5000);
   return { close };
 }
