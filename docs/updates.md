@@ -73,7 +73,7 @@ Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `p
 
 ## Settings files
 
-The first start of a version with [county commands](../README.md#settings-files-and-commands) moves an installation that has all counties in `config.yaml`. It needs no edit, and the same counties go on with the same settings:
+The first start of a version with the [`elephant-miner` command](../README.md#settings-files-and-commands) moves an installation that has all counties in `config.yaml`. It needs no edit, and the same counties go on with the same settings:
 
 1. The node starts on `config.yaml` as before.
 2. After its first successful fleet pass it writes each county to `counties/<name>.yaml`. It never replaces a file that is already there.
@@ -84,6 +84,8 @@ If the start fails or is interrupted before step 3, nothing has changed: `config
 `config.yaml` itself is never changed. The counties left in it are ignored, but keep them while the supervisor may still restore an older release: that release reads them, with `enabled` as it was at the upgrade. To go back to an older release later, stop the node and copy `config.applied.json` over `config.yaml` first, so that the older release gets the current settings. When you upgrade again, delete `config.applied.json` and move the `counties` folder away while the node is stopped, or the changes made in between are not used.
 
 `config.applied.json` belongs in the backup of the node, and is as private as `config.yaml`. Without it the next start goes back to the counties of `config.yaml`. If it is damaged the node does not start, rather than run on other settings. Restore it from the backup. In an emergency you can also edit it with the node stopped: it has the layout of the old `config.yaml`, with `enabled` for each county.
+
+The supervised node also puts the `elephant-miner` command in place at each start, and logs one line about it. After a rollback to a release from before these commands, `elephant-miner` says so and changes nothing.
 
 ## County databases
 

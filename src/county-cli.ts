@@ -1,17 +1,18 @@
+import { once } from "node:events";
+import { connect } from "node:net";
 import { runtimePorts } from "./main.ts";
 import { openSettings, type SettingsStatus } from "./settings.ts";
 
-// Starts and stops counties of the running node, and applies edited settings.
-//
-//   node <release>/src/county-cli.ts status
-//   node <release>/src/county-cli.ts start <county> ...
-//   node <release>/src/county-cli.ts stop <county> ...
-//   node <release>/src/county-cli.ts apply <county> ...
-//   node <release>/src/county-cli.ts apply               the shared settings
-//
-// Run it from the node's working directory (on macOS installs,
-// ~/.local/share/elephant-miner), with the node's MINING_CONFIG and ports if
-// it has its own.
+const USAGE = `Usage: elephant-miner <command>
+  status               what runs, and which files are not applied
+  start <county> ...   mine with the settings in counties/<county>.yaml
+  stop <county> ...    take no new work, keep all progress
+  apply <county> ...   go on with the edited counties/<county>.yaml
+  apply                take the shared settings of config.yaml`;
+
+// The elephant-miner command runs this in the node's working directory, see
+// launcher.ts. In a checkout: npm run county -- <command>. A node with its own
+// MINING_CONFIG or ports needs the same variables here.
 export async function countyCommand(
   { config, ingress }: { config: string; ingress: string },
   command: string,
@@ -60,20 +61,19 @@ if (import.meta.main) {
   if (process.env.INIT_CWD) process.chdir(process.env.INIT_CWD);
   const [command, ...counties] = process.argv.slice(2);
   if (!["start", "stop", "apply", "status"].includes(command)) {
-    console.error(
-      "Usage: node src/county-cli.ts start|stop|apply <county> ... | apply | status",
-    );
+    console.error(USAGE);
     process.exit(2);
   }
-  await countyCommand(
-    {
-      config: process.env.MINING_CONFIG ?? "config.yaml",
-      ingress: runtimePorts(process.env).ingress,
-    },
-    command,
-    counties,
-  ).catch((e) => {
+  try {
+    const { ingress, port } = runtimePorts(process.env);
+    // Restate would keep the command for whenever the node is back.
+    await once(connect(port, "127.0.0.1").unref(), "connect").catch(() => {
+      throw Error("The node is not running. Nothing was changed");
+    });
+    const config = process.env.MINING_CONFIG ?? "config.yaml";
+    await countyCommand({ config, ingress }, command, counties);
+  } catch (e) {
     console.error(String(e));
     process.exitCode = 1;
-  });
+  }
 }

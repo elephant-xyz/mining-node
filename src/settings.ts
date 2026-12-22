@@ -23,18 +23,10 @@ import {
 import { checkOtherCounties } from "./county-plan.ts";
 import type { FleetStatus } from "./mining-worker.ts";
 import type { services } from "./services.ts";
-import { stage } from "./updates.ts";
+import { readIfAny, stage } from "./updates.ts";
 
 const appliedPath = (config: string) =>
   config.replace(/\.ya?ml$/, "") + ".applied.json";
-
-async function readIfAny(path: string) {
-  try {
-    return await readFile(path, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-}
 
 /** Reads a file of settings. No error may quote it: its values are private. */
 async function readSettings(path: string): Promise<Record<string, unknown>> {

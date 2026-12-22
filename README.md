@@ -28,7 +28,7 @@ printf '%s' "$release" > "$root/releases/current"
 bash deploy/install-macos.sh
 ```
 
-Install Kubo first with `brew install kubo`. The installer creates three per-user launch agents: Restate, the node's own IPFS node and the node. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. The supervised node automatically checks for signed `elephant-xyz/mining-node` releases every 15 minutes. Set `platform: false` to opt out. A standalone `npm start` has no supervisor and stays on its current version. See [signed GitHub updates](docs/updates.md) for custom feeds and upgrades from older versions.
+Install Kubo first with `brew install kubo`. The installer creates three per-user launch agents: Restate, the node's own IPFS node and the node. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. The supervised node automatically checks for signed `elephant-xyz/mining-node` releases every 15 minutes. Set `platform: false` to opt out. A standalone `npm start` has no supervisor and stays on its current version. At the end the installer names the command that [starts and stops counties](#settings-files-and-commands). See [signed GitHub updates](docs/updates.md) for custom feeds and upgrades from older versions.
 
 Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection.
 
@@ -73,21 +73,17 @@ Inspect the isolated run against its overridden loopback ports (`http://127.0.0.
 | `counties/<name>.yaml` | The settings of one county. The file name is the county's name.                                               |
 | `config.applied.json`  | What the node runs on, and which counties are on. The node writes it: do not edit or delete it while it runs. |
 
-Saving a file changes nothing. The node goes on with what it last applied, also after a restart, until you run a command from its working directory:
+Saving a file changes nothing. The node goes on with what it last applied, also after a restart, until you run a command. On an installed miner it works from any folder:
 
 ```sh
-npm run county -- start duval    # check its file, then mine, or say what is wrong
-npm run county -- stop duval     # take no new work, keep all progress
-npm run county -- apply duval    # go on with the edited file; a stopped county stays stopped
-npm run county -- apply          # take the edited shared settings of config.yaml
-npm run county -- status         # what runs, with which settings, and which files differ
+elephant-miner start duval    # check its file, then mine, or say what is wrong
+elephant-miner stop duval     # take no new work, keep all progress
+elephant-miner apply duval    # go on with the edited file; a stopped county stays stopped
+elephant-miner apply          # take the edited shared settings of config.yaml
+elephant-miner status         # what runs, with which settings, and which files differ
 ```
 
-On a macOS install:
-
-```sh
-cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/county-cli.ts" status
-```
+The installer sets this command up. An older installation gets it with its next update. It is a link beside `node`, or in `~/.local/bin` if that folder is read-only, to `~/.local/share/elephant-miner/bin/elephant-miner`, which runs the current release. If something else already has the name, the node's log says so and the full path works. For development, use `npm run county -- status` in the folder of `config.yaml`.
 
 - A command answers once its change is on disk, and starts a fleet pass. If it refuses, everything runs on as before. A broken file never affects a county that is already running.
 - Name several counties to change them together: `apply duval clay`. Counties on one site need this when their shared pacing changes, because a county is always checked against the others that are on.
@@ -95,8 +91,8 @@ cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/c
 - To forget a stopped county, delete its file and run `apply` with its name. Its data stays.
 - `status` shows a digest of each county's settings, `file: applied` or `file: not applied`, and the verdict of the last fleet pass.
 - Restart the node after applying another `nodeId` or `storage`. Counties do not run in between.
-- If the node is down, Restate keeps a command and the node carries it out when it is back.
-- With `MINING_CONFIG` or [ports of its own](#isolated-side-by-side-run), give the command the same environment variables as the node.
+- If the node is not running, a command says so and changes nothing.
+- With `MINING_CONFIG` or [ports of its own](#isolated-side-by-side-run), give the command the same environment variables as the node. A node with another install root has its own `bin/elephant-miner` there, and no link.
 
 An installation that has all counties in `config.yaml` moves to these files by itself, see [settings files](docs/updates.md#settings-files). From then on the node ignores the `counties` in `config.yaml`, including `enabled`.
 
