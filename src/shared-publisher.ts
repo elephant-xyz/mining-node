@@ -53,9 +53,11 @@ import {
   groupKey,
   lock,
   readJson,
+  readLast,
   writeJson,
   type AtlasClient,
   type CountyPage,
+  type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
@@ -167,6 +169,21 @@ export type SharedPublishCompletion = {
   pubKey: string;
   again?: boolean;
 };
+
+export type LegacyAdoptionHint = {
+  version: 1;
+  kind: "prepare" | "mortgage";
+  entryName: string;
+  owner: string;
+  fips: string;
+  groupKey: string;
+};
+
+export const legacyAdoptionHintPath = (
+  root: string,
+  fips: string,
+  gKey: string,
+) => join(root, "publish-shared", fips, gKey, "legacy-adoption-hint.json");
 
 export type RetainedWorkRef = CatalogRetainedWork;
 export type RetainedWorksPage = CatalogRetainedPage;
@@ -877,15 +894,32 @@ export function sharedPublisher(deps: {
     s.armedAt ??= now;
     s.updatedAt = now;
 
-    // Step 0: One-time safe legacy adoption from publish-runs/<config name>/<groupKey>.
+    // Step 0: One-time safe legacy adoption from publish-runs/<config name>/<groupKey>
+    // (legacy prepare) or publish/<config name> (legacy MortgagePublisher).
     if (!s.legacyAdoption?.checked) {
       const adoption = await step("adopt-legacy", async () => {
+        const rawHint = await readJson<LegacyAdoptionHint | null>(
+          legacyAdoptionHintPath(deps.root, fips, gKey),
+          null,
+        );
+        const hint =
+          rawHint &&
+          rawHint.version === 1 &&
+          rawHint.owner === assignment.config.owner &&
+          rawHint.fips === county.fips &&
+          rawHint.groupKey === gKey &&
+          typeof rawHint.entryName === "string" &&
+          rawHint.entryName.length > 0
+            ? rawHint
+            : null;
+
         const publishRunsRoot = join(deps.root, "publish-runs");
         const candidates: {
           dirName: string;
           legacyDir: string;
           atlasMatches: boolean;
           validatedNames: string[];
+          hinted: boolean;
         }[] = [];
 
         for (const dirName of (await listDir(publishRunsRoot)).sort()) {
@@ -913,8 +947,10 @@ export function sharedPublisher(deps: {
             continue;
           }
           const atlasMatches = atlasPages.length > 0;
+          const hinted = hint?.kind === "prepare" && hint.entryName === dirName;
           const matchesByName =
             dirName === assignment.entryName ||
+            hinted ||
             resolveCounty(dirName, { state: county.state }).fips ===
               county.fips;
           if (matchesByName || atlasMatches)
@@ -923,17 +959,120 @@ export function sharedPublisher(deps: {
               legacyDir,
               atlasMatches,
               validatedNames,
+              hinted,
             });
         }
 
-        if (candidates.length > 0 && verificationSubset)
+        // Legacy MortgagePublisher stores validated loan ZIPs under
+        // data/publish/<entry>/loans/<key>/transformed.zip and last.json.
+        const mortgageCandidates: {
+          dirName: string;
+          legacyDir: string;
+          atlasMatches: boolean;
+          keys: string[];
+          hinted: boolean;
+        }[] = [];
+        if (gKey === "mortgage" && !candidates.length) {
+          const mortgageRoot = join(deps.root, "publish");
+          for (const dirName of (await listDir(mortgageRoot)).sort()) {
+            if (dirName.startsWith(".")) continue;
+            const legacyDir = join(mortgageRoot, dirName);
+            const hinted =
+              hint?.kind === "mortgage" && hint.entryName === dirName;
+            const matchesByName =
+              dirName === assignment.entryName ||
+              hinted ||
+              resolveCounty(dirName, { state: county.state }).fips ===
+                county.fips;
+            if (!matchesByName) continue;
+            const hasLast = await lstat(join(legacyDir, "last.json"))
+              .then((st) => st.isFile())
+              .catch(() => false);
+            const progress = await readJson<MortgageProgress>(
+              join(legacyDir, "state.json"),
+              { loans: {} },
+            );
+            const loanDirs = (await listDir(join(legacyDir, "loans"))).sort();
+            const keys: string[] = [];
+            for (const key of loanDirs) {
+              const sLoan = progress.loans[key];
+              if (sLoan?.error) continue;
+              if (
+                progress.plan?.inputs &&
+                sLoan?.input !== progress.plan.inputs[key]
+              )
+                continue;
+              const zipPath = join(legacyDir, "loans", key, "transformed.zip");
+              const ok = await lstat(zipPath)
+                .then((st) => st.isFile() && st.size > 0)
+                .catch(() => false);
+              if (ok) keys.push(key);
+            }
+            if (!hasLast && !keys.length) continue;
+            const atlasPages = await readLegacyAtlasPages(legacyDir);
+            const conflictingPage = atlasPages.find(
+              (p) =>
+                p.fips !== county.fips ||
+                p.state !== county.state ||
+                p.county !== county.county,
+            );
+            if (conflictingPage) {
+              if (dirName === assignment.entryName || hinted)
+                throw new Blocked(
+                  `Legacy mortgage directory publish/${dirName} has Atlas county mismatch`,
+                );
+              continue;
+            }
+            mortgageCandidates.push({
+              dirName,
+              legacyDir,
+              atlasMatches: atlasPages.length > 0,
+              keys,
+              hinted,
+            });
+          }
+        }
+
+        if (
+          (candidates.length > 0 || mortgageCandidates.length > 0) &&
+          verificationSubset
+        )
           throw new Blocked(
             "Cannot adopt legacy publish-runs into a verification subset scope; use a dedicated working directory",
           );
-        if (candidates.length > 1)
+        const preferHinted = <T extends { hinted: boolean }>(list: T[]) =>
+          list.length > 1 && list.some((c) => c.hinted)
+            ? list.filter((c) => c.hinted)
+            : list;
+        const preferredPrepare = preferHinted(candidates);
+        if (preferredPrepare.length > 1)
           throw new Blocked(
-            `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${candidates.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
+            `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${preferredPrepare.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
           );
+        const preferredMortgage = preferHinted(mortgageCandidates);
+        if (preferredMortgage.length > 1)
+          throw new Blocked(
+            `Ambiguous legacy mortgage publish directories for ${county.state}/${county.county} (${county.fips}): ${preferredMortgage.map((c) => `publish/${c.dirName}`).join(", ")}; resolve duplicates before adopting`,
+          );
+
+        const verifyOwnership = async (
+          dirName: string,
+          label: string,
+          atlasMatches: boolean,
+          hinted: boolean,
+        ) => {
+          if (dirName === assignment.entryName || hinted) return;
+          const marker = await deps.archive.get(ownerKey(dirName));
+          let ownerOk = !marker;
+          try {
+            const id = marker && JSON.parse(String(marker)).nodeId;
+            ownerOk ||= !id || id === assignment.config.owner;
+          } catch {}
+          if (!atlasMatches || !ownerOk)
+            throw new Blocked(
+              `Found legacy directory ${label} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
+            );
+        };
 
         return openCatalog(expectedProgress(s), async (catalog) => {
           const summary = () => {
@@ -947,25 +1086,74 @@ export function sharedPublisher(deps: {
             };
           };
           if (catalog.readMeta().legacyAdoption?.checked) return summary();
-          if (!candidates.length) {
+          if (!preferredPrepare.length && !preferredMortgage.length) {
             catalog.saveLegacyAdoption({ adoption: { checked: true } });
             return summary();
           }
 
-          const [{ dirName, legacyDir, atlasMatches, validatedNames }] =
-            candidates;
-          if (dirName !== assignment.entryName) {
-            const marker = await deps.archive.get(ownerKey(dirName));
-            let ownerOk = !marker;
-            try {
-              const id = marker && JSON.parse(String(marker)).nodeId;
-              ownerOk ||= !id || id === assignment.config.owner;
-            } catch {}
-            if (!atlasMatches || !ownerOk)
-              throw new Blocked(
-                `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
-              );
+          if (!preferredPrepare.length && preferredMortgage.length) {
+            const [{ dirName, legacyDir, atlasMatches, keys, hinted }] =
+              preferredMortgage;
+            await verifyOwnership(
+              dirName,
+              `publish/${dirName}`,
+              atlasMatches,
+              hinted,
+            );
+            const lastSaved = await readLast(legacyDir);
+            const destDir = join(work, "legacy-validated");
+            await mkdir(destDir, { recursive: true });
+            const legacyRecords: Record<string, CatalogLegacyRecord> = {};
+            for (const key of keys) {
+              const name = key + ".zip";
+              const srcPath = join(legacyDir, "loans", key, "transformed.zip");
+              const { sha256: fileSha, bytes } =
+                await inspectLegacyZip(srcPath);
+              await copyFile(srcPath, join(destDir, name));
+              legacyRecords[name] = { sha256: fileSha, bytes };
+            }
+            const publishedLegacyNames = (lastSaved?.keys ?? [])
+              .map((k) => k + ".zip")
+              .filter((name) => Object.hasOwn(legacyRecords, name))
+              .sort();
+            const last: SharedPublishLast | undefined = lastSaved?.cid
+              ? {
+                  pr: lastSaved.pr,
+                  cid: lastSaved.cid,
+                  snapshotHash: computeLegacySnapshotHash(
+                    legacyRecords,
+                    publishedLegacyNames,
+                  ),
+                  slotCount: publishedLegacyNames.length,
+                  publishedAt: lastSaved.at ?? now,
+                }
+              : undefined;
+            catalog.saveLegacyAdoption({
+              adoption: {
+                checked: true,
+                adopted: {
+                  sourceWorkDir: legacyDir,
+                  recordCount: keys.length,
+                  adoptedAt: now,
+                },
+              },
+              legacyRecords,
+              publishedLegacyNames,
+              pendingLegacyNames: [],
+              cids: [...(lastSaved?.cids ?? []), lastSaved?.cid],
+              last,
+            });
+            return summary();
           }
+
+          const [{ dirName, legacyDir, atlasMatches, validatedNames, hinted }] =
+            preferredPrepare;
+          await verifyOwnership(
+            dirName,
+            `publish-runs/${dirName}/${gKey}`,
+            atlasMatches,
+            hinted,
+          );
 
           const stateFile = join(legacyDir, "state.json");
           let legacyState: PublishState = { cids: [] };

@@ -1,7 +1,7 @@
 // The operator edits config.yaml and counties/<name>.yaml. The node runs on the
 // settings it was last told to apply, kept in config.applied.json and in memory.
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
@@ -20,6 +20,7 @@ import {
   slug,
   type Config,
   type RawConfig,
+  type RawCounty,
 } from "./config.ts";
 import { checkOtherCounties } from "./county-plan.ts";
 import type { FleetStatus } from "./mining-worker.ts";
@@ -130,6 +131,17 @@ export async function openSettings(configPath: string) {
 
   const folder = join(dirname(configPath), "counties");
   const countyPath = (name: string) => join(folder, name + ".yaml");
+  // Serialize mutations across NodeSettings commands and HarvestFleet legacy
+  // migration so concurrent writes never clobber one another.
+  let mutation = Promise.resolve();
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = mutation.then(fn, fn);
+    mutation = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
 
   async function readCounty(name: string) {
     if (!slug.safeParse(name).success) throw Error(`${name} is no county name`);
@@ -150,6 +162,10 @@ export async function openSettings(configPath: string) {
 
   return {
     load: async () => config,
+    raw: (): RawConfig => ({
+      ...raw,
+      counties: { ...raw.counties },
+    }),
     /** For the command-line tools, which also try out a county's first file. */
     async loadWith(name: string) {
       if (Object.hasOwn(raw.counties, name) || !existsSync(countyPath(name)))
@@ -183,36 +199,91 @@ export async function openSettings(configPath: string) {
      * county the shared settings. Counties named together change together.
      * `planned` has the source IDs of the counties the fleet has planned.
      */
-    async change(
+    change(
       command: Command,
       names: string[],
       planned: Record<string, string[]> = {},
     ) {
-      if (!committed)
-        throw Error(
-          "The node is still starting. Try again in a minute, or see its log",
-        );
-      if (!names.length && command !== "apply") throw Error("Name a county");
-      const { counties: _left, ...shared } = names.length
-        ? raw
-        : await readSettings(configPath);
-      const counties = { ...raw.counties };
-      for (const name of names) {
-        const current = Object.hasOwn(counties, name)
-          ? counties[name]
-          : undefined;
-        const enabled = command === "start" || current?.enabled === true;
-        if (command === "stop") {
-          if (!current) throw Error(`There is no county ${name}`);
-          counties[name] = { ...current, enabled: false };
-        } else if (current && !enabled && !existsSync(countyPath(name)))
+      return serialize(async () => {
+        if (!committed)
+          throw Error(
+            "The node is still starting. Try again in a minute, or see its log",
+          );
+        if (!names.length && command !== "apply") throw Error("Name a county");
+        const { counties: _left, ...shared } = names.length
+          ? raw
+          : await readSettings(configPath);
+        const counties = { ...raw.counties };
+        for (const name of names) {
+          const current = Object.hasOwn(counties, name)
+            ? counties[name]
+            : undefined;
+          const enabled = command === "start" || current?.enabled === true;
+          if (command === "stop") {
+            if (!current) throw Error(`There is no county ${name}`);
+            counties[name] = { ...current, enabled: false };
+          } else if (current && !enabled && !existsSync(countyPath(name)))
+            delete counties[name];
+          else counties[name] = { ...(await readCounty(name)), enabled };
+        }
+        const next = { ...shared, counties };
+        const checked = check(next);
+        if (command !== "stop") checkClashes(checked, names, planned);
+        await use(next, checked);
+      });
+    },
+    /**
+     * Atomically replaces migrated legacy entries with one shared-input
+     * `dataGroups` entry in `config.applied.json` and `counties/<name>.yaml`,
+     * keeping `.legacy.bak` backups of every replaced county YAML file.
+     */
+    migrateLegacy(input: {
+      remove: string[];
+      targetName: string;
+      county: RawCounty;
+      planned?: Record<string, string[]>;
+    }): Promise<void> {
+      return serialize(async () => {
+        if (!committed)
+          throw Error(
+            "Settings are not committed yet; deferring legacy migration",
+          );
+        const releases = process.env.MINING_RELEASES;
+        if (releases && existsSync(join(releases, "pending")))
+          throw Error("Release pending; deferring legacy migration");
+        const counties = { ...raw.counties };
+        for (const name of input.remove) {
+          const cur = Object.hasOwn(counties, name)
+            ? counties[name]
+            : undefined;
+          if (!cur || cur.enabled !== true)
+            throw Error(`Legacy county ${name} is no longer active`);
           delete counties[name];
-        else counties[name] = { ...(await readCounty(name)), enabled };
-      }
-      const next = { ...shared, counties };
-      const checked = check(next);
-      if (command !== "stop") checkClashes(checked, names, planned);
-      await use(next, checked);
+        }
+        counties[input.targetName] = { ...input.county, enabled: true };
+        const next: RawConfig = { ...raw, counties };
+        const checked = check(next);
+        checkClashes(checked, [input.targetName], input.planned ?? {});
+
+        await mkdir(folder, { recursive: true, mode: 0o700 });
+        for (const name of input.remove) {
+          const oldPath = countyPath(name);
+          const backupPath = join(folder, name + ".legacy.bak");
+          if (existsSync(oldPath) && !existsSync(backupPath)) {
+            const oldText = await readFile(oldPath, "utf8");
+            await save(backupPath, oldText);
+          }
+        }
+        await save(
+          countyPath(input.targetName),
+          new Document(input.county).toString({ lineWidth: 0 }),
+        );
+        await use(next, checked);
+        for (const name of input.remove) {
+          if (name !== input.targetName)
+            await rm(countyPath(name), { force: true });
+        }
+      });
     },
     async status(): Promise<SettingsStatus> {
       const saved = await readdir(folder).catch(() => []);

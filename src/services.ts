@@ -21,10 +21,17 @@ import {
   type Config,
   type County,
   type PacingPolicy,
+  type RawConfig,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
+  cliConfigAutoEnabled,
+  type CliConfigsWatcher,
+} from "./cli-configs-watch.ts";
+import {
   fingerprintVerificationSubset,
+  isTransientPlanError,
+  pinnedCli,
   planCounty,
   planFingerprint,
   sourceWorkerKey,
@@ -32,6 +39,17 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
+import {
+  buildLegacyMigrationCandidate,
+  commitLegacyDbMigration,
+  groupEligibleLegacyCounties,
+  legacyEntriesDigest,
+  pendingMortgageDocs,
+  pendingPrepareTransforms,
+  type LegacyMigrationCandidate,
+  type LegacySourceSnapshot,
+} from "./legacy-migration.ts";
+import type { Settings } from "./settings.ts";
 import { configSwitcher, neverAdopted } from "./config-change.ts";
 import { countyDatabase } from "./county-migration.ts";
 import { canonicalCounty } from "./fips.ts";
@@ -121,6 +139,9 @@ export type ServiceOptions = {
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
+  cliConfigsWatcher?: CliConfigsWatcher;
+  rawConfig?: () => RawConfig;
+  migrateLegacySettings?: Settings["migrateLegacy"];
 };
 
 export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
@@ -147,6 +168,7 @@ export function services(
     collect: options?.collectGarbage,
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
+  const cliConfigs = options?.cliConfigsWatcher;
   const switchConfig = configSwitcher(root);
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
   async function readOwner(countyName: string) {
@@ -788,9 +810,11 @@ export function services(
         ): Promise<void> => {
           const key = name + "-" + stage;
           ctx.clear("busy:cli:" + key);
-          if (again) ctx.clear("after:" + key);
+          const paused = Boolean(await ctx.get("legacyPause:" + name));
+          if (again && (!paused || stage === "transform"))
+            ctx.clear("after:" + key);
           if (fetched) ctx.clear("after:" + name + "-transform");
-          if (again || fetched) await queueReconcile(ctx);
+          if (again || fetched || paused) await queueReconcile(ctx);
         },
       ),
       publishDone: r.handlers.object.exclusive(
@@ -800,6 +824,7 @@ export function services(
           { name }: { name: string },
         ): Promise<void> => {
           ctx.clear("publishing:" + name);
+          if (await ctx.get("legacyPause:" + name)) await queueReconcile(ctx);
         },
       ),
       done: r.handlers.object.exclusive(
@@ -808,6 +833,11 @@ export function services(
           ctx: r.ObjectContext,
           { name, again }: { name: string; again: boolean },
         ): Promise<void> => {
+          if (await ctx.get("legacyPause:" + name)) {
+            ctx.set("busy:" + name, "migrating");
+            await queueReconcile(ctx);
+            return;
+          }
           ctx.clear("busy:" + name);
           if (again) await queueReconcile(ctx);
         },
@@ -850,7 +880,7 @@ export function services(
                   ((await ctx.get<number>(key)) ?? 0) <= now
                 )
                   ctx.clear(key);
-                else busy = true;
+                else if ((await ctx.get(key)) !== "migrating") busy = true;
               }
               onHold = true;
               ctx.set("status", {
@@ -1238,6 +1268,550 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
+        // Trailing cli-configurations auto-refresh & unattended legacy migration.
+        // Placed after the existing loop and gated on a settled version pass so
+        // passes started by the previous release replay identically and a rolled-
+        // back release can never switch a county's config or adoption state.
+        const lastFleet = await ctx.get<{
+          version?: string;
+          draining?: boolean;
+        }>("status");
+        const versionSettled =
+          lastFleet?.version === runningVersion && !lastFleet.draining;
+        if (versionSettled) {
+          const REJECT_TTL_MS = 3_600_000;
+          const TRANSIENT_DEFER_MS = 5 * 60_000;
+          const MAX_PAUSE_MS = 12 * 3_600_000;
+          const now = await ctx.date.now();
+          const armedPauses = new Set<string>();
+          const releasePause = async (entryName: string) => {
+            ctx.clear("legacyPause:" + entryName);
+            ctx.clear(`after:${entryName}-prepare`);
+            ctx.clear(`after:${entryName}-publish`);
+            ctx.clear("publishNudge:" + entryName);
+            ctx.clear("migrDrainSent:" + entryName);
+            if ((await ctx.get("busy:" + entryName)) === "migrating")
+              ctx.clear("busy:" + entryName);
+          };
+
+          const autoEnabled = cliConfigs
+            ? await ctx.run("cli-config-auto", async () =>
+                cliConfigAutoEnabled(cfg.cliConfigurations),
+              )
+            : false;
+          if (cliConfigs && autoEnabled) {
+            // 1. Auto-pull cli-configurations updates for running dataGroups counties.
+            for (const [name, c] of Object.entries(cfg.counties)) {
+              if (!c.enabled || !isSharedInputCounty(c)) continue;
+              let fingerprint: string;
+              try {
+                fingerprint = planFingerprint(name, c);
+              } catch {
+                continue;
+              }
+              if (fingerprintVerificationSubset(fingerprint)) continue;
+              const existing = await ctx.get<PinnedCountyPlan>("plan:" + name);
+              const adopting = await ctx.get<PinnedCountyPlan>(
+                "adopting:" + name,
+              );
+              if (adopting || existing?.fingerprint !== fingerprint) continue;
+              const plan = existing.plan;
+              const rejected = await ctx.get<{
+                treeSha: string;
+                until: number;
+              }>("cliConfigRejected:" + name);
+              const activeRejectedTree =
+                rejected && rejected.until > now ? rejected.treeSha : null;
+              const refreshed = await ctx.run(
+                "check-cli-config:" + name,
+                async () => {
+                  try {
+                    // ponytail: watcher caches main head for 15 min without an
+                    // ancestry check; if a county was manually replanned at a
+                    // newer commit during that window, adoptConfig preserves
+                    // progress and moves forward on the next cache refresh.
+                    const tree = await cliConfigs.countyTree(
+                      plan.state,
+                      plan.scriptCounty,
+                    );
+                    if (!tree || tree.headSha === plan.configCommit)
+                      return null;
+                    const pinnedTreeSha = await cliConfigs.countyTreeAtCommit(
+                      plan.configCommit,
+                      plan.state,
+                      plan.scriptCounty,
+                    );
+                    if (!pinnedTreeSha || pinnedTreeSha === tree.countyTreeSha)
+                      return null;
+                    if (activeRejectedTree === tree.countyTreeSha) return null;
+                    const { cli } = await resolveSharedCli();
+                    try {
+                      const nextPlan = await planCounty(
+                        pinnedCli(cli, tree.headSha),
+                        name,
+                        c,
+                      );
+                      await validatePlannedCounty(cfg, name, c, nextPlan);
+                      return { nextPlan };
+                    } catch (e) {
+                      const msg = errText(e);
+                      if (!isTransientPlanError(msg)) {
+                        console.warn(
+                          `Skipping cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
+                          msg,
+                        );
+                        return { rejectedTreeSha: tree.countyTreeSha };
+                      }
+                      console.warn(
+                        `Deferring cli-configurations check for ${name}:`,
+                        msg,
+                      );
+                      return { deferTreeSha: tree.countyTreeSha };
+                    }
+                  } catch (e) {
+                    console.warn(
+                      `Deferring cli-configurations check for ${name}:`,
+                      errText(e),
+                    );
+                    return null;
+                  }
+                },
+              );
+              if (!refreshed) continue;
+              if ("rejectedTreeSha" in refreshed) {
+                ctx.set("cliConfigRejected:" + name, {
+                  treeSha: refreshed.rejectedTreeSha,
+                  until: now + REJECT_TTL_MS,
+                });
+              } else if ("deferTreeSha" in refreshed) {
+                ctx.set("cliConfigRejected:" + name, {
+                  treeSha: refreshed.deferTreeSha,
+                  until: now + TRANSIENT_DEFER_MS,
+                });
+              } else {
+                ctx.set("adopting:" + name, {
+                  plan: refreshed.nextPlan,
+                  fingerprint,
+                });
+                ctx.clear("cliConfigRejected:" + name);
+                await queueReconcile(ctx);
+              }
+            }
+
+            // 2. Unattended migration of legacy counties to dataGroups.
+            if (options?.migrateLegacySettings && options?.rawConfig) {
+              const eligibleLegacy = groupEligibleLegacyCounties(cfg);
+              for (const [fips, { canonical, entries }] of eligibleLegacy) {
+                const digest = legacyEntriesDigest(entries);
+                const rejected = await ctx.get<{
+                  treeSha: string;
+                  digest: string;
+                  until: number;
+                }>("legacyMigrRejected:" + fips);
+                const cached = await ctx.get<{
+                  treeSha: string;
+                  digest: string;
+                  candidate: LegacyMigrationCandidate;
+                }>("legacyMigrCandidate:" + fips);
+
+                const checked = await ctx.run(
+                  "check-legacy-migration:" + fips,
+                  async () => {
+                    try {
+                      const tree = await cliConfigs.countyTree(
+                        canonical.state,
+                        canonical.scriptCounty,
+                      );
+                      if (!tree) return null;
+                      if (
+                        cached?.treeSha === tree.countyTreeSha &&
+                        cached.digest === digest
+                      )
+                        return { reused: true as const };
+                      if (
+                        rejected &&
+                        rejected.until > now &&
+                        rejected.treeSha === tree.countyTreeSha &&
+                        rejected.digest === digest
+                      )
+                        return null;
+                      const { cli } = await resolveSharedCli();
+                      const res = await buildLegacyMigrationCandidate({
+                        cfg,
+                        rawConfig: options.rawConfig!(),
+                        canonical,
+                        entries,
+                        headSha: tree.headSha,
+                        countyTreeSha: tree.countyTreeSha,
+                        cli,
+                      });
+                      if (res.kind === "transient")
+                        return { defer: tree.countyTreeSha };
+                      if (res.kind === "incompatible")
+                        return { reject: tree.countyTreeSha };
+                      return { candidate: res.candidate };
+                    } catch (e) {
+                      console.warn(
+                        `Deferring legacy migration check for ${fips}:`,
+                        errText(e),
+                      );
+                      return null;
+                    }
+                  },
+                );
+                if (!checked) continue;
+                if ("defer" in checked) {
+                  ctx.set("legacyMigrRejected:" + fips, {
+                    treeSha: checked.defer,
+                    digest,
+                    until: now + TRANSIENT_DEFER_MS,
+                  });
+                  continue;
+                }
+                if ("reject" in checked) {
+                  ctx.set("legacyMigrRejected:" + fips, {
+                    treeSha: checked.reject,
+                    digest,
+                    until: now + REJECT_TTL_MS,
+                  });
+                  ctx.clear("legacyMigrCandidate:" + fips);
+                  continue;
+                }
+                const candidate =
+                  "reused" in checked ? cached!.candidate : checked.candidate;
+                if (!("reused" in checked))
+                  ctx.set("legacyMigrCandidate:" + fips, {
+                    treeSha: candidate.countyTreeSha,
+                    digest,
+                    candidate,
+                  });
+                const entryNames = candidate.entries.map((e) => e.name);
+
+                // Phase 1a: For legacy archive/mortgage entries, wait for
+                // DocumentLedger queues, HarvestCounty gaps, and active recent
+                // windows to settle. Not adding to `armedPauses` ensures any
+                // previously armed pause is released by the sweep below so
+                // HarvestCounty can resume and drain them.
+                let archiveSettling = false;
+                const snapshots: Record<string, LegacySourceSnapshot> = {};
+                for (const entry of candidate.entries) {
+                  if (entry.config.prepare) continue;
+                  const harvestProgress = await ctx
+                    .objectClient(county, entry.name)
+                    .status();
+                  const gaps = await ctx
+                    .objectClient(county, entry.name)
+                    .gaps();
+                  const ledgerCounts = await ctx
+                    .objectClient(ledger, entry.name)
+                    .status();
+                  const pendingRows = ledgerCounts
+                    ? ledgerCounts.recent +
+                      ledgerCounts.history +
+                      ledgerCounts.recovery +
+                      ledgerCounts.delayed +
+                      ledgerCounts.review
+                    : 0;
+                  if (
+                    pendingRows > 0 ||
+                    gaps.length > 0 ||
+                    harvestProgress?.recent
+                  ) {
+                    archiveSettling = true;
+                    break;
+                  }
+                  const harvestCursor = entry.config.backfill
+                    ? await ctx
+                        .objectClient(county, entry.name)
+                        .cursor(entry.config.backfill.pass)
+                    : null;
+                  snapshots[entry.name] = { harvestProgress, harvestCursor };
+                }
+                if (archiveSettling) continue;
+
+                const rejectCandidate = () => {
+                  for (const name of entryNames) armedPauses.delete(name);
+                  ctx.set("legacyMigrRejected:" + fips, {
+                    treeSha: candidate.countyTreeSha,
+                    digest,
+                    until: now + REJECT_TTL_MS,
+                  });
+                  ctx.clear("legacyMigrCandidate:" + fips);
+                };
+
+                // Check pause deadline and hold pause on new legacy fetches/nudges
+                // so a stuck drain never stalls fetching indefinitely.
+                const pauseSince = new Map<string, number | null>();
+                for (const entry of candidate.entries)
+                  pauseSince.set(
+                    entry.name,
+                    await ctx.get<number>("legacyPause:" + entry.name),
+                  );
+                if (
+                  [...pauseSince.values()].some(
+                    (since) => since !== null && now - since > MAX_PAUSE_MS,
+                  )
+                ) {
+                  rejectCandidate();
+                  continue;
+                }
+                for (const entry of candidate.entries) {
+                  armedPauses.add(entry.name);
+                  counties[entry.name] = "migrating";
+                  if (pauseSince.get(entry.name) === null)
+                    ctx.set("legacyPause:" + entry.name, now);
+                  if (entry.config.prepare) {
+                    ctx.set(`after:${entry.name}-prepare`, now + 86400000);
+                    ctx.set(`after:${entry.name}-publish`, now + 86400000);
+                  } else {
+                    if ((await ctx.get("busy:" + entry.name)) !== true)
+                      ctx.set("busy:" + entry.name, "migrating");
+                    ctx.set("publishNudge:" + entry.name, now + 86400000);
+                  }
+                }
+
+                let legacyBusy = false;
+                for (const entry of candidate.entries) {
+                  if (entry.config.prepare) {
+                    for (const stage of ["prepare", "transform", "publish"]) {
+                      const key = `busy:cli:${entry.name}-${stage}`;
+                      const until = await ctx.get<number>(key);
+                      if (until && until > now) legacyBusy = true;
+                      else if (until) ctx.clear(key);
+                    }
+                  } else {
+                    if ((await ctx.get("busy:" + entry.name)) === true)
+                      legacyBusy = true;
+                    const pubBusy = await ctx.get<number>(
+                      "publishing:" + entry.name,
+                    );
+                    if (pubBusy && now - pubBusy < 86400000) legacyBusy = true;
+                  }
+                }
+                if (legacyBusy) continue;
+
+                // Phase 1b: Drain untransformed raw downloads. The main loop
+                // already dispatches MiningWorker/*-transform respecting `after:`
+                // backoff; for archive/mortgage we dispatch MortgagePublisher.
+                let drainingRaw = false;
+                let blockedRaw = false;
+                let deferredRaw = false;
+                for (const entry of candidate.entries) {
+                  if (entry.config.prepare) {
+                    const pending = await ctx.run(
+                      "legacy-pending-prepare:" + entry.name,
+                      async () => {
+                        try {
+                          return await pendingPrepareTransforms(root, entry);
+                        } catch (e) {
+                          console.warn(
+                            `Deferring pending-prepare check for ${entry.name}:`,
+                            errText(e),
+                          );
+                          return -1;
+                        }
+                      },
+                    );
+                    if (pending < 0) {
+                      deferredRaw = true;
+                      break;
+                    }
+                    if (pending > 0) {
+                      if (!entry.config.prepare.transform) {
+                        blockedRaw = true;
+                        break;
+                      }
+                      drainingRaw = true;
+                    }
+                  } else {
+                    const docState = await ctx.run(
+                      "legacy-pending-mortgage:" + entry.name,
+                      async () => {
+                        try {
+                          return await pendingMortgageDocs(
+                            root,
+                            archive,
+                            entry,
+                          );
+                        } catch (e) {
+                          console.warn(
+                            `Deferring pending-mortgage check for ${entry.name}:`,
+                            errText(e),
+                          );
+                          return "deferred" as const;
+                        }
+                      },
+                    );
+                    if (docState === "deferred") {
+                      deferredRaw = true;
+                      break;
+                    }
+                    if (docState === "blocked") {
+                      blockedRaw = true;
+                      break;
+                    }
+                    if (docState === "needs-build") {
+                      const pubStatus = await ctx
+                        .objectClient(publisher, entry.name)
+                        .status();
+                      const lastAttempt =
+                        "lastAttempt" in pubStatus
+                          ? (pubStatus.lastAttempt ?? 0)
+                          : 0;
+                      const sentAt = await ctx.get<number>(
+                        "migrDrainSent:" + entry.name,
+                      );
+                      if (
+                        pubStatus.stage === "transform" ||
+                        pubStatus.stage === "assemble"
+                      ) {
+                        drainingRaw = true;
+                      } else if (
+                        sentAt &&
+                        now - sentAt < 86400000 &&
+                        lastAttempt < sentAt
+                      ) {
+                        drainingRaw = true;
+                      } else if (
+                        sentAt &&
+                        lastAttempt >= sentAt &&
+                        (pubStatus.stage === "blocked" ||
+                          pubStatus.stage === "failed")
+                      ) {
+                        blockedRaw = true;
+                        break;
+                      } else {
+                        ctx.set("migrDrainSent:" + entry.name, now);
+                        ctx
+                          .objectSendClient(publisher, entry.name)
+                          .run({ dryRun: true });
+                        drainingRaw = true;
+                      }
+                    }
+                  }
+                }
+                if (blockedRaw) {
+                  rejectCandidate();
+                  continue;
+                }
+                if (drainingRaw || deferredRaw) continue;
+
+                // Phase 2: Snapshot prepare cursors, check owner marker before
+                // seeding DB, write adoption hints, and update settings.
+                for (const entry of candidate.entries) {
+                  if (!entry.config.prepare) continue;
+                  const prepareStatus =
+                    (await ctx
+                      .objectClient(mining, entry.name + "-prepare")
+                      .status()) ?? undefined;
+                  snapshots[entry.name] = { prepareStatus };
+                }
+
+                const plannedByCounty: Record<string, string[]> = {};
+                for (const [otherName, otherCfg] of Object.entries(
+                  cfg.counties,
+                )) {
+                  if (!otherCfg.enabled || !isSharedInputCounty(otherCfg))
+                    continue;
+                  const p = await ctx.get<PinnedCountyPlan>(
+                    "plan:" + otherName,
+                  );
+                  if (p)
+                    plannedByCounty[otherName] = Object.keys(p.plan.sources);
+                }
+                plannedByCounty[candidate.targetName] = Object.keys(
+                  candidate.plan.sources,
+                );
+
+                const committed = await ctx.run(
+                  "commit-legacy-migration:" + fips,
+                  async () => {
+                    try {
+                      // Check owner marker before writing the county DB so a
+                      // conflict never leaves a half-migrated DB behind.
+                      const assigned = await archive.get(
+                        ownerKey(candidate.targetName),
+                      );
+                      if (
+                        assigned &&
+                        !assigned.equals(ownerMarker(candidate.checkedCounty))
+                      )
+                        throw Error(
+                          "Owner marker mismatch for " + candidate.targetName,
+                        );
+                      await commitLegacyDbMigration({
+                        root,
+                        candidate,
+                        snapshots,
+                        now,
+                      });
+                      if (!assigned)
+                        await archive.put(
+                          ownerKey(candidate.targetName),
+                          ownerMarker(candidate.checkedCounty),
+                        );
+                      await options.migrateLegacySettings!({
+                        remove: entryNames,
+                        targetName: candidate.targetName,
+                        county: candidate.rawCounty,
+                        planned: plannedByCounty,
+                      });
+                      return { ok: true as const };
+                    } catch (e) {
+                      const msg = errText(e);
+                      const transient =
+                        msg.includes("Release pending") ||
+                        msg.includes("Settings are not committed yet");
+                      console.warn(
+                        `Legacy migration ${transient ? "deferred" : "rejected"} for ${fips}:`,
+                        msg,
+                      );
+                      return { ok: false as const, transient };
+                    }
+                  },
+                );
+                if (!committed.ok) {
+                  if (!committed.transient) rejectCandidate();
+                  continue;
+                }
+
+                const fp = planFingerprint(
+                  candidate.targetName,
+                  candidate.checkedCounty,
+                );
+                ctx.set("plan:" + candidate.targetName, {
+                  plan: candidate.plan,
+                  fingerprint: fp,
+                });
+                ctx.clear("legacyMigrRejected:" + fips);
+                ctx.clear("legacyMigrCandidate:" + fips);
+                for (const oldName of entryNames) {
+                  armedPauses.delete(oldName);
+                  await releasePause(oldName);
+                  for (const stage of ["prepare", "transform", "publish"])
+                    ctx.clear(`busy:cli:${oldName}-${stage}`);
+                  ctx.clear(`after:${oldName}-transform`);
+                  ctx.clear("publishing:" + oldName);
+                }
+                await queueReconcile(ctx);
+              }
+            }
+          }
+
+          // Sweep any legacyPause:* not actively armed on this pass (e.g.
+          // unsettled archive queue, rejected/failed migration, expired pause,
+          // removed entry, shrunk subset, or cliConfigurations flipped false).
+          let releasedAny = false;
+          for (const key of await ctx.stateKeys()) {
+            if (!key.startsWith("legacyPause:")) continue;
+            const pausedName = key.slice("legacyPause:".length);
+            if (armedPauses.has(pausedName)) continue;
+            await releasePause(pausedName);
+            releasedAny = true;
+          }
+          if (releasedAny) await queueReconcile(ctx);
+        }
+
         const settings: Record<string, string> = {};
         for (const [name, c] of Object.entries(cfg.counties))
           if (c.enabled) settings[name] = settingsOf({ ...c, county: name });

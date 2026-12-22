@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { createCliConfigsWatcher } from "./cli-configs-watch.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
@@ -64,6 +65,9 @@ export async function start({
   await upgradeCountyDbs(workRoot(serviceOptions), serviceOptions?.diskProbe);
   const runtime = services(initial, ingress, load, {
     admin,
+    cliConfigsWatcher: createCliConfigsWatcher(),
+    rawConfig: settings.raw,
+    migrateLegacySettings: settings.migrateLegacy,
     ...serviceOptions,
   });
   const server = createServer(

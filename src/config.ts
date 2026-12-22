@@ -438,6 +438,10 @@ export type GarbageCollectionConfig = z.infer<typeof garbageCollection>;
 
 const schema = z.strictObject({
   platform: z.union([z.boolean(), updatesSchema]).optional(),
+  // Automatically pull updates from elephant-xyz/cli-configurations (new
+  // commits for running dataGroups counties, and unattended migration from
+  // legacy configs when a Manifest v1 lands). On by default; set false to opt out.
+  cliConfigurations: z.boolean().optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
   // Send a status heartbeat per county to HEARTBEAT_URL. On unless set to
@@ -807,7 +811,7 @@ export function checkInteractiveIsolation(
   }
 }
 
-type RawCounty = Record<string, unknown> & {
+export type RawCounty = Record<string, unknown> & {
   enabled?: unknown;
   publish?: { dryRun?: unknown };
 };

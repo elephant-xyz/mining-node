@@ -290,6 +290,15 @@ export function parseCountyPlan(
   };
 }
 
+const CLI_PLAN_EXEC_PREFIX = "Unsupported or failed CLI prepare --plan:";
+
+/**
+ * Whether an error thrown by `planCounty` looks like a transient CLI execution
+ * failure rather than a deterministic manifest or schema incompatibility.
+ */
+export const isTransientPlanError = (message: string) =>
+  message.startsWith(CLI_PLAN_EXEC_PREFIX);
+
 export async function planCounty(
   cli: Cli,
   name: string,
@@ -310,7 +319,7 @@ export async function planCounty(
   try {
     result = await cli(args, timeoutMs);
   } catch (e) {
-    throw Error("Unsupported or failed CLI prepare --plan: " + String(e));
+    throw Error(`${CLI_PLAN_EXEC_PREFIX} ${String(e)}`);
   }
   if (!result.ok)
     throw Error("CLI prepare --plan failed: " + short(result.report));
