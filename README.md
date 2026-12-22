@@ -4,6 +4,24 @@ The first release discovers mortgage recordings, downloads PDFs or page images, 
 
 ## Standalone installation
 
+### One-line install on a Mac
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
+```
+
+GitHub is the only account it needs. The script:
+
+1. Installs Homebrew if it is missing (this asks for your Mac password).
+2. Installs the GitHub CLI if it is missing and, if you are not signed in, runs `gh auth login`. Log in with a browser or paste a token with the `repo` scope. The node opens its Atlas pull requests with this login, so the account needs write access to `elephant-xyz/atlas`; the script warns if it lacks it.
+3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
+4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
+5. Asks for a node name (default: the Mac's name; or set `ELEPHANT_NODE_ID`), writes `config.yaml` and runs `deploy/install-macos.sh`.
+
+The node's launch agent reads `gh auth token` each time it starts, so no token is stored in its files. An `ATLAS_GITHUB_TOKEN` set in the agent's environment takes precedence. Running the script again on an installed node only checks the GitHub login: the node updates itself.
+
+To install by hand instead, follow the steps below.
+
 Use Node.js 24.10+ and Restate Server 1.8.1. In a private working directory, keep the settings that all counties share in `config.yaml`. Its `counties` stays empty: [each county has a file of its own](#settings-files-and-commands).
 
 ```yaml
