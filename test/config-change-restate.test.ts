@@ -13,7 +13,7 @@ import {
   requests,
   steps,
 } from "../src/county-schema.ts";
-import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
+import { HEARTBEAT_URL, heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import {
@@ -108,7 +108,7 @@ test(
           nodeId: "studio",
           platform: false,
           storage: { provider: "filesystem", root },
-          heartbeat: { url: "https://beats.test/", ipAddress: "203.0.113.7" },
+          heartbeat: { ipAddress: "203.0.113.7" },
           counties,
         }),
       );
@@ -137,11 +137,11 @@ test(
 
     // What the dashboard gets, all the time.
     const highest: Record<string, number> = {};
-    const beat = heartbeats(ingress, load, dbs, "key", (async (
+    const beat = heartbeats(ingress, load, dbs, (async (
       url: string,
       init: RequestInit,
     ) => {
-      if (!url.startsWith("https://beats.test")) return fetch(url, init);
+      if (url !== HEARTBEAT_URL) return fetch(url, init);
       const { input } = JSON.parse(String(init.body)) as { input: Heartbeat };
       for (const [name, stage] of Object.entries(input.stages ?? {})) {
         const done = "done_count" in stage ? stage.done_count! : 0;

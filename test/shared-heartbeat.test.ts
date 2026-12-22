@@ -31,7 +31,12 @@ import {
   steps,
 } from "../src/county-schema.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
-import { heartbeats, type Heartbeat, type Status } from "../src/heartbeat.ts";
+import {
+  HEARTBEAT_URL,
+  heartbeats,
+  type Heartbeat,
+  type Status,
+} from "../src/heartbeat.ts";
 import {
   planFingerprint,
   type CountyPlan,
@@ -82,7 +87,6 @@ import {
   writeOwner,
 } from "./shared-input-harness.ts";
 
-const HB_URL = "https://hb.example.org/invocations";
 const IDLE_SITE = { leases: {}, next: 0, day: 1, count: 1 };
 
 function countStage(stage: NonNullable<Heartbeat["stages"]>["transform"]) {
@@ -115,10 +119,10 @@ const ingressPoster =
     return (await res.json()) as T | null;
   };
 
-function fakeHbSink(hbUrl = "https://fake-hb.local/invocations") {
+function fakeHbSink() {
   const sent: { raw: string; beat: Heartbeat }[] = [];
   const send = (async (url: string, init: RequestInit) => {
-    if (url === hbUrl) {
+    if (url === HEARTBEAT_URL) {
       const raw = String(init.body);
       sent.push({ raw, beat: JSON.parse(raw).input as Heartbeat });
       return Response.json({});
@@ -133,7 +137,7 @@ function makeSharedConfig(counties: Record<string, unknown>): Config {
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root: "/tmp/test-shared-hb" },
-      heartbeat: { url: HB_URL, ipAddress: "203.0.113.7" },
+      heartbeat: { ipAddress: "203.0.113.7" },
       counties,
     }),
   );
@@ -419,12 +423,11 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
     "http://ingress",
     async () => cfg,
     ingress.countyDbs,
-    "secret-k",
     ingress.send,
   )();
   assert.equal(res.length, 3);
   for (const item of ingress.sent) {
-    assert.equal(item.headers["x-api-key"], "secret-k");
+    assert.equal("x-api-key" in item.headers, false);
   }
 
   const byGroup = new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));
@@ -645,7 +648,6 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     assert.equal(ingress.sent.length, 1);
@@ -834,7 +836,6 @@ test("bulk assembly prevents false completion while delayed or failing, scales t
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     assert.equal(ingress.sent.length, 1);
@@ -1073,7 +1074,6 @@ test("mixed-source and mixed-topology counties isolate transitive failures and a
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     return new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));
@@ -1157,7 +1157,6 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     assert.equal(ingress.sent.length, 1);
@@ -1433,7 +1432,6 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
       },
     });
 
-  const apiKey = "super-secret-hb-key-12345";
   let mode: "fail-tax-and-sales" | "ok" = "fail-tax-and-sales";
   let pinned: PinnedCountyPlan | null = null;
   const ingress = fakeIngress(
@@ -1465,7 +1463,6 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
     "http://ingress",
     async () => makeCfg(),
     ingress.countyDbs,
-    apiKey,
     ingress.send,
   );
 
@@ -1513,7 +1510,6 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
   assert.equal(r4.length, 3);
   for (const item of ingress.sent) {
     assert.equal(item.beat.status, "BLOCKED");
-    assert.ok(!item.raw.includes(apiKey));
     assert.ok(!item.raw.includes("secret_token"));
     assert.equal(item.beat.source, "https://assessor.pinal.example.org/");
   }
@@ -1610,7 +1606,6 @@ test(
         nodeId: "studio",
         storage: { provider: "filesystem", root },
         heartbeat: {
-          url: "https://fake-hb.local/invocations",
           ipAddress: "203.0.113.7",
         },
         counties: {
@@ -1699,13 +1694,7 @@ test(
 
     const hbSink = fakeHbSink();
     const load = () => appliedSettings(configPath);
-    const beat = heartbeats(
-      ingress,
-      load,
-      countyDbs(root),
-      "hb-key",
-      hbSink.send,
-    );
+    const beat = heartbeats(ingress, load, countyDbs(root), hbSink.send);
 
     await beat();
     const byGroup1 = new Map(
@@ -1811,7 +1800,7 @@ async function setupRealPublisherHeartbeat(
       JSON.stringify({
         nodeId: "studio",
         storage: { provider: "filesystem", root },
-        heartbeat: { url: HB_URL, ipAddress: "203.0.113.7" },
+        heartbeat: { ipAddress: "203.0.113.7" },
         counties: {
           pinal: { enabled: true, owner: "studio", ...countyCfg() },
           ...extraCounties,
@@ -1946,7 +1935,6 @@ async function setupRealPublisherHeartbeat(
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     assert.equal(ingress.sent.length, 1);
@@ -2418,7 +2406,6 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     return new Map(ingress.sent.map((s) => [s.beat.data_group, s.beat]));
@@ -2740,14 +2727,12 @@ test("rejections, blocks and retries preserve valid progress without exposing ou
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "hb-secret",
       ingress.send,
     )();
     for (const item of ingress.sent) {
       assert.ok(!item.raw.includes("INCOMPATIBLE_HANDLER"));
       assert.ok(!item.raw.includes("s-" + "9".repeat(64)));
       assert.ok(!item.raw.includes("private-secret-token"));
-      assert.ok(!item.raw.includes("hb-secret"));
     }
     return new Map(
       ingress.sent.map((s) => [
@@ -2873,7 +2858,6 @@ test("record outcomes never block a group whose mining can still advance", async
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     return ingress.sent[0].beat;
@@ -2985,7 +2969,6 @@ test("a county whose progress is still being moved reports its last state, never
       "http://ingress",
       async () => cfg,
       ingress.countyDbs,
-      "k",
       ingress.send,
     )();
     assert.equal(ingress.sent.length, 1);
@@ -3039,7 +3022,6 @@ test("a county whose database cannot be read is blocked and reports no counts", 
     "http://ingress",
     async () => cfg,
     countyDbs(root),
-    "k",
     ingress.send,
   )();
   assert.ok(ingress.sent.length > 0);
@@ -3133,7 +3115,6 @@ test(
         nodeId: "studio",
         storage: { provider: "filesystem", root },
         heartbeat: {
-          url: "https://fake-hb.local/invocations",
           ipAddress: "203.0.113.7",
         },
         counties: {
@@ -3214,18 +3195,11 @@ test(
 
     const hbSink = fakeHbSink();
     const load = () => appliedSettings(configPath);
-    const beat = heartbeats(
-      ingress,
-      load,
-      countyDbs(root),
-      "restate-hb-secret",
-      hbSink.send,
-    );
+    const beat = heartbeats(ingress, load, countyDbs(root), hbSink.send);
 
     const assertNoLeaks = () => {
       for (const item of hbSink.sent) {
         for (const forbidden of [
-          "restate-hb-secret",
           "NO_QUALIFYING_SALE",
           "NO_HOUSE_NUMBER",
           "RETRY_EXHAUSTED",
