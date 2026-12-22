@@ -924,10 +924,14 @@ export function services(
               for (const key of await ctx.stateKeys())
                 if (held.some((prefix) => key.startsWith(prefix)))
                   ctx.clear(key);
-              ctx.objectSendClient(migration.definition, fips).migrate({
-                county: { state: c.state, ...canonical },
-                requestedAt: now,
-              });
+              // After one whole pass of this version, so that a release which
+              // fails its startup check is rolled back with nothing moved.
+              const last = await ctx.get<{ version?: string }>("status");
+              if (last?.version === runningVersion)
+                ctx.objectSendClient(migration.definition, fips).migrate({
+                  county: { state: c.state, ...canonical },
+                  requestedAt: now,
+                });
               counties[name] = "migrating";
               continue;
             }

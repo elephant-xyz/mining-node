@@ -314,6 +314,36 @@ test("a joined dataset moves with its sources, snapshot and position", async (t)
   );
 });
 
+/** As if this many calls ended between saving the record and the index. */
+function fallBehind(node: Awaited<ReturnType<typeof oldNode>>, steps: number) {
+  for (let i = 0; i < steps; i++) {
+    let id = "";
+    const done = (r: Json) =>
+      Object.keys(r).find((key) => r[key] === "completed");
+    node.edit(
+      "DatasetTracker",
+      "recState:%",
+      (r) => {
+        id = done(r)!;
+        r[id] = "running";
+      },
+      (r) => !!done(r),
+    );
+    node.edit("DatasetTracker", "counts", ({ transforms }) => {
+      transforms[id].completed--;
+      transforms[id].running++;
+    });
+  }
+}
+
+test("the index may be behind by one step per transform", async (t) => {
+  const node = await oldNode(t);
+  fallBehind(node, 3);
+  const result = await node.migrate();
+  assert.deepEqual(result.samples ?? [], []);
+  assert.equal(result.state, "migrated");
+});
+
 // What the previous release can leave: any phase, any optional field.
 for (const [name, job, assembly] of [
   ["staging", { phase: "stage", sourceIdx: 1, sourceOffset: 25 }],
@@ -427,6 +457,19 @@ test("leftover calls of this county are stopped first, and no others", async (t)
       .all()
       .map((r) => r.id),
     ["read", "other", "other-wake", "other-clean", "fleet", "this"],
+  );
+});
+
+test("an unreadable record does not stop another county's calls", async (t) => {
+  const node = await oldNode(t);
+  const other = "s-" + "0".repeat(64);
+  node.admin
+    .exec(`INSERT INTO state VALUES ('InputArchive', '${other}', 'record', NULL);
+    INSERT INTO sys_invocation VALUES ('c', 'InputCleanup', '${other}', 'cleanup', 'running', NULL)`);
+  await assert.rejects(node.migrate(), /Unreadable value/);
+  assert.equal(
+    node.admin.prepare("SELECT status FROM sys_invocation").get()!.status,
+    "running",
   );
 });
 
@@ -827,20 +870,7 @@ const damage: [
     "DatasetTracker",
     /differs in status/,
     pinal,
-    (n) => {
-      n.edit(
-        "DatasetTracker",
-        "recState:%",
-        (r) => void (r.county = "failed"),
-        (r) => r.county === "completed",
-      );
-      n.edit(
-        "DatasetTracker",
-        "recState:%",
-        (r) => void (r.county = "failed"),
-        (r) => r.county === "completed",
-      );
-    },
+    (n) => fallBehind(n, 4),
   ],
   [
     "a lost index",
@@ -954,7 +984,7 @@ test("the second reading catches what changed after the copy", async (t) => {
   addRevision(B);
   let readings = 0;
   node.beforeQuery((sql) => {
-    if (!sql.includes("'InputArchive' AND key") || sql.includes("sys_inv"))
+    if (!sql.includes("= 'InputArchive' AND") || sql.includes("sys_inv"))
       return;
     if (++readings !== 2) return;
     node.edit(
@@ -1354,6 +1384,8 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
     ["busy:cli:source:other~assessor", Number.MAX_SAFE_INTEGER],
   ]);
   fleet.stores.set("HarvestFleet::studio", state);
+  // A release that fails its first pass is rolled back: nothing has moved yet.
+  assert.deepEqual(await fleet.reconcile(), { county: "migrating", sent: [] });
   assert.deepEqual(await fleet.reconcile(), {
     county: "migrating",
     sent: ["CountyDatabase.migrate"],
@@ -1384,6 +1416,7 @@ test("a failed migration says why, holds the county and is tried again", async (
     (r) => void (r.transforms.tax.completed += 3),
   );
   await fleet.reconcile();
+  await fleet.reconcile();
   const failed = await fleet.sendMigrate();
   assert.equal(failed.state, "failed");
   assert.equal(failed.differences, 1);
@@ -1405,6 +1438,7 @@ test("a failed migration says why, holds the county and is tried again", async (
 test("an unreadable store is reported, not thrown", async (t) => {
   const fleet = await fleetOf(t);
   fleet.admin.exec("DROP TABLE sys_invocation");
+  await fleet.reconcile();
   await fleet.reconcile();
   const status = await fleet.sendMigrate();
   assert.equal(status.state, "failed");

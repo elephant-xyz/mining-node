@@ -37,6 +37,7 @@ import * as tables from "./county-schema.ts";
 import { errText, type AssemblyJobState } from "./dataset-dispatch.ts";
 import {
   assembleConsumerId,
+  buildConsumer,
   assertArchiveRef,
   normalizeTransformCounts,
   sourceArchiveKey,
@@ -349,7 +350,7 @@ const keyStartsWith = (prefix: string, column = "service_key") =>
 
 // Quotes are escaped inside text, so this only finds the record's own county.
 const recordOf = (fips: string) =>
-  `key = 'record' AND (value_utf8 IS NULL OR value_utf8 LIKE '%"fips":"${fips}"%')`;
+  `key = 'record' AND value_utf8 LIKE '%"fips":"${fips}"%'`;
 
 async function* oldState(admin: string, service: string, where: string) {
   for await (const row of query<{
@@ -483,7 +484,8 @@ async function readOldStores(
     for await (const { key, value } of oldState(
       o.admin,
       "InputArchive",
-      recordOf(fips),
+      // One that cannot be read may belong to this county, so it is reported.
+      `(${recordOf(fips)} OR value_utf8 IS NULL)`,
     )) {
       const { archiveId, county, archive, consumers, cleanup, ...record } =
         value as InputArchiveRecord;
@@ -644,7 +646,8 @@ async function readOldStores(
       }
       metas.push(meta);
       sameCounty("DatasetTracker", key, meta.county);
-      if (tracker.behind > 1) wrong("differs in status");
+      // Stopping one call can let the next one start and be stopped as well.
+      if (tracker.behind > tracker.tallies.size) wrong("differs in status");
       if (
         !tracker.records.matches(counts.readyRecords) ||
         tracker.states < counts.readyRecords ||
@@ -1086,16 +1089,9 @@ async function readOldStores(
       });
       for (const reader of readers)
         insert(tables.steps, {
-          ...reader,
+          ...buildConsumer(reader, registeredAt),
           archiveId,
           configCommit,
-          consumerId:
-            reader.kind === "transform"
-              ? transformConsumerId(reader.datasetId, reader.transformId)
-              : assembleConsumerId(reader.datasetId),
-          status: reader.kind === "transform" ? "ready" : "pending",
-          attempts: 0,
-          updatedAt: registeredAt,
         });
       return true;
     }

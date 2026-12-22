@@ -748,7 +748,7 @@ Each shared-mode county keeps its progress in one SQLite database, `data/countie
 
 Releases before this one kept that progress in Restate objects and in files under `data/prepare-sources`. The first time the fleet meets such a county it moves the progress over, one county at a time:
 
-1. The county shows `migrating` in the fleet status and gets no other work.
+1. The county shows `migrating` in the fleet status and gets no other work. The move starts after the new version's first complete fleet pass, so a release that fails its startup check has moved nothing.
 2. Its unfinished calls from the previous release are stopped. A publisher that is running is waited for; one that only keeps failing to resume is stopped.
 3. The old progress is copied, then read a second time and compared with the copy, field by field and in both directions. ZIP files that should exist are checked for their size.
 4. Only an exact match marks the county as migrated, and work starts at once.
@@ -761,7 +761,7 @@ curl -sS -X POST "http://127.0.0.1:18080/CountyDatabase/04021/status"
 
 | `state`    | Meaning                                                                                                                                                                                                              |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `running`  | Being copied and compared. A county with 500,000 records takes minutes.                                                                                                                                              |
+| `running`  | Being copied and compared. A county with 500,000 records can take 15 minutes.                                                                                                                                        |
 | `waiting`  | A publisher is still at work, or old calls were still arriving. Tried again on a later fleet pass.                                                                                                                   |
 | `failed`   | `reason` says why. `differences` counts what did not match and `samples` lists the first 20, as store, id and field names. The county stays stopped and is tried again on a later fleet pass, at most once a minute. |
 | `migrated` | Done. `counts` holds the rows per table.                                                                                                                                                                             |
