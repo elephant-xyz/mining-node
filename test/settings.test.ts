@@ -369,6 +369,21 @@ test("a county the fleet would refuse beside a running one is not started", asyn
   assert.equal(await settings.load(), before);
 });
 
+test("a running county that the fleet already refuses does not hold up the others", async (t) => {
+  // No earlier release refused this name before the county's first plan.
+  const { settings } = await upgraded(
+    t,
+    SINGLE_FILE.replace(
+      "  sacramento:\n    enabled: false",
+      "  nowhere:\n    enabled: true",
+    ),
+  );
+  await settings.change("start", ["cobb"]);
+  await settings.change("apply", ["pinal"]);
+  await settings.change("apply", []);
+  assert.equal((await settings.load()).counties.cobb.enabled, true);
+});
+
 test("status shows what runs and which files are not applied, without their settings", async (t) => {
   const { config, countyFile, settings } = await upgraded(t);
   const { counties } = await settings.load();

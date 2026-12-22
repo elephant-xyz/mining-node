@@ -82,14 +82,25 @@ function checkClashes(
   const candidates = Object.fromEntries(
     Object.entries(counties).filter(([name]) => changed.includes(name)),
   );
-  for (const [name, c] of Object.entries(counties))
-    if (c.enabled && isSharedInputCounty(c))
+  for (const [name, c] of Object.entries(counties)) {
+    if (!c.enabled || !isSharedInputCounty(c)) continue;
+    const beside = (others: Config["counties"]) =>
       checkOtherCounties(
-        { counties: changed.includes(name) ? counties : candidates },
+        { counties: others },
         name,
         c,
         planned[name] ?? Object.keys(c.sources),
       );
+    if (changed.includes(name)) beside(counties);
+    else {
+      try {
+        beside({});
+      } catch {
+        continue; // The fleet refuses this one already, whatever changes.
+      }
+      beside(candidates);
+    }
+  }
 }
 
 export type Command = "start" | "stop" | "apply";
