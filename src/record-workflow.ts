@@ -211,6 +211,24 @@ export function nextRecords(
   return [...found.values()];
 }
 
+export const runnableSteps = (
+  db: CountyDb,
+  plan: CountyPlan,
+  archiveId: string,
+  now: number,
+) =>
+  db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(
+      and(
+        eq(steps.archiveId, archiveId),
+        // The + keeps SQLite off steps_progress, as in updateCatchUp().
+        sql`+${steps.configCommit} = ${plan.configCommit}`,
+        or(...runnableAt(now)),
+      ),
+    );
+
 /** The record and its transforms to run now, in plan order. */
 function readJob(
   db: CountyDb,
@@ -227,16 +245,7 @@ function readJob(
   if (!record) return null;
   const active = activeTransforms(db, plan);
   const runnable = new Set(
-    db
-      .select({ consumerId: steps.consumerId })
-      .from(steps)
-      .where(
-        and(
-          eq(steps.archiveId, archiveId),
-          eq(steps.configCommit, plan.configCommit),
-          or(...runnableAt(now)),
-        ),
-      )
+    runnableSteps(db, plan, archiveId, now)
       .all()
       .concat(dueRedos(db, plan, active, now, { archiveId }))
       .map((s) => s.consumerId),
