@@ -155,16 +155,37 @@ type Picked = {
   state: "ready" | "pending" | "withoutInput" | "unfinished";
 };
 
+function checkRecordKeys(
+  db: CountyDb,
+  { configCommit }: CountyPlan,
+  target: Target,
+  recordKeys: string[],
+) {
+  const known = new Set(
+    db
+      .all<{ key: string }>(
+        sql`SELECT r.record_key AS key FROM records r
+          WHERE ${target.records} AND r.config_commit = ${configCommit}
+            AND ${oneOf(sql`r.record_key`, recordKeys)}`,
+      )
+      .map(({ key }) => key),
+  );
+  const unknown = recordKeys.filter((key) => !known.has(key));
+  if (unknown.length) fail("Unknown record keys: " + unknown.join(", "), 404);
+}
+
 /**
  * Finished work made under another config version, page by page. The preview
  * and the redo both read it, so their numbers cannot differ.
  */
 async function* pick(
   db: CountyDb,
-  { configCommit }: CountyPlan,
+  plan: CountyPlan,
   target: Target,
   recordKeys?: string[],
 ): AsyncGenerator<Picked[]> {
+  if (recordKeys) checkRecordKeys(db, plan, target, recordKeys);
+  const { configCommit } = plan;
   // The commit is part of a download's place: artifacts/v1/<fips>/<commit>/...
   const old = target.redownload
     ? sql`coalesce(r.fetched_commit, substr(r.location, 20, 40)) <> ${configCommit}`
@@ -281,6 +302,7 @@ async function stopRedo(
   q: RedoRequest,
   now: number,
 ) {
+  if (q.recordKeys) fail("A stop covers the whole transform or source", 400);
   const { consumerIds } = findTarget(plan, q);
   let stopped = 0;
   for (;;) {
@@ -308,7 +330,7 @@ async function stopRedo(
       },
       { behavior: "immediate" },
     );
-    if (!ids.length) return stopped;
+    if (!ids.length) return { stopped };
     stopped += ids.length;
     await breathe();
   }
@@ -487,7 +509,7 @@ type Deps = LiveConfigDeps & {
 async function inVersion<T>(
   db: CountyDb,
   { configCommit }: CountyPlan,
-  work: () => T | Promise<T>,
+  work: () => Promise<T>,
 ): Promise<T> {
   const check = () => {
     const next = db.select().from(county).get()?.configCommit;
@@ -548,22 +570,6 @@ export function recordRedo(deps: Deps) {
     return { request, plan, db: deps.countyDbs.get(fips) };
   }
 
-  function checkRecordKeys(db: CountyDb, plan: CountyPlan, q: RedoRequest) {
-    const { recordKeys } = q;
-    if (!recordKeys) return;
-    const known = new Set(
-      db
-        .all<{ key: string }>(
-          sql`SELECT r.record_key AS key FROM records r
-            WHERE ${findTarget(plan, q).records} AND r.config_commit = ${plan.configCommit}
-              AND ${oneOf(sql`r.record_key`, recordKeys)}`,
-        )
-        .map(({ key }) => key),
-    );
-    const unknown = recordKeys.filter((key) => !known.has(key));
-    if (unknown.length) fail("Unknown record keys: " + unknown.join(", "), 404);
-  }
-
   /** Runs an action once per requestId. */
   async function once<T>(
     ctx: r.ObjectContext,
@@ -615,27 +621,17 @@ export function recordRedo(deps: Deps) {
         ): Promise<RedoPreview> => {
           const { request, plan, db } = await admit(ctx, input);
           return ctx.run("preview", () =>
-            inVersion(db, plan, () => {
-              checkRecordKeys(db, plan, request);
-              return preview(db, plan, request);
-            }),
+            inVersion(db, plan, () => preview(db, plan, request)),
           );
         },
       ),
       start: r.handlers.object.exclusive(
         (ctx: r.ObjectContext, input: RedoRequest): Promise<RedoResult> =>
-          once(ctx, "start", input, (db, plan, request, now) => {
-            checkRecordKeys(db, plan, request);
-            return startRedo(db, plan, request, now);
-          }),
+          once(ctx, "start", input, startRedo),
       ),
       stop: r.handlers.object.exclusive(
         (ctx: r.ObjectContext, input: RedoRequest): Promise<RedoStopResult> =>
-          once(ctx, "stop", input, async (db, plan, request, now) => {
-            if (request.recordKeys)
-              fail("A stop covers the whole transform or source", 400);
-            return { stopped: await stopRedo(db, plan, request, now) };
-          }),
+          once(ctx, "stop", input, stopRedo),
       ),
     },
   });

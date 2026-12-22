@@ -359,6 +359,10 @@ test("a list of record keys limits the redo, and an unknown key is refused", asy
       ask({ ...wrong, requestId: "op-2" }),
       rejectsWith(404, /Unknown record keys/),
     );
+  await assert.rejects(
+    n.stop({ ...some, requestId: "op-3" }),
+    rejectsWith(400, /covers the whole transform/),
+  );
 });
 
 test("a redo that fails, is rejected or skipped leaves the finished step alone and says why", async (t) => {
