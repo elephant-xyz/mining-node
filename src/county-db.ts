@@ -16,6 +16,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
+import { county } from "./county-schema.ts";
 import { availableBytesAt, type DiskProbe } from "./disk-pressure.ts";
 import { assertFips } from "./input-state.ts";
 
@@ -51,6 +52,18 @@ export function countyMigrated(root: string, fips: string): boolean {
   } finally {
     client.close();
   }
+}
+
+/**
+ * False for work that still carries a configuration the county has left. Ask in
+ * the transaction that writes, so nothing is stored under the old version.
+ */
+export function isCurrentVersion(
+  db: Pick<CountyDb, "select">,
+  configCommit: string,
+): boolean {
+  const row = db.select({ now: county.configCommit }).from(county).get();
+  return !row?.now || row.now === configCommit;
 }
 
 /** Opens the county's database, creating it on first use. */
