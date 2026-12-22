@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "d59515a9-59df-43bb-822c-2c0e7bbadb9b",
+  "id": "6f70f560-9cbf-456e-b723-f8e7584fde0d",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -76,6 +76,16 @@
       "table": "county",
       "name": "migrated_at",
       "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "county",
+      "name": "config_commit",
+      "type": "text",
       "notNull": false,
       "autoincrement": false,
       "default": null,
@@ -245,6 +255,16 @@
     {
       "table": "publications",
       "name": "config_commit",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "publications",
+      "name": "listed_under",
       "type": "text",
       "notNull": true,
       "autoincrement": false,
@@ -673,6 +693,16 @@
       "entityType": "columns"
     },
     {
+      "table": "requests",
+      "name": "archive_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
       "table": "sources",
       "name": "source_id",
       "type": "text",
@@ -901,7 +931,7 @@
           "isExpression": false
         },
         {
-          "value": "config_commit",
+          "value": "listed_under",
           "isExpression": false
         },
         {
@@ -1009,6 +1039,10 @@
         {
           "value": "config_commit",
           "isExpression": false
+        },
+        {
+          "value": "record_key",
+          "isExpression": false
         }
       ],
       "isUnique": false,
@@ -1027,6 +1061,34 @@
       ],
       "isUnique": false,
       "where": "\"records\".\"cleanup_phase\" = 'deleting'",
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "requests",
+      "name": "requests_archive",
+      "columns": [
+        {
+          "value": "archive_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"requests\".\"archive_id\" IS NOT NULL",
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "requests",
+      "name": "requests_catch_up",
+      "columns": [
+        {
+          "value": "record_index",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"requests\".\"archive_id\" IS NOT NULL",
       "origin": "manual",
       "entityType": "indexes"
     },

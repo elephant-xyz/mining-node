@@ -1,0 +1,658 @@
+// Adopting another configuration version keeps a county's progress. All work is
+// found by version, so its rows move to the new one: whatever is finished stays
+// finished, whatever is not goes on with the new configuration.
+//
+// Sources, datasets and transforms are matched by their id in the plan. Rows of
+// ids that are not in the plan stay where they are, until the id comes back.
+//
+// A crash can stop this anywhere: running it again finishes it. Each source and
+// each joined dataset moves its own row last, since that row tells which
+// version to continue from.
+import { setImmediate as breathe, setTimeout } from "node:timers/promises";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNull,
+  like,
+  lt,
+  max,
+  min,
+  ne,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
+import { alias, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
+import {
+  countyMigrated,
+  openCountyDb,
+  type CountyDb,
+  type CountyDbs,
+} from "./county-db.ts";
+import type { CountyPlan } from "./county-plan.ts";
+import {
+  county,
+  datasets,
+  publications,
+  records,
+  requests,
+  sources,
+  steps,
+} from "./county-schema.ts";
+import { errText } from "./dataset-dispatch.ts";
+import {
+  buildConsumer,
+  datasetsForSource,
+  sourceConsumersFromPlan,
+  type ArchiveConsumer,
+} from "./input-state.ts";
+
+/** Rows per transaction: the node stands still while one runs. */
+const CHUNK = 250;
+
+// Several versions can hold the same record. One of them goes on, the others
+// are kept under a name no version has.
+const REPLACED = "replaced:";
+const replaced = (commit: string) => REPLACED + commit;
+// Commits are hex, so they all sort before it.
+const isActive = (commit: AnySQLiteColumn) => lt(commit, REPLACED);
+
+/** The versions these rows are under. One index lookup each, not a scan. */
+function versionsOf(
+  db: CountyDb,
+  table: typeof records | typeof requests | typeof publications,
+  version: AnySQLiteColumn,
+  owner: SQL,
+) {
+  const versions: string[] = [];
+  for (;;) {
+    const next = db
+      .select({ commit: min(version) })
+      .from(table)
+      .where(and(owner, isActive(version), gt(version, versions.at(-1) ?? "")))
+      .get()?.commit;
+    if (!next) return versions;
+    versions.push(next as string);
+  }
+}
+
+type Move = { db: CountyDb; to: string; now: number; chunk: number };
+
+/**
+ * Switches counties in the background, since a large one takes minutes. Ask
+ * again with the same plan until it answers true; a failure is thrown once and
+ * the next call starts over.
+ */
+export function configSwitcher(root: string) {
+  const switching = new Map<string, { plan: string; done: Promise<true> }>();
+  return async (plan: CountyPlan, previous?: CountyPlan): Promise<boolean> => {
+    const { fips } = plan;
+    if (!countyMigrated(root, fips)) return true;
+    const wanted = JSON.stringify(plan);
+    let job = switching.get(fips);
+    if (job?.plan !== wanted) {
+      job = { plan: wanted, done: run(job?.done) };
+      job.done.catch(() => {}); // Told to the next caller.
+      switching.set(fips, job);
+    }
+    let finished = true;
+    try {
+      return await Promise.race([
+        job.done,
+        setTimeout(1000, false, { ref: false }).then(() => (finished = false)),
+      ]);
+    } finally {
+      if (finished && switching.get(fips) === job) switching.delete(fips);
+    }
+
+    /** Two switches of one county never run at the same time. */
+    async function run(earlier?: Promise<true>): Promise<true> {
+      await earlier?.catch(() => {});
+      const db = openCountyDb(root, fips);
+      try {
+        await adoptConfig(db, plan, previous);
+        return true;
+      } finally {
+        db.$client.close();
+      }
+    }
+  };
+}
+
+/** Whether a county's work can still be under several versions. */
+export function neverAdopted(
+  { migrated, get }: Pick<CountyDbs, "migrated" | "get">,
+  fips: string,
+) {
+  try {
+    return (
+      migrated(fips) && !get(fips).select().from(county).get()?.configCommit
+    );
+  } catch (e) {
+    // Whoever needs this database says so; other counties go on.
+    console.error(fips, "never-adopted", errText(e));
+    return false;
+  }
+}
+
+export async function adoptConfig(
+  db: CountyDb,
+  plan: CountyPlan,
+  previous?: CountyPlan,
+  chunk = CHUNK,
+) {
+  // Every row is looked up by a random id, so the default 2 MB would read the
+  // same pages from disk over and over. Gone when the caller closes `db`.
+  db.run(sql`PRAGMA cache_size = -262144`);
+  // A power cut may undo the last chunks, which only means moving them again.
+  db.run(sql`PRAGMA synchronous = NORMAL`);
+  const move = { db, to: plan.configCommit, now: Date.now(), chunk };
+  // From here on, calls that still carry another version do nothing.
+  db.update(county).set({ configCommit: move.to }).run();
+  // First, so that new outputs line up behind the ones that are there.
+  for (const group of Object.keys(plan.publications))
+    await moveOutputs(move, group, previous);
+  for (const sourceId of Object.keys(plan.sources))
+    await moveSource(move, plan, previous, sourceId);
+  for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
+    if (assemble) await moveJoin(move, plan, previous, datasetId);
+  // Now it must stay: the caller goes on with the new version. Writing once
+  // with full sync also saves everything before it.
+  db.run(sql`PRAGMA synchronous = FULL`);
+  db.update(county).set({ configCommit: move.to }).run();
+}
+
+/** Runs `work` in transactions of its own until it says that it is done. */
+async function inChunks(
+  { db }: Move,
+  work: (tx: Tx) => { done: boolean },
+): Promise<void> {
+  while (!db.transaction(work, { behavior: "immediate" }).done) await breathe();
+}
+
+/** The row to continue from: a move already finished, or the version in use. */
+function continueFrom<T extends { configCommit: string }>(
+  rows: T[],
+  to: string,
+  previous: CountyPlan | undefined,
+  usedAt: (row: T) => number,
+): T | undefined {
+  return (
+    rows.find((row) => row.configCommit === to) ??
+    rows.find((row) => row.configCommit === previous?.configCommit) ??
+    rows.toSorted((a, b) => usedAt(b) - usedAt(a))[0]
+  );
+}
+
+async function moveSource(
+  move: Move,
+  plan: CountyPlan,
+  previous: CountyPlan | undefined,
+  sourceId: string,
+) {
+  const { db, to, now } = move;
+  const ofSource = eq(records.sourceId, sourceId);
+  const rows = db
+    .select()
+    .from(sources)
+    .where(and(eq(sources.sourceId, sourceId), isActive(sources.configCommit)))
+    .all();
+  const lastFetch = ({ configCommit }: { configCommit: string }) =>
+    db
+      .select({ at: max(records.registeredAt) })
+      .from(records)
+      .where(and(ofSource, eq(records.configCommit, configCommit)))
+      .get()?.at ?? 0;
+  const current = continueFrom(rows, to, previous, lastFetch);
+  const from = current?.configCommit;
+
+  const readers = sourceConsumersFromPlan(plan, sourceId);
+  await moveRecords(
+    move,
+    ofSource,
+    from,
+    readers.map((spec) => buildConsumer(spec, now)),
+  );
+
+  const { mode, host } = plan.sources[sourceId];
+  const before = previous?.sources[sourceId];
+  const listsAgain =
+    from !== to &&
+    mode !== "bulk" &&
+    ((before && before.host !== host) ||
+      (current?.progress.mode ?? mode) !== mode);
+  await moveRequests(move, sourceId, listsAgain ? undefined : from);
+
+  if (!current) return;
+  const { expected, prepared } = current.progress;
+  const progress = {
+    ...(listsAgain
+      ? // Until all is listed once more, rows that have a record are skipped.
+        { sourceId, expected, prepared, relisting: true }
+      : current.progress),
+    mode,
+    configCommit: to,
+  };
+  db.transaction(
+    (tx) => {
+      keepOne(tx, sources, eq(sources.sourceId, sourceId), rows, current, to);
+      tx.update(sources)
+        .set({ progress })
+        .where(
+          and(eq(sources.sourceId, sourceId), eq(sources.configCommit, to)),
+        )
+        .run();
+    },
+    { behavior: "immediate" },
+  );
+}
+
+/** Moves the row of the version to continue from, and sets the others aside. */
+function keepOne<T extends { configCommit: string }>(
+  tx: Tx,
+  table: typeof sources | typeof datasets,
+  owner: SQL,
+  rows: T[],
+  current: T,
+  to: string,
+) {
+  for (const row of [...rows.filter((r) => r !== current), current]) {
+    const { configCommit } = row;
+    if (configCommit !== to)
+      tx.run(sql`
+        UPDATE OR REPLACE ${table}
+        SET config_commit = ${row === current ? to : replaced(configCommit)}
+        WHERE ${owner} AND config_commit = ${configCommit}`);
+  }
+}
+
+/**
+ * Moves the records of one source or joined dataset, and gives each of them a
+ * step per planned reader. `from` is the version to continue from: records of
+ * other versions only fill in what it does not have.
+ */
+async function moveRecords(
+  move: Move,
+  owner: SQL,
+  from: string | undefined,
+  readers: ArchiveConsumer[],
+) {
+  const { db, to, now } = move;
+  const versions = versionsOf(db, records, records.configCommit, owner).sort(
+    (a, b) => Number(b === from) - Number(a === from),
+  );
+  for (const version of versions) {
+    const { end } = db
+      .select({ end: sql`max(rowid)`.mapWith(Number) })
+      .from(records)
+      .get()!;
+    // In the order they were stored, which reads the disk least.
+    let start = 0;
+    await inChunks(move, (tx) => {
+      const page = tx.all<{ key: string; archiveId: string }>(sql`
+        SELECT record_key AS key, archive_id AS archiveId
+        FROM ${records} NOT INDEXED
+        WHERE rowid > ${start} AND rowid <= ${start + move.chunk}
+          AND ${owner} AND ${eq(records.configCommit, version)}`);
+      start += move.chunk;
+      const done = start >= end;
+      if (!page.length) return { done };
+
+      let moving = page;
+      if (version !== from && version !== to) {
+        const known = new Set(
+          tx
+            .select({ key: records.recordKey })
+            .from(records)
+            .where(
+              and(
+                owner,
+                eq(records.configCommit, to),
+                oneOf(
+                  records.recordKey,
+                  page.map(({ key }) => key),
+                ),
+              ),
+            )
+            .all()
+            .map(({ key }) => key),
+        );
+        moving = page.filter(({ key }) => !known.has(key));
+        const doubles = page.filter(({ key }) => known.has(key)).map(idOf);
+        for (const table of [records, steps, requests])
+          tx.update(table)
+            .set({ configCommit: replaced(version) })
+            .where(oneOf(table.archiveId, doubles))
+            .run();
+      }
+      const ids = moving.map(idOf);
+      for (const table of [records, requests])
+        tx.update(table)
+          .set({ configCommit: to })
+          .where(and(oneOf(table.archiveId, ids), ne(table.configCommit, to)))
+          .run();
+      for (const reader of readers) moveSteps(tx, to, ids, reader, now);
+      updateCatchUp(tx, to, ids);
+      return { done };
+    });
+  }
+}
+
+const idOf = ({ archiveId }: { archiveId: string }) => archiveId;
+
+/** One reader's steps on these records: finished ones stay as they are. */
+function moveSteps(
+  tx: Tx,
+  to: string,
+  archiveIds: string[],
+  reader: ArchiveConsumer,
+  now: number,
+) {
+  const { consumerId, kind, datasetId } = reader;
+  const planned = {
+    configCommit: to,
+    ...(reader.kind === "transform"
+      ? { publicationGroup: reader.publicationGroup }
+      : { assembler: reader.assembler }),
+  };
+  const ofOtherVersion = and(
+    oneOf(steps.archiveId, archiveIds),
+    eq(steps.consumerId, consumerId),
+    ne(steps.configCommit, to),
+  );
+  // The change may be the fix for what went wrong.
+  tx.update(steps)
+    .set({
+      ...planned,
+      status: "ready",
+      unknownAttempts: null,
+      reason: null,
+      lastError: null,
+      retryAttempt: null,
+      nextRetryAt: null,
+      completedAt: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        ofOtherVersion,
+        inArray(steps.status, ["failed", "blocked", "rejected"]),
+      ),
+    )
+    .run();
+  tx.update(steps).set(planned).where(ofOtherVersion).run();
+  // A new reader waits if the ZIP was already cleaned up.
+  const { transformId, publicationGroup, assembler } = {
+    transformId: null,
+    publicationGroup: null,
+    assembler: null,
+    ...reader,
+  };
+  tx.run(sql`
+    INSERT INTO steps (archive_id, config_commit, consumer_id, kind, dataset_id,
+      transform_id, publication_group, assembler, status, attempts, updated_at)
+    SELECT archive_id, ${to}, ${consumerId}, ${kind}, ${datasetId},
+      ${transformId}, ${publicationGroup}, ${assembler},
+      CASE WHEN cleanup_phase IS NULL THEN ${reader.status} ELSE 'pending' END, 0, ${now}
+    FROM ${records} WHERE ${oneOf(records.archiveId, archiveIds)}
+    ON CONFLICT DO NOTHING`);
+}
+
+/**
+ * Moves the open requests of the version to continue from. Without one, or for
+ * other versions, they are of no use: the source lists its rows again.
+ */
+async function moveRequests(
+  move: Move,
+  sourceId: string,
+  from: string | undefined,
+) {
+  const { db, to } = move;
+  const ofSource = eq(requests.sourceId, sourceId);
+  const versions = versionsOf(db, requests, requests.configCommit, ofSource);
+  for (const commit of versions.filter((v) => v !== to))
+    await inChunks(move, (tx) => {
+      const { changes } = tx.run(sql`
+        UPDATE OR REPLACE ${requests}
+        SET config_commit = ${commit === from ? to : replaced(commit)}
+        WHERE rowid IN (SELECT rowid FROM ${requests}
+          WHERE ${ofSource} AND ${eq(requests.configCommit, commit)} LIMIT ${move.chunk})`);
+      return { done: changes < move.chunk };
+    });
+
+  // Another version may have fetched what this one still wanted. A window that
+  // is mined again on purpose has a run of its own; a list never repeats a row.
+  let last = { runId: "", index: 0 };
+  await inChunks(move, (tx) => {
+    const page = tx
+      .select({
+        rowid: sql`rowid`.mapWith(Number),
+        runId: requests.runId,
+        index: requests.recordIndex,
+      })
+      .from(requests)
+      .where(
+        and(
+          ofSource,
+          eq(requests.configCommit, to),
+          sql`(run_id, record_index) > (${last.runId}, ${last.index})`,
+        ),
+      )
+      .orderBy(requests.runId, requests.recordIndex)
+      .limit(move.chunk)
+      .all();
+    if (!page.length) return { done: true };
+    last = page.at(-1)!;
+    tx.delete(requests)
+      .where(
+        and(
+          sql`rowid IN (SELECT value FROM json_each(${JSON.stringify(page.map(({ rowid }) => rowid))}))`,
+          isNull(requests.archiveId),
+          exists(
+            tx
+              .select({ one: sql`1` })
+              .from(records)
+              .where(
+                and(
+                  eq(records.sourceId, requests.sourceId),
+                  eq(records.configCommit, to),
+                  eq(records.recordKey, requests.recordKey),
+                  or(
+                    eq(records.runId, requests.runId),
+                    like(requests.runId, "list-%"),
+                  ),
+                ),
+              ),
+          ),
+        ),
+      )
+      .run();
+    return { done: page.length < move.chunk };
+  });
+}
+
+async function moveJoin(
+  move: Move,
+  plan: CountyPlan,
+  previous: CountyPlan | undefined,
+  datasetId: string,
+) {
+  const { db, to, now } = move;
+  const rows = db
+    .select()
+    .from(datasets)
+    .where(
+      and(eq(datasets.datasetId, datasetId), isActive(datasets.configCommit)),
+    )
+    .all();
+  const current = continueFrom(rows, to, previous, (d) => d.updatedAt ?? 0);
+  const from = current?.configCommit;
+  const meta = datasetsForSource(
+    plan,
+    plan.datasets[datasetId].sources[0],
+  ).find((d) => d.datasetId === datasetId)!;
+  const ofDataset = eq(datasets.datasetId, datasetId);
+  // First, so a page stored under this version meanwhile has every step.
+  db.update(datasets)
+    .set({ transforms: meta.transforms })
+    .where(and(ofDataset, eq(datasets.configCommit, to)))
+    .run();
+  await moveRecords(
+    move,
+    eq(records.datasetId, datasetId),
+    from,
+    meta.transforms.map((target) =>
+      buildConsumer({ kind: "transform", datasetId, ...target }, now),
+    ),
+  );
+  if (!current) return;
+  const next = {
+    sources: meta.sources,
+    transforms: meta.transforms,
+    assembler: meta.assemble,
+    ...(from === to
+      ? {}
+      : current.status === "completed" || current.job?.phase === "commit"
+        ? // It only has to store and delete files of the version that joined.
+          { job: current.job && { joinedBy: from, ...current.job } }
+        : startAgain()),
+  };
+  db.transaction(
+    (tx) => {
+      keepOne(tx, datasets, ofDataset, rows, current, to);
+      tx.update(datasets)
+        .set(next)
+        .where(and(ofDataset, eq(datasets.configCommit, to)))
+        .run();
+    },
+    { behavior: "immediate" },
+  );
+
+  /** An unfinished join reads its inputs again: they are all still there. */
+  function startAgain() {
+    const incomplete = db
+      .select()
+      .from(sources)
+      .where(
+        and(
+          eq(sources.configCommit, to),
+          inArray(sources.sourceId, meta.sources),
+        ),
+      )
+      .all()
+      .filter(({ progress }) => progress.relisting)
+      .map(({ sourceId }) => sourceId);
+    const completedSources = Object.fromEntries(
+      Object.entries(current!.completedSources).filter(
+        ([id]) => meta.sources.includes(id) && !incomplete.includes(id),
+      ),
+    );
+    const ready = meta.sources.every((id) =>
+      Object.hasOwn(completedSources, id),
+    );
+    return {
+      status: ready ? ("ready" as const) : ("waiting" as const),
+      completedSources,
+      job: null,
+      snapshotCounts: null,
+      lastError: null,
+    };
+  }
+}
+
+/**
+ * Lists the outputs under the new version. The publisher remembers how far it
+ * has read a version's list and lets later outputs replace earlier ones, so
+ * every output keeps its place. Only lists of several versions are strung
+ * together, without the outputs that another list has a newer one for.
+ */
+async function moveOutputs(
+  move: Move,
+  group: string,
+  previous: CountyPlan | undefined,
+) {
+  const { db, to } = move;
+  const listed = (commit: string) =>
+    and(
+      eq(publications.publicationGroup, group),
+      eq(publications.listedUnder, commit),
+    );
+  const versions = versionsOf(
+    db,
+    publications,
+    publications.listedUnder,
+    eq(publications.publicationGroup, group),
+  )
+    .filter((v) => v !== to)
+    .sort(
+      (a, b) =>
+        Number(b === previous?.configCommit) -
+        Number(a === previous?.configCommit),
+    );
+  const newer = alias(publications, "newer");
+  for (const commit of versions)
+    await inChunks(move, (tx) => {
+      const page = tx
+        .select({
+          rowid: sql`${publications}.rowid`.mapWith(Number),
+          position: publications.position,
+          outdated: sql<number>`${exists(
+            tx
+              .select({ one: sql`1` })
+              .from(newer)
+              .where(
+                and(
+                  eq(newer.slotId, publications.slotId),
+                  ne(newer.listedUnder, publications.listedUnder),
+                  isActive(newer.listedUnder),
+                  sql`(${newer.recordedAt}, ${newer}.rowid) > (${publications.recordedAt}, ${publications}.rowid)`,
+                ),
+              ),
+          )}`,
+        })
+        .from(publications)
+        .where(listed(commit))
+        .orderBy(publications.position)
+        .limit(move.chunk)
+        .all();
+      if (!page.length) return { done: true };
+      const { first, last } = ends(to);
+      // The list has a gap in front if a crash left these rows behind.
+      if (first === null || page.at(-1)!.position < first)
+        place(page, to, page[0].position);
+      else {
+        place(
+          page.filter((o) => !o.outdated),
+          to,
+          last! + 1,
+        );
+        place(
+          page.filter((o) => o.outdated),
+          replaced(commit),
+          (ends(replaced(commit)).last ?? -1) + 1,
+        );
+      }
+      return { done: page.length < move.chunk };
+
+      function ends(version: string) {
+        return tx
+          .select({
+            first: min(publications.position),
+            last: max(publications.position),
+          })
+          .from(publications)
+          .where(listed(version))
+          .get()!;
+      }
+      function place(outputs: typeof page, version: string, start: number) {
+        tx.run(sql`
+          UPDATE ${publications} SET listed_under = ${version}, position = ${start} + moved.key
+          FROM json_each(${JSON.stringify(outputs.map((o) => o.rowid))}) AS moved
+          WHERE ${publications}.rowid = moved.value`);
+      }
+    });
+}

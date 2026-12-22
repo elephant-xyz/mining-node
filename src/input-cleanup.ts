@@ -6,6 +6,7 @@ import { records, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
 import {
   expectedArchiveIdentity,
+  storedCommit,
   type StorageArchiveRef,
 } from "./input-state.ts";
 
@@ -53,7 +54,11 @@ export const archiveRef = ({
   bytes,
 });
 
-/** A ZIP without any known reader stays: nothing proves it was used. */
+/**
+ * A ZIP without any known reader stays: nothing proves it was used. One that is
+ * marked goes even if a new config version added a reader since: that reader
+ * waits for the record to be fetched again, which needs the old ZIP gone.
+ */
 function readersOf(db: CountyDb | Tx, archiveId: string) {
   const readers = db
     .select({ consumerId: steps.consumerId, status: steps.status })
@@ -63,7 +68,19 @@ function readersOf(db: CountyDb | Tx, archiveId: string) {
   const retainedBy = readers
     .filter((s) => s.status !== "completed" && s.status !== "skipped")
     .map((s) => s.consumerId);
-  return { retainedBy, done: readers.length > 0 && !retainedBy.length };
+  const marked = db
+    .$count(
+      records,
+      and(
+        eq(records.archiveId, archiveId),
+        eq(records.cleanupPhase, "deleting"),
+      ),
+    )
+    .sync();
+  return {
+    retainedBy,
+    done: marked > 0 || (readers.length > 0 && !retainedBy.length),
+  };
 }
 
 /**
@@ -128,7 +145,7 @@ export async function deleteInput(
     const { expectedKey, expectedLocation } = expectedArchiveIdentity({
       kind: record.kind,
       county: { fips: deps.fips },
-      configCommit: record.configCommit,
+      configCommit: storedCommit(record.location),
       sourceId: record.sourceId ?? undefined,
       datasetId: record.datasetId ?? undefined,
       runId: record.runId,

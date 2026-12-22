@@ -110,7 +110,7 @@ export type TransformWorkerStatus = {
   updatedAt?: number;
 };
 
-class AssignmentAborted extends Error {}
+export class AssignmentAborted extends Error {}
 
 export type GuardedOutcome<T> =
   | { outcome: "ok"; value: T }
@@ -668,7 +668,7 @@ export function transformWorker(
               .where(
                 and(
                   equals(publications.slotId, slotId),
-                  equals(publications.configCommit, configCommit),
+                  equals(publications.listedUnder, configCommit),
                 ),
               )
               .get();

@@ -5,8 +5,15 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { eq, inArray } from "drizzle-orm";
-import { county, publications, records, steps } from "../src/county-schema.ts";
+import {
+  county,
+  publications,
+  records,
+  requests,
+  steps,
+} from "../src/county-schema.ts";
 import { createArtifactStore } from "../src/artifact-store.ts";
+import { adoptConfig } from "../src/config-change.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
@@ -648,4 +655,93 @@ test("a new config version does not wait for the old version's long queue", asyn
   await drainAll(n.h);
 
   assert.equal(n.step(id, "tax").status, "completed");
+});
+
+for (const state of ["began", "ended"])
+  test(`a configuration change that ${state} during a run keeps what is stored and does the rest once more under the new version`, async (t) => {
+    const next = pinalPlan(COMMIT_B);
+    let changed = false;
+    const { cli, calls } = transformCli(async (_transform, row) => {
+      if (row !== "P-9" || changed) return;
+      changed = true;
+      if (state === "ended") await adoptConfig(n.db, next, n.plan);
+      else n.db.update(county).set({ configCommit: COMMIT_B }).run();
+    });
+    const n = await pinal(t, cli);
+    // More than the feeder has running at once: some are done, some not begun.
+    const ids = await n.seed(Array.from({ length: 20 }, (_, i) => "P-" + i));
+
+    await n.feed();
+    await adoptConfig(n.db, next, n.plan);
+
+    const finished = n.outputs("Tax").map((o) => o.lineage.inputArchiveId);
+    assert.ok(finished.length > 0 && finished.length < 20);
+    assert.ok(!finished.includes(ids[9]));
+    for (const id of ids) {
+      const status = finished.includes(id) ? "completed" : "ready";
+      for (const transform of ["county", "tax", "sales_history"]) {
+        assert.equal(n.step(id, transform).status, status);
+        assert.equal(n.step(id, transform).configCommit, COMMIT_B);
+      }
+    }
+    calls.length = 0;
+
+    await n.h.invoke("RecordFeeder", next.fips, "run", { c: n.c, plan: next });
+
+    assert.equal(calls.length, 3 * (20 - finished.length));
+    for (const group of ["County", "Tax", "Sales History"]) {
+      const outputs = n.outputs(group);
+      assert.deepEqual(
+        outputs.map((o) => [o.listedUnder, o.position]),
+        ids.map((_, i) => [COMMIT_B, i]),
+      );
+      assert.deepEqual(
+        outputs.map((o) => o.lineage.inputArchiveId).sort(),
+        [...ids].sort(),
+      );
+      // Each one still tells which version made it.
+      for (const o of outputs)
+        assert.equal(
+          o.configCommit,
+          finished.includes(o.lineage.inputArchiveId) ? COMMIT_A : COMMIT_B,
+        );
+    }
+    assert.equal(
+      n.db.$count(records, eq(records.cleanupPhase, "deleted")).sync(),
+      20,
+    );
+  });
+
+test("a ZIP marked for deletion before a configuration change is deleted, so a new transform can fetch it again", async (t) => {
+  let folder = "";
+  const n = await pinal(t, transformCli().cli, {
+    beforeRun: async (_service, _key, name) => {
+      if (name === "delete-input" && folder) await chmod(folder, 0o555);
+    },
+    // The county adopts another version before the deletion is tried again.
+    afterRun: async (_service, _key, name) => {
+      if (name !== "delete-input" || !folder) return;
+      await chmod(folder, 0o755);
+      folder = "";
+      await adoptConfig(n.db, next, n.plan);
+    },
+  });
+  const plan = pinalPlan(COMMIT_B);
+  const next = {
+    ...plan,
+    transforms: { ...plan.transforms, owners: { dataset: "parcel_detail" } },
+    publications: { ...plan.publications, County: ["county", "owners"] },
+  };
+  const [id] = await n.seed(["P-1"]);
+  folder = dirname(n.zip(id));
+  await n.feed();
+  assert.equal(n.record(id).cleanupPhase, "deleting");
+  assert.equal(n.step(id, "owners").status, "pending");
+
+  n.db.update(records).set({ cleanupRetryAt: null }).run();
+  await n.h.invoke("RecordFeeder", next.fips, "run", { c: n.c, plan: next });
+
+  assert.equal(n.record(id).cleanupPhase, "deleted");
+  assert.equal(existsSync(n.zip(id)), false);
+  assert.equal(n.db.select().from(requests).get()?.archiveId, id);
 });

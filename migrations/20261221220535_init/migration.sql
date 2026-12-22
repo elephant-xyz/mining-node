@@ -3,7 +3,8 @@ CREATE TABLE `county` (
 	`state` text NOT NULL,
 	`county` text NOT NULL,
 	`script_county` text NOT NULL,
-	`migrated_at` integer
+	`migrated_at` integer,
+	`config_commit` text
 );
 --> statement-breakpoint
 CREATE TABLE `datasets` (
@@ -28,6 +29,7 @@ CREATE TABLE `publications` (
 	`slot_id` text NOT NULL,
 	`publication_group` text NOT NULL,
 	`config_commit` text NOT NULL,
+	`listed_under` text NOT NULL,
 	`position` integer NOT NULL,
 	`dataset_id` text NOT NULL,
 	`transform_id` text NOT NULL,
@@ -76,6 +78,7 @@ CREATE TABLE `requests` (
 	`attempts` integer DEFAULT 0 NOT NULL,
 	`next_retry_at` integer,
 	`last_error` text,
+	`archive_id` text,
 	CONSTRAINT `requests_pk` PRIMARY KEY(`source_id`, `config_commit`, `run_id`, `record_index`)
 );
 --> statement-breakpoint
@@ -109,12 +112,14 @@ CREATE TABLE `steps` (
 	CONSTRAINT `steps_pk` PRIMARY KEY(`archive_id`, `consumer_id`)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,`config_commit`,`position`);--> statement-breakpoint
+CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,`listed_under`,`position`);--> statement-breakpoint
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_run` ON `records` (`source_id`,`config_commit`,`run_id`);--> statement-breakpoint
 CREATE INDEX `records_delivery` ON `records` (`source_id`,`config_commit`,`registered_at`,`archive_id`);--> statement-breakpoint
-CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`);--> statement-breakpoint
+CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_cleanup` ON `records` (`cleanup_retry_at`) WHERE "records"."cleanup_phase" = 'deleting';--> statement-breakpoint
+CREATE UNIQUE INDEX `requests_archive` ON `requests` (`archive_id`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX `requests_catch_up` ON `requests` (`record_index`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX `requests_next` ON `requests` (`source_id`,`config_commit`,`run_id`,`next_retry_at`,`record_index`);--> statement-breakpoint
 CREATE INDEX `steps_progress` ON `steps` (`config_commit`,`consumer_id`,`status`,`next_retry_at`);

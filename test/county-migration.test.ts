@@ -1807,6 +1807,7 @@ async function realNode(t: TestContext, counties: Record<string, object>) {
     async start(
       serviceOptions: ServiceOptions,
       change = (value: string) => value,
+      state = fixture.state,
     ) {
       await writeConfig(false);
       const app = await start({
@@ -1819,11 +1820,11 @@ async function realNode(t: TestContext, counties: Record<string, object>) {
       });
       t.after(() => app.close());
       const objects = new Map<string, Record<string, number[]>>();
-      for (const r of fixture.state) {
+      for (const r of state) {
         const id = r.service_name + "\0" + r.service_key;
-        const state = objects.get(id) ?? {};
-        objects.set(id, state);
-        state[r.key] = [...Buffer.from(change(r.value_utf8))];
+        const values = objects.get(id) ?? {};
+        objects.set(id, values);
+        values[r.key] = [...Buffer.from(change(r.value_utf8))];
       }
       for (const [id, new_state] of objects) {
         const [service, object_key] = id.split("\0");
@@ -2183,5 +2184,87 @@ test(
     }
     assert.equal(outputs(inPolk, polk.fips, "County").length, 2);
     assert.equal(outputs(inPolk, polk.fips, "Tax").length, 4);
+  },
+);
+
+test(
+  "a switched county fetches only what neither version has",
+  { skip: !restateBinary, timeout: 120000 },
+  async (t) => {
+    const old = await switchedNode(t);
+    const node = await realNode(t, { pinal: pinalConfig("pinal.csv") });
+    await cp(old.root, node.root, { recursive: true });
+    const rows = (await readFile(join(old.root, run, "rows.jsonl"), "utf8"))
+      .trim()
+      .split("\n");
+    await writeFile(
+      join(node.root, "pinal.csv"),
+      ["parcel_id", ...rows.map((r) => JSON.parse(r).parcel_id), ""].join("\n"),
+    );
+    const oldCli = elephantCli(
+      fileURLToPath(new URL("fixtures/old-county-cli.mjs", import.meta.url)),
+    );
+    const fetched: string[] = [];
+    const cli: Cli = async (args, timeout, env) => {
+      if (args[1] === "fetch")
+        fetched.push(await readFile(cliFlag(args, "--input"), "utf8"));
+      return oldCli(args, timeout, { ...env, TROUBLE_OVER: "1" });
+    };
+    await node.start(
+      {
+        gate: openGate,
+        resolve: async () => ({ cli, version: "2.11.0-local" }),
+      },
+      undefined,
+      old.admin
+        .prepare("SELECT * FROM state")
+        .all() as unknown as Fixture["state"],
+    );
+    await node.migrate([pinal]);
+
+    const db = openCountyDb(node.root, pinal.fips);
+    t.after(() => db.$client.close());
+    const all = (sql: string) =>
+      db.$client
+        .prepare(sql)
+        .all()
+        .map((row) => Object.values(row));
+    const listDone = `SELECT 1 FROM sources
+      WHERE config_commit = '${D}' AND progress ->> 'listDone'`;
+    for (const end = Date.now() + 60000; !all(listDone).length; await wait(200))
+      assert.ok(
+        Date.now() < end,
+        JSON.stringify([fetched, all("SELECT * FROM sources")]),
+      );
+    await wait(2000); // Several more passes find nothing else to do.
+
+    assert.deepEqual(fetched.map((row) => JSON.parse(row).parcel_id).sort(), [
+      "P14",
+      "P15",
+      "P4 fetch-fails",
+    ]);
+    assert.deepEqual(all("SELECT * FROM requests"), []);
+    // Every parcel once, all of them under the version in use.
+    assert.deepEqual(
+      all(
+        "SELECT config_commit, count(*), count(DISTINCT record_key) FROM records GROUP BY 1",
+      ),
+      [[D, 15, 15]],
+    );
+    // The outputs of both versions are listed first, without a gap.
+    for (const [, made, last, before] of all(
+      `SELECT publication_group, count(*), max(position),
+        sum(config_commit = '${A}') FROM publications
+        WHERE listed_under = '${D}' GROUP BY 1`,
+    )) {
+      assert.equal(last, Number(made) - 1);
+      assert.ok(Number(before) >= 3);
+    }
+    assert.deepEqual(
+      all(
+        "SELECT count(*) FROM publications WHERE listed_under <> '" + D + "'",
+      ),
+      [[0]],
+    );
   },
 );

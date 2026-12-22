@@ -40,7 +40,11 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import type { CountyDb, CountyDbs } from "./county-db.ts";
+import {
+  isCurrentVersion,
+  type CountyDb,
+  type CountyDbs,
+} from "./county-db.ts";
 import { publications } from "./county-schema.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
@@ -131,6 +135,8 @@ export type SharedPublisherStatus = DueState & {
   stage: SharedPublishStage;
   reason?: "schedule" | "manual";
   activePin?: string;
+  /** Reading a new version's list from the start: the counts are too low. */
+  rereading?: boolean;
   errorPin?: string;
   fenceBlocked?: boolean;
   pinCursor: number;
@@ -394,7 +400,7 @@ function isPlannedProducer(
 const outputsOf = (publicationGroup: string, configCommit: string) =>
   and(
     eq(publications.publicationGroup, publicationGroup),
-    eq(publications.configCommit, configCommit),
+    eq(publications.listedUnder, configCommit),
   );
 
 /** Positions start at 0 and have no gaps, so the last one tells the count. */
@@ -1188,6 +1194,8 @@ export function sharedPublisher(deps: {
 
     // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
     if (s.activePin !== plan.configCommit) {
+      if (s.activePin) s.rereading = true;
+      ctx.set("status", s);
       const switched = await step("switch-pin", () =>
         openCatalog(expectedProgress(s), async (catalog) => {
           const meta = await catalog.switchPin(plan.configCommit);
@@ -1220,11 +1228,19 @@ export function sharedPublisher(deps: {
     delete s.errorPin;
     ctx.set("status", s);
 
+    // A change of the configuration moves the list: read none of it meanwhile.
+    const listDb = () => {
+      const db = deps.countyDbs.get(fips);
+      if (!isCurrentVersion(db, plan.configCommit))
+        throw new AssignmentAborted("Configuration changed");
+      return db;
+    };
+
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
     if (!s.inFlightIngest) {
       const counted = await step("count-outputs", async () => {
         const total = countOutputs(
-          deps.countyDbs.get(fips),
+          listDb(),
           publicationGroup,
           plan.configCommit,
         );
@@ -1258,7 +1274,7 @@ export function sharedPublisher(deps: {
       const ingested = await step("ingest-page:" + pageOffset, () =>
         openCatalog(expectedProgress(s), async (catalog) => {
           const page = readOutputs(
-            deps.countyDbs.get(fips),
+            listDb(),
             county,
             publicationGroup,
             plan.configCommit,
@@ -1296,6 +1312,7 @@ export function sharedPublisher(deps: {
     }
 
     delete s.inFlightIngest;
+    delete s.rereading;
     s.stage = "building";
     ctx.set("status", s);
 
@@ -1488,7 +1505,7 @@ export function sharedPublisher(deps: {
                 } catch (error) {
                   if (base && error instanceof MissingArtifact)
                     throw new Blocked(
-                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or reacquire the record under a new pin.`,
+                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
                     );
                   throw error;
                 }

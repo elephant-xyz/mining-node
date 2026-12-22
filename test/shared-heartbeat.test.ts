@@ -21,7 +21,14 @@ import {
   type Config,
 } from "../src/config.ts";
 import { countyDbs, openCountyDb } from "../src/county-db.ts";
-import { datasets, records, steps } from "../src/county-schema.ts";
+import {
+  datasets,
+  publications,
+  records,
+  sources,
+  steps,
+} from "../src/county-schema.ts";
+import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import { heartbeats, type Heartbeat, type Status } from "../src/heartbeat.ts";
 import {
   planFingerprint,
@@ -139,6 +146,13 @@ function databaseWith(
   const db = openCountyDb(root, plan.fips);
   db.delete(steps).run();
   db.delete(datasets).run();
+  for (const sourceId of Object.keys(plan.sources)) {
+    const progress = status("/saved/" + sourceId) as SourceWorkerStatus | null;
+    if (progress)
+      db.insert(sources)
+        .values({ sourceId, configCommit: plan.configCommit, progress })
+        .run();
+  }
   const addSteps = db.$client.prepare(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
     INSERT INTO steps (archive_id, config_commit, consumer_id, kind, dataset_id, status, attempts, next_retry_at, updated_at)
@@ -1113,6 +1127,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   };
   let pinned: PinnedCountyPlan | null = null;
   let sw: Record<string, unknown> | null = null;
+  let saved: Record<string, unknown> | null = null;
   let tracker: DatasetTrackerStatus | null = null;
   let pub: SharedPublisherStatus | null = null;
 
@@ -1122,6 +1137,7 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
       if (path === "/HarvestFleet/studio/status") return fleetStatus;
       if (path === "/HarvestFleet/studio/pinnedPlan") return pinned;
       if (path === "/SourceWorker/pinal~assessor/status") return sw;
+      if (path === "/saved/assessor") return saved;
       if (path === "/SitePacer/pinal~assessor/status") return IDLE_SITE;
       if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_B}/status`)
         return tracker;
@@ -1189,6 +1205,12 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   });
   assert.equal(staleSw.beat.stages?.transform?.status, "RUNNING");
 
+  // 4b. What it saved moved to COMMIT_B with the county, so it counts at once.
+  saved = { ...sw, configCommit: COMMIT_B };
+  const movedSw = await runOnce();
+  assert.deepEqual(movedSw.beat.stages?.prepare, count("COMPLETED", 10, 10));
+  saved = null;
+
   // 5. Current SourceWorker & DatasetTracker done (10/10), but SharedPublisher is stale (COMMIT_A).
   sw = { ...sw, configCommit: COMMIT_B };
   tracker = trackerFor(planB, "parcel_detail", 10, {
@@ -1208,8 +1230,8 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   });
   const stalePub = await runOnce();
   assert.equal(stalePub.beat.status, "RUNNING");
-  assert.equal(countStage(stalePub.beat.stages?.upload).done_count, 0);
-  assert.equal(countStage(stalePub.beat.stages?.publish).done_count, 0);
+  assert.deepEqual(stalePub.beat.stages?.upload, count("RUNNING", 10, 10));
+  assert.deepEqual(stalePub.beat.stages?.publish, count("RUNNING", 10, 10));
 
   // 6. Publisher on COMMIT_B with pinCursor < validatedWorks (7 < 10) -> RUNNING.
   pub = pubStatus("County", "county", 7, { activePin: COMMIT_B });
@@ -1848,6 +1870,8 @@ async function setupRealPublisherHeartbeat(
       sourceId: "assessor",
       again: false,
     });
+    const completed = completedByCommit.get(activeCommit) ?? 0;
+    completedByCommit.set(commit, completed);
     activeCommit = commit;
     generation = nextGen;
     await writeOwner(
@@ -2095,12 +2119,21 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   assert.equal((await env.runPublisher()).last?.slotCount, 6);
   await expectDone(3);
 
-  // A new config version starts over, as prepare and transform do.
+  // A new config version goes on from there.
   await env.repin(COMMIT_B, 2);
+  await expectDone(3);
   await env.seedOutput({ runId: "b1", recordKey: "100", payload: "again b" });
+  // The publisher reads the list again from its start: half a count would look
+  // like lost work.
+  for (const step of [/^switch-pin$/, /^ingest-page:/]) {
+    await env.stopPublisherAfter(step);
+    const reading = await env.beatOnce();
+    assert.equal(reading.status, "RUNNING");
+    assert.deepEqual(Object.keys(reading.stages!), ["prepare", "transform"]);
+  }
   const repinned = await env.runPublisher();
   assert.equal(repinned.pending?.slotCount, 6);
-  await expectDone(1);
+  await expectDone(3);
 
   // A damaged catalog still leaves the rest of the status readable.
   const files = await readdir(env.root, { recursive: true });
@@ -3338,9 +3371,12 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
 
   // 4. Repin to COMMIT_B where all records are skipped: stale publisher pin MUST stay RUNNING;
   //    once publisher runs on COMMIT_B it confirms unchanged -> COMPLETED with nothing of this pin to publish.
+  const db = openCountyDb(env.root, "04021");
+  t.after(() => db.$client.close());
+  db.delete(publications).run();
   await env.repin(COMMIT_B, 2);
   env.setExpectedRecords(2);
-  env.setExtraOutcomes({ skipped: 2 });
+  env.setExtraOutcomes({ completed: 0, skipped: 2 });
   const staleSkip = await env.beatOnce();
   assert.equal(staleSkip.status, "RUNNING");
   assert.deepEqual(staleSkip.stages?.transform, count("COMPLETED", 2, 0));
@@ -3350,7 +3386,7 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   await env.stopPublisherAfter(/^count-outputs$/);
   const switching = await env.beatOnce();
   assert.equal(switching.status, "RUNNING");
-  assert.equal(switching.stages?.publish?.status, "RUNNING");
+  assert.deepEqual(Object.keys(switching.stages!), ["prepare", "transform"]);
 
   assert.equal((await env.runPublisher()).stage, "unchanged");
   const syncedSkip = await env.beatOnce();
@@ -3358,7 +3394,7 @@ test("real SharedPublisher + heartbeat: same-pin replacement rejection/reprocess
   assert.deepEqual(syncedSkip.stages?.publish, count("COMPLETED", 0, 0));
 
   // 5. Rejections and no valid output of this pin: older published slots do not make it complete.
-  env.setExtraOutcomes({ skipped: 1, rejected: 1 });
+  env.setExtraOutcomes({ completed: 0, skipped: 1, rejected: 1 });
   const onlyRejected = await env.beatOnce();
   assert.equal(onlyRejected.status, "RUNNING");
   assert.deepEqual(onlyRejected.stages?.publish, count("RUNNING", 0, 0));

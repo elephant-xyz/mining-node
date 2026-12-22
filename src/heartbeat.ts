@@ -3,7 +3,7 @@ import { day } from "./schedule.ts";
 import { recordDays, uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
 import type { CountyDb, CountyDbs } from "./county-db.ts";
-import { datasets, steps } from "./county-schema.ts";
+import { datasets, sources, steps } from "./county-schema.ts";
 import { canonicalCounty, countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
 import { groupKey } from "./mortgage-publish.ts";
@@ -289,6 +289,8 @@ type RecordProgress = {
       job: AssemblyJobState | null;
     }
   >;
+  /** What each source saved last, for a worker that has not run since. */
+  sources: Map<string, SourceWorkerStatus>;
 };
 
 function recordProgress(db: CountyDb, plan: CountyPlan): RecordProgress {
@@ -309,7 +311,13 @@ function recordProgress(db: CountyDb, plan: CountyPlan): RecordProgress {
     .from(datasets)
     .where(eq(datasets.configCommit, plan.configCommit))
     .all();
+  const saved = db
+    .select()
+    .from(sources)
+    .where(eq(sources.configCommit, plan.configCommit))
+    .all();
   return {
+    sources: new Map(saved.map((s) => [s.sourceId, s.progress])),
     transforms: new Map(
       Object.entries(plan.transforms).map(([id, { dataset }]) => {
         const own = rows.filter(
@@ -410,6 +418,7 @@ export function heartbeats(
     ]);
     if ([...trackers.values()].includes(null)) return null;
     return {
+      sources: new Map(),
       transforms: new Map(
         Object.entries(plan.transforms).map(([id, { dataset }]) => [
           id,
@@ -709,7 +718,9 @@ export function heartbeats(
 
     const validSource = (sourceId: string): SourceWorkerStatus | null => {
       const raw = sourceMap.get(sourceId) ?? null;
-      return raw?.configCommit === plan.configCommit ? raw : null;
+      return raw?.configCommit === plan.configCommit
+        ? raw
+        : (progress.sources.get(sourceId) ?? null);
     };
     if (!migrated && !sourceIds.every(validSource)) return withoutStages();
 
@@ -955,7 +966,8 @@ export function heartbeats(
             transformSkippedCount -
             transformRejectedCount
           : 0;
-        const mined = pubMatchesPin
+        // Until the publisher adopts a new version, its counts are still right.
+        const mined = pub?.activePin
           ? pub.mined
           : { records: 0, published: 0, pinCursor: 0 };
         const unIngested = Math.max(
@@ -965,7 +977,10 @@ export function heartbeats(
         const publishExpected =
           (mined?.records ?? 0) + unIngested + remainingUpstream;
 
-        if (!mined) {
+        if (pub?.rereading) {
+          // Half a count would look like lost work.
+          pubDone = false;
+        } else if (!mined) {
           // The publisher cannot read its catalog, so there is nothing to count.
           pubBlocked = true;
         } else if (c.publish.dryRun) {
@@ -975,7 +990,7 @@ export function heartbeats(
         } else {
           const { records, published } = mined;
           const build = pubMatchesPin ? pub.lastBuild : undefined;
-          const up = pubMatchesPin ? pub.lastUpload : undefined;
+          const up = pub?.lastUpload;
           const uploadIsLatest =
             !!up &&
             !!build &&

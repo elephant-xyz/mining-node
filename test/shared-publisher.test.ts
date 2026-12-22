@@ -933,6 +933,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
 
+  await tick(h, pubKey);
   const wB1 = await seedValidatedOutput({
     root,
     configCommit: COMMIT_B,
@@ -963,7 +964,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     retainedPending.items.map((i) => [i.workId, i.states]),
   );
   assert.deepEqual(byWork.get(wA1v2.workId), ["published"]);
-  assert.deepEqual(byWork.get(wA2.workId), ["published", "pending"]);
+  assert.deepEqual(byWork.get(wA2.workId), ["published", "pending", "staged"]);
   assert.deepEqual(byWork.get(wB1.workId), ["pending", "staged"]);
   assert.equal(byWork.has(wA1.workId), false);
 
@@ -979,7 +980,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     new Set([wA2.workId, wB1.workId]),
   );
 
-  // Pin rollback COMMIT_B -> COMMIT_A resets cursor and re-ingests COMMIT_A outputs (B1).
+  // Pin rollback COMMIT_B -> COMMIT_A reads the list again: the newest output of either counts.
   await h.invoke("HarvestFleet", "studio", "sourceDone", {
     name: "pinal",
     sourceId: "assessor",
@@ -1069,7 +1070,7 @@ test("preserves unsuperseded open pending and published records across repins wh
   assert.equal(idleRepin.pending?.pr, pr1Status.pending!.pr);
   assert.equal(atlasObj.proposals.length, 1);
 
-  // B replaces only slot 100; slot 200 has no output on B; late old-pin A output also arrives.
+  // B replaces only slot 100 and keeps slot 200; late old-pin A output also arrives.
   const wB1 = await seedValidatedOutput({
     root,
     configCommit: COMMIT_B,
@@ -1101,19 +1102,19 @@ test("preserves unsuperseded open pending and published records across repins wh
     items: { workId: string; states: string[] }[];
   }>("SharedPublisher", pubKey, "listRetainedWorks");
   const openMap = new Map(retainedOpen.items.map((i) => [i.workId, i.states]));
-  assert.deepEqual(openMap.get(wA2.workId), ["pending"]);
+  assert.deepEqual(openMap.get(wA2.workId), ["pending", "staged"]);
   assert.deepEqual(openMap.get(wB1.workId), ["pending", "staged"]);
   assert.equal(openMap.has(wA1.workId), false);
 
-  // If open PR #1 is closed (rejected, never merged), unmerged old-pin wA2 is NOT carried into PR #2.
+  // If open PR #1 is closed (rejected, never merged), PR #2 has what both versions made.
   atlasObj.setPrStatus(pr1Status.pending!.pr, "closed");
   const afterClose = await tick(h, pubKey, 3600000);
   assert.equal(afterClose.stage, "published");
   assert.notEqual(afterClose.pending?.pr, pr1Status.pending!.pr);
-  assert.equal(afterClose.pending?.slotCount, 1);
+  assert.equal(afterClose.pending?.slotCount, 2);
   const carAfterClose = await readCar(root, "04021", "county");
   assert.ok(carAfterClose.includes(sha256("parcel-100-v2-commitB")));
-  assert.ok(!carAfterClose.includes(sha256("parcel-200-v1")));
+  assert.ok(carAfterClose.includes(sha256("parcel-200-v1")));
 });
 
 test("blocks foreign CID until allowReplace", (t) =>
@@ -1743,7 +1744,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     assert.match(foreign.error ?? "", /baguforeignoverride|allowReplace/);
   }
 
-  // Part 4: Concurrent close of PR #1 during upload (before propose) reconciles cleanly and drops closed-PR-only old-pin records on rebuild.
+  // Part 4: Concurrent close of PR #1 during upload (before propose) reconciles cleanly, and the rebuild has what both versions made.
   {
     const { root, listPath } = await tmpRoot(
       t,
@@ -1831,14 +1832,14 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
     assert.equal(afterCloseDetect.counts.publishedSlots, 0);
     assert.equal(baseAtlas.proposals.length, proposalsBefore);
 
-    // Follow-up pass (triggered via again) rebuilds cleanly with only B's staged record 100.
+    // Follow-up pass (triggered via again) rebuilds cleanly.
     const rebuilt = await tick(h, pubKey);
     assert.equal(rebuilt.stage, "published");
-    assert.equal(rebuilt.pending?.slotCount, 1);
+    assert.equal(rebuilt.pending?.slotCount, 2);
     assert.equal(rebuilt.counts.publishedSlots, 0);
     const car = await readCar(root, "04021", "county");
     assert.ok(car.includes(sha256("parcel-100-b")));
-    assert.ok(!car.includes(sha256("parcel-200-a")));
+    assert.ok(car.includes(sha256("parcel-200-a")));
   }
 });
 

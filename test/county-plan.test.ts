@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import {
@@ -1557,7 +1557,7 @@ test("keeps independent per-source pacing for two source IDs on the same hostnam
   );
 });
 
-test("bulk mode acquires once through real subprocess env pinning, records what it fetched, and drains before re-planning on dataGroups change", async (t) => {
+test("bulk mode acquires once through real subprocess env pinning, drains before re-planning on dataGroups change, and keeps what it fetched", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-bulk-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -1695,8 +1695,8 @@ process.exit(2);
     COMMIT_A,
   );
 
-  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B
-  // and advancing the worker re-acquires with COMMIT_B!
+  // Once the in-flight worker completes, reconcile re-plans cleanly to COMMIT_B,
+  // which goes on with the file that COMMIT_A fetched.
   await fleet.sourceDone(ctx, popSourceDone(workerCtx));
   await fleet.reconcile(ctx);
   assert.equal(
@@ -1709,22 +1709,21 @@ process.exit(2);
     ["franklin~county_roll", `39049~parcels~${COMMIT_B}`],
   );
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
-  assert.deepEqual(
-    (await fetchedRecords(root, "39049")).map((r) => r.pin),
-    [COMMIT_A, COMMIT_B],
-  );
+  assert.deepEqual(await fetchedRecords(root, "39049"), [
+    { ...first, pin: COMMIT_B },
+  ]);
   const allInvocations = (await readFile(logPath, "utf8"))
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { args: string[]; ref: string | null });
-  assert.equal(allInvocations.at(-1)?.args[2], "fetch");
-  assert.equal(allInvocations.at(-1)?.ref, COMMIT_B);
+  assert.equal(allInvocations.at(-1)?.args[2], "--plan");
+  assert.equal(allInvocations.filter((x) => x.args[2] === "fetch").length, 1);
 });
 
 const SHARED_PREFIX_A = "abcdef012345" + "1".repeat(28);
 const SHARED_PREFIX_B = "abcdef012345" + "2".repeat(28);
 
-test("direct CSV repin isolates interrupted batches, paths and records across pins sharing a 12-char prefix while preserving same-revision dedup", async (t) => {
+test("direct CSV repin fetches only missing rows with the new pin, and keeps paths apart across pins sharing a 12-char prefix", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shared-repin-direct-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "pinal.csv");
@@ -1837,21 +1836,21 @@ test("direct CSV repin isolates interrupted batches, paths and records across pi
     (m) => m.to === "SourceWorker" && m.method === "advance",
   )!.input;
 
-  // Two batches under revision B must fetch both rows cleanly under B (no A replay, no stale ready replay).
-  await sourceWorker.advance(workerCtx, advanceB);
-  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  // Revision B goes on with the row that A left, and keeps the one A fetched.
   await sourceWorker.advance(workerCtx, advanceB);
   await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
 
   const afterB = await deliveries();
-  for (const d of afterB) assert.equal(d.zip.ref, d.pin);
-  const bDeliveries = afterB.filter((d) => d.pin === SHARED_PREFIX_B);
   assert.deepEqual(
-    bDeliveries.map((d) => d.row.parcel_id),
-    ["00001", "00002"],
+    afterB.map((d) => [d.row.parcel_id, d.pin, d.zip.ref]),
+    [
+      ["00001", SHARED_PREFIX_B, SHARED_PREFIX_A],
+      ["00002", SHARED_PREFIX_B, SHARED_PREFIX_B],
+    ],
   );
-  assert.notEqual(bDeliveries[0].location, recordA1.location);
-  assert.deepEqual(afterB[0], recordA1);
+  assert.deepEqual(afterB[0], { ...recordA1, pin: SHARED_PREFIX_B });
+  const folder = (d: { location: string }) => dirname(d.location);
+  assert.notEqual(folder(afterB[1]), folder(afterB[0]));
 
   // Re-running completed revision B does zero extra fetches.
   const fetchesBefore = calls.filter((c) => c.op === "fetch").length;
@@ -1867,7 +1866,7 @@ test("direct CSV repin isolates interrupted batches, paths and records across pi
   assert.deepEqual(bParcelsAfterEdit, ["00001", "00002", "00003"]);
   assert.equal(
     calls.filter((c) => c.op === "fetch" && c.ref === SHARED_PREFIX_B).length,
-    3,
+    2,
   );
 });
 

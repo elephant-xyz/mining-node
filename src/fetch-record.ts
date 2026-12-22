@@ -14,7 +14,8 @@ import {
   type SiteStop,
 } from "./cli-prepare.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
-import type { CountyDb } from "./county-db.ts";
+import { catchUpTarget, storeCatchUp } from "./catch-up.ts";
+import { isCurrentVersion, type CountyDb } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { records, requests, steps } from "./county-schema.ts";
 import {
@@ -133,14 +134,13 @@ export function fetchRecord(deps: FetchDeps) {
   });
 
   async function download(input: FetchInput): Promise<Download> {
-    const key = archiveKey(input);
-    const request = deps
-      .db(key.fips)
-      .select()
-      .from(requests)
-      .where(thisRequest(input))
-      .get();
+    const { fips } = input.plan;
+    const db = deps.db(fips);
+    const request = db.select().from(requests).where(thisRequest(input)).get();
     if (!request) return { outcome: "gone" };
+    const key = request.archiveId
+      ? catchUpTarget(db, fips, request.archiveId)
+      : archiveKey(input);
     // A crash after storing the ZIP must not ask the site for it again.
     const stored = await deps.artifacts.storedSourceArchive(key);
     if (stored) return { outcome: "fetched", archive: stored };
@@ -214,8 +214,11 @@ export function fetchRecord(deps: FetchDeps) {
           .from(requests)
           .where(thisRequest(input))
           .get();
-        if (!request) return; // saved before a crash
+        // Saved before a crash, or left to the county's next version.
+        if (!request || !isCurrentVersion(tx, configCommit)) return;
         const { recordKey, row } = request;
+        if (request.archiveId)
+          return storeCatchUp(tx, request.archiveId, got.archive, at);
         const known = tx
           .select()
           .from(records)
@@ -291,19 +294,23 @@ export function fetchRecord(deps: FetchDeps) {
         const step = <T>(name: string, work: () => T | Promise<T>) =>
           ctx.run(name, async () => {
             try {
-              await deps.verify(c, sourceId, sourceProxy);
               return await work();
             } catch (e) {
               const error = String(e).slice(0, 200);
               return { outcome: "halted" as const, error };
             }
           });
-        const got = await step("fetch", () => download(input));
+        const got = await step("fetch", async () => {
+          await deps.verify(c, sourceId, sourceProxy);
+          return download(input);
+        });
         const at = await ctx.date.now();
         const result = { recordIndex, at };
         if (got.outcome !== "fetched" && got.outcome !== "failed")
           return { ...result, ...got };
         const { outcome } = got;
+        // Not checked again: a change of the configuration must not lose what is
+        // already downloaded.
         const saved = await step("save", () => {
           save(input, got, at);
           return { outcome };

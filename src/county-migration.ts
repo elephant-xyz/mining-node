@@ -834,6 +834,7 @@ async function readOldStores(
           (group.pins.get(configCommit)?.last ?? -1) + 1;
         insert(tables.publications, {
           ...fields,
+          listedUnder: configCommit,
           position: Number(position),
           location: archive.location,
           sha256: archive.sha256,

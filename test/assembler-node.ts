@@ -15,7 +15,6 @@ import {
 import { datasetTrackerKey } from "../src/input-state.ts";
 import {
   cliFlag,
-  COMMIT_A,
   fakeAssembleReport,
   indexSource,
   writeFakeAssemblyOutput,
@@ -24,13 +23,15 @@ import {
 export const DATASET = "parcel_enriched";
 export const PHASES = ["stage", "assemble", "commit", "ack"];
 
-type Manifest = { inputs: ManifestInputEntry[] };
+type Manifest = { config_commit: string; inputs: ManifestInputEntry[] };
 
 /** Joins inputs that carry the same parcel, one output record per parcel. */
-export async function joinByParcel(args: string[]) {
+export async function joinByParcel(args: string[], assembler = "by_parcel") {
   const inputsPath = cliFlag(args, "--inputs");
   const outDir = cliFlag(args, "--output");
-  const { inputs } = JSON.parse(await readFile(inputsPath, "utf8")) as Manifest;
+  const { inputs, config_commit: commit } = JSON.parse(
+    await readFile(inputsPath, "utf8"),
+  ) as Manifest;
   const byParcel = new Map<string, Manifest["inputs"]>();
   const sources: Record<string, number> = {};
   for (const input of inputs) {
@@ -51,10 +52,10 @@ export async function joinByParcel(args: string[]) {
     state: "FL",
     county: "Hillsborough",
     dataset: DATASET,
-    assembler: "by_parcel",
+    assembler,
     inputsPath,
     outDir,
-    commit: COMMIT_A,
+    commit,
     count: byParcel.size,
     sources,
   });

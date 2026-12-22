@@ -348,12 +348,19 @@ test("reprocess refuses a record whose output already exists on the same version
     rejectsWith(409, /Validated output already exists/),
   );
 
-  // The same slot written by another version does not count.
-  n.db
-    .update(publications)
-    .set({ configCommit: COMMIT_B })
-    .where(eq(publications.publicationGroup, "Tax"))
-    .run();
+  // Made by an older version, it counts as long as it is listed.
+  const setTax = (set: Partial<typeof publications.$inferInsert>) =>
+    n.db
+      .update(publications)
+      .set(set)
+      .where(eq(publications.publicationGroup, "Tax"))
+      .run();
+  setTax({ configCommit: COMMIT_B });
+  await assert.rejects(
+    n.reprocess("tax", id, "op-2b"),
+    rejectsWith(409, /Validated output already exists/),
+  );
+  setTax({ configCommit: COMMIT_A, listedUnder: COMMIT_B });
   assert.equal((await n.reprocess("tax", id, "op-3")).woken, true);
 });
 
@@ -436,7 +443,8 @@ test("reprocess checks owner, generation, configuration and the current plan", a
   await n.reconcile();
   await assert.rejects(call(), rejectsWith(409, /does not match requested/));
 
-  assert.equal(n.step(id, "tax").status, "rejected");
+  // The new version tries it again by itself.
+  assert.equal(n.step(id, "tax").status, "ready");
   assert.equal(n.step(id, "tax").reprocessCount, null);
 });
 

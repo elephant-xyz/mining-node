@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -17,6 +17,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import { adoptConfig } from "../src/config-change.ts";
+import type { CountyPlan } from "../src/county-plan.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county, datasets, records, steps } from "../src/county-schema.ts";
 import {
@@ -31,12 +33,14 @@ import {
   sourceArchiveKey,
   sourceConsumersFromPlan,
   sourceRecordKey,
+  storedCommit,
 } from "../src/input-state.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { DATASET, joinByParcel, PHASES } from "./assembler-node.ts";
 import {
   cliFlag,
   COMMIT_A,
+  COMMIT_B,
   createRuntimeHarness,
   drainSent,
   hillsboroughConfig,
@@ -206,8 +210,15 @@ async function setup(
     }
   }
 
-  const run = () =>
-    h.invoke("DatasetAssembler", key, "run", { c, plan, datasetId: DATASET });
+  const runWith = (used: CountyPlan) =>
+    h.invoke(
+      "DatasetAssembler",
+      datasetTrackerKey(used.fips, DATASET, used.configCommit),
+      "run",
+      { c, plan: used, datasetId: DATASET },
+    );
+  let current = plan;
+  const run = () => runWith(current);
   /** Runs the assembler until it stops asking to continue right away. */
   const drain = () =>
     drainSent(h, (m) => m.to === "DatasetAssembler" && !m.delayMs, 500);
@@ -222,7 +233,14 @@ async function setup(
     deliver,
     complete,
     run,
+    runWith,
     drain,
+    /** What the fleet does when the county gets another configuration. */
+    async adopt(next: CountyPlan) {
+      const own = openCountyDb(root, plan.fips);
+      await adoptConfig(own, next, current).finally(() => own.$client.close());
+      current = next;
+    },
     /** Lets the planned wait pass, which must be this long, and goes on. */
     async retryAfter(ms: number) {
       const at = h.sent.findIndex((m) => m.delayMs);
@@ -868,6 +886,223 @@ test("a job the previous release left between two writes continues correctly", a
   assert.equal((await stored.status())?.phase, "done");
   assert.equal(stored.joined().length, 2);
   assert.equal(stored.node.joins, 1);
+});
+
+/** The next configuration: another join script and one more transform. */
+const changedPlan = (sources = ["assessor", "permits"]): CountyPlan => {
+  const plan = hillsboroughPlan(COMMIT_B);
+  const [group] = Object.keys(plan.publications);
+  return {
+    ...plan,
+    sources: Object.fromEntries(
+      sources.map((id) => [
+        id,
+        plan.sources[id] ?? { mode: "direct", host: "new.example.org" },
+      ]),
+    ),
+    datasets: {
+      ...plan.datasets,
+      [DATASET]: { sources, assemble: "by_parcel_v2" },
+    },
+    transforms: { ...plan.transforms, enriched_new: { dataset: DATASET } },
+    publications: {
+      ...plan.publications,
+      [group]: [...plan.publications[group], "enriched_new"],
+    },
+  };
+};
+
+/** The join script of each version. The new one writes other files. */
+const joinOfVersion: Cli = async (args) => {
+  const inputs = await readFile(cliFlag(args, "--inputs"), "utf8");
+  if (JSON.parse(inputs).config_commit === COMMIT_A) return joinByParcel(args);
+  const report = await joinByParcel(args, "by_parcel_v2");
+  await editIndex(args, (line) => ({
+    ...line,
+    sources: line.sources.toReversed(),
+  }));
+  return report;
+};
+
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+/** One record per parcel, all steps there, every source read, no files left. */
+function assertJoinedOnce(s: Setup, count: number) {
+  assert.equal(s.dataset().configCommit, COMMIT_B);
+  assert.equal(s.dataset().status, "completed");
+  assert.equal(s.dataset().job?.phase, "done");
+  const joined = s.joined();
+  assert.deepEqual(joined.map((r) => r.recordKey).sort(), parcels(count));
+  for (const record of joined) {
+    assert.equal(record.configCommit, COMMIT_B);
+    assert.ok(zipOf(s, record));
+    assert.deepEqual(
+      s
+        .stepsOf(record.archiveId)
+        .map((x) => [x.transformId, x.configCommit, x.status])
+        .sort(),
+      [
+        ["enriched_new", COMMIT_B, "ready"],
+        ["enriched_sales", COMMIT_B, "ready"],
+        ["enriched_tax", COMMIT_B, "ready"],
+      ],
+    );
+  }
+  for (const source of ["assessor", "permits"])
+    for (const { archiveId } of s.sourceRecords(source))
+      assert.equal(s.assembleStep(archiveId).status, "completed");
+  assert.equal(s.deleted().length, count, "the permits, once each");
+  const work = join(s.root, "assembly-work", "12057");
+  for (const commit of [COMMIT_A, COMMIT_B])
+    assert.deepEqual(
+      existsSync(join(work, commit, DATASET))
+        ? readdirSync(join(work, commit, DATASET))
+        : [],
+      [],
+    );
+}
+
+for (const [phase, half, madeBy] of [
+  ["stage", (job) => job.sourceOffset === 25, COMMIT_B],
+  ["assemble", () => true, COMMIT_B],
+  ["commit", (job) => job.committedRecords === 25, COMMIT_A],
+  ["ack", (job) => job.ackOffset === 25, COMMIT_A],
+] as [string, (job: AssemblyJobState) => boolean, string][])
+  test(`a configuration change during ${phase} still joins every parcel once`, async (t) => {
+    const s = await setup(t, { cli: joinOfVersion });
+    await s.start(60);
+    const reached = () => {
+      const { job } = s.dataset();
+      return job?.phase === phase && half(job);
+    };
+    while (!reached()) await s.run();
+    const stored = s.joined().map(({ archiveId }) => archiveId);
+    s.h.sent.length = 0;
+
+    await s.adopt(changedPlan());
+    // A call that was still queued with the old plan.
+    const before = [s.dataset(), s.joined()];
+    await s.runWith(s.plan);
+    assert.deepEqual([s.dataset(), s.joined()], before);
+    assert.equal(s.h.sent.length, 0);
+
+    await s.run();
+    await s.drain();
+    assertJoinedOnce(s, 60);
+    assert.equal(s.node.joins, 1);
+    assert.deepEqual(
+      s
+        .joined()
+        .slice(0, stored.length)
+        .map(({ archiveId }) => archiveId),
+      stored,
+    );
+    // Which version made a record can still be told from its file.
+    for (const { location } of s.joined())
+      assert.equal(storedCommit(location), madeBy);
+  });
+
+test("a changed join that lost its files is made again, except for the parcels it stored", async (t) => {
+  const s = await setup(t, { cli: joinOfVersion });
+  await s.start(60);
+  while (s.dataset().job?.committedRecords !== 25) await s.run();
+  s.h.sent.length = 0;
+  await s.adopt(changedPlan());
+  await rm(join(s.root, "assembly-work"), { recursive: true });
+
+  await s.run();
+  await s.drain();
+  await s.retryAfter(1000); // still missing
+  await s.retryAfter(1000); // the new version joins
+  assertJoinedOnce(s, 60);
+  assert.equal(s.node.joins, 2);
+  const madeBy = s.joined().map(({ location }) => storedCommit(location));
+  assert.equal(madeBy.filter((commit) => commit === COMMIT_A).length, 25);
+});
+
+test("a join that stopped for good goes on after a configuration change", async (t) => {
+  let damage = true;
+  const s = await setup(t, {
+    cli: async (args) => {
+      const report = await joinOfVersion(args);
+      if (damage && s.node.joins === 2)
+        await editIndex(args, (x) => ({
+          ...x,
+          sources: x.sources.toReversed(),
+        }));
+      return report;
+    },
+    hooks: beforeCommit(2, () =>
+      rm(join(s.root, "assembly-work"), { recursive: true }),
+    ),
+  });
+  await s.start(60);
+  await s.drain();
+  await s.retryAfter(1000);
+  await s.retryAfter(1000);
+  assert.equal(s.dataset().status, "failed");
+  damage = false;
+
+  await s.adopt(changedPlan());
+  await s.run();
+  await s.drain();
+  assertJoinedOnce(s, 60);
+});
+
+test("a transform added without a new version reaches the parcels stored before and after", async (t) => {
+  const s = await setup(t);
+  await s.start(60);
+  while (s.dataset().job?.committedRecords !== 25) await s.run();
+  const { datasets: _changed, ...added } = changedPlan();
+  await s.adopt({ ...s.plan, ...added, configCommit: COMMIT_A });
+  await s.run();
+  await s.drain();
+  assert.equal(s.joined().length, 60);
+  for (const { archiveId } of s.joined())
+    assert.deepEqual(
+      s
+        .stepsOf(archiveId)
+        .map((x) => x.transformId)
+        .sort(),
+      ["enriched_new", "enriched_sales", "enriched_tax"],
+    );
+  assert.equal(s.dataset().status, "completed");
+  assert.equal(s.node.joins, 1);
+});
+
+test("a page that the old version stores during the switch is refused", async (t) => {
+  let page = 0;
+  const s: Setup = await setup(t, {
+    cli: joinOfVersion,
+    hooks: {
+      beforeRun: async (_service, _key, name) => {
+        if (name === "commit-page" && ++page === 2) {
+          s.h.sent.length = 0;
+          await s.adopt(changedPlan());
+        }
+      },
+    },
+  });
+  await s.start(60);
+  while (page < 2) await s.runWith(s.plan);
+  assert.equal(s.h.sent.length, 0);
+  assert.equal(s.joined().length, 25);
+
+  await s.run();
+  await s.drain();
+  assertJoinedOnce(s, 60);
+  assert.equal(s.node.joins, 1);
+});
+
+test("a source added to a finished join does not hold up the deletion of what was read", async (t) => {
+  const s = await setup(t, { cli: joinOfVersion });
+  await s.start(30);
+  while (s.dataset().job?.phase !== "ack") await s.run();
+  s.h.sent.length = 0;
+  await s.adopt(changedPlan(["images", "assessor", "permits"]));
+  await s.run();
+  await s.drain();
+  assertJoinedOnce(s, 30);
 });
 
 const restateBinary = process.env.RESTATE_SERVER;

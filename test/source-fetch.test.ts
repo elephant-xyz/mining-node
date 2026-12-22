@@ -3,8 +3,9 @@ import { existsSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { gt, sql } from "drizzle-orm";
+import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
+import { adoptConfig } from "../src/config-change.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
@@ -23,6 +24,8 @@ import {
   advanceSource,
   cliFlag,
   COMMIT_A,
+  COMMIT_B,
+  COMMIT_C,
   createRuntimeHarness,
   handleFakeFetch,
   openGate,
@@ -57,11 +60,13 @@ async function pinal(
   const listPath = join(root, "parcels.csv");
   await writeFile(listPath, csv(...(options.ids ?? [])));
   const fetched: string[] = [];
-  const cli: Cli = async (args) => {
+  const pins: (string | undefined)[] = [];
+  const cli: Cli = async (args, _timeoutMs, env) => {
     if (args[1] === "list") return options.list!(args);
     let row = "";
     const saved = await handleFakeFetch(args, (raw) => {
       row = raw;
+      pins.push(env?.ELEPHANT_CLI_CONFIGURATIONS_REF);
       fetched.push((JSON.parse(raw) as { parcel_id: string }).parcel_id);
       return "zip:" + raw;
     });
@@ -87,6 +92,8 @@ async function pinal(
     listPath,
     db,
     fetched,
+    /** The configuration version each fetch ran with. */
+    pins,
     advance: () => advanceSource(node.h, node.c, plan, "assessor"),
     status: () =>
       node.h.invoke<SourceWorkerStatus>(
@@ -534,7 +541,8 @@ test("losing the assignment or disk space in mid-turn starts nothing new and kee
   });
   await n.advance();
   assert.deepEqual(n.fetched, ["1", "2"]);
-  assert.equal(n.db.select().from(records).all().length, 1);
+  // A new assignment can bring a new version, which would look for it in vain.
+  assert.equal(n.db.select().from(records).all().length, 2);
   assert.match((await n.status()).error ?? "", /Assignment changed/);
   await writeOwner(n.ownerFile);
   n.h.advanceClock(1000);
@@ -758,4 +766,289 @@ test("a bulk source is one fetch, and a joined dataset is dispatched once its la
   );
   await advanceSource(n.h, n.c, joined, "roll");
   assert.equal(n.fetched.length, 3);
+});
+
+/** What the fleet does when the county gets another configuration. */
+async function adopt(n: { root: string }, next: CountyPlan, before = plan) {
+  const own = openCountyDb(n.root, FIPS);
+  await adoptConfig(own, next, before).finally(() => own.$client.close());
+}
+const nextPlan = pinalPlan(COMMIT_B);
+/** One transform more, which has to read every parcel. */
+const withRolls: CountyPlan = {
+  ...nextPlan,
+  transforms: { ...nextPlan.transforms, rolls: { dataset: "parcel_detail" } },
+  publications: { ...nextPlan.publications, County: ["county", "rolls"] },
+};
+type Node = Awaited<ReturnType<typeof pinal>>;
+const recordOf = (n: Node, id: string) =>
+  n.db
+    .select()
+    .from(records)
+    .where(eq(records.row, parcel(id)))
+    .get()!;
+/** All readers are done with these parcels, and their ZIPs were cleaned up. */
+async function cleanUp(n: Node, ...ids: string[]) {
+  for (const id of ids) {
+    const { archiveId, location } = recordOf(n, id);
+    await rm(join(n.root, location));
+    n.db
+      .update(steps)
+      .set({ status: "completed" })
+      .where(eq(steps.archiveId, archiveId))
+      .run();
+    n.db
+      .update(records)
+      .set({ cleanupPhase: "deleted" })
+      .where(eq(records.archiveId, archiveId))
+      .run();
+  }
+}
+const stepsOf = (n: Node, id: string) =>
+  Object.fromEntries(
+    n.db
+      .select()
+      .from(steps)
+      .where(eq(steps.archiveId, recordOf(n, id).archiveId))
+      .all()
+      .map((s) => [s.transformId ?? s.assembler, s.status]),
+  );
+
+test("after a configuration change only missing parcels are fetched, with the new version", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1", "2", "3"],
+    source: { batchSize: 1 },
+    fetch: async (row) =>
+      idOf(row) === "1" ? broken : { ok: true, report: {} },
+  });
+  await n.advance();
+  await n.advance();
+  assert.deepEqual(n.fetched, ["1", "2"]);
+  await adopt(n, nextPlan);
+
+  // A call that was still queued with the old plan.
+  await n.advance();
+  assert.equal(n.fetched.length, 2);
+  assert.equal(n.db.$count(sources).sync(), 1);
+
+  await advanceSource(n.h, n.c, nextPlan, "assessor");
+  assert.deepEqual(n.fetched, ["1", "2", "3"]);
+  assert.deepEqual(n.pins, [COMMIT_A, COMMIT_A, COMMIT_B]);
+  const [failed] = n.db.select().from(requests).all();
+  assert.deepEqual([failed.row, failed.attempts], [parcel("1"), 1]);
+  const { expected, prepared } = await n.status();
+  assert.deepEqual([expected, prepared], [3, 2]);
+});
+
+test("a new transform gets deleted ZIPs back into the same records, after every missing parcel", async (t) => {
+  let ok = false;
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4", "5"],
+    source: { batchSize: 3 },
+    fetch: async (row) =>
+      idOf(row) === "2" && n.pins.at(-1) === COMMIT_B && !ok
+        ? broken
+        : { ok: true, report: {} },
+  });
+  await n.advance();
+  await cleanUp(n, "1", "2");
+  // The deletion of this one was decided, but has not happened yet.
+  await cleanUp(n, "3");
+  const third = eq(records.row, parcel("3"));
+  n.db.update(records).set({ cleanupPhase: "deleting" }).where(third).run();
+  const before = recordOf(n, "1");
+  n.fetched.length = 0;
+  await adopt(n, withRolls);
+  const advance = () => advanceSource(n.h, n.c, withRolls, "assessor");
+
+  await advance();
+  assert.deepEqual(n.fetched.slice(0, 2), ["4", "5"]);
+  assert.deepEqual(n.fetched.slice(2).sort(), ["1", "2"]);
+  // The same record as before, with a ZIP again.
+  const after = recordOf(n, "1");
+  assert.equal(after.cleanupPhase, null);
+  assert.deepEqual(
+    { ...after, cleanupPhase: "deleted" },
+    { ...before, configCommit: COMMIT_B },
+  );
+  assert.ok(existsSync(join(n.root, before.location)));
+  assert.equal(n.db.$count(records).sync(), 5);
+  assert.deepEqual(stepsOf(n, "1"), {
+    county: "completed",
+    tax: "completed",
+    sales_history: "completed",
+    rolls: "ready",
+  });
+  // Fetching again is no progress of the source, and neither is failing.
+  const status = await n.status();
+  assert.deepEqual([status.expected, status.prepared], [5, 5]);
+  assert.equal(status.listDone, true);
+  assert.equal(status.error, undefined);
+  const open = () =>
+    n.db
+      .select()
+      .from(requests)
+      .orderBy(requests.recordIndex)
+      .all()
+      .map((r) => [idOf(r.row), r.attempts]);
+  assert.deepEqual(open(), [
+    ["2", 1],
+    ["3", 0],
+  ]);
+
+  ok = true;
+  await advance();
+  assert.equal(n.fetched.length, 4, "one waits for its turn, one for its ZIP");
+  assert.deepEqual(open(), [
+    ["2", 1],
+    ["3", 0],
+  ]);
+  n.h.advanceClock(2000);
+  n.db.update(records).set({ cleanupPhase: "deleted" }).where(third).run();
+  await advance();
+  assert.deepEqual(n.fetched.slice(4).sort(), ["2", "3"]);
+  assert.deepEqual(open(), []);
+  assert.equal((await n.status()).prepared, 5);
+  await advance();
+  assert.equal(n.fetched.length, 6);
+});
+
+test("a rate limit while catching up holds the source without counting against the parcel", async (t) => {
+  let hold = true;
+  const n = await pinal(t, {
+    ids: ["1"],
+    fetch: async () =>
+      hold && n.pins.at(-1) === COMMIT_B
+        ? limited(300)
+        : { ok: true, report: {} },
+  });
+  await n.advance();
+  await cleanUp(n, "1");
+  await adopt(n, withRolls);
+  const advance = () => advanceSource(n.h, n.c, withRolls, "assessor");
+  await advance();
+  assert.equal(n.db.select().from(requests).get()?.attempts, 0);
+  hold = false;
+  n.h.advanceClock(299_000);
+  await advance();
+  assert.equal(n.fetched.length, 2);
+  n.h.advanceClock(1_000);
+  await advance();
+  assert.equal(stepsOf(n, "1").rolls, "ready");
+});
+
+test("a bulk source that is done stays done, and an unfinished one keeps its run", async (t) => {
+  const bulk = (configCommit: string): CountyPlan => ({
+    ...pinalPlan(configCommit),
+    sources: { assessor: { mode: "bulk", host: "assessor.pinal.example.org" } },
+  });
+  let ok = false;
+  const n = await pinal(t, {
+    source: { list: undefined, pacing, backfill },
+    fetch: async () => (ok ? { ok: true, report: {} } : broken),
+  });
+  const advance = (commit: string) =>
+    advanceSource(n.h, n.c, bulk(commit), "assessor");
+  await advance(COMMIT_A);
+  await adopt(n, bulk(COMMIT_B), bulk(COMMIT_A));
+  ok = true;
+  n.h.advanceClock(2000);
+  await advance(COMMIT_B);
+  assert.equal(n.fetched.length, 2);
+  assert.deepEqual(n.db.select().from(requests).all(), []);
+  assert.deepEqual(
+    n.db
+      .select()
+      .from(records)
+      .all()
+      .map((r) => r.runId),
+    ["bulk-" + COMMIT_A],
+  );
+  assert.equal((await n.status()).bulkDone, true);
+
+  await adopt(n, bulk(COMMIT_C), bulk(COMMIT_B));
+  await advance(COMMIT_C);
+  assert.equal((await n.status()).bulkDone, true);
+  // A crash can come after the file is stored and before that is noted.
+  n.db
+    .update(sources)
+    .set({ progress: { sourceId: "assessor" } })
+    .run();
+  await advance(COMMIT_C);
+  assert.equal((await n.status()).bulkDone, true);
+  assert.equal(n.fetched.length, 2);
+});
+
+test("a source on another site is listed again, but fetches only what it does not have", async (t) => {
+  const days = {
+    "2026-12-18": ["r"],
+    "2026-12-19": ["r"],
+    "2026-12-03": ["a", "b"],
+  };
+  const n = await dated(t, days, {
+    backfill,
+    recent: { timeZone: "UTC", runAt: "02:00", lookbackDays: 1 },
+  });
+  for (let i = 0; i < 4; i++) await n.advance();
+  assert.deepEqual(n.fetched, ["r", "a", "b"]);
+  const moved: CountyPlan = {
+    ...datedPlan,
+    configCommit: COMMIT_B,
+    sources: { assessor: { mode: "list", host: "new.pinal.example.org" } },
+  };
+  await adopt(n, moved, datedPlan);
+  n.listed.length = 0;
+  days["2026-12-03"] = ["c", "b", "a"];
+  const advance = () => advanceSource(n.h, n.c, moved, "assessor");
+
+  await advance();
+  assert.deepEqual(n.listed, ["2026-12-18"]);
+  // The next day comes while the backfill is still being listed again. Its
+  // recent permits are mined again as always, since they may have changed.
+  n.h.advanceClock(86400000);
+  await advance();
+  assert.deepEqual(n.listed, ["2026-12-18", "2026-12-19"]);
+  assert.deepEqual(n.fetched, ["r", "a", "b", "r"]);
+
+  for (let i = 0; i < 4; i++) await advance();
+  assert.deepEqual(n.fetched, ["r", "a", "b", "r", "c"]);
+  assert.deepEqual(n.listed.slice(2), [
+    "2026-12-03",
+    "2026-12-02",
+    "2026-12-01",
+  ]);
+  assert.equal(
+    n.db.select().from(sources).get()?.progress.relisting,
+    undefined,
+  );
+});
+
+test("a dataset that newly joins a finished source starts once the deleted ZIPs are back", async (t) => {
+  const n = await pinal(t, { ids: ["1", "2"], source: { batchSize: 1 } });
+  await n.advance();
+  await n.advance();
+  await cleanUp(n, "1", "2");
+  const joined: CountyPlan = {
+    ...nextPlan,
+    datasets: {
+      ...nextPlan.datasets,
+      merged: { sources: ["assessor"], assemble: "by_parcel" },
+    },
+    transforms: { ...nextPlan.transforms, rolls: { dataset: "merged" } },
+    publications: { ...nextPlan.publications, County: ["county", "rolls"] },
+  };
+  await adopt(n, joined);
+  const advance = () => advanceSource(n.h, n.c, joined, "assessor");
+  const joins = () => n.h.sent.filter((m) => m.to === "DatasetAssembler");
+
+  await advance();
+  assert.equal(n.fetched.length, 3);
+  assert.equal(joins().length, 0);
+  await advance();
+  await advance();
+  assert.equal(n.fetched.length, 4);
+  assert.equal(joins().length, 1);
+  assert.equal(n.db.select().from(datasets).get()?.status, "ready");
+  await advance();
+  assert.equal(joins().length, 1);
 });

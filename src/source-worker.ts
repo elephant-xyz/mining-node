@@ -1,7 +1,19 @@
 import { join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import { and, count, eq, inArray, min, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  isNull,
+  like,
+  lte,
+  min,
+  or,
+  sql,
+} from "drizzle-orm";
+import { CATCH_UP_RUN, oldZipDeleted } from "./catch-up.ts";
 import {
   listComplete,
   listId,
@@ -13,13 +25,23 @@ import {
   type SiteStop,
 } from "./cli-prepare.ts";
 import { isCanonicalProxyUrl, resolveSourceConfig } from "./config.ts";
-import { countyMigrated, type CountyDb } from "./county-db.ts";
+import {
+  countyMigrated,
+  isCurrentVersion,
+  type CountyDb,
+} from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
   type CountyPlan,
   type SourceMode,
 } from "./county-plan.ts";
-import { datasets, records, requests, sources } from "./county-schema.ts";
+import {
+  datasets,
+  records,
+  requests,
+  sources,
+  steps,
+} from "./county-schema.ts";
 import type { AssemblyRunInput } from "./dataset-dispatch.ts";
 import {
   withSourceCli,
@@ -30,6 +52,7 @@ import {
   type SourceInput,
 } from "./fetch-record.ts";
 import {
+  assembleConsumerId,
   datasetsForSource,
   sourceArchiveKey,
   sourceRecordKey,
@@ -72,6 +95,11 @@ export type SourceProgress = SourceWorkerStatus & {
   /** The run of the CSV list whose rows are all in `requests` or fetched. */
   list?: string;
   proxyRoute?: string;
+  /**
+   * Its site or mode changed, so everything is listed once more. Until then
+   * rows that have a record are skipped.
+   */
+  relisting?: boolean;
 };
 
 type Run = { sourceId: string; configCommit: string; runId: string };
@@ -112,8 +140,16 @@ const asRequest = (run: Run, row: string, recordIndex: number) => ({
   row,
 });
 
-/** Adds a listed window at once. Listed again, it skips what was fetched. */
-function addWindow(db: CountyDb, run: Run, rows: string[]) {
+/**
+ * Adds a listed window at once. Listed again, it skips what was fetched: by
+ * this run, or with `everFetched` by any.
+ */
+function addWindow(
+  db: CountyDb,
+  run: Run,
+  rows: string[],
+  everFetched = false,
+) {
   db.transaction(
     (tx) => {
       const got = tx
@@ -132,7 +168,25 @@ function addWindow(db: CountyDb, run: Run, rows: string[]) {
       const last = got.at(-1)?.index ?? 0;
       const fresh = rows
         .map((row, i) => asRequest(run, row, last + i + 1))
-        .filter(({ recordKey }) => !fetched.has(recordKey));
+        .filter(
+          ({ recordKey }) =>
+            !fetched.has(recordKey) &&
+            !(
+              everFetched &&
+              tx
+                .select({ id: records.archiveId })
+                .from(records)
+                .where(
+                  and(
+                    eq(records.sourceId, run.sourceId),
+                    eq(records.configCommit, run.configCommit),
+                    eq(records.recordKey, recordKey),
+                  ),
+                )
+                .limit(1)
+                .get()
+            ),
+        );
       for (let i = 0; i < fresh.length; i += LIST_CHUNK)
         tx.insert(requests)
           .values(fresh.slice(i, i + LIST_CHUNK))
@@ -190,6 +244,29 @@ async function dropOldLists(db: CountyDb, run: Run) {
     await breathe();
 }
 
+/**
+ * The run of a bulk source's only file: the one that an earlier version
+ * started or finished, else a new one.
+ */
+function bulkRun(db: CountyDb, sourceId: string, configCommit: string): string {
+  for (const table of [requests, records]) {
+    const known = db
+      .select({ runId: table.runId })
+      .from(table)
+      .where(
+        and(
+          eq(table.sourceId, sourceId),
+          eq(table.configCommit, configCommit),
+          like(table.runId, "bulk-%"),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (known) return known.runId;
+  }
+  return "bulk-" + configCommit;
+}
+
 /** Records one finished source of a joined dataset; true once it can be joined. */
 function completeSource(
   db: CountyDb,
@@ -199,6 +276,21 @@ function completeSource(
 ) {
   return db.transaction(
     (tx) => {
+      // A dataset added later may still wait for ZIPs that were deleted.
+      const awaitsZip = tx
+        .select({ one: sql`1` })
+        .from(requests)
+        .innerJoin(steps, eq(steps.archiveId, requests.archiveId))
+        .where(
+          and(
+            inRun({ sourceId, configCommit, runId: CATCH_UP_RUN }),
+            eq(steps.consumerId, assembleConsumerId(datasetId)),
+            eq(steps.status, "pending"),
+          ),
+        )
+        .limit(1)
+        .get();
+      if (awaitsZip) return false;
       const same = and(
         eq(datasets.datasetId, datasetId),
         eq(datasets.configCommit, configCommit),
@@ -311,8 +403,12 @@ export function sourceWorker(
             if (!c.enabled || !planned) return;
             // The previous release's calls can arrive before its progress has.
             if (
-              !(await ctx.run("migrated", async () =>
-                countyMigrated(deps.root, plan.fips),
+              !(await ctx.run(
+                "migrated",
+                async () =>
+                  countyMigrated(deps.root, plan.fips) &&
+                  // Nor may a call do anything that carries an old plan.
+                  isCurrentVersion(deps.db(plan.fips), configCommit),
               ))
             )
               return;
@@ -419,7 +515,11 @@ export function sourceWorker(
                       );
                       return { listed: false };
                     }
-                    addWindow(db, run, rows);
+                    // Recent rows are mined again on purpose, except the
+                    // first time.
+                    const minedAgain =
+                      s.lastRecent && runId.includes("-recent-");
+                    addWindow(db, run, rows, s.relisting && !minedAgain);
                     return { listed: true };
                   },
                 );
@@ -431,6 +531,7 @@ export function sourceWorker(
             /** Fetches a turn's worth of a run's rows, several at a time. */
             const fetchRows = async (runId: string): Promise<Outcome> => {
               const run = { sourceId, configCommit, runId };
+              const catchingUp = runId === CATCH_UP_RUN;
               const picked = await step("pick", () => ({
                 // Keeps each start apart from an earlier one of the same row.
                 turn: crypto.randomUUID(),
@@ -441,7 +542,14 @@ export function sourceWorker(
                     due: requests.nextRetryAt,
                   })
                   .from(requests)
-                  .where(inRun(run))
+                  .where(
+                    and(
+                      inRun(run),
+                      catchingUp
+                        ? oldZipDeleted(deps.db(plan.fips))
+                        : undefined,
+                    ),
+                  )
                   .orderBy(requests.nextRetryAt, requests.recordIndex)
                   .limit(resolved.batchSize ?? TURN_ROWS)
                   .all()
@@ -474,7 +582,7 @@ export function sourceWorker(
                 active.delete(one.recordIndex);
                 if (one.outcome === "fetched") {
                   fetched++;
-                  s.prepared = (s.prepared ?? 0) + 1;
+                  if (!catchingUp) s.prepared = (s.prepared ?? 0) + 1;
                   ctx.set("status", { ...s, running: true });
                 } else if (one.outcome === "halted") halted = one.error;
                 else if (
@@ -499,6 +607,7 @@ export function sourceWorker(
                 throw new r.TerminalError(
                   `${sourceId} fetch failed: ${halted}`,
                 );
+              if (catchingUp) return { more: false, retryOnly: false, stopped };
               const left = await step("left", () =>
                 deps
                   .db(plan.fips)
@@ -580,12 +689,78 @@ export function sourceWorker(
               return { end, stopped: false };
             };
 
+            /** What a new reader needs: ZIPs that were already deleted. */
+            const catchUpDue = () =>
+              ctx.run("catch-up-due", async () => {
+                const db = deps.db(plan.fips);
+                const run = { sourceId, configCommit, runId: CATCH_UP_RUN };
+                return !!db
+                  .select({ index: requests.recordIndex })
+                  .from(requests)
+                  .where(
+                    and(
+                      inRun(run),
+                      or(
+                        isNull(requests.nextRetryAt),
+                        lte(requests.nextRetryAt, now),
+                      ),
+                      oldZipDeleted(db),
+                    ),
+                  )
+                  .limit(1)
+                  .get();
+              });
+
+            /** A dataset that joins this source may be newer than its last run. */
+            const newJoin = () =>
+              ctx.run("new-join", async () =>
+                datasetsForSource(plan, sourceId).some(
+                  ({ datasetId, assemble }) =>
+                    assemble &&
+                    !deps
+                      .db(plan.fips)
+                      .select({ done: datasets.completedSources })
+                      .from(datasets)
+                      .where(
+                        and(
+                          eq(datasets.datasetId, datasetId),
+                          eq(datasets.configCommit, configCommit),
+                        ),
+                      )
+                      .get()?.done[sourceId],
+                ),
+              );
+
+            /** Saves, and with nothing else due uses the turn to catch up. */
+            const endTurn = async (allFetched = false) => {
+              await saveProgress();
+              if (result.again || s.blockedUntil) return;
+              if (await catchUpDue()) {
+                const { error } = s;
+                const run = await fetchRows(CATCH_UP_RUN);
+                const all = CATCH_UP_RUN;
+                const { stopped } = await applyOutcome(
+                  [],
+                  undefined,
+                  all,
+                  all,
+                  run,
+                );
+                s.error ??= error;
+                await saveProgress();
+                if (stopped) return;
+                result.again = await catchUpDue();
+              }
+              if (allFetched && !result.again && (await newJoin()))
+                await runComplete();
+            };
+
             const runStatic = async (runId: string, onDone: () => void) => {
               const retries = (s.retries ?? []).filter((r) => r.run === runId);
               const retry = retries.find((r) => r.due <= now);
               if (retries.length && !retry) {
                 s.error = "Waiting to retry failed preparation";
-                return saveProgress();
+                return endTurn();
               }
               const run = await fetchRows(runId);
               const { end, stopped } = await applyOutcome(
@@ -603,7 +778,7 @@ export function sourceWorker(
                   result.again = true;
                 else s.error = "Waiting to retry failed preparation";
               }
-              await saveProgress();
+              await endTurn();
             };
 
             if (resolved.list) {
@@ -620,7 +795,7 @@ export function sourceWorker(
                     }));
                 return { id, current };
               });
-              if (state.current && s.listDone) return await saveProgress();
+              if (state.current && s.listDone) return await endTurn(true);
               if (!state.current) {
                 // A new name for every later list keeps its row numbers, and
                 // so its ZIPs, apart from an earlier list's.
@@ -636,6 +811,7 @@ export function sourceWorker(
                   return rows.length;
                 });
                 Object.assign(s, { list: runId, expected, listDone: false });
+                delete s.relisting;
                 await saveProgress();
               }
               return await runStatic(s.list!, () => {
@@ -644,14 +820,15 @@ export function sourceWorker(
             }
 
             if (planned.mode === "bulk") {
-              if (s.bulkDone) return await saveProgress();
-              const runId = "bulk-" + configCommit;
-              const run = { sourceId, configCommit, runId };
-              await step("list", () => {
+              if (s.bulkDone) return await endTurn(true);
+              const runId = await step("list", () => {
                 const db = deps.db(plan.fips);
+                const runId = bulkRun(db, sourceId, configCommit);
+                const run = { sourceId, configCommit, runId };
                 const row = { request_identifier: sourceId, run: runId };
                 if (!hasRequests(db, run))
                   addWindow(db, run, [JSON.stringify(row)]);
+                return runId;
               });
               s.expected = 1;
               return await runStatic(runId, () => {
@@ -690,7 +867,7 @@ export function sourceWorker(
                 ? retries.find((r) => r.due <= now)
                 : undefined;
             const date = retry?.date ?? fresh;
-            if (!date) return await saveProgress();
+            if (!date) return await endTurn(!retries.length);
             const runId =
               retry?.run ??
               date +
@@ -721,7 +898,10 @@ export function sourceWorker(
                 nextCursor &&
                 nextCursor >= resolved.backfill.through;
               const open = !!(resolved.recent && nextRecent) || !!nextHistory;
-              if (!run.more && !open && !retries.length) await runComplete();
+              if (!run.more && !open && !retries.length) {
+                await runComplete();
+                delete s.relisting;
+              }
               s.retried = !!retry;
               if (advanceDate) {
                 if (!recent) s.cursor = nextCursor;
@@ -735,7 +915,7 @@ export function sourceWorker(
               if (!open && retries.length)
                 s.error = "Waiting to retry failed preparation";
             }
-            await saveProgress();
+            await endTurn();
           } catch (e) {
             if (!(e instanceof r.TerminalError)) {
               retryable = true;

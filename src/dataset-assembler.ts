@@ -10,12 +10,17 @@ import {
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
-import { countyMigrated, type CountyDb } from "./county-db.ts";
+import {
+  countyMigrated,
+  isCurrentVersion,
+  type CountyDb,
+} from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
 import { deleteInput, releaseInput } from "./input-cleanup.ts";
 import {
   asRecord,
+  AssignmentAborted,
   assertCanonicalReportCounty,
   backoff,
   checkNoReportError,
@@ -56,6 +61,8 @@ export type AssemblyJobPhase =
 
 export type AssemblyJobState = {
   runId?: string;
+  /** The version that joined, when a newer one stores and deletes the rest. */
+  joinedBy?: string;
   phase?: AssemblyJobPhase;
   attempts: number;
   sourceIdx: number;
@@ -487,10 +494,14 @@ export function datasetAssembler(deps: {
             : undefined;
           if (!plannedDataset?.assemble) return;
 
-          // Calls of the previous release can arrive before the migration ran.
+          // Calls of the previous release can arrive before the migration ran,
+          // and calls with an old plan after the county got another one.
           if (
-            !(await ctx.run("check-migrated", async () =>
-              countyMigrated(deps.root, plan.fips),
+            !(await ctx.run(
+              "check-migrated",
+              async () =>
+                countyMigrated(deps.root, plan.fips) &&
+                isCurrentVersion(deps.countyDb(plan.fips), plan.configCommit),
             ))
           )
             return;
@@ -517,9 +528,6 @@ export function datasetAssembler(deps: {
             throw new r.TerminalError(
               `Conflicting dataset metadata for ${ctx.key}`,
             );
-          if (!sources.every((id) => Object.hasOwn(row.completedSources, id)))
-            return;
-
           const save = (
             next: AssemblyJobState,
             fields?: Partial<typeof datasets.$inferInsert>,
@@ -538,6 +546,8 @@ export function datasetAssembler(deps: {
             !job.runId ||
             (row.status !== "running" && job.committedRecords === 0)
           ) {
+            if (!sources.every((id) => Object.hasOwn(row.completedSources, id)))
+              return;
             // A start that was cut short keeps its number and its snapshot.
             const resumed = row.status === "running";
             const attempts = (row.attempts ?? 0) + (resumed ? 0 : 1);
@@ -556,6 +566,16 @@ export function datasetAssembler(deps: {
                   ]),
                 ),
               ));
+            // What a join left behind that an older version did not finish.
+            await ctx.run("cleanup-old-scratch", async () => {
+              const work = join(deps.root, "assembly-work", plan.fips);
+              for (const commit of await readdir(work).catch(() => []))
+                if (commit !== plan.configCommit)
+                  await rm(join(work, commit, datasetId), {
+                    recursive: true,
+                    force: true,
+                  }).catch(() => {});
+            });
             job = freshJob(attempts, {
               runId: "asm-" + attempts,
               phase: "stage",
@@ -574,11 +594,12 @@ export function datasetAssembler(deps: {
           if (!snapshotCounts)
             throw new r.TerminalError("Missing immutable assembly snapshot");
           const runId = job.runId!;
+          const joinedBy = job.joinedBy ?? plan.configCommit;
           const runDir = join(
             deps.root,
             "assembly-work",
             plan.fips,
-            plan.configCommit,
+            joinedBy,
             datasetId,
             runId,
           );
@@ -896,19 +917,25 @@ export function datasetAssembler(deps: {
                 for (const { rec, abs, expected } of staged) {
                   await checkOwner();
                   const identity = {
-                    configCommit: plan.configCommit,
+                    configCommit: joinedBy,
                     datasetId,
                     runId,
                     recordKey: rec.record_key,
                   };
-                  const archiveId = assembledArchiveKey({
-                    fips: plan.fips,
-                    ...identity,
-                  });
-                  // Stored before a crash. Its transforms may have finished
-                  // and deleted the ZIP since, so do not bring it back.
+                  // Stored before a crash or by an older version. Its
+                  // transforms may have finished and deleted the ZIP since, so
+                  // do not bring it back.
                   if (
-                    db.$count(records, is(records.archiveId, archiveId)).sync()
+                    db
+                      .$count(
+                        records,
+                        and(
+                          is(records.datasetId, datasetId),
+                          is(records.configCommit, plan.configCommit),
+                          is(records.recordKey, rec.record_key),
+                        ),
+                      )
+                      .sync()
                   )
                     continue;
                   const { archive } = await deps.artifacts.putAssembledArchive(
@@ -917,9 +944,13 @@ export function datasetAssembler(deps: {
                     expected,
                   );
                   joined.push({
-                    archiveId,
+                    archiveId: assembledArchiveKey({
+                      fips: plan.fips,
+                      ...identity,
+                    }),
                     kind: "assembled",
                     ...identity,
+                    configCommit: plan.configCommit,
                     location: archive.location,
                     sha256: archive.sha256,
                     bytes: archive.bytes,
@@ -936,9 +967,17 @@ export function datasetAssembler(deps: {
                   ...rest
                 } = job!;
                 db.transaction((tx) => {
+                  if (!isCurrentVersion(tx, plan.configCommit))
+                    throw new AssignmentAborted("Configuration changed");
+                  // Read again: the county may have got more of them.
+                  const { transforms } = tx
+                    .select({ transforms: datasets.transforms })
+                    .from(datasets)
+                    .where(thisDataset)
+                    .get()!;
                   for (const record of joined) {
                     tx.insert(records).values(record).run();
-                    for (const target of row.transforms)
+                    for (const target of transforms)
                       tx.insert(steps)
                         .values({
                           archiveId: record.archiveId,
@@ -999,7 +1038,11 @@ export function datasetAssembler(deps: {
                 job.scratchFailed = true;
                 return void (await retryPage(err));
               }
-              return void (await retryRebuild(err));
+              // Another version cannot make the same files again. A new run
+              // skips the parcels that are stored.
+              return void (await (job.joinedBy
+                ? failAttempt(err)
+                : retryRebuild(err)));
             }
 
             if (commitRes.outcome === "ok" && commitRes.value.stored)
@@ -1009,8 +1052,10 @@ export function datasetAssembler(deps: {
           }
 
           if (job.phase === "ack") {
-            if (job.ackSourceIdx < sources.length) {
-              const sourceId = sources[job.ackSourceIdx];
+            // What was read, which a newer plan may list differently.
+            const sourcesRead = Object.keys(snapshotCounts);
+            if (job.ackSourceIdx < sourcesRead.length) {
+              const sourceId = sourcesRead[job.ackSourceIdx];
               const ackedAt = await ctx.date.now();
               const ackRes = await guardedRun(
                 ctx,

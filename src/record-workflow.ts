@@ -15,7 +15,11 @@ import {
   sql,
 } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
-import { countyMigrated, type CountyDb } from "./county-db.ts";
+import {
+  countyMigrated,
+  isCurrentVersion,
+  type CountyDb,
+} from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { publications, records, steps } from "./county-schema.ts";
 import {
@@ -409,7 +413,12 @@ function storeOutput(
     .where(eq(publications.workId, workId))
     .get();
   if (existing) {
-    const { position: _position, recordedAt: _recordedAt, ...prior } = existing;
+    const {
+      position: _position,
+      recordedAt: _recordedAt,
+      listedUnder: _listedUnder,
+      ...prior
+    } = existing;
     if (!isDeepStrictEqual(prior, output))
       fail("Conflicting transform output for " + workId);
     return;
@@ -420,12 +429,17 @@ function storeOutput(
     .where(
       and(
         eq(publications.publicationGroup, publicationGroup),
-        eq(publications.configCommit, configCommit),
+        eq(publications.listedUnder, configCommit),
       ),
     )
     .get()?.position;
   tx.insert(publications)
-    .values({ ...output, position: (last ?? -1) + 1, recordedAt: now })
+    .values({
+      ...output,
+      listedUnder: configCommit,
+      position: (last ?? -1) + 1,
+      recordedAt: now,
+    })
     .run();
 }
 
@@ -519,6 +533,12 @@ function storeResults(
           eq(steps.consumerId, planned.consumerId),
         );
         const step = tx.select().from(steps).where(at).get()!;
+        // The configuration changed during the run: the new one does this step.
+        if (
+          step.configCommit !== input.plan.configCommit ||
+          !isCurrentVersion(tx, input.plan.configCommit)
+        )
+          continue;
         if (result.outcome === "ok") {
           // One record is enough to pause a transform. The others that ran at
           // the same time stay as they were and run again after the pause.
@@ -663,11 +683,18 @@ export function recordFeeder(
           for (; owned && turn < MAX_TURNS; turn++) {
             const now = await ctx.date.now();
             const next = await ctx.run("next-records", async () =>
-              nextRecords(db, plan, now, MAX_RUNNING_RECORDS - running.size, [
-                ...running.keys(),
-                ...killed,
-              ]),
+              isCurrentVersion(db, plan.configCommit)
+                ? nextRecords(
+                    db,
+                    plan,
+                    now,
+                    MAX_RUNNING_RECORDS - running.size,
+                    [...running.keys(), ...killed],
+                  )
+                : null,
             );
+            // The configuration changed: a run with the new plan goes on.
+            if (!next) break;
             for (const { archiveId, runs } of next)
               running.set(
                 archiveId,

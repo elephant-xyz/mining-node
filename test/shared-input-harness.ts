@@ -795,6 +795,7 @@ export function writePublications(
           ...ids,
           ...archive,
           ...producer,
+          listedUnder: rest.configCommit,
           position: countOutputs(db, rest.publicationGroup, rest.configCommit),
           recordedAt: Date.parse("2026-12-19T10:00:00Z"),
         })
