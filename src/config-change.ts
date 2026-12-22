@@ -168,8 +168,11 @@ export async function adoptConfig(
     if (assemble) await moveJoin(move, plan, previous, datasetId);
   // Now it must stay: the caller goes on with the new version. Writing once
   // with full sync also saves everything before it.
+  db.run(sql`PRAGMA fullfsync = ON`);
   db.run(sql`PRAGMA synchronous = FULL`);
   db.update(county).set({ configCommit: move.to }).run();
+  db.run(sql`PRAGMA synchronous = NORMAL`);
+  db.run(sql`PRAGMA fullfsync = OFF`);
 }
 
 /** Runs `work` in transactions of its own until it says that it is done. */

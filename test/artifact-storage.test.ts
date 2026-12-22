@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   access,
+  link,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -12,9 +14,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { createArtifactStore } from "../src/artifact-store.ts";
+import {
+  createArtifactStore,
+  createDirFsyncer,
+  StagedArtifactError,
+} from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records } from "../src/county-schema.ts";
@@ -889,4 +895,225 @@ test("staged artifact tampering after inspection fails before commit", async (t)
       access(join(root, "tamper-fs", sourceArtifactKey(tamperParams))),
     );
   }
+});
+
+test("createDirFsyncer coalesces concurrent callers into one follow-up sync without breaking durability or isolating errors", async () => {
+  const gates: { dir: string; gate: PromiseWithResolvers<void> }[] = [];
+  const fsync = createDirFsyncer(async (dir) => {
+    const gate = Promise.withResolvers<void>();
+    gates.push({ dir, gate });
+    await gate.promise;
+  });
+
+  // First caller starts sync #1 immediately; 3 callers arriving during sync #1
+  // must wait for a single follow-up sync #2 (not resolve on sync #1).
+  const first = fsync("/tmp/a");
+  const batch = [fsync("/tmp/a/."), fsync("/tmp/a"), fsync("/tmp/a")];
+  // A different directory runs in parallel without waiting for /tmp/a.
+  const other = fsync("/tmp/b");
+  assert.equal(gates.length, 2);
+  assert.equal(gates[0].dir, "/tmp/a");
+  assert.equal(gates[1].dir, "/tmp/b");
+
+  let batchDone = false;
+  void Promise.all(batch).then(
+    () => {
+      batchDone = true;
+    },
+    () => {},
+  );
+
+  gates[0].gate.resolve();
+  await first;
+  assert.equal(batchDone, false, "waiters must not resolve on an earlier sync");
+  assert.equal(gates.length, 3);
+  assert.equal(gates[2].dir, "/tmp/a");
+
+  // Error on sync #2 rejects only that batch; a caller queued during sync #2
+  // still gets sync #3 and succeeds independently.
+  const afterFailure = fsync("/tmp/a");
+  gates[2].gate.reject(new Error("boom"));
+  for (const p of batch) await assert.rejects(p, /boom/);
+
+  assert.equal(gates.length, 4);
+  assert.equal(gates[3].dir, "/tmp/a");
+  gates[3].gate.resolve();
+  await afterFailure;
+
+  gates[1].gate.resolve();
+  await other;
+
+  // After draining to idle, the next call starts immediately again.
+  const fresh = fsync("/tmp/a");
+  assert.equal(gates.length, 5);
+  gates[4].gate.resolve();
+  await fresh;
+});
+
+test("consuming putSourceArchive avoids byte copy on same filesystem, preserves conflict/tamper/nlink safety, and falls back on EXDEV", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "consume-put-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+
+  // 1. Same-filesystem zero-copy commit: preserves inode, leaves nlink === 1, unlinks staged path.
+  const payload = Buffer.from("PK\x03\x04zero-copy-payload");
+  const stagedA = join(staging, "a.zip");
+  await writeFile(stagedA, payload);
+  const inoBefore = (await lstat(stagedA, { bigint: true })).ino;
+  const paramsA = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "consume-run",
+    recordIndex: 1,
+  };
+  const committed = await store.putSourceArchive(paramsA, stagedA, undefined, {
+    consume: true,
+    label: "fetched ZIP",
+  });
+  assert.equal(committed.created, true);
+  assert.equal(committed.archive.sha256, sha256(payload));
+  assert.equal(committed.archive.bytes, payload.length);
+  const targetA = join(storageRoot, committed.archive.location);
+  const stAfter = await lstat(targetA, { bigint: true });
+  assert.equal(stAfter.ino, inoBefore);
+  assert.equal(stAfter.nlink, 1n);
+  await assert.rejects(access(stagedA));
+
+  // 2. Idempotent replay with consume: created === false, staged unlinked.
+  const stagedReplay = join(staging, "a-replay.zip");
+  await writeFile(stagedReplay, payload);
+  const replay = await store.putSourceArchive(
+    paramsA,
+    stagedReplay,
+    undefined,
+    { consume: true },
+  );
+  assert.equal(replay.created, false);
+  assert.deepEqual(replay.archive, committed.archive);
+  await assert.rejects(access(stagedReplay));
+
+  // 3. Conflicting content with consume: throws conflict, target untouched.
+  const stagedConflict = join(staging, "a-conflict.zip");
+  await writeFile(stagedConflict, "different-content");
+  await assert.rejects(
+    store.putSourceArchive(paramsA, stagedConflict, undefined, {
+      consume: true,
+    }),
+    /conflict/i,
+  );
+  assert.deepEqual(await readFile(targetA), payload);
+
+  // 4. Empty, missing, and symlinked staged files fail with StagedArtifactError.
+  const emptyZip = join(staging, "empty.zip");
+  await writeFile(emptyZip, Buffer.alloc(0));
+  await assert.rejects(
+    store.putSourceArchive(
+      { ...paramsA, recordIndex: 2 },
+      emptyZip,
+      undefined,
+      { consume: true, label: "fetched ZIP" },
+    ),
+    (e: unknown) =>
+      e instanceof StagedArtifactError &&
+      /fetched ZIP is empty/.test(String(e)),
+  );
+  await assert.rejects(
+    store.putSourceArchive(
+      { ...paramsA, recordIndex: 2 },
+      join(staging, "nope.zip"),
+      undefined,
+      { consume: true, label: "fetched ZIP" },
+    ),
+    (e: unknown) =>
+      e instanceof StagedArtifactError && /Missing fetched ZIP/.test(String(e)),
+  );
+  const linkZip = join(staging, "sym.zip");
+  await symlink(targetA, linkZip);
+  await assert.rejects(
+    store.putSourceArchive({ ...paramsA, recordIndex: 2 }, linkZip, undefined, {
+      consume: true,
+      label: "fetched ZIP",
+    }),
+    (e: unknown) =>
+      e instanceof StagedArtifactError && /regular file/i.test(String(e)),
+  );
+
+  // 5. Tampered expected integrity fails before creating target.
+  const stagedTamper = join(staging, "tamper.zip");
+  await writeFile(stagedTamper, "tampered-bytes");
+  const tamperParams = { ...paramsA, recordIndex: 3 };
+  await assert.rejects(
+    store.putSourceArchive(
+      tamperParams,
+      stagedTamper,
+      { sha256: sha256("expected-bytes"), bytes: "tampered-bytes".length },
+      { consume: true },
+    ),
+    /changed before commit/i,
+  );
+  await assert.rejects(
+    access(join(storageRoot, sourceArtifactKey(tamperParams))),
+  );
+
+  // 6. Aliased file (nlink > 1) falls back to copy so external hard link cannot mutate storage.
+  const aliasedSrc = join(staging, "aliased.zip");
+  const aliasedTwin = join(staging, "aliased-twin.zip");
+  await writeFile(aliasedSrc, "original-aliased");
+  await link(aliasedSrc, aliasedTwin);
+  const aliasedIno = (await lstat(aliasedSrc, { bigint: true })).ino;
+  const aliasedParams = { ...paramsA, recordIndex: 4 };
+  const aliasedCommit = await store.putSourceArchive(
+    aliasedParams,
+    aliasedSrc,
+    undefined,
+    { consume: true },
+  );
+  const aliasedTarget = join(storageRoot, aliasedCommit.archive.location);
+  assert.notEqual(
+    (await lstat(aliasedTarget, { bigint: true })).ino,
+    aliasedIno,
+  );
+  await writeFile(aliasedTwin, "mutated-outside");
+  assert.equal(await readFile(aliasedTarget, "utf8"), "original-aliased");
+
+  // 7. Cross-filesystem EXDEV falls back to atomic temp copy, still consumes staged file.
+  let exdevCalls = 0;
+  const exdevStore = createArtifactStore(
+    { provider: "filesystem", root: storageRoot },
+    async (src, dst) => {
+      if (dirname(String(src)) !== dirname(String(dst))) {
+        exdevCalls++;
+        const err = new Error(
+          "EXDEV: cross-device link",
+        ) as NodeJS.ErrnoException;
+        err.code = "EXDEV";
+        throw err;
+      }
+      return link(src, dst);
+    },
+  );
+  const exdevSrc = join(staging, "exdev.zip");
+  await writeFile(exdevSrc, "cross-fs-payload");
+  const exdevParams = { ...paramsA, recordIndex: 5 };
+  const exdevCommit = await exdevStore.putSourceArchive(
+    exdevParams,
+    exdevSrc,
+    undefined,
+    { consume: true },
+  );
+  assert.equal(exdevCalls, 1);
+  assert.equal(exdevCommit.created, true);
+  assert.equal(
+    await readFile(join(storageRoot, exdevCommit.archive.location), "utf8"),
+    "cross-fs-payload",
+  );
+  await assert.rejects(access(exdevSrc));
 });

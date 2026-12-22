@@ -18,7 +18,7 @@ the same records again to upgrade.
 
 **Nothing may be merged before full E2E passes.** This applies to every PR,
 including standalone changes and each layer of a stack. Test the unmerged
-candidate on the target host and record the evidence before any merge.
+candidate on any Mac host and record the evidence before any merge.
 If the candidate changes, rerun E2E on the new revision. If a step is blocked
 or fails, stop before merging or releasing and report the gap.
 
@@ -29,7 +29,7 @@ at any of those points.
 ## What counts as end-to-end (E2E) verification
 
 Reserve **E2E passed** for one reproducible run of the actual mining node on
-the target host, from fresh live acquisition through scheduled publication
+any Mac host, from fresh live acquisition through scheduled publication
 and independent verification at the intended external destination.
 Separate successful component tests cannot be combined into an E2E pass.
 

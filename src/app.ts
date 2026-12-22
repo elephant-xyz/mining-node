@@ -1,6 +1,13 @@
-import { dirname } from "node:path";
-import { installLauncher } from "./launcher.ts";
-import { runtimePorts, start } from "./main.ts";
+// Set before any module can touch libuv's threadpool (existing installs keep
+// their supervisor outside versioned releases).
+process.env.UV_THREADPOOL_SIZE ||= "32";
+
+const [{ dirname }, { installLauncher }, { runtimePorts, start }] =
+  await Promise.all([
+    import("node:path"),
+    import("./launcher.ts"),
+    import("./main.ts"),
+  ]);
 const app = await start({
   config: process.env.MINING_CONFIG ?? "config.yaml",
   ...runtimePorts(process.env),

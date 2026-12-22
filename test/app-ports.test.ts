@@ -1,15 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as wait } from "node:timers/promises";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimePorts } from "../src/main.ts";
 import { freePorts } from "./free-ports.ts";
 
 const appPath = join(import.meta.dirname, "..", "src", "app.ts");
+const supervisorPath = join(
+  import.meta.dirname,
+  "..",
+  "deploy",
+  "supervisor.js",
+);
 const missingConfig = join(import.meta.dirname, "does-not-exist.yaml");
 const restateBinary = process.env.RESTATE_SERVER;
 const NAMES = [
@@ -101,6 +107,66 @@ test("src/app.ts fails port validation before reading config and falls through w
   });
   assert.notEqual(unset.status, 0);
   assert.match(unset.stderr, /ENOENT/);
+});
+
+test("src/app.ts defaults UV_THREADPOOL_SIZE to 32 when omitted and honors an explicit override", () => {
+  const probe = (extra: Record<string, string>) => {
+    const out = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import(${JSON.stringify(appPath)}).catch(() => {});
+process.on("exit", () => console.log("UV=" + process.env.UV_THREADPOOL_SIZE));`,
+      ],
+      {
+        env: { MINING_CONFIG: missingConfig, ...extra },
+        encoding: "utf8",
+      },
+    );
+    return out.stdout.trim();
+  };
+  assert.equal(probe({}), "UV=32");
+  assert.equal(probe({ UV_THREADPOOL_SIZE: "" }), "UV=32");
+  assert.equal(probe({ UV_THREADPOOL_SIZE: "8" }), "UV=8");
+});
+
+test("deploy/supervisor.js defaults UV_THREADPOOL_SIZE to 32 and honors an explicit override", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "supervisor-uv-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const releaseDir = join(root, "0.1.0", "src");
+  await mkdir(releaseDir, { recursive: true });
+  await writeFile(join(root, "current"), "0.1.0");
+  await writeFile(
+    join(releaseDir, "app.ts"),
+    `process.send?.("healthy"); console.log("UV=" + process.env.UV_THREADPOOL_SIZE); setInterval(() => {}, 1000);\n`,
+  );
+
+  const run = async (extra: Record<string, string>) => {
+    const child = fork(supervisorPath, [], {
+      env: { MINING_RELEASES: root, ...extra },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    const line = await new Promise<string>((resolve, reject) => {
+      let stdout = "";
+      child.stdout?.on("data", (chunk) => {
+        stdout += String(chunk);
+        if (stdout.includes("\n")) resolve(stdout.trim());
+      });
+      child.once("exit", (code) =>
+        reject(new Error(`supervisor exited early (${code}): ${stdout}`)),
+      );
+    });
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    const [code] = await exited;
+    assert.equal(code, 0);
+    return line;
+  };
+
+  assert.equal(await run({}), "UV=32");
+  assert.equal(await run({ UV_THREADPOOL_SIZE: "" }), "UV=32");
+  assert.equal(await run({ UV_THREADPOOL_SIZE: "12" }), "UV=12");
 });
 
 test(

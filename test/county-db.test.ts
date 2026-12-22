@@ -74,6 +74,27 @@ const sacramento = {
 test("a county database keeps its data when it is opened again", async (t) => {
   const root = await tempRoot(t);
   const first = openCountyDb(root, "06067");
+  assert.equal(
+    (
+      first.$client.prepare("PRAGMA journal_mode").get() as {
+        journal_mode: string;
+      }
+    ).journal_mode,
+    "wal",
+  );
+  assert.equal(
+    (
+      first.$client.prepare("PRAGMA synchronous").get() as {
+        synchronous: number;
+      }
+    ).synchronous,
+    1,
+  );
+  assert.equal(
+    (first.$client.prepare("PRAGMA fullfsync").get() as { fullfsync: number })
+      .fullfsync,
+    0,
+  );
   first.insert(county).values(sacramento).run();
   first.$client.close();
 

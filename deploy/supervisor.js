@@ -31,7 +31,13 @@ function boot() {
   const version = pending ?? current;
   let trying = !!pending && pending !== current;
   let restart = false;
-  child = fork(join(root, version, "src/app.ts"), [], { stdio: "inherit" });
+  child = fork(join(root, version, "src/app.ts"), [], {
+    stdio: "inherit",
+    env: {
+      ...process.env,
+      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || "32",
+    },
+  });
   const timer = setTimeout(() => child.kill("SIGKILL"), 60000);
   child.on("message", (message) => {
     if (message === "healthy") {
