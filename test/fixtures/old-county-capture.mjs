@@ -2,7 +2,7 @@
 // county databases leaves behind, made by its own handlers on a real Restate
 // server. It was made from commit 91f4364 (release 0.1.159). To make it again:
 //   git worktree add /tmp/old 91f4364 && (cd /tmp/old && npm ci --ignore-scripts)
-//   cd /tmp/old && OLD=/tmp/old RESTATE_SERVER=… node --test <this file>
+//   cd /tmp/old && OLD=/tmp/old RESTATE_SERVER=… node --test --test-force-exit <this file>
 import { readdir, readFile, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -34,6 +34,27 @@ test("capture", { timeout: 120000 }, async (t) => {
   };
   const common = { enabled: true, owner: "testnode", retryMs: 3600000 };
   const pacing = { minGapMs: 100, concurrency: 1 };
+  const joined = async (
+    /** @type {string} */ site,
+    /** @type {string} */ name,
+    /** @type {string[]} */ parcels,
+  ) => {
+    /** @type {Record<string, unknown>} */
+    const sources = {};
+    for (const id of ["assessor", "permits"])
+      sources[id] = {
+        hosts: [`${id}.${site}.example.org`],
+        list: await list(`${name}-${id}.csv`, ...parcels),
+        pacing,
+      };
+    return {
+      ...common,
+      state: "FL",
+      hosts: [`assessor.${site}.example.org`, `permits.${site}.example.org`],
+      dataGroups: ["County", "Tax"],
+      sources,
+    };
+  };
   const config = join(root, "config.yaml");
   await writeFile(
     config,
@@ -65,24 +86,9 @@ test("capture", { timeout: 120000 }, async (t) => {
             },
           },
         },
-        hillsborough: {
-          ...common,
-          state: "FL",
-          hosts: ["assessor.hills.example.org", "permits.hills.example.org"],
-          dataGroups: ["County", "Tax"],
-          sources: {
-            assessor: {
-              hosts: ["assessor.hills.example.org"],
-              list: await list("assessor.csv", "H1", "H2 tax-rejected"),
-              pacing,
-            },
-            permits: {
-              hosts: ["permits.hills.example.org"],
-              list: await list("permits.csv", "H1", "H2 tax-rejected"),
-              pacing,
-            },
-          },
-        },
+        hillsborough: await joined("hills", "H", ["H1", "H2 tax-rejected"]),
+        // Stopped while the CLI was joining.
+        polk: await joined("polk", "K", ["K1 join-hangs", "K2"]),
       },
     }),
   );
@@ -132,7 +138,7 @@ test("capture", { timeout: 120000 }, async (t) => {
   }
   /** @type {Record<string, string>} */
   const files = {};
-  for (const dir of ["prepare-sources", "artifacts"])
+  for (const dir of ["prepare-sources", "artifacts", "assembly-work"])
     for (const e of await readdir(join(root, dir), {
       recursive: true,
       withFileTypes: true,

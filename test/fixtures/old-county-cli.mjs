@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // @ts-nocheck
 // A stand-in elephant-cli for old-county-capture.mjs. What happens to a parcel
-// is written in its name: "P2 tax-fails", "P4 fetch-fails".
+// is written in its name: "P2 tax-fails", "P4 fetch-fails". With TROUBLE_OVER
+// set, nothing fails, hangs or is blocked any more.
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ if (args[0] === "--version") {
   process.stdout.write("elephant-cli 2.11.0\n");
   process.exit(0);
 }
+const trouble = !process.env.TROUBLE_OVER;
 const flag = (k) => args[args.indexOf(k) + 1];
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 const commit = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
@@ -20,6 +22,27 @@ const end = (o, code = 0) => {
 const A = "a".repeat(40),
   B = "b".repeat(40);
 const base = { command: "prepare", operation: "plan", version: 1 };
+const joined = (county, site, config_commit) => ({
+  ...base,
+  config_commit,
+  input: { state: "FL", county, data_groups: ["County", "Tax"] },
+  sources: {
+    assessor: { mode: "direct", host: `assessor.${site}.example.org` },
+    permits: { mode: "direct", host: `permits.${site}.example.org` },
+  },
+  datasets: {
+    parcel_detail: { sources: ["assessor"] },
+    parcel_enriched: {
+      sources: ["assessor", "permits"],
+      assemble: "by_parcel",
+    },
+  },
+  transforms: {
+    county: { dataset: "parcel_detail" },
+    tax: { dataset: "parcel_enriched" },
+  },
+  publications: { County: ["county"], Tax: ["tax"] },
+});
 const plans = {
   pinal: {
     ...base,
@@ -44,37 +67,14 @@ const plans = {
       "Sales History": ["sales_history"],
     },
   },
-  hillsborough: {
-    ...base,
-    config_commit: B,
-    input: {
-      state: "FL",
-      county: "Hillsborough",
-      data_groups: ["County", "Tax"],
-    },
-    sources: {
-      assessor: { mode: "direct", host: "assessor.hills.example.org" },
-      permits: { mode: "direct", host: "permits.hills.example.org" },
-    },
-    datasets: {
-      parcel_detail: { sources: ["assessor"] },
-      parcel_enriched: {
-        sources: ["assessor", "permits"],
-        assemble: "by_parcel",
-      },
-    },
-    transforms: {
-      county: { dataset: "parcel_detail" },
-      tax: { dataset: "parcel_enriched" },
-    },
-    publications: { County: ["county"], Tax: ["tax"] },
-  },
+  hillsborough: joined("Hillsborough", "hills", B),
+  polk: joined("Polk", "polk", "c".repeat(40)),
 };
 if (args[1] === "prepare" && args[2] === "--plan") end(plans[flag("--county")]);
 if (args[1] === "prepare" && args[2] === "fetch") {
   const raw = readFileSync(flag("--input"), "utf8");
-  if (raw.includes("fetch-fails")) end({ error: "portal error" }, 1);
-  if (raw.includes("fetch-hangs"))
+  if (trouble && raw.includes("fetch-fails")) end({ error: "portal error" }, 1);
+  if (trouble && raw.includes("fetch-hangs"))
     await new Promise(() => setInterval(() => {}, 1000));
   writeFileSync(flag("--output-zip"), raw);
   end({ command: "prepare", operation: "fetch" });
@@ -82,6 +82,10 @@ if (args[1] === "prepare" && args[2] === "fetch") {
 if (args[1] === "prepare" && args[2] === "assemble") {
   const out = flag("--output"),
     manifest = JSON.parse(readFileSync(flag("--inputs"), "utf8"));
+  const zip = (i) =>
+    readFileSync(join(flag("--inputs"), "..", i.archive), "utf8");
+  if (trouble && manifest.inputs.some((i) => zip(i).includes("join-hangs")))
+    await new Promise(() => setInterval(() => {}, 1000));
   const by = new Map();
   for (const i of manifest.inputs) by.set(i.key, [...(by.get(i.key) ?? []), i]);
   let index = "";
@@ -91,7 +95,7 @@ if (args[1] === "prepare" && args[2] === "assemble") {
     mkdirSync(join(out, "records", d.slice(0, 2)), { recursive: true });
     const payload = JSON.stringify({
       record: key,
-      note: readFileSync(join(flag("--inputs"), "..", list[0].archive), "utf8"),
+      note: zip(list[0]),
     });
     writeFileSync(join(out, rel), payload);
     index +=
@@ -114,8 +118,8 @@ if (args[1] === "prepare" && args[2] === "assemble") {
     command: "prepare",
     operation: "assemble",
     input: {
-      state: "FL",
-      county: "Hillsborough",
+      state: flag("--state"),
+      county: flag("--county"),
       dataset: "parcel_enriched",
       inputs: flag("--inputs"),
     },
@@ -123,10 +127,10 @@ if (args[1] === "prepare" && args[2] === "assemble") {
     script: {
       assembler: "by_parcel",
       step: "assemble",
-      state: "FL",
-      county: "Hillsborough",
+      state: flag("--state"),
+      county: flag("--county"),
       commit,
-      path: "states/FL/Hillsborough/assemblers/by_parcel/handler.js",
+      path: `states/FL/${flag("--county")}/assemblers/by_parcel/handler.js`,
       sha256: sha("by_parcel"),
     },
     output_dir: out,
@@ -144,9 +148,7 @@ if (args[1] === "transform") {
   const script = {
     transform: tid,
     dataset:
-      county === "hillsborough" && tid === "tax"
-        ? "parcel_enriched"
-        : "parcel_detail",
+      state === "FL" && tid === "tax" ? "parcel_enriched" : "parcel_detail",
     data_group: {
       county: "County",
       tax: "Tax",
@@ -161,14 +163,14 @@ if (args[1] === "transform") {
       "states/" + state + "/" + county + "/transforms/" + tid + "/handler.js",
     sha256: sha(tid),
   };
-  if (raw.includes(tid + "-fails"))
+  if (trouble && raw.includes(tid + "-fails"))
     end({ command: "transform", error: "transient error" }, 1);
   for (const [outcome, reason] of [
     ["rejected", "BAD_ROW"],
     ["blocked", "SITE_CHANGED"],
     ["skipped", "NO_DATA"],
   ])
-    if (raw.includes(tid + "-" + outcome))
+    if (raw.includes(tid + "-" + outcome) && (trouble || outcome !== "blocked"))
       end(
         {
           command: "transform",

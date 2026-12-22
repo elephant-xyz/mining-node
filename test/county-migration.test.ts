@@ -16,6 +16,7 @@ import {
   type ServerHttp2Session,
 } from "node:http2";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
@@ -30,14 +31,20 @@ import {
 import type { CountyPlan } from "../src/county-plan.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { start } from "../src/main.ts";
-import { services } from "../src/services.ts";
+import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
+import { services, type ServiceOptions } from "../src/services.ts";
+import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import { runningVersion } from "../src/updates.ts";
 import {
   cliFlag,
   createRuntimeHarness,
+  fakeAtlas,
+  fakePublishCli,
   hillsboroughConfig,
   openGate,
+  pacing,
   pinalConfig,
+  reprocessReq,
   startRestate,
   toCliPlanReport,
   type ServiceDef,
@@ -77,6 +84,12 @@ const hillsborough = {
   county: "hillsborough",
   scriptCounty: "hillsborough",
   fips: "12057",
+};
+const polk = {
+  state: "FL",
+  county: "polk",
+  scriptCounty: "polk",
+  fips: "12105",
 };
 const PINAL_SOURCE = `prepare-sources/pinal/assessor/${A}/`;
 
@@ -1449,17 +1462,114 @@ test("an unreadable store is reported, not thrown", async (t) => {
 });
 
 const restateBinary = process.env.RESTATE_SERVER;
+
+/** A real Restate server and the files of the previous release. */
+async function realNode(t: TestContext, counties: Record<string, object>) {
+  const root = await mkdtemp(join(tmpdir(), "county-migration-"));
+  const { port, ingress, admin } = await startRestate(t, restateBinary!, root);
+  await writeOldFiles(root);
+  const config = join(root, "config.yaml");
+  const writeConfig = (enabled: boolean) => {
+    const common = { enabled, owner: "testnode", retryMs: 3600000 };
+    const text = JSON.stringify({
+      nodeId: "testnode",
+      storage: { provider: "filesystem", root },
+      counties: Object.fromEntries(
+        Object.entries(counties).map(([name, c]) => [
+          name,
+          { ...common, ...c },
+        ]),
+      ),
+    });
+    // The lists are in this folder too.
+    return writeFile(
+      config,
+      text.replace(/"([\w-]+\.csv)"/g, (_, file) =>
+        JSON.stringify(join(root, file)),
+      ),
+    );
+  };
+  const post = async (path: string, body: unknown) => {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    assert.ok(res.ok, `${path} ${res.status} ${await res.clone().text()}`);
+    return res;
+  };
+  return {
+    root,
+    port,
+    ingress,
+    admin,
+    post,
+    async ask(query: string) {
+      const res = await post(admin + "/query", { query });
+      return ((await res.json()) as { rows: Record<string, string>[] }).rows;
+    },
+    /** Starts the new version with the old state, and every county disabled. */
+    async start(
+      serviceOptions: ServiceOptions,
+      change = (value: string) => value,
+    ) {
+      await writeConfig(false);
+      const app = await start({
+        config,
+        admin,
+        ingress,
+        port: port + 3,
+        interval: 150,
+        serviceOptions: { root, ...serviceOptions },
+      });
+      t.after(() => app.close());
+      const objects = new Map<string, Record<string, number[]>>();
+      for (const r of fixture.state) {
+        const id = r.service_name + "\0" + r.service_key;
+        const state = objects.get(id) ?? {};
+        objects.set(id, state);
+        state[r.key] = [...Buffer.from(change(r.value_utf8))];
+      }
+      for (const [id, new_state] of objects) {
+        const [service, object_key] = id.split("\0");
+        await post(`${admin}/services/${service}/state`, {
+          object_key,
+          new_state,
+        });
+      }
+    },
+    /** Enables the counties and waits until all have moved. */
+    async migrate(moved: { fips: string }[]) {
+      await writeConfig(true);
+      const status: Record<string, MigrationStatus | null> = {};
+      for (const { fips } of moved)
+        while (!["migrated", "failed"].includes(status[fips]?.state ?? "")) {
+          await wait(100);
+          const res = await fetch(`${ingress}/CountyDatabase/${fips}/status`);
+          status[fips] = (await res.json()) as MigrationStatus | null;
+        }
+      for (const [fips, s] of Object.entries(status)) {
+        assert.deepEqual(s?.samples ?? [], [], fips);
+        assert.equal(s?.state, "migrated", `${fips} ${s?.reason}`);
+        assert.ok(countyMigrated(root, fips));
+      }
+      return status;
+    },
+  };
+}
+
 test(
   "a real Restate server: old calls are stopped and both counties move exactly",
   { skip: !restateBinary, timeout: 180000 },
   async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "county-migration-"));
-    const { port, ingress, admin } = await startRestate(
-      t,
-      restateBinary!,
-      root,
-    );
-    await writeOldFiles(root);
+    const node = await realNode(t, {
+      pinal: pinalConfig("pinal.csv"),
+      hillsborough: hillsboroughConfig("assessor.csv", "permits.csv"),
+    });
+    const { root, port, ingress, admin, post, ask } = node;
     for (const list of ["pinal", "assessor", "permits"])
       await writeFile(join(root, list + ".csv"), "parcel_id\nP1\n");
     const plans = Object.fromEntries(
@@ -1470,43 +1580,6 @@ test(
           JSON.parse(r.value_utf8).plan as CountyPlan,
         ]),
     );
-    const common = { owner: "testnode", retryMs: 3600000 };
-    const writeConfig = (enabled: boolean) =>
-      writeFile(
-        join(root, "config.yaml"),
-        JSON.stringify({
-          nodeId: "testnode",
-          storage: { provider: "filesystem", root },
-          counties: {
-            pinal: {
-              enabled,
-              ...common,
-              ...pinalConfig(join(root, "pinal.csv")),
-            },
-            hillsborough: {
-              enabled,
-              ...common,
-              ...hillsboroughConfig(
-                join(root, "assessor.csv"),
-                join(root, "permits.csv"),
-              ),
-            },
-          },
-        }),
-      );
-    await writeConfig(false);
-    const post = async (path: string, body: unknown) => {
-      const res = await fetch(path, {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body),
-      });
-      assert.ok(res.ok, `${path} ${res.status}`);
-      return res;
-    };
     // The previous release, stopped with calls under way: a wake that is due
     // in an hour, for this county and for another, and a publisher at work.
     const forever = new Promise<void>(() => {});
@@ -1550,48 +1623,20 @@ test(
     previous.close();
     for (const session of sessions) session.destroy();
 
-    const app = await start({
-      config: join(root, "config.yaml"),
-      admin,
-      ingress,
-      port: port + 3,
-      interval: 150,
-      serviceOptions: {
-        root,
-        // Fetching never ends, so nothing changes after the migration.
-        gate: () => ({
-          ...openGate(),
-          acquire: () => new Promise<string>(() => {}),
+    await node.start({
+      // Fetching never ends, so nothing changes after the migration.
+      gate: () => ({
+        ...openGate(),
+        acquire: () => new Promise<string>(() => {}),
+      }),
+      resolve: async () => ({
+        cli: async (args) => ({
+          ok: true,
+          report: toCliPlanReport(plans[cliFlag(args, "--county")]),
         }),
-        resolve: async () => ({
-          cli: async (args) => ({
-            ok: true,
-            report: toCliPlanReport(plans[cliFlag(args, "--county")]),
-          }),
-          version: "2.11.0-local",
-        }),
-      },
+        version: "2.11.0-local",
+      }),
     });
-    t.after(() => app.close());
-    const ask = async (query: string) => {
-      const res = await post(admin + "/query", { query });
-      return ((await res.json()) as { rows: Record<string, string>[] }).rows;
-    };
-
-    const objects = new Map<string, Record<string, number[]>>();
-    for (const r of fixture.state) {
-      const id = r.service_name + "\0" + r.service_key;
-      const state = objects.get(id) ?? {};
-      objects.set(id, state);
-      state[r.key] = [...Buffer.from(r.value_utf8)];
-    }
-    for (const [id, new_state] of objects) {
-      const [service, object_key] = id.split("\0");
-      await post(`${admin}/services/${service}/state`, {
-        object_key,
-        new_state,
-      });
-    }
     const unfinished = async (ids?: string[]) =>
       (
         await ask(`SELECT id, target_service_key AS key FROM sys_invocation
@@ -1607,19 +1652,7 @@ test(
     for (let seen = 0; seen < 5; await wait(100))
       seen = (await ask(forgotten)).length ? seen + 1 : 0;
 
-    await writeConfig(true);
-    const status: Record<string, MigrationStatus | null> = {};
-    for (const { fips } of [pinal, hillsborough])
-      while (!["migrated", "failed"].includes(status[fips]?.state ?? "")) {
-        await wait(100);
-        const res = await fetch(`${ingress}/CountyDatabase/${fips}/status`);
-        status[fips] = (await res.json()) as MigrationStatus | null;
-      }
-    for (const [fips, s] of Object.entries(status)) {
-      assert.deepEqual(s?.samples ?? [], [], fips);
-      assert.equal(s?.state, "migrated", `${fips} ${s?.reason}`);
-      assert.ok(countyMigrated(root, fips));
-    }
+    const status = await node.migrate([pinal, hillsborough]);
     assert.deepEqual(status["04021"]!.counts, {
       county: 1,
       sources: 1,
@@ -1642,5 +1675,221 @@ test(
       (await unfinished(old.map((c) => c.id))).map((c) => c.key.slice(0, 5)),
       ["06067"],
     );
+  },
+);
+
+test(
+  "the new workers finish what a migrated county had left, and only that",
+  { skip: !restateBinary, timeout: 240000 },
+  async (t) => {
+    const joined = (id: string) => ({
+      hosts: [`${id}.polk.example.org`],
+      list: `polk-${id}.csv`,
+      pacing,
+    });
+    const node = await realNode(t, {
+      pinal: {
+        ...pinalConfig("pinal.csv"),
+        publish: { enabled: true, dryRun: false },
+      },
+      polk: {
+        state: "FL",
+        hosts: ["assessor.polk.example.org", "permits.polk.example.org"],
+        dataGroups: ["County", "Tax"],
+        sources: { assessor: joined("assessor"), permits: joined("permits") },
+      },
+    });
+    // The lists of test/fixtures/old-county-capture.mjs.
+    const parcels = [
+      "P1",
+      "P2 tax-fails",
+      "P3 sales_history-rejected",
+      "P4 fetch-fails",
+      "P5 county-skipped",
+      "P6 sales_history-blocked",
+      "P7",
+      "P8 fetch-hangs",
+      "P9",
+    ];
+    const list = (name: string, rows: string[]) =>
+      writeFile(join(node.root, name), ["parcel_id", ...rows, ""].join("\n"));
+    await list("pinal.csv", parcels);
+    for (const id of ["assessor", "permits"])
+      await list(`polk-${id}.csv`, ["K1 join-hangs", "K2"]);
+
+    // The CLI of the capture, now that the site and the scripts work again.
+    const old = elephantCli(
+      fileURLToPath(new URL("fixtures/old-county-cli.mjs", import.meta.url)),
+    );
+    const publishing = fakePublishCli(null);
+    const { atlas, setPrStatus } = fakeAtlas();
+    const calls: { what: string; parcel: string; at: number }[] = [];
+    const parcelIn = async (path: string) =>
+      (await readFile(path, "utf8")).match(/\b[PK]\d/)![0];
+    const cli: Cli = async (args, timeout, env) => {
+      const input =
+        args[0] === "transform"
+          ? cliFlag(args, "--input-zip")
+          : args[1] === "fetch" && cliFlag(args, "--input");
+      if (input)
+        calls.push({
+          what:
+            args[0] === "transform" ? cliFlag(args, "--transform") : "fetch",
+          parcel: await parcelIn(input),
+          at: Date.now(),
+        });
+      else if (args[1] === "assemble")
+        calls.push({ what: "join", parcel: "", at: Date.now() });
+      return ["prepare", "transform"].includes(args[0])
+        ? old(args, timeout, { ...env, TROUBLE_OVER: "1" })
+        : publishing.cli(args, timeout, env);
+    };
+    const due = Date.now() + 15000;
+    await node.start(
+      {
+        gate: openGate,
+        atlas,
+        resolve: async () => ({ cli, version: "2.11.0-local" }),
+      },
+      (value) => value.replace(/"due":\d+/g, `"due":${due}`),
+    );
+    await node.migrate([pinal, polk]);
+
+    const open = (fips: string) => {
+      const db = openCountyDb(node.root, fips);
+      t.after(() => db.$client.close());
+      return (sql: string) => db.$client.prepare(sql).all() as Json[];
+    };
+    const inPinal = open(pinal.fips);
+    const inPolk = open(polk.fips);
+    const none = async (what: string, find: () => unknown[]) => {
+      for (const end = Date.now() + 100000; find().length; await wait(200))
+        assert.ok(
+          Date.now() < end,
+          `${what}: ${JSON.stringify(find()).slice(0, 500)}`,
+        );
+    };
+    const groups = {
+      county: "County",
+      tax: "Tax",
+      sales_history: "Sales History",
+    };
+    const publish = async (key: string) =>
+      (
+        await node.post(`${node.ingress}/SharedPublisher/04021~${key}/run`, {})
+      ).json() as Promise<SharedPublisherStatus>;
+    // Published while the rest is still being made, so the second round has to
+    // go on from the outputs of the previous release.
+    for (const key of Object.keys(groups)) {
+      const first = await publish(key);
+      assert.equal(first.stage, "published", first.error);
+      setPrStatus(first.pending!.pr, "merged");
+    }
+
+    const unfinished =
+      "SELECT consumer_id, status FROM steps WHERE status NOT IN ('completed', 'skipped', 'rejected')";
+    await none("requests", () => inPinal("SELECT record_index FROM requests"));
+    // A blocked transform holds the others of its kind until somebody acts.
+    await none("steps beside the blocked transform", () =>
+      inPinal(unfinished + " AND transform_id <> 'sales_history'"),
+    );
+    const [blocked] = inPinal(
+      "SELECT archive_id FROM steps WHERE status = 'blocked'",
+    );
+    await node.post(
+      `${node.ingress}/TransformWorker/04021~parcel_detail~sales_history~${A}/reprocess`,
+      reprocessReq(blocked.archive_id, "op-1", {
+        owner: "testnode",
+        expectedStatus: "blocked",
+      }),
+    );
+    await none("steps", () => inPinal(unfinished));
+    await none("joined steps", () => inPolk(unfinished));
+    await none("joins", () =>
+      inPolk(
+        "SELECT job FROM datasets WHERE assembler IS NOT NULL AND job ->> 'phase' <> 'done'",
+      ),
+    );
+
+    // Nothing was done twice and nothing was left out.
+    const done = (parcel: string) =>
+      calls
+        .filter((c) => c.parcel.startsWith(parcel))
+        .map((c) => `${c.parcel} ${c.what}`)
+        .sort();
+    assert.deepEqual(done("P"), [
+      "P2 tax",
+      ...["P4"].flatMap((p) =>
+        ["county", "fetch", "sales_history", "tax"].map((w) => `${p} ${w}`),
+      ),
+      "P6 sales_history",
+      "P7 sales_history",
+      ...["P8", "P9"].flatMap((p) =>
+        ["county", "fetch", "sales_history", "tax"].map((w) => `${p} ${w}`),
+      ),
+    ]);
+    assert.deepEqual(done("K"), ["K1 tax", "K1 tax", "K2 tax", "K2 tax"]);
+    assert.equal(calls.filter((c) => c.what === "join").length, 1);
+    // The failed step kept its retry time.
+    assert.ok(
+      calls.find((c) => c.parcel === "P2" && c.what === "tax")!.at >= due,
+    );
+    assert.deepEqual(
+      inPinal(
+        "SELECT row ->> 'parcel_id' AS parcel FROM records ORDER BY record_index",
+      ).map((r) => r.parcel),
+      parcels,
+    );
+
+    /** Outputs in order: gapless, those of the previous release first. */
+    const outputs = (rows: typeof inPinal, fips: string, group: string) => {
+      const made = rows(
+        `SELECT work_id, position, records.row FROM publications
+          LEFT JOIN records ON archive_id = lineage ->> 'inputArchiveId'
+          WHERE publication_group = '${group}' ORDER BY position`,
+      );
+      assert.deepEqual(
+        made.map((o) => o.position),
+        made.map((_, i) => i),
+      );
+      const before = fixture.state
+        .filter(
+          (r) =>
+            r.service_key ===
+              `${fips}~${group.toLowerCase().replaceAll(" ", "_")}` &&
+            r.key.startsWith("pinWork:"),
+        )
+        .sort(
+          (a, b) =>
+            Number(a.key.split(":").at(-1)) - Number(b.key.split(":").at(-1)),
+        )
+        .map((r) => JSON.parse(r.value_utf8));
+      assert.deepEqual(
+        made.slice(0, before.length).map((o) => o.work_id),
+        before,
+      );
+      return made;
+    };
+    const without = (parcel: string) =>
+      parcels.map((p) => p.slice(0, 2)).filter((p) => p !== parcel);
+    for (const [key, group, expected] of [
+      ["county", "County", without("P5")],
+      ["tax", "Tax", without("")],
+      ["sales_history", "Sales History", without("P3")],
+    ] as const) {
+      const made = outputs(inPinal, pinal.fips, group);
+      assert.deepEqual(
+        made.map((o) => JSON.parse(o.row).parcel_id.slice(0, 2)).sort(),
+        expected,
+      );
+      const { pending } = await publish(key);
+      if (pending) setPrStatus(pending.pr, "merged");
+      const last = await publish(key);
+      assert.equal(last.stage, "unchanged", last.error);
+      assert.equal(last.pinCursor, expected.length);
+      assert.equal(last.counts.publishedSlots, expected.length);
+    }
+    assert.equal(outputs(inPolk, polk.fips, "County").length, 2);
+    assert.equal(outputs(inPolk, polk.fips, "Tax").length, 4);
   },
 );

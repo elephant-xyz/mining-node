@@ -29,7 +29,6 @@ import {
   MissingArtifact,
   type ArtifactIntegrity,
 } from "./artifact-store.ts";
-import { recordStem, type Progress } from "./cli-prepare.ts";
 import type { Config } from "./config.ts";
 import { openCountyDb } from "./county-db.ts";
 import type { CountyPlan, PinnedCountyPlan } from "./county-plan.ts";
@@ -879,6 +878,9 @@ async function readOldStores(
 
   async function readSources(metas: DatasetMeta[]) {
     const store = createArtifactStore(o.storage);
+    const hasRecord = client.prepare(
+      "SELECT 1 FROM records WHERE archive_id = ?",
+    );
     for (const [county, plan] of await countyPlans(o)) {
       const known = new Set<string>();
       for await (const { key, name, value } of oldState(
@@ -929,6 +931,13 @@ async function readOldStores(
         );
     }
 
+    /** What the old release kept per run, in progress.json. */
+    type Progress = {
+      list: { count: number };
+      next: number;
+      ready?: number;
+      failed: { record: number; error: string }[];
+    };
     type SourceDir = {
       dir: string;
       sourceId: string;
@@ -946,9 +955,6 @@ async function readOldStores(
 
     async function readSourceFiles(s: SourceDir) {
       const { dir, sourceId, configCommit, progress } = s;
-      const hasRecord = client.prepare(
-        "SELECT 1 FROM records WHERE archive_id = ?",
-      );
       const wasFetched = client.prepare(
         "SELECT 1 FROM records WHERE source_id = ? AND config_commit = ? AND record_key = ?",
       );
@@ -1043,19 +1049,16 @@ async function readOldStores(
       const { runId, recordIndex, row, expected } = fetched;
       const place = { fips, configCommit, sourceId, runId, recordIndex };
       const archiveId = sourceArchiveKey(place);
-      if (
-        client
-          .prepare("SELECT 1 FROM records WHERE archive_id = ?")
-          .get(archiveId)
-      )
-        return true;
+      if (hasRecord.get(archiveId)) return true;
       if (!readers.length) return false;
       const location = sourceArtifactKey(place);
       const saved =
         fetched.archive ??
         (expected && { kind: "storage" as const, location, ...expected });
       const zip = ["prepared", "records"]
-        .map((sub) => join(dir, runId, sub, recordStem(recordIndex) + ".zip"))
+        .map((sub) =>
+          join(dir, runId, sub, String(recordIndex).padStart(4, "0") + ".zip"),
+        )
         .find((path) => existsSync(path));
       let archive: StorageArchiveRef;
       try {
