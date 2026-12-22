@@ -463,62 +463,120 @@ test("one publish per county work directory at a time", async (t) => {
   )();
 });
 
-test("the GitHub client opens one ready pull request per county and updates it later", async () => {
-  const seen: string[] = [];
+test("the GitHub client keeps one ready pull request per group on the current main", async () => {
+  // Another group merges between the two proposals.
+  const pages: Record<string, unknown> = {
+    main1: { county: "duval", groups: { tax: { cid: "tax-1" } } },
+    main2: { county: "duval", groups: { tax: { cid: "tax-2" } } },
+  };
+  let main = "main1";
+  let branch: string | undefined;
   let open = false;
-  let branch = false;
+  const trees: { base: string; page: unknown }[] = [];
+  const commits: { tree: string; parents: string[] }[] = [];
+  const pulls: string[] = [];
   const send = (async (url: string, init: RequestInit = {}) => {
-    const path = url.replace("https://api.github.com", "");
-    const method = init.method ?? "GET";
-    seen.push(method + " " + path.split("?")[0]);
+    const { pathname, searchParams } = new URL(url);
+    const path = pathname.slice("/repos/o/atlas".length);
+    const call = (init.method ?? "GET") + " " + path;
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
     assert.equal(
       (init.headers as Record<string, string>).authorization,
       "Bearer test-token",
     );
-    const json = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status });
-    if (path === "/repos/o/atlas") return json({ default_branch: "main" });
-    if (path === "/repos/o/atlas/git/ref/heads/main")
-      return json({ object: { sha: "base" } });
-    if (path.startsWith("/repos/o/atlas/pulls?"))
-      return json(open ? [{ number: 7, html_url: "https://pr/7" }] : []);
-    if (path === "/repos/o/atlas/git/ref/heads/mining-node/mortgage-fl-duval")
-      return branch ? json({ object: { sha: "b" } }) : json({}, 404);
-    if (method === "POST" && path === "/repos/o/atlas/git/refs") {
-      branch = true;
-      return json({}, 201);
+    const ref = "/git/refs/heads/mining-node/mortgage-fl-duval";
+    switch (call) {
+      case "GET ":
+        return Response.json({ default_branch: "main" });
+      case "GET /git/ref/heads/main":
+        return Response.json({ object: { sha: main } });
+      case "GET /git/ref/heads/mining-node/mortgage-fl-duval":
+        return branch
+          ? Response.json({ object: { sha: branch } })
+          : new Response(null, { status: 404 });
+      case "GET /git/commits/" + main:
+        return Response.json({ tree: { sha: "tree-" + main } });
+      case "GET /contents/counties/FL/duval.json":
+        assert.equal(searchParams.get("ref"), main);
+        return Response.json({
+          content: Buffer.from(JSON.stringify(pages[main])).toString("base64"),
+        });
+      case "POST /git/trees":
+        assert.equal(body.tree[0].path, "counties/FL/duval.json");
+        trees.push({
+          base: body.base_tree,
+          page: JSON.parse(body.tree[0].content),
+        });
+        return Response.json({ sha: "tree" + trees.length }, { status: 201 });
+      case "POST /git/commits":
+        commits.push({ tree: body.tree, parents: body.parents });
+        return Response.json(
+          { sha: "commit" + commits.length },
+          { status: 201 },
+        );
+      case "POST /git/refs":
+        assert.equal(body.ref, "refs/heads/mining-node/mortgage-fl-duval");
+        branch = body.sha;
+        return Response.json({}, { status: 201 });
+      case "PATCH " + ref:
+        assert.equal(body.force, true);
+        branch = body.sha;
+        return Response.json({});
+      case "GET /pulls":
+        return Response.json(
+          open ? [{ number: 7, html_url: "https://pr/7" }] : [],
+        );
+      case "POST /pulls":
+        assert.equal(body.draft, false);
+        open = true;
+        pulls.push(call);
+        return Response.json({ html_url: "https://pr/7" }, { status: 201 });
+      case "PATCH /pulls/7":
+        pulls.push(call);
+        return Response.json({});
     }
-    if (path.startsWith("/repos/o/atlas/contents/") && method === "GET")
-      return branch ? json({ sha: "file" }) : json({}, 404);
-    if (method === "PUT") {
-      const body = JSON.parse(String(init.body));
-      assert.equal(body.branch, "mining-node/mortgage-fl-duval");
-      return json({}, 201);
-    }
-    if (method === "POST" && path === "/repos/o/atlas/pulls") {
-      assert.equal(JSON.parse(String(init.body)).draft, false);
-      open = true;
-      return json({ html_url: "https://pr/7" }, 201);
-    }
-    if (method === "PATCH") return json({});
-    throw Error("unexpected " + method + " " + path);
+    throw Error("unexpected " + call);
   }) as typeof fetch;
   const atlas = githubAtlas("test-token", send);
-  const proposal = {
+  const proposal = (cid: string) => ({
     repo: "o/atlas",
     branch: "mining-node/mortgage-fl-duval",
     path: "counties/FL/duval.json",
-    content: "{}\n",
+    group: "mortgage",
+    // Built before tax-2 merged: the older tax entry must not come back.
+    content: JSON.stringify({
+      county: "duval",
+      groups: { tax: { cid: "tax-1" }, mortgage: { cid } },
+    }),
     title: "t",
     body: "b",
-  };
-  assert.equal(await atlas.propose!(proposal), "https://pr/7");
-  assert.ok(seen.includes("POST /repos/o/atlas/git/refs"));
-  assert.ok(seen.includes("POST /repos/o/atlas/pulls"));
-  seen.length = 0;
-  assert.equal(await atlas.propose!(proposal), "https://pr/7");
-  assert.ok(seen.includes("PATCH /repos/o/atlas/pulls/7"));
-  assert.ok(!seen.includes("POST /repos/o/atlas/pulls"));
+  });
+  assert.equal(await atlas.propose!(proposal("m-1")), "https://pr/7");
+  assert.equal(branch, "commit1");
+  main = "main2";
+  assert.equal(await atlas.propose!(proposal("m-2")), "https://pr/7");
+  assert.equal(branch, "commit2");
+  assert.deepEqual(pulls, ["POST /pulls", "PATCH /pulls/7"]);
+  assert.deepEqual(commits, [
+    { tree: "tree1", parents: ["main1"] },
+    { tree: "tree2", parents: ["main2"] },
+  ]);
+  assert.deepEqual(trees, [
+    {
+      base: "tree-main1",
+      page: {
+        county: "duval",
+        groups: { mortgage: { cid: "m-1" }, tax: { cid: "tax-1" } },
+      },
+    },
+    {
+      base: "tree-main2",
+      page: {
+        county: "duval",
+        groups: { mortgage: { cid: "m-2" }, tax: { cid: "tax-2" } },
+      },
+    },
+  ]);
 });
 
 type Handlers = Record<
@@ -845,7 +903,8 @@ test("Atlas verification creates an isolated draft and never writes an existing 
     repo: "o/atlas",
     branch: "mining-node/property_improvement-ca-sacramento",
     path: "counties/CA/sacramento.json",
-    content: "{}",
+    group: "property_improvement",
+    content: JSON.stringify({ groups: { property_improvement: {} } }),
     title: "Sacramento",
     body: "Verification",
   };
@@ -860,13 +919,12 @@ test("Atlas verification creates an isolated draft and never writes an existing 
       writes.push(path);
       if (path === "/git/refs") {
         assert.equal(data.ref, "refs/heads/" + branch);
+        assert.equal(data.sha, "new");
         existing = true;
         return json({}, 201);
       }
-      if (path === "/contents/" + proposal.path) {
-        assert.equal(data.branch, branch);
-        return json({}, 201);
-      }
+      if (path === "/git/trees" || path === "/git/commits")
+        return json({ sha: "new" }, 201);
       assert.equal(path, "/pulls");
       assert.equal(data.draft, true);
       assert.equal(data.head, branch);
@@ -880,7 +938,8 @@ test("Atlas verification creates an isolated draft and never writes an existing 
     if (path === "/git/ref/heads/main")
       return json({ object: { sha: "base" } });
     if (path === "/pulls") return json([]);
-    if (path === "/contents/" + proposal.path) return json({ sha: "current" });
+    if (path === "/contents/" + proposal.path) return json({}, 404);
+    if (path === "/git/commits/base") return json({ tree: { sha: "tree" } });
     assert.equal(path, "/git/ref/heads/" + branch);
     return existing ? json({ object: { sha: "old" } }) : json({}, 404);
   }) as typeof fetch;
@@ -890,8 +949,9 @@ test("Atlas verification creates an isolated draft and never writes an existing 
     "https://github.com/o/atlas/pull/2",
   );
   assert.deepEqual(writes, [
+    "/git/trees",
+    "/git/commits",
     "/git/refs",
-    "/contents/" + proposal.path,
     "/pulls",
   ]);
   writes.length = 0;

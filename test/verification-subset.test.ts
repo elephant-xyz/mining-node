@@ -889,8 +889,16 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
         if (path === "/git/ref/heads/main")
           return Response.json({ object: { sha: "main" } });
         if (path === "/pulls") return Response.json([]);
+        if (path === "/git/commits/main")
+          return Response.json({ tree: { sha: "tree" } });
         if (path.startsWith("/contents/"))
-          return Response.json({ sha: "prior" });
+          return Response.json({
+            content: Buffer.from(
+              JSON.stringify({
+                groups: { county: { cid: "foreign" }, tax: { cid: "keep" } },
+              }),
+            ).toString("base64"),
+          });
         assert.equal(path, "/git/ref/heads/" + branch);
         return new Response(null, { status: 404 });
       }
@@ -898,14 +906,12 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
       writes.push(init.method + " " + path);
       if (path === "/git/refs")
         assert.equal(payload.ref, "refs/heads/" + branch);
-      else if (path.startsWith("/contents/")) {
-        assert.equal(payload.branch, branch);
-        const page = JSON.parse(
-          Buffer.from(payload.content, "base64").toString(),
-        );
+      else if (path === "/git/trees") {
+        assert.equal(payload.tree[0].path, "counties/FL/duval.json");
+        const page = JSON.parse(payload.tree[0].content);
         assert.equal(page.groups.tax.cid, "keep");
         assert.notEqual(page.groups.county.cid, "foreign");
-      } else {
+      } else if (path === "/pulls") {
         assert.equal(payload.draft, true);
         assert.equal(payload.head, branch);
         assert.match(payload.body, /verification subset/i);
@@ -914,7 +920,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
           html_url: "https://github.com/elephant-xyz/atlas/pull/1",
         });
       }
-      return Response.json({});
+      return Response.json({ sha: "new" });
     },
   );
   await hd.invoke("HarvestFleet", "studio", "reconcile");
@@ -929,8 +935,9 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
   );
   assert.equal(draftPub.uploads.length, 2);
   assert.deepEqual(writes, [
+    "POST /git/trees",
+    "POST /git/commits",
     "POST /git/refs",
-    "PUT /contents/counties/FL/duval.json",
     "POST /pulls",
   ]);
 

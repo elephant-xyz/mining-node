@@ -577,6 +577,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     repo: o.repo,
     branch: `mining-node/${key}-${o.state.toLowerCase()}-${o.county}`,
     path,
+    group: key,
     content: JSON.stringify(updated, null, 2) + "\n",
     title,
     body,
