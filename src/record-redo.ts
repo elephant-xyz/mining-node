@@ -8,6 +8,7 @@ import {
   count,
   eq,
   inArray,
+  isNotNull,
   isNull,
   lte,
   notInArray,
@@ -15,14 +16,18 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
-import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
-import type { CountyDb, CountyDbs } from "./county-db.ts";
+import { CATCH_UP_RUN, oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
+import {
+  countyMigrated,
+  isCurrentVersion,
+  type CountyDb,
+} from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import { county, records, redos, steps } from "./county-schema.ts";
+import { records, redos, requests, sources, steps } from "./county-schema.ts";
 import {
   fail,
   REPROCESS_REQUEST_ID_RE,
@@ -137,10 +142,11 @@ function findTarget(plan: CountyPlan, q: RedoRequest): Target {
 /**
  * The site may have been asked for the same row more than once. Only the
  * newest completed answer counts, so an older one must not come after it.
+ * On its own SQLite picks an index that reads the whole source per record.
  */
 const isSuperseded = (record: string, consumerId: SQL) =>
   sql`EXISTS (
-    SELECT 1 FROM records newer JOIN steps
+    SELECT 1 FROM records newer INDEXED BY records_source JOIN steps
       ON steps.archive_id = newer.archive_id
       AND steps.consumer_id = ${consumerId} AND steps.status = 'completed'
     WHERE newer.source_id = ${sql.raw(record)}.source_id
@@ -363,15 +369,16 @@ function redoStatus(db: CountyDb): RedoStatus {
     (status.transforms[row.consumerId] ??= {})[row.status] = row.count;
     if (OPEN.includes(row.status)) status.remaining += row.count;
   }
-  status.problems = db
-    .select({
-      archiveId: redos.archiveId,
-      recordKey: records.recordKey,
-      consumerId: redos.consumerId,
-      status: redos.status,
-      reason: redos.reason,
-      lastError: redos.lastError,
-    })
+  const problem = {
+    archiveId: redos.archiveId,
+    recordKey: records.recordKey,
+    consumerId: redos.consumerId,
+    status: redos.status,
+    reason: redos.reason,
+    lastError: redos.lastError,
+  };
+  const failed = db
+    .select(problem)
     .from(redos)
     .innerJoin(records, eq(records.archiveId, redos.archiveId))
     .where(
@@ -386,6 +393,28 @@ function redoStatus(db: CountyDb): RedoStatus {
     )
     .limit(PROBLEMS_SHOWN)
     .all();
+  // Downloads that failed. A cross join keeps this order, which only reads the
+  // failed ones; SQLite would rather go through all redos.
+  const failedDownloads = db
+    .select({ ...problem, lastError: requests.lastError })
+    .from(sources)
+    .crossJoin(requests)
+    .crossJoin(redos)
+    .crossJoin(records)
+    .where(
+      and(
+        eq(requests.sourceId, sources.sourceId),
+        eq(requests.configCommit, sources.configCommit),
+        eq(requests.runId, CATCH_UP_RUN),
+        isNotNull(requests.nextRetryAt),
+        eq(redos.archiveId, requests.archiveId),
+        eq(redos.status, "pending"),
+        eq(records.archiveId, redos.archiveId),
+      ),
+    )
+    .limit(PROBLEMS_SHOWN)
+    .all();
+  status.problems = [...failed, ...failedDownloads].slice(0, PROBLEMS_SHOWN);
   return status;
 }
 
@@ -495,7 +524,8 @@ export function storeRedo(
 }
 
 type Deps = LiveConfigDeps & {
-  countyDbs: Pick<CountyDbs, "migrated" | "get">;
+  root: string;
+  countyDb: (fips: string) => CountyDb;
   readPinnedPlan: (
     ctx: r.ObjectSharedContext,
     countyName: string,
@@ -512,10 +542,9 @@ async function inVersion<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   const check = () => {
-    const next = db.select().from(county).get()?.configCommit;
-    if (next && next !== configCommit)
+    if (!isCurrentVersion(db, configCommit))
       fail(
-        `The county is switching to config version ${next}, ask again with that one`,
+        "The county is switching to another config version, ask again with that one",
         409,
       );
   };
@@ -536,7 +565,9 @@ export function recordRedo(deps: Deps) {
     const request = parsed.data;
     const fips = ctx.key;
     if (
-      !(await ctx.run("is-migrated", async () => deps.countyDbs.migrated(fips)))
+      !(await ctx.run("is-migrated", async () =>
+        countyMigrated(deps.root, fips),
+      ))
     )
       fail(`County ${fips} has not been moved to its database yet`, 503);
     const pinned = await deps.readPinnedPlan(ctx, request.county);
@@ -567,7 +598,7 @@ export function recordRedo(deps: Deps) {
       fail("County generation mismatch", 403);
     if (fingerprint !== pinned.fingerprint)
       fail(`Active plan is outdated for ${request.county}`, 409);
-    return { request, plan, db: deps.countyDbs.get(fips) };
+    return { request, plan, db: deps.countyDb(fips) };
   }
 
   /** Runs an action once per requestId. */
@@ -609,8 +640,8 @@ export function recordRedo(deps: Deps) {
       status: r.handlers.object.shared(
         async (ctx: r.ObjectSharedContext): Promise<RedoStatus | null> =>
           ctx.run("status", async () =>
-            deps.countyDbs.migrated(ctx.key)
-              ? redoStatus(deps.countyDbs.get(ctx.key))
+            countyMigrated(deps.root, ctx.key)
+              ? redoStatus(deps.countyDb(ctx.key))
               : null,
           ),
       ),

@@ -91,6 +91,20 @@ export function updateCatchUp(
     ON CONFLICT (archive_id) WHERE archive_id IS NOT NULL DO NOTHING`);
 }
 
+/** Limits catch-up requests to those whose old ZIP is out of the way. */
+export const oldZipDeleted = (db: CountyDb) =>
+  exists(
+    db
+      .select({ one: sql`1` })
+      .from(records)
+      .where(
+        and(
+          eq(records.archiveId, requests.archiveId),
+          eq(records.cleanupPhase, "deleted"),
+        ),
+      ),
+  );
+
 function readDeleted(db: CountyDb | Tx, archiveId: string) {
   const record = db
     .select()

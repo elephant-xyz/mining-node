@@ -44,7 +44,6 @@ import {
   sourceConsumersFromPlan,
   type ArchiveConsumer,
 } from "./input-state.ts";
-import type { SourceProgress } from "./source-worker.ts";
 
 /** Rows per transaction: the node stands still while one runs. */
 const CHUNK = 250;
@@ -75,7 +74,6 @@ function versionsOf(
   }
 }
 
-type Relisting = SourceProgress & { relisting?: boolean };
 type Move = { db: CountyDb; to: string; now: number; chunk: number };
 
 /**
@@ -483,6 +481,12 @@ async function moveJoin(
     plan,
     plan.datasets[datasetId].sources[0],
   ).find((d) => d.datasetId === datasetId)!;
+  const ofDataset = eq(datasets.datasetId, datasetId);
+  // First, so a page stored under this version meanwhile has every step.
+  db.update(datasets)
+    .set({ transforms: meta.transforms })
+    .where(and(ofDataset, eq(datasets.configCommit, to)))
+    .run();
   await moveRecords(
     move,
     eq(records.datasetId, datasetId),
@@ -492,16 +496,15 @@ async function moveJoin(
     ),
   );
   if (!current) return;
-  const ofDataset = eq(datasets.datasetId, datasetId);
   const next = {
     sources: meta.sources,
     transforms: meta.transforms,
     assembler: meta.assemble,
     ...(from === to
       ? {}
-      : current.status === "completed"
-        ? // Its last steps still need the files of the version that joined.
-          { job: current.job && { scratchCommit: from, ...current.job } }
+      : current.status === "completed" || current.job?.phase === "commit"
+        ? // It only has to store and delete files of the version that joined.
+          { job: current.job && { joinedBy: from, ...current.job } }
         : startAgain()),
   };
   db.transaction(
@@ -527,7 +530,7 @@ async function moveJoin(
         ),
       )
       .all()
-      .filter(({ progress }) => (progress as Relisting).relisting)
+      .filter(({ progress }) => progress.relisting)
       .map(({ sourceId }) => sourceId);
     const completedSources = Object.fromEntries(
       Object.entries(current!.completedSources).filter(

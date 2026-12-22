@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -35,6 +36,8 @@ import {
   COMMIT_A,
   COMMIT_B,
   COMMIT_C,
+  advanceSource,
+  handleFakeFetch,
   hillsboroughConfig,
   hillsboroughPlan,
   pinalConfig,
@@ -61,32 +64,51 @@ type Parcel = {
 /** A county whose finished parcels were made under A and that now runs B. */
 async function countyOnB(
   t: TestContext,
-  { plan = pinalPlan(COMMIT_B), hooks = {} as HarnessHooks } = {},
+  {
+    plan = pinalPlan(COMMIT_B),
+    hooks = {} as HarnessHooks,
+    missing = [] as string[],
+  } = {},
 ) {
   const joined = plan.fips === "12057";
   const root = await tmpRoot(t, "record-redo-");
   const active = { plan };
+  const site = { fetched: [] as string[], broken: false };
   const cli: Cli = async (args) => {
-    assert.ok(args.includes("--plan"), "unexpected CLI call " + args.join(" "));
-    return { ok: true as const, report: planReport(active.plan) };
+    if (args.includes("--plan"))
+      return { ok: true as const, report: planReport(active.plan) };
+    assert.equal(args[1], "fetch", "unexpected CLI call " + args.join(" "));
+    if (site.broken) return { ok: false, report: { error: "HTTP 500" } };
+    return handleFakeFetch(args, (row) => {
+      site.fetched.push(row);
+      return `${row} from download ${site.fetched.length}`;
+    });
   };
-  const { h, cfg, runtime } = await setupSharedNode(
+  const listPath = join(root, "parcels.csv");
+  await writeFile(
+    listPath,
+    ["parcel_id", ...(missing.length ? missing : ["done"]), ""].join("\n"),
+  );
+  const { h, c, cfg, runtime } = await setupSharedNode(
     root,
     joined ? "hillsborough" : "pinal",
     joined
       ? hillsboroughConfig(join(root, "a.csv"), join(root, "p.csv"))
-      : pinalConfig(join(root, "unused.csv")),
+      : pinalConfig(listPath),
     cli,
     hooks,
   );
   t.after(() => runtime.close());
   const db = openCountyDb(root, plan.fips);
   t.after(() => db.$client.close());
-  const { fips, state, county: name, scriptCounty } = plan;
-  db.insert(county)
-    .values({ fips, state, county: name, scriptCounty, migratedAt: 1 })
-    .run();
+  const { fips } = plan;
   await h.invoke("HarvestFleet", "studio", "reconcile");
+  if (!missing.length && !joined) {
+    // The source is through its list, and the tests bring their own parcels.
+    await advanceSource(h, c, plan, "assessor");
+    for (const table of [records, steps]) db.delete(table).run();
+    site.fetched.length = 0;
+  }
   const countyName = joined ? "hillsborough" : "pinal";
   const body = (extra: Record<string, unknown>) => ({
     requestId: "op-1",
@@ -165,6 +187,7 @@ async function countyOnB(
   const nameOf = (id: string) =>
     db.select().from(records).where(eq(records.archiveId, id)).get()!.row;
   return {
+    root,
     db,
     h,
     cfg,
@@ -190,22 +213,14 @@ async function countyOnB(
         .get()!,
     record: (archiveId: string) =>
       db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
-    /** Plays the source worker: downloads what waits for a new ZIP. */
-    download: () => {
-      const waiting = db.select().from(requests).all();
-      for (const { archiveId } of waiting) {
-        const same = eq(records.archiveId, archiveId!);
-        db.update(records).set({ cleanupPhase: "deleted" }).where(same).run();
-        const { location } = db.select().from(records).where(same).get()!;
-        const zip = {
-          kind: "storage" as const,
-          location,
-          sha256: "1".repeat(64),
-          bytes: 2,
-        };
-        db.transaction((tx) => storeCatchUp(tx, archiveId!, zip, 50));
-      }
-      return waiting.map((q) => q.row);
+    site,
+    /** Runs the source worker, once the feeder deleted the old ZIPs. */
+    download: async () => {
+      const deleting = eq(records.cleanupPhase, "deleting");
+      db.update(records).set({ cleanupPhase: "deleted" }).where(deleting).run();
+      const before = site.fetched.length;
+      await advanceSource(h, c, active.plan, "assessor");
+      return site.fetched.slice(before);
     },
     contents: () =>
       [county, records, steps, redos, requests].map((table) =>
@@ -270,7 +285,7 @@ test("a transform redo runs only that transform and downloads only a missing ZIP
   assert.deepEqual(others, []);
   assert.equal(request.archiveId, cleaned);
   assert.equal(request.runId, CATCH_UP_RUN);
-  assert.deepEqual(n.download(), ["cleaned"]);
+  assert.deepEqual(await n.download(), ["cleaned"]);
   assert.deepEqual(n.run(done), ["cleaned:" + TAX]);
 
   assert.equal(n.db.$count(records).sync(), 2);
@@ -309,7 +324,7 @@ test("a source redo downloads finished records again and then runs all their rea
     assert.equal(n.record(id).cleanupPhase, null);
   assert.deepEqual(n.run(done), []);
 
-  assert.deepEqual(n.download(), ["cleaned"]);
+  assert.deepEqual(await n.download(), ["cleaned"]);
   assert.equal(n.run(done).length, 3);
   assert.equal(n.record(cleaned).fetchedCommit, COMMIT_B);
   assert.equal((await n.preview({ source: "assessor" })).records, 0);
@@ -323,10 +338,52 @@ test("a result made from the old download does not end a source redo", async (t)
   // The transform is running when the operator asks for new downloads.
   await n.start({ source: "assessor", requestId: "op-2" });
   n.db.transaction((tx) => assert.equal(openRedo(tx, id, TAX), undefined));
-  n.download();
+  await n.download();
   // A workflow only stores results for the run it was started with.
   assert.equal(n.record(id).runs, runs + 1);
   assert.equal((await n.status()).remaining, 3);
+});
+
+test("parcels that were never fetched go before the downloads of a redo", async (t) => {
+  const n = await countyOnB(t, { missing: ["missing 1", "missing 2"] });
+  const id = n.parcel("cleaned", { cleaned: true });
+  await n.start({ transform: "tax" });
+  const row = (parcel: string) => JSON.stringify({ parcel_id: parcel });
+  const fetched = await n.download();
+  assert.deepEqual(fetched.slice(0, 2).sort(), [
+    row("missing 1"),
+    row("missing 2"),
+  ]);
+  assert.deepEqual(fetched.slice(2), ["cleaned"]);
+  // The new ZIP is in the old one's place, in the same record.
+  assert.equal(
+    await readFile(join(n.root, n.record(id).location), "utf8"),
+    "cleaned from download 3",
+  );
+  assert.equal(n.db.$count(records).sync(), 3);
+});
+
+test("a redo whose download fails keeps the old output, says why and tries again later", async (t) => {
+  const n = await countyOnB(t);
+  const id = n.parcel("one", { cleaned: true });
+  const before = n.step(id, "tax");
+  await n.start({ transform: "tax" });
+  n.site.broken = true;
+  assert.deepEqual(await n.download(), []);
+  const { remaining, problems } = await n.status();
+  assert.equal(remaining, 1);
+  assert.equal(problems.length, 1);
+  assert.equal(problems[0].status, "pending");
+  assert.equal(problems[0].recordKey, recordKey("one"));
+  assert.match(problems[0].lastError ?? "", /HTTP 500/);
+  assert.deepEqual(n.step(id, "tax"), before);
+
+  n.site.broken = false;
+  assert.deepEqual(await n.download(), [], "waits for its next try");
+  n.h.advanceClock(86_400_000);
+  assert.deepEqual(await n.download(), ["one"]);
+  assert.deepEqual((await n.status()).problems, []);
+  assert.deepEqual(n.run(done), ["one:" + TAX]);
 });
 
 test("a source redo replaces every earlier redo of its records", async (t) => {
@@ -341,7 +398,7 @@ test("a source redo replaces every earlier redo of its records", async (t) => {
   await n.start({ source: "assessor" });
   // The old ZIP must be gone before the new one takes its place.
   assert.equal(n.record(id).cleanupPhase, "deleting");
-  assert.deepEqual(n.download(), ["one"]);
+  assert.deepEqual(await n.download(), ["one"]);
   assert.equal((await n.status()).remaining, 3);
 });
 
@@ -352,7 +409,7 @@ test("a list of record keys limits the redo, and an unknown key is refused", asy
   const some = { transform: "tax", recordKeys: [recordKey("two")] };
   assert.equal((await n.preview(some)).records, 1);
   await n.start(some);
-  assert.deepEqual(n.download(), ["two"]);
+  assert.deepEqual(await n.download(), ["two"]);
   const wrong = { transform: "tax", recordKeys: [recordKey("three")] };
   for (const ask of [n.preview, n.start])
     await assert.rejects(
@@ -594,7 +651,7 @@ test("a config change halfway: what is left runs with the new version, what is r
   n.active.plan = pinalPlan(COMMIT_C);
   await adoptConfig(n.db, n.active.plan, pinalPlan(COMMIT_B));
 
-  assert.deepEqual(n.download(), ["left"]);
+  assert.deepEqual(await n.download(), ["left"]);
   // A late call that still carries the old plan finds nothing to do.
   assert.deepEqual(dueRedos(n.db, pinalPlan(COMMIT_B), [TAX], 100), []);
   assert.deepEqual(n.run(done), ["left:" + TAX]);
@@ -609,7 +666,7 @@ test("a start while the county switches to another config version says so", asyn
   // The switch begins while the redo is being queued.
   n.db.run(sql`CREATE TRIGGER switching AFTER INSERT ON redos
     BEGIN UPDATE county SET config_commit = ${sql.raw(`'${COMMIT_C}'`)}; END`);
-  const isRefused = rejectsWith(409, /switching to config version c+,/);
+  const isRefused = rejectsWith(409, /switching to another config version/);
   await assert.rejects(n.start({ transform: "tax" }), isRefused);
 
   n.db.delete(redos).run();

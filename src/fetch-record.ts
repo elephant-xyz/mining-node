@@ -1,0 +1,322 @@
+// Fetches one listed row: a paced CLI call, the ZIP into the artifact store,
+// then the record, its steps and the end of its request in one transaction.
+import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import * as r from "@restatedev/restate-sdk";
+import { and, eq, max } from "drizzle-orm";
+import { pathFor } from "./archive.ts";
+import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import {
+  localCdpUrl,
+  prepareCommand,
+  stopReason,
+  type SiteStop,
+} from "./cli-prepare.ts";
+import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
+import { catchUpTarget, storeCatchUp } from "./catch-up.ts";
+import { isCurrentVersion, type CountyDb } from "./county-db.ts";
+import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { records, requests, steps } from "./county-schema.ts";
+import {
+  buildConsumer,
+  sourceArchiveKey,
+  sourceConsumersFromPlan,
+  type StorageArchiveRef,
+} from "./input-state.ts";
+import { paced } from "./mining-worker.ts";
+import { short } from "./mortgage-publish.ts";
+import type { PacingTarget } from "./pacer.ts";
+import type { ResolveCli } from "./publish-run.ts";
+import type { Gate } from "./runner.ts";
+
+export type SharedCounty = SharedInputCountyConfig & { county: string };
+
+export type FetchDeps = {
+  root: string;
+  db: (fips: string) => CountyDb;
+  artifacts: ArtifactStore;
+  verify: (
+    c: SharedCounty,
+    sourceId?: string,
+    sourceProxy?: string,
+  ) => Promise<void>;
+  gate: (target: PacingTarget, verify: () => Promise<void>) => Gate;
+  resolve: ResolveCli;
+};
+
+export type SourceInput = {
+  c: SharedCounty;
+  plan: CountyPlan;
+  sourceId: string;
+  sourceProxy?: string;
+};
+export type FetchInput = SourceInput & { runId: string; recordIndex: number };
+
+export type FetchResult = { recordIndex: number; at: number } & (
+  | { outcome: "fetched" | "failed" | "gone" }
+  /** The site pushed back: nothing is wrong with this row. */
+  | { outcome: "stopped"; stopped: SiteStop }
+  /** The node cannot go on with this source: reassigned, disk full... */
+  | { outcome: "halted"; error: string }
+);
+
+type Prepare = Awaited<ReturnType<typeof prepareCommand>>;
+
+/** Runs `work` with the source's paced and pinned CLI in its own scratch folder. */
+export async function withSourceCli<T>(
+  deps: FetchDeps,
+  { c, plan, sourceId, sourceProxy }: SourceInput,
+  archiveId: string,
+  work: (prepare: Prepare, dir: string) => Promise<T>,
+): Promise<T> {
+  const { fips, configCommit } = plan;
+  // Laid out like a transform attempt, so garbage collection clears what a
+  // crash leaves behind.
+  const attempt = `${archiveId}-${randomUUID()}`;
+  const dir = await pathFor(
+    deps.root,
+    `transform-work/${fips}/${configCommit}/${sourceId}/fetch/${attempt}`,
+  );
+  await mkdir(dir, { recursive: true });
+  try {
+    const { site, pacing, params, profileDir, timeoutMs } = resolveSourceConfig(
+      c,
+      sourceId,
+    );
+    const { cli } = await deps.resolve();
+    const target = { county: c.county, sourceId, site, pacing };
+    const prepare = await prepareCommand({
+      cli: paced(
+        pinnedCli(cli, configCommit),
+        deps.gate(target, () => deps.verify(c, sourceId, sourceProxy)),
+      ),
+      script: [
+        "--state",
+        c.state,
+        "--county",
+        plan.scriptCounty,
+        "--source",
+        sourceId,
+      ],
+      params,
+      paramsPath: join(dir, "params.json"),
+      timeoutMs,
+      cdpUrl: profileDir ? await localCdpUrl(profileDir) : undefined,
+      sourceProxy,
+    });
+    return await work(prepare, dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+type Download =
+  | { outcome: "fetched"; archive: StorageArchiveRef }
+  | { outcome: "failed"; error: string; attempts: number }
+  | { outcome: "gone" }
+  | { outcome: "stopped"; stopped: SiteStop };
+
+export function fetchRecord(deps: FetchDeps) {
+  const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
+    and(
+      eq(requests.sourceId, sourceId),
+      eq(requests.configCommit, plan.configCommit),
+      eq(requests.runId, runId),
+      eq(requests.recordIndex, recordIndex),
+    );
+  const archiveKey = (input: FetchInput) => ({
+    fips: input.plan.fips,
+    configCommit: input.plan.configCommit,
+    sourceId: input.sourceId,
+    runId: input.runId,
+    recordIndex: input.recordIndex,
+  });
+
+  async function download(input: FetchInput): Promise<Download> {
+    const { fips } = input.plan;
+    const db = deps.db(fips);
+    const request = db.select().from(requests).where(thisRequest(input)).get();
+    if (!request) return { outcome: "gone" };
+    const key = request.archiveId
+      ? catchUpTarget(db, fips, request.archiveId)
+      : archiveKey(input);
+    // A crash after storing the ZIP must not ask the site for it again.
+    const stored = await deps.artifacts.storedSourceArchive(key);
+    if (stored) return { outcome: "fetched", archive: stored };
+    return withSourceCli(
+      deps,
+      input,
+      sourceArchiveKey(key),
+      async (prepare, dir): Promise<Download> => {
+        const failed = (error: string) => {
+          console.warn(
+            `${input.c.county}.${input.sourceId}: ${input.runId} record ${input.recordIndex} failed: ${error}`,
+          );
+          const { attempts } = request;
+          return { outcome: "failed" as const, error, attempts };
+        };
+        const row = join(dir, "record.json");
+        const zip = join(dir, "output.zip");
+        await writeFile(row, request.row);
+        const result = await prepare(
+          "fetch",
+          "--input",
+          row,
+          "--output-zip",
+          zip,
+        );
+        if (!result.ok) {
+          const stopped = await stopReason(result.report, input.sourceProxy);
+          return stopped
+            ? { outcome: "stopped", stopped }
+            : failed(short(result.report));
+        }
+        const inspected = await inspectArtifactFile(zip, "fetched ZIP").catch(
+          (e) => failed(String(e)),
+        );
+        if ("outcome" in inspected) return inspected;
+        const { archive } = await deps.artifacts.putSourceArchive(
+          key,
+          zip,
+          inspected,
+        );
+        return { outcome: "fetched", archive };
+      },
+    );
+  }
+
+  function save(
+    input: FetchInput,
+    got: Extract<Download, { outcome: "fetched" | "failed" }>,
+    at: number,
+  ) {
+    const { plan, sourceId, runId, recordIndex } = input;
+    const { configCommit } = plan;
+    const db = deps.db(plan.fips);
+    if (got.outcome === "failed") {
+      const { retryMs } = resolveSourceConfig(input.c, sourceId);
+      db.update(requests)
+        .set({
+          attempts: got.attempts + 1,
+          lastError: got.error,
+          nextRetryAt: at + Math.min(86400000, retryMs * 2 ** got.attempts),
+        })
+        .where(thisRequest(input))
+        .run();
+      return;
+    }
+    const archiveId = sourceArchiveKey(archiveKey(input));
+    db.transaction(
+      (tx) => {
+        const request = tx
+          .select()
+          .from(requests)
+          .where(thisRequest(input))
+          .get();
+        // Saved before a crash, or left to the county's next version.
+        if (!request || !isCurrentVersion(tx, configCommit)) return;
+        const { recordKey, row } = request;
+        if (request.archiveId)
+          return storeCatchUp(tx, request.archiveId, got.archive, at);
+        const known = tx
+          .select()
+          .from(records)
+          .where(eq(records.archiveId, archiveId))
+          .get();
+        if (known && known.recordKey !== recordKey)
+          throw Error("Conflicting record for archive " + archiveId);
+        const { location, sha256, bytes } = got.archive;
+        if (!known) {
+          // Joins page through records by this time, so one that took long to
+          // save must not land before a page that was already read.
+          const last = tx
+            .select({ at: max(records.registeredAt) })
+            .from(records)
+            .where(
+              and(
+                eq(records.sourceId, sourceId),
+                eq(records.configCommit, configCommit),
+              ),
+            )
+            .get();
+          tx.insert(records)
+            .values({
+              archiveId,
+              kind: "source",
+              configCommit,
+              sourceId,
+              runId,
+              recordIndex,
+              recordKey,
+              row,
+              location,
+              sha256,
+              bytes,
+              registeredAt: Math.max(at, (last?.at ?? 0) + 1),
+            })
+            .run();
+        }
+        // Once its ZIP is being deleted, a record can take no more readers.
+        if (!known?.cleanupPhase)
+          tx.insert(steps)
+            .values(
+              sourceConsumersFromPlan(plan, sourceId).map((spec) => ({
+                archiveId,
+                configCommit,
+                ...buildConsumer(spec, at),
+              })),
+            )
+            .onConflictDoNothing()
+            .run();
+        tx.delete(requests).where(thisRequest(input)).run();
+      },
+      { behavior: "immediate" },
+    );
+  }
+
+  return r.workflow({
+    name: "FetchRecord",
+    options: {
+      ingressPrivate: true,
+      inactivityTimeout: { minutes: 30 },
+      abortTimeout: { hours: 2 },
+      // Hundreds of thousands of these run; the database is their history.
+      workflowRetention: { hours: 1 },
+      journalRetention: { hours: 1 },
+    },
+    handlers: {
+      run: async (
+        ctx: r.WorkflowContext,
+        input: FetchInput,
+      ): Promise<FetchResult> => {
+        const { c, sourceId, sourceProxy, recordIndex } = input;
+        const step = <T>(name: string, work: () => T | Promise<T>) =>
+          ctx.run(name, async () => {
+            try {
+              return await work();
+            } catch (e) {
+              const error = String(e).slice(0, 200);
+              return { outcome: "halted" as const, error };
+            }
+          });
+        const got = await step("fetch", async () => {
+          await deps.verify(c, sourceId, sourceProxy);
+          return download(input);
+        });
+        const at = await ctx.date.now();
+        const result = { recordIndex, at };
+        if (got.outcome !== "fetched" && got.outcome !== "failed")
+          return { ...result, ...got };
+        const { outcome } = got;
+        // Not checked again: a change of the configuration must not lose what is
+        // already downloaded.
+        const saved = await step("save", () => {
+          save(input, got, at);
+          return { outcome };
+        });
+        return { ...result, ...saved };
+      },
+    },
+  });
+}

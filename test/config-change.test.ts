@@ -455,35 +455,40 @@ const withSales = (configCommit: string): CountyPlan => ({
   publications: { ...sacramento.publications, "Sales History": ["sales"] },
 });
 
-test("a new transform catches up on finished records, and fetches only those whose ZIP is gone", async (t) => {
-  const db = await openTestCounty(t);
-  halfway(db);
-  const deleted = db
-    .select()
-    .from(records)
-    .where(eq(records.cleanupPhase, "deleted"))
-    .get()!;
+// More data groups give a new plan even when no new version came out.
+for (const [version, commit] of [
+  ["with a new version", B],
+  ["without a new version", A],
+])
+  test(`a new transform ${version} catches up on finished records, and fetches only those whose ZIP is gone`, async (t) => {
+    const db = await openTestCounty(t);
+    halfway(db);
+    const deleted = db
+      .select()
+      .from(records)
+      .where(eq(records.cleanupPhase, "deleted"))
+      .get()!;
 
-  await adoptConfig(db, withSales(B), sacramento);
+    await adoptConfig(db, withSales(commit), sacramento);
 
-  assert.deepEqual(statuses(db, B), {
-    county: { 1: "completed", 2: "completed" },
-    tax: { 1: "completed", 2: "ready" },
-    permits: { 3: "completed" },
-    sales: { 1: "pending", 2: "ready" },
+    assert.deepEqual(statuses(db, commit), {
+      county: { 1: "completed", 2: "completed" },
+      tax: { 1: "completed", 2: "ready" },
+      permits: { 3: "completed" },
+      sales: { 1: "pending", 2: "ready" },
+    });
+    const open = db.select().from(requests).all();
+    assert.deepEqual(
+      open.filter((r) => r.archiveId).map((r) => [r.archiveId, r.row]),
+      [[deleted.archiveId, deleted.row]],
+    );
+    assert.equal(open.length, 3);
+    assert.equal(db.$count(records).sync(), 3);
+
+    // Once nobody plans it any more, there is nothing left to fetch for it.
+    await adoptConfig(db, under(C), withSales(commit));
+    assert.equal(db.$count(requests, eq(requests.configCommit, C)).sync(), 2);
   });
-  const open = db.select().from(requests).all();
-  assert.deepEqual(
-    open.filter((r) => r.archiveId).map((r) => [r.archiveId, r.row]),
-    [[deleted.archiveId, deleted.row]],
-  );
-  assert.equal(open.length, 3);
-  assert.equal(db.$count(records).sync(), 3);
-
-  // Once nobody plans it any more, there is nothing left to fetch for it.
-  await adoptConfig(db, under(C), withSales(B));
-  assert.equal(db.$count(requests, eq(requests.configCommit, C)).sync(), 2);
-});
 
 test("a parcel fetched under two versions goes on as one", async (t) => {
   const db = await openTestCounty(t);
@@ -736,15 +741,14 @@ test("a changed assembler does not repeat a finished join", async (t) => {
     {
       ...before[0],
       assembler: "join_v2",
-      job: { ...before[0].job, scratchCommit: A },
+      job: { ...before[0].job, joinedBy: A },
     },
   ]);
 
   // The files stay where the join made them, however often the version changes.
   await adoptConfig(db, under(C, duval), plan);
   assert.equal(
-    (workUnder(db, C).datasets[0].job as { scratchCommit?: string })
-      .scratchCommit,
+    (workUnder(db, C).datasets[0].job as { joinedBy?: string }).joinedBy,
     A,
   );
 });
@@ -757,9 +761,9 @@ test("an unfinished join reads its inputs again with the new version and keeps w
     job: {
       ...freshJob,
       runId: "asm-1",
-      phase: "commit",
+      phase: "assemble", // again, after its files were lost
+      rebuildAttempts: 1,
       committedRecords: 1,
-      commitOffset: 80,
     },
   });
   const before = workUnder(db, A);

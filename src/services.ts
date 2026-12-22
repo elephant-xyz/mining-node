@@ -4,7 +4,6 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
-import { countyDbs } from "./county-db.ts";
 import { recordRedo } from "./record-redo.ts";
 import { createRunner } from "./runner.ts";
 import {
@@ -27,7 +26,6 @@ import {
   validatePlannedCounty,
   type CountyPlan,
   type PinnedCountyPlan,
-  type SourceAcquisitionSink,
 } from "./county-plan.ts";
 import { configSwitcher } from "./config-change.ts";
 import { canonicalCounty } from "./fips.ts";
@@ -60,6 +58,7 @@ import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
+import { fetchRecord, type SharedCounty } from "./fetch-record.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
 import {
   datasetTracker,
@@ -71,11 +70,14 @@ import {
   type CleanupOwnerCheck,
   type InputCleanupRequest,
 } from "./input-cleanup.ts";
+import { openCountyDb, type CountyDb } from "./county-db.ts";
 import {
   datasetAssembler,
+  type AssemblyRunInput,
+} from "./dataset-assembler.ts";
+import {
   transformWorker,
   transformWorkerKey,
-  type AssemblyRunInput,
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
@@ -107,11 +109,17 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
+// Until record-workflow.ts brings the object itself.
+type RecordFeeder = {
+  run: (
+    ctx: r.ObjectContext,
+    input: { c: SharedCounty; plan: CountyPlan },
+  ) => Promise<void>;
+};
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
-  sink?: SourceAcquisitionSink;
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
@@ -128,7 +136,6 @@ export function services(
   const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
-  const databases = countyDbs(root);
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
@@ -595,14 +602,6 @@ export function services(
     load,
     readPinnedPlan,
   });
-  const redo = recordRedo({
-    nodeId: initial.nodeId,
-    storage: initial.storage,
-    archive,
-    load,
-    countyDbs: databases,
-    readPinnedPlan,
-  });
   const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
     ctx
       .objectSendClient(
@@ -615,13 +614,39 @@ export function services(
         ),
       )
       .wake(msg);
+  const countyDbs = new Map<string, CountyDb>();
+  const countyDb = (fips: string) => {
+    const db = countyDbs.get(fips) ?? openCountyDb(root, fips);
+    countyDbs.set(fips, db);
+    return db;
+  };
+  const feedRecords = (
+    ctx: r.ObjectContext,
+    msg: { c: SharedCounty; plan: CountyPlan },
+  ) =>
+    ctx
+      .objectSendClient<RecordFeeder>({ name: "RecordFeeder" }, msg.plan.fips)
+      .run(msg);
+  const redo = recordRedo({
+    root,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    load,
+    countyDb,
+    readPinnedPlan,
+  });
   const assembler = datasetAssembler({
     root,
     artifacts,
+    countyDb,
     verify,
     resolve: resolveSharedCli,
-    dispatchTransform,
-    dispatchCleanup,
+    feedRecords,
+    // TODO on merge: this comes with src/record-workflow.ts.
+    deleteInput: async () => {
+      throw Error("Input deletion is not connected yet");
+    },
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -630,14 +655,27 @@ export function services(
         datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
       )
       .run(msg);
-  const sources = sourceWorker({
+  const fetchDeps = {
     root,
+    db: countyDb,
     artifacts,
     gate: sourceGate,
     verify,
     resolve: resolveSharedCli,
-    sink: options?.sink,
-    dispatchTransform,
+  };
+  const sources = sourceWorker({
+    ...fetchDeps,
+    paused: async (ctx) => {
+      const status = (await ctx
+        .objectClient(fleet, initial.nodeId)
+        .status()) as FleetStatus | null;
+      if (status?.draining) return true;
+      const gcStatus = await ctx
+        .objectClient(gc.collector, initial.nodeId)
+        .status();
+      return gcStatus?.diskPressure?.level === "critical";
+    },
+    dispatchRecords: feedRecords,
     dispatchAssembly,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
@@ -1064,11 +1102,7 @@ export function services(
                   datasetId,
                   plan.configCommit,
                 );
-                const trackerStatus = await ctx
-                  .objectClient(datasetTracker, tKey)
-                  .status();
-                if (!trackerStatus) continue;
-                if (dataset.assemble && trackerStatus.assemblyReady) {
+                if (dataset.assemble) {
                   const asmStatus = await ctx
                     .objectClient(assembler, tKey)
                     .status();
@@ -1079,6 +1113,10 @@ export function services(
                   )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
                 }
+                const trackerStatus = await ctx
+                  .objectClient(datasetTracker, tKey)
+                  .status();
+                if (!trackerStatus) continue;
                 for (const [transformId, tx] of Object.entries(
                   plan.transforms,
                 )) {
@@ -1231,6 +1269,7 @@ export function services(
       publisher,
       mining,
       sources,
+      fetchRecord(fetchDeps),
       inputArchive,
       datasetTracker,
       assembler,
@@ -1243,8 +1282,8 @@ export function services(
       gc.sweep,
     ],
     close: async () => {
-      databases.close();
       await Promise.all(runners.map((runner) => runner.close()));
+      for (const db of countyDbs.values()) db.$client.close();
     },
   };
 }
