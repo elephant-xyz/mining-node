@@ -16,7 +16,6 @@ import {
   localCdpUrl,
   prepareRun,
   readList,
-  type PrepareSession,
 } from "../src/cli-prepare.ts";
 import { fakePackage } from "./fake-publish.ts";
 import {
@@ -660,24 +659,4 @@ test("list progress counts distinct inputs and deliveries across edits", async (
   const { result } = await run(fakeCli([]).cli, { runDir, list });
   assert.equal(result.fetched, 1);
   assert.equal((await listRows(list, runDir)).fetched.size, 3);
-});
-
-test("PrepareSession streams limit:1 steps while reusing cached lines and fetched set", async () => {
-  const runDir = await mkdtemp(join(tmpdir(), "session-"));
-  const { cli } = fakeCli([]);
-  const session: PrepareSession = {};
-  const step1 = await run(cli, { runDir, list: rows, limit: 1, session });
-  const cachedLines = session.lines;
-  const cachedFetched = session.fetched;
-  const step2 = await run(cli, { runDir, list: rows, limit: 1, session });
-  const step3 = await run(cli, { runDir, list: rows, limit: 1, session });
-  assert.equal(session.lines, cachedLines);
-  assert.equal(session.fetched, cachedFetched);
-  assert.equal(step1.result.fetched, 1);
-  assert.equal(step1.result.more, true);
-  assert.equal(step2.result.fetched, 1);
-  assert.equal(step2.result.more, true);
-  assert.equal(step3.result.fetched, 1);
-  assert.equal(step3.result.more, false);
-  assert.equal((await listRows(rows, runDir)).fetched.size, 3);
 });

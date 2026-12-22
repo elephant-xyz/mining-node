@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "9c755b0d-68de-40a9-b01f-82e159f48313",
+  "id": "d59515a9-59df-43bb-822c-2c0e7bbadb9b",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -952,6 +952,28 @@
     },
     {
       "table": "records",
+      "name": "records_run",
+      "columns": [
+        {
+          "value": "source_id",
+          "isExpression": false
+        },
+        {
+          "value": "config_commit",
+          "isExpression": false
+        },
+        {
+          "value": "run_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "records",
       "name": "records_delivery",
       "columns": [
         {
@@ -1005,6 +1027,36 @@
       ],
       "isUnique": false,
       "where": "\"records\".\"cleanup_phase\" = 'deleting'",
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "requests",
+      "name": "requests_next",
+      "columns": [
+        {
+          "value": "source_id",
+          "isExpression": false
+        },
+        {
+          "value": "config_commit",
+          "isExpression": false
+        },
+        {
+          "value": "run_id",
+          "isExpression": false
+        },
+        {
+          "value": "next_retry_at",
+          "isExpression": false
+        },
+        {
+          "value": "record_index",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
       "origin": "manual",
       "entityType": "indexes"
     },

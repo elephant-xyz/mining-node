@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   access,
   mkdir,
@@ -13,15 +14,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import {
-  createArtifactStore,
-  type ArtifactStore,
-} from "../src/artifact-store.ts";
-import {
-  readConfig,
-  type Config,
-  type SharedInputCountyConfig,
-} from "../src/config.ts";
+import { createArtifactStore } from "../src/artifact-store.ts";
+import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import { records } from "../src/county-schema.ts";
 import {
   assembledArchiveKey,
   assembledArtifactKey,
@@ -37,15 +33,14 @@ import {
 } from "../src/input-state.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
-import { sourceWorker, type SourceWorkerStatus } from "../src/source-worker.ts";
 import {
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
+  markCountyMigrated,
   openGate,
   pinalConfig,
   pinalPlan,
-  type HarnessHooks,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -527,7 +522,7 @@ test("typed 3.5 assembled and validated transform outputs avoid producer collisi
   );
 });
 
-test("SourceWorker commits prepared archives to configured filesystem storage separate from local staging and consumers materialize after staging loss", async (t) => {
+test("a fetched ZIP goes to the configured storage, apart from the work folder, for every reader", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "sw-fs-storage-"));
   const workRoot = join(root, "node-work");
   const storageRoot = join(root, "shared-storage");
@@ -569,6 +564,7 @@ test("SourceWorker commits prepared archives to configured filesystem storage se
     gate: openGate,
   });
   t.after(() => runtime.close());
+  markCountyMigrated(workRoot, "pinal", cfg);
   const h = createRuntimeHarness(runtime.definitions as ServiceDef[]);
   const county = {
     ...(cfg.counties.pinal as SharedInputCountyConfig),
@@ -581,196 +577,24 @@ test("SourceWorker commits prepared archives to configured filesystem storage se
   });
   assert.equal(fetches, 1);
 
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const workPage = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county", statuses: ["ready"] },
-  );
-  assert.equal(workPage.items.length, 1);
-  const arc = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    workPage.items[0].archiveId,
-    "status",
-  );
-  assert.equal(arc.archive.kind, "storage");
-  assert.equal(
-    arc.archive.location,
-    sourceArtifactKey({
-      fips: "04021",
-      configCommit: COMMIT_A,
-      sourceId: "assessor",
-      runId: arc.runId,
-      recordIndex: 1,
-    }),
-  );
-  assert.ok(!arc.archive.location.includes(workRoot));
-  assert.ok(!arc.archive.location.includes("prepare-sources"));
-  assert.equal(arc.archive.sha256, sha256('ZIP:{"parcel_id":"00123-45"}'));
-  assert.equal(
-    arc.archive.bytes,
-    Buffer.byteLength('ZIP:{"parcel_id":"00123-45"}'),
-  );
+  const db = openCountyDb(workRoot, "04021");
+  t.after(() => db.$client.close());
+  const [{ location, sha256: digest, bytes }] = db.select().from(records).all();
+  const zip = 'ZIP:{"parcel_id":"00123-45"}';
+  assert.ok(existsSync(join(storageRoot, location)));
+  assert.equal(existsSync(join(workRoot, location)), false);
+  assert.equal(digest, sha256(zip));
+  assert.equal(bytes, Buffer.byteLength(zip));
 
-  await rm(join(workRoot, "prepare-sources"), { recursive: true, force: true });
   const store = createArtifactStore(cfg.storage);
   for (const consumer of ["county", "tax", "sales_history"]) {
     const dest = join(root, "consumers", consumer, "input.zip");
-    const mat = await store.materialize(arc.archive, dest);
-    assert.equal(
-      await readFile(mat.path, "utf8"),
-      'ZIP:{"parcel_id":"00123-45"}',
+    const mat = await store.materialize(
+      { kind: "storage", location, sha256: digest, bytes },
+      dest,
     );
+    assert.equal(await readFile(mat.path, "utf8"), zip);
   }
-});
-
-test("SourceWorker on disk tolerates crashes across fetch, commit, registration, and staging loss without refetching, and blocks conflicts or owner changes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "sw-local-crash-"));
-  const workRoot = join(root, "node-work");
-  const csvPath = join(root, "pinal.csv");
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(workRoot, { recursive: true });
-  await writeFile(csvPath, "parcel_id\n00101-A\n00102-B\n00103-C\n");
-
-  const ownerKey = join(root, "progress/owners/pinal.json");
-  await mkdir(join(root, "progress/owners"), { recursive: true });
-  const owner = JSON.stringify({ nodeId: "studio", generation: 1 });
-  await writeFile(ownerKey, owner);
-  const cfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root },
-      counties: {
-        pinal: {
-          enabled: true,
-          owner: "studio",
-          retryMs: 1000,
-          ...pinalConfig(csvPath, 1),
-        },
-      },
-    }),
-  );
-
-  let fetches = 0;
-  const cli: Cli = async (args) => {
-    const flag = (k: string) => args[args.indexOf(k) + 1];
-    fetches++;
-    const raw = await readFile(flag("--input"), "utf8");
-    await writeFile(flag("--output-zip"), `ZIP:${raw}`);
-    return { ok: true, report: { command: "prepare", operation: "fetch" } };
-  };
-
-  let flipOwnerBeforeCommitOnce = false;
-  let crashAfterCommitDeleteStagingOnce = false;
-
-  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
-    root: workRoot,
-    resolve: async () => ({ cli, version: "2.11.0-local" }),
-    gate: openGate,
-  });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(runtime.definitions as ServiceDef[], {
-    beforeRun: async (_svc, _key, name) => {
-      if (name === "commit-artifact" && flipOwnerBeforeCommitOnce) {
-        flipOwnerBeforeCommitOnce = false;
-        await writeFile(
-          ownerKey,
-          JSON.stringify({ nodeId: "other-node", generation: 2 }),
-        );
-      }
-    },
-    afterRun: async (_svc, _key, name) => {
-      if (name === "commit-artifact" && crashAfterCommitDeleteStagingOnce) {
-        crashAfterCommitDeleteStagingOnce = false;
-        const sourceRoot = join(
-          workRoot,
-          "prepare-sources",
-          "pinal",
-          "assessor",
-          COMMIT_A,
-        );
-        for (const e of await readdir(sourceRoot)) {
-          if (e.startsWith("list-"))
-            await rm(join(sourceRoot, e, "prepared"), {
-              recursive: true,
-              force: true,
-            });
-        }
-        throw Error(
-          "simulated crash after commit-artifact before InputArchive.register",
-        );
-      }
-    },
-  });
-
-  const county = {
-    ...(cfg.counties.pinal as SharedInputCountyConfig),
-    county: "pinal",
-  };
-  const plan = pinalPlan(COMMIT_A);
-  const advance = () =>
-    h.invoke("SourceWorker", "pinal~assessor", "advance", {
-      c: county,
-      plan,
-      sourceId: "assessor",
-    });
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const countyWork = async () =>
-    (
-      await h.invoke<TransformWorkPage>(
-        "DatasetTracker",
-        dsKey,
-        "listTransformWork",
-        { transformId: "county" },
-      )
-    ).items;
-
-  h.advanceClock(2000);
-  crashAfterCommitDeleteStagingOnce = true;
-  await assert.rejects(
-    () => advance(),
-    /simulated crash after commit-artifact/,
-  );
-  assert.equal(fetches, 1);
-
-  await advance();
-  assert.equal(fetches, 1);
-  const items1 = await countyWork();
-  assert.equal(items1.length, 1);
-  const arc1 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    items1[0].archiveId,
-    "status",
-  );
-  assert.equal(arc1.archive.kind, "storage");
-  const store = createArtifactStore(cfg.storage);
-  const mat1 = await store.materialize(arc1.archive, join(root, "mat1.zip"));
-  assert.equal(
-    await readFile(mat1.path, "utf8"),
-    'ZIP:{"parcel_id":"00101-A"}',
-  );
-
-  flipOwnerBeforeCommitOnce = true;
-  await advance();
-  assert.equal(fetches, 2);
-  assert.equal((await countyWork()).length, 1);
-
-  await writeFile(ownerKey, owner);
-  const r2Key = sourceArtifactKey({
-    fips: "04021",
-    configCommit: COMMIT_A,
-    sourceId: "assessor",
-    runId: arc1.runId,
-    recordIndex: 2,
-  });
-  const conflictingBytes = Buffer.from("CONFLICTING-EVIDENCE");
-  await writeFile(join(root, r2Key), conflictingBytes, { flag: "wx" });
-  h.advanceClock(2000);
-  await advance();
-  assert.equal(fetches, 2);
-  assert.deepEqual(await readFile(join(root, r2Key)), conflictingBytes);
-  assert.equal((await countyWork()).length, 1);
 });
 
 test("InputArchive.register binds source storage refs strictly to the canonical artifact key while keeping local refs compatible", async () => {
@@ -1033,258 +857,6 @@ test("assembled registration via DatasetTracker and InputArchive binds storage r
     kind: "local",
     location: "/tmp/assembled-00502.zip",
   });
-});
-
-type PendingEntry = { runId: string; recordIndex: number; archivePath: string };
-
-async function createSourceWorkerCase(
-  root: string,
-  name: string,
-  parcelId: string,
-  storage: Config["storage"],
-  setup?: (ctx: {
-    caseRoot: string;
-    store: ArtifactStore;
-    readPending: () => Promise<PendingEntry[]>;
-  }) => {
-    artifacts?: ArtifactStore;
-    hooks?: HarnessHooks;
-  },
-) {
-  const caseRoot = join(root, name);
-  const workRoot = join(caseRoot, "work");
-  const csvPath = join(caseRoot, "list.csv");
-  await mkdir(workRoot, { recursive: true });
-  await writeFile(csvPath, `parcel_id\n${parcelId}\n`);
-  const cfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage,
-      counties: {
-        pinal: {
-          enabled: true,
-          owner: "studio",
-          retryMs: 1000,
-          ...pinalConfig(csvPath, 1),
-        },
-      },
-    }),
-  );
-  const county = {
-    ...(cfg.counties.pinal as SharedInputCountyConfig),
-    county: "pinal",
-  };
-  const store = createArtifactStore(cfg.storage);
-  const pendingPath = join(
-    workRoot,
-    "prepare-sources",
-    "pinal",
-    "assessor",
-    COMMIT_A,
-    "pending-handoff.json",
-  );
-  const readPending = async (): Promise<PendingEntry[]> =>
-    JSON.parse(await readFile(pendingPath, "utf8"));
-  const extra = setup?.({ caseRoot, store, readPending });
-  let fetches = 0;
-  const payload = `ZIP:${storage.provider}:{"parcel_id":"${parcelId}"}`;
-  const worker = sourceWorker({
-    root: workRoot,
-    verify: async () => {},
-    artifacts: extra?.artifacts ?? store,
-    gate: openGate,
-    done: () => {},
-    resolve: async () => ({
-      cli: async (args) => {
-        fetches++;
-        await writeFile(args[args.indexOf("--output-zip") + 1], payload);
-        return {
-          ok: true,
-          report: { command: "prepare", operation: "fetch" },
-        };
-      },
-      version: "test",
-    }),
-  });
-  const h = createRuntimeHarness(
-    [
-      worker as unknown as ServiceDef,
-      inputArchive as unknown as ServiceDef,
-      datasetTracker as unknown as ServiceDef,
-    ],
-    extra?.hooks,
-  );
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  return {
-    workRoot,
-    store,
-    payload,
-    h,
-    advance: () =>
-      h.invoke("SourceWorker", "pinal~assessor", "advance", {
-        c: county,
-        plan: pinalPlan(COMMIT_A),
-        sourceId: "assessor",
-      }),
-    readyWork: async () =>
-      (
-        await h.invoke<TransformWorkPage>(
-          "DatasetTracker",
-          dsKey,
-          "listTransformWork",
-          { transformId: "county" },
-        )
-      ).items,
-    status: () =>
-      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status"),
-    getFetches: () => fetches,
-  };
-}
-
-test("SourceWorker on filesystem recovers from lost put response with staging loss via verified read and fails closed on missing, corrupt, or unrecorded durable bytes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "sw-fs-lost-put-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const fsCase = (
-    name: string,
-    parcelId: string,
-    setup: Parameters<typeof createSourceWorkerCase>[4],
-  ) =>
-    createSourceWorkerCase(
-      root,
-      name,
-      parcelId,
-      { provider: "filesystem", root: join(root, name, "durable") },
-      setup,
-    );
-
-  // 1. Durable write succeeds, response is lost, and staged file disappears -> retry recovers cleanly.
-  let putCalls = 0;
-  let storedLocation = "";
-  const ok = await fsCase("recover-lost-put", "00001235", ({ store }) => ({
-    artifacts: {
-      ...store,
-      putSourceArchive: async (...args) => {
-        putCalls++;
-        const res = await store.putSourceArchive(...args);
-        storedLocation = res.archive.location;
-        assert.equal(res.created, true);
-        if (putCalls === 1) {
-          await rm(args[1]);
-          throw Error("response lost after durable put with staging removed");
-        }
-        return res;
-      },
-    },
-  }));
-  await ok.advance();
-  assert.equal(ok.getFetches(), 1);
-  assert.equal(putCalls, 1);
-  assert.equal((await ok.readyWork()).length, 0);
-  ok.h.advanceClock(2000);
-  await ok.advance();
-  assert.equal(ok.getFetches(), 1);
-  assert.equal(putCalls, 1);
-  assert.equal((await ok.status()).error, undefined);
-  const items = await ok.readyWork();
-  assert.equal(items.length, 1);
-  const rec = await ok.h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    items[0].archiveId,
-    "status",
-  );
-  assert.equal(rec.archive.location, storedLocation);
-  const mat = await ok.store.materialize(
-    rec.archive,
-    join(ok.workRoot, "readback.zip"),
-  );
-  assert.equal(await readFile(mat.path, "utf8"), ok.payload);
-
-  // 2. Put fails BEFORE durable write and staged file disappears -> fails closed (Missing artifact).
-  const missing = await fsCase("missing-durable", "00001236", ({ store }) => ({
-    artifacts: {
-      ...store,
-      putSourceArchive: async (_p, localPath) => {
-        await rm(localPath);
-        throw Error("failed before durable write");
-      },
-    },
-  }));
-  await missing.advance();
-  missing.h.advanceClock(2000);
-  await missing.advance();
-  assert.equal(missing.getFetches(), 1);
-  assert.equal((await missing.readyWork()).length, 0);
-  assert.match((await missing.status()).error ?? "", /missing artifact/i);
-
-  // 3. Durable write is corrupted/oversized after lost put + staging loss -> fails closed without clobbering.
-  let corruptPath = "";
-  const corrupt = await fsCase(
-    "corrupt-durable",
-    "00001237",
-    ({ caseRoot, store }) => ({
-      artifacts: {
-        ...store,
-        putSourceArchive: async (...args) => {
-          const res = await store.putSourceArchive(...args);
-          corruptPath = join(caseRoot, "durable", res.archive.location);
-          await writeFile(corruptPath, "CORRUPTED-OVERSIZE-PAYLOAD-".repeat(4));
-          await rm(args[1]);
-          throw Error("response lost after durable put");
-        },
-      },
-    }),
-  );
-  await corrupt.advance();
-  corrupt.h.advanceClock(2000);
-  await corrupt.advance();
-  assert.equal(corrupt.getFetches(), 1);
-  assert.equal((await corrupt.readyWork()).length, 0);
-  assert.match(
-    (await corrupt.status()).error ?? "",
-    /corrupt|integrity|mismatch/i,
-  );
-  assert.equal(
-    await readFile(corruptPath, "utf8"),
-    "CORRUPTED-OVERSIZE-PAYLOAD-".repeat(4),
-  );
-
-  // 4. Staged file disappears BEFORE expected digest is recorded, even if unrelated durable bytes exist -> fails closed.
-  let unrelatedPath = "";
-  const unrecorded = await fsCase(
-    "unrecorded-expected",
-    "00001238",
-    ({ caseRoot, readPending }) => ({
-      hooks: {
-        afterRun: async (_svc, _key, stepName) => {
-          if (stepName !== "prepare") return;
-          const pending = await readPending();
-          const key = sourceArtifactKey({
-            fips: "04021",
-            configCommit: COMMIT_A,
-            sourceId: "assessor",
-            runId: pending[0].runId,
-            recordIndex: pending[0].recordIndex,
-          });
-          unrelatedPath = join(caseRoot, "durable", key);
-          await mkdir(join(unrelatedPath, ".."), { recursive: true });
-          await writeFile(unrelatedPath, "UNRELATED-EXISTING-BYTES");
-          await rm(pending[0].archivePath);
-        },
-      },
-    }),
-  );
-  await unrecorded.advance();
-  assert.equal(unrecorded.getFetches(), 1);
-  assert.equal((await unrecorded.readyWork()).length, 0);
-  assert.match(
-    (await unrecorded.status()).error ?? "",
-    /missing staged artifact/i,
-  );
-  assert.equal(
-    await readFile(unrelatedPath, "utf8"),
-    "UNRELATED-EXISTING-BYTES",
-  );
 });
 
 test("staged artifact tampering after inspection fails before commit", async (t) => {

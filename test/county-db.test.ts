@@ -35,7 +35,7 @@ function release(t: TestContext, name: string, sql: string) {
   migrations[name] = sql;
   t.after(() => delete migrations[name]);
 }
-const initial = Object.keys(migrations).at(-1)!;
+const latest = Object.keys(migrations).at(-1)!;
 const ADD_NOTE = "ALTER TABLE `county` ADD `note` text;";
 const columns = (db: CountyDb) =>
   db.$client
@@ -154,9 +154,9 @@ test("a database is backed up before it changes, and only then", async (t) => {
 
   release(t, "20990101000000_note", ADD_NOTE);
   await upgradeCountyDbs(root);
-  assert.deepEqual(await backups(root), [`06067-${initial}.sqlite`]);
+  assert.deepEqual(await backups(root), [`06067-${latest}.sqlite`]);
   const copy = new DatabaseSync(
-    join(root, "counties", "backups", `06067-${initial}.sqlite`),
+    join(root, "counties", "backups", `06067-${latest}.sqlite`),
   );
   t.after(() => copy.close());
   const saved = drizzle({ client: copy });

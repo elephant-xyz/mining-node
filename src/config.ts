@@ -36,16 +36,17 @@ const pacingGroup = z.strictObject({
   minGapMs: minGapMs.max(15000).optional(),
 });
 const dailyCap = z.int().positive();
-const concurrency = z.int().min(1).max(8);
+const concurrency = z.int().min(1);
 const clearChallenge = z.int().nonnegative();
 const policy = z.strictObject({
   group: pacingGroup.optional(),
   minGapMs: minGapMs.default(1000),
   // No daily cap unless configured; adaptive gaps and 403/429 cooldowns still apply.
   dailyCap: dailyCap.optional(),
-  concurrency: concurrency.default(1),
+  concurrency,
   clearChallenge: clearChallenge.default(0),
 });
+const countyPolicy = policy.partial({ concurrency: true });
 const sourcePolicy = z.strictObject({
   group: pacingGroup.optional(),
   minGapMs: minGapMs.optional(),
@@ -248,7 +249,7 @@ const source = z
     profileDir: absolute.optional(),
     browserPdfRedirect: browserPdfRedirect.optional(),
     retryMs: z.int().min(1000).max(86400000).default(60000),
-    pacing: policy.prefault({}),
+    pacing: countyPolicy.prefault({}),
     publish: publish.optional(),
     recent: recent.optional(),
     backfill: backfill.optional(),
@@ -287,10 +288,28 @@ const source = z
         docTypes: _docTypes,
         ...rest
       } = county;
+      const { concurrency } = county.pacing;
+      const defaultConcurrency = (own: object) => {
+        const { login, interactiveBrowser } = { ...county, ...own };
+        return login || interactiveBrowser ? 1 : 2;
+      };
+      const sources: Record<string, SourceOverrideConfig> = {};
+      for (const [id, own] of Object.entries(county.sources ?? {}))
+        sources[id] =
+          concurrency === undefined && own.pacing?.concurrency === undefined
+            ? {
+                ...own,
+                pacing: { ...own.pacing, concurrency: defaultConcurrency(own) },
+              }
+            : own;
       return {
         ...rest,
+        pacing: policy.parse({
+          ...county.pacing,
+          concurrency: concurrency ?? defaultConcurrency({}),
+        }),
         dataGroups,
-        sources: county.sources ?? {},
+        sources,
         assembly: county.assembly ?? {},
       };
     }
@@ -359,8 +378,16 @@ const source = z
       assembly: _assembly,
       ...legacyRest
     } = county;
+    const { concurrency = 1 } = county.pacing;
+    if (concurrency > 8)
+      ctx.addIssue({
+        code: "custom",
+        path: ["pacing", "concurrency"],
+        message: "at most 8 simultaneous downloads",
+      });
     return {
       ...legacyRest,
+      pacing: policy.parse({ ...county.pacing, concurrency }),
       site: county.site,
       dataGroup: county.dataGroup ?? "Mortgage",
       packagePath,
@@ -747,7 +774,8 @@ export function policyTracker() {
   };
   const recordSite = (site: string, p: PacingPolicy) => {
     recordGroup(p.group);
-    const settings = JSON.stringify(p);
+    // Each may run its own number at once: the site counts them together.
+    const settings = JSON.stringify({ ...p, concurrency: undefined });
     if (sites.has(site) && sites.get(site) !== settings)
       throw Error("Inconsistent site policy for " + site);
     sites.set(site, settings);
