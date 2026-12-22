@@ -12,7 +12,7 @@ import {
   type InteractiveEndpoint,
   type SharedInputCountyConfig,
 } from "./config.ts";
-import { localCdpUrl, readList } from "./cli-prepare.ts";
+import { checkList, localCdpUrl } from "./cli-prepare.ts";
 import { canonicalCounty, resolveCounty, resolveStateCounty } from "./fips.ts";
 import { short, type Cli } from "./mortgage-publish.ts";
 
@@ -434,7 +434,7 @@ export async function validatePlannedCounty(
         throw Error(`${label} direct mode requires a CSV list file`);
       if (resolved.recent || resolved.backfill)
         throw Error(`${label} direct mode cannot use date schedules`);
-      await readList(resolved.list);
+      await checkList(resolved.list);
     } else if (planned.mode === "list") {
       if (resolved.list)
         throw Error(`${label} list mode cannot use a direct CSV list file`);
@@ -449,7 +449,7 @@ export async function validatePlannedCounty(
     } else {
       if (resolved.recent || resolved.backfill)
         throw Error(`${label} bulk mode cannot use date schedules`);
-      if (resolved.list) await readList(resolved.list);
+      if (resolved.list) await checkList(resolved.list);
     }
   }
 

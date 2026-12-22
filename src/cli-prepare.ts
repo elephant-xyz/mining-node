@@ -241,6 +241,18 @@ export async function readList(path: string) {
   };
 }
 
+const validLists = new Map<string, string>();
+
+/** Fails like `readList`, but parses a file only once until it changes. */
+export async function checkList(path: string) {
+  // Nobody can set the change time back, unlike the modification time.
+  const { ino, size, ctimeNs } = await stat(path, { bigint: true });
+  const version = [ino, size, ctimeNs].join();
+  if (validLists.get(path) === version) return;
+  await readList(path);
+  validLists.set(path, version);
+}
+
 async function fetchedRows(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;

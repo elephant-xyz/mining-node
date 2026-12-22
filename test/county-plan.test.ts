@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import {
+import fs, {
   chmod,
   mkdir,
   mkdtemp,
@@ -11,6 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -26,7 +27,11 @@ import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
-import { markCountyMigrated } from "./shared-input-harness.ts";
+import {
+  markCountyMigrated,
+  pinalPlanReport,
+  tmpRoot,
+} from "./shared-input-harness.ts";
 
 /** Every record a node has fetched, oldest first, with the ZIP it stored. */
 async function fetchedRecords(root: string, fips: string) {
@@ -298,6 +303,72 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
     ((await fleet.plan(ctx, "pinal")) as { configCommit: string }).configCommit,
     COMMIT_A,
   );
+});
+
+test("a pass reads a parcel list only if its file changed since it was last found valid", async (t) => {
+  const root = await tmpRoot(t, "unchanged-list-");
+  const listPath = join(root, "parcels.csv");
+  const parcels = (id: string) => "parcel_id\n" + (id + "\n").repeat(200_000);
+  await writeFile(listPath, parcels("100"));
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          hosts: ["assessor.pinal.example.org"],
+          dataGroups: ["County"],
+          sources: { assessor: { list: listPath } },
+        },
+      },
+    }),
+  );
+  markCountyMigrated(root, "pinal", cfg);
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({
+      cli: async () => ({ ok: true, report: pinalPlanReport() }),
+      version: "test",
+    }),
+  });
+  t.after(() => runtime.close());
+  const fleet = handlersOf(runtime.definitions, "HarvestFleet");
+  const ctx = fakeCtx("studio");
+  const reads = t.mock.method(fs, "readFile").mock;
+  syncBuiltinESMExports();
+  t.after(() => {
+    reads.restore();
+    syncBuiltinESMExports();
+  });
+  /** What a pass says of the county, and how often it read the list. */
+  const pass = async () => {
+    reads.resetCalls();
+    await fleet.reconcile(ctx);
+    const { counties } = ctx.state.get("status") as {
+      counties: Record<string, string>;
+    };
+    const read = reads.calls.filter((c) => c.arguments[0] === listPath).length;
+    return [counties.pinal, read];
+  };
+  assert.deepEqual(await pass(), ["assigned", 1]);
+  assert.deepEqual(await pass(), ["running", 0]);
+
+  // Broken in place, with the size and the date it had.
+  const { atime, mtime } = await fs.stat(listPath);
+  await writeFile(listPath, parcels("1,0"));
+  await fs.utimes(listPath, atime, mtime);
+  const broken = "config error: A row does not match the header in " + listPath;
+  assert.deepEqual(await pass(), [broken, 1]);
+  assert.deepEqual(await pass(), [broken, 1]);
+
+  // Replaced by another file.
+  await writeFile(listPath + ".new", parcels("200"));
+  await fs.rename(listPath + ".new", listPath);
+  assert.deepEqual(await pass(), ["running", 1]);
+  assert.deepEqual(await pass(), ["running", 0]);
 });
 
 test("accepts standard CLI envelope fields and rejects malformed plans, non-full SHAs, bad references, unsupported CLI, and conflicting canonical FIPS", async (t) => {
