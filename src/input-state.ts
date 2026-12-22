@@ -497,6 +497,8 @@ export function transformOutputKey(params: {
   transformId: string;
   publicationGroup: string;
   inputArchiveId: string;
+  /** The record's run that made this output to replace an earlier one. */
+  redoRun?: number;
 }): string {
   assertFips(params.fips);
   assertFullCommit(params.configCommit);
@@ -518,6 +520,7 @@ export function transformOutputKey(params: {
       params.transformId,
       params.publicationGroup,
       params.inputArchiveId,
+      ...(params.redoRun === undefined ? [] : [`redo-${params.redoRun}`]),
     ])
   );
 }

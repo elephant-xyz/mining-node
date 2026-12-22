@@ -2,7 +2,7 @@
 // then the record, its steps and the end of its request in one transaction.
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, max } from "drizzle-orm";
 import { pathFor } from "./archive.ts";
@@ -14,7 +14,7 @@ import {
   type SiteStop,
 } from "./cli-prepare.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
-import { catchUpTarget, storeCatchUp } from "./catch-up.ts";
+import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { records, requests, steps } from "./county-schema.ts";
@@ -209,11 +209,32 @@ export function fetchRecord(deps: FetchDeps) {
     const archiveId = sourceArchiveKey(archiveKey(input));
     db.transaction(
       (tx) => {
-        const request = tx
+        const found = tx
           .select()
           .from(requests)
           .where(thisRequest(input))
           .get();
+        // After a redo was stopped, its number can go to another record.
+        const recordId = basename(got.archive.location, ".zip");
+        const request =
+          found?.archiveId && found.archiveId !== recordId ? undefined : found;
+        // A redo was stopped meanwhile: nobody will read this ZIP. Its record
+        // has to describe it, or the deletion would refuse another file.
+        // The county's next version may still ask for the same ZIP.
+        if (!request && runId === CATCH_UP_RUN) {
+          const { sha256, bytes } = got.archive;
+          if (!tx.$count(requests, eq(requests.archiveId, recordId)).sync())
+            tx.update(records)
+              .set({ sha256, bytes, cleanupPhase: "deleting" })
+              .where(
+                and(
+                  eq(records.archiveId, recordId),
+                  eq(records.cleanupPhase, "deleted"),
+                ),
+              )
+              .run();
+          return;
+        }
         // Saved before a crash, or left to the county's next version.
         if (!request || !isCurrentVersion(tx, configCommit)) return;
         const { recordKey, row } = request;

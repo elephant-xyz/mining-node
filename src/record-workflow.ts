@@ -55,6 +55,7 @@ import {
   validateHandoffInput,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
+import { dueRedos, openRedo, storeRedo } from "./record-redo.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const MAX_RUNNING_RECORDS = 8;
@@ -90,6 +91,8 @@ type PlannedTransform = {
   datasetId: string;
   transformId: string;
   publicationGroup: string;
+  /** Set if the step has an output already, which the new one replaces. */
+  redoRun?: number;
 };
 
 type TransformResult =
@@ -198,8 +201,33 @@ export function nextRecords(
     .limit(limit - found.size)
     .all();
   for (const row of deletions) found.set(row.archiveId, row);
+  // Last, so that a redo never holds up a record that has no output yet.
+  if (found.size < limit)
+    for (const redo of dueRedos(db, plan, active, now, {
+      limit: limit - found.size,
+      running: [...running, ...found.keys()],
+    }))
+      if (found.size < limit) found.set(redo.archiveId, redo);
   return [...found.values()];
 }
+
+export const runnableSteps = (
+  db: CountyDb,
+  plan: CountyPlan,
+  archiveId: string,
+  now: number,
+) =>
+  db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(
+      and(
+        eq(steps.archiveId, archiveId),
+        // The + keeps SQLite off steps_progress, as in updateCatchUp().
+        sql`+${steps.configCommit} = ${plan.configCommit}`,
+        or(...runnableAt(now)),
+      ),
+    );
 
 /** The record and its transforms to run now, in plan order. */
 function readJob(
@@ -217,20 +245,23 @@ function readJob(
   if (!record) return null;
   const active = activeTransforms(db, plan);
   const runnable = new Set(
-    db
-      .select({ consumerId: steps.consumerId })
-      .from(steps)
-      .where(
-        and(
-          eq(steps.archiveId, archiveId),
-          eq(steps.configCommit, plan.configCommit),
-          or(...runnableAt(now)),
-        ),
-      )
+    runnableSteps(db, plan, archiveId, now)
       .all()
+      .concat(dueRedos(db, plan, active, now, { archiveId }))
       .map((s) => s.consumerId),
   );
-  return { record, todo: active.filter((p) => runnable.has(p.consumerId)) };
+  const completed = db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(and(eq(steps.archiveId, archiveId), eq(steps.status, "completed")))
+    .all()
+    .map((s) => s.consumerId);
+  const todo = active
+    .filter((p) => runnable.has(p.consumerId))
+    .map((p) =>
+      completed.includes(p.consumerId) ? { ...p, redoRun: run } : p,
+    );
+  return { record, todo };
 }
 
 /** Runs the pinned transform, validates its output and stores the ZIP. */
@@ -238,7 +269,7 @@ async function transformRecord(
   deps: Deps,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup }: PlannedTransform,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
   checkOwner: () => Promise<void>,
 ): Promise<TransformResult> {
   const { archiveId } = record;
@@ -342,6 +373,7 @@ async function transformRecord(
         transformId,
         publicationGroup,
         inputArchiveId: archiveId,
+        redoRun,
       },
       outputZip,
     );
@@ -363,7 +395,7 @@ function storeOutput(
   tx: Tx,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup }: PlannedTransform,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
   result: Extract<TransformResult, { kind: "completed" }>,
   now: number,
 ) {
@@ -378,6 +410,7 @@ function storeOutput(
     recordKey: record.recordKey,
     ...(record.recordIndex !== null ? { recordIndex: record.recordIndex } : {}),
     inputSha256: record.sha256,
+    ...(redoRun === undefined ? {} : { redoRun }),
   };
   const producer = { datasetId, transformId, scriptPath, scriptSha256 };
   const { configCommit } = plan;
@@ -445,7 +478,10 @@ function storeOutput(
 
 /** What a step's row becomes after an attempt. */
 function stepAfter(
-  step: typeof steps.$inferSelect,
+  step: Pick<
+    typeof steps.$inferSelect,
+    "attempts" | "retryAttempt" | "unknownAttempts"
+  >,
   result: Exclude<GuardedOutcome<TransformResult>, { outcome: "aborted" }>,
   retryMs: number,
   now: number,
@@ -539,6 +575,10 @@ function storeResults(
           !isCurrentVersion(tx, input.plan.configCommit)
         )
           continue;
+        // A finished step only runs for a redo, which may have been stopped.
+        const isRedo = step.status === "completed" || step.status === "skipped";
+        const redo = isRedo && openRedo(tx, archiveId, planned.consumerId);
+        if (isRedo && !redo) continue;
         if (result.outcome === "ok") {
           // One record is enough to pause a transform. The others that ran at
           // the same time stay as they were and run again after the pause.
@@ -556,10 +596,9 @@ function storeResults(
               result = { outcome: "failed", error: errText(e) };
             }
         }
-        tx.update(steps)
-          .set(stepAfter(step, result, input.c.retryMs, now))
-          .where(at)
-          .run();
+        const after = stepAfter(redo || step, result, input.c.retryMs, now);
+        if (redo) storeRedo(tx, redo, after);
+        else tx.update(steps).set(after).where(at).run();
       }
       tx.update(records)
         .set({ runs: run + 1 })

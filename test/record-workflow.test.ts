@@ -16,6 +16,7 @@ import { createArtifactStore } from "../src/artifact-store.ts";
 import { adoptConfig } from "../src/config-change.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
+import { runnableSteps } from "../src/record-workflow.ts";
 import {
   transformCli,
   outcome,
@@ -754,4 +755,18 @@ test("a ZIP marked for deletion before a configuration change is deleted, so a n
   assert.equal(n.record(id).cleanupPhase, "deleted");
   assert.equal(existsSync(n.zip(id)), false);
   assert.equal(n.db.select().from(requests).get()?.archiveId, id);
+});
+
+test("a record's steps are found by the record, not among all of its version", async (t) => {
+  const root = await tmpRoot(t, "record-steps-");
+  const plan = pinalPlan(COMMIT_A);
+  const db = openMigratedCounty(t, root, plan);
+  const { sql, params } = runnableSteps(db, plan, "s-1", 1).toSQL();
+  const lookups = db.$client
+    .prepare("EXPLAIN QUERY PLAN " + sql)
+    .all(...(params as string[]))
+    .map((row) => String(row.detail));
+  assert.deepEqual(lookups, [
+    "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (archive_id=?)",
+  ]);
 });

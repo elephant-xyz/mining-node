@@ -1,8 +1,8 @@
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, notInArray } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
 import type { CountyDb } from "./county-db.ts";
-import { records, steps } from "./county-schema.ts";
+import { records, redos, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
 import {
   expectedArchiveIdentity,
@@ -65,9 +65,21 @@ function readersOf(db: CountyDb | Tx, archiveId: string) {
     .from(steps)
     .where(eq(steps.archiveId, archiveId))
     .all();
-  const retainedBy = readers
-    .filter((s) => s.status !== "completed" && s.status !== "skipped")
-    .map((s) => s.consumerId);
+  // A pending redo waits for the next ZIP, the others may need this one.
+  const redoing = db
+    .select({ consumerId: redos.consumerId })
+    .from(redos)
+    .where(
+      and(
+        eq(redos.archiveId, archiveId),
+        notInArray(redos.status, ["pending", "skipped"]),
+      ),
+    )
+    .all();
+  const unfinished = readers.filter(
+    (s) => s.status !== "completed" && s.status !== "skipped",
+  );
+  const retainedBy = [...unfinished, ...redoing].map((s) => s.consumerId);
   const marked = db
     .$count(
       records,
