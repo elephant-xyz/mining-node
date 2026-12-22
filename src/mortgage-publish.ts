@@ -124,6 +124,7 @@ export type AtlasClient = {
     repo: string;
     branch: string;
     path: string;
+    group: string; // the only group of the page this proposal changes
     content: string;
     title: string;
     body: string;
@@ -150,8 +151,11 @@ export async function publicPage(
   return (await res.json()) as CountyPage;
 }
 
-// GitHub REST: one branch per county, one ready-for-review pull request,
-// updated in place by later publishes. People review and merge it.
+// GitHub REST: one branch and one ready-for-review pull request per county and
+// group, updated in place by later publishes. The branch is always one commit
+// on the current base that changes only its own group. All groups of a county
+// share one file, so a branch left on an old base conflicts as soon as another
+// group merges.
 export function githubAtlas(
   token: string,
   send: typeof fetch = fetch,
@@ -184,7 +188,7 @@ export function githubAtlas(
       if (!pr) throw Error("Pull request not found: " + url);
       return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
     },
-    async propose({ repo, branch, path, content, title, body }) {
+    async propose({ repo, branch, path, group, content, title, body }) {
       const draft = verificationId !== undefined;
       if (draft) {
         branch = `mining-node-e2e/${verificationId}/${branch}`;
@@ -205,32 +209,44 @@ export function githubAtlas(
         throw new Blocked(
           "Atlas verification branch already exists. Use a fresh verification ID.",
         );
-      if (!ref)
-        await api(`/repos/${repo}/git/refs`, {
-          method: "POST",
-          body: JSON.stringify({
-            ref: "refs/heads/" + branch,
-            sha: head.object.sha,
-          }),
-        });
-      else if (!open)
-        // A merged or closed earlier proposal: start again from the base.
-        await api(`/repos/${repo}/git/refs/heads/${branch}`, {
-          method: "PATCH",
-          body: JSON.stringify({ sha: head.object.sha, force: true }),
-        });
-      const file = await api(
-        `/repos/${repo}/contents/${path}?ref=${encodeURIComponent(branch)}`,
-      );
-      await api(`/repos/${repo}/contents/${path}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          message: title,
-          content: Buffer.from(content).toString("base64"),
-          branch,
-          ...(file?.sha ? { sha: file.sha } : {}),
-        }),
+      const parent: string = head.object.sha;
+      const page = JSON.parse(content) as CountyPage;
+      const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
+      if (file) {
+        // The content was built minutes ago. Keep what other groups merged since.
+        const current = JSON.parse(
+          Buffer.from(file.content, "base64").toString(),
+        ) as CountyPage;
+        page.groups = Object.fromEntries(
+          Object.entries({
+            ...current.groups,
+            [group]: page.groups[group]!,
+          }).sort(([a], [b]) => (a < b ? -1 : 1)),
+        );
+      }
+      const post = (to: string, body: unknown, method = "POST") =>
+        api(`/repos/${repo}/git/${to}`, { method, body: JSON.stringify(body) });
+      const base_tree = (await api(`/repos/${repo}/git/commits/${parent}`)).tree
+        .sha;
+      const tree = await post("trees", {
+        base_tree,
+        tree: [
+          {
+            path,
+            mode: "100644",
+            type: "blob",
+            content: JSON.stringify(page, null, 2) + "\n",
+          },
+        ],
       });
+      const { sha } = await post("commits", {
+        message: title,
+        tree: tree.sha,
+        parents: [parent],
+      });
+      if (ref)
+        await post(`refs/heads/${branch}`, { sha, force: true }, "PATCH");
+      else await post("refs", { ref: "refs/heads/" + branch, sha });
       if (open) {
         await api(`/repos/${repo}/pulls/${open.number}`, {
           method: "PATCH",
@@ -1014,6 +1030,7 @@ export async function finish(
     repo: o.repo,
     branch: `mining-node/${groupKey(o.dataGroup)}-${o.state.toLowerCase()}-${o.county}`,
     path,
+    group: groupKey(o.dataGroup),
     content: JSON.stringify(a.page, null, 2) + "\n",
     title: pr.title,
     body: pr.body,
