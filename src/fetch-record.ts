@@ -366,11 +366,14 @@ export function fetchRecord(deps: FetchDeps) {
             }
           };
           try {
-            return await (retry
-              ? ctx.run(name, action, retry)
-              : ctx.run(name, action));
+            return await ctx.run(name, action, retry ?? {});
           } catch (e) {
-            if (retry && e instanceof r.TerminalError) return halt(e);
+            if (
+              retry &&
+              e instanceof r.TerminalError &&
+              !(e instanceof r.CancelledError)
+            )
+              return halt(e);
             throw e;
           }
         };

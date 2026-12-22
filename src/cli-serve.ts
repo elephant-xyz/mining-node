@@ -15,17 +15,7 @@ export type ServeRoute = { role: ServeRole; capability: ServeCapability };
 export type CliResult = { ok: boolean; report: unknown };
 
 export class CliTransportError extends Error {
-  readonly retryable = true as const;
-  readonly code: string;
-
-  constructor(message: string, options?: { code?: string; cause?: unknown }) {
-    super(
-      message,
-      options?.cause !== undefined ? { cause: options.cause } : undefined,
-    );
-    this.name = "CliTransportError";
-    this.code = options?.code ?? "EPIPE";
-  }
+  override name = "CliTransportError";
 }
 
 class HandshakeUnsupportedError extends Error {
@@ -36,28 +26,10 @@ class HandshakeUnsupportedError extends Error {
   }
 }
 
-const CLI_BINARY = Symbol("elephantCliBinary");
-
-export function tagCliBinary<T extends (...args: never[]) => unknown>(
-  fn: T,
-  binary: string,
-): T {
-  Object.defineProperty(fn, CLI_BINARY, {
-    value: resolve(binary),
-    enumerable: false,
-    configurable: false,
-  });
-  return fn;
-}
-
-export function cliBinaryOf(fn: unknown): string | undefined {
-  if (typeof fn !== "function") return undefined;
-  return (fn as unknown as Record<symbol, string | undefined>)[CLI_BINARY];
-}
-
 // ---- Environment & Tuning --------------------------------------------------
 
 const DISABLED_VALUES = new Set(["0", "false", "off", "no"]);
+const FETCH_THREADS = 128;
 
 export function isServeEnabled(env?: NodeJS.ProcessEnv): boolean {
   const raw = env?.ELEPHANT_CLI_SERVE ?? process.env.ELEPHANT_CLI_SERVE;
@@ -65,15 +37,12 @@ export function isServeEnabled(env?: NodeJS.ProcessEnv): boolean {
 }
 
 export type ServeTuning = {
-  fetchThreads?: number;
-  computeThreads?: number;
   handshakeTimeoutMs?: number;
   handshakeTimeoutRetryMs?: number;
   clientTimeoutMarginMs?: number;
   maxFrameBytes?: number;
   maxRequests?: number;
   maxAgeMs?: number;
-  idleTimeoutMs?: number;
   shutdownGraceMs?: number;
   killGraceMs?: number;
   spawn?: typeof spawn;
@@ -90,15 +59,12 @@ type ResolvedTuning = Required<ServeTuning>;
 function resolvedTuning(): ResolvedTuning {
   const o = testOverrides ?? {};
   return {
-    fetchThreads: o.fetchThreads ?? 128,
-    computeThreads: o.computeThreads ?? Math.max(8, availableParallelism()),
     handshakeTimeoutMs: o.handshakeTimeoutMs ?? 10_000,
     handshakeTimeoutRetryMs: o.handshakeTimeoutRetryMs ?? 15 * 60 * 1000,
     clientTimeoutMarginMs: o.clientTimeoutMarginMs ?? 15_000,
     maxFrameBytes: o.maxFrameBytes ?? 256 * 1024 * 1024,
     maxRequests: o.maxRequests ?? 10_000,
     maxAgeMs: o.maxAgeMs ?? 6 * 60 * 60 * 1000,
-    idleTimeoutMs: o.idleTimeoutMs ?? 15 * 60 * 1000,
     shutdownGraceMs: o.shutdownGraceMs ?? 5_000,
     killGraceMs: o.killGraceMs ?? 2_000,
     spawn: o.spawn ?? spawn,
@@ -219,6 +185,17 @@ function isUnsupportedInServe(report: unknown): boolean {
   );
 }
 
+function parseObject(line: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 // ---- Single `elephant-cli serve` Worker Process ----------------------------
 
 type ServeResponse = { exitCode: number; report: unknown; stderr: string };
@@ -258,7 +235,6 @@ class ServeWorker {
   private stdoutBytes = 0;
   private stderrTail = "";
   private handshakeTimer: NodeJS.Timeout | undefined;
-  private idleTimer: NodeJS.Timeout | undefined;
   private graceTimer: NodeJS.Timeout | undefined;
   private killTimer: NodeJS.Timeout | undefined;
   private forceTimer: NodeJS.Timeout | undefined;
@@ -298,16 +274,12 @@ class ServeWorker {
     // EMFILE, Node's spawn() returns a ChildProcess with undefined stdio and
     // emits 'error' asynchronously.
     this.child.on("error", (err) => {
-      const code = (err as NodeJS.ErrnoException).code;
       const wrapped = new CliTransportError(
         `elephant-cli serve ${this.role} process error: ${err.message}`,
-        { code: code ?? "EPIPE", cause: err },
+        { cause: err },
       );
-      if (this.state === "starting") {
-        this.failStartup(wrapped);
-      } else {
-        this.abort(wrapped);
-      }
+      if (this.state === "starting") this.failStartup(wrapped);
+      else this.abort(wrapped);
       if (!this.child.pid) {
         this.exited = true;
         liveWorkers.delete(this);
@@ -328,7 +300,6 @@ class ServeWorker {
       this.failStartup(
         new CliTransportError(
           `elephant-cli serve ${this.role} failed to open stdio pipes`,
-          { code: "EMFILE" },
         ),
       );
       this.resolveExit();
@@ -344,7 +315,7 @@ class ServeWorker {
       this.abort(
         new CliTransportError(
           `elephant-cli serve ${this.role} stdin error: ${err.message}`,
-          { code: (err as NodeJS.ErrnoException).code ?? "EPIPE", cause: err },
+          { cause: err },
         ),
       );
     });
@@ -392,7 +363,6 @@ class ServeWorker {
     }
     const id = this.nextId++;
     this.totalRequests++;
-    this.clearIdleTimer();
 
     const timeout_ms =
       Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -422,7 +392,6 @@ class ServeWorker {
       this.failStartup(
         new CliTransportError(
           `elephant-cli serve ${this.role} shut down during startup`,
-          { code: "ECONNRESET" },
         ),
       );
       return this.exitPromise;
@@ -433,7 +402,6 @@ class ServeWorker {
         this.abort(
           new CliTransportError(
             `elephant-cli serve ${this.role} drain timed out`,
-            { code: "ETIMEDOUT" },
           ),
         );
       }, options.forceAfterMs);
@@ -441,7 +409,6 @@ class ServeWorker {
     }
     if (this.state !== "draining") {
       this.state = "draining";
-      this.clearIdleTimer();
       const stdin = this.child.stdin;
       if (stdin && !stdin.writableEnded && !stdin.destroyed) stdin.end();
       this.updateRef();
@@ -454,6 +421,14 @@ class ServeWorker {
     return this.state === "closed";
   }
 
+  private rejectPending(err: CliTransportError) {
+    for (const [id, req] of this.pending) {
+      this.pending.delete(id);
+      clearTimeout(req.timer);
+      req.reject(err);
+    }
+  }
+
   private onRequestTimeout(id: number) {
     const req = this.pending.get(id);
     if (!req) return;
@@ -462,7 +437,6 @@ class ServeWorker {
     req.reject(
       new CliTransportError(
         `elephant-cli serve ${this.role} request timed out`,
-        { code: "ETIMEDOUT" },
       ),
     );
     this.onRetire(this);
@@ -475,10 +449,7 @@ class ServeWorker {
     this.abort(
       err instanceof CliTransportError
         ? err
-        : new CliTransportError(err.message, {
-            code: "ECONNRESET",
-            cause: err,
-          }),
+        : new CliTransportError(err.message, { cause: err }),
     );
   }
 
@@ -489,11 +460,7 @@ class ServeWorker {
     this.state = "closed";
 
     this.rejectReady(err);
-    for (const [id, req] of this.pending) {
-      this.pending.delete(id);
-      if (req.timer) clearTimeout(req.timer);
-      req.reject(err);
-    }
+    this.rejectPending(err);
     try {
       this.child.stdin?.destroy();
     } catch {}
@@ -523,15 +490,11 @@ class ServeWorker {
       ),
     );
     if (this.pending.size > 0) {
-      const err = new CliTransportError(
-        `elephant-cli serve ${this.role} exited unexpectedly while ${this.pending.size} request(s) were in flight (code=${code}, signal=${signal}, state=${prevState})${tail ? `: ${tail}` : ""}`,
-        { code: "ECONNRESET" },
+      this.rejectPending(
+        new CliTransportError(
+          `elephant-cli serve ${this.role} exited unexpectedly while ${this.pending.size} request(s) were in flight (code=${code}, signal=${signal}, state=${prevState})${tail ? `: ${tail}` : ""}`,
+        ),
       );
-      for (const [id, req] of this.pending) {
-        this.pending.delete(id);
-        if (req.timer) clearTimeout(req.timer);
-        req.reject(err);
-      }
     }
     this.resolveExit();
   }
@@ -541,7 +504,6 @@ class ServeWorker {
     this.abort(
       new CliTransportError(
         `elephant-cli serve ${this.role} frame exceeded ${this.tuning.maxFrameBytes} bytes`,
-        { code: "ECONNRESET" },
       ),
     );
     return false;
@@ -578,60 +540,28 @@ class ServeWorker {
   }
 
   private onStdoutLine(line: string) {
+    const obj = parseObject(line);
     if (this.state === "starting") {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        this.failStartup(
-          new HandshakeUnsupportedError("invalid handshake JSON"),
-        );
-        return;
-      }
-      const obj =
-        parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : null;
       const validCaps =
         obj?.capabilities === undefined ||
         (Array.isArray(obj.capabilities) &&
           obj.capabilities.every((c) => typeof c === "string"));
       if (!obj || obj.protocol !== 1 || !validCaps) {
         this.failStartup(
-          new HandshakeUnsupportedError("unsupported handshake protocol"),
+          new HandshakeUnsupportedError("invalid or unsupported handshake"),
         );
         return;
       }
-      if (this.handshakeTimer) {
-        clearTimeout(this.handshakeTimer);
-        this.handshakeTimer = undefined;
-      }
+      clearTimeout(this.handshakeTimer);
       this.state = "ready";
       this.capabilities = Array.isArray(obj.capabilities)
         ? new Set(obj.capabilities as string[])
         : null;
       this.resolveReady();
       this.updateRef();
-      this.armIdleTimerIfIdle();
       return;
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      this.abort(
-        new CliTransportError(
-          `elephant-cli serve ${this.role} emitted malformed response JSON`,
-          { code: "ECONNRESET" },
-        ),
-      );
-      return;
-    }
-    const obj =
-      parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
     if (
       !obj ||
       typeof obj.id !== "number" ||
@@ -645,7 +575,6 @@ class ServeWorker {
       this.abort(
         new CliTransportError(
           `elephant-cli serve ${this.role} emitted malformed response frame`,
-          { code: "ECONNRESET" },
         ),
       );
       return;
@@ -657,13 +586,12 @@ class ServeWorker {
       this.abort(
         new CliTransportError(
           `elephant-cli serve ${this.role} returned unknown response id ${obj.id}`,
-          { code: "ECONNRESET" },
         ),
       );
       return;
     }
     this.pending.delete(obj.id);
-    if (req.timer) clearTimeout(req.timer);
+    clearTimeout(req.timer);
     req.resolve({
       exitCode: obj.exit_code,
       report: obj.report,
@@ -671,12 +599,8 @@ class ServeWorker {
     });
 
     if (this.pending.size === 0) {
-      if (this.state === "draining") {
-        this.armExitGrace();
-      } else {
-        this.updateRef();
-        this.armIdleTimerIfIdle();
-      }
+      if (this.state === "draining") this.armExitGrace();
+      else this.updateRef();
     }
   }
 
@@ -686,50 +610,20 @@ class ServeWorker {
       this.abort(
         new CliTransportError(
           `elephant-cli serve ${this.role} did not exit within ${this.tuning.shutdownGraceMs}ms`,
-          { code: "ETIMEDOUT" },
         ),
       );
     }, this.tuning.shutdownGraceMs);
     this.graceTimer.unref();
   }
 
-  private armIdleTimerIfIdle() {
-    this.clearIdleTimer();
-    if (this.state !== "ready" || this.pending.size > 0) return;
-    this.idleTimer = setTimeout(() => {
-      if (this.state === "ready" && this.pending.size === 0) {
-        this.onRetire(this);
-        void this.drain();
-      }
-    }, this.tuning.idleTimeoutMs);
-    this.idleTimer.unref();
-  }
-
-  private clearIdleTimer() {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = undefined;
-    }
-  }
-
   private clearAllTimers() {
-    if (this.handshakeTimer) {
-      clearTimeout(this.handshakeTimer);
-      this.handshakeTimer = undefined;
-    }
-    this.clearIdleTimer();
-    if (this.graceTimer) {
-      clearTimeout(this.graceTimer);
-      this.graceTimer = undefined;
-    }
-    if (this.killTimer) {
-      clearTimeout(this.killTimer);
-      this.killTimer = undefined;
-    }
-    if (this.forceTimer) {
-      clearTimeout(this.forceTimer);
-      this.forceTimer = undefined;
-    }
+    for (const timer of [
+      this.handshakeTimer,
+      this.graceTimer,
+      this.killTimer,
+      this.forceTimer,
+    ])
+      clearTimeout(timer);
   }
 
   private updateRef() {
@@ -831,7 +725,7 @@ function spawnWorkerForRole(
   tuning: ResolvedTuning,
 ): ServeWorker {
   const threads =
-    role === "fetch" ? tuning.fetchThreads : tuning.computeThreads;
+    role === "fetch" ? FETCH_THREADS : Math.max(8, availableParallelism());
   const worker = new ServeWorker(
     gen.identity.resolvedPath,
     role,
@@ -926,7 +820,7 @@ export async function runViaServe(
         ? err
         : new CliTransportError(
             `elephant-cli serve ${route.role} handshake failed: ${err instanceof Error ? err.message : String(err)}`,
-            { code: "ECONNRESET", cause: err },
+            { cause: err },
           );
     }
 

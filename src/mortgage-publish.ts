@@ -38,7 +38,6 @@ import {
   isClassifiedCliFailure,
   routeCliCommand,
   runViaServe,
-  tagCliBinary,
 } from "./cli-serve.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
@@ -63,7 +62,7 @@ export type Cli = (
 ) => Promise<{ ok: boolean; report: unknown }>;
 export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
-  const cli: Cli = async (args, timeoutMs = 3600000, env) => {
+  return async (args, timeoutMs = 3600000, env) => {
     // An upload to this machine's Kubo needs that node running: report it as
     // blocked rather than as a failed upload.
     if (args[0] === "upload") await checkLocalIpfs({ ...process.env, ...env });
@@ -104,7 +103,6 @@ export function elephantCli(binary: string): Cli {
       throw wrapped;
     }
   };
-  return tagCliBinary(cli, binary);
 }
 
 export type GroupEntry = {

@@ -874,7 +874,7 @@ test("multiplexes concurrent out-of-order responses, large multi-MB frames, and 
         "--output-csv",
         join(dir, "too-big.csv"),
       ]),
-    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+    (e: unknown) => e instanceof CliTransportError,
   );
 });
 
@@ -1219,7 +1219,7 @@ test("worker crash / EOF / timeout throws CliTransportError without auto-replay,
         "assessor",
         "--crash-now",
       ]),
-    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+    (e: unknown) => e instanceof CliTransportError,
   );
   const eventsAfterCrash = await readLog(logFile);
   const crashRequests = eventsAfterCrash.filter(
@@ -1262,7 +1262,7 @@ test("worker crash / EOF / timeout throws CliTransportError without auto-replay,
         "assessor",
         "--bad-frame",
       ]),
-    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+    (e: unknown) => e instanceof CliTransportError,
   );
 
   // 3. Per-request timeout -> rejects timed-out request with ETIMEDOUT, lets sibling finish, kills hung worker, next call uses fresh PID
@@ -1314,9 +1314,7 @@ test("worker crash / EOF / timeout throws CliTransportError without auto-replay,
   await assert.rejects(
     () => hungP,
     (e: unknown) =>
-      e instanceof CliTransportError &&
-      e.retryable === true &&
-      e.code === "ETIMEDOUT",
+      e instanceof CliTransportError && /timed out/.test(e.message),
   );
   const siblingRes = await siblingP;
   assert.equal(siblingRes.ok, true);
@@ -1437,7 +1435,7 @@ process.stdin.on("data", (chunk) => {
         "--source",
         "assessor",
       ]),
-    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+    (e: unknown) => e instanceof CliTransportError,
   );
 
   // Spawn 3 recovers cleanly on serve
@@ -1713,6 +1711,7 @@ test("module-level binary registry reuses processes across elephantCli/sharedCli
   const shared = sharedCli(dir, async () => ({
     cli: elephantCli(which),
     version: which === binX ? "1.0.0" : "2.0.0",
+    binary: which,
   }));
   const rx = await (
     await shared()
@@ -2012,11 +2011,13 @@ test("multiple concurrent timeouts on the same hung worker still kill it, and se
   );
   await assert.rejects(
     () => p1,
-    (e: unknown) => e instanceof CliTransportError && e.code === "ETIMEDOUT",
+    (e: unknown) =>
+      e instanceof CliTransportError && /timed out/.test(e.message),
   );
   await assert.rejects(
     () => p2,
-    (e: unknown) => e instanceof CliTransportError && e.code === "ETIMEDOUT",
+    (e: unknown) =>
+      e instanceof CliTransportError && /timed out/.test(e.message),
   );
   await sleep(350);
   assert.equal(
@@ -2055,7 +2056,7 @@ test("EMFILE spawn failure with missing stdio throws CliTransportError without c
         "--output-csv",
         join(dir, "a.csv"),
       ]),
-    (e: unknown) => e instanceof CliTransportError && e.retryable === true,
+    (e: unknown) => e instanceof CliTransportError,
   );
   await closeCliWorkers(200);
 });
@@ -2242,6 +2243,28 @@ test("FetchRecord durably retries transient CliTransportError without burning re
     remaining[0].attempts,
     0,
     "Must NOT burn record attempts on CliTransportError",
+  );
+
+  // CancelledError (a subclass of TerminalError) must propagate, never convert to halted
+  await assert.rejects(
+    () =>
+      runHandler(
+        {
+          key: "rec-cancelled",
+          run: async () => {
+            throw new r.CancelledError();
+          },
+          date: { now: async () => 1_700_000_000_000 },
+        },
+        {
+          c: county,
+          plan: taxOnlyPlan,
+          sourceId: "assessor",
+          runId: "run-1",
+          recordIndex: 2,
+        },
+      ),
+    (e: unknown) => e instanceof r.CancelledError,
   );
 });
 
