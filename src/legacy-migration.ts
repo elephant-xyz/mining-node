@@ -15,7 +15,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, or } from "drizzle-orm";
 import { fetchedRows, recordStem } from "./cli-prepare.ts";
 import { listDir, pendingTransforms } from "./cli-publish.ts";
 import {
@@ -94,10 +94,12 @@ export type CandidateProbeResult =
   | { kind: "incompatible" }
   | { kind: "transient" };
 
+type SourceRetry = NonNullable<SourceProgress["retries"]>[number];
+
 export type LegacySourceSnapshot = {
   prepareStatus?: WorkerStatus & {
     pass?: string;
-    retries?: { date: string; run: string; due: number; attempt: number }[];
+    retries?: SourceRetry[];
   };
   harvestProgress?: {
     cursor?: string;
@@ -609,6 +611,47 @@ const legacySeedMarkerPath = (root: string, fips: string) =>
  *
  * All legacy directories remain untouched on disk as backup.
  */
+async function readRetryFetchedRows(
+  root: string,
+  entry: LegacyEntry,
+  runId: string,
+): Promise<Set<string>> {
+  const runDir = join(
+    root,
+    "prepare",
+    entry.name,
+    groupKey(entry.config.dataGroup),
+    runId,
+  );
+  const saved = await readJson<{
+    next?: number;
+    failed?: { record: number }[];
+    ready?: number;
+  } | null>(join(runDir, "progress.json"), null);
+  if (!saved?.next) return new Set();
+  const text = await readFile(join(runDir, "rows.jsonl"), "utf8").catch((e) => {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return "";
+  });
+  const lines = text.split("\n").filter(Boolean);
+  const pending = new Set((saved.failed ?? []).map((f) => f.record));
+  if (saved.ready) pending.add(saved.ready);
+  const out = new Set<string>();
+  for (let n = 1; n <= Math.min(saved.next, lines.length); n++) {
+    if (!pending.has(n)) out.add(lines[n - 1]);
+  }
+  return out;
+}
+
+const intersectRows = (sets: Set<string>[]): string[] => {
+  if (!sets.length) return [];
+  const common = new Set(sets[0]);
+  for (let i = 1; i < sets.length; i++) {
+    for (const row of common) if (!sets[i].has(row)) common.delete(row);
+  }
+  return [...common].sort();
+};
+
 export async function commitLegacyDbMigration(o: {
   root: string;
   candidate: LegacyMigrationCandidate;
@@ -621,7 +664,7 @@ export async function commitLegacyDbMigration(o: {
   const { fips } = canonical;
 
   // 1. Gather per-source state before opening the DB.
-  const directRowsBySource = new Map<string, string[]>();
+  const seededRuns: { sourceId: string; runId: string; rows: string[] }[] = [];
   const progressBySource = new Map<string, SourceProgress>();
 
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
@@ -633,23 +676,19 @@ export async function commitLegacyDbMigration(o: {
       configCommit: plan.configCommit,
     };
     if (planned.mode === "direct") {
-      let common: Set<string> | undefined;
-      for (const entry of matched) {
-        const covered = await readCompletedListRows(root, entry);
-        if (!common) common = covered;
-        else {
-          for (const row of common) if (!covered.has(row)) common.delete(row);
-        }
-      }
-      directRowsBySource.set(sourceId, [...(common ?? [])].sort());
+      const sets = await Promise.all(
+        matched.map((entry) => readCompletedListRows(root, entry)),
+      );
+      seededRuns.push({
+        sourceId,
+        runId: LEGACY_MIGRATED_RUN,
+        rows: intersectRows(sets),
+      });
       progressBySource.set(sourceId, base);
     } else if (planned.mode === "list") {
       const cursors: string[] = [];
       const lastRecents: string[] = [];
-      const retriesByRun = new Map<
-        string,
-        { date: string; run: string; due: number; attempt: number }
-      >();
+      const retriesByRun = new Map<string, SourceRetry>();
       let pass: string | undefined;
       let recent: (Window & { through: string }) | undefined;
       for (const entry of matched) {
@@ -668,18 +707,28 @@ export async function commitLegacyDbMigration(o: {
           }
         } else {
           const hp = snap?.harvestProgress;
-          const cursor = snap?.harvestCursor ?? hp?.cursor;
-          if (cursor) cursors.push(cursor);
+          if (snap?.harvestCursor) {
+            cursors.push(snap.harvestCursor);
+            if (entry.config.backfill?.pass && !pass)
+              pass = entry.config.backfill.pass;
+          }
           if (hp?.lastRecent) lastRecents.push(hp.lastRecent);
-          if (entry.config.backfill?.pass && !pass)
-            pass = entry.config.backfill.pass;
         }
       }
-      const cursor = cursors.length ? cursors.sort().at(-1) : undefined;
-      const lastRecent = lastRecents.length
-        ? lastRecents.sort().at(0)
-        : undefined;
+      const cursor = cursors.sort().at(-1);
+      const lastRecent = lastRecents.sort().at(0);
       const retries = [...retriesByRun.values()];
+      const prepareMatched = matched.filter((e) => e.config.prepare);
+      for (const r of retries) {
+        if (!prepareMatched.length) continue;
+        const sets = await Promise.all(
+          prepareMatched.map((entry) =>
+            readRetryFetchedRows(root, entry, r.run),
+          ),
+        );
+        const rows = intersectRows(sets);
+        if (rows.length) seededRuns.push({ sourceId, runId: r.run, rows });
+      }
       progressBySource.set(sourceId, {
         ...base,
         ...(pass ? { pass } : {}),
@@ -747,19 +796,19 @@ export async function commitLegacyDbMigration(o: {
 
         // Remove any prior legacy-migrated seed rows so re-seeding after
         // additional legacy fetches cannot collide on index or leave orphans.
-        const staleIds = tx
-          .select({ archiveId: records.archiveId })
-          .from(records)
-          .where(eq(records.runId, LEGACY_MIGRATED_RUN))
-          .all()
-          .map((r) => r.archiveId);
-        if (staleIds.length) {
-          for (let i = 0; i < staleIds.length; i += SEED_CHUNK) {
-            const batch = staleIds.slice(i, i + SEED_CHUNK);
-            tx.delete(steps).where(inArray(steps.archiveId, batch)).run();
-            tx.delete(records).where(inArray(records.archiveId, batch)).run();
-          }
-        }
+        const priorAdopted = tx
+          .select({ archiveId: steps.archiveId })
+          .from(steps)
+          .where(eq(steps.reason, LEGACY_ADOPTED_REASON));
+        tx.delete(records)
+          .where(
+            or(
+              eq(records.runId, LEGACY_MIGRATED_RUN),
+              inArray(records.archiveId, priorAdopted),
+            ),
+          )
+          .run();
+        tx.delete(steps).where(eq(steps.reason, LEGACY_ADOPTED_REASON)).run();
 
         for (const [sourceId, progress] of progressBySource) {
           tx.insert(sources)
@@ -778,9 +827,9 @@ export async function commitLegacyDbMigration(o: {
       { behavior: "immediate" },
     );
 
-    // Seed direct CSV rows in bounded chunks so large lists never stall the
-    // event loop or outlive Restate's idle connection.
-    for (const [sourceId, rows] of directRowsBySource) {
+    // Seed direct CSV rows and already-fetched rows of pending date retries
+    // in bounded chunks so large lists never stall the event loop or Restate.
+    for (const { sourceId, runId, rows } of seededRuns) {
       if (!rows.length) continue;
       const consumers = sourceConsumersFromPlan(plan, sourceId);
       for (let start = 0; start < rows.length; start += SEED_CHUNK) {
@@ -795,14 +844,14 @@ export async function commitLegacyDbMigration(o: {
                 fips,
                 configCommit: plan.configCommit,
                 sourceId,
-                runId: LEGACY_MIGRATED_RUN,
+                runId,
                 recordIndex,
               });
               const location = sourceArtifactKey({
                 fips,
                 configCommit: plan.configCommit,
                 sourceId,
-                runId: LEGACY_MIGRATED_RUN,
+                runId,
                 recordIndex,
               });
               tx.insert(records)
@@ -811,7 +860,7 @@ export async function commitLegacyDbMigration(o: {
                   kind: "source",
                   configCommit: plan.configCommit,
                   sourceId,
-                  runId: LEGACY_MIGRATED_RUN,
+                  runId,
                   recordIndex,
                   recordKey,
                   row,

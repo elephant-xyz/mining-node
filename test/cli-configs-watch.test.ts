@@ -243,21 +243,25 @@ counties:
   assert.equal(planCalls.length, 1);
 
   // Now pinned lookup succeeds, but planCounty hits a transient network error:
-  // must NOT mark TREE_2 permanently rejected!
+  // defers for 5 minutes rather than hammering every pass or rejecting for 1h.
   failPinnedLookup = false;
   transientPlanError = true;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(planCalls.length, 2);
 
+  // Within the 5-minute transient deferral window, TREE_2 is not re-probed.
+  transientPlanError = false;
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(planCalls.length, 2);
+
   // Unrelated repo commit (headSha changed to COMMIT_B, county tree still TREE_1):
   // does NOT re-plan.
-  transientPlanError = false;
   latestTree = TREE_1;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(planCalls.length, 2);
 
-  // Now the county's own tree changes (TREE_2) while SourceWorker is still busy:
-  // trailing check queues adopting COMMIT_B; next reconcile reports draining!
+  // After the 5-minute transient deferral expires, TREE_2 is probed and queued!
+  h.advanceClock(5 * 60_000 + 1);
   latestTree = TREE_2;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(planCalls.length, 3);

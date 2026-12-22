@@ -1280,6 +1280,7 @@ export function services(
           lastFleet?.version === runningVersion && !lastFleet.draining;
         if (versionSettled) {
           const REJECT_TTL_MS = 3_600_000;
+          const TRANSIENT_DEFER_MS = 5 * 60_000;
           const MAX_PAUSE_MS = 12 * 3_600_000;
           const now = await ctx.date.now();
           const armedPauses = new Set<string>();
@@ -1293,7 +1294,12 @@ export function services(
               ctx.clear("busy:" + entryName);
           };
 
-          if (cliConfigs && cliConfigAutoEnabled(cfg.cliConfigurations)) {
+          const autoEnabled = cliConfigs
+            ? await ctx.run("cli-config-auto", async () =>
+                cliConfigAutoEnabled(cfg.cliConfigurations),
+              )
+            : false;
+          if (cliConfigs && autoEnabled) {
             // 1. Auto-pull cli-configurations updates for running dataGroups counties.
             for (const [name, c] of Object.entries(cfg.counties)) {
               if (
@@ -1365,7 +1371,7 @@ export function services(
                         `Deferring cli-configurations check for ${name}:`,
                         msg,
                       );
-                      return null;
+                      return { deferTreeSha: tree.countyTreeSha };
                     }
                   } catch (e) {
                     console.warn(
@@ -1381,6 +1387,11 @@ export function services(
                 ctx.set("cliConfigRejected:" + name, {
                   treeSha: refreshed.rejectedTreeSha,
                   until: now + REJECT_TTL_MS,
+                });
+              } else if ("deferTreeSha" in refreshed) {
+                ctx.set("cliConfigRejected:" + name, {
+                  treeSha: refreshed.deferTreeSha,
+                  until: now + TRANSIENT_DEFER_MS,
                 });
               } else {
                 ctx.set("adopting:" + name, {
@@ -1439,7 +1450,8 @@ export function services(
                         countyTreeSha: tree.countyTreeSha,
                         cli,
                       });
-                      if (res.kind === "transient") return null;
+                      if (res.kind === "transient")
+                        return { defer: tree.countyTreeSha };
                       if (res.kind === "incompatible")
                         return { reject: tree.countyTreeSha };
                       return { candidate: res.candidate };
@@ -1453,6 +1465,14 @@ export function services(
                   },
                 );
                 if (!checked) continue;
+                if ("defer" in checked) {
+                  ctx.set("legacyMigrRejected:" + fips, {
+                    treeSha: checked.defer,
+                    digest,
+                    until: now + TRANSIENT_DEFER_MS,
+                  });
+                  continue;
+                }
                 if ("reject" in checked) {
                   ctx.set("legacyMigrRejected:" + fips, {
                     treeSha: checked.reject,

@@ -1294,8 +1294,35 @@ counties:
     [row1, row2, row3],
   );
 
-  // List-mode prepare preserves non-list date retries into SourceProgress.
+  // List-mode prepare preserves non-list date retries into SourceProgress
+  // AND seeds already-fetched rows of each retry run so SourceWorker never
+  // re-downloads them when retrying the date.
   const listRoot = join(dir, "list-data");
+  const dateRetry = {
+    date: "2026-11-20",
+    run: "2026-11-20-backfill-initial",
+    due: 123456,
+    attempt: 2,
+  };
+  const retryRow1 = JSON.stringify({ instrument: "1001" });
+  const retryRow2 = JSON.stringify({ instrument: "1002" });
+  const retryRow3 = JSON.stringify({ instrument: "1003" });
+  const retryDir = join(
+    listRoot,
+    "prepare",
+    "jefferson-lm",
+    "mortgage",
+    dateRetry.run,
+  );
+  await mkdir(retryDir, { recursive: true });
+  await writeFile(
+    join(retryDir, "rows.jsonl"),
+    `${retryRow1}\n${retryRow2}\n${retryRow3}\n`,
+  );
+  await writeJson(join(retryDir, "progress.json"), {
+    next: 2,
+    failed: [{ record: 2, error: "HTTP 500" }],
+  });
   const listCfg = readConfig(`nodeId: studio
 heartbeat: false
 storage:
@@ -1360,12 +1387,6 @@ counties:
     }),
   });
   assert.equal(lmProbe.kind, "candidate");
-  const dateRetry = {
-    date: "2026-11-20",
-    run: "2026-11-20-backfill-initial",
-    due: 123456,
-    attempt: 2,
-  };
   await commitLegacyDbMigration({
     root: listRoot,
     candidate: lmProbe.candidate,
@@ -1386,4 +1407,10 @@ counties:
   t.after(() => lmDb.$client.close());
   const lmSrc = lmDb.select().from(sources).all()[0];
   assert.deepEqual(lmSrc?.progress.retries, [dateRetry]);
+  // Only row 1 (fetched, not failed, <= next) is seeded under dateRetry.run!
+  const retrySeeded = lmDb.select().from(records).all();
+  assert.deepEqual(
+    retrySeeded.map((r) => ({ runId: r.runId, row: r.row })),
+    [{ runId: dateRetry.run, row: retryRow1 }],
+  );
 });
