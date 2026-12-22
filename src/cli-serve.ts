@@ -5,7 +5,7 @@
 // non-OCR shared-input `transform` and per-record ZIP `validate`). All other
 // commands stay one-shot `execFile`.
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 
@@ -73,12 +73,9 @@ export type ServeTuning = {
   maxFrameBytes?: number;
   maxRequests?: number;
   maxAgeMs?: number;
-  maxRssBytes?: number;
-  rssCheckInterval?: number;
   idleTimeoutMs?: number;
   shutdownGraceMs?: number;
   killGraceMs?: number;
-  readRssBytes?: (pid: number) => Promise<number | null>;
   spawn?: typeof spawn;
 };
 
@@ -89,17 +86,6 @@ export function configureCliServeForTest(overrides: ServeTuning | null): void {
 }
 
 type ResolvedTuning = Required<ServeTuning>;
-
-async function readLinuxRssBytes(pid: number): Promise<number | null> {
-  if (process.platform !== "linux") return null;
-  try {
-    const raw = await readFile(`/proc/${pid}/statm`, "utf8");
-    const pages = Number(raw.trim().split(/\s+/)[1]);
-    return Number.isSafeInteger(pages) && pages > 0 ? pages * 4096 : null;
-  } catch {
-    return null;
-  }
-}
 
 function resolvedTuning(): ResolvedTuning {
   const o = testOverrides ?? {};
@@ -112,12 +98,9 @@ function resolvedTuning(): ResolvedTuning {
     maxFrameBytes: o.maxFrameBytes ?? 256 * 1024 * 1024,
     maxRequests: o.maxRequests ?? 10_000,
     maxAgeMs: o.maxAgeMs ?? 6 * 60 * 60 * 1000,
-    maxRssBytes: o.maxRssBytes ?? 2 * 1024 ** 3,
-    rssCheckInterval: o.rssCheckInterval ?? 100,
     idleTimeoutMs: o.idleTimeoutMs ?? 15 * 60 * 1000,
     shutdownGraceMs: o.shutdownGraceMs ?? 5_000,
     killGraceMs: o.killGraceMs ?? 2_000,
-    readRssBytes: o.readRssBytes ?? readLinuxRssBytes,
     spawn: o.spawn ?? spawn,
   };
 }
@@ -126,13 +109,8 @@ function resolvedTuning(): ResolvedTuning {
 
 const OCR_TRANSFORM_RE = /(?:^|[-_])(?:mortgage|ocr)(?:$|[-_])/i;
 
-function hasFlag(args: readonly string[], flag: string): boolean {
-  const prefix = flag + "=";
-  for (let i = 1; i < args.length && args[i] !== "--"; i++) {
-    if (args[i] === flag || args[i].startsWith(prefix)) return true;
-  }
-  return false;
-}
+const hasFlag = (args: readonly string[], flag: string): boolean =>
+  args.some((a) => a === flag || a.startsWith(flag + "="));
 
 function flagValue(args: readonly string[], flag: string): string | undefined {
   const prefix = flag + "=";
@@ -201,12 +179,9 @@ export function isClassifiedCliFailure(
   report: unknown,
 ): boolean {
   if (report === null || report === undefined) return false;
-  if (
-    exitCode !== 1 &&
-    !((args[0] === "transform" || args[0] === "prepare") && exitCode === 2)
-  )
-    return false;
   if (exitCode === 1) return true;
+  if (exitCode !== 2 || (args[0] !== "transform" && args[0] !== "prepare"))
+    return false;
   const r =
     typeof report === "object" ? (report as Record<string, unknown>) : null;
   const errStr = typeof r?.error === "string" ? r.error : undefined;
@@ -277,8 +252,6 @@ class ServeWorker {
   private exited = false;
   private nextId = 1;
   private totalRequests = 0;
-  private lastRssCheckAt = 0;
-  private rssExceeded = false;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly timedOutIds = new Set<number>();
   private stdoutChunks: Buffer[] = [];
@@ -293,7 +266,6 @@ class ServeWorker {
   private rejectReady!: (err: Error) => void;
   private resolveExit!: () => void;
   private readonly exitPromise: Promise<void>;
-  private drainPromise: Promise<void> | undefined;
 
   constructor(
     binary: string,
@@ -392,29 +364,11 @@ class ServeWorker {
     return this.state === "ready" || this.state === "starting";
   }
 
-  needsRecycleSync(): boolean {
+  needsRecycle(): boolean {
     return (
       this.totalRequests >= this.tuning.maxRequests ||
-      Date.now() - this.startedAt >= this.tuning.maxAgeMs ||
-      this.rssExceeded
+      Date.now() - this.startedAt >= this.tuning.maxAgeMs
     );
-  }
-
-  async shouldRecycle(): Promise<boolean> {
-    if (this.needsRecycleSync()) return true;
-    const pid = this.child.pid;
-    if (
-      pid &&
-      this.totalRequests - this.lastRssCheckAt >= this.tuning.rssCheckInterval
-    ) {
-      this.lastRssCheckAt = this.totalRequests;
-      const rss = await this.tuning.readRssBytes(pid);
-      if (rss !== null && rss > this.tuning.maxRssBytes) {
-        this.rssExceeded = true;
-        return true;
-      }
-    }
-    return false;
   }
 
   killImmediately(): void {
@@ -485,16 +439,15 @@ class ServeWorker {
       }, options.forceAfterMs);
       this.forceTimer.unref();
     }
-    if (!this.drainPromise) {
+    if (this.state !== "draining") {
       this.state = "draining";
       this.clearIdleTimer();
       const stdin = this.child.stdin;
       if (stdin && !stdin.writableEnded && !stdin.destroyed) stdin.end();
       this.updateRef();
-      this.drainPromise = this.exitPromise;
     }
     if (this.pending.size === 0) this.armExitGrace();
-    return this.drainPromise;
+    return this.exitPromise;
   }
 
   private isClosed(): boolean {
@@ -720,9 +673,6 @@ class ServeWorker {
     if (this.pending.size === 0) {
       if (this.state === "draining") {
         this.armExitGrace();
-      } else if (this.needsRecycleSync()) {
-        this.onRetire(this);
-        void this.drain();
       } else {
         this.updateRef();
         this.armIdleTimerIfIdle();
@@ -811,7 +761,6 @@ type BinaryGeneration = {
 // finite TTL for handshake timeout so transient cold-boot stalls can recover).
 const unsupportedIdentities = new Map<string, number>();
 const generations = new Map<string, BinaryGeneration>();
-const activeKeyByPath = new Map<string, string>();
 
 function isMarkedUnsupported(identityKey: string): boolean {
   const until = unsupportedIdentities.get(identityKey);
@@ -851,23 +800,13 @@ async function resolveBinaryIdentity(
   }
 }
 
-function drainGeneration(
-  gen: BinaryGeneration,
-  forceAfterMs?: number,
-): Promise<void> {
+function drainGeneration(gen: BinaryGeneration): Promise<void> {
   generations.delete(gen.identity.key);
-  if (activeKeyByPath.get(gen.identity.resolvedPath) === gen.identity.key) {
-    activeKeyByPath.delete(gen.identity.resolvedPath);
-  }
   const workers = Object.values(gen.workers).filter(
     (w): w is ServeWorker => w !== undefined,
   );
   gen.workers = {};
-  return Promise.all(
-    workers.map((w) =>
-      w.drain(forceAfterMs !== undefined ? { forceAfterMs } : undefined),
-    ),
-  ).then(() => {});
+  return Promise.all(workers.map((w) => w.drain())).then(() => {});
 }
 
 function getOrCreateGeneration(identity: BinaryIdentity): BinaryGeneration {
@@ -875,11 +814,7 @@ function getOrCreateGeneration(identity: BinaryIdentity): BinaryGeneration {
   if (existing) return existing;
 
   // In-place replacement of ELEPHANT_CLI_BIN (same path, new mtime/size/inode).
-  const prevPathKey = activeKeyByPath.get(identity.resolvedPath);
-  if (prevPathKey && prevPathKey !== identity.key) {
-    const prevGen = generations.get(prevPathKey);
-    if (prevGen) void drainGeneration(prevGen);
-  }
+  void retireCliBinary(identity.resolvedPath);
 
   const gen: BinaryGeneration = {
     identity,
@@ -887,7 +822,6 @@ function getOrCreateGeneration(identity: BinaryIdentity): BinaryGeneration {
     workers: {},
   };
   generations.set(identity.key, gen);
-  activeKeyByPath.set(identity.resolvedPath, identity.key);
   return gen;
 }
 
@@ -913,7 +847,7 @@ function spawnWorkerForRole(
 
 /**
  * Gracefully drains any active `serve` workers for the given binary path.
- * Called when `sharedCli()` rotates to a newer binary path.
+ * Called when `sharedCli()` rotates to a newer binary path or on in-place swap.
  */
 export async function retireCliBinary(binaryPath: string): Promise<void> {
   const resolved = resolve(binaryPath);
@@ -931,15 +865,11 @@ export async function retireCliBinary(binaryPath: string): Promise<void> {
  * Hooked into runtime shutdown (`services.ts`).
  */
 export async function closeCliWorkers(forceAfterMs = 15_000): Promise<void> {
-  const draining: Promise<void>[] = [];
-  for (const gen of generations.values()) {
-    draining.push(drainGeneration(gen, forceAfterMs));
-  }
-  for (const worker of liveWorkers) {
-    draining.push(worker.drain({ forceAfterMs }));
-  }
+  generations.clear();
   unsupportedIdentities.clear();
-  await Promise.all(draining);
+  await Promise.all(
+    Array.from(liveWorkers, (worker) => worker.drain({ forceAfterMs })),
+  );
 }
 
 /**
@@ -969,7 +899,7 @@ export async function runViaServe(
     let candidate = gen.workers[route.role];
     if (
       candidate &&
-      (!candidate.isAcceptingRequests() || (await candidate.shouldRecycle()))
+      (!candidate.isAcceptingRequests() || candidate.needsRecycle())
     ) {
       if (gen.workers[route.role] === candidate) delete gen.workers[route.role];
       void candidate.drain();
@@ -982,6 +912,7 @@ export async function runViaServe(
       gen.confirmedSupported = true;
     } catch (err) {
       if (gen.workers[route.role] === candidate) delete gen.workers[route.role];
+      if (isMarkedUnsupported(identity.key)) return { fallback: true };
       if (err instanceof HandshakeUnsupportedError && !gen.confirmedSupported) {
         markUnsupported(
           identity,

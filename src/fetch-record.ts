@@ -348,6 +348,10 @@ export function fetchRecord(deps: FetchDeps) {
         input: FetchInput,
       ): Promise<FetchResult> => {
         const { c, sourceId, sourceProxy, recordIndex } = input;
+        const halt = (e: unknown) => ({
+          outcome: "halted" as const,
+          error: String(e).slice(0, 200),
+        });
         const step = async <T>(
           name: string,
           work: () => T | Promise<T>,
@@ -358,21 +362,15 @@ export function fetchRecord(deps: FetchDeps) {
               return await work();
             } catch (e) {
               if (retry && e instanceof CliTransportError) throw e;
-              const error = String(e).slice(0, 200);
-              return { outcome: "halted" as const, error };
+              return halt(e);
             }
           };
-          if (!retry) return ctx.run(name, action);
           try {
-            return await ctx.run(name, action, retry);
+            return await (retry
+              ? ctx.run(name, action, retry)
+              : ctx.run(name, action));
           } catch (e) {
-            if (
-              e instanceof r.TerminalError ||
-              e instanceof CliTransportError
-            ) {
-              const error = String(e).slice(0, 200);
-              return { outcome: "halted" as const, error };
-            }
+            if (retry && e instanceof r.TerminalError) return halt(e);
             throw e;
           }
         };

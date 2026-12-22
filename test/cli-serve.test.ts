@@ -1853,19 +1853,16 @@ test("per-ZIP validate routes to compute even with real AdmZip file on disk", as
   assert.equal((res.report as { exec_mode: string }).exec_mode, "serve");
 });
 
-test("RSS-based recycling and services().close() clean up serve workers cleanly", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "cli-serve-rss-"));
+test("age-based recycling and services().close() clean up serve workers cleanly", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cli-serve-age-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  let fakeRss = 100 * 1024 * 1024;
   configureCliServeForTest({
-    maxRssBytes: 200 * 1024 * 1024,
-    rssCheckInterval: 1,
+    maxAgeMs: 80,
     shutdownGraceMs: 500,
     killGraceMs: 200,
-    readRssBytes: async () => fakeRss,
   });
 
-  const logFile = join(dir, "rss.jsonl");
+  const logFile = join(dir, "age.jsonl");
   const bin = await writeFakeServeCli(dir, "elephant-cli", { logFile });
   const cli = elephantCli(bin);
 
@@ -1877,8 +1874,7 @@ test("RSS-based recycling and services().close() clean up serve workers cleanly"
   ]);
   const pid1 = (r1.report as { pid: number }).pid;
 
-  // Spike reported RSS above maxRssBytes -> next request recycles to fresh worker
-  fakeRss = 500 * 1024 * 1024;
+  await sleep(100);
   const r2 = await cli([
     "validate",
     join(dir, "2.zip"),
@@ -1886,10 +1882,10 @@ test("RSS-based recycling and services().close() clean up serve workers cleanly"
     join(dir, "2.csv"),
   ]);
   const pid2 = (r2.report as { pid: number }).pid;
-  assert.notEqual(pid2, pid1, "High RSS must recycle worker");
+  assert.notEqual(pid2, pid1, "Exceeded maxAgeMs must recycle worker");
 
   await sleep(200);
-  assert.equal(isPidAlive(pid1), false, "Old high-RSS worker must exit");
+  assert.equal(isPidAlive(pid1), false, "Old expired worker must exit");
 
   // services().close() must drain and shut down active serve workers cleanly
   const runtime = services(
@@ -2214,7 +2210,8 @@ test("FetchRecord durably retries transient CliTransportError without burning re
           lastErr = e;
         }
       }
-      throw lastErr;
+      // Matches Restate SDK: exhausting ctx.run retries throws TerminalError.
+      throw new r.TerminalError(String(lastErr));
     },
     date: { now: async () => 1_700_000_000_000 },
   });
@@ -2246,4 +2243,57 @@ test("FetchRecord durably retries transient CliTransportError without burning re
     0,
     "Must NOT burn record attempts on CliTransportError",
   );
+});
+
+test("concurrent fetch and compute startup on an unsupported binary both fall back cleanly without CliTransportError", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cli-serve-cross-role-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, "old-cli");
+  await writeFile(
+    bin,
+    `#!${process.execPath}
+const argv = process.argv.slice(2);
+if (argv[0] === "serve") {
+  // Stagger exit slightly by thread count so compute exits before fetch
+  const delay = argv.includes("128") ? 40 : 0;
+  setTimeout(() => process.exit(2), delay);
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, mode: "oneshot", cmd: argv[1] }) + "\\n");
+}
+`,
+    { mode: 0o755 },
+  );
+
+  const cli = elephantCli(bin);
+  const [fetchRes, transformRes] = await Promise.all([
+    cli([
+      "prepare",
+      "fetch",
+      "--state",
+      "CA",
+      "--county",
+      "Sacramento",
+      "--source",
+      "assessor",
+      "--output-zip",
+      join(dir, "f.zip"),
+    ]),
+    cli([
+      "transform",
+      "--state",
+      "CA",
+      "--county",
+      "Sacramento",
+      "--transform",
+      "tax",
+      "--input-zip",
+      join(dir, "in.zip"),
+      "--output-zip",
+      join(dir, "out.zip"),
+    ]),
+  ]);
+  assert.equal(fetchRes.ok, true);
+  assert.equal(transformRes.ok, true);
+  assert.equal((fetchRes.report as { mode: string }).mode, "oneshot");
+  assert.equal((transformRes.report as { mode: string }).mode, "oneshot");
 });
