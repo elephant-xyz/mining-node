@@ -464,12 +464,14 @@ export async function setupSharedNode(
   atlas?: AtlasClient,
   loadOverride?: () => Promise<Config>,
   proxies?: Record<string, unknown>,
+  nodeConfig?: Record<string, unknown>,
 ) {
   const cfg = readConfig(
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root },
       proxies,
+      ...nodeConfig,
       counties: {
         [countyName]: { enabled: true, owner: "studio", ...countyConfig },
       },

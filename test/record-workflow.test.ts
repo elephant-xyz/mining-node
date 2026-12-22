@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
@@ -16,7 +16,10 @@ import { createArtifactStore } from "../src/artifact-store.ts";
 import { adoptConfig } from "../src/config-change.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
-import { runnableSteps } from "../src/record-workflow.ts";
+import {
+  createTransformLimiter,
+  runnableSteps,
+} from "../src/record-workflow.ts";
 import {
   transformCli,
   outcome,
@@ -47,7 +50,12 @@ const invalid = {
 const from = (archiveId: string) => (o: typeof publications.$inferSelect) =>
   o.lineage.inputArchiveId === archiveId;
 
-async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
+async function pinal(
+  t: TestContext,
+  cli: Cli,
+  hooks?: HarnessHooks,
+  nodeConfig?: Record<string, unknown>,
+) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "record-workflow-");
   const { c, h, ownerFile } = await setupSharedNode(
@@ -56,6 +64,10 @@ async function pinal(t: TestContext, cli: Cli, hooks?: HarnessHooks) {
     { ...pinalConfig(join(root, "unused.csv")), retryMs: 1000 },
     cli,
     hooks,
+    undefined,
+    undefined,
+    undefined,
+    nodeConfig,
   );
   const db = openMigratedCounty(t, root, plan);
   const rows = countyRows(db);
@@ -769,4 +781,132 @@ test("a record's steps are found by the record, not among all of its version", a
   assert.deepEqual(lookups, [
     "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (archive_id=?)",
   ]);
+});
+
+test("createTransformLimiter caps concurrency in FIFO order, releases on failure, and wakes waiters when raised or uncapped", async () => {
+  const limiter = createTransformLimiter(2);
+  let active = 0;
+  let maxActive = 0;
+  const started: number[] = [];
+  const gates = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+
+  const tasks = gates.map((gate, i) =>
+    limiter.run(async () => {
+      started.push(i);
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await gate.promise;
+        if (i === 1) throw Error("boom");
+        return i;
+      } finally {
+        active--;
+      }
+    }),
+  );
+
+  await Promise.resolve();
+  assert.deepEqual(started, [0, 1]);
+  assert.equal(active, 2);
+
+  // Failure releases slot to the next FIFO waiter.
+  gates[1].resolve();
+  await assert.rejects(tasks[1], /boom/);
+  await Promise.resolve();
+  assert.deepEqual(started, [0, 1, 2]);
+  assert.equal(maxActive, 2);
+
+  // Clearing the cap immediately wakes all remaining queued waiters.
+  limiter.setLimit(null);
+  await Promise.resolve();
+  assert.deepEqual(started, [0, 1, 2, 3, 4]);
+  assert.equal(active, 4);
+
+  for (const i of [0, 2, 3, 4]) gates[i].resolve();
+  assert.deepEqual(
+    await Promise.all([tasks[0], tasks[2], tasks[3], tasks[4]]),
+    [0, 2, 3, 4],
+  );
+});
+
+test("RecordWorkflow enforces node-wide transformConcurrency cap, honors false opt-out, and commits outputs via consuming hard link", async (t) => {
+  // 1. Cap = 2 across 3 records x 3 transforms (= 9 parallel transforms).
+  let active = 0;
+  let maxActive = 0;
+  const outputInodes = new Map<string, bigint>();
+  const { cli: baseCli } = transformCli();
+  const measuredCli: Cli = async (args, timeoutMs, env) => {
+    if (args[0] !== "transform") return baseCli(args, timeoutMs, env);
+    active++;
+    maxActive = Math.max(maxActive, active);
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      const res = await baseCli(args, timeoutMs, env);
+      const outPath = cliFlag(args, "--output-zip");
+      const transform = cliFlag(args, "--transform");
+      const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+      outputInodes.set(
+        `${transform}:${row}`,
+        (await lstat(outPath, { bigint: true })).ino,
+      );
+      return res;
+    } finally {
+      active--;
+    }
+  };
+
+  const cappedNode = await pinal(t, measuredCli, undefined, {
+    transformConcurrency: 2,
+  });
+  await cappedNode.seed(["P-1", "P-2", "P-3"]);
+  await cappedNode.feed();
+
+  assert.equal(maxActive, 2);
+  assert.equal(outputInodes.size, 9);
+  for (const group of ["County", "Tax", "Sales History"]) {
+    const outs = cappedNode.outputs(group);
+    assert.equal(outs.length, 3);
+    for (const out of outs) {
+      const storedIno = (
+        await lstat(join(cappedNode.root, out.location), { bigint: true })
+      ).ino;
+      const row = out.lineage.recordKey;
+      // RecordWorkflow calls putTransformOutput(..., { consume: true }),
+      // reusing the staged output.zip inode on the same filesystem.
+      const matchingIno = [...outputInodes.entries()].find(
+        ([k]) =>
+          k.startsWith(`${out.transformId}:`) &&
+          storedIno === outputInodes.get(k),
+      );
+      assert.ok(
+        matchingIno,
+        `expected stored output ${out.location} (${row}) to reuse staged inode`,
+      );
+    }
+  }
+
+  // 2. Opt-out (`transformConcurrency: false`) runs uncapped across all 9 transforms.
+  let uncappedActive = 0;
+  let uncappedMax = 0;
+  const { cli: baseUncappedCli } = transformCli();
+  const uncappedCli: Cli = async (args, timeoutMs, env) => {
+    if (args[0] !== "transform") return baseUncappedCli(args, timeoutMs, env);
+    uncappedActive++;
+    uncappedMax = Math.max(uncappedMax, uncappedActive);
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      return await baseUncappedCli(args, timeoutMs, env);
+    } finally {
+      uncappedActive--;
+    }
+  };
+  const uncappedNode = await pinal(t, uncappedCli, undefined, {
+    transformConcurrency: false,
+  });
+  await uncappedNode.seed(["P-1", "P-2", "P-3"]);
+  await uncappedNode.feed();
+  assert.ok(
+    uncappedMax > 2,
+    `expected uncapped concurrency > 2, got ${uncappedMax}`,
+  );
 });

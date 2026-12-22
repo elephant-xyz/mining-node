@@ -1117,3 +1117,76 @@ test("consuming putSourceArchive avoids byte copy on same filesystem, preserves 
   );
   await assert.rejects(access(exdevSrc));
 });
+
+test("consuming putTransformOutput hard-links same-fs output, replays idempotently, rejects conflicts, and classifies invalid staged files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "artifact-tx-consume-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+
+  const params = {
+    fips: "06067",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_detail",
+    transformId: "county",
+    publicationGroup: "County",
+    inputArchiveId: `s-${"a".repeat(64)}`,
+  };
+  const staged = join(staging, "output.zip");
+  await writeFile(staged, "validated-transform-zip");
+  const stagedIno = (await lstat(staged, { bigint: true })).ino;
+
+  const first = await store.putTransformOutput(params, staged, {
+    consume: true,
+    label: "transform output ZIP",
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.archive.location, transformArtifactKey(params));
+  const target = join(storageRoot, first.archive.location);
+  const targetStat = await lstat(target, { bigint: true });
+  assert.equal(targetStat.ino, stagedIno);
+  assert.equal(targetStat.nlink, 1n);
+  await assert.rejects(access(staged));
+
+  // Idempotent replay with identical bytes succeeds and consumes staged file.
+  const replayFile = join(staging, "output-replay.zip");
+  await writeFile(replayFile, "validated-transform-zip");
+  const replay = await store.putTransformOutput(params, replayFile, {
+    consume: true,
+    label: "transform output ZIP",
+  });
+  assert.equal(replay.created, false);
+  assert.deepEqual(replay.archive, first.archive);
+  await assert.rejects(access(replayFile));
+
+  // Conflict with different bytes fails and preserves stored output.
+  const conflictFile = join(staging, "output-conflict.zip");
+  await writeFile(conflictFile, "different-transform-zip");
+  await assert.rejects(
+    store.putTransformOutput(params, conflictFile, {
+      consume: true,
+      label: "transform output ZIP",
+    }),
+    /conflict/i,
+  );
+  assert.equal(await readFile(target, "utf8"), "validated-transform-zip");
+
+  // Empty staged file throws StagedArtifactError.
+  const emptyFile = join(staging, "empty.zip");
+  await writeFile(emptyFile, Buffer.alloc(0));
+  await assert.rejects(
+    store.putTransformOutput({ ...params, transformId: "tax" }, emptyFile, {
+      consume: true,
+      label: "transform output ZIP",
+    }),
+    (e: unknown) =>
+      e instanceof StagedArtifactError &&
+      /transform output ZIP is empty/.test(String(e)),
+  );
+});

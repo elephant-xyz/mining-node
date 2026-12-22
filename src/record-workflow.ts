@@ -76,12 +76,58 @@ type WorkflowInput = FeederInput & {
   now: number;
 };
 
+export type TransformLimiter = {
+  run: <T>(fn: () => Promise<T>) => Promise<T>;
+  setLimit: (next: number | null) => void;
+};
+
+/**
+ * Caps simultaneous record transforms across all counties in this process.
+ * A `null` limit runs transforms uncapped; raising or clearing the limit
+ * immediately wakes queued waiters in FIFO order.
+ */
+export function createTransformLimiter(
+  initialLimit: number | null,
+): TransformLimiter {
+  let limit = initialLimit;
+  let active = 0;
+  const waiters: (() => void)[] = [];
+  const drain = () => {
+    while (waiters.length > 0 && (limit === null || active < limit)) {
+      active++;
+      waiters.shift()!();
+    }
+  };
+  return {
+    run: async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (waiters.length === 0 && (limit === null || active < limit)) {
+        active++;
+      } else {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      }
+      try {
+        return await fn();
+      } finally {
+        active--;
+        drain();
+      }
+    },
+    setLimit(next: number | null) {
+      limit = next;
+      drain();
+    },
+  };
+}
+
 type Deps = {
   root: string;
   artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
   db: (fips: string) => CountyDb;
+  limitTransform?: TransformLimiter["run"];
 };
 
 type RecordRow = typeof records.$inferSelect;
@@ -376,6 +422,7 @@ async function transformRecord(
         redoRun,
       },
       outputZip,
+      { consume: true, label: "transform output ZIP" },
     );
     return {
       kind: "completed",
@@ -639,8 +686,17 @@ export function recordWorkflow(deps: Deps) {
         const { record, todo } = job;
         const outcomes = await r.RestatePromise.all(
           todo.map((step) =>
-            guardedRun(ctx, "transform:" + step.transformId, verify, (check) =>
-              transformRecord(deps, input, record, step, check),
+            guardedRun(
+              ctx,
+              "transform:" + step.transformId,
+              verify,
+              (check) => {
+                const run = async () => {
+                  await check();
+                  return transformRecord(deps, input, record, step, check);
+                };
+                return deps.limitTransform ? deps.limitTransform(run) : run();
+              },
             ),
           ),
         );
