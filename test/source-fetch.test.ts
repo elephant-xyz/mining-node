@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
@@ -1116,4 +1116,36 @@ test("a dataset that newly joins a finished source starts once the deleted ZIPs 
   assert.equal(n.db.select().from(datasets).get()?.status, "ready");
   await advance();
   assert.equal(joins().length, 1);
+});
+
+test("FetchRecord reuses a shared params.json across fetches and classifies empty fetched ZIPs as failed rows", async (t) => {
+  const paramsPaths: string[] = [];
+  const n = await pinal(t, {
+    ids: ["1", "2", "3"],
+    source: { params: { region: "west", limit: 10 }, pacing },
+    fetch: async (row, args) => {
+      paramsPaths.push(cliFlag(args, "--params"));
+      if (idOf(row) === "3") {
+        await writeFile(cliFlag(args, "--output-zip"), Buffer.alloc(0));
+      }
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advance();
+
+  assert.equal(paramsPaths.length, 3);
+  assert.equal(new Set(paramsPaths).size, 1);
+  assert.ok(existsSync(paramsPaths[0]));
+  assert.ok(!paramsPaths[0].includes("transform-work"));
+  assert.deepEqual(JSON.parse(await readFile(paramsPaths[0], "utf8")), {
+    region: "west",
+    limit: 10,
+  });
+
+  // Records 1 and 2 succeeded; record 3's empty ZIP is a failed row (retryable), not a halted source.
+  assert.equal(n.db.select().from(records).all().length, 2);
+  const failedReq = n.db.select().from(requests).get();
+  assert.equal(failedReq?.attempts, 1);
+  assert.match(failedReq?.lastError ?? "", /fetched ZIP is empty/i);
+  assert.equal((await n.status()).error, "Waiting to retry failed preparation");
 });
