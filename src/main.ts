@@ -2,7 +2,7 @@ import * as r from "@restatedev/restate-sdk";
 import { createServer } from "node:http2";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { readConfig } from "./config.ts";
+import { readConfig, type Config } from "./config.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
@@ -39,6 +39,19 @@ export function runtimePorts(env: NodeJS.ProcessEnv) {
   };
 }
 
+/**
+ * Reads the config file on every call, but parses it only after it changed:
+ * steps ask for it many times a second. Each caller gets its own copy.
+ */
+export function configLoader(path: string, parse = readConfig) {
+  let last: { text: string; config: Config } | undefined;
+  return async () => {
+    const text = await readFile(path, "utf8");
+    if (last?.text !== text) last = { text, config: parse(text) };
+    return structuredClone(last.config);
+  };
+}
+
 export async function start({
   config,
   admin,
@@ -54,7 +67,7 @@ export async function start({
   interval?: number;
   serviceOptions?: ServiceOptions;
 }) {
-  const load = async () => readConfig(await readFile(config, "utf8"));
+  const load = configLoader(config);
   const initial = await load();
   // Before anything can use a county's tables. A failure ends this start, and
   // the supervisor restores the previous release.
