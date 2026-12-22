@@ -1075,14 +1075,6 @@ export const taxOnlyPlan: CountyPlan = {
   publications: { Tax: ["tax"] },
 };
 
-export const taxOnlyCounty = (list: string, batchSize = 10) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
-
 export const wakeTransform = (
   h: RuntimeHarness,
   c: SharedInputCountyConfig & { county: string },

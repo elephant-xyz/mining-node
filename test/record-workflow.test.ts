@@ -29,6 +29,13 @@ import {
   type HarnessHooks,
 } from "./shared-input-harness.ts";
 
+const invalid = {
+  command: "validate",
+  valid: false,
+  data_groups: 1,
+  error_count: 1,
+};
+
 const from = (archiveId: string) => (o: typeof publications.$inferSelect) =>
   o.lineage.inputArchiveId === archiveId;
 
@@ -140,15 +147,7 @@ test("skips and rejections are final and store no output", async (t) => {
   );
   const validated: Cli = async (args, ...rest) =>
     args[0] === "validate"
-      ? {
-          ok: false,
-          report: {
-            command: "validate",
-            valid: false,
-            data_groups: 1,
-            error_count: 2,
-          },
-        }
+      ? { ok: false, report: { ...invalid, error_count: 2 } }
       : cli(args, ...rest);
   const n = await pinal(t, validated);
   const [id] = await n.seed(["P-1"]);
@@ -543,12 +542,6 @@ test("an outcome that does not add up is never trusted and counts as an unexplai
     "extra script field": skipWith((r) => (r.script.extra = "unexpected")),
     "outcome only quoted in an error": () =>
       crash('{"outcome":"skipped","reason":"NO_QUALIFYING_SALE"}'),
-  };
-  const invalid = {
-    command: "validate",
-    valid: false,
-    data_groups: 1,
-    error_count: 1,
   };
   const validations: Record<string, object> = {
     "invalid without errors": { ...invalid, error_count: 0 },

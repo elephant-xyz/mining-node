@@ -18,7 +18,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import AdmZip from "adm-zip";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import {} from "../src/dataset-dispatch.ts";
 import {
   assembleConsumerId,
   assembledArtifactKey,
