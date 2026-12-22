@@ -1,7 +1,13 @@
 import * as r from "@restatedev/restate-sdk";
+import { and, eq, isNull } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
+import type { CountyDb } from "./county-db.ts";
+import { records, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
-import { inputArchive, isInputArtifactKey } from "./input-state.ts";
+import {
+  expectedArchiveIdentity,
+  type StorageArchiveRef,
+} from "./input-state.ts";
 
 export type InputCleanupRequest = {
   countyName: string;
@@ -22,8 +28,6 @@ export type InputCleanupOutcomeKind =
   | "already_deleted"
   | "retained"
   | "missing"
-  | "not_storage"
-  | "reference_mismatch"
   | "owner_changed"
   | "backoff"
   | "retry_scheduled";
@@ -36,129 +40,129 @@ export type InputCleanupOutcome = {
   error?: string;
 };
 
-export type CleanupOwnerCheck = {
-  countyName: string;
-  owner: string;
-  generation: number;
-  verificationSubset?: string;
-};
+export type Tx = Parameters<Parameters<CountyDb["transaction"]>[0]>[0];
 
-class CleanupAborted extends Error {}
+export const archiveRef = ({
+  location,
+  sha256,
+  bytes,
+}: typeof records.$inferSelect): StorageArchiveRef => ({
+  kind: "storage",
+  location,
+  sha256,
+  bytes,
+});
 
-export function inputCleanup(deps: {
-  artifacts: ArtifactStore;
-  verifyOwner: (check: CleanupOwnerCheck) => Promise<boolean>;
-}) {
-  const self: r.VirtualObjectDefinition<
-    "InputCleanup",
-    {
-      cleanup: (
-        ctx: r.ObjectContext,
-        req: InputCleanupRequest,
-      ) => Promise<InputCleanupOutcome>;
-    }
-  > = r.object({
-    name: "InputCleanup",
-    options: {
-      inactivityTimeout: { minutes: 10 },
-      abortTimeout: { minutes: 30 },
-    },
-    handlers: {
-      cleanup: r.handlers.object.exclusive(
-        { ingressPrivate: true },
-        async (
-          ctx: r.ObjectContext,
-          req: InputCleanupRequest,
-        ): Promise<InputCleanupOutcome> => {
-          if (
-            !req ||
-            req.archiveId !== ctx.key ||
-            !isInputArtifactKey(req.expectedLocation)
-          ) {
-            return { outcome: "reference_mismatch" };
-          }
-
-          const ownerOk = await ctx.run("verify-owner", () =>
-            deps.verifyOwner(req),
-          );
-          if (!ownerOk) return { outcome: "owner_changed" };
-
-          const archiveClient = ctx.objectClient(inputArchive, ctx.key);
-          const claimed = await archiveClient.claimCleanup(req);
-          if (claimed.outcome !== "claimed") {
-            // ponytail: backoff relies on the retry armed with failCleanup; re-arm here if clocks can step back
-            return claimed;
-          }
-
-          type DeleteRun =
-            | { outcome: "ok"; alreadyMissing: boolean }
-            | { outcome: "aborted" }
-            | { outcome: "failed"; error: string };
-
-          const delRes = await ctx.run<DeleteRun>(
-            "delete-input-archive",
-            async () => {
-              if (!(await deps.verifyOwner(req))) return { outcome: "aborted" };
-              try {
-                const res = await deps.artifacts.deleteInputArchive(
-                  claimed.archive,
-                  req.expectedLocation,
-                  async () => {
-                    if (!(await deps.verifyOwner(req)))
-                      throw new CleanupAborted();
-                  },
-                );
-                return { outcome: "ok", alreadyMissing: res.alreadyMissing };
-              } catch (e) {
-                if (e instanceof CleanupAborted) return { outcome: "aborted" };
-                return { outcome: "failed", error: errText(e) };
-              }
-            },
-          );
-
-          if (delRes.outcome === "aborted") {
-            await archiveClient.failCleanup({
-              attempt: claimed.attempt,
-              error: "Assignment changed",
-            });
-            return {
-              outcome: "owner_changed",
-              attempt: claimed.attempt,
-              error: "Assignment changed",
-            };
-          }
-
-          if (delRes.outcome === "ok") {
-            await archiveClient.completeCleanup({
-              attempt: claimed.attempt,
-              alreadyMissing: delRes.alreadyMissing,
-            });
-            return {
-              outcome: delRes.alreadyMissing ? "already_missing" : "deleted",
-              attempt: claimed.attempt,
-            };
-          }
-
-          const now = await ctx.date.now();
-          const delay = backoff(req.retryMs, claimed.attempt);
-          const nextRetryAt = now + delay;
-          await archiveClient.failCleanup({
-            attempt: claimed.attempt,
-            error: delRes.error,
-            nextRetryAt,
-          });
-          ctx
-            .objectSendClient(self, ctx.key)
-            .cleanup(req, r.rpc.sendOpts({ delay }));
-          return {
-            outcome: "retry_scheduled",
-            attempt: claimed.attempt,
-            nextRetryAt,
-            error: delRes.error,
-          };
-        },
-      ),
-    },
-  });
-  return self;
+/** A ZIP without any known reader stays: nothing proves it was used. */
+function readersOf(db: CountyDb | Tx, archiveId: string) {
+  const readers = db
+    .select({ consumerId: steps.consumerId, status: steps.status })
+    .from(steps)
+    .where(eq(steps.archiveId, archiveId))
+    .all();
+  const retainedBy = readers
+    .filter((s) => s.status !== "completed" && s.status !== "skipped")
+    .map((s) => s.consumerId);
+  return { retainedBy, done: readers.length > 0 && !retainedBy.length };
 }
+
+/**
+ * Marks an input ZIP for deletion if every reader has completed or skipped it.
+ * Call it in the transaction that finishes a reader: from then on the record
+ * takes no new readers, and RecordFeeder deletes the ZIP if nobody else does.
+ */
+export function releaseInput(tx: Tx, archiveId: string, now: number) {
+  if (!readersOf(tx, archiveId).done) return false;
+  tx.update(records)
+    .set({ cleanupPhase: "deleting", cleanupUpdatedAt: now })
+    .where(and(eq(records.archiveId, archiveId), isNull(records.cleanupPhase)))
+    .run();
+  return true;
+}
+
+class OwnerChanged extends Error {}
+
+/** Deletes one input ZIP that nobody needs any more, or says why it stays. */
+export async function deleteInput(
+  deps: {
+    db: CountyDb;
+    fips: string;
+    artifacts: ArtifactStore;
+    /** Throws when this node no longer owns the county. */
+    verify: () => Promise<void>;
+  },
+  archiveId: string,
+  retryMs: number,
+  now: number,
+): Promise<InputCleanupOutcome> {
+  const { db } = deps;
+  const byId = eq(records.archiveId, archiveId);
+  const record = db.select().from(records).where(byId).get();
+  if (!record) return { outcome: "missing" };
+  if (record.cleanupPhase === "deleted") return { outcome: "already_deleted" };
+  const { retainedBy, done } = readersOf(db, archiveId);
+  if (!done) return { outcome: "retained", retainedBy };
+  if (record.cleanupRetryAt !== null && record.cleanupRetryAt > now)
+    return { outcome: "backoff", nextRetryAt: record.cleanupRetryAt };
+
+  const checkOwner = () =>
+    deps.verify().catch(() => {
+      throw new OwnerChanged("Assignment changed");
+    });
+  const attempt = (record.cleanupAttempt ?? 0) + 1;
+  const save = (values: Partial<typeof records.$inferInsert>) =>
+    db
+      .update(records)
+      .set({
+        cleanupPhase: "deleting",
+        cleanupAttempt: attempt,
+        cleanupError: null,
+        cleanupRetryAt: null,
+        cleanupUpdatedAt: now,
+        ...values,
+      })
+      .where(byId)
+      .run();
+  try {
+    await checkOwner();
+    const { expectedKey, expectedLocation } = expectedArchiveIdentity({
+      kind: record.kind,
+      county: { fips: deps.fips },
+      configCommit: record.configCommit,
+      sourceId: record.sourceId ?? undefined,
+      datasetId: record.datasetId ?? undefined,
+      runId: record.runId,
+      recordIndex: record.recordIndex ?? undefined,
+      recordKey: record.recordKey,
+    });
+    if (expectedKey !== archiveId)
+      throw Error("Input archive identity mismatch: " + archiveId);
+    const { alreadyMissing } = await deps.artifacts.deleteInputArchive(
+      archiveRef(record),
+      expectedLocation,
+      checkOwner,
+    );
+    save({ cleanupPhase: "deleted", cleanupAlreadyMissing: alreadyMissing });
+    return { outcome: alreadyMissing ? "already_missing" : "deleted", attempt };
+  } catch (e) {
+    if (e instanceof OwnerChanged) return { outcome: "owner_changed" };
+    const error = errText(e);
+    const nextRetryAt = now + backoff(retryMs, attempt);
+    save({ cleanupError: error, cleanupRetryAt: nextRetryAt });
+    return { outcome: "retry_scheduled", attempt, nextRetryAt, error };
+  }
+}
+
+/** Kept for calls queued by older releases: RecordFeeder deletes inputs now. */
+export const inputCleanup = r.object({
+  name: "InputCleanup",
+  handlers: {
+    cleanup: r.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (
+        _ctx: r.ObjectContext,
+        _req: InputCleanupRequest,
+      ): Promise<InputCleanupOutcome> => ({ outcome: "retained" }),
+    ),
+  },
+});

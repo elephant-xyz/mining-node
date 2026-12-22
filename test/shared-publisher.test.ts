@@ -2108,13 +2108,11 @@ test(
   },
 );
 
-// Todo until transforms write to the county database.
 test(
   "real Restate server runs HarvestFleet -> SourceWorker -> transforms -> SharedPublisher without SDK errors or deadlocks",
   {
     skip: !restateBinary,
     timeout: 90000,
-    todo: true,
   },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "shared-pub-restate-"));

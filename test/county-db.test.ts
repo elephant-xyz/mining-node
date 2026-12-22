@@ -35,7 +35,7 @@ function release(t: TestContext, name: string, sql: string) {
   migrations[name] = sql;
   t.after(() => delete migrations[name]);
 }
-const initial = Object.keys(migrations)[0];
+const initial = Object.keys(migrations).at(-1)!;
 const ADD_NOTE = "ALTER TABLE `county` ADD `note` text;";
 const columns = (db: CountyDb) =>
   db.$client

@@ -14,17 +14,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import * as r from "@restatedev/restate-sdk";
+import { and, asc, eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   readConfig,
   type Config,
   type SharedInputCountyConfig,
 } from "../src/config.ts";
+import { openCountyDb, type CountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
+import { county, publications, records, steps } from "../src/county-schema.ts";
 import {
+  assembleConsumerId,
   assembledArchiveKey,
   sourceArchiveKey,
   sourceArtifactKey,
+  sourceConsumersFromPlan,
+  sourceRecordKey,
+  transformConsumerId,
   type CanonicalCounty,
   type DatasetTrackerStatus,
   type InputArchiveStatus,
@@ -43,15 +51,17 @@ import {
   type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
 import { countOutputs } from "../src/shared-publisher.ts";
-import { openCountyDb } from "../src/county-db.ts";
-import { county as countyTable, publications } from "../src/county-schema.ts";
 import { canonicalCounty } from "../src/fips.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
-export type ServiceDef = { name: string; object?: Record<string, HandlerFn> };
+export type ServiceDef = {
+  name: string;
+  object?: Record<string, HandlerFn>;
+  workflow?: Record<string, HandlerFn>;
+};
 export type HarnessHooks = {
   beforeRun?: (
     service: string,
@@ -63,6 +73,8 @@ export type HarnessHooks = {
     key: string,
     name: string,
   ) => Promise<void> | void;
+  /** Runs a step twice, as after a crash that lost its journal entry. */
+  repeatRun?: (service: string, name: string) => boolean;
   beforeInvoke?: (service: string, key: string, method: string) => void;
   onGet?: (service: string, key: string, stateKey: string) => void;
 };
@@ -77,12 +89,15 @@ export const openGate = () => ({
   challenge: async () => {},
 });
 
+// Lets Restate's own combinators work on the fake context's results.
+const durable = <T>(result: Promise<T>) => r.RestatePromise.resolve(result);
+
 export function createRuntimeHarness(
   definitions: ServiceDef[],
   hooks?: HarnessHooks,
 ) {
   const byName = new Map(
-    definitions.filter((d) => d.object).map((d) => [d.name, d.object!]),
+    definitions.map((d) => [d.name, (d.object ?? d.workflow)!]),
   );
   const stores = new Map<string, Map<string, unknown>>();
   const sent: {
@@ -93,6 +108,7 @@ export function createRuntimeHarness(
     delayMs?: number;
   }[] = [];
   let now = Date.parse("2026-12-19T10:00:00Z");
+  let runningSteps = 0;
 
   const makeCtx = (service: string, key: string) => {
     const id = service + "::" + key;
@@ -107,25 +123,23 @@ export function createRuntimeHarness(
         new Proxy(
           {},
           {
-            get:
-              (_t, method: string) =>
-              async (input: unknown, opts?: unknown) => {
-                guard(record ? "objectSendClient" : "objectClient");
-                if (record) {
-                  const delayMs = (
-                    opts as { getOpts?: () => { delay?: number } } | undefined
-                  )?.getOpts?.().delay;
-                  sent.push({
-                    to: def.name,
-                    key: target,
-                    method,
-                    input,
-                    ...(typeof delayMs === "number" ? { delayMs } : {}),
-                  });
-                  return null;
-                }
-                return invoke(def.name, target, method, input);
-              },
+            get: (_t, method: string) => (input: unknown, opts?: unknown) => {
+              guard(record ? "objectSendClient" : "objectClient");
+              if (record) {
+                const delayMs = (
+                  opts as { getOpts?: () => { delay?: number } } | undefined
+                )?.getOpts?.().delay;
+                sent.push({
+                  to: def.name,
+                  key: target,
+                  method,
+                  input,
+                  ...(typeof delayMs === "number" ? { delayMs } : {}),
+                });
+                return null;
+              }
+              return durable(invoke(def.name, target, method, input));
+            },
           },
         );
     return {
@@ -153,20 +167,37 @@ export function createRuntimeHarness(
           return now;
         },
       },
-      run: async (name: string, fn: () => Promise<unknown>) => {
+      run: (name: string, fn: () => Promise<unknown>) => {
         guard("run");
-        await hooks?.beforeRun?.(service, key, name);
-        inRun = true;
-        let out: unknown;
-        try {
-          out = await fn();
-        } finally {
-          inRun = false;
-        }
-        await hooks?.afterRun?.(service, key, name);
-        return out;
+        const step = async () => {
+          await hooks?.beforeRun?.(service, key, name);
+          inRun = true;
+          runningSteps++;
+          let out: unknown;
+          try {
+            if (hooks?.repeatRun?.(service, name)) await fn();
+            out = await fn();
+          } finally {
+            inRun = false;
+            runningSteps--;
+          }
+          await hooks?.afterRun?.(service, key, name);
+          return out;
+        };
+        return durable(step());
+      },
+      // Fake time stands still while a step runs, however slow the machine is.
+      sleep: (ms: number) => {
+        guard("sleep");
+        const pass = async () => {
+          do await wait(1);
+          while (runningSteps);
+          now += ms;
+        };
+        return durable(pass());
       },
       objectClient: makeClient(false),
+      workflowClient: makeClient(false),
       objectSendClient: makeClient(true),
     };
   };
@@ -403,12 +434,12 @@ export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
   writeFile(file, JSON.stringify({ nodeId, generation }));
 
 /** Counties work only after their old progress has been moved. */
-export function markMigrated(root: string, county: CanonicalCounty) {
-  const db = openCountyDb(root, county.fips);
+export function markMigrated(root: string, target: CanonicalCounty) {
+  const db = openCountyDb(root, target.fips);
   const migratedAt = Date.parse("2026-12-19T09:00:00Z");
-  db.insert(countyTable)
-    .values({ ...county, migratedAt })
-    .onConflictDoUpdate({ target: countyTable.fips, set: { migratedAt } })
+  db.insert(county)
+    .values({ ...target, migratedAt })
+    .onConflictDoUpdate({ target: county.fips, set: { migratedAt } })
     .run();
   db.$client.close();
 }
@@ -893,6 +924,149 @@ export async function seedValidatedOutput(params: {
   return { ...ids, output, archive: committed.archive, sourceArchivePath };
 }
 
+/** A second connection to a county database that is ready for work. */
+export function openMigratedCounty(
+  t: TestContext,
+  root: string,
+  plan: CountyPlan,
+) {
+  const { fips, state, county: name, scriptCounty } = plan;
+  markMigrated(root, { fips, state, county: name, scriptCounty });
+  const db = openCountyDb(root, fips);
+  t.after(() => db.$client.close());
+  return db;
+}
+
+export type Answer = Awaited<ReturnType<Cli>>;
+
+/** A CLI whose transforms succeed unless `decide` answers for them. */
+export function transformCli(
+  decide: (
+    transform: string,
+    row: string,
+    args: string[],
+  ) => Promise<Answer | void> | Answer | void = () => {},
+) {
+  const calls: string[] = [];
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") return validateOk();
+    assert.equal(args[0], "transform");
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    calls.push(`${transform}:${row}`);
+    const answer = await decide(transform, row, args);
+    if (answer) return answer;
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
+    return fakeTransformReport(pinalMeta(transform, env));
+  };
+  return { cli, calls };
+}
+
+export const outcome = (
+  args: string[],
+  outcome: "skipped" | "rejected" | "blocked" | "retryable",
+  reason: string,
+) =>
+  fakeTransformOutcomeReport({
+    inputZip: cliFlag(args, "--input-zip"),
+    ...pinalMeta(cliFlag(args, "--transform")),
+    commit: COMMIT_A,
+    outcome,
+    reason,
+  });
+
+export const crash = (error: string) => ({
+  ok: false as const,
+  report: { error },
+});
+
+/** Reads what a test node stored for its records. */
+export const countyRows = (db: CountyDb) => ({
+  outputs: (group: string) =>
+    db
+      .select()
+      .from(publications)
+      .where(eq(publications.publicationGroup, group))
+      .orderBy(asc(publications.position))
+      .all(),
+  record: (archiveId: string) =>
+    db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
+  step: (archiveId: string, transform: string) =>
+    db
+      .select()
+      .from(steps)
+      .where(
+        and(eq(steps.archiveId, archiveId), eq(steps.transformId, transform)),
+      )
+      .get()!,
+});
+
+/** Stores fetched records the way the fetch step does: a ZIP and its steps. */
+export async function seedRecords(
+  root: string,
+  db: CountyDb,
+  plan: CountyPlan,
+  rows: (string | Buffer)[],
+  { sourceId = "assessor", runId = "run-1", firstIndex = 1 } = {},
+) {
+  const artifacts = createArtifactStore({ provider: "filesystem", root });
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const ids: string[] = [];
+  for (const [i, row] of rows.entries()) {
+    const params = {
+      fips: plan.fips,
+      configCommit: plan.configCommit,
+      sourceId,
+      runId,
+      recordIndex: firstIndex + i,
+    };
+    const archiveId = sourceArchiveKey(params);
+    const local = join(root, ".tmp-seed", archiveId + ".zip");
+    await mkdir(join(root, ".tmp-seed"), { recursive: true });
+    await writeFile(local, row);
+    const { archive } = await artifacts.putSourceArchive(params, local);
+    db.transaction((tx) => {
+      tx.insert(records)
+        .values({
+          archiveId,
+          kind: "source",
+          configCommit: plan.configCommit,
+          sourceId,
+          runId,
+          recordIndex: params.recordIndex,
+          recordKey: sourceRecordKey({ sourceId, row: String(row) }),
+          row: String(row),
+          location: archive.location,
+          sha256: archive.sha256,
+          bytes: archive.bytes,
+          registeredAt: now,
+        })
+        .run();
+      tx.insert(steps)
+        .values(
+          sourceConsumersFromPlan(plan, sourceId).map((reader) => ({
+            ...reader,
+            archiveId,
+            configCommit: plan.configCommit,
+            consumerId:
+              reader.kind === "transform"
+                ? transformConsumerId(reader.datasetId, reader.transformId)
+                : assembleConsumerId(reader.datasetId),
+            status:
+              reader.kind === "transform"
+                ? ("ready" as const)
+                : ("pending" as const),
+            attempts: 0,
+            updatedAt: now,
+          })),
+        )
+        .run();
+    });
+    ids.push(archiveId);
+  }
+  return ids;
+}
+
 export async function tmpRoot(t: TestContext, prefix: string) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -940,14 +1114,6 @@ export const taxOnlyPlan: CountyPlan = {
   transforms: { tax: { dataset: "parcel_detail" } },
   publications: { Tax: ["tax"] },
 };
-
-export const taxOnlyCounty = (list: string, batchSize = 10) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
 
 export const wakeTransform = (
   h: RuntimeHarness,

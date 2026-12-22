@@ -1508,10 +1508,9 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
 
 const restateBinary = process.env.RESTATE_SERVER;
 
-// Todo until transforms write to the county database.
 test(
   "real Restate end-to-end: shared-mode heartbeats work across failed sibling, open vs merged PR, cleanup, and disable",
-  { skip: !restateBinary, timeout: 90000, todo: true },
+  { skip: !restateBinary, timeout: 90000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "shared-hb-restate-"));
     const { port, ingress, admin } = await startRestate(
@@ -2991,10 +2990,9 @@ test("a county whose database cannot be read is blocked and reports no counts", 
   }
 });
 
-// Todo until transforms write to the county database.
 test(
   "real Restate end-to-end: structured outcomes visibility across all-skipped, mixed/rejected/exhausted, blocked sibling, exact reasons, secret-free heartbeats, and operator reprocess",
-  { skip: !restateBinary, timeout: 90000, todo: true },
+  { skip: !restateBinary, timeout: 90000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "shared-hb-outcomes-restate-"));
     const { port, ingress, admin } = await startRestate(

@@ -23,15 +23,14 @@ import { lock, type Cli } from "../src/mortgage-publish.ts";
 import {
   cliFlag,
   COMMIT_A,
-  drainAll,
   fakeTransformReport,
-  handleFakeFetch,
   pinalConfig,
   pinalPlan,
-  pinAndAdvance,
   setupSharedNode,
-  toCliPlanReport,
   validateOk,
+  openMigratedCounty,
+  pinalMeta,
+  seedRecords,
 } from "./shared-input-harness.ts";
 
 const HOUR = 3_600_000;
@@ -903,78 +902,45 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
   );
 });
 
-test("transformWorker locks its transform-work scratch so concurrent collectGarbage never deletes active transform files", async (t) => {
+test("garbage collection leaves the files of a running transform alone", async (t) => {
   const root = await tempRoot(t);
-  const list = join(root, "pinal.csv");
-  await writeFile(list, "parcel\nP1\n");
-
   const plan = pinalPlan(COMMIT_A);
   const gcResults: GarbageCollectionResult[] = [];
   let activeInputZip = "";
-
   const cli: Cli = async (args, _timeout, env) => {
-    if (args[0] === "prepare" && args.includes("--plan")) {
-      return { ok: true, report: toCliPlanReport(plan) };
-    }
-    if (args[0] === "prepare" && args[1] === "fetch") {
-      return handleFakeFetch(args, (row) => `raw:${row}`);
-    }
-    if (args[0] === "transform") {
-      const inputZip = cliFlag(args, "--input-zip");
-      const outputZip = cliFlag(args, "--output-zip");
-      const transform = cliFlag(args, "--transform");
-      if (!gcResults.length) {
-        activeInputZip = inputZip;
-        // Run GC far in the future so abandonedScratchHours would otherwise expire this dir!
-        gcResults.push(
-          await collectGarbage({
-            root,
-            config: baseConfig({ retention: { abandonedScratchHours: 1 } }),
-            now: Date.now() + 100 * HOUR,
-          }),
-        );
-        assert.equal(
-          await exists(inputZip),
-          true,
-          "active transform input.zip must survive concurrent GC",
-        );
-      }
-      await writeFile(outputZip, `tx:${transform}`);
-      const group =
-        transform === "county"
-          ? "County"
-          : transform === "tax"
-            ? "Tax"
-            : "Sales History";
-      return fakeTransformReport({
-        transform,
-        dataset: "parcel_detail",
-        dataGroup: group,
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
-    }
     if (args[0] === "validate") return validateOk();
-    throw new Error("Unexpected CLI command: " + args.join(" "));
+    const transform = cliFlag(args, "--transform");
+    if (transform === "tax") {
+      activeInputZip = cliFlag(args, "--input-zip");
+      // Far enough in the future for an abandoned folder to be deleted.
+      gcResults.push(
+        await collectGarbage({
+          root,
+          config: baseConfig({ retention: { abandonedScratchHours: 1 } }),
+          now: Date.now() + 100 * HOUR,
+        }),
+      );
+      assert.equal(await exists(activeInputZip), true);
+    }
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}`);
+    return fakeTransformReport(pinalMeta(transform, env));
   };
-
   const { c, h, runtime } = await setupSharedNode(
     root,
     "pinal",
-    pinalConfig(list),
+    pinalConfig(join(root, "unused.csv")),
     cli,
   );
   t.after(() => runtime.close());
+  const db = openMigratedCounty(t, root, plan);
+  await seedRecords(root, db, plan, ["P-1"]);
 
-  await pinAndAdvance(h, c);
-  await drainAll(h);
+  await h.invoke("RecordFeeder", plan.fips, "run", { c, plan });
 
   assert.equal(gcResults.length, 1);
   assert.equal(gcResults[0].deleted, 0);
   assert.ok(gcResults[0].skipped >= 1);
   assert.deepEqual(gcResults[0].errors, []);
-  // After transform finishes, its own finally block removes the scratch dir cleanly
   assert.equal(await exists(activeInputZip), false);
 });
 

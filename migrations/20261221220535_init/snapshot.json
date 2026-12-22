@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "d8b3a5e2-286b-4e46-8eaa-5ae5c4df7d42",
+  "id": "9c755b0d-68de-40a9-b01f-82e159f48313",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -991,6 +991,20 @@
       ],
       "isUnique": false,
       "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "records",
+      "name": "records_cleanup",
+      "columns": [
+        {
+          "value": "cleanup_retry_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"records\".\"cleanup_phase\" = 'deleting'",
       "origin": "manual",
       "entityType": "indexes"
     },

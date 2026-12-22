@@ -3,18 +3,7 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import {
-  and,
-  eq as is,
-  exists,
-  inArray,
-  isNull,
-  notExists,
-  notInArray,
-  or,
-  sql,
-  type SQL,
-} from "drizzle-orm";
+import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
   hashStream,
   inspectArtifactFile,
@@ -24,6 +13,7 @@ import { resolveAssemblyConfig } from "./config.ts";
 import { countyMigrated, type CountyDb } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
+import { deleteInput, releaseInput } from "./input-cleanup.ts";
 import {
   asRecord,
   assertCanonicalReportCounty,
@@ -33,7 +23,6 @@ import {
   errText,
   guardedRun,
   isOwner,
-  PAGE_SIZE,
 } from "./dataset-dispatch.ts";
 import {
   assembleConsumerId,
@@ -47,6 +36,7 @@ import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
+const PAGE_SIZE = 25;
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
 const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
 
@@ -409,13 +399,6 @@ function freshJob(
   };
 }
 
-/** Deletes one input ZIP and records it. A repeated call must be harmless. */
-export type DeleteInput = (
-  db: CountyDb,
-  archiveId: string,
-  verifyOwner: () => Promise<void>,
-) => Promise<void>;
-
 const datasetRow = (datasetId: string, configCommit: string) =>
   and(
     is(datasets.datasetId, datasetId),
@@ -456,7 +439,6 @@ export function datasetAssembler(deps: {
     ctx: r.ObjectContext,
     msg: { c: SharedCounty; plan: CountyPlan },
   ) => void;
-  deleteInput: DeleteInput;
 }) {
   const self: r.VirtualObjectDefinition<
     "DatasetAssembler",
@@ -1039,49 +1021,40 @@ export function datasetAssembler(deps: {
                     job!.ackSourceIdx,
                     job!.ackOffset,
                   );
-                  db.update(steps)
-                    .set({
-                      status: "completed",
-                      lastError: null,
-                      updatedAt: ackedAt,
-                      completedAt: ackedAt,
-                    })
-                    .where(
-                      and(
-                        inArray(steps.archiveId, ids),
-                        is(steps.consumerId, assembleConsumerId(datasetId)),
-                      ),
-                    )
-                    .run();
-                  const unread = db
-                    .select({ archiveId: records.archiveId })
-                    .from(records)
-                    .where(
-                      and(
-                        inArray(records.archiveId, ids),
-                        or(
-                          isNull(records.cleanupPhase),
-                          is(records.cleanupPhase, "deleting"),
-                        ),
-                        notExists(
-                          db
-                            .select({ one: sql`1` })
-                            .from(steps)
-                            .where(
-                              and(
-                                is(steps.archiveId, records.archiveId),
-                                notInArray(steps.status, [
-                                  "completed",
-                                  "skipped",
-                                ]),
-                              ),
-                            ),
-                        ),
-                      ),
-                    )
-                    .all();
-                  for (const { archiveId } of unread)
-                    await deps.deleteInput(db, archiveId, checkOwner);
+                  // One transaction, so a ZIP without readers is always marked:
+                  // RecordFeeder deletes it if this node stops before it does.
+                  const unread = db.transaction(
+                    (tx) => {
+                      tx.update(steps)
+                        .set({
+                          status: "completed",
+                          lastError: null,
+                          updatedAt: ackedAt,
+                          completedAt: ackedAt,
+                        })
+                        .where(
+                          and(
+                            inArray(steps.archiveId, ids),
+                            is(steps.consumerId, assembleConsumerId(datasetId)),
+                          ),
+                        )
+                        .run();
+                      return ids.filter((id) => releaseInput(tx, id, ackedAt));
+                    },
+                    { behavior: "immediate" },
+                  );
+                  for (const archiveId of unread)
+                    await deleteInput(
+                      {
+                        db,
+                        fips: plan.fips,
+                        artifacts: deps.artifacts,
+                        verify: checkOwner,
+                      },
+                      archiveId,
+                      c.retryMs,
+                      ackedAt,
+                    );
                 },
               );
               if (ackRes.outcome === "aborted") return;
