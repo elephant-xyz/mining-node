@@ -30,6 +30,8 @@ export const county = sqliteTable("county", {
   scriptCounty: text("script_county").notNull(),
   /** Set once the old progress has been copied and checked. */
   migratedAt: integer("migrated_at"),
+  /** The config version being adopted. Work for any other must do nothing. */
+  configCommit: text("config_commit"),
 });
 
 /** Where each source's download stands, per config version. */
@@ -65,6 +67,9 @@ export const requests = sqliteTable(
     }),
     uniqueIndex("requests_archive")
       .on(t.archiveId)
+      .where(sql`${t.archiveId} IS NOT NULL`),
+    uniqueIndex("requests_catch_up")
+      .on(t.recordIndex)
       .where(sql`${t.archiveId} IS NOT NULL`),
   ],
 );
@@ -104,7 +109,7 @@ export const records = sqliteTable(
   },
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
-    index("records_dataset").on(t.datasetId, t.configCommit),
+    index("records_dataset").on(t.datasetId, t.configCommit, t.recordKey),
   ],
 );
 
@@ -202,14 +207,18 @@ export const datasets = sqliteTable(
   (t) => [primaryKey({ columns: [t.datasetId, t.configCommit] })],
 );
 
-/** Validated outputs, in the order each config version produced them. */
+/** Validated outputs, in the order they are listed for the publisher. */
 export const publications = sqliteTable(
   "publications",
   {
     workId: text("work_id").primaryKey(),
     slotId: text("slot_id").notNull(),
     publicationGroup: text("publication_group").notNull(),
+    /** The version that made this output: part of its id, never changed. */
     configCommit: text("config_commit").notNull(),
+    /** The version it counts for now, see src/config-change.ts. */
+    listedUnder: text("listed_under").notNull(),
+    /** From 0 without gaps per group and `listedUnder`. */
     position: integer().notNull(),
     datasetId: text("dataset_id").notNull(),
     transformId: text("transform_id").notNull(),
@@ -227,7 +236,7 @@ export const publications = sqliteTable(
   (t) => [
     uniqueIndex("publications_order").on(
       t.publicationGroup,
-      t.configCommit,
+      t.listedUnder,
       t.position,
     ),
     index("publications_slot").on(t.slotId),

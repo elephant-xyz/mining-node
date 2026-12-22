@@ -22,7 +22,7 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import { records, redos, steps } from "./county-schema.ts";
+import { county, records, redos, steps } from "./county-schema.ts";
 import {
   fail,
   REPROCESS_REQUEST_ID_RE,
@@ -480,6 +480,29 @@ type Deps = LiveConfigDeps & {
   ) => Promise<PinnedCountyPlan | null>;
 };
 
+/**
+ * Runs `work` on the plan's records. While the county moves to another config
+ * version, some of them are already out of reach.
+ */
+async function inVersion<T>(
+  db: CountyDb,
+  { configCommit }: CountyPlan,
+  work: () => T | Promise<T>,
+): Promise<T> {
+  const check = () => {
+    const next = db.select().from(county).get()?.configCommit;
+    if (next && next !== configCommit)
+      fail(
+        `The county is switching to config version ${next}, ask again with that one`,
+        409,
+      );
+  };
+  check();
+  const result = await work();
+  check();
+  return result;
+}
+
 type Recorded<T> = { request: string; result: T };
 
 export function recordRedo(deps: Deps) {
@@ -562,13 +585,9 @@ export function recordRedo(deps: Deps) {
       fail("Conflicting reuse of requestId: " + requestId, 409);
     if (known) return { ...known.result, requestId, duplicate: true };
     const now = await ctx.date.now();
-    const result = await ctx.run(action, () => work(db, plan, request, now));
-    const after = await deps.readPinnedPlan(ctx, request.county);
-    if (after?.plan.configCommit !== plan.configCommit)
-      fail(
-        "The config version changed meanwhile, ask again with the new one",
-        409,
-      );
+    const result = await ctx.run(action, () =>
+      inVersion(db, plan, () => work(db, plan, request, now)),
+    );
     ctx.set(key, { request: text, result } satisfies Recorded<T>);
     return { ...result, requestId, duplicate: false };
   }
@@ -595,10 +614,12 @@ export function recordRedo(deps: Deps) {
           input: RedoRequest,
         ): Promise<RedoPreview> => {
           const { request, plan, db } = await admit(ctx, input);
-          return ctx.run("preview", async () => {
-            checkRecordKeys(db, plan, request);
-            return preview(db, plan, request);
-          });
+          return ctx.run("preview", () =>
+            inVersion(db, plan, () => {
+              checkRecordKeys(db, plan, request);
+              return preview(db, plan, request);
+            }),
+          );
         },
       ),
       start: r.handlers.object.exclusive(

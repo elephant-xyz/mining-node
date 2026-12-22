@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { CATCH_UP_RUN, storeCatchUp, updateCatchUp } from "../src/catch-up.ts";
+import { adoptConfig } from "../src/config-change.ts";
 import { openCountyDb } from "../src/county-db.ts";
-import type { CountyPlan } from "../src/county-plan.ts";
 import {
   county,
   records,
@@ -583,45 +583,39 @@ test("a config change halfway: what is left runs with the new version, what is r
   n.run(done);
   n.parcel("left", { cleaned: true });
   await n.start({ transform: "tax", requestId: "op-2" });
+  const open = n.parcel("open", {
+    steps: { tax: { status: "ready", madeCommit: null } },
+  });
 
-  // What part H does when the county adopts C.
   n.active.plan = pinalPlan(COMMIT_C);
-  for (const table of [records, requests])
-    n.db.update(table).set({ configCommit: COMMIT_C }).run();
-  n.db
-    .update(steps)
-    .set({
-      configCommit: COMMIT_C,
-      madeCommit: sql`coalesce(${steps.madeCommit}, ${COMMIT_B})`,
-    })
-    .run();
+  await adoptConfig(n.db, n.active.plan, pinalPlan(COMMIT_B));
 
   assert.deepEqual(n.download(), ["left"]);
   // A late call that still carries the old plan finds nothing to do.
   assert.deepEqual(dueRedos(n.db, pinalPlan(COMMIT_B), [TAX], 100), []);
   assert.deepEqual(n.run(done), ["left:" + TAX]);
   assert.equal(n.step(redone, "tax").madeCommit, COMMIT_B);
+  assert.equal(n.step(redone, "county").madeCommit, COMMIT_A);
+  assert.equal(n.step(open, "tax").madeCommit, null);
 });
 
-test("a start that the config version overtakes says so", async (t) => {
-  let overtake = () => {};
-  const n = await countyOnB(t, {
-    hooks: {
-      afterRun: (service, _key, name) => {
-        if (service === "RecordRedo" && name === "start") overtake();
-      },
-    },
-  });
+test("a start while the county switches to another config version says so", async (t) => {
+  const n = await countyOnB(t);
   n.parcel("one");
-  overtake = () => {
-    const fleet = n.h.stores.get("HarvestFleet::studio")!;
-    const pinned = fleet.get("plan:pinal") as { plan: CountyPlan };
-    pinned.plan.configCommit = COMMIT_C;
-  };
-  await assert.rejects(
-    n.start({ transform: "tax" }),
-    rejectsWith(409, /changed meanwhile/),
-  );
+  // The switch begins while the redo is being queued.
+  n.db.run(sql`CREATE TRIGGER switching AFTER INSERT ON redos
+    BEGIN UPDATE county SET config_commit = ${sql.raw(`'${COMMIT_C}'`)}; END`);
+  const isRefused = rejectsWith(409, /switching to config version c+,/);
+  await assert.rejects(n.start({ transform: "tax" }), isRefused);
+
+  n.db.delete(redos).run();
+  n.db.update(county).set({ configCommit: COMMIT_C }).run();
+  for (const ask of [n.preview, n.start, n.stop])
+    await assert.rejects(
+      ask({ transform: "tax", requestId: "op-2" }),
+      isRefused,
+    );
+  assert.equal(n.db.$count(redos).sync(), 0);
 });
 
 test("a joined dataset's transform can be redone while its input is there, the join cannot", async (t) => {

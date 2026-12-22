@@ -7,6 +7,8 @@ import {
   eq,
   exists,
   inArray,
+  isNotNull,
+  max,
   not,
   or,
   sql,
@@ -58,8 +60,8 @@ export function updateCatchUp(
           .where(
             and(
               eq(steps.archiveId, archiveId),
-              // The plus keeps SQLite off the index on the version, which would
-              // read every step of the county for each record.
+              // The + keeps SQLite off steps_progress: it would read all the
+              // steps of this version for every record.
               sql`+${steps.configCommit} = ${configCommit}`,
               eq(steps.status, "pending"),
             ),
@@ -74,13 +76,19 @@ export function updateCatchUp(
       ),
     )
     .run();
+  // Numbered across all versions, so that a config change can move them.
+  const last = tx
+    .select({ index: max(requests.recordIndex) })
+    .from(requests)
+    .where(isNotNull(requests.archiveId))
+    .get()?.index;
   tx.run(sql`
     INSERT INTO requests (source_id, config_commit, run_id, record_index, record_key, row, archive_id)
-    SELECT source_id, ${configCommit}, ${CATCH_UP_RUN}, rowid, record_key, row, archive_id
+    SELECT source_id, ${configCommit}, ${CATCH_UP_RUN}, ${last ?? 0} + row_number() OVER (), record_key, row, archive_id
     FROM ${records}
     WHERE ${oneOf(records.archiveId, archiveIds)} AND ${records.kind} = 'source'
       AND ${records.cleanupPhase} IS NOT NULL AND ${isAwaited(records.archiveId)}
-    ON CONFLICT DO NOTHING`);
+    ON CONFLICT (archive_id) WHERE archive_id IS NOT NULL DO NOTHING`);
 }
 
 function readDeleted(db: CountyDb | Tx, archiveId: string) {
