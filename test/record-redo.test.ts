@@ -351,10 +351,10 @@ test("a transform redo runs only that transform and downloads only a missing ZIP
   assert.deepEqual(
     n
       .outputs()
-      .map((o) => [o.lineage.inputArchiveId, o.lineage.refetchedSha256]),
+      .map((o) => [o.lineage.inputArchiveId, typeof o.lineage.redoRun]),
     [
-      [kept, undefined],
-      [cleaned, sha256("cleaned from download 1")],
+      [kept, "number"],
+      [cleaned, "number"],
     ],
   );
   // A ZIP goes once nobody needs it any more.
@@ -695,6 +695,60 @@ test("a result or download that arrives after the stop is dropped", async (t) =>
   assert.equal(n.outputs().length, 3);
 });
 
+test("a late download does not end the request of another record", async (t) => {
+  const n = await countyOnB(t);
+  for (const name of ["one", "two"]) n.parcel(name, { cleaned: true });
+  await n.start({ transform: "tax" });
+  const [first, other] = n.db
+    .select({ id: requests.archiveId, name: requests.row })
+    .from(requests)
+    .orderBy(requests.recordIndex)
+    .all();
+  // The second start gives the number of the running download to the other one.
+  n.during.fetch = async () => {
+    await n.stop({ transform: "tax", requestId: "op-2" });
+    await n.start({
+      transform: "tax",
+      recordKeys: [recordKey(other.name)],
+      requestId: "op-3",
+    });
+  };
+  assert.deepEqual(await n.download(), [first.name]);
+  assert.deepEqual(await n.download(), [other.name]);
+  assert.deepEqual(await n.run(), [`${other.name} from download 2: tax`]);
+  assert.deepEqual([n.hasZip(first.id!), n.hasZip(other.id!)], [false, false]);
+  assert.equal(n.step(first.id!, "tax").madeCommit, COMMIT_A);
+  assert.equal(n.step(other.id!, "tax").madeCommit, null);
+});
+
+test("a redo after going back to an earlier version replaces the output in between", async (t) => {
+  const n = await countyOnB(t);
+  // The rejected sibling keeps the ZIP, so every redo has the same input.
+  const id = n.parcel("one", {
+    steps: { sales_history: { status: "rejected" } },
+  });
+  n.answers.set("one: sales_history", ["rejected", "BAD_PAGE"]);
+  await n.start({ transform: "tax" });
+  await n.run();
+  for (const commit of [COMMIT_C, COMMIT_B]) {
+    const previous = n.active.plan;
+    n.active.plan = pinalPlan(commit);
+    await adoptConfig(n.db, n.active.plan, previous);
+    n.db
+      .insert(redos)
+      .values({ archiveId: id, consumerId: TAX, status: "ready", updatedAt: 1 })
+      .run();
+    assert.ok((await n.run()).includes("one: tax"));
+  }
+  assert.deepEqual(
+    n
+      .outputs()
+      .toSorted((a, b) => a.position - b.position)
+      .map((output) => output.configCommit),
+    [COMMIT_B, COMMIT_C, COMMIT_B],
+  );
+});
+
 test("a crash halfway through the start is made good by running it again", async (t) => {
   let crash = true;
   const n = await countyOnB(t, {
@@ -808,7 +862,7 @@ test("a joined dataset's transform can be redone while its input is there, the j
   );
 });
 
-test("the output of a downloaded-again input gets a place of its own, all others keep theirs", () => {
+test("each redo of a finished step gets an output of its own, all others keep theirs", () => {
   const output = {
     fips: "04021",
     configCommit: COMMIT_B,
@@ -821,11 +875,10 @@ test("the output of a downloaded-again input gets a place of its own, all others
     transformOutputKey(output),
     "t-eb3d756a9b44f2be3365aeb44d77279be1760db681a8ce3792bda5e38e3a38e8",
   );
-  // Even two downloads under one version can differ.
-  const refetched = ["1", "2"].map((digit) =>
-    transformOutputKey({ ...output, refetchedSha256: digit.repeat(64) }),
+  const redone = [0, 1].map((redoRun) =>
+    transformOutputKey({ ...output, redoRun }),
   );
-  assert.equal(new Set([transformOutputKey(output), ...refetched]).size, 3);
+  assert.equal(new Set([transformOutputKey(output), ...redone]).size, 3);
 });
 
 test("nothing is redone unless an operator asks", async (t) => {

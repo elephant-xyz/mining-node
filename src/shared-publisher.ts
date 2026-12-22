@@ -417,6 +417,9 @@ export function countOutputs(
   return (last ?? -1) + 1;
 }
 
+/** As in the index `publications_redone`. */
+const isRedone = sql`${publications.lineage} ->> 'redoRun' IS NOT NULL`;
+
 /** How many of a group's first outputs only replace an earlier one. */
 export const countRedone = (
   db: CountyDb,
@@ -429,7 +432,7 @@ export const countRedone = (
       publications,
       and(
         outputsOf(group, configCommit),
-        sql`${publications.redone}`,
+        isRedone,
         before === undefined ? undefined : lt(publications.position, before),
       ),
     )
@@ -806,7 +809,7 @@ export function sharedPublisher(deps: {
           transformId: entry.producer.transformId,
           publicationGroup,
           inputArchiveId: entry.lineage.inputArchiveId,
-          refetchedSha256: entry.lineage.refetchedSha256,
+          redoRun: entry.lineage.redoRun,
         },
         check,
       );
