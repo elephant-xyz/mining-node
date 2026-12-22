@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -26,6 +25,7 @@ import { sourceArtifactKey } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
+import { freePorts } from "./free-ports.ts";
 
 const durableSourcePath = (root: string, record: AcquiredRecord) =>
   join(
@@ -1609,7 +1609,8 @@ process.exit(2);
   await fleet.reconcile(ctx);
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    // The assembler is asked too and waits until its sources are complete.
+    ["franklin~county_roll", `39049~parcels~${COMMIT_A}`],
   );
   const firstAdvance = ctx.sent[0].input;
 
@@ -1676,7 +1677,7 @@ process.exit(2);
   );
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    ["franklin~county_roll", `39049~parcels~${COMMIT_B}`],
   );
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
   assert.equal(preparedRecords.length, 2);
@@ -2392,7 +2393,7 @@ test(
   { skip: !restateBinary, timeout: 60000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "restate-plan-"));
-    const port = randomInt(25000, 45000);
+    const port = await freePorts();
     const ingress = "http://127.0.0.1:" + port;
     const admin = "http://127.0.0.1:" + (port + 1);
     const toml = (await readFile("deploy/restate.toml", "utf8"))

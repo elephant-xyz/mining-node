@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, randomInt } from "node:crypto";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   mkdir,
@@ -42,6 +42,7 @@ import {
 } from "../src/publication-handoff.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
+import { freePorts } from "./free-ports.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
 export type ServiceDef = { name: string; object?: Record<string, HandlerFn> };
@@ -1051,7 +1052,7 @@ export async function startRestate(
   binary: string,
   root: string,
 ) {
-  const port = randomInt(25000, 44000);
+  const port = await freePorts();
   const ingress = "http://127.0.0.1:" + port;
   const admin = "http://127.0.0.1:" + (port + 1);
   const toml = (await readFile("deploy/restate.toml", "utf8"))
