@@ -293,22 +293,11 @@ export function parseCountyPlan(
 const CLI_PLAN_EXEC_PREFIX = "Unsupported or failed CLI prepare --plan:";
 
 /**
- * Whether an error thrown by `planCounty` (or CLI resolution before it) looks
- * like a transient execution/network failure rather than a deterministic
- * manifest or schema incompatibility.
+ * Whether an error thrown by `planCounty` looks like a transient CLI execution
+ * failure rather than a deterministic manifest or schema incompatibility.
  */
 export const isTransientPlanError = (message: string) =>
-  message.startsWith(CLI_PLAN_EXEC_PREFIX) ||
-  (!message.startsWith("CLI prepare --plan ") &&
-    !message.startsWith("Malformed CLI prepare --plan") &&
-    !message.startsWith("Unexpected CLI prepare operation") &&
-    !message.startsWith("Plan ") &&
-    !message.startsWith("Unknown group in plan") &&
-    !message.startsWith("Dataset ") &&
-    !message.startsWith("Multi-source dataset ") &&
-    !message.startsWith("Transform ") &&
-    !message.startsWith("A transform ") &&
-    !message.startsWith("Publication references "));
+  message.startsWith(CLI_PLAN_EXEC_PREFIX);
 
 export async function planCounty(
   cli: Cli,

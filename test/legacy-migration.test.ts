@@ -22,6 +22,7 @@ import {
   LEGACY_ADOPTED_REASON,
   LEGACY_MIGRATED_RUN,
 } from "../src/legacy-migration.ts";
+import { continues } from "../src/mining-worker.ts";
 import { writeJson } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import { openSettings } from "../src/settings.ts";
@@ -1024,4 +1025,137 @@ counties:
     }),
     /already migrated independently/,
   );
+
+  // `continues()` stops prepare workers when fleet verdict is "migrating"
+  // while letting transform drain continue.
+  const countyObj = { ...entry.config, county: entry.name };
+  assert.equal(
+    continues(
+      { counties: { [entry.name]: "migrating" } },
+      countyObj,
+      "prepare",
+    ),
+    false,
+  );
+  assert.equal(
+    continues(
+      { counties: { [entry.name]: "migrating" } },
+      countyObj,
+      "transform",
+    ),
+    true,
+  );
+});
+
+test("commitLegacyDbMigration re-seeds fresh rows on retry after a failed commit even under a newer configCommit", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "legacy-reseed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "data");
+  const listPath = join(dir, "jefferson.csv");
+  const row1 = JSON.stringify({ parcel_id: "0100000000000001" });
+  const row2 = JSON.stringify({ parcel_id: "0100000000000002" });
+  await writeFile(listPath, "parcel_id\n0100000000000001\n0100000000000002\n");
+
+  const prepDir = join(root, "prepare", "jefferson-county", "county");
+  await mkdir(join(prepDir, ".completed"), { recursive: true });
+  await writeFile(
+    join(prepDir, ".completed", "list-fetched.jsonl"),
+    `${row1}\n`,
+  );
+
+  const cfg = readConfig(`nodeId: studio
+heartbeat: false
+storage:
+  provider: filesystem
+  root: ${join(dir, "archive")}
+counties:
+  jefferson-county:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-county
+    hosts: [jeffersonexpress.capturecama.com]
+    dataGroup: County
+    prepare:
+      source: jeffersonexpress.capturecama.com
+      list: ${listPath}
+    pacing: { minGapMs: 100, concurrency: 1 }
+`);
+  const entry = {
+    name: "jefferson-county",
+    config: cfg.counties["jefferson-county"] as Exclude<
+      (typeof cfg.counties)[string],
+      { dataGroups: string[] }
+    >,
+  };
+  const makeProbe = (commit: string) =>
+    buildLegacyMigrationCandidate({
+      cfg,
+      rawConfig: {
+        nodeId: "studio",
+        heartbeat: false,
+        storage: { provider: "filesystem", root: join(dir, "archive") },
+        counties: {
+          "jefferson-county": {
+            enabled: true,
+            owner: "studio",
+            state: "AL",
+            site: "jefferson-county",
+            hosts: ["jeffersonexpress.capturecama.com"],
+            dataGroup: "County",
+            prepare: {
+              source: "jeffersonexpress.capturecama.com",
+              list: listPath,
+            },
+            pacing: { minGapMs: 100, concurrency: 1 },
+          },
+        },
+      },
+      canonical: {
+        state: "AL",
+        county: "jefferson",
+        scriptCounty: "Jefferson",
+        fips: "01073",
+      },
+      entries: [entry],
+      headSha: commit,
+      countyTreeSha: TREE_1,
+      cli: async () => ({
+        ok: true,
+        report: planReport(jeffersonPlan(["County"], commit)),
+      }),
+    });
+
+  // First attempt seeds row1 under COMMIT_A (simulating failure after DB seed).
+  const first = await makeProbe(COMMIT_A);
+  assert.equal(first.kind, "candidate");
+  await commitLegacyDbMigration({
+    root,
+    candidate: first.candidate,
+    snapshots: {},
+  });
+
+  // Meanwhile legacy fetched row2 and a new commit landed on main.
+  const COMMIT_NEW = "b".repeat(40);
+  await writeFile(
+    join(prepDir, ".completed", "list-fetched.jsonl"),
+    `${row1}\n${row2}\n`,
+  );
+  const second = await makeProbe(COMMIT_NEW);
+  assert.equal(second.kind, "candidate");
+  await commitLegacyDbMigration({
+    root,
+    candidate: second.candidate,
+    snapshots: {},
+  });
+
+  const db = openCountyDb(root, "01073");
+  t.after(() => db.$client.close());
+  assert.equal(db.select().from(countyTable).get()?.configCommit, COMMIT_NEW);
+  const newRecs = db
+    .select()
+    .from(records)
+    .all()
+    .filter((r) => r.configCommit === COMMIT_NEW);
+  assert.deepEqual(newRecs.map((r) => r.row).sort(), [row1, row2]);
 });

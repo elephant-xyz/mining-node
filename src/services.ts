@@ -810,7 +810,7 @@ export function services(
         ): Promise<void> => {
           const key = name + "-" + stage;
           ctx.clear("busy:cli:" + key);
-          const paused = await ctx.get<boolean>("legacyPause:" + name);
+          const paused = Boolean(await ctx.get("legacyPause:" + name));
           if (again && (!paused || stage === "transform"))
             ctx.clear("after:" + key);
           if (fetched) ctx.clear("after:" + name + "-transform");
@@ -824,8 +824,7 @@ export function services(
           { name }: { name: string },
         ): Promise<void> => {
           ctx.clear("publishing:" + name);
-          if (await ctx.get<boolean>("legacyPause:" + name))
-            await queueReconcile(ctx);
+          if (await ctx.get("legacyPause:" + name)) await queueReconcile(ctx);
         },
       ),
       done: r.handlers.object.exclusive(
@@ -834,7 +833,7 @@ export function services(
           ctx: r.ObjectContext,
           { name, again }: { name: string; again: boolean },
         ): Promise<void> => {
-          if (await ctx.get<boolean>("legacyPause:" + name)) {
+          if (await ctx.get("legacyPause:" + name)) {
             ctx.set("busy:" + name, "migrating");
             await queueReconcile(ctx);
             return;
@@ -1281,7 +1280,7 @@ export function services(
           lastFleet?.version === runningVersion && !lastFleet.draining;
         if (versionSettled) {
           const REJECT_TTL_MS = 3_600_000;
-          const MAX_DRAIN_FAILS = 3;
+          const MAX_PAUSE_MS = 12 * 3_600_000;
           const now = await ctx.date.now();
           const armedPauses = new Set<string>();
           const releasePause = async (entryName: string) => {
@@ -1290,7 +1289,6 @@ export function services(
             ctx.clear(`after:${entryName}-publish`);
             ctx.clear("publishNudge:" + entryName);
             ctx.clear("migrDrainSent:" + entryName);
-            ctx.clear("migrDrainFails:" + entryName);
             if ((await ctx.get("busy:" + entryName)) === "migrating")
               ctx.clear("busy:" + entryName);
           };
@@ -1317,10 +1315,6 @@ export function services(
               );
               if (adopting || existing?.fingerprint !== fingerprint) continue;
               const plan = existing.plan;
-              const savedTree = await ctx.get<{
-                configCommit: string;
-                treeSha: string;
-              }>("cliConfigTree:" + name);
               const rejected = await ctx.get<{
                 treeSha: string;
                 until: number;
@@ -1331,41 +1325,38 @@ export function services(
                 "check-cli-config:" + name,
                 async () => {
                   try {
+                    // ponytail: watcher caches main head for 15 min without an
+                    // ancestry check; if a county was manually replanned at a
+                    // newer commit during that window, adoptConfig preserves
+                    // progress and moves forward on the next cache refresh.
                     const tree = await cliConfigs.countyTree(
                       plan.state,
                       plan.scriptCounty,
                     );
-                    if (!tree) return null;
-                    if (tree.headSha === plan.configCommit)
-                      return { sameTree: tree.countyTreeSha };
-                    const pinnedTreeSha =
-                      savedTree?.configCommit === plan.configCommit
-                        ? savedTree.treeSha
-                        : await cliConfigs.countyTreeAtCommit(
-                            plan.configCommit,
-                            plan.state,
-                            plan.scriptCounty,
-                          );
-                    if (!pinnedTreeSha) return null;
-                    if (pinnedTreeSha === tree.countyTreeSha)
-                      return { sameTree: tree.countyTreeSha };
+                    if (!tree || tree.headSha === plan.configCommit)
+                      return null;
+                    const pinnedTreeSha = await cliConfigs.countyTreeAtCommit(
+                      plan.configCommit,
+                      plan.state,
+                      plan.scriptCounty,
+                    );
+                    if (!pinnedTreeSha || pinnedTreeSha === tree.countyTreeSha)
+                      return null;
                     if (activeRejectedTree === tree.countyTreeSha) return null;
-                    let cli: Awaited<
-                      ReturnType<typeof resolveSharedCli>
-                    >["cli"];
-                    let nextPlan: CountyPlan;
+                    const { cli } = await resolveSharedCli();
                     try {
-                      ({ cli } = await resolveSharedCli());
-                      nextPlan = await planCounty(
+                      const nextPlan = await planCounty(
                         pinnedCli(cli, tree.headSha),
                         name,
                         c,
                       );
+                      await validatePlannedCounty(cfg, name, c, nextPlan);
+                      return { nextPlan };
                     } catch (e) {
                       const msg = errText(e);
                       if (!isTransientPlanError(msg)) {
                         console.warn(
-                          `Skipping incompatible cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
+                          `Skipping cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
                           msg,
                         );
                         return { rejectedTreeSha: tree.countyTreeSha };
@@ -1376,16 +1367,6 @@ export function services(
                       );
                       return null;
                     }
-                    try {
-                      await validatePlannedCounty(cfg, name, c, nextPlan);
-                    } catch (e) {
-                      console.warn(
-                        `Skipping cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
-                        errText(e),
-                      );
-                      return { rejectedTreeSha: tree.countyTreeSha };
-                    }
-                    return { nextPlan, treeSha: tree.countyTreeSha };
                   } catch (e) {
                     console.warn(
                       `Deferring cli-configurations check for ${name}:`,
@@ -1396,16 +1377,7 @@ export function services(
                 },
               );
               if (!refreshed) continue;
-              if ("sameTree" in refreshed) {
-                if (
-                  savedTree?.configCommit !== plan.configCommit ||
-                  savedTree.treeSha !== refreshed.sameTree
-                )
-                  ctx.set("cliConfigTree:" + name, {
-                    configCommit: plan.configCommit,
-                    treeSha: refreshed.sameTree,
-                  });
-              } else if ("rejectedTreeSha" in refreshed) {
+              if ("rejectedTreeSha" in refreshed) {
                 ctx.set("cliConfigRejected:" + name, {
                   treeSha: refreshed.rejectedTreeSha,
                   until: now + REJECT_TTL_MS,
@@ -1414,10 +1386,6 @@ export function services(
                 ctx.set("adopting:" + name, {
                   plan: refreshed.nextPlan,
                   fingerprint,
-                });
-                ctx.set("cliConfigTree:" + name, {
-                  configCommit: refreshed.nextPlan.configCommit,
-                  treeSha: refreshed.treeSha,
                 });
                 ctx.clear("cliConfigRejected:" + name);
                 await queueReconcile(ctx);
@@ -1546,24 +1514,48 @@ export function services(
                 }
                 if (archiveSettling) continue;
 
-                // Wait for any already-running legacy worker to finish while
-                // holding the pause on new legacy fetches/nudges.
-                const armPause = async () => {
-                  for (const entry of candidate.entries) {
-                    armedPauses.add(entry.name);
-                    counties[entry.name] = "migrating";
-                    ctx.set("legacyPause:" + entry.name, true);
-                    if (entry.config.prepare) {
-                      ctx.set(`after:${entry.name}-prepare`, now + 86400000);
-                      ctx.set(`after:${entry.name}-publish`, now + 86400000);
-                    } else {
-                      if ((await ctx.get("busy:" + entry.name)) !== true)
-                        ctx.set("busy:" + entry.name, "migrating");
-                      ctx.set("publishNudge:" + entry.name, now + 86400000);
-                    }
+                // Check pause deadline so a permanently stuck drain or pending
+                // check never holds fetching and publishing indefinitely.
+                let pauseExpired = false;
+                for (const entry of candidate.entries) {
+                  const rawPause = await ctx.get<number | boolean>(
+                    "legacyPause:" + entry.name,
+                  );
+                  const since = typeof rawPause === "number" ? rawPause : now;
+                  if (now - since > MAX_PAUSE_MS) {
+                    pauseExpired = true;
+                    break;
                   }
-                };
-                await armPause();
+                }
+                if (pauseExpired) {
+                  ctx.set("legacyMigrRejected:" + fips, {
+                    treeSha: candidate.countyTreeSha,
+                    digest,
+                    until: now + REJECT_TTL_MS,
+                  });
+                  ctx.clear("legacyMigrCandidate:" + fips);
+                  continue;
+                }
+
+                // Hold the pause on new legacy fetches/nudges while waiting
+                // for in-flight workers and draining untransformed downloads.
+                for (const entry of candidate.entries) {
+                  armedPauses.add(entry.name);
+                  counties[entry.name] = "migrating";
+                  const existingPause = await ctx.get<number | boolean>(
+                    "legacyPause:" + entry.name,
+                  );
+                  if (typeof existingPause !== "number")
+                    ctx.set("legacyPause:" + entry.name, now);
+                  if (entry.config.prepare) {
+                    ctx.set(`after:${entry.name}-prepare`, now + 86400000);
+                    ctx.set(`after:${entry.name}-publish`, now + 86400000);
+                  } else {
+                    if ((await ctx.get("busy:" + entry.name)) !== true)
+                      ctx.set("busy:" + entry.name, "migrating");
+                    ctx.set("publishNudge:" + entry.name, now + 86400000);
+                  }
+                }
 
                 let legacyBusy = false;
                 for (const entry of candidate.entries) {
@@ -1670,26 +1662,10 @@ export function services(
                       } else if (
                         sentAt &&
                         lastAttempt >= sentAt &&
-                        pubStatus.stage === "blocked"
+                        (pubStatus.stage === "blocked" ||
+                          pubStatus.stage === "failed")
                       ) {
                         blockedRaw = true;
-                        break;
-                      } else if (
-                        sentAt &&
-                        lastAttempt >= sentAt &&
-                        pubStatus.stage === "failed"
-                      ) {
-                        ctx.clear("migrDrainSent:" + entry.name);
-                        const fails =
-                          ((await ctx.get<number>(
-                            "migrDrainFails:" + entry.name,
-                          )) ?? 0) + 1;
-                        ctx.set("migrDrainFails:" + entry.name, fails);
-                        if (fails >= MAX_DRAIN_FAILS) {
-                          blockedRaw = true;
-                          break;
-                        }
-                        deferredRaw = true;
                         break;
                       } else {
                         ctx.set("migrDrainSent:" + entry.name, now);
@@ -1713,8 +1689,8 @@ export function services(
                 }
                 if (drainingRaw || deferredRaw) continue;
 
-                // Phase 2: Snapshot prepare cursors, seed county DB, write
-                // adoption hints, and atomically update settings.
+                // Phase 2: Snapshot prepare cursors, check owner marker before
+                // seeding DB, write adoption hints, and update settings.
                 for (const entry of candidate.entries) {
                   if (!entry.config.prepare) continue;
                   const prepareStatus =
@@ -1744,25 +1720,28 @@ export function services(
                   "commit-legacy-migration:" + fips,
                   async () => {
                     try {
+                      // Check owner marker before writing the county DB so a
+                      // conflict never leaves a half-migrated DB behind.
+                      const assigned = await archive.get(
+                        ownerKey(candidate.targetName),
+                      );
+                      if (
+                        assigned &&
+                        !assigned.equals(ownerMarker(candidate.checkedCounty))
+                      )
+                        throw Error(
+                          "Owner marker mismatch for " + candidate.targetName,
+                        );
                       await commitLegacyDbMigration({
                         root,
                         candidate,
                         snapshots,
                         now,
                       });
-                      const assigned = await archive.get(
-                        ownerKey(candidate.targetName),
-                      );
                       if (!assigned)
                         await archive.put(
                           ownerKey(candidate.targetName),
                           ownerMarker(candidate.checkedCounty),
-                        );
-                      else if (
-                        !assigned.equals(ownerMarker(candidate.checkedCounty))
-                      )
-                        throw Error(
-                          "Owner marker mismatch for " + candidate.targetName,
                         );
                       await options.migrateLegacySettings!({
                         remove: entryNames,
@@ -1805,10 +1784,6 @@ export function services(
                   plan: candidate.plan,
                   fingerprint: fp,
                 });
-                ctx.set("cliConfigTree:" + candidate.targetName, {
-                  configCommit: candidate.plan.configCommit,
-                  treeSha: candidate.countyTreeSha,
-                });
                 ctx.clear("legacyMigrRejected:" + fips);
                 ctx.clear("legacyMigrCandidate:" + fips);
                 for (const oldName of entryNames) {
@@ -1825,8 +1800,8 @@ export function services(
           }
 
           // Sweep any legacyPause:* not actively armed on this pass (e.g.
-          // unsettled archive queue, rejected/failed migration, removed entry,
-          // shrunk subset, or cliConfigurations flipped to false).
+          // unsettled archive queue, rejected/failed migration, expired pause,
+          // removed entry, shrunk subset, or cliConfigurations flipped false).
           let releasedAny = false;
           for (const key of await ctx.stateKeys()) {
             if (!key.startsWith("legacyPause:")) continue;

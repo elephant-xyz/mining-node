@@ -709,26 +709,23 @@ export async function commitLegacyDbMigration(o: {
     }
   }
 
-  // 3. Guard against clobbering an independently migrated county DB.
+  // 3. Guard against clobbering an independently migrated county DB. If our own
+  // earlier legacy-migration attempt created this DB (marker file present),
+  // re-seed cleanly so newer rows/cursors or a newer configCommit are captured.
   const markerPath = legacySeedMarkerPath(root, fips);
-  const seedFingerprint = sha256Hex(
-    JSON.stringify({
-      configCommit: plan.configCommit,
-      entries: entries.map((e) => e.name).sort(),
-    }),
-  );
   const db = openCountyDb(root, fips);
   try {
     const existingCounty = db.select().from(countyTable).get();
     if (existingCounty?.migratedAt) {
-      const priorMarker = await readJson<{ fingerprint?: string } | null>(
+      const priorMarker = await readJson<{ legacySeeded?: boolean } | null>(
         markerPath,
         null,
       );
-      if (priorMarker?.fingerprint === seedFingerprint) return;
-      throw Error(
-        `County database ${fips} was already migrated independently; refusing unattended legacy overwrite`,
-      );
+      if (!priorMarker?.legacySeeded) {
+        throw Error(
+          `County database ${fips} was already migrated independently; refusing unattended legacy overwrite`,
+        );
+      }
     }
 
     db.transaction(
@@ -847,7 +844,8 @@ export async function commitLegacyDbMigration(o: {
     }
 
     await writeJson(markerPath, {
-      fingerprint: seedFingerprint,
+      legacySeeded: true,
+      configCommit: plan.configCommit,
       migratedAt: now,
     });
     db.update(countyTable)

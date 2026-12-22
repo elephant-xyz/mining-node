@@ -56,7 +56,7 @@ export function continues(fleet: FleetStatus | null, c: County, stage: Stage) {
     return false;
   return (
     stage !== "prepare" ||
-    !["challenge", "cooldown", "disk-pressure"].includes(verdict)
+    !["challenge", "cooldown", "disk-pressure", "migrating"].includes(verdict)
   );
 }
 export type Completion = {
