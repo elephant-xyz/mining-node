@@ -24,6 +24,8 @@ import {
   COMMIT_A,
   startRestate,
   createRuntimeHarness,
+  markCountyMigrated,
+  seedRecords,
   openGate,
   pinalConfig,
   pinalPlan,
@@ -895,36 +897,15 @@ test("HarvestFleet preserves in-progress shared and legacy acquisitions under su
   assert.equal(h.sent.filter((m) => m.to === "SourceWorker").length, 0);
   assert.equal(h.sent.filter((m) => m.to === "HarvestCounty").length, 0);
 
-  // Record ready transform work through DatasetTracker's public API and confirm HarvestFleet
-  // still dispatches TransformWorker while source acquisitions remain paused.
-  await h.invoke(
-    "DatasetTracker",
-    `04021~parcel_detail~${COMMIT_A}`,
-    "recordPassThrough",
-    {
-      meta: {
-        county: {
-          state: "AZ",
-          county: "Pinal",
-          scriptCounty: "pinal",
-          fips: "04021",
-        },
-        datasetId: "parcel_detail",
-        configCommit: COMMIT_A,
-        sources: ["assessor"],
-        transforms: [
-          { transformId: "county", publicationGroup: "County" },
-          { transformId: "tax", publicationGroup: "Tax" },
-          { transformId: "sales_history", publicationGroup: "Sales History" },
-        ],
-      },
-      archiveId: "arc-1",
-    },
+  // Records that were already fetched are still processed.
+  markCountyMigrated(workRoot, "pinal", cfg);
+  const db = runtime.countyDbs.get("04021");
+  await seedRecords(archiveRoot, db, plan, ["P-1"]);
+  await h.invoke("HarvestFleet", "studio", "feed");
+  assert.deepEqual(
+    h.sent.map((m) => m.to),
+    ["RecordFeeder"],
   );
-  h.advanceClock(60_000);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
-  assert.equal(h.sent.filter((m) => m.to === "SourceWorker").length, 0);
-  assert.equal(h.sent.filter((m) => m.to === "TransformWorker").length, 3);
 });
 
 test(

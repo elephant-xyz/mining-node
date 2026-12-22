@@ -147,8 +147,6 @@ export function storeCatchUp(
       sha256,
       bytes,
       fetchedCommit: sql`${records.configCommit}`,
-      // A transform that still works on the old ZIP must not count for this one.
-      runs: sql`${records.runs} + 1`,
       cleanupPhase: null,
       cleanupAttempt: null,
       cleanupAlreadyMissing: null,

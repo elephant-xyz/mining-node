@@ -25,6 +25,7 @@ import {
   validatePlannedCounty,
   type CountyPlan,
 } from "../src/county-plan.ts";
+import { countyDbs } from "../src/county-db.ts";
 import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
@@ -37,12 +38,11 @@ import {
   fakePublishCli,
   fakeTransformReport,
   handleFakeFetch,
-  markMigrated,
+  markCountyMigrated,
   pacing,
   pinalPlan,
   pinalPlanReport,
   setupSharedNode,
-  standInRecordFeeder,
   startRestate,
   validateOk,
 } from "./shared-input-harness.ts";
@@ -427,11 +427,15 @@ const PROXY_ENV_KEYS = [
 
 async function tick(h: ReturnType<typeof createRuntimeHarness>, ms = 0) {
   if (ms) h.advanceClock(ms);
+  let feed: (typeof h.sent)[number] | undefined;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   for (let i = 0; i < 60 && h.sent.length; i++) {
     const msg = h.sent.shift()!;
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
+    // Watching for records takes a minute, which would upset the schedule.
+    if (msg.to === "RecordFeeder") feed = msg;
+    else await h.invoke(msg.to, msg.key, msg.method, msg.input);
   }
+  return feed;
 }
 
 async function fakeList(args: string[], row: Record<string, unknown>) {
@@ -461,8 +465,7 @@ const workerStatus = (
     "status",
   ) as Promise<SourceWorkerStatus>;
 
-// Runs again once fetching and transforms use the county database.
-test.skip("SourceWorker wires explicit --source-proxy only to proxied prepare list and fetch (normal and bulk) without leaking to params, env, other sources, assembly, transform, or publish", async (t) => {
+test("SourceWorker wires explicit --source-proxy only to proxied prepare list and fetch (normal and bulk) without leaking to params, env, other sources, assembly, transform, or publish", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-proxy-wire-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const listPath = join(root, "direct.csv");
@@ -628,7 +631,8 @@ test.skip("SourceWorker wires explicit --source-proxy only to proxied prepare li
     { "mac-studio": { url: proxyUrl } },
   );
 
-  await tick(h);
+  const feed = await tick(h);
+  await h.invoke("RecordFeeder", feed!.key, "run", feed!.input);
   // Advance clock so scheduled dry-run publishers run too.
   await tick(h, 65_000);
 
@@ -1033,6 +1037,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   const beat = heartbeats(
     "http://127.0.0.1:18080",
     async () => hbCfg,
+    countyDbs(root),
     "hb-key",
     fakeFetch,
   );
@@ -1065,7 +1070,7 @@ test("route outage is observable, backs off exponentially without spinning or st
 
   // Route returns healthy; advance past 2nd backoff (t+195s): automatic recovery!
   routeHealthy = true;
-  await tick(h, 65_000);
+  const feed = await tick(h, 65_000);
 
   const sRecovered = await workerStatus(h, "sacramento", "proxied_feed");
   assert.equal(sRecovered.error, undefined);
@@ -1074,6 +1079,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   assert.equal(sRecovered.prepared, 2);
   assert.equal(sRecovered.cursor, "2026-11-30");
 
+  await h.invoke("RecordFeeder", feed!.key, "run", feed!.input);
   sentBeats.length = 0;
   await beat();
   const recoveredCountyBeat = sentBeats.find((b) => b.data_group === "county");
@@ -1528,8 +1534,7 @@ process.exit(2);
       root,
     );
     const cfg = readConfig(await readFile(configPath, "utf8"));
-    markMigrated(root, "pinal", cfg);
-    await standInRecordFeeder(t, admin);
+    markCountyMigrated(root, "pinal", cfg);
     const app = await start({
       config: configPath,
       admin,

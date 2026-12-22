@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { createServer } from "node:http2";
-import type { AddressInfo } from "node:net";
 import {
   mkdir,
   mkdtemp,
@@ -17,20 +15,24 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
+import { and, asc, eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
   readConfig,
   type Config,
   type SharedInputCountyConfig,
 } from "../src/config.ts";
-import { openCountyDb } from "../src/county-db.ts";
+import { openCountyDb, type CountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import { county as countyTable } from "../src/county-schema.ts";
-import { canonicalCounty } from "../src/fips.ts";
+import { county, publications, records, steps } from "../src/county-schema.ts";
 import {
+  assembleConsumerId,
   assembledArchiveKey,
   sourceArchiveKey,
   sourceArtifactKey,
+  sourceConsumersFromPlan,
+  sourceRecordKey,
+  transformConsumerId,
   type CanonicalCounty,
   type DatasetTrackerStatus,
   type InputArchiveStatus,
@@ -44,8 +46,12 @@ import {
 import type { AtlasClient, Cli, CountyPage } from "../src/mortgage-publish.ts";
 import {
   publicationHandoffKey,
+  validateHandoffInput,
   type PublicationHandoffPage,
+  type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
+import { countOutputs } from "../src/shared-publisher.ts";
+import { canonicalCounty } from "../src/fips.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
@@ -67,6 +73,8 @@ export type HarnessHooks = {
     key: string,
     name: string,
   ) => Promise<void> | void;
+  /** Runs a step twice, as after a crash that lost its journal entry. */
+  repeatRun?: (service: string, name: string) => boolean;
   beforeInvoke?: (service: string, key: string, method: string) => void;
   onGet?: (service: string, key: string, stateKey: string) => void;
 };
@@ -81,18 +89,16 @@ export const openGate = () => ({
   challenge: async () => {},
 });
 
+// Lets Restate's own combinators work on the fake context's results.
+const durable = <T>(result: Promise<T>) => r.RestatePromise.resolve(result);
+
 export function createRuntimeHarness(
   definitions: ServiceDef[],
   hooks?: HarnessHooks,
 ) {
-  const byName = new Map([
-    // Delete once record-workflow.ts registers the real one.
-    ["RecordFeeder", { run: async () => null }] as const,
-    ...definitions.flatMap((d) => {
-      const handlers = d.object ?? d.workflow;
-      return handlers ? [[d.name, handlers] as const] : [];
-    }),
-  ]);
+  const byName = new Map(
+    definitions.map((d) => [d.name, (d.object ?? d.workflow)!]),
+  );
   const stores = new Map<string, Map<string, unknown>>();
   const sent: {
     to: string;
@@ -102,6 +108,7 @@ export function createRuntimeHarness(
     delayMs?: number;
   }[] = [];
   let now = Date.parse("2026-12-19T10:00:00Z");
+  let runningSteps = 0;
 
   const makeCtx = (service: string, key: string) => {
     const id = service + "::" + key;
@@ -116,25 +123,23 @@ export function createRuntimeHarness(
         new Proxy(
           {},
           {
-            get:
-              (_t, method: string) =>
-              async (input: unknown, opts?: unknown) => {
-                guard(record ? "objectSendClient" : "objectClient");
-                if (record) {
-                  const delayMs = (
-                    opts as { getOpts?: () => { delay?: number } } | undefined
-                  )?.getOpts?.().delay;
-                  sent.push({
-                    to: def.name,
-                    key: target,
-                    method,
-                    input,
-                    ...(typeof delayMs === "number" ? { delayMs } : {}),
-                  });
-                  return null;
-                }
-                return invoke(def.name, target, method, input);
-              },
+            get: (_t, method: string) => (input: unknown, opts?: unknown) => {
+              guard(record ? "objectSendClient" : "objectClient");
+              if (record) {
+                const delayMs = (
+                  opts as { getOpts?: () => { delay?: number } } | undefined
+                )?.getOpts?.().delay;
+                sent.push({
+                  to: def.name,
+                  key: target,
+                  method,
+                  input,
+                  ...(typeof delayMs === "number" ? { delayMs } : {}),
+                });
+                return null;
+              }
+              return durable(invoke(def.name, target, method, input));
+            },
           },
         );
     return {
@@ -162,18 +167,34 @@ export function createRuntimeHarness(
           return now;
         },
       },
-      run: async (name: string, fn: () => Promise<unknown>) => {
+      run: (name: string, fn: () => Promise<unknown>) => {
         guard("run");
-        await hooks?.beforeRun?.(service, key, name);
-        inRun = true;
-        let out: unknown;
-        try {
-          out = await fn();
-        } finally {
-          inRun = false;
-        }
-        await hooks?.afterRun?.(service, key, name);
-        return out;
+        const step = async () => {
+          await hooks?.beforeRun?.(service, key, name);
+          inRun = true;
+          runningSteps++;
+          let out: unknown;
+          try {
+            if (hooks?.repeatRun?.(service, name)) await fn();
+            out = await fn();
+          } finally {
+            inRun = false;
+            runningSteps--;
+          }
+          await hooks?.afterRun?.(service, key, name);
+          return out;
+        };
+        return durable(step());
+      },
+      // Fake time stands still while a step runs, however slow the machine is.
+      sleep: (ms: number) => {
+        guard("sleep");
+        const pass = async () => {
+          do await wait(1);
+          while (runningSteps);
+          now += ms;
+        };
+        return durable(pass());
       },
       objectClient: makeClient(false),
       workflowClient: makeClient(false),
@@ -412,20 +433,23 @@ export function fakeAssembleReport(params: {
 export const writeOwner = (file: string, nodeId = "studio", generation = 1) =>
   writeFile(file, JSON.stringify({ nodeId, generation }));
 
-/** As the one-time migration leaves a county: ready for the new workers. */
-export function markMigrated(root: string, name: string, cfg: Config) {
-  const { state } = cfg.counties[name];
-  const { fips, county, scriptCounty } = canonicalCounty(
-    name,
-    cfg.counties[name],
-  );
-  const db = openCountyDb(root, fips);
-  db.insert(countyTable)
-    .values({ fips, state, county, scriptCounty, migratedAt: 1 })
-    .onConflictDoNothing()
+/** Counties work only after their old progress has been moved. */
+export function markMigrated(root: string, target: CanonicalCounty) {
+  const db = openCountyDb(root, target.fips);
+  const migratedAt = Date.parse("2026-12-19T09:00:00Z");
+  db.insert(county)
+    .values({ ...target, migratedAt })
+    .onConflictDoUpdate({ target: county.fips, set: { migratedAt } })
     .run();
   db.$client.close();
 }
+
+/** The same for a county of the configuration. */
+export const markCountyMigrated = (root: string, name: string, cfg: Config) =>
+  markMigrated(root, {
+    state: cfg.counties[name].state,
+    ...canonicalCounty(name, cfg.counties[name]),
+  });
 
 export async function setupSharedNode(
   root: string,
@@ -450,7 +474,11 @@ export async function setupSharedNode(
   await mkdir(join(root, "progress", "owners"), { recursive: true });
   const ownerFile = join(root, "progress", "owners", `${countyName}.json`);
   await writeOwner(ownerFile);
-  markMigrated(root, countyName, cfg);
+  const c = {
+    ...(cfg.counties[countyName] as SharedInputCountyConfig),
+    county: countyName,
+  };
+  markCountyMigrated(root, countyName, cfg);
   const runtime = services(
     cfg,
     "http://127.0.0.1:18080",
@@ -467,10 +495,6 @@ export async function setupSharedNode(
     runtime.definitions as unknown as ServiceDef[],
     hooks,
   );
-  const c = {
-    ...(cfg.counties[countyName] as SharedInputCountyConfig),
-    county: countyName,
-  };
   return { cfg, c, h, ownerFile, runtime };
 }
 
@@ -751,9 +775,43 @@ export function pinalCountyCfg(
   };
 }
 
+/** Adds validated outputs at the next positions, as finished transforms do. */
+export function writePublications(
+  root: string,
+  outputs: RecordValidatedOutputInput[],
+) {
+  const { county } = outputs[0];
+  markMigrated(root, county);
+  const db = openCountyDb(root, county.fips);
+  const ids = db.transaction((tx) =>
+    outputs.map(({ county: _county, archive, producer, ...rest }) => {
+      const ids = validateHandoffInput(
+        publicationHandoffKey(county.fips, rest.publicationGroup),
+        { county, archive, producer, ...rest },
+      );
+      tx.insert(publications)
+        .values({
+          ...rest,
+          ...ids,
+          ...archive,
+          ...producer,
+          listedUnder: rest.configCommit,
+          position: countOutputs(db, rest.publicationGroup, rest.configCommit),
+          recordedAt: Date.parse("2026-12-19T10:00:00Z"),
+        })
+        .onConflictDoNothing()
+        .run();
+      return ids;
+    }),
+  );
+  db.$client.close();
+  return ids;
+}
+
 export async function seedValidatedOutput(params: {
   root: string;
-  h: ReturnType<typeof createRuntimeHarness>;
+  /** Where the databases are, when ZIPs are stored elsewhere. */
+  dataRoot?: string;
   county?: CanonicalCounty;
   publicationGroup?: string;
   configCommit?: string;
@@ -839,46 +897,182 @@ export async function seedValidatedOutput(params: {
     },
     outLocal,
   );
-  const res = await params.h.invoke<{
-    created: boolean;
-    record: { workId: string; slotId: string };
-  }>(
-    "PublicationHandoff",
-    publicationHandoffKey(county.fips, publicationGroup),
-    "recordOutput",
-    {
-      county,
-      publicationGroup,
-      configCommit,
-      owner: "studio",
-      generation: params.generation ?? 1,
-      archive: committed.archive,
-      producer: {
-        datasetId,
-        transformId,
-        scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
-        scriptSha256: sha256(`script:${transformId}`),
-      },
-      lineage: params.assembler
-        ? {
-            inputArchiveId,
-            inputKind: "assembled",
-            assembler: params.assembler,
-            runId: params.runId,
-            recordKey: params.recordKey,
-          }
-        : {
-            inputArchiveId,
-            inputKind: "source",
-            sourceId,
-            runId: params.runId,
-            recordKey: params.recordKey,
-            recordIndex,
-          },
-      cliVersion: "2.11.0-test",
+  const output: RecordValidatedOutputInput = {
+    county,
+    publicationGroup,
+    configCommit,
+    owner: "studio",
+    generation: params.generation ?? 1,
+    archive: committed.archive,
+    producer: {
+      datasetId,
+      transformId,
+      scriptPath: `states/${county.state}/${county.scriptCounty}/transforms/${transformId}/handler.js`,
+      scriptSha256: sha256(`script:${transformId}`),
     },
-  );
-  return { ...res.record, archive: committed.archive, sourceArchivePath };
+    lineage: params.assembler
+      ? {
+          inputArchiveId,
+          inputKind: "assembled",
+          assembler: params.assembler,
+          runId: params.runId,
+          recordKey: params.recordKey,
+        }
+      : {
+          inputArchiveId,
+          inputKind: "source",
+          sourceId,
+          runId: params.runId,
+          recordKey: params.recordKey,
+          recordIndex,
+        },
+    cliVersion: "2.11.0-test",
+  };
+  const [ids] = writePublications(params.dataRoot ?? params.root, [output]);
+  return { ...ids, output, archive: committed.archive, sourceArchivePath };
+}
+
+/** A second connection to a county database that is ready for work. */
+export function openMigratedCounty(
+  t: TestContext,
+  root: string,
+  plan: CountyPlan,
+) {
+  const { fips, state, county: name, scriptCounty } = plan;
+  markMigrated(root, { fips, state, county: name, scriptCounty });
+  const db = openCountyDb(root, fips);
+  t.after(() => db.$client.close());
+  return db;
+}
+
+export type Answer = Awaited<ReturnType<Cli>>;
+
+/** A CLI whose transforms succeed unless `decide` answers for them. */
+export function transformCli(
+  decide: (
+    transform: string,
+    row: string,
+    args: string[],
+  ) => Promise<Answer | void> | Answer | void = () => {},
+) {
+  const calls: string[] = [];
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") return validateOk();
+    assert.equal(args[0], "transform");
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    calls.push(`${transform}:${row}`);
+    const answer = await decide(transform, row, args);
+    if (answer) return answer;
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
+    return fakeTransformReport(pinalMeta(transform, env));
+  };
+  return { cli, calls };
+}
+
+export const outcome = (
+  args: string[],
+  outcome: "skipped" | "rejected" | "blocked" | "retryable",
+  reason: string,
+) =>
+  fakeTransformOutcomeReport({
+    inputZip: cliFlag(args, "--input-zip"),
+    ...pinalMeta(cliFlag(args, "--transform")),
+    commit: COMMIT_A,
+    outcome,
+    reason,
+  });
+
+export const crash = (error: string) => ({
+  ok: false as const,
+  report: { error },
+});
+
+/** Reads what a test node stored for its records. */
+export const countyRows = (db: CountyDb) => ({
+  outputs: (group: string) =>
+    db
+      .select()
+      .from(publications)
+      .where(eq(publications.publicationGroup, group))
+      .orderBy(asc(publications.position))
+      .all(),
+  record: (archiveId: string) =>
+    db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
+  step: (archiveId: string, transform: string) =>
+    db
+      .select()
+      .from(steps)
+      .where(
+        and(eq(steps.archiveId, archiveId), eq(steps.transformId, transform)),
+      )
+      .get()!,
+});
+
+/** Stores fetched records the way the fetch step does: a ZIP and its steps. */
+export async function seedRecords(
+  root: string,
+  db: CountyDb,
+  plan: CountyPlan,
+  rows: (string | Buffer)[],
+  { sourceId = "assessor", runId = "run-1", firstIndex = 1 } = {},
+) {
+  const artifacts = createArtifactStore({ provider: "filesystem", root });
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const ids: string[] = [];
+  for (const [i, row] of rows.entries()) {
+    const params = {
+      fips: plan.fips,
+      configCommit: plan.configCommit,
+      sourceId,
+      runId,
+      recordIndex: firstIndex + i,
+    };
+    const archiveId = sourceArchiveKey(params);
+    const local = join(root, ".tmp-seed", archiveId + ".zip");
+    await mkdir(join(root, ".tmp-seed"), { recursive: true });
+    await writeFile(local, row);
+    const { archive } = await artifacts.putSourceArchive(params, local);
+    db.transaction((tx) => {
+      tx.insert(records)
+        .values({
+          archiveId,
+          kind: "source",
+          configCommit: plan.configCommit,
+          sourceId,
+          runId,
+          recordIndex: params.recordIndex,
+          recordKey: sourceRecordKey({ sourceId, row: String(row) }),
+          row: String(row),
+          location: archive.location,
+          sha256: archive.sha256,
+          bytes: archive.bytes,
+          registeredAt: now,
+        })
+        .run();
+      tx.insert(steps)
+        .values(
+          sourceConsumersFromPlan(plan, sourceId).map((reader) => ({
+            ...reader,
+            archiveId,
+            configCommit: plan.configCommit,
+            consumerId:
+              reader.kind === "transform"
+                ? transformConsumerId(reader.datasetId, reader.transformId)
+                : assembleConsumerId(reader.datasetId),
+            status:
+              reader.kind === "transform"
+                ? ("ready" as const)
+                : ("pending" as const),
+            attempts: 0,
+            updatedAt: now,
+          })),
+        )
+        .run();
+    });
+    ids.push(archiveId);
+  }
+  return ids;
 }
 
 export async function tmpRoot(t: TestContext, prefix: string) {
@@ -928,14 +1122,6 @@ export const taxOnlyPlan: CountyPlan = {
   transforms: { tax: { dataset: "parcel_detail" } },
   publications: { Tax: ["tax"] },
 };
-
-export const taxOnlyCounty = (list: string, batchSize = 10) => ({
-  retryMs: 1000,
-  state: "AZ",
-  hosts: ["assessor.pinal.example.org"],
-  dataGroups: ["Tax"],
-  sources: { assessor: { list, batchSize, pacing } },
-});
 
 export const wakeTransform = (
   h: RuntimeHarness,
@@ -1115,32 +1301,4 @@ export async function startRestate(
     await wait(100);
   }
   return { port, ingress, admin };
-}
-
-/**
- * Answers for the object that will read fetched records, and counts its calls.
- * Delete once record-workflow.ts registers the real one.
- */
-export async function standInRecordFeeder(t: TestContext, admin: string) {
-  let calls = 0;
-  const feeder = r.object({
-    name: "RecordFeeder",
-    handlers: {
-      run: async () => {
-        calls++;
-      },
-    },
-  });
-  const server = createServer(r.createEndpointHandler({ services: [feeder] }));
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
-  const uri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-  const registered = await fetch(admin + "/deployments", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ uri }),
-  });
-  assert.ok(registered.ok);
-  return () => calls;
 }

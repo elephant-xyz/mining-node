@@ -660,18 +660,17 @@ async function loadClaimedCleanup(
   return { done: false, record, cleanup: record.cleanup };
 }
 
-function expectedArchiveIdentity(
+export function expectedArchiveIdentity(
   input: Pick<
     InputArchiveRecord,
     | "kind"
-    | "county"
     | "configCommit"
     | "sourceId"
     | "datasetId"
     | "runId"
     | "recordIndex"
     | "recordKey"
-  >,
+  > & { county: Pick<CanonicalCounty, "fips"> },
 ) {
   if (input.kind === "source") {
     const params = {

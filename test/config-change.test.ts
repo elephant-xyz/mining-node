@@ -6,7 +6,11 @@ import { test, type TestContext } from "node:test";
 import { and, asc, eq, getTableName, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { adoptConfig } from "../src/config-change.ts";
-import { openCountyDb, type CountyDb } from "../src/county-db.ts";
+import {
+  isCurrentVersion,
+  openCountyDb,
+  type CountyDb,
+} from "../src/county-db.ts";
 import { planFingerprint, type CountyPlan } from "../src/county-plan.ts";
 import {
   county,
@@ -588,6 +592,30 @@ test("a source on another host keeps its records and lists again", async (t) => 
   ]);
 });
 
+test("a source that is mined in another way is listed again, except as one file", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  const mined = (mode: "direct" | "bulk", commit: string) => ({
+    ...under(commit),
+    sources: {
+      ...sacramento.sources,
+      permits: { ...sacramento.sources.permits, mode },
+    },
+  });
+  const progress = (commit: string) =>
+    workUnder(db, commit).sources[1].progress;
+  await adoptConfig(db, mined("direct", B), sacramento);
+  assert.deepEqual(progress(B), {
+    sourceId: "permits",
+    mode: "direct",
+    relisting: true,
+  });
+  // A bulk source has nothing to list: it fetches its file if it has none.
+  await adoptConfig(db, mined("bulk", C), mined("direct", B));
+  assert.deepEqual(progress(C), { ...progress(C), mode: "bulk" });
+  assert.equal(workUnder(db, C).records.length, 3);
+});
+
 test("a source and a transform that were taken out go on where they were when they return", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
@@ -848,6 +876,69 @@ const allRows = (db: CountyDb) =>
       .sort(),
   );
 
+/** Switches until a number of writes are done; false if that was all of them. */
+function crashesAfter(
+  writes: number,
+  db: CountyDb,
+  next: CountyPlan,
+  before: CountyPlan,
+) {
+  let left = writes;
+  const crashing = new Proxy(db, {
+    get(target, name) {
+      const value = Reflect.get(target, name);
+      if (!["transaction", "update"].includes(String(name))) return value;
+      if (!left--) throw Error("crash");
+      return value.bind(target);
+    },
+  });
+  return adoptConfig(crashing, next, before, 1).then(
+    () => false,
+    (e) => {
+      assert.equal(e.message, "crash");
+      return true;
+    },
+  );
+}
+
+test("the publisher's place in a list of outputs stays right when a change is taken back", async (t) => {
+  const tax = {
+    datasetId: "parcels",
+    transformId: "tax",
+    publicationGroup: "Tax",
+  };
+  const place = (o: { workId: string; position: number }) => [
+    o.workId,
+    o.position,
+  ];
+  for (let writes = 0; ; writes++) {
+    const db = await openTestCounty(t);
+    halfway(db);
+    // An operator had this output made again; both stay in the list.
+    const [first] = db.select().from(records).all();
+    const record = { ...first, sourceId: "assessor" };
+    addOutput(db, under("d".repeat(40)), record, tax, A);
+    addRecord(db, sacramento, "assessor", "6");
+    const before = outputsUnder(db, A);
+    assert.equal(before.filter((o) => o.publicationGroup === "Tax").length, 3);
+
+    const crashed = await crashesAfter(writes, db, under(B), sacramento);
+    if (!crashed) {
+      assert.deepEqual(outputsUnder(db, B).map(place), before.map(place));
+      addOutput(db, under(B), record, tax);
+    }
+    await adoptConfig(db, sacramento, crashed ? sacramento : under(B));
+    const after = outputsUnder(db, A);
+    // What came since is behind everything that was there.
+    assert.deepEqual(
+      after.slice(0, before.length).map(place),
+      before.map(place),
+    );
+    assert.equal(after.length, before.length + (crashed ? 0 : 1));
+    if (!crashed) break;
+  }
+});
+
 test("a switch cut short between any two writes ends the same when it runs again", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 5000 });
   const whole = await openTestCounty(t);
@@ -858,23 +949,7 @@ test("a switch cut short between any two writes ends the same when it runs again
   for (let writes = 0; ; writes++) {
     const db = await openTestCounty(t);
     busyCounty(db);
-    let left = writes;
-    const crashing = new Proxy(db, {
-      get(target, name) {
-        const value = Reflect.get(target, name);
-        if (!["transaction", "update"].includes(String(name))) return value;
-        if (!left--) throw Error("crash");
-        return value.bind(target);
-      },
-    });
-    const crashed = await adoptConfig(crashing, next, second, 1).then(
-      () => false,
-      (e) => {
-        assert.equal(e.message, "crash");
-        return true;
-      },
-    );
-    if (!crashed) {
+    if (!(await crashesAfter(writes, db, next, second))) {
       assert.ok(writes > 40, `only ${writes} writes`);
       break;
     }
@@ -883,49 +958,19 @@ test("a switch cut short between any two writes ends the same when it runs again
   }
 });
 
-test("an output that lands during the switch is listed after the older ones", async (t) => {
+test("work of the old version is refused before the first row moves", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
   const switched = adoptConfig(db, under(B), sacramento, 1);
-  // The feeder's last workflows may still run with the old version. They list
-  // an output where its record is by now.
-  const waiting = db
-    .select()
-    .from(steps)
-    .where(eq(steps.status, "ready"))
-    .get()!;
-  while (
-    db.select().from(steps).where(eq(steps.archiveId, waiting.archiveId)).get()!
-      .configCommit !== B
-  )
-    await new Promise(setImmediate);
-  const record = db
-    .select()
-    .from(records)
-    .where(eq(records.archiveId, waiting.archiveId))
-    .get()!;
-  addOutput(
-    db,
-    sacramento,
-    { ...record, sourceId: "assessor" },
-    { datasetId: "parcels", transformId: "tax", publicationGroup: "Tax" },
-    record.configCommit,
-  );
+  assert.equal(isCurrentVersion(db, A), false);
   await switched;
-
-  const tax = outputsUnder(db, B).filter((o) => o.publicationGroup === "Tax");
-  assert.deepEqual(
-    tax.map((o) => o.position),
-    [0, 1],
-  );
-  assert.equal(outputsUnder(db, A).length, 0);
 });
 
 /**
  * A node with one county pinned to version A, whose configuration now asks for
  * a new plan. Every pass runs the real fleet handler.
  */
-async function nodeWithNewConfig(t: TestContext) {
+async function nodeWithNewConfig(t: TestContext, pinnedPlan = sacramento) {
   const root = await mkdtemp(join(tmpdir(), "config-change-"));
   const db = await openTestCounty(t, root);
   const list = join(root, "parcels.csv");
@@ -979,14 +1024,20 @@ async function nodeWithNewConfig(t: TestContext) {
   t.after(() => runtime.close());
   const fleet = (
     runtime.definitions.find((d) => d.name === "HarvestFleet") as unknown as {
-      object: { reconcile: (ctx: unknown) => Promise<unknown> };
+      object: {
+        reconcile: (ctx: unknown) => Promise<unknown>;
+        pinnedPlan: (
+          ctx: unknown,
+          name: string,
+        ) => Promise<{ plan: CountyPlan } | null>;
+      };
     }
   ).object;
   const pinned = config(1).counties.sacramento as SharedInputCountyConfig;
   const state = new Map<string, unknown>([
     [
       "plan:sacramento",
-      { plan: sacramento, fingerprint: planFingerprint("sacramento", pinned) },
+      { plan: pinnedPlan, fingerprint: planFingerprint("sacramento", pinned) },
     ],
   ]);
   let now = Date.parse("2026-12-22T00:00:00Z");
@@ -1022,7 +1073,12 @@ async function nodeWithNewConfig(t: TestContext) {
     };
     await fleet.reconcile(ctx);
     const status = state.get("status") as { counties: Record<string, string> };
-    return { county: status.counties.sacramento, started };
+    const pinned = await fleet.pinnedPlan(ctx, "sacramento");
+    return {
+      county: status.counties.sacramento,
+      started,
+      pinned: pinned?.plan.configCommit,
+    };
   };
   return {
     db,
@@ -1086,6 +1142,8 @@ test("a long switch does not hold up the fleet, and nothing starts before it end
   const first = await pass();
   busy = false;
   assert.equal(first.county, "switching to the new configuration");
+  // The publisher and the heartbeat ask for it, and would find half of the rows.
+  assert.equal(first.pinned, undefined);
   assert.deepEqual(first.started, []);
 
   // Its rows are under two versions now, so even the old settings may not
@@ -1098,6 +1156,7 @@ test("a long switch does not hold up the fleet, and nothing starts before it end
     [...new Set(last.started.map((s) => s.plan.configCommit))],
     [C],
   );
+  assert.equal(last.pinned, C);
   assert.equal(workUnder(db, C).records.length, 15000);
   assert.equal(workUnder(db, C).steps.length, 30000);
 });
@@ -1109,4 +1168,79 @@ test("a county whose old progress has not been moved yet is left alone", async (
   const before = workUnder(db, A);
   await pass();
   assert.deepEqual(workUnder(db, A), before);
+});
+
+test("a county whose database cannot be read does not stop the fleet", async (t) => {
+  const { db, pass, configure } = await nodeWithNewConfig(t);
+  configure(1);
+  db.$client.exec("ALTER TABLE county RENAME COLUMN config_commit TO gone");
+  t.mock.method(console, "error", () => {});
+  assert.ok((await pass()).county);
+});
+
+test("after the one-time migration a county takes over the work of its older versions, without a change of its plan", async (t) => {
+  const active = withPermits(B);
+  const { db, pass, tick, configure, plan } = await nodeWithNewConfig(
+    t,
+    active,
+  );
+  configure(1);
+  plan(under(C)); // Nothing may ask for a plan now.
+  // As in production: other parcels under each version, rejections in both.
+  const old = ["1", "2"].map((parcel) =>
+    addRecord(db, sacramento, "assessor", parcel, {
+      steps: parcel === "2" ? { tax: "rejected" } : {},
+    }),
+  );
+  const recent = ["3", "4"].map((parcel) =>
+    addRecord(db, active, "assessor", parcel, {
+      steps: parcel === "4" ? { tax: "rejected" } : {},
+    }),
+  );
+  setProgress(db, sacramento, "assessor", { listDone: true });
+  setProgress(db, active, "assessor", { list: "list-1", listDone: false });
+  // The list of the active version asks for all four parcels again.
+  for (const parcel of ["1", "2", "5"])
+    addRequest(db, active, "assessor", parcel);
+  const listed = outputsUnder(db, B);
+  const count = db.$count(publications).sync();
+
+  // Cut short at first: the next pass goes on.
+  db.$client.exec("ALTER TABLE requests RENAME TO gone");
+  assert.match((await pass()).county, /^config error: .*requests/);
+  db.$client.exec("ALTER TABLE gone RENAME TO requests");
+  tick(60001);
+  const { started, pinned } = await pass();
+
+  assert.equal(pinned, B);
+  assert.deepEqual([...new Set(started.map((s) => s.plan.configCommit))], [B]);
+  assert.equal(workUnder(db, B).records.length, 4);
+  const tax = (archiveId: string) =>
+    db
+      .select()
+      .from(steps)
+      .where(and(eq(steps.archiveId, archiveId), eq(steps.transformId, "tax")))
+      .get()!.status;
+  assert.deepEqual(old.map(tax), ["completed", "ready"]);
+  assert.deepEqual(recent.map(tax), ["completed", "rejected"]);
+  assert.deepEqual(
+    db
+      .select()
+      .from(requests)
+      .all()
+      .map((r) => r.recordKey),
+    [sourceRecordKey({ sourceId: "assessor", row: rowOf("5") })],
+  );
+  const outputs = outputsUnder(db, B);
+  assert.equal(outputs.length, count);
+  // What the publisher has taken already stays in front.
+  for (const o of listed)
+    assert.ok(
+      outputs.some((x) => x.workId === o.workId && x.position === o.position),
+    );
+
+  // Once is enough.
+  addRecord(db, sacramento, "assessor", "9");
+  await pass();
+  assert.equal(workUnder(db, B).records.length, 4);
 });

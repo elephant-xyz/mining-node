@@ -36,12 +36,7 @@ import {
   storedCommit,
 } from "../src/input-state.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
-import {
-  DATASET,
-  fakeDeleteInput,
-  joinByParcel,
-  PHASES,
-} from "./assembler-node.ts";
+import { DATASET, joinByParcel, PHASES } from "./assembler-node.ts";
 import {
   cliFlag,
   COMMIT_A,
@@ -110,7 +105,6 @@ async function setup(
   const node = {
     ownedChecks: Infinity,
     joins: 0,
-    deleted: [] as string[],
   };
   const cli: Cli = async (args, timeoutMs, env) => {
     assert.deepEqual(args.slice(0, 2), ["prepare", "assemble"]);
@@ -132,10 +126,6 @@ async function setup(
           msg.plan.fips,
         )
         .run(msg as never),
-    deleteInput: async (countyDb, archiveId, verifyOwner) => {
-      await fakeDeleteInput(root)(countyDb, archiveId, verifyOwner);
-      node.deleted.push(archiveId);
-    },
   });
   const h = createRuntimeHarness(
     [assembler] as unknown as ServiceDef[],
@@ -268,6 +258,12 @@ async function setup(
     status: () =>
       h.invoke<AssemblyJobState | null>("DatasetAssembler", key, "status"),
     dataset,
+    deleted: () =>
+      db
+        .select()
+        .from(records)
+        .where(eq(records.cleanupPhase, "deleted"))
+        .all(),
     joined: () =>
       db.select().from(records).where(eq(records.datasetId, DATASET)).all(),
     sourceRecords: (sourceId: string) =>
@@ -385,7 +381,7 @@ test("a source ZIP is deleted after the join only when no other dataset still re
     [false, false, true],
   );
   assert.ok(s.sourceRecords("permits").every((r) => !zipOf(s, r)));
-  assert.equal(s.node.deleted.length, 5);
+  assert.equal(s.deleted().length, 5);
   assert.equal(s.assembleStep(third.archiveId).status, "completed");
 });
 
@@ -519,7 +515,7 @@ test("a bad assembler answer releases no source, and each retry starts from a cl
     assert.ok(row.lastError, name);
     assert.equal(row.attempts, i + 1);
     assert.equal(s.joined().length, 0, name);
-    assert.deepEqual(s.node.deleted, [], name);
+    assert.deepEqual(s.deleted(), [], name);
     assert.equal(existsSync(runDirs[i]), false, name);
     await s.retryAfter(1000 * 2 ** i);
   }
@@ -618,7 +614,7 @@ test("lost scratch files are rebuilt under the same run, waiting longer after a 
   await s.retryAfter(1000); // the rebuild fails
   assert.equal(runDirs.length, 2);
   assert.equal(s.dataset().status, "running");
-  assert.deepEqual(s.node.deleted, []);
+  assert.deepEqual(s.deleted(), []);
   await s.retryAfter(2000);
 
   assert.equal(new Set(runDirs).size, 1);
@@ -654,7 +650,7 @@ test("a rebuild with another result stops for good instead of mixing two results
   assert.equal(s.dataset().status, "failed");
   assert.match(s.dataset().lastError ?? "", /diverged/);
   assert.equal(s.joined().length, 25);
-  assert.deepEqual(s.node.deleted, []);
+  assert.deepEqual(s.deleted(), []);
   assert.equal(existsSync(runDir), false);
 
   s.h.advanceClock(86400000);
@@ -774,7 +770,7 @@ test("records that arrive after the join started stay for later, wherever they s
     );
     assert.equal(zipOf(s, record), !used, record.row!);
   }
-  assert.equal(s.node.deleted.length, 30);
+  assert.equal(s.deleted().length, 30);
 });
 
 test("a page staged in another order by the previous release does not leave a record out", async (t) => {
@@ -796,6 +792,27 @@ test("a page staged in another order by the previous release does not leave a re
       assert.equal(s.assembleStep(archiveId).status, "completed");
 });
 
+test("a joined source ZIP that cannot be deleted yet is left to RecordFeeder", async (t) => {
+  for (const problem of ["county lost", "damaged ZIP"]) {
+    const s = await setup(t);
+    await s.start(1);
+    // The first source stays for its other reader; the second can go.
+    while (s.dataset().job?.ackSourceIdx !== 1) await s.run();
+    const [zip] = s.sourceRecords("permits");
+    if (problem === "damaged ZIP")
+      await writeFile(join(s.root, zip.location), "damaged");
+    // Starting the run and the step are allowed, deleting is not.
+    else s.node.ownedChecks = 2;
+    await s.run();
+
+    const [after] = s.sourceRecords("permits");
+    assert.equal(after.cleanupPhase, "deleting", problem);
+    assert.equal(s.assembleStep(zip.archiveId).status, "completed");
+    assert.equal(zipOf(s, zip), true);
+    assert.equal(s.dataset().job?.ackSourceIdx, 2);
+  }
+});
+
 test("losing the scratch files before acknowledging keeps every source ZIP", async (t) => {
   const s = await setup(t);
   await s.start(1);
@@ -806,7 +823,7 @@ test("losing the scratch files before acknowledging keeps every source ZIP", asy
   await s.run();
   assert.match((await s.status())?.lastError ?? "", /ENOENT/);
   assert.equal(s.dataset().job?.phase, "ack");
-  assert.deepEqual(s.node.deleted, []);
+  assert.deepEqual(s.deleted(), []);
 
   await rename(pages + ".gone", pages);
   s.h.sent.length = 0;
@@ -819,7 +836,7 @@ test("losing the scratch files before acknowledging keeps every source ZIP", asy
   );
   await s.drain();
   assert.equal((await s.status())?.phase, "done");
-  assert.equal(s.node.deleted.length, 1);
+  assert.equal(s.deleted().length, 1);
 });
 
 test("before the county is migrated a queued call does nothing and the old job stays readable", async (t) => {
@@ -934,7 +951,7 @@ function assertJoinedOnce(s: Setup, count: number) {
   for (const source of ["assessor", "permits"])
     for (const { archiveId } of s.sourceRecords(source))
       assert.equal(s.assembleStep(archiveId).status, "completed");
-  assert.equal(s.node.deleted.length, count, "the permits, once each");
+  assert.equal(s.deleted().length, count, "the permits, once each");
   const work = join(s.root, "assembly-work", "12057");
   for (const commit of [COMMIT_A, COMMIT_B])
     assert.deepEqual(

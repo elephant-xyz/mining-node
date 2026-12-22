@@ -37,7 +37,7 @@ import {
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
-  markMigrated,
+  markCountyMigrated,
   openGate,
   pinalConfig,
   pinalPlan,
@@ -564,7 +564,7 @@ test("a fetched ZIP goes to the configured storage, apart from the work folder, 
     gate: openGate,
   });
   t.after(() => runtime.close());
-  markMigrated(workRoot, "pinal", cfg);
+  markCountyMigrated(workRoot, "pinal", cfg);
   const h = createRuntimeHarness(runtime.definitions as ServiceDef[]);
   const county = {
     ...(cfg.counties.pinal as SharedInputCountyConfig),

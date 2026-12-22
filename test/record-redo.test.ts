@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { CATCH_UP_RUN, storeCatchUp, updateCatchUp } from "../src/catch-up.ts";
+import { updateCatchUp } from "../src/catch-up.ts";
 import { adoptConfig } from "../src/config-change.ts";
-import { openCountyDb } from "../src/county-db.ts";
 import {
   county,
+  publications,
   records,
   redos,
   requests,
@@ -23,28 +24,32 @@ import {
   transformOutputKey,
 } from "../src/input-state.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
-import {
-  dueRedos,
-  openRedo,
-  storeRedo,
-  type RedoPreview,
-  type RedoResult,
-  type RedoStatus,
-  type RedoStopResult,
+import type { TransformNonProducingOutcome } from "../src/dataset-dispatch.ts";
+import type {
+  RedoPreview,
+  RedoResult,
+  RedoStatus,
+  RedoStopResult,
 } from "../src/record-redo.ts";
 import {
   COMMIT_A,
   COMMIT_B,
   COMMIT_C,
   advanceSource,
+  cliFlag,
+  fakeTransformOutcomeReport,
+  fakeTransformReport,
   handleFakeFetch,
   hillsboroughConfig,
   hillsboroughPlan,
+  openMigratedCounty,
   pinalConfig,
   pinalPlan,
   planReport,
   setupSharedNode,
+  sha256,
   tmpRoot,
+  validateOk,
   type HarnessHooks,
 } from "./shared-input-harness.ts";
 
@@ -73,16 +78,60 @@ async function countyOnB(
   const joined = plan.fips === "12057";
   const root = await tmpRoot(t, "record-redo-");
   const active = { plan };
-  const site = { fetched: [] as string[], broken: false };
-  const cli: Cli = async (args) => {
+  const site = { fetched: [] as string[], broken: new Set<string>() };
+  /** Something that happens while the next download or transform runs. */
+  const during: { fetch?: () => unknown; transform?: () => unknown } = {};
+  const happen = async (what: keyof typeof during) => {
+    const event = during[what];
+    delete during[what];
+    await event?.();
+  };
+  const calls: string[] = [];
+  /** What the transforms answer instead of an output. */
+  const answers = new Map<
+    string,
+    readonly [TransformNonProducingOutcome, string]
+  >();
+  const cli: Cli = async (args, _timeout, env) => {
     if (args.includes("--plan"))
-      return { ok: true as const, report: planReport(active.plan) };
-    assert.equal(args[1], "fetch", "unexpected CLI call " + args.join(" "));
-    if (site.broken) return { ok: false, report: { error: "HTTP 500" } };
-    return handleFakeFetch(args, (row) => {
-      site.fetched.push(row);
-      return `${row} from download ${site.fetched.length}`;
-    });
+      return { ok: true, report: planReport(active.plan) };
+    if (args[1] === "fetch") {
+      await happen("fetch");
+      if (site.broken.has(await readFile(cliFlag(args, "--input"), "utf8")))
+        return { ok: false, report: { error: "HTTP 500" } };
+      return handleFakeFetch(args, (row) => {
+        site.fetched.push(row);
+        return `${row} from download ${site.fetched.length}`;
+      });
+    }
+    if (args[0] === "validate") return validateOk();
+    assert.equal(args[0], "transform", "unexpected CLI call " + args.join(" "));
+    const transform = cliFlag(args, "--transform");
+    const inputZip = cliFlag(args, "--input-zip");
+    const zip = await readFile(inputZip, "utf8");
+    const call = `${zip}: ${transform}`;
+    calls.push(call);
+    await happen("transform");
+    const script = {
+      transform,
+      dataset: plan.transforms[transform].dataset,
+      dataGroup: Object.keys(plan.publications).find((group) =>
+        plan.publications[group].includes(transform),
+      )!,
+      state: plan.state,
+      county: plan.scriptCounty,
+      commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+    };
+    const [outcome, reason] = answers.get(call) ?? [];
+    if (outcome)
+      return fakeTransformOutcomeReport({
+        inputZip,
+        ...script,
+        outcome,
+        reason: reason!,
+      });
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${zip}`);
+    return fakeTransformReport(script);
   };
   const listPath = join(root, "parcels.csv");
   await writeFile(
@@ -92,15 +141,17 @@ async function countyOnB(
   const { h, c, cfg, runtime } = await setupSharedNode(
     root,
     joined ? "hillsborough" : "pinal",
-    joined
-      ? hillsboroughConfig(join(root, "a.csv"), join(root, "p.csv"))
-      : pinalConfig(listPath),
+    {
+      retryMs: HOUR,
+      ...(joined
+        ? hillsboroughConfig(join(root, "a.csv"), join(root, "p.csv"))
+        : pinalConfig(listPath)),
+    },
     cli,
     hooks,
   );
   t.after(() => runtime.close());
-  const db = openCountyDb(root, plan.fips);
-  t.after(() => db.$client.close());
+  const db = openMigratedCounty(t, root, plan);
   const { fips } = plan;
   await h.invoke("HarvestFleet", "studio", "reconcile");
   if (!missing.length && !joined) {
@@ -118,6 +169,13 @@ async function countyOnB(
     configCommit: active.plan.configCommit,
     ...extra,
   });
+  const zipAt = (location: string, content: string, cleaned = false) => {
+    if (!cleaned) {
+      mkdirSync(dirname(join(root, location)), { recursive: true });
+      writeFileSync(join(root, location), content);
+    }
+    return { location, sha256: sha256(content), bytes: content.length };
+  };
   let index = 0;
   const parcel = (name: string, p: Parcel = {}) => {
     const commit = p.commit ?? COMMIT_A;
@@ -137,9 +195,7 @@ async function countyOnB(
         configCommit: plan.configCommit,
         recordKey: recordKey(name),
         row: p.row === undefined ? name : p.row,
-        location: sourceArtifactKey(key),
-        sha256: "0".repeat(64),
-        bytes: 1,
+        ...zipAt(sourceArtifactKey(key), name, p.cleaned),
         registeredAt: p.registeredAt ?? index,
         cleanupPhase: p.cleaned ? "deleted" : null,
       })
@@ -167,25 +223,12 @@ async function countyOnB(
   };
   const ask = <T>(handler: string, extra: Record<string, unknown>) =>
     h.invoke<T>("RecordRedo", fips, handler, body(extra));
-  /** Plays the feeder: ends every redo that is due with the same result. */
-  const run = (result: Partial<Step>, now = 100) => {
-    const due = dueRedos(
-      db,
-      active.plan,
-      Object.entries(active.plan.transforms).map(([id, { dataset }]) =>
-        transformConsumerId(dataset, id),
-      ),
-      now,
-    );
-    for (const { archiveId, consumerId } of due)
-      db.transaction((tx) => {
-        const redo = openRedo(tx, archiveId, consumerId);
-        if (redo) storeRedo(tx, redo, { ...result, updatedAt: now });
-      });
-    return due.map((d) => `${nameOf(d.archiveId)}:${d.consumerId}`).sort();
+  /** Runs the feeder until it finds nothing to do. Returns what it transformed. */
+  const run = async () => {
+    calls.length = 0;
+    await h.invoke("RecordFeeder", fips, "run", { c, plan: active.plan });
+    return calls.toSorted();
   };
-  const nameOf = (id: string) =>
-    db.select().from(records).where(eq(records.archiveId, id)).get()!.row;
   return {
     root,
     db,
@@ -193,6 +236,9 @@ async function countyOnB(
     cfg,
     active,
     parcel,
+    zipAt,
+    during,
+    answers,
     run,
     preview: (extra: Record<string, unknown>) =>
       ask<RedoPreview>("preview", extra),
@@ -214,14 +260,23 @@ async function countyOnB(
     record: (archiveId: string) =>
       db.select().from(records).where(eq(records.archiveId, archiveId)).get()!,
     site,
-    /** Runs the source worker, once the feeder deleted the old ZIPs. */
     download: async () => {
-      const deleting = eq(records.cleanupPhase, "deleting");
-      db.update(records).set({ cleanupPhase: "deleted" }).where(deleting).run();
       const before = site.fetched.length;
       await advanceSource(h, c, active.plan, "assessor");
       return site.fetched.slice(before);
     },
+    hasZip: (archiveId: string) =>
+      existsSync(
+        join(
+          root,
+          db
+            .select()
+            .from(records)
+            .where(eq(records.archiveId, archiveId))
+            .get()!.location,
+        ),
+      ),
+    outputs: () => db.select().from(publications).all(),
     contents: () =>
       [county, records, steps, redos, requests].map((table) =>
         db.select().from(table).all(),
@@ -237,8 +292,8 @@ const rejectsWith = (code: number, message: RegExp) => (e: unknown) => {
   assert.equal(error.code, code);
   return true;
 };
+const HOUR = 3_600_000;
 const TAX = "transform:parcel_detail:tax";
-const done = { status: "completed", completedAt: 100 } as const;
 
 test("the preview changes nothing and its numbers match what the redo queues", async (t) => {
   const n = await countyOnB(t);
@@ -280,13 +335,10 @@ test("a transform redo runs only that transform and downloads only a missing ZIP
   const cleaned = n.parcel("cleaned", { cleaned: true });
   await n.start({ transform: "tax" });
 
-  assert.deepEqual(n.run(done), ["kept:" + TAX]);
-  const [request, ...others] = n.db.select().from(requests).all();
-  assert.deepEqual(others, []);
-  assert.equal(request.archiveId, cleaned);
-  assert.equal(request.runId, CATCH_UP_RUN);
+  assert.deepEqual(await n.run(), ["kept: tax"]);
   assert.deepEqual(await n.download(), ["cleaned"]);
-  assert.deepEqual(n.run(done), ["cleaned:" + TAX]);
+  assert.deepEqual(await n.run(), ["cleaned from download 1: tax"]);
+  assert.deepEqual(await n.download(), []);
 
   assert.equal(n.db.$count(records).sync(), 2);
   assert.equal(n.record(cleaned).fetchedCommit, COMMIT_B);
@@ -296,19 +348,28 @@ test("a transform redo runs only that transform and downloads only a missing ZIP
     assert.equal(n.step(id, "county").madeCommit, COMMIT_A);
     assert.equal(n.step(id, "county").updatedAt, 1);
   }
+  assert.deepEqual(
+    n
+      .outputs()
+      .map((o) => [o.lineage.inputArchiveId, o.lineage.refetchedSha256]),
+    [
+      [kept, undefined],
+      [cleaned, sha256("cleaned from download 1")],
+    ],
+  );
+  // A ZIP goes once nobody needs it any more.
+  assert.deepEqual([n.hasZip(kept), n.hasZip(cleaned)], [true, false]);
   assert.equal((await n.status()).remaining, 0);
   assert.equal((await n.preview({ transform: "tax" })).records, 0);
 });
 
 test("a source redo downloads finished records again and then runs all their readers", async (t) => {
   const n = await countyOnB(t);
-  const cleaned = n.parcel("cleaned", { cleaned: true });
+  const finished = n.parcel("finished");
   const rejected = n.parcel("rejected", {
     steps: { tax: { status: "rejected", madeCommit: null } },
   });
-  const busy = n.parcel("busy", {
-    steps: { tax: { status: "ready", madeCommit: null } },
-  });
+  n.parcel("busy", { steps: { tax: { status: "ready", madeCommit: null } } });
   n.parcel("downloaded with B", { commit: COMMIT_B });
 
   const preview = await n.preview({ source: "assessor" });
@@ -319,29 +380,31 @@ test("a source redo downloads finished records again and then runs all their rea
     unfinished: 2,
   });
   await n.start({ source: "assessor" });
-  // These still need the ZIP they have.
-  for (const id of [rejected, busy])
-    assert.equal(n.record(id).cleanupPhase, null);
-  assert.deepEqual(n.run(done), []);
+  assert.deepEqual(await n.download(), [], "waits until the old ZIP is gone");
+  assert.deepEqual(await n.run(), ["busy: tax"]);
+  assert.deepEqual([n.hasZip(finished), n.hasZip(rejected)], [false, true]);
 
-  assert.deepEqual(await n.download(), ["cleaned"]);
-  assert.equal(n.run(done).length, 3);
-  assert.equal(n.record(cleaned).fetchedCommit, COMMIT_B);
-  assert.equal((await n.preview({ source: "assessor" })).records, 0);
+  assert.deepEqual(await n.download(), ["finished"]);
+  assert.deepEqual(await n.run(), [
+    "finished from download 1: county",
+    "finished from download 1: sales_history",
+    "finished from download 1: tax",
+  ]);
+  assert.equal(n.record(finished).fetchedCommit, COMMIT_B);
+  assert.equal((await n.status()).remaining, 0);
 });
 
 test("a result made from the old download does not end a source redo", async (t) => {
   const n = await countyOnB(t);
   const id = n.parcel("one");
   await n.start({ transform: "tax" });
-  const { runs } = n.record(id);
-  // The transform is running when the operator asks for new downloads.
-  await n.start({ source: "assessor", requestId: "op-2" });
-  n.db.transaction((tx) => assert.equal(openRedo(tx, id, TAX), undefined));
-  await n.download();
-  // A workflow only stores results for the run it was started with.
-  assert.equal(n.record(id).runs, runs + 1);
+  n.during.transform = () => n.start({ source: "assessor", requestId: "op-2" });
+  assert.deepEqual(await n.run(), ["one: tax"]);
+  assert.equal(n.step(id, "tax").madeCommit, COMMIT_A);
   assert.equal((await n.status()).remaining, 3);
+  assert.deepEqual(await n.download(), ["one"]);
+  assert.equal((await n.run()).length, 3);
+  assert.equal(n.step(id, "tax").madeCommit, null);
 });
 
 test("parcels that were never fetched go before the downloads of a redo", async (t) => {
@@ -368,7 +431,7 @@ test("a redo whose download fails keeps the old output, says why and tries again
   const id = n.parcel("one", { cleaned: true });
   const before = n.step(id, "tax");
   await n.start({ transform: "tax" });
-  n.site.broken = true;
+  n.site.broken.add("one");
   assert.deepEqual(await n.download(), []);
   const { remaining, problems } = await n.status();
   assert.equal(remaining, 1);
@@ -378,12 +441,12 @@ test("a redo whose download fails keeps the old output, says why and tries again
   assert.match(problems[0].lastError ?? "", /HTTP 500/);
   assert.deepEqual(n.step(id, "tax"), before);
 
-  n.site.broken = false;
+  n.site.broken.clear();
   assert.deepEqual(await n.download(), [], "waits for its next try");
-  n.h.advanceClock(86_400_000);
+  n.h.advanceClock(HOUR);
   assert.deepEqual(await n.download(), ["one"]);
   assert.deepEqual((await n.status()).problems, []);
-  assert.deepEqual(n.run(done), ["one:" + TAX]);
+  assert.deepEqual(await n.run(), ["one from download 1: tax"]);
 });
 
 test("a source redo replaces every earlier redo of its records", async (t) => {
@@ -396,8 +459,7 @@ test("a source redo replaces every earlier redo of its records", async (t) => {
     .values({ archiveId: id, consumerId, status: "ready", updatedAt: 1 })
     .run();
   await n.start({ source: "assessor" });
-  // The old ZIP must be gone before the new one takes its place.
-  assert.equal(n.record(id).cleanupPhase, "deleting");
+  assert.deepEqual(await n.run(), []);
   assert.deepEqual(await n.download(), ["one"]);
   assert.equal((await n.status()).remaining, 3);
 });
@@ -427,18 +489,16 @@ test("a redo that fails, is rejected or skipped leaves the finished step alone a
   const ids = ["failed", "rejected", "skipped"].map((name) => n.parcel(name));
   const before = ids.map((id) => n.step(id, "tax"));
   await n.start({ transform: "tax" });
-  const results: Record<string, Partial<Step>> = {
-    failed: { status: "failed", lastError: "crash", nextRetryAt: 500 },
-    rejected: { status: "rejected", reason: "VALIDATION_FAILED" },
-    skipped: { status: "skipped", reason: "NO_TAX", completedAt: 100 },
-  };
-  for (const [i, result] of Object.values(results).entries())
-    n.db.transaction((tx) => storeRedo(tx, openRedo(tx, ids[i], TAX)!, result));
+  n.answers.set("failed: tax", ["retryable", "TEMPORARY"]);
+  n.answers.set("rejected: tax", ["rejected", "BAD_PAGE"]);
+  n.answers.set("skipped: tax", ["skipped", "NO_TAX"]);
+  assert.equal((await n.run()).length, 3);
 
   assert.deepEqual(
     ids.map((id) => n.step(id, "tax")),
     before,
   );
+  assert.deepEqual(n.outputs(), []);
   const { remaining, problems } = await n.status();
   assert.equal(remaining, 1);
   assert.deepEqual(
@@ -446,18 +506,26 @@ test("a redo that fails, is rejected or skipped leaves the finished step alone a
       .map((p) => [p.status, p.reason, p.lastError, p.recordKey])
       .sort((a, b) => (a[0]! < b[0]! ? -1 : 1)),
     [
-      ["failed", null, "crash", recordKey("failed")],
-      ["rejected", "VALIDATION_FAILED", null, recordKey("rejected")],
+      ["failed", "TEMPORARY", "retryable: TEMPORARY", recordKey("failed")],
+      ["rejected", "BAD_PAGE", null, recordKey("rejected")],
       ["skipped", "NO_TAX", null, recordKey("skipped")],
     ],
   );
-  assert.deepEqual(n.run(done, 499), []);
-  assert.deepEqual(n.run(done, 500), ["failed:" + TAX]);
+  // As for any other record, a rejected ZIP stays for another try.
+  assert.deepEqual(ids.map(n.hasZip), [true, true, false]);
+
+  n.answers.clear();
+  assert.deepEqual(await n.run(), [], "waits for its next try");
+  n.h.advanceClock(HOUR);
+  assert.deepEqual(await n.run(), ["failed: tax"]);
 
   // Asked for again, the two that did not work get another try.
   const again = await n.start({ transform: "tax", requestId: "op-2" });
-  assert.equal(again.records, 2);
-  assert.equal(n.run(done).length, 2);
+  assert.deepEqual([again.records, again.downloads], [2, 1]);
+  assert.deepEqual(await n.run(), ["rejected: tax"]);
+  assert.deepEqual(await n.download(), ["skipped"]);
+  assert.deepEqual(await n.run(), ["skipped from download 1: tax"]);
+  assert.deepEqual((await n.status()).problems, []);
 });
 
 test("a skipped record that is skipped again counts as redone", async (t) => {
@@ -466,7 +534,8 @@ test("a skipped record that is skipped again counts as redone", async (t) => {
     steps: { tax: { status: "skipped", reason: "OLD" } },
   });
   await n.start({ transform: "tax" });
-  n.run({ status: "skipped", reason: "NEW", completedAt: 100 });
+  n.answers.set("skipped: tax", ["skipped", "NEW"]);
+  await n.run();
   assert.equal(n.step(id, "tax").reason, "NEW");
   assert.equal(n.db.$count(redos).sync(), 0);
   assert.equal((await n.preview({ transform: "tax" })).records, 0);
@@ -475,28 +544,21 @@ test("a skipped record that is skipped again counts as redone", async (t) => {
 test("a blocked redo holds up only the redos of its transform until it is started again", async (t) => {
   const n = await countyOnB(t);
   n.parcel("one");
-  n.parcel("two");
   await n.start({ transform: "tax" });
   await n.start({ transform: "county", requestId: "op-2" });
-  const due = (options: Parameters<typeof dueRedos>[4]) =>
-    dueRedos(n.db, n.active.plan, [TAX], 100, options);
-  const [first, ...more] = due({ limit: 1 });
-  assert.deepEqual(more, []);
-  assert.deepEqual(due({ archiveId: first.archiveId }), [first]);
-  assert.equal(due({ running: [first.archiveId] }).length, 1);
-  n.db.transaction((tx) =>
-    storeRedo(tx, openRedo(tx, first.archiveId, TAX)!, {
-      status: "blocked",
-      reason: "INCOMPATIBLE_HANDLER",
-    }),
-  );
-  assert.deepEqual(n.run(done), [
-    "one:transform:parcel_detail:county",
-    "two:transform:parcel_detail:county",
-  ]);
+  n.answers.set("one: tax", ["blocked", "INCOMPATIBLE_HANDLER"]);
+  assert.deepEqual(await n.run(), ["one: county", "one: tax"]);
+
+  n.parcel("two");
+  const two = { transform: "tax", recordKeys: [recordKey("two")] };
+  await n.start({ ...two, requestId: "op-3" });
+  n.parcel("new", { steps: { tax: { status: "ready", madeCommit: null } } });
+  assert.deepEqual(await n.run(), ["new: tax"]);
   assert.equal((await n.status()).remaining, 2);
-  await n.start({ transform: "tax", requestId: "op-3" });
-  assert.equal(n.run(done).length, 2);
+
+  n.answers.clear();
+  await n.start({ transform: "tax", requestId: "op-4" });
+  assert.deepEqual(await n.run(), ["one: tax", "two: tax"]);
 });
 
 test("only the newest answer to the same row is redone, also when it arrives meanwhile", async (t) => {
@@ -514,8 +576,9 @@ test("only the newest answer to the same row is redone, also when it arrives mea
     [newer],
   );
   n.parcel("later", { runId: "run-3", commit: COMMIT_B });
-  n.run(done);
+  await n.run();
   assert.equal(n.step(old, "tax").madeCommit, COMMIT_A);
+  assert.deepEqual(n.outputs(), []);
   assert.equal((await n.status()).remaining, 1);
 });
 
@@ -523,7 +586,8 @@ test("the same requestId twice does nothing the second time", async (t) => {
   const n = await countyOnB(t);
   n.parcel("one");
   const first = await n.start({ transform: "tax" });
-  n.run({ status: "rejected", reason: "BAD" });
+  n.answers.set("one: tax", ["rejected", "BAD"]);
+  await n.run();
   const before = n.contents();
   assert.deepEqual(await n.start({ transform: "tax" }), {
     ...first,
@@ -581,37 +645,54 @@ test("a county that still has to be moved to its database is refused", async (t)
   assert.equal(await n.h.invoke("RecordRedo", "12057", "status"), null);
 });
 
-test("stopping halfway keeps the new outputs, the old ones and the reasons, and lets go of the ZIPs", async (t) => {
+test("stopping halfway keeps the new outputs and the old ones, and lets go of the ZIPs", async (t) => {
   const n = await countyOnB(t);
   const redone = n.parcel("redone");
-  n.run(done);
   await n.start({ transform: "tax" });
-  n.run(done);
+  await n.run();
   const waiting = n.parcel("waiting", { cleaned: true });
   const downloaded = n.parcel("downloaded", { cleaned: true });
   await n.start({ transform: "tax", requestId: "op-2" });
-  n.db.transaction((tx) => {
-    const { location } = n.record(downloaded);
-    const zip = { kind: "storage" as const, location, sha256: "2", bytes: 2 };
-    storeCatchUp(tx, downloaded, zip, 50);
-  });
+  n.site.broken.add("waiting");
+  assert.deepEqual(await n.download(), ["downloaded"]);
   const old = [waiting, downloaded].map((id) => n.step(id, "tax"));
 
   const stopped = await n.stop({ transform: "tax", requestId: "op-3" });
   assert.equal(stopped.stopped, 2);
   assert.equal((await n.status()).remaining, 0);
   assert.equal(n.db.$count(requests).sync(), 0);
+  assert.deepEqual(await n.run(), []);
   assert.equal(n.step(redone, "tax").madeCommit, null);
   assert.deepEqual(
     [waiting, downloaded].map((id) => n.step(id, "tax")),
     old,
   );
-  // Nobody reads this ZIP any more, so it is cleaned up like any other.
-  assert.equal(n.record(downloaded).cleanupPhase, "deleting");
-  // A result that comes in after the stop has nowhere to go.
-  n.db.transaction((tx) =>
-    assert.equal(openRedo(tx, downloaded, TAX), undefined),
-  );
+  assert.equal(n.outputs().length, 1);
+  assert.equal(n.hasZip(downloaded), false);
+});
+
+test("a result or download that arrives after the stop is dropped", async (t) => {
+  const n = await countyOnB(t);
+  const one = n.parcel("one");
+  const two = n.parcel("two", { cleaned: true });
+  await n.start({ transform: "tax" });
+  n.during.fetch = () => n.stop({ transform: "tax", requestId: "op-2" });
+  assert.deepEqual(await n.download(), ["two"]);
+  assert.deepEqual(await n.run(), []);
+  assert.deepEqual([n.hasZip(one), n.hasZip(two)], [false, false]);
+
+  n.parcel("three");
+  await n.start({ transform: "tax", requestId: "op-3" });
+  n.during.transform = () => n.stop({ transform: "tax", requestId: "op-4" });
+  assert.deepEqual(await n.run(), ["three: tax"]);
+  assert.deepEqual(n.outputs(), []);
+  assert.equal(n.db.$count(redos).sync(), 0);
+
+  // The next redo does not take the late download for a new one.
+  await n.start({ transform: "tax", requestId: "op-5" });
+  await n.download();
+  assert.ok((await n.run()).every((call) => !call.includes("download 1")));
+  assert.equal(n.outputs().length, 3);
 });
 
 test("a crash halfway through the start is made good by running it again", async (t) => {
@@ -630,10 +711,10 @@ test("a crash halfway through the start is made good by running it again", async
   await assert.rejects(n.start({ transform: "tax" }), /crash/);
   // The first try got as far as one record, which was even redone since.
   n.db.delete(redos).where(eq(redos.archiveId, two)).run();
-  n.run(done);
+  await n.run();
 
   assert.equal((await n.start({ transform: "tax" })).records, 1);
-  assert.deepEqual(n.run(done), ["two:" + TAX]);
+  assert.deepEqual(await n.run(), ["two: tax"]);
   assert.equal((await n.preview({ transform: "tax" })).records, 0);
 });
 
@@ -641,7 +722,7 @@ test("a config change halfway: what is left runs with the new version, what is r
   const n = await countyOnB(t);
   const redone = n.parcel("redone");
   await n.start({ transform: "tax" });
-  n.run(done);
+  await n.run();
   n.parcel("left", { cleaned: true });
   await n.start({ transform: "tax", requestId: "op-2" });
   const open = n.parcel("open", {
@@ -652,9 +733,7 @@ test("a config change halfway: what is left runs with the new version, what is r
   await adoptConfig(n.db, n.active.plan, pinalPlan(COMMIT_B));
 
   assert.deepEqual(await n.download(), ["left"]);
-  // A late call that still carries the old plan finds nothing to do.
-  assert.deepEqual(dueRedos(n.db, pinalPlan(COMMIT_B), [TAX], 100), []);
-  assert.deepEqual(n.run(done), ["left:" + TAX]);
+  assert.deepEqual(await n.run(), ["left from download 1: tax", "open: tax"]);
   assert.equal(n.step(redone, "tax").madeCommit, COMMIT_B);
   assert.equal(n.step(redone, "county").madeCommit, COMMIT_A);
   assert.equal(n.step(open, "tax").madeCommit, null);
@@ -698,9 +777,7 @@ test("a joined dataset's transform can be redone while its input is there, the j
         archiveId,
         kind: "assembled",
         configCommit: COMMIT_B,
-        location: assembledArtifactKey(key),
-        sha256: "0",
-        bytes: 1,
+        ...n.zipAt(assembledArtifactKey(key), "joined " + i, !!cleanupPhase),
         registeredAt: 1,
         cleanupPhase,
       })
@@ -724,7 +801,7 @@ test("a joined dataset's transform can be redone while its input is there, the j
   const started = await n.start({ transform: "enriched_tax" });
   assert.equal(started.records, 1);
   assert.equal(started.withoutInput, 1);
-  assert.equal(n.run(done).length, 1);
+  assert.deepEqual(await n.run(), ["joined 0: enriched_tax"]);
   await assert.rejects(
     n.start({ source: "permits", requestId: "op-2" }),
     rejectsWith(409, /joins cannot be redone/),
@@ -757,7 +834,7 @@ test("nothing is redone unless an operator asks", async (t) => {
   n.db.transaction((tx) => updateCatchUp(tx, COMMIT_B, ids));
   await n.h.invoke("HarvestFleet", "studio", "reconcile");
   await n.preview({ transform: "tax" });
-  assert.deepEqual(n.run(done), []);
+  assert.deepEqual(await n.run(), []);
   assert.equal(n.db.$count(redos).sync(), 0);
   assert.equal(n.db.$count(requests).sync(), 0);
   assert.equal(

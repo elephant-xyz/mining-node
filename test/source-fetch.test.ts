@@ -873,7 +873,6 @@ test("a new transform gets deleted ZIPs back into the same records, after every 
       ...before,
       configCommit: COMMIT_B,
       fetchedCommit: COMMIT_B,
-      runs: before.runs + 1,
     },
   );
   assert.ok(existsSync(join(n.root, before.location)));

@@ -247,7 +247,7 @@ async function preview(db: CountyDb, plan: CountyPlan, q: RedoRequest) {
   return counts;
 }
 
-/** Lets go of the ZIPs of these records that no reader or redo still needs. */
+/** `releaseInput` for many records at once. */
 function releaseInputs(tx: Tx, archiveIds: string[], now: number) {
   tx.update(records)
     .set({ cleanupPhase: "deleting", cleanupUpdatedAt: now })
@@ -257,7 +257,7 @@ function releaseInputs(tx: Tx, archiveIds: string[], now: number) {
         isNull(records.cleanupPhase),
         sql`NOT EXISTS (SELECT 1 FROM ${redos}
           WHERE ${redos.archiveId} = ${records.archiveId}
-            AND ${inArray(redos.status, ["ready", "failed", "blocked"])})`,
+            AND ${notInArray(redos.status, ["pending", "skipped"])})`,
         sql`NOT EXISTS (SELECT 1 FROM ${steps}
           WHERE ${steps.archiveId} = ${records.archiveId}
             AND ${notInArray(steps.status, ["completed", "skipped"])})`,
@@ -426,7 +426,7 @@ function redoStatus(db: CountyDb): RedoStatus {
 export function dueRedos(
   db: CountyDb | Tx,
   { configCommit }: CountyPlan,
-  consumerIds: string[],
+  transforms: { consumerId: string }[],
   now: number,
   {
     limit = -1,
@@ -434,6 +434,7 @@ export function dueRedos(
     running = [],
   }: { limit?: number; archiveId?: string; running?: string[] } = {},
 ) {
+  const consumerIds = transforms.map((t) => t.consumerId);
   const blocked = db
     .selectDistinct({ id: redos.consumerId })
     .from(redos)

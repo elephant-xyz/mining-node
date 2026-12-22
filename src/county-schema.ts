@@ -125,6 +125,9 @@ export const records = sqliteTable(
       t.archiveId,
     ),
     index("records_dataset").on(t.datasetId, t.configCommit, t.recordKey),
+    index("records_cleanup")
+      .on(t.cleanupRetryAt)
+      .where(sql`${t.cleanupPhase} = 'deleting'`),
   ],
 );
 
@@ -247,6 +250,8 @@ export const publications = sqliteTable(
     generation: integer().notNull(),
     cliVersion: text("cli_version").notNull(),
     recordedAt: integer("recorded_at").notNull(),
+    /** Its finished step already had an output, which this one replaces. */
+    redone: integer({ mode: "boolean" }).notNull().default(false),
   },
   (t) => [
     uniqueIndex("publications_order").on(
@@ -255,5 +260,8 @@ export const publications = sqliteTable(
       t.position,
     ),
     index("publications_slot").on(t.slotId),
+    index("publications_redone")
+      .on(t.publicationGroup, t.listedUnder, t.position)
+      .where(sql`${t.redone}`),
   ],
 );

@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "d477fb95-b8e9-483c-b190-ceb33499fb53",
+  "id": "f4f21c97-b41c-4d88-a20f-c42d37a8bb4a",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -403,6 +403,16 @@
       "notNull": true,
       "autoincrement": false,
       "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "publications",
+      "name": "redone",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
       "generated": null,
       "entityType": "columns"
     },
@@ -1083,6 +1093,28 @@
       "entityType": "indexes"
     },
     {
+      "table": "publications",
+      "name": "publications_redone",
+      "columns": [
+        {
+          "value": "publication_group",
+          "isExpression": false
+        },
+        {
+          "value": "listed_under",
+          "isExpression": false
+        },
+        {
+          "value": "position",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"publications\".\"redone\"",
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "records",
       "name": "records_source",
       "columns": [
@@ -1171,6 +1203,20 @@
       ],
       "isUnique": false,
       "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "records",
+      "name": "records_cleanup",
+      "columns": [
+        {
+          "value": "cleanup_retry_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"records\".\"cleanup_phase\" = 'deleting'",
       "origin": "manual",
       "entityType": "indexes"
     },
