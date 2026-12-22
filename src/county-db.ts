@@ -85,6 +85,25 @@ export function openCountyDb(root: string, fips: string) {
   }
 }
 
+export type CountyDbs = ReturnType<typeof countyDbs>;
+
+/** Opens each county's database once and keeps it open. */
+export function countyDbs(root: string) {
+  const open = new Map<string, CountyDb>();
+  return {
+    migrated: (fips: string) => countyMigrated(root, fips),
+    get(fips: string) {
+      const db = open.get(fips) ?? openCountyDb(root, fips);
+      open.set(fips, db);
+      return db;
+    },
+    close() {
+      for (const db of open.values()) db.$client.close();
+      open.clear();
+    },
+  };
+}
+
 /**
  * Brings every existing county database up to date, after backing it up.
  * Runs at startup, while nothing else has the databases open.

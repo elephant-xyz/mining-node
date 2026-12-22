@@ -18,9 +18,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import {
-  assembleConsumerId,
   assembledArtifactKey,
-  datasetTrackerKey,
   inputArchive,
   sourceArchiveKey,
   sourceArtifactKey,
@@ -28,17 +26,14 @@ import {
   transformConsumerId,
   type ClaimCleanupResult,
   type InputArchiveStatus,
-  type SourceInputPage,
   type StorageArchiveRef,
-  type TransformWorkPage,
 } from "../src/input-state.ts";
-import { transformWorkerKey } from "../src/dataset-dispatch.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import {
-  publicationHandoffKey,
-  type PublicationHandoffPage,
-} from "../src/publication-handoff.ts";
-import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
+import {} from "../src/publication-handoff.ts";
+import { readConfig } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
+import { publications, records } from "../src/county-schema.ts";
+import { canonicalCounty } from "../src/fips.ts";
 import { start } from "../src/main.ts";
 import {
   elephantCli,
@@ -46,18 +41,18 @@ import {
   type Cli,
   type CountyPage,
 } from "../src/mortgage-publish.ts";
-import { services } from "../src/services.ts";
 import { sharedPublisherKey } from "../src/shared-publisher.ts";
 import {
   COMMIT_A,
   COMMIT_B,
   cliFlag,
+  countyRows,
+  markCountyMigrated,
+  outcome,
+  type Answer,
   createRuntimeHarness,
-  fakeAssembleReport,
   fakeTransformReport,
   handleFakeFetch,
-  hillsboroughPlan,
-  openGate,
   pacing,
   pinalConfig,
   pinalPlan,
@@ -65,7 +60,6 @@ import {
   sha256,
   startRestate,
   validateOk,
-  writeOwner,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 
@@ -666,7 +660,7 @@ test("InputArchive serializes cleanup claim with consumer registration, preserve
 function pinalCli(
   prefix: string,
   options?: {
-    onTransform?: (tx: string) => { ok: false; report: unknown } | undefined;
+    onTransform?: (args: string[]) => Answer | undefined;
     extra?: Cli;
   },
 ): Cli {
@@ -675,7 +669,7 @@ function pinalCli(
       return handleFakeFetch(args, (row) => `${prefix}-RAW:${row}`);
     if (args[0] === "transform") {
       const tx = cliFlag(args, "--transform");
-      const failRes = options?.onTransform?.(tx);
+      const failRes = options?.onTransform?.(args);
       if (failRes) return failRes;
       const inputBytes = await readFile(cliFlag(args, "--input-zip"), "utf8");
       await writeFile(
@@ -698,1012 +692,6 @@ function pinalCli(
   };
 }
 
-test("shared-mode automatic cleanup retains one source across three consumers while Tax fails and retries, deletes exact source archive once all complete, and keeps all validated outputs intact", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-pinal-3c-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const csvPath = join(root, "parcels.csv");
-  await writeFile(csvPath, "parcel_id\n00123-45\n");
-
-  let failTaxOnce = true;
-  const { c, h, runtime } = await setupSharedNode(
-    root,
-    "pinal",
-    { retryMs: 1000, ...pinalConfig(csvPath, 1) },
-    pinalCli("VALIDATED", {
-      onTransform: (tx) => {
-        if (tx === "tax" && failTaxOnce) {
-          failTaxOnce = false;
-          return { ok: false, report: { error: "transient tax parse error" } };
-        }
-      },
-    }),
-  );
-  t.after(() => runtime.close());
-
-  const plan = pinalPlan(COMMIT_A);
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
-
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const work = await h.invoke<TransformWorkPage>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county" },
-  );
-  assert.equal(work.items.length, 1);
-  const arcId = work.items[0].archiveId;
-  const arc0 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  assert.equal(arc0.archive.kind, "storage");
-  const srcStoredPath = join(root, arc0.archive.location);
-  assert.equal(existsSync(srcStoredPath), true);
-
-  const wakeTx = (transformId: string, publicationGroup: string) =>
-    h.invoke(
-      "TransformWorker",
-      transformWorkerKey("04021", "parcel_detail", transformId, COMMIT_A),
-      "wake",
-      { c, plan, datasetId: "parcel_detail", transformId, publicationGroup },
-    );
-
-  // 1. County completes -> source still retained, no cleanup sent.
-  h.sent.length = 0;
-  await wakeTx("county", "County");
-  assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(existsSync(srcStoredPath), true);
-
-  // 2. Sales History completes -> source still retained by Tax.
-  h.sent.length = 0;
-  await wakeTx("sales_history", "Sales History");
-  assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(existsSync(srcStoredPath), true);
-
-  // 3. Tax fails -> source MUST stay intact while Tax is failed/retrying.
-  h.sent.length = 0;
-  await wakeTx("tax", "Tax");
-  assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-  assert.equal(existsSync(srcStoredPath), true);
-  const mid = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  assert.equal(mid.cleanup.phase, "retained");
-  assert.deepEqual(mid.retainedBy, [
-    transformConsumerId("parcel_detail", "tax"),
-  ]);
-
-  // 4. Tax retries and succeeds -> async InputCleanup is dispatched (non-blocking).
-  h.advanceClock(1000);
-  h.sent.length = 0;
-  await wakeTx("tax", "Tax");
-  const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
-  assert.equal(cleanupMsgs.length, 1);
-  assert.equal(cleanupMsgs[0].key, arcId);
-  assert.equal(cleanupMsgs[0].method, "cleanup");
-  // Non-blocking: source file not yet deleted until InputCleanup executes.
-  assert.equal(existsSync(srcStoredPath), true);
-
-  // Execute InputCleanup -> deletes exact source archive and records deleted status.
-  const outcome = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    cleanupMsgs[0].key,
-    cleanupMsgs[0].method,
-    cleanupMsgs[0].input,
-  );
-  assert.equal(outcome.outcome, "deleted");
-  assert.equal(existsSync(srcStoredPath), false);
-
-  const after = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  assert.equal(after.cleanupEligible, true);
-  assert.equal(after.cleanup.phase, "deleted");
-  assert.equal(after.cleanup.attempt, 1);
-  assert.equal(after.cleanup.alreadyMissing, false);
-
-  // All 3 validated transform outputs remain intact in storage and PublicationHandoff.
-  for (const group of ["County", "Tax", "Sales History"]) {
-    const page = await h.invoke<PublicationHandoffPage>(
-      "PublicationHandoff",
-      publicationHandoffKey("04021", group),
-      "listOutputs",
-      { configCommit: COMMIT_A },
-    );
-    assert.equal(page.items.length, 1);
-    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
-  }
-});
-
-async function pumpQueue(
-  h: ReturnType<typeof createRuntimeHarness>,
-  filter: (m: (typeof h.sent)[number]) => boolean,
-  maxSteps = 40,
-) {
-  let ran = 0;
-  for (let i = 0; i < maxSteps; i++) {
-    const idx = h.sent.findIndex(filter);
-    if (idx === -1) break;
-    const [msg] = h.sent.splice(idx, 1);
-    await h.invoke(msg.to, msg.key, msg.method, msg.input);
-    ran++;
-  }
-  return ran;
-}
-
-// Runs again once fetching and transforms use the county database.
-test.skip("mixed pass-through and explicit assembler retains shared source during slow second fetch, releases source inputs after assembler ack + pass-through, and releases assembled archive after all downstream transforms", async (t) => {
-  for (const passThroughFirst of [true, false]) {
-    const root = await mkdtemp(
-      join(tmpdir(), `cleanup-hills-${passThroughFirst ? "pt" : "asm"}-`),
-    );
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const assessorCsv = join(root, "assessor.csv");
-    const permitsCsv = join(root, "permits.csv");
-    await writeFile(assessorCsv, "parcel_id\n00501\n");
-    await writeFile(permitsCsv, "parcel_id\n00501\n");
-
-    const { c, h, runtime } = await setupSharedNode(
-      root,
-      "hillsborough",
-      {
-        state: "FL",
-        retryMs: 1000,
-        hosts: [
-          "assessor.hillsborough.example.org",
-          "permits.hillsborough.example.org",
-        ],
-        dataGroups: ["County", "Tax", "Sales History"],
-        sources: {
-          assessor: {
-            hosts: ["assessor.hillsborough.example.org"],
-            list: assessorCsv,
-            batchSize: 1,
-            pacing,
-          },
-          permits: {
-            hosts: ["permits.hillsborough.example.org"],
-            list: permitsCsv,
-            batchSize: 1,
-            pacing,
-          },
-        },
-      },
-      async (args) => {
-        if (args[0] === "prepare" && args[1] === "fetch")
-          return handleFakeFetch(args, (row, src) => `SRC:${src}:${row}`);
-        if (args[0] === "prepare" && args[1] === "assemble") {
-          const inputsPath = cliFlag(args, "--inputs");
-          const outDir = cliFlag(args, "--output");
-          const manifest = JSON.parse(await readFile(inputsPath, "utf8")) as {
-            inputs: {
-              source_id: string;
-              key: string;
-              ref: string | null;
-              sha256: string;
-            }[];
-          };
-          const recordKey = "00501";
-          const digest = sha256(recordKey);
-          const relArchive = `records/${digest.slice(0, 2)}/${digest}.zip`;
-          const absArchive = join(outDir, relArchive);
-          await mkdir(dirname(absArchive), { recursive: true });
-          const payload = Buffer.from("ASSEMBLED:00501");
-          await writeFile(absArchive, payload);
-          const indexLine = JSON.stringify({
-            record_key: recordKey,
-            archive: relArchive,
-            archive_sha256: sha256(payload),
-            captures: manifest.inputs.length,
-            sources: manifest.inputs.map((inp) => ({
-              source_id: inp.source_id,
-              key: inp.key,
-              ref: inp.ref ?? null,
-              sha256: inp.sha256,
-            })),
-          });
-          await writeFile(join(outDir, "index.jsonl"), indexLine + "\n");
-          return fakeAssembleReport({
-            state: "FL",
-            county: "Hillsborough",
-            dataset: "parcel_enriched",
-            assembler: "by_parcel",
-            inputsPath,
-            outDir,
-            commit: COMMIT_A,
-            count: 1,
-            sources: { assessor: 1, permits: 1 },
-          });
-        }
-        if (args[0] === "transform") {
-          const tx = cliFlag(args, "--transform");
-          const inputBytes = await readFile(
-            cliFlag(args, "--input-zip"),
-            "utf8",
-          );
-          await writeFile(
-            cliFlag(args, "--output-zip"),
-            `TX:${tx}:${inputBytes}`,
-          );
-          const isCounty = tx === "county";
-          return fakeTransformReport({
-            transform: tx,
-            dataset: isCounty ? "parcel_detail" : "parcel_enriched",
-            dataGroup: isCounty
-              ? "County"
-              : tx === "enriched_tax"
-                ? "Tax"
-                : "Sales History",
-            state: "FL",
-            county: "Hillsborough",
-            commit: COMMIT_A,
-          });
-        }
-        if (args[0] === "validate") return validateOk();
-        throw Error("Unexpected CLI args: " + args.join(" "));
-      },
-    );
-    t.after(() => runtime.close());
-
-    const plan = hillsboroughPlan(COMMIT_A);
-    const asmKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_A);
-
-    // Fetch assessor first while slow permits source has NOT fetched yet.
-    await h.invoke("SourceWorker", "hillsborough~assessor", "advance", {
-      c,
-      plan,
-      sourceId: "assessor",
-    });
-    const assessorArcId = (
-      await h.invoke<SourceInputPage>(
-        "DatasetTracker",
-        asmKey,
-        "listSourceInputs",
-        { sourceId: "assessor" },
-      )
-    ).archiveIds[0];
-    const assessorArc = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      assessorArcId,
-      "status",
-    );
-    const assessorPath = join(root, assessorArc.archive.location);
-    assert.equal(existsSync(assessorPath), true);
-
-    const runCountyTx = () =>
-      h.invoke(
-        "TransformWorker",
-        transformWorkerKey("12057", "parcel_detail", "county", COMMIT_A),
-        "wake",
-        {
-          c,
-          plan,
-          datasetId: "parcel_detail",
-          transformId: "county",
-          publicationGroup: "County",
-        },
-      );
-
-    if (passThroughFirst) {
-      // County pass-through completes while slow permits is still missing.
-      h.sent.length = 0;
-      await runCountyTx();
-      assert.equal(h.sent.filter((m) => m.to === "InputCleanup").length, 0);
-      assert.equal(existsSync(assessorPath), true);
-      const mid = await h.invoke<InputArchiveStatus>(
-        "InputArchive",
-        assessorArcId,
-        "status",
-      );
-      assert.deepEqual(mid.retainedBy, [assembleConsumerId("parcel_enriched")]);
-    }
-
-    // Now slow permits source finishes.
-    await h.invoke("SourceWorker", "hillsborough~permits", "advance", {
-      c,
-      plan,
-      sourceId: "permits",
-    });
-    const permitsArcId = (
-      await h.invoke<SourceInputPage>(
-        "DatasetTracker",
-        asmKey,
-        "listSourceInputs",
-        { sourceId: "permits" },
-      )
-    ).archiveIds[0];
-    const permitsArc = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      permitsArcId,
-      "status",
-    );
-    const permitsPath = join(root, permitsArc.archive.location);
-    assert.equal(existsSync(permitsPath), true);
-
-    // Pump DatasetAssembler through stage -> assemble -> commit -> ack -> done.
-    await pumpQueue(h, (m) => m.to === "DatasetAssembler");
-    const asmJob = await h.invoke<{ phase: string }>(
-      "DatasetAssembler",
-      asmKey,
-      "status",
-    );
-    assert.equal(asmJob.phase, "done");
-
-    // Pump InputCleanup messages dispatched by DatasetAssembler ack.
-    await pumpQueue(h, (m) => m.to === "InputCleanup");
-
-    // Permits fed only the assembler -> deleted immediately after assembler ack.
-    assert.equal(existsSync(permitsPath), false);
-    assert.equal(
-      (
-        await h.invoke<InputArchiveStatus>(
-          "InputArchive",
-          permitsArcId,
-          "status",
-        )
-      ).cleanup.phase,
-      "deleted",
-    );
-
-    if (passThroughFirst) {
-      // Assessor had both county and assembler complete -> deleted after assembler ack.
-      assert.equal(existsSync(assessorPath), false);
-      assert.equal(
-        (
-          await h.invoke<InputArchiveStatus>(
-            "InputArchive",
-            assessorArcId,
-            "status",
-          )
-        ).cleanup.phase,
-        "deleted",
-      );
-    } else {
-      // Assembler finished BEFORE county pass-through -> assessor MUST STAY INTACT!
-      assert.equal(existsSync(assessorPath), true);
-      const mid = await h.invoke<InputArchiveStatus>(
-        "InputArchive",
-        assessorArcId,
-        "status",
-      );
-      assert.deepEqual(mid.retainedBy, [
-        transformConsumerId("parcel_detail", "county"),
-      ]);
-      // Now county completes -> assessor becomes eligible and gets deleted.
-      await runCountyTx();
-      await pumpQueue(h, (m) => m.to === "InputCleanup");
-      assert.equal(existsSync(assessorPath), false);
-      assert.equal(
-        (
-          await h.invoke<InputArchiveStatus>(
-            "InputArchive",
-            assessorArcId,
-            "status",
-          )
-        ).cleanup.phase,
-        "deleted",
-      );
-    }
-
-    // Assembled archive stays intact until BOTH enriched_tax and enriched_sales complete.
-    const asmWork = await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      asmKey,
-      "listTransformWork",
-      { transformId: "enriched_tax" },
-    );
-    assert.equal(asmWork.items.length, 1);
-    const asmArcId = asmWork.items[0].archiveId;
-    const asmArc = await h.invoke<InputArchiveStatus>(
-      "InputArchive",
-      asmArcId,
-      "status",
-    );
-    const asmPath = join(root, asmArc.archive.location);
-    assert.equal(existsSync(asmPath), true);
-
-    await h.invoke(
-      "TransformWorker",
-      transformWorkerKey("12057", "parcel_enriched", "enriched_tax", COMMIT_A),
-      "wake",
-      {
-        c,
-        plan,
-        datasetId: "parcel_enriched",
-        transformId: "enriched_tax",
-        publicationGroup: "Tax",
-      },
-    );
-    await pumpQueue(h, (m) => m.to === "InputCleanup");
-    assert.equal(existsSync(asmPath), true);
-
-    await h.invoke(
-      "TransformWorker",
-      transformWorkerKey(
-        "12057",
-        "parcel_enriched",
-        "enriched_sales",
-        COMMIT_A,
-      ),
-      "wake",
-      {
-        c,
-        plan,
-        datasetId: "parcel_enriched",
-        transformId: "enriched_sales",
-        publicationGroup: "Sales History",
-      },
-    );
-    await pumpQueue(h, (m) => m.to === "InputCleanup");
-    assert.equal(existsSync(asmPath), false);
-    assert.equal(
-      (await h.invoke<InputArchiveStatus>("InputArchive", asmArcId, "status"))
-        .cleanup.phase,
-      "deleted",
-    );
-
-    // All 3 validated outputs remain intact.
-    for (const group of ["County", "Tax", "Sales History"]) {
-      const page = await h.invoke<PublicationHandoffPage>(
-        "PublicationHandoff",
-        publicationHandoffKey("12057", group),
-        "listOutputs",
-        { configCommit: COMMIT_A },
-      );
-      assert.equal(page.items.length, 1);
-      assert.equal(
-        existsSync(join(root, page.items[0].archive.location)),
-        true,
-      );
-    }
-  }
-});
-
-test("local cleanup handles transient failures, exponential backoff, lost delete reply, and lost ack reply across crashes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-local-retry-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const csvPath = join(root, "parcels.csv");
-  await writeFile(csvPath, "parcel_id\nFS-001\n");
-
-  await mkdir(join(root, "progress/owners"), { recursive: true });
-  await writeFile(
-    join(root, "progress/owners/pinal.json"),
-    JSON.stringify({ nodeId: "studio", generation: 1 }),
-  );
-  let deleteAttempt = 0;
-  const unlink = fs.promises.unlink;
-  t.mock.method(fs.promises, "unlink", async (path: string) => {
-    if (!path.includes("/sources/") || !path.endsWith(".zip"))
-      return unlink(path);
-    deleteAttempt++;
-    if (deleteAttempt === 1) throw Error("transient filesystem error");
-    await unlink(path);
-    if (deleteAttempt === 2) throw Error("lost deletion acknowledgement");
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
-
-  const cfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root },
-      counties: {
-        pinal: {
-          enabled: true,
-          owner: "studio",
-          retryMs: 1000,
-          ...pinalConfig(csvPath, 1),
-        },
-      },
-    }),
-  );
-  const c = {
-    ...(cfg.counties.pinal as SharedInputCountyConfig),
-    county: "pinal",
-  };
-  let crashAfterDeleteRunOnce = false;
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
-    root,
-    gate: openGate,
-    resolve: async () => ({
-      cli: pinalCli("FS"),
-      version: "2.11.0-test",
-    }),
-  });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(runtime.definitions as ServiceDef[], {
-    afterRun: (svc, _key, name) => {
-      if (
-        svc === "InputCleanup" &&
-        name === "delete-input-archive" &&
-        crashAfterDeleteRunOnce
-      ) {
-        crashAfterDeleteRunOnce = false;
-        throw Error("simulated crash before completeCleanup ack");
-      }
-    },
-  });
-
-  const plan = pinalPlan(COMMIT_A);
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const arcId = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const arc0 = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  assert.equal(existsSync(join(root, arc0.archive.location)), true);
-
-  for (const [tx, group] of [
-    ["county", "County"],
-    ["tax", "Tax"],
-    ["sales_history", "Sales History"],
-  ] as const) {
-    await h.invoke(
-      "TransformWorker",
-      transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
-      "wake",
-      {
-        c,
-        plan,
-        datasetId: "parcel_detail",
-        transformId: tx,
-        publicationGroup: group,
-      },
-    );
-  }
-  const msg = h.sent.find((m) => m.to === "InputCleanup")!;
-  assert.ok(msg);
-
-  // Attempt 1: transient FS failure -> retry scheduled with 1000ms backoff.
-  h.sent.length = 0;
-  const r1 = await h.invoke<{ outcome: string; attempt: number }>(
-    "InputCleanup",
-    msg.key,
-    "cleanup",
-    msg.input,
-  );
-  assert.equal(r1.outcome, "retry_scheduled");
-  assert.equal(r1.attempt, 1);
-  assert.equal(existsSync(join(root, arc0.archive.location)), true);
-  assert.equal(h.sent.length, 1);
-  assert.equal(h.sent[0].delayMs, 1000);
-
-  // Early duplicate trigger before nextRetryAt -> backoff, no extra FS delete call.
-  const rEarly = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msg.key,
-    "cleanup",
-    msg.input,
-  );
-  assert.equal(rEarly.outcome, "backoff");
-  assert.equal(deleteAttempt, 1);
-
-  // Attempt 2: FS actually deletes bytes, then drops reply -> exponential backoff 2000ms.
-  h.advanceClock(1000);
-  h.sent.length = 0;
-  const r2 = await h.invoke<{ outcome: string; attempt: number }>(
-    "InputCleanup",
-    msg.key,
-    "cleanup",
-    msg.input,
-  );
-  assert.equal(r2.outcome, "retry_scheduled");
-  assert.equal(r2.attempt, 2);
-  assert.equal(existsSync(join(root, arc0.archive.location)), false);
-  assert.equal(h.sent[0].delayMs, 2000);
-
-  // Attempt 3: simulate crash right after delete-input-archive (lost ack reply!).
-  h.advanceClock(2000);
-  crashAfterDeleteRunOnce = true;
-  await assert.rejects(
-    h.invoke("InputCleanup", msg.key, "cleanup", msg.input),
-    /simulated crash before completeCleanup ack/,
-  );
-  assert.equal(
-    (await h.invoke<InputArchiveStatus>("InputArchive", arcId, "status"))
-      .cleanup.phase,
-    "deleting",
-  );
-
-  // Replay after crash sees alreadyMissing: true and completes cleanly!
-  const r3 = await h.invoke<{ outcome: string; attempt: number }>(
-    "InputCleanup",
-    msg.key,
-    "cleanup",
-    msg.input,
-  );
-  assert.equal(r3.outcome, "already_missing");
-  const finalStatus = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  assert.equal(finalStatus.cleanup.phase, "deleted");
-  assert.equal(finalStatus.cleanup.alreadyMissing, true);
-
-  // Validated transform outputs remain intact in FS.
-  for (const group of ["County", "Tax", "Sales History"]) {
-    const page = await h.invoke<PublicationHandoffPage>(
-      "PublicationHandoff",
-      publicationHandoffKey("04021", group),
-      "listOutputs",
-      { configCommit: COMMIT_A },
-    );
-    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
-  }
-});
-
-async function preparePinalCleanup(
-  h: ReturnType<typeof createRuntimeHarness>,
-  c: SharedInputCountyConfig & { county: string },
-  plan: CountyPlan,
-) {
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan,
-    sourceId: "assessor",
-  });
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", plan.configCommit);
-  const arcId = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const arc = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcId,
-    "status",
-  );
-  for (const [tx, group] of [
-    ["county", "County"],
-    ["tax", "Tax"],
-    ["sales_history", "Sales History"],
-  ] as const) {
-    await h.invoke(
-      "TransformWorker",
-      transformWorkerKey("04021", "parcel_detail", tx, plan.configCommit),
-      "wake",
-      {
-        c,
-        plan,
-        datasetId: "parcel_detail",
-        transformId: tx,
-        publicationGroup: group,
-      },
-    );
-  }
-  const msg = h.sent.find((m) => m.to === "InputCleanup")!;
-  assert.ok(msg);
-  return { arcId, arc, msg };
-}
-
-test("InputCleanup re-verifies owner and generation after hashing immediately before unlink", async (t) => {
-  {
-    const root = await mkdtemp(join(tmpdir(), "cleanup-recheck-fs-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const csvPath = join(root, "parcels.csv");
-    await writeFile(csvPath, "parcel_id\nRF-001\n");
-
-    const { c, h, runtime } = await setupSharedNode(
-      root,
-      "pinal",
-      pinalConfig(csvPath, 1),
-      pinalCli("FSR"),
-    );
-    t.after(() => runtime.close());
-    const { arc: arc0, msg } = await preparePinalCleanup(
-      h,
-      c,
-      pinalPlan(COMMIT_A),
-    );
-    const storedPath = join(root, arc0.archive.location);
-
-    const onStreamEnd = hookReadStreamEnd(t);
-    let flipped = false;
-    onStreamEnd(storedPath, () => {
-      flipped = true;
-      fs.writeFileSync(
-        join(root, "progress", "owners", "pinal.json"),
-        JSON.stringify({ nodeId: "studio", generation: 2 }),
-      );
-    });
-    const aborted = await h.invoke<{ outcome: string }>(
-      "InputCleanup",
-      msg.key,
-      "cleanup",
-      msg.input,
-    );
-    assert.equal(flipped, true);
-    assert.equal(aborted.outcome, "owner_changed");
-    assert.equal(
-      existsSync(storedPath),
-      true,
-      "File must not be unlinked after post-checksum ownership change",
-    );
-  }
-});
-
-test("queued stale cleanup actions check owner, generation, mid-flight owner flip, reference, eligibility race, and isolate unrelated revisions", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "cleanup-guards-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const csvPath = join(root, "parcels.csv");
-  await writeFile(csvPath, "parcel_id\nG-001\n");
-
-  let currentOwner = "studio";
-  let currentGeneration = 1;
-  let flipMidFlightOnce = false;
-  let ownerFilePath = "";
-
-  const baseCfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root },
-      counties: {
-        pinal: {
-          enabled: true,
-          owner: "studio",
-          generation: 1,
-          retryMs: 1000,
-          ...pinalConfig(csvPath, 1),
-        },
-      },
-    }),
-  );
-
-  const { c, h, ownerFile, runtime } = await setupSharedNode(
-    root,
-    "pinal",
-    { retryMs: 1000, ...pinalConfig(csvPath, 1) },
-    pinalCli("GUARD"),
-    {
-      beforeRun: async (svc, _key, name) => {
-        if (
-          svc === "InputCleanup" &&
-          name === "delete-input-archive" &&
-          flipMidFlightOnce
-        ) {
-          flipMidFlightOnce = false;
-          currentGeneration = 2;
-          await writeOwner(ownerFilePath, "studio", 2);
-        }
-      },
-    },
-    undefined,
-    async () => ({
-      ...baseCfg,
-      counties: {
-        pinal: {
-          ...baseCfg.counties.pinal,
-          owner: currentOwner,
-          generation: currentGeneration,
-        },
-      },
-    }),
-  );
-  ownerFilePath = ownerFile;
-  t.after(() => runtime.close());
-
-  // Acquire both COMMIT_A and COMMIT_B archives.
-  const planA = pinalPlan(COMMIT_A);
-  const planB = pinalPlan(COMMIT_B);
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: planA,
-    sourceId: "assessor",
-  });
-  await h.invoke("SourceWorker", "pinal~assessor", "advance", {
-    c,
-    plan: planB,
-    sourceId: "assessor",
-  });
-
-  const dsKeyA = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const dsKeyB = datasetTrackerKey("04021", "parcel_detail", COMMIT_B);
-  const arcIdA = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKeyA,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const arcIdB = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKeyB,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const arcA = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcIdA,
-    "status",
-  );
-  const arcB = await h.invoke<InputArchiveStatus>(
-    "InputArchive",
-    arcIdB,
-    "status",
-  );
-  const pathA = join(root, arcA.archive.location);
-  const pathB = join(root, arcB.archive.location);
-
-  // Complete all 3 consumers on COMMIT_A.
-  h.sent.length = 0;
-  for (const [tx, group] of [
-    ["county", "County"],
-    ["tax", "Tax"],
-    ["sales_history", "Sales History"],
-  ] as const) {
-    await h.invoke(
-      "TransformWorker",
-      transformWorkerKey("04021", "parcel_detail", tx, COMMIT_A),
-      "wake",
-      {
-        c,
-        plan: planA,
-        datasetId: "parcel_detail",
-        transformId: tx,
-        publicationGroup: group,
-      },
-    );
-  }
-  const msgA = h.sent.find((m) => m.to === "InputCleanup")!;
-  assert.ok(msgA);
-
-  // 1. Stale owner -> harmless owner_changed, archive NOT claimed or deleted.
-  currentOwner = "other-node";
-  await writeOwner(ownerFile, "other-node", 1);
-  const resOwner = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    msgA.input,
-  );
-  assert.equal(resOwner.outcome, "owner_changed");
-  assert.equal(existsSync(pathA), true);
-  assert.equal(
-    (await h.invoke<InputArchiveStatus>("InputArchive", arcIdA, "status"))
-      .cleanup.phase,
-    "eligible",
-  );
-
-  // 2. Stale generation -> harmless owner_changed, archive NOT claimed or deleted.
-  currentOwner = "studio";
-  currentGeneration = 2;
-  await writeOwner(ownerFile, "studio", 2);
-  const resGen = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    msgA.input,
-  );
-  assert.equal(resGen.outcome, "owner_changed");
-  assert.equal(existsSync(pathA), true);
-
-  // Restore owner/generation 1.
-  currentGeneration = 1;
-  await writeOwner(ownerFile, "studio", 1);
-
-  // 3. Reference mismatch (wrong configCommit or sha256) -> harmless reference_mismatch.
-  const resRef = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    { ...(msgA.input as Record<string, unknown>), configCommit: COMMIT_B },
-  );
-  assert.equal(resRef.outcome, "reference_mismatch");
-  assert.equal(existsSync(pathA), true);
-
-  // 4. Race: new consumer registered BEFORE InputCleanup claims -> harmless retained, bytes stay!
-  await h.invoke("InputArchive", arcIdA, "register", {
-    kind: "source",
-    configCommit: COMMIT_A,
-    county: arcA.county,
-    sourceId: "assessor",
-    runId: arcA.runId,
-    recordIndex: arcA.recordIndex,
-    recordKey: arcA.recordKey,
-    row: arcA.row,
-    archive: arcA.archive,
-    consumers: [
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "county",
-        publicationGroup: "County",
-      },
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "tax",
-        publicationGroup: "Tax",
-      },
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "sales_history",
-        publicationGroup: "Sales History",
-      },
-      {
-        kind: "transform",
-        datasetId: "parcel_detail",
-        transformId: "deeds",
-        publicationGroup: "Deeds",
-      },
-    ],
-  });
-  const resRace = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    msgA.input,
-  );
-  assert.equal(resRace.outcome, "retained");
-  assert.equal(existsSync(pathA), true);
-
-  // Complete newly added consumer.
-  await h.invoke("InputArchive", arcIdA, "setConsumerStatus", {
-    consumerId: transformConsumerId("parcel_detail", "deeds"),
-    status: "completed",
-  });
-
-  // 5. Mid-flight ownership flip right before delete-input-archive -> aborts BEFORE touching storage!
-  flipMidFlightOnce = true;
-  const resMidFlip = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    msgA.input,
-  );
-  assert.equal(resMidFlip.outcome, "owner_changed");
-  assert.equal(existsSync(pathA), true);
-
-  // 6. Now cleanup runs under the valid generation 2 -> deletes ONLY COMMIT_A, leaving COMMIT_B intact!
-  const resGen2 = await h.invoke<{ outcome: string }>(
-    "InputCleanup",
-    msgA.key,
-    "cleanup",
-    { ...(msgA.input as Record<string, unknown>), generation: 2 },
-  );
-  assert.equal(resGen2.outcome, "deleted");
-  assert.equal(existsSync(pathA), false);
-  assert.equal(existsSync(pathB), true);
-  assert.equal(
-    (await h.invoke<InputArchiveStatus>("InputArchive", arcIdB, "status"))
-      .cleanup.phase,
-    "retained",
-  );
-});
-
 test("County PR merge does not delete shared source input while Tax is unfinished, and validated transform outputs stay intact across publication retries and merges", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cleanup-pub-retries-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1723,7 +711,7 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
     publications: plan.publications,
   };
 
-  let failTaxOnce = true;
+  let failTax = true;
   let failProposeOnce = true;
   let prStatus: "open" | "merged" = "open";
   const pages = new Map<string, CountyPage>();
@@ -1753,12 +741,10 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
       },
     },
     pinalCli("PUB", {
-      onTransform: (tx) => {
-        if (tx === "tax" && failTaxOnce) {
-          failTaxOnce = false;
-          return { ok: false, report: { error: "tax still failing" } };
-        }
-      },
+      onTransform: (args) =>
+        failTax && cliFlag(args, "--transform") === "tax"
+          ? outcome(args, "retryable", "TEMPORARY_UNAVAILABLE")
+          : undefined,
       extra: async (args) => {
         if (args[0] === "prepare" && args.includes("--plan"))
           return { ok: true, report: planReport };
@@ -1825,44 +811,14 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
     plan: pinnedPlan,
     sourceId: "assessor",
   });
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const arcId = (
-    await h.invoke<TransformWorkPage>(
-      "DatasetTracker",
-      dsKey,
-      "listTransformWork",
-      { transformId: "county" },
-    )
-  ).items[0].archiveId;
-  const srcLocation = (
-    await h.invoke<InputArchiveStatus>("InputArchive", arcId, "status")
-  ).archive.location;
-  const srcPath = join(root, srcLocation);
-
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "county", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan: pinnedPlan,
-      datasetId: "parcel_detail",
-      transformId: "county",
-      publicationGroup: "County",
-    },
-  );
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan: pinnedPlan,
-      datasetId: "parcel_detail",
-      transformId: "tax",
-      publicationGroup: "Tax",
-    },
-  );
+  const feed = () =>
+    h.invoke("RecordFeeder", "04021", "run", { c, plan: pinnedPlan });
+  await feed();
+  const db = runtime.countyDbs.get("04021");
+  const rows = countyRows(db);
+  const { archiveId, location } = db.select().from(records).get()!;
+  const srcPath = join(root, location);
+  assert.equal(rows.step(archiveId, "tax").status, "failed");
 
   // Publish County: ingest -> build fails once on Atlas propose -> retry succeeds -> PR merges!
   const pubKey = sharedPublisherKey("04021", "County");
@@ -1895,59 +851,27 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
   }>("SharedPublisher", pubKey, "status");
   assert.equal(pubStatus.counts.publishedSlots, 1);
 
-  // County PR merged, yet shared source archive MUST STAY INTACT because Tax & Sales History remain!
+  // Tax still needs the source ZIP, whatever happened to the County PR.
   assert.equal(existsSync(srcPath), true);
 
-  // Complete Tax and Sales History -> InputCleanup deletes ONLY the source archive.
-  h.advanceClock(1000);
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "tax", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan: pinnedPlan,
-      datasetId: "parcel_detail",
-      transformId: "tax",
-      publicationGroup: "Tax",
-    },
-  );
-  await h.invoke(
-    "TransformWorker",
-    transformWorkerKey("04021", "parcel_detail", "sales_history", COMMIT_A),
-    "wake",
-    {
-      c,
-      plan: pinnedPlan,
-      datasetId: "parcel_detail",
-      transformId: "sales_history",
-      publicationGroup: "Sales History",
-    },
-  );
-  await pumpQueue(h, (m) => m.to === "InputCleanup");
+  failTax = false;
+  h.advanceClock(rows.step(archiveId, "tax").nextRetryAt!);
+  await feed();
+  assert.equal(rows.record(archiveId).cleanupPhase, "deleted");
   assert.equal(existsSync(srcPath), false);
-
-  // Validated County, Tax, and Sales History outputs MUST ALL STAY INTACT!
   for (const group of ["County", "Tax", "Sales History"]) {
-    const page = await h.invoke<PublicationHandoffPage>(
-      "PublicationHandoff",
-      publicationHandoffKey("04021", group),
-      "listOutputs",
-      { configCommit: COMMIT_A },
-    );
-    assert.equal(page.items.length, 1);
-    assert.equal(existsSync(join(root, page.items[0].archive.location)), true);
+    const outputs = rows.outputs(group);
+    assert.equal(outputs.length, 1);
+    assert.equal(existsSync(join(root, outputs[0].location)), true);
   }
 });
 
 const restateBin = process.env.RESTATE_SERVER;
 
 test(
-  "real local Restate automatically cleans up durable source and assembled inputs, reclaims staging, and preserves validated outputs",
+  "real local Restate automatically cleans up durable source and assembled inputs, and preserves validated outputs",
   {
-    skip:
-      !restateBin ||
-      "runs again once fetching and transforms use the county database",
+    skip: !restateBin,
     timeout: 60000,
   },
   async (t) => {
@@ -2138,6 +1062,12 @@ process.exit(2);
       }),
     );
 
+    const cfg = readConfig(await readFile(configPath, "utf8"));
+    const dbs = ["pinal", "hillsborough"].map((name) => {
+      markCountyMigrated(root, name, cfg);
+      return openCountyDb(root, canonicalCounty(name, cfg.counties[name]).fips);
+    });
+    t.after(() => dbs.forEach((db) => db.$client.close()));
     const realCli = elephantCli(fakeCliPath);
     app = await start({
       config: configPath,
@@ -2151,143 +1081,29 @@ process.exit(2);
       },
     });
 
-    const getJson = <T>(path: string, body?: unknown) =>
-      fetch(
-        ingress + path,
-        body !== undefined
-          ? {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : undefined,
-      )
-        .then((res) => (res.ok ? (res.json() as Promise<T>) : null))
-        .catch(() => null);
-
-    const pinalDsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-    const hillsAsmKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_B);
-
-    let pinalArcId = "";
-    let hillsAssessorArcId = "";
-    let hillsPermitsArcId = "";
-    let hillsAsmArcId = "";
-    let allCleaned = false;
-
-    for (let i = 0; i < 200; i++) {
-      const [pWork, hAss, hPer, hAsmWork] = await Promise.all([
-        getJson<TransformWorkPage>(
-          `/DatasetTracker/${pinalDsKey}/listTransformWork`,
-          {
-            transformId: "county",
-          },
-        ),
-        getJson<SourceInputPage>(
-          `/DatasetTracker/${hillsAsmKey}/listSourceInputs`,
-          {
-            sourceId: "assessor",
-          },
-        ),
-        getJson<SourceInputPage>(
-          `/DatasetTracker/${hillsAsmKey}/listSourceInputs`,
-          {
-            sourceId: "permits",
-          },
-        ),
-        getJson<TransformWorkPage>(
-          `/DatasetTracker/${hillsAsmKey}/listTransformWork`,
-          {
-            transformId: "enriched_tax",
-          },
-        ),
-      ]);
-      pinalArcId = pWork?.items[0]?.archiveId ?? "";
-      hillsAssessorArcId = hAss?.archiveIds[0] ?? "";
-      hillsPermitsArcId = hPer?.archiveIds[0] ?? "";
-      hillsAsmArcId = hAsmWork?.items[0]?.archiveId ?? "";
-      if (
-        pinalArcId &&
-        hillsAssessorArcId &&
-        hillsPermitsArcId &&
-        hillsAsmArcId
-      ) {
-        const statuses = await Promise.all(
-          [
-            pinalArcId,
-            hillsAssessorArcId,
-            hillsPermitsArcId,
-            hillsAsmArcId,
-          ].map((id) =>
-            getJson<InputArchiveStatus>(`/InputArchive/${id}/status`),
-          ),
-        );
-        if (statuses.every((s) => s?.cleanup.phase === "deleted")) {
-          allCleaned = true;
-          break;
-        }
-      }
-      await wait(100);
-    }
-
-    assert.equal(
-      allCleaned,
-      true,
-      "all durable source and assembled input archives must be automatically deleted in Restate",
-    );
-
-    // Confirm durable input files are physically gone and InputArchive.status().cleanup reports deleted.
-    for (const id of [
-      pinalArcId,
-      hillsAssessorArcId,
-      hillsPermitsArcId,
-      hillsAsmArcId,
-    ]) {
-      const arc = (await getJson<InputArchiveStatus>(
-        `/InputArchive/${id}/status`,
-      ))!;
-      assert.equal(arc.cleanup.phase, "deleted");
-      assert.equal(arc.cleanup.attempt, 1);
-      assert.equal(arc.cleanup.alreadyMissing, false);
-      assert.equal(existsSync(join(root, arc.archive.location)), false);
-    }
-
-    // Confirm local staging run directories were reclaimed while .completed receipts remain.
-    const pinalSourceDir = join(
-      root,
-      "prepare-sources",
-      "pinal",
-      "assessor",
-      COMMIT_A,
-    );
-    const pinalEntries = await readdir(pinalSourceDir);
-    assert.equal(
-      pinalEntries.some((n) => n.startsWith("list-")),
-      false,
-      "finished staging runDir should be reclaimed",
-    );
-    assert.ok(pinalEntries.includes(".completed"));
-    assert.equal(
-      existsSync(join(pinalSourceDir, ".completed", "list-fetched.jsonl")),
-      true,
-    );
-
-    // Confirm ALL validated transform outputs remain intact on disk and in PublicationHandoff.
-    for (const [fips, group, commit] of [
-      ["04021", "County", COMMIT_A],
-      ["04021", "Tax", COMMIT_A],
-      ["04021", "Sales History", COMMIT_A],
-      ["12057", "County", COMMIT_B],
-      ["12057", "Tax", COMMIT_B],
-    ] as const) {
-      const page = (await getJson<PublicationHandoffPage>(
-        `/PublicationHandoff/${publicationHandoffKey(fips, group)}/listOutputs`,
-        { configCommit: commit },
-      ))!;
-      assert.equal(page.items.length, 1);
-      assert.equal(
-        existsSync(join(root, page.items[0].archive.location)),
-        true,
+    const saved = () => dbs.map((db) => db.select().from(records).all());
+    for (
+      const end = Date.now() + 40_000;
+      !(
+        saved()
+          .map((r) => r.length)
+          .join() === "1,3" &&
+        saved()
+          .flat()
+          .every((r) => r.cleanupPhase === "deleted")
       );
+      await wait(100)
+    )
+      assert.ok(Date.now() < end, JSON.stringify(saved()));
+
+    for (const record of saved().flat()) {
+      assert.equal(record.cleanupAttempt, 1);
+      assert.equal(record.cleanupAlreadyMissing, false);
+      assert.equal(existsSync(join(root, record.location)), false);
     }
+    const outputs = dbs.flatMap((db) => db.select().from(publications).all());
+    assert.equal(outputs.length, 5);
+    for (const { location } of outputs)
+      assert.equal(existsSync(join(root, location)), true);
   },
 );

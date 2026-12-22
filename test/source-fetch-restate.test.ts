@@ -13,11 +13,11 @@ import { start } from "../src/main.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { ServiceOptions } from "../src/services.ts";
 import {
+  crash,
   handleFakeFetch,
-  markMigrated,
+  markCountyMigrated,
   openGate,
   pinalPlanReport,
-  standInRecordFeeder,
   startRestate,
 } from "./shared-input-harness.ts";
 
@@ -57,9 +57,8 @@ async function setup(
     },
   });
   await writeFile(config, text);
-  markMigrated(root, "pinal", readConfig(text));
+  markCountyMigrated(root, "pinal", readConfig(text));
 
-  const feeds = await standInRecordFeeder(t, restate.admin);
   const db = openCountyDb(root, FIPS);
   t.after(() => db.$client.close());
   const settings = {
@@ -74,7 +73,6 @@ async function setup(
     ids,
     db,
     settings,
-    feeds,
     async startNode(cli: Cli, options: ServiceOptions = {}) {
       const node = await start({
         ...settings,
@@ -122,6 +120,8 @@ const fakeCli =
   ): Cli =>
   async (args) => {
     if (args.includes("--plan")) return { ok: true, report: plan };
+    // These tests are about fetching.
+    if (args[0] !== "prepare") return crash("no transforms here");
     let parcel = "";
     let sourceId = "";
     await handleFakeFetch(args, (row, source) => {
@@ -156,9 +156,6 @@ test(
     assert.equal(most, 4);
     assert.equal(fetched.length, 30);
     assert.equal(n.progress()?.prepared, 30);
-    // Once for each turn of 12, 12 and 6.
-    while (n.feeds() < 3) await wait(20);
-    assert.equal(n.feeds(), 3);
   },
 );
 
@@ -294,6 +291,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { start } from ${JSON.stringify(resolve("src/main.ts"))};
 const cli = async (args) => {
   if (args.includes("--plan")) return { ok: true, report: ${JSON.stringify(pinalPlanReport())} };
+  if (args[0] !== "prepare") return { ok: false, report: { error: "no transforms here" } };
   const row = readFileSync(args[args.indexOf("--input") + 1], "utf8");
   appendFileSync(${JSON.stringify(log)}, JSON.parse(row).parcel_id + "\\n");
   await wait(200);

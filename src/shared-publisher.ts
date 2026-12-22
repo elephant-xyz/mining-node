@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
+import { and, eq, gte, lt, max } from "drizzle-orm";
 import {
   retireAdoptedZip,
   inspectArtifactFile,
@@ -39,6 +40,12 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
+import {
+  isCurrentVersion,
+  type CountyDb,
+  type CountyDbs,
+} from "./county-db.ts";
+import { publications } from "./county-schema.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
@@ -51,7 +58,6 @@ import {
   type CountyPage,
 } from "./mortgage-publish.ts";
 import {
-  publicationHandoff,
   publicationHandoffKey,
   validateHandoffInput,
   type ValidatedOutputProducer,
@@ -64,6 +70,7 @@ import {
   type CatalogLastMeta,
   type CatalogLegacyAdoption,
   type CatalogLegacyRecord,
+  type CatalogMinedCounts,
   type CatalogPendingMeta,
   type CatalogRetainedPage,
   type CatalogRetainedWork,
@@ -71,7 +78,7 @@ import {
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
 
-const INGEST_PAGE_SIZE = 50;
+const INGEST_PAGE_SIZE = 1000;
 const MAX_INGEST_PAGES_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
 
@@ -116,7 +123,10 @@ export type SharedPublishBuild = {
 export type SharedPublishUpload = Pick<
   SharedPublishBuild,
   "snapshotHash" | "cid" | "slots"
->;
+> & {
+  // The part of `slots` this node mined under the active pin.
+  minedRecords?: number;
+};
 
 export type SharedPublisherStatus = DueState & {
   county?: CanonicalCounty;
@@ -125,6 +135,8 @@ export type SharedPublisherStatus = DueState & {
   stage: SharedPublishStage;
   reason?: "schedule" | "manual";
   activePin?: string;
+  /** Reading a new version's list from the start: the counts are too low. */
+  rereading?: boolean;
   errorPin?: string;
   fenceBlocked?: boolean;
   pinCursor: number;
@@ -134,6 +146,8 @@ export type SharedPublisherStatus = DueState & {
   retryAttempt?: number;
   nextRetryAt?: number;
   counts: SharedPublisherCounts;
+  // Read from the catalog on request; missing if the catalog cannot be read.
+  mined?: CatalogMinedCounts;
   pending?: SharedPublishPending;
   last?: SharedPublishLast;
   lastBuild?: SharedPublishBuild;
@@ -383,6 +397,75 @@ function isPlannedProducer(
   );
 }
 
+const outputsOf = (publicationGroup: string, configCommit: string) =>
+  and(
+    eq(publications.publicationGroup, publicationGroup),
+    eq(publications.listedUnder, configCommit),
+  );
+
+/** Positions start at 0 and have no gaps, so the last one tells the count. */
+export function countOutputs(
+  db: CountyDb,
+  group: string,
+  configCommit: string,
+) {
+  const last = db
+    .select({ position: max(publications.position) })
+    .from(publications)
+    .where(outputsOf(group, configCommit))
+    .get()?.position;
+  return (last ?? -1) + 1;
+}
+
+function readOutputs(
+  db: CountyDb,
+  county: CanonicalCounty,
+  group: string,
+  configCommit: string,
+  from: number,
+  to: number,
+): CatalogWork[] {
+  const rows = db
+    .select()
+    .from(publications)
+    .where(
+      and(
+        outputsOf(group, configCommit),
+        gte(publications.position, from),
+        lt(publications.position, to),
+      ),
+    )
+    .orderBy(publications.position)
+    .all();
+  // The cursor counts positions, so going past a gap would lose an output.
+  if (rows.length !== to - from)
+    throw new Blocked(
+      `Expected outputs ${from} to ${to - 1} of ${group}, found ${rows.length}`,
+    );
+  return rows.map((row) => ({
+    workId: row.workId,
+    slotId: row.slotId,
+    county,
+    publicationGroup: row.publicationGroup,
+    configCommit: row.configCommit,
+    archive: {
+      kind: "storage",
+      location: row.location,
+      sha256: row.sha256,
+      bytes: row.bytes,
+    },
+    producer: {
+      datasetId: row.datasetId,
+      transformId: row.transformId,
+      scriptPath: row.scriptPath,
+      scriptSha256: row.scriptSha256,
+    },
+    lineage: row.lineage,
+    cliVersion: row.cliVersion,
+    recordedAt: row.recordedAt,
+  }));
+}
+
 function publicStatus({
   inFlightIngest: _ignored,
   forceDryRun: _dryRun,
@@ -494,6 +577,7 @@ export function sharedPublisher(deps: {
   storage: Config["storage"];
   archive: { get(key: string): Promise<Buffer | null> };
   artifacts: ArtifactStore;
+  countyDbs: CountyDbs;
   load: () => Promise<Config>;
   resolve: ResolveCli;
   readPinnedPlan: (
@@ -720,6 +804,13 @@ export function sharedPublisher(deps: {
   ): Promise<{ status: SharedPublisherStatus; again: boolean }> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
+    // Calls queued by the previous release arrive before the migration has run.
+    if (
+      !(await ctx.run("county-migrated", async () =>
+        deps.countyDbs.migrated(fips),
+      ))
+    )
+      return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
       ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
@@ -1103,6 +1194,8 @@ export function sharedPublisher(deps: {
 
     // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
     if (s.activePin !== plan.configCommit) {
+      if (s.activePin) s.rereading = true;
+      ctx.set("status", s);
       const switched = await step("switch-pin", () =>
         openCatalog(expectedProgress(s), async (catalog) => {
           const meta = await catalog.switchPin(plan.configCommit);
@@ -1120,6 +1213,8 @@ export function sharedPublisher(deps: {
           scheduleRetry: true,
         });
       s.activePin = plan.configCommit;
+      // The last result was about the previous version.
+      s.stage = "ingesting";
       s.pinCursor = switched.pinCursor;
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
@@ -1133,54 +1228,69 @@ export function sharedPublisher(deps: {
     delete s.errorPin;
     ctx.set("status", s);
 
-    // Step 2: Bounded paged ingestion from PublicationHandoff.listOutputs for active pin only.
-    let cursor = s.pinCursor;
-    let targetOffset = s.inFlightIngest?.targetOffset;
-    let pagesRead = 0;
-    while (pagesRead < MAX_INGEST_PAGES_PER_TURN) {
-      if (targetOffset !== undefined && cursor >= targetOffset) break;
-      const limit =
-        targetOffset !== undefined
-          ? Math.min(INGEST_PAGE_SIZE, targetOffset - cursor)
-          : INGEST_PAGE_SIZE;
-      const page = await ctx
-        .objectClient(publicationHandoff, ctx.key)
-        .listOutputs({
-          configCommit: plan.configCommit,
-          offset: cursor,
-          limit,
+    // A change of the configuration moves the list: read none of it meanwhile.
+    const listDb = () => {
+      const db = deps.countyDbs.get(fips);
+      if (!isCurrentVersion(db, plan.configCommit))
+        throw new AssignmentAborted("Configuration changed");
+      return db;
+    };
+
+    // Step 2: Bounded paged ingestion of the active pin's validated outputs.
+    if (!s.inFlightIngest) {
+      const counted = await step("count-outputs", async () => {
+        const total = countOutputs(
+          listDb(),
+          publicationGroup,
+          plan.configCommit,
+        );
+        // New outputs would reuse positions already consumed and never publish.
+        if (total < s.pinCursor)
+          throw new Blocked(
+            `The county database has ${total} outputs of ${publicationGroup}, but ${s.pinCursor} were already taken from it; restore its latest copy`,
+          );
+        return { ok: true as const, total };
+      });
+      if (!counted.ok)
+        return recordFailure(ctx, s, assignment, counted, now, {
+          updateAttempt: true,
+          scheduleRetry: true,
         });
-      if (targetOffset === undefined) {
-        targetOffset = page.total;
-        s.inFlightIngest = {
-          configCommit: plan.configCommit,
-          targetOffset,
-          reason,
-        };
-      }
-      if (!page.items.length) {
-        cursor = Math.max(cursor, targetOffset);
-        break;
-      }
-      const pageOffset = cursor;
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: counted.total,
+        reason,
+      };
+    }
+    const { targetOffset } = s.inFlightIngest;
+    for (
+      let pages = 0;
+      pages < MAX_INGEST_PAGES_PER_TURN && s.pinCursor < targetOffset;
+      pages++
+    ) {
+      const pageOffset = s.pinCursor;
+      // Reading and saving share one step: after a crash both run again, and
+      // the catalog skips what it already has.
       const ingested = await step("ingest-page:" + pageOffset, () =>
         openCatalog(expectedProgress(s), async (catalog) => {
-          const validated: { idx: number; slot: CatalogWork }[] = [];
-          for (let i = 0; i < page.items.length; i++) {
-            const rec = page.items[i];
-            if (rec.configCommit !== plan.configCommit)
-              throw new Blocked(
-                `Handoff commit mismatch: expected ${plan.configCommit}, got ${rec.configCommit}`,
-              );
-            const { owner: _o, generation: _g, ...slot } = rec;
+          const page = readOutputs(
+            listDb(),
+            county,
+            publicationGroup,
+            plan.configCommit,
+            pageOffset,
+            Math.min(pageOffset + INGEST_PAGE_SIZE, targetOffset),
+          );
+          const items: { idx: number; slot: CatalogWork }[] = [];
+          for (const [i, slot] of page.entries()) {
             verifySlotBinding(ctx.key, slot, county);
-            if (isPlannedProducer(plan, publicationGroup, rec.producer))
-              validated.push({ idx: pageOffset + i, slot });
+            if (isPlannedProducer(plan, publicationGroup, slot.producer))
+              items.push({ idx: pageOffset + i, slot });
           }
           const result = catalog.ingestPage({
             pageOffset,
-            pageLength: page.items.length,
-            items: validated,
+            pageLength: page.length,
+            items,
           });
           return { ok: true as const, ...result };
         }),
@@ -1189,15 +1299,12 @@ export function sharedPublisher(deps: {
         return recordFailure(ctx, s, assignment, ingested, now, {
           updateAttempt: true,
         });
-      cursor = ingested.nextCursor;
-      s.pinCursor = cursor;
+      s.pinCursor = ingested.nextCursor;
       s.counts.ingestedWorks = ingested.ingestedWorks;
       s.counts.activeSlots = ingested.activeSlots;
-      pagesRead++;
-      if (page.nextOffset === null || cursor >= targetOffset) break;
     }
 
-    if (targetOffset !== undefined && cursor < targetOffset) {
+    if (s.pinCursor < targetOffset) {
       s.stage = "ingesting";
       s.updatedAt = await ctx.date.now();
       ctx.set("status", s);
@@ -1205,6 +1312,7 @@ export function sharedPublisher(deps: {
     }
 
     delete s.inFlightIngest;
+    delete s.rereading;
     s.stage = "building";
     ctx.set("status", s);
 
@@ -1397,7 +1505,7 @@ export function sharedPublisher(deps: {
                 } catch (error) {
                   if (base && error instanceof MissingArtifact)
                     throw new Blocked(
-                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or reacquire the record under a new pin.`,
+                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
                     );
                   throw error;
                 }
@@ -1630,7 +1738,10 @@ export function sharedPublisher(deps: {
           },
         });
         catalog.insertCid(buildStep.cid);
-        return { ok: true as const };
+        return {
+          ok: true as const,
+          mined: (await catalog.minedCounts()).records,
+        };
       }),
     );
 
@@ -1649,6 +1760,7 @@ export function sharedPublisher(deps: {
       snapshotHash: buildStep.snapshotHash,
       cid: buildStep.cid,
       slots: buildStep.records,
+      minedRecords: uploadStep.mined,
     };
     ctx.set("status", s);
 
@@ -1810,6 +1922,28 @@ export function sharedPublisher(deps: {
     return succeed(ctx, s, "published", doneAt);
   }
 
+  async function readCatalog<T>(
+    key: string,
+    s: PublisherState | null,
+    fn: (catalog: SharedPublisherCatalog) => T | Promise<T>,
+  ): Promise<T | undefined> {
+    const { fips, groupKey: gKey } = parseKey(key);
+    const catalog = await SharedPublisherCatalog.open(
+      workDirFor(deps.root, fips, gKey),
+      {
+        createIfMissing: false,
+        expected: s
+          ? expectedProgress(s, { allowClearedPending: true })
+          : undefined,
+      },
+    );
+    try {
+      return catalog ? await fn(catalog) : undefined;
+    } finally {
+      catalog?.close();
+    }
+  }
+
   const self = r.object({
     name: "SharedPublisher",
     options: {
@@ -1822,7 +1956,14 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectSharedContext,
         ): Promise<SharedPublisherStatus | null> => {
           const s = await ctx.get<PublisherState>("status");
-          return s ? publicStatus(s) : null;
+          if (!s) return null;
+          const mined = await ctx.run("count-mined", () =>
+            readCatalog(ctx.key, s, (c) => c.minedCounts()).catch((e) => {
+              console.warn("Cannot read the catalog of", ctx.key, String(e));
+              return undefined;
+            }),
+          );
+          return { ...publicStatus(s), mined };
         },
       ),
       listRetainedWorks: r.handlers.object.shared(
@@ -1830,24 +1971,14 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectSharedContext,
           input?: { offset?: number; limit?: number },
         ): Promise<RetainedWorksPage> => {
-          const { fips, groupKey: gKey } = parseKey(ctx.key);
-          const work = workDirFor(deps.root, fips, gKey);
           const { start, count } = clampPage(input?.offset, input?.limit);
           const s = await ctx.get<PublisherState>("status");
           return ctx.run("list-retained-works", async () => {
             try {
-              const catalog = await SharedPublisherCatalog.open(work, {
-                createIfMissing: false,
-                expected: s
-                  ? expectedProgress(s, { allowClearedPending: true })
-                  : undefined,
-              });
-              if (!catalog) return { items: [], nextOffset: null, total: 0 };
-              try {
-                return catalog.listRetainedWorks(start, count);
-              } finally {
-                catalog.close();
-              }
+              const page = await readCatalog(ctx.key, s, (c) =>
+                c.listRetainedWorks(start, count),
+              );
+              return page ?? { items: [], nextOffset: null, total: 0 };
             } catch (e) {
               if (e instanceof Blocked) throw new r.TerminalError(e.message);
               throw e;

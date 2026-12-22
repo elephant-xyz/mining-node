@@ -11,7 +11,6 @@ import {
   isSharedInputCounty,
   resolveSourceConfig,
   resolveSourceProxy,
-  verificationSubsetDigest,
   type Config,
   type County,
   type PacingPolicy,
@@ -26,7 +25,7 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
-import { configSwitcher } from "./config-change.ts";
+import { configSwitcher, neverAdopted } from "./config-change.ts";
 import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
@@ -64,22 +63,19 @@ import {
   datasetTrackerKey,
   inputArchive,
 } from "./input-state.ts";
-import {
-  inputCleanup,
-  type CleanupOwnerCheck,
-  type InputCleanupRequest,
-} from "./input-cleanup.ts";
-import { openCountyDb, type CountyDb } from "./county-db.ts";
+import { inputCleanup } from "./input-cleanup.ts";
 import {
   datasetAssembler,
   type AssemblyRunInput,
 } from "./dataset-assembler.ts";
-import {
-  transformWorker,
-  transformWorkerKey,
-  type TransformWakeInput,
-} from "./dataset-dispatch.ts";
+import { errText, transformWorker } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
+import {
+  nextRecords,
+  recordFeeder,
+  recordWorkflow,
+} from "./record-workflow.ts";
+import { countyDbs, countyMigrated } from "./county-db.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
   ownerKey,
@@ -108,13 +104,6 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
-// Until record-workflow.ts brings the object itself.
-type RecordFeeder = {
-  run: (
-    ctx: r.ObjectContext,
-    input: { c: SharedCounty; plan: CountyPlan },
-  ) => Promise<void>;
-};
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
@@ -135,6 +124,7 @@ export function services(
   const root = workRoot(options);
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
+  const databases = countyDbs(root);
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
@@ -556,87 +546,39 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
-  const verifyCleanupOwner = async ({
-    countyName,
-    owner: expectedOwner,
-    generation,
-    verificationSubset,
-  }: CleanupOwnerCheck) => {
-    const cfg = await load();
-    if (
-      cfg.nodeId !== initial.nodeId ||
-      expectedOwner !== initial.nodeId ||
-      JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage)
-    )
-      return false;
-    const current = cfg.counties[countyName];
-    if (
-      !current?.enabled ||
-      !isSharedInputCounty(current) ||
-      current.owner !== expectedOwner ||
-      current.generation !== generation ||
-      verificationSubsetDigest(current, countyName) !== verificationSubset
-    )
-      return false;
-    const marker = await archive.get(ownerKey(countyName));
-    return Boolean(marker?.equals(ownerMarker(current)));
-  };
-  const cleaner = inputCleanup({
-    artifacts,
-    verifyOwner: verifyCleanupOwner,
-  });
-  const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
-    ctx.objectSendClient(cleaner, msg.archiveId).cleanup(msg);
   const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
     ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
-  const transforms = transformWorker({
+  const recordDeps = {
     root,
     artifacts,
     verify,
     resolve: resolveSharedCli,
-    dispatchCleanup,
+    db: databases.get,
+  };
+  const recordRuns = recordWorkflow(recordDeps);
+  const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
+  const feedRecords = (
+    ctx: r.ObjectContext,
+    msg: { c: SharedCounty; plan: CountyPlan },
+  ) => ctx.objectSendClient(feeder, msg.plan.fips).run(msg);
+  const transforms = transformWorker({
+    root,
+    db: databases.get,
+    verify,
+    dispatchRecords: feedRecords,
     nodeId: initial.nodeId,
     storage: initial.storage,
     archive,
     load,
     readPinnedPlan,
   });
-  const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
-    ctx
-      .objectSendClient(
-        transforms,
-        transformWorkerKey(
-          msg.plan.fips,
-          msg.datasetId,
-          msg.transformId,
-          msg.plan.configCommit,
-        ),
-      )
-      .wake(msg);
-  const countyDbs = new Map<string, CountyDb>();
-  const countyDb = (fips: string) => {
-    const db = countyDbs.get(fips) ?? openCountyDb(root, fips);
-    countyDbs.set(fips, db);
-    return db;
-  };
-  const feedRecords = (
-    ctx: r.ObjectContext,
-    msg: { c: SharedCounty; plan: CountyPlan },
-  ) =>
-    ctx
-      .objectSendClient<RecordFeeder>({ name: "RecordFeeder" }, msg.plan.fips)
-      .run(msg);
   const assembler = datasetAssembler({
     root,
     artifacts,
-    countyDb,
+    countyDb: databases.get,
     verify,
     resolve: resolveSharedCli,
     feedRecords,
-    // TODO on merge: this comes with src/record-workflow.ts.
-    deleteInput: async () => {
-      throw Error("Input deletion is not connected yet");
-    },
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -647,7 +589,7 @@ export function services(
       .run(msg);
   const fetchDeps = {
     root,
-    db: countyDb,
+    db: databases.get,
     artifacts,
     gate: sourceGate,
     verify,
@@ -676,6 +618,7 @@ export function services(
     storage: initial.storage,
     archive,
     artifacts,
+    countyDbs: databases,
     load,
     resolve: resolveSharedCli,
     readPinnedPlan,
@@ -763,7 +706,10 @@ export function services(
       ),
       pinnedPlan: r.handlers.object.shared(
         async (ctx: r.ObjectSharedContext, name: string) =>
-          (await ctx.get<PinnedCountyPlan>("plan:" + name)) ?? null,
+          // While the county's rows move to another plan, neither one fits.
+          (await ctx.get("adopting:" + name))
+            ? null
+            : ((await ctx.get<PinnedCountyPlan>("plan:" + name)) ?? null),
       ),
       sharedPublishDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
@@ -920,6 +866,17 @@ export function services(
             // Set while the county's work moves to a new plan. Until that ends
             // neither plan may run, not even if the old settings come back.
             let adopting = await ctx.get<PinnedCountyPlan>("adopting:" + name);
+            // The one-time migration copied the work of every older version too.
+            if (
+              !adopting &&
+              existing?.fingerprint === fingerprint &&
+              (await ctx.run("never-adopted:" + name, async () =>
+                neverAdopted(databases, existing.plan.fips),
+              ))
+            ) {
+              adopting = existing;
+              ctx.set("adopting:" + name, adopting);
+            }
             let plan: CountyPlan | null =
               !adopting && existing?.fingerprint === fingerprint
                 ? existing.plan
@@ -1081,9 +1038,6 @@ export function services(
               ((await ctx.get<number>("after:dispatch:" + name)) ?? 0) <= now
             ) {
               ctx.set("after:dispatch:" + name, now + 60000);
-              const plannedGroups = new Map<string, string>();
-              for (const [group, ids] of Object.entries(plan.publications))
-                for (const id of ids) plannedGroups.set(id, group);
               for (const [datasetId, dataset] of Object.entries(
                 plan.datasets,
               )) {
@@ -1102,41 +1056,6 @@ export function services(
                     (asmStatus?.blockedUntil ?? 0) <= now
                   )
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
-                }
-                const trackerStatus = await ctx
-                  .objectClient(datasetTracker, tKey)
-                  .status();
-                if (!trackerStatus) continue;
-                for (const [transformId, tx] of Object.entries(
-                  plan.transforms,
-                )) {
-                  if (tx.dataset !== datasetId) continue;
-                  const publicationGroup = plannedGroups.get(transformId);
-                  const tc = trackerStatus.counts.transforms[transformId];
-                  if (!publicationGroup || !tc || tc.blocked > 0) continue;
-                  const active = tc.ready + tc.running;
-                  if (active === 0 && tc.failed === 0) continue;
-                  if (active === 0) {
-                    const twStatus = await ctx
-                      .objectClient(
-                        transforms,
-                        transformWorkerKey(
-                          plan.fips,
-                          datasetId,
-                          transformId,
-                          plan.configCommit,
-                        ),
-                      )
-                      .status();
-                    if ((twStatus?.nextRetryAt ?? 0) > now) continue;
-                  }
-                  dispatchTransform(ctx, {
-                    c: sharedCounty,
-                    plan,
-                    datasetId,
-                    transformId,
-                    publicationGroup,
-                  });
                 }
               }
             }
@@ -1241,6 +1160,37 @@ export function services(
         });
         return null;
       },
+      // Runs every minute. A crash can lose the call that starts a feeder, and
+      // records waiting for a retry have nobody else to start it.
+      feed: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
+        if ((await ctx.get<FleetStatus>("status"))?.draining) return;
+        const cfg = await ctx.run("read-config", () =>
+          load().catch(() => null),
+        );
+        const now = await ctx.date.now();
+        for (const [county, c] of Object.entries(cfg?.counties ?? {})) {
+          if (!c.enabled || !isSharedInputCounty(c)) continue;
+          const pinned = await ctx.get<PinnedCountyPlan>("plan:" + county);
+          if (!pinned) continue;
+          const { plan, fingerprint } = pinned;
+          const hasWork = await ctx.run("find-records:" + county, async () => {
+            try {
+              return (
+                planFingerprint(county, c) === fingerprint &&
+                countyMigrated(root, plan.fips) &&
+                nextRecords(databases.get(plan.fips), plan, now, 1).length > 0
+              );
+            } catch (e) {
+              console.error(county, "find-records", errText(e));
+              return false;
+            }
+          });
+          if (hasWork)
+            ctx
+              .objectSendClient(feeder, plan.fips)
+              .run({ c: { ...c, county }, plan });
+        }
+      }),
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
         ctx.get("status"),
       ),
@@ -1264,15 +1214,18 @@ export function services(
       datasetTracker,
       assembler,
       transforms,
-      cleaner,
+      feeder,
+      recordRuns,
+      inputCleanup,
       publicationHandoff,
       sharedPub,
       gc.collector,
       gc.sweep,
     ],
+    countyDbs: databases,
     close: async () => {
       await Promise.all(runners.map((runner) => runner.close()));
-      for (const db of countyDbs.values()) db.$client.close();
+      databases.close();
     },
   };
 }

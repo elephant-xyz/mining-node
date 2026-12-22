@@ -118,6 +118,7 @@ CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_
 CREATE INDEX `records_run` ON `records` (`source_id`,`config_commit`,`run_id`);--> statement-breakpoint
 CREATE INDEX `records_delivery` ON `records` (`source_id`,`config_commit`,`registered_at`,`archive_id`);--> statement-breakpoint
 CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`,`record_key`);--> statement-breakpoint
+CREATE INDEX `records_cleanup` ON `records` (`cleanup_retry_at`) WHERE "records"."cleanup_phase" = 'deleting';--> statement-breakpoint
 CREATE UNIQUE INDEX `requests_archive` ON `requests` (`archive_id`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX `requests_catch_up` ON `requests` (`record_index`) WHERE "requests"."archive_id" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX `requests_next` ON `requests` (`source_id`,`config_commit`,`run_id`,`next_retry_at`,`record_index`);--> statement-breakpoint

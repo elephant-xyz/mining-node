@@ -26,7 +26,7 @@ import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
-import { markMigrated, standInRecordFeeder } from "./shared-input-harness.ts";
+import { markCountyMigrated } from "./shared-input-harness.ts";
 
 /** Every record a node has fetched, oldest first, with the ZIP it stored. */
 async function fetchedRecords(root: string, fips: string) {
@@ -239,7 +239,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   const sourceWorker = handlersOf(runtime.definitions, "SourceWorker");
   const ctx = fakeCtx("studio");
 
-  markMigrated(root, "pinal", cfg);
+  markCountyMigrated(root, "pinal", cfg);
   // First reconcile plans once and schedules ONE source worker plus three canonical group publishers.
   await fleet.reconcile(ctx);
   assert.equal(planCalls, 1);
@@ -1311,7 +1311,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
     "SitePacer/status": (target) => siteStatuses[target] ?? null,
   });
 
-  markMigrated(root, "sacramento", initial);
+  markCountyMigrated(root, "sacramento", initial);
   // First reconcile schedules BOTH Sacramento feeds independently.
   await fleet.reconcile(ctx);
   assert.deepEqual(
@@ -1626,7 +1626,7 @@ process.exit(2);
     );
 
   const initial = await load();
-  markMigrated(root, "franklin", initial);
+  markCountyMigrated(root, "franklin", initial);
 
   const beforeRef = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
   const realSubprocessCli = elephantCli(fakeCliPath);
@@ -1811,7 +1811,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
     fleetCtx.now,
   );
 
-  markMigrated(root, "pinal", initial);
+  markCountyMigrated(root, "pinal", initial);
   // Batch 1 under revision A fetches parcel 00001 only.
   await fleet.reconcile(fleetCtx);
   const advanceA = fleetCtx.sent.shift()!.input;
@@ -1953,7 +1953,7 @@ test("completed direct CSV repin re-acquires under the new pin, and a hold on on
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
   const planC = makePlan(COMMIT_B);
-  markMigrated(root, "pinal", cfg);
+  markCountyMigrated(root, "pinal", cfg);
 
   // 1. Complete full CSV list under pin A.
   await advance(planA);
@@ -2144,7 +2144,7 @@ test("date-mode repin isolates cursors, recent windows, listed rows and retries 
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
-  markMigrated(root, "sacramento", cfg);
+  markCountyMigrated(root, "sacramento", cfg);
   // 1. Complete recent window (2026-12-15) and backfill (2026-12-01) under pin A.
   await advance(planA);
   await advance(planA);
@@ -2300,7 +2300,7 @@ test("bulk mode isolates full 40-char revisions sharing a 12-char prefix, retrie
   const planA = makePlan(SHARED_PREFIX_A);
   const planB = makePlan(SHARED_PREFIX_B);
 
-  markMigrated(root, "franklin", cfg);
+  markCountyMigrated(root, "franklin", cfg);
   // Complete bulk acquisition under pin A.
   await advance(planA);
   // Re-running same pin A does zero extra fetches.
@@ -2504,9 +2504,8 @@ process.exit(2);
 
     const beforeRef = process.env.ELEPHANT_CLI_CONFIGURATIONS_REF;
     const cfg = readConfig(await readFile(configPath, "utf8"));
-    markMigrated(root, "pinal", cfg);
-    markMigrated(root, "sacramento", cfg);
-    await standInRecordFeeder(t, admin);
+    markCountyMigrated(root, "pinal", cfg);
+    markCountyMigrated(root, "sacramento", cfg);
     const realCli = elephantCli(fakeCliPath);
     app = await start({
       config: configPath,

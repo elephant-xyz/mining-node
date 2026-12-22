@@ -27,7 +27,12 @@ import {
 } from "drizzle-orm";
 import { alias, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
-import { countyMigrated, openCountyDb, type CountyDb } from "./county-db.ts";
+import {
+  countyMigrated,
+  openCountyDb,
+  type CountyDb,
+  type CountyDbs,
+} from "./county-db.ts";
 import type { CountyPlan } from "./county-plan.ts";
 import {
   county,
@@ -38,6 +43,7 @@ import {
   sources,
   steps,
 } from "./county-schema.ts";
+import { errText } from "./dataset-dispatch.ts";
 import {
   buildConsumer,
   datasetsForSource,
@@ -117,6 +123,22 @@ export function configSwitcher(root: string) {
   };
 }
 
+/** Whether a county's work can still be under several versions. */
+export function neverAdopted(
+  { migrated, get }: Pick<CountyDbs, "migrated" | "get">,
+  fips: string,
+) {
+  try {
+    return (
+      migrated(fips) && !get(fips).select().from(county).get()?.configCommit
+    );
+  } catch (e) {
+    // Whoever needs this database says so; other counties go on.
+    console.error(fips, "never-adopted", errText(e));
+    return false;
+  }
+}
+
 export async function adoptConfig(
   db: CountyDb,
   plan: CountyPlan,
@@ -138,9 +160,6 @@ export async function adoptConfig(
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
-  // Again: work that was still running listed its outputs where its record was.
-  for (const group of Object.keys(plan.publications))
-    await moveOutputs(move, group, previous);
   // Now it must stay: the caller goes on with the new version. Writing once
   // with full sync also saves everything before it.
   db.run(sql`PRAGMA synchronous = FULL`);

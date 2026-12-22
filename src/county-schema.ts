@@ -123,6 +123,9 @@ export const records = sqliteTable(
       t.archiveId,
     ),
     index("records_dataset").on(t.datasetId, t.configCommit, t.recordKey),
+    index("records_cleanup")
+      .on(t.cleanupRetryAt)
+      .where(sql`${t.cleanupPhase} = 'deleting'`),
   ],
 );
 
