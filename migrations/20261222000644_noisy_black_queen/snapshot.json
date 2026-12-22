@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "06a51c96-d73b-4241-9680-609628daf5a2",
-  "prevIds": ["37cf5bc3-3c66-4ebb-961b-a8522ed96021"],
+  "id": "3720cfeb-241f-4901-8844-2f60a2de0707",
+  "prevIds": ["d8b3a5e2-286b-4e46-8eaa-5ae5c4df7d42"],
   "ddl": [
     {
       "name": "county",
@@ -964,6 +964,32 @@
         },
         {
           "value": "run_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "records",
+      "name": "records_delivery",
+      "columns": [
+        {
+          "value": "source_id",
+          "isExpression": false
+        },
+        {
+          "value": "config_commit",
+          "isExpression": false
+        },
+        {
+          "value": "registered_at",
+          "isExpression": false
+        },
+        {
+          "value": "archive_id",
           "isExpression": false
         }
       ],
