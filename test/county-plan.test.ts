@@ -101,6 +101,7 @@ function fakeCtx(
     stateKeys: async () => [...state.keys()],
     date: { now: async () => current() },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    request: () => ({ id: "inv", headers: new Map() }),
     objectClient: client(false),
     workflowClient: client(false),
     objectSendClient: client(true),

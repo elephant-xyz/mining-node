@@ -765,6 +765,7 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
     stateKeys: async () => [...state.keys()],
     date: { now: async () => now },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    request: () => ({ id: "inv", headers: new Map() }),
     objectClient: client(false),
     objectSendClient: client(true),
   };

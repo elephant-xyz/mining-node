@@ -696,11 +696,24 @@ export function services(
     storage: initial.storage,
     migrated: (ctx) => ctx.objectSendClient(fleet, initial.nodeId).reconcile(),
   });
-  // A single queued pass observes all the completions ahead of it.
+  // A single queued pass observes all the completions ahead of it. It carries
+  // an ID, because the poll, the commands and earlier releases queue passes too.
+  const QUEUED_ID = "queued-id";
   async function queueReconcile(ctx: r.ObjectContext): Promise<void> {
     if (await ctx.get("queued")) return;
+    const { id } = ctx.request();
     ctx.set("queued", true);
-    ctx.objectSendClient(fleet, ctx.key).reconcile();
+    ctx.set(QUEUED_ID, id);
+    ctx
+      .objectSendClient(fleet, ctx.key)
+      .reconcile(r.rpc.sendOpts({ headers: { [QUEUED_ID]: id } }));
+  }
+  // Every pass clears "queued" first. A surplus one ends by setting it again for
+  // the newer pass behind it, or each would bring on another. Not decided at the
+  // start: a release has to be able to replay a pass that the other one began.
+  async function keepQueued(ctx: r.ObjectContext): Promise<void> {
+    const id = ctx.request().headers.get(QUEUED_ID);
+    if (id && id !== (await ctx.get(QUEUED_ID))) ctx.set("queued", true);
   }
   const fleet = r.object({
     name: "HarvestFleet",
@@ -820,6 +833,7 @@ export function services(
                 version,
                 checkedAt: await ctx.date.now(),
               });
+              await keepQueued(ctx);
               return busy ? null : version;
             }
           }
@@ -1207,6 +1221,7 @@ export function services(
           settings,
           version: runningVersion,
         });
+        await keepQueued(ctx);
         return null;
       },
       // Runs every minute. A crash can lose the call that starts a feeder, and
