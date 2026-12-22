@@ -349,6 +349,18 @@ export async function dateRecords(prepareRoot: string, work: string) {
 // count a day as transformed once each record has passed or failed.
 const failedPath = (work: string) => join(work, "failed.json");
 
+/** Count prepared ZIPs not yet validated or recorded as failed. */
+export async function pendingTransforms(prepareRoot: string, work: string) {
+  const zips = await preparedZips(prepareRoot);
+  if (!zips.length) return 0;
+  const validated = await validatedRecords(work);
+  const failed = new Set(await readJson<string[]>(failedPath(work), []));
+  return zips.filter((z) => {
+    const name = recordName(z);
+    return !validated.has(name) && !failed.has(name);
+  }).length;
+}
+
 // Each date run's records with what has become of them, for date coverage.
 export async function recordDays(prepareRoot: string, work: string) {
   const validated = await validatedRecords(work);

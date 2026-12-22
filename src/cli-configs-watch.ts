@@ -3,7 +3,7 @@
 // definitions without hammering the API or churning untouched counties.
 import { FULL_COMMIT_SHA } from "./county-plan.ts";
 
-export const CLI_CONFIGS_REPO = "elephant-xyz/cli-configurations";
+const REPO = "elephant-xyz/cli-configurations";
 const DEFAULT_CHECK_INTERVAL_MS = 900_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -30,16 +30,9 @@ export type CliConfigsWatcher = {
     state: string,
     scriptCounty: string,
   ): Promise<string | null>;
-  /**
-   * Whether the given immutable county git tree SHA contains `manifest.yaml`.
-   * Cached permanently per `countyTreeSha`.
-   */
-  hasManifest(countyTreeSha: string): Promise<boolean | null>;
 };
 
 export type WatcherOptions = {
-  repository?: string;
-  branch?: string;
   checkIntervalMs?: number;
   send?: typeof fetch;
   now?: () => number;
@@ -68,8 +61,6 @@ export function cliConfigAutoEnabled(
 export function createCliConfigsWatcher(
   options: WatcherOptions = {},
 ): CliConfigsWatcher {
-  const repository = options.repository ?? CLI_CONFIGS_REPO;
-  const branch = options.branch ?? "main";
   const checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
   const send = options.send ?? fetch;
   const now = options.now ?? Date.now;
@@ -81,7 +72,6 @@ export function createCliConfigsWatcher(
   // Cached per `<commit>:<state>` -> Map<normalizedCounty, treeSha>.
   // Both commit SHAs and tree SHAs are immutable content hashes.
   const stateTrees = new Map<string, Map<string, string>>();
-  const manifestByTree = new Map<string, boolean>();
 
   function headers(etag?: string) {
     const h = new Headers({
@@ -106,7 +96,7 @@ export function createCliConfigsWatcher(
     checkedAt = at;
     try {
       const res = await send(
-        `https://api.github.com/repos/${repository}/commits/${encodeURIComponent(branch)}`,
+        `https://api.github.com/repos/${REPO}/commits/main`,
         {
           headers: headers(headEtag),
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -137,7 +127,7 @@ export function createCliConfigsWatcher(
     try {
       const refSpec = encodeURIComponent(`${commit}:states/${state}`);
       const res = await send(
-        `https://api.github.com/repos/${repository}/git/trees/${refSpec}`,
+        `https://api.github.com/repos/${REPO}/git/trees/${refSpec}`,
         {
           headers: headers(),
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -162,11 +152,6 @@ export function createCliConfigsWatcher(
         ) {
           counties.set(normalizeCountyKey(item.path), item.sha);
         }
-      }
-      // Keep the cache bounded across long uptimes.
-      if (stateTrees.size > 500) {
-        const oldest = stateTrees.keys().next().value;
-        if (oldest !== undefined) stateTrees.delete(oldest);
       }
       stateTrees.set(cacheKey, counties);
       return counties;
@@ -197,35 +182,5 @@ export function createCliConfigsWatcher(
     return { headSha: sha, countyTreeSha: treeSha };
   }
 
-  async function hasManifest(countyTreeSha: string): Promise<boolean | null> {
-    if (!FULL_COMMIT_SHA.test(countyTreeSha)) return null;
-    const cached = manifestByTree.get(countyTreeSha);
-    if (cached !== undefined) return cached;
-    try {
-      const res = await send(
-        `https://api.github.com/repos/${repository}/git/trees/${countyTreeSha}`,
-        {
-          headers: headers(),
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          redirect: "error",
-        },
-      );
-      if (!res.ok) return null;
-      const body = (await res.json()) as { tree?: unknown };
-      if (!Array.isArray(body?.tree)) return null;
-      const present = (body.tree as TreeEntry[]).some(
-        (item) => item.type === "blob" && item.path === "manifest.yaml",
-      );
-      if (manifestByTree.size > 1000) {
-        const oldest = manifestByTree.keys().next().value;
-        if (oldest !== undefined) manifestByTree.delete(oldest);
-      }
-      manifestByTree.set(countyTreeSha, present);
-      return present;
-    } catch {
-      return null;
-    }
-  }
-
-  return { countyTree, countyTreeAtCommit, hasManifest };
+  return { countyTree, countyTreeAtCommit };
 }

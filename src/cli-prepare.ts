@@ -81,7 +81,7 @@ export async function localCdpUrl(profileDir: string) {
   return "ws://127.0.0.1:" + port + path;
 }
 
-const recordStem = (n: number) => String(n).padStart(4, "0");
+export const recordStem = (n: number) => String(n).padStart(4, "0");
 
 function rateLimit(report: unknown): SiteStop | undefined {
   const failure = report as {
@@ -254,7 +254,7 @@ export async function checkList(path: string) {
   validLists.set(path, version);
 }
 
-async function fetchedRows(path: string) {
+export async function fetchedRows(path: string) {
   const text = await readFile(path, "utf8").catch((e) => {
     if (e.code !== "ENOENT") throw e;
     return "";

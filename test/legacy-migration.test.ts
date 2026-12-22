@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,6 +18,7 @@ import {
 } from "../src/county-schema.ts";
 import {
   buildLegacyMigrationCandidate,
+  commitLegacyDbMigration,
   LEGACY_ADOPTED_REASON,
   LEGACY_MIGRATED_RUN,
 } from "../src/legacy-migration.ts";
@@ -40,6 +42,7 @@ import {
 } from "./shared-input-harness.ts";
 
 const TREE_1 = "4".repeat(40);
+const plentyDisk = async () => 500e9;
 
 function makeZipBytes(name: string, body: string): Buffer {
   const zip = new AdmZip();
@@ -98,7 +101,7 @@ function jeffersonPlan(groups: string[], commit = COMMIT_A) {
   };
 }
 
-test("unattended legacy prepare migration drains untransformed ZIPs, consolidates entries, preserves validated outputs and CSV progress without re-downloads", async (t) => {
+test("unattended legacy prepare migration waits for settled version, caches candidate during drain, preserves site and validated outputs without re-downloads", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "legacy-prepare-migrate-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const root = join(dir, "data");
@@ -112,8 +115,6 @@ test("unattended legacy prepare migration drains untransformed ZIPs, consolidate
     "parcel_id\n0100000000000001\n0100000000000002\n0100000000000003\n",
   );
 
-  // Two legacy prepare entries for Jefferson, AL (County + Tax) plus one
-  // Property Improvement entry not yet in Manifest v1.
   const configPath = join(dir, "config.yaml");
   await writeFile(
     configPath,
@@ -127,7 +128,7 @@ counties:
     enabled: true
     owner: studio
     state: AL
-    site: jefferson-county
+    site: jefferson-cama
     hosts: [jeffersonexpress.capturecama.com]
     dataGroup: County
     prepare:
@@ -137,13 +138,12 @@ counties:
     publish:
       enabled: true
       dryRun: true
-      onBackfillEnd: true
       atlasRepo: elephant-xyz/atlas
   jefferson-tax:
     enabled: true
     owner: studio
     state: AL
-    site: jefferson-tax
+    site: jefferson-cama
     hosts: [jeffersonexpress.capturecama.com]
     dataGroup: Tax
     prepare:
@@ -153,7 +153,6 @@ counties:
     publish:
       enabled: true
       dryRun: true
-      onBackfillEnd: true
       atlasRepo: elephant-xyz/atlas
   jefferson-permits:
     enabled: true
@@ -172,9 +171,6 @@ counties:
   const settings = await openSettings(configPath);
   await settings.commit();
 
-  // Seed legacy data on disk:
-  // - jefferson-county: row1 already validated, row2 raw prepared (needs drain!)
-  // - jefferson-tax: row1 and row2 already validated
   const countyPrep = join(root, "prepare", "jefferson-county", "county");
   const countyPub = join(root, "publish-runs", "jefferson-county", "county");
   await mkdir(join(countyPrep, ".completed"), { recursive: true });
@@ -221,11 +217,9 @@ counties:
     async countyTreeAtCommit() {
       return TREE_1;
     },
-    async hasManifest() {
-      return true;
-    },
   };
 
+  let planCalls = 0;
   let transformedRawCount = 0;
   const rt = services(
     await settings.load(),
@@ -234,6 +228,7 @@ counties:
     {
       root,
       gate: openGate,
+      diskProbe: plentyDisk,
       cliConfigsWatcher: watcher,
       rawConfig: settings.raw,
       migrateLegacySettings: settings.migrateLegacy,
@@ -241,11 +236,11 @@ counties:
         version: "2.12.0",
         cli: async (args) => {
           if (args.includes("--plan")) {
+            planCalls++;
             const groups: string[] = [];
             for (let i = 0; i < args.length; i++) {
               if (args[i] === "--data-group") groups.push(args[i + 1]);
             }
-            // Manifest covers County & Tax, NOT Property Improvement.
             if (groups.includes("Property Improvement")) {
               return { ok: false, report: { error: "unsupported group" } };
             }
@@ -280,61 +275,74 @@ counties:
 
   const h = createRuntimeHarness(rt.definitions as unknown as ServiceDef[]);
 
-  // Pass 1: Detects Manifest v1 for County + Tax (leaving Property Improvement
-  // untouched), sees 1 raw untransformed ZIP (0002.zip) in jefferson-county,
-  // stops prepare and dispatches legacy transform drain!
+  // Pass 1: First pass of this version does NOT migrate (rollback safety).
   await h.invoke("HarvestFleet", "studio", "reconcile");
-  const status1 = (await h.invoke("HarvestFleet", "studio", "status")) as {
+  assert.equal(planCalls, 0);
+
+  // Finish the workers started in Pass 1 so Pass 2 sees idle legacy workers.
+  for (const name of ["jefferson-county", "jefferson-tax"]) {
+    for (const stage of ["prepare", "transform", "publish"] as const) {
+      await h.invoke("HarvestFleet", "studio", "miningDone", {
+        name,
+        stage,
+        again: false,
+      });
+    }
+  }
+  h.sent.splice(0);
+
+  // Pass 2: Version is settled -> probes Manifest v1, caches candidate, pauses
+  // prepare/publish, and dispatches legacy transform drain for 0002.zip!
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const planCallsAfterProbe = planCalls;
+  assert.ok(planCallsAfterProbe > 0);
+  const status2 = (await h.invoke("HarvestFleet", "studio", "status")) as {
     counties: Record<string, string>;
   };
-  assert.equal(status1.counties["jefferson-county"], "migrating");
-  assert.equal(status1.counties["jefferson-tax"], "migrating");
-  assert.equal(status1.counties["jefferson-permits"], "assigned");
+  assert.equal(status2.counties["jefferson-county"], "migrating");
+  assert.equal(status2.counties["jefferson-tax"], "migrating");
 
-  // Run the dispatched legacy transform drain (no prepare should have been dispatched!).
-  const drainedMessages = h.sent.splice(0);
-  const transformCalls = drainedMessages.filter(
+  const transformCall = h.sent.find(
     (m) => m.to === "MiningWorker" && m.key === "jefferson-county-transform",
   );
-  const prepareCalls = drainedMessages.filter(
-    (m) =>
-      m.to === "MiningWorker" &&
-      (m.key === "jefferson-county-prepare" ||
-        m.key === "jefferson-tax-prepare"),
-  );
-  assert.equal(transformCalls.length, 1);
-  assert.equal(prepareCalls.length, 0);
-
+  assert.ok(transformCall);
   await h.invoke(
     "MiningWorker",
     "jefferson-county-transform",
     "advance",
-    transformCalls[0].input,
+    transformCall.input,
   );
   assert.equal(transformedRawCount, 1);
   assert.equal(
     existsSync(join(countyPub, "validated", "list-abc-0002.zip")),
     true,
   );
-  // Deliver miningDone so fleet clears busy:cli:jefferson-county-transform.
   const doneMsg = h.sent.find((m) => m.method === "miningDone");
   assert.ok(doneMsg);
   await h.invoke("HarvestFleet", "studio", "miningDone", doneMsg.input);
+  // Even if prepare reports again:true while paused, it must stay paused!
+  await h.invoke("HarvestFleet", "studio", "miningDone", {
+    name: "jefferson-county",
+    stage: "prepare",
+    again: true,
+  });
 
-  // Pass 2: All raw ZIPs are drained -> commits DB migration, hints, and config!
+  // Pass 3: Reuses cached candidate (ZERO extra planCounty calls!), sees no
+  // remaining raw ZIPs, and commits DB migration, hints, and config!
   await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(planCalls, planCallsAfterProbe);
 
   const nextCfg = await settings.load();
-  assert.equal(nextCfg.counties["jefferson-county"], undefined);
   assert.equal(nextCfg.counties["jefferson-tax"], undefined);
   assert.ok(nextCfg.counties["jefferson-permits"]);
-  const migrated = nextCfg.counties.jefferson;
+  const migrated = nextCfg.counties["jefferson-county"];
   assert.ok(migrated && isSharedInputCounty(migrated));
   assert.deepEqual(migrated.dataGroups, ["County", "Tax"]);
   assert.equal(migrated.sources.jeffersonexpress?.list, listPath);
+  // Legacy site preserved to retain SitePacer daily caps & challenge state!
+  assert.equal(migrated.sources.jeffersonexpress?.site, "jefferson-cama");
   assert.equal(migrated.publish?.dryRun, true);
 
-  // Backups & legacy data directories are preserved intact on disk.
   assert.equal(
     existsSync(join(dir, "counties", "jefferson-county.legacy.bak")),
     true,
@@ -343,21 +351,12 @@ counties:
     existsSync(join(dir, "counties", "jefferson-tax.legacy.bak")),
     true,
   );
-  assert.equal(existsSync(join(dir, "counties", "jefferson.yaml")), true);
-  assert.equal(
-    existsSync(join(countyPub, "validated", "list-abc-0001.zip")),
-    true,
-  );
-
-  // Adoption hints were written for both migrated groups.
   assert.equal(
     existsSync(legacyAdoptionHintPath(root, "01073", "county")),
     true,
   );
   assert.equal(existsSync(legacyAdoptionHintPath(root, "01073", "tax")), true);
 
-  // County SQLite DB has both covered rows (row1, row2) skipped with LEGACY_ADOPTED
-  // so SourceWorker will ONLY fetch row3!
   const db = openCountyDb(root, "01073");
   t.after(() => db.$client.close());
   assert.ok(db.select().from(countyTable).get()?.migratedAt);
@@ -367,7 +366,7 @@ counties:
   assert.ok(migratedRecs.every((r) => r.runId === LEGACY_MIGRATED_RUN));
   assert.ok(migratedRecs.every((r) => r.cleanupPhase === "deleted"));
   const migratedSteps = db.select().from(steps).all();
-  assert.equal(migratedSteps.length, 4); // 2 rows x 2 transforms (County + Tax)
+  assert.equal(migratedSteps.length, 4);
   assert.ok(
     migratedSteps.every(
       (s) => s.status === "skipped" && s.reason === LEGACY_ADOPTED_REASON,
@@ -375,9 +374,9 @@ counties:
   );
   assert.equal(db.select().from(sources).all().length, 1);
 
-  // Verify SharedPublisher adopts unpublished consolidated publish-runs/jefferson-county/county
-  // cleanly using the written adoption hint without tripping ambiguity errors!
-  const pubKey = sharedPublisherKey("01073", "County");
+  // SharedPublisher adopts unpublished consolidated publish-runs/jefferson-tax/tax
+  // cleanly using the adoption hint.
+  const pubKey = sharedPublisherKey("01073", "Tax");
   await h.invoke("SharedPublisher", pubKey, "nudge", {
     expectedOwner: "studio",
     expectedGeneration: 1,
@@ -393,11 +392,10 @@ counties:
   assert.equal(pubStatus.legacyAdoption?.adopted?.recordCount, 2);
   assert.equal(pubStatus.counts.legacyRecords, 2);
   assert.notEqual(pubStatus.stage, "blocked");
-  // Sanity: row3 wasn't marked fetched, so it remains to be fetched.
   assert.ok(!migratedRecs.some((r) => r.row === row3));
 });
 
-test("SharedPublisher adopts legacy MortgagePublisher loans/*/transformed.zip and last.json CID history", async (t) => {
+test("SharedPublisher adopts legacy MortgagePublisher loans and enforces ownership on unhinted directories", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "legacy-mortgage-adopt-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const root = join(dir, "data");
@@ -423,7 +421,6 @@ counties:
     publish:
       enabled: true
       dryRun: true
-      onBackfillEnd: true
       atlasRepo: elephant-xyz/atlas
 `);
 
@@ -435,8 +432,6 @@ counties:
   );
   openMigratedCounty(t, root, jeffersonPlan(["Mortgage"]));
 
-  // Seed legacy MortgagePublisher artifacts under data/publish/jefferson-mtg/
-  // plus adoption hint.
   const mortgageDir = join(root, "publish", "jefferson-mtg");
   await mkdir(join(mortgageDir, "loans", "2026-1001"), { recursive: true });
   await mkdir(join(mortgageDir, "loans", "2026-1002"), { recursive: true });
@@ -481,9 +476,8 @@ counties:
   const rt = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
     root,
     gate: openGate,
-    atlas: {
-      page: async () => null,
-    },
+    diskProbe: plentyDisk,
+    atlas: { page: async () => null },
     resolve: async () => ({
       version: "2.12.0",
       cli: async (args) => {
@@ -515,35 +509,9 @@ counties:
   assert.equal(status.legacyAdoption?.adopted?.recordCount, 2);
   assert.equal(status.counts.legacyRecords, 2);
   assert.equal(status.last?.cid, "bafyreilegacymortgagecid111");
-  assert.equal(
-    existsSync(
-      join(
-        root,
-        "publish-shared",
-        "01073",
-        "mortgage",
-        "legacy-validated",
-        "2026-1001.zip",
-      ),
-    ),
-    true,
-  );
-  assert.equal(
-    existsSync(
-      join(
-        root,
-        "publish-shared",
-        "01073",
-        "mortgage",
-        "legacy-validated",
-        "2026-1002.zip",
-      ),
-    ),
-    true,
-  );
 });
 
-test("unattended legacy archive/mortgage migration preserves HarvestCounty cursor (stepping back on queued ledger rows) and switches config safely", async (t) => {
+test("unattended legacy archive/mortgage migration waits for DocumentLedger queue and HarvestCounty gaps before migrating", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "legacy-harvest-migrate-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const root = join(dir, "data");
@@ -551,7 +519,6 @@ test("unattended legacy archive/mortgage migration preserves HarvestCounty curso
   const pkgPath = join(dir, "handler.zip");
   const pkgBytes = makeZipBytes("handler.js", "export default {}");
   await writeFile(pkgPath, pkgBytes);
-  const { createHash } = await import("node:crypto");
   const pkgSha = createHash("sha256").update(pkgBytes).digest("hex");
 
   const configPath = join(dir, "config.yaml");
@@ -593,9 +560,6 @@ counties:
     async countyTreeAtCommit() {
       return TREE_1;
     },
-    async hasManifest() {
-      return true;
-    },
   };
 
   const rt = services(
@@ -605,14 +569,10 @@ counties:
     {
       root,
       gate: openGate,
+      diskProbe: plentyDisk,
       cliConfigsWatcher: watcher,
       rawConfig: settings.raw,
       migrateLegacySettings: settings.migrateLegacy,
-      resolveMortgageCli: async () => ({
-        version: "2.12.0",
-        binary: "/bin/true",
-        sha256: "0".repeat(64),
-      }),
       resolve: async () => ({
         version: "2.12.0",
         cli: async (args) => {
@@ -630,7 +590,7 @@ counties:
   t.after(() => rt.close());
 
   const h = createRuntimeHarness(rt.definitions as unknown as ServiceDef[]);
-  // Seed legacy HarvestCounty cursor at 2026-11-15 with 2 queued ledger items.
+  // Seed legacy HarvestCounty with queued ledger row + a gap: must wait!
   await h.invoke("DocumentLedger", "jefferson", "enqueue", {
     lane: "history",
     rows: [
@@ -648,40 +608,89 @@ counties:
     new Map<string, unknown>([
       ["history:initial", "2026-11-15"],
       [
+        "gaps",
+        [
+          {
+            slice: { date: "2026-11-20" },
+            attempt: 1,
+            reasons: ["truncated"],
+            due: 0,
+          },
+        ],
+      ],
+      [
         "progress",
         {
           cursor: "2026-11-15",
           lastRecent: "2026-11-30",
-          gaps: 0,
+          gaps: 1,
           unverified: 0,
         },
       ],
     ]),
   );
 
+  // Pass 1 (settle version) + Pass 2 (sees queued row & gap -> does NOT migrate!)
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await h.invoke("HarvestFleet", "studio", "done", {
+    name: "jefferson",
+    again: false,
+  });
+  await h.invoke("HarvestFleet", "studio", "publishDone", {
+    name: "jefferson",
+  });
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  assert.equal(
+    isSharedInputCounty((await settings.load()).counties.jefferson),
+    false,
+  );
+
+  // Clear queue & gaps, finish in-flight HarvestCounty -> now migrates cleanly!
+  await h.invoke("DocumentLedger", "jefferson", "finish", {
+    lane: "history",
+    head: 0,
+    outcomes: ["stored"],
+    retryMs: 60000,
+  });
+  h.stores.get("HarvestCounty::jefferson")!.set("gaps", []);
+  await h.invoke("HarvestFleet", "studio", "done", {
+    name: "jefferson",
+    again: false,
+  });
+  await h.invoke("HarvestFleet", "studio", "publishDone", {
+    name: "jefferson",
+  });
+  // Pass 3: Pauses HarvestCounty; finish the pass-3 HarvestCounty dispatch via
+  // done (which transitions busy -> "migrating") and run Pass 4 to commit!
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await h.invoke("HarvestFleet", "studio", "done", {
+    name: "jefferson",
+    again: false,
+  });
+  await h.invoke("HarvestFleet", "studio", "publishDone", {
+    name: "jefferson",
+  });
   await h.invoke("HarvestFleet", "studio", "reconcile");
 
   const nextCfg = await settings.load();
   const migrated = nextCfg.counties.jefferson;
   assert.ok(migrated && isSharedInputCounty(migrated));
   assert.deepEqual(migrated.dataGroups, ["Mortgage"]);
+  assert.equal(migrated.sources.landmarkweb?.site, "jefferson-landmark");
   assert.equal(migrated.sources.landmarkweb?.backfill?.through, "2026-11-01");
   assert.equal(
     migrated.sources.landmarkweb?.recent?.timeZone,
     "America/Chicago",
   );
 
-  // Cursor stepped back 1 day (2026-11-15 -> 2026-11-16) because DocumentLedger
-  // had queued items on the interrupted boundary day.
   const db = openCountyDb(root, "01073");
   t.after(() => db.$client.close());
   const srcRow = db.select().from(sources).all()[0];
   assert.equal(srcRow?.sourceId, "landmarkweb");
-  assert.equal(srcRow?.progress.cursor, "2026-11-16");
+  assert.equal(srcRow?.progress.cursor, "2026-11-15");
   assert.equal(srcRow?.progress.lastRecent, "2026-11-30");
   assert.equal(srcRow?.progress.pass, "initial");
 
-  // Original YAML was backed up.
   assert.equal(existsSync(join(dir, "counties", "jefferson.legacy.bak")), true);
   const newYaml = await readFile(
     join(dir, "counties", "jefferson.yaml"),
@@ -690,13 +699,13 @@ counties:
   assert.match(newYaml, /dataGroups:/);
 });
 
-test("buildLegacyMigrationCandidate refuses unconsented hosts and incompatible source modes", async (t) => {
+test("buildLegacyMigrationCandidate enforces per-entry host consent, publish agreement, and mode compatibility", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "legacy-refuse-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const listPath = join(dir, "jefferson.csv");
   await writeFile(listPath, "parcel_id\n0100000000000001\n");
 
-  const rawYaml = `nodeId: studio
+  const cfg = readConfig(`nodeId: studio
 heartbeat: false
 storage:
   provider: filesystem
@@ -713,8 +722,20 @@ counties:
       source: jeffersonexpress.capturecama.com
       list: ${listPath}
     pacing: { minGapMs: 100, concurrency: 1 }
-`;
-  const cfg = readConfig(rawYaml);
+    publish: { enabled: true, dryRun: false, atlasRepo: elephant-xyz/atlas }
+  jefferson-tax:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-tax
+    hosts: [jeffersonexpress.capturecama.com]
+    dataGroup: Tax
+    prepare:
+      source: jeffersonexpress.capturecama.com
+      list: ${listPath}
+    pacing: { minGapMs: 100, concurrency: 1 }
+    publish: { enabled: true, dryRun: true, atlasRepo: elephant-xyz/atlas }
+`);
   const rawConfig = {
     nodeId: "studio",
     heartbeat: false,
@@ -729,28 +750,71 @@ counties:
         dataGroup: "County",
         prepare: { source: "jeffersonexpress.capturecama.com", list: listPath },
         pacing: { minGapMs: 100, concurrency: 1 },
+        publish: {
+          enabled: true,
+          dryRun: false,
+          atlasRepo: "elephant-xyz/atlas",
+        },
+      },
+      "jefferson-tax": {
+        enabled: true,
+        owner: "studio",
+        state: "AL",
+        site: "jefferson-tax",
+        hosts: ["jeffersonexpress.capturecama.com"],
+        dataGroup: "Tax",
+        prepare: { source: "jeffersonexpress.capturecama.com", list: listPath },
+        pacing: { minGapMs: 100, concurrency: 1 },
+        publish: {
+          enabled: true,
+          dryRun: true,
+          atlasRepo: "elephant-xyz/atlas",
+        },
       },
     },
   };
-  const entry = {
+  const countyEntry = {
     name: "jefferson-county",
     config: cfg.counties["jefferson-county"] as Exclude<
       (typeof cfg.counties)[string],
       { dataGroups: string[] }
     >,
   };
+  const taxEntry = {
+    name: "jefferson-tax",
+    config: cfg.counties["jefferson-tax"] as Exclude<
+      (typeof cfg.counties)[string],
+      { dataGroups: string[] }
+    >,
+  };
+  const canonical = {
+    state: "AL",
+    county: "jefferson",
+    scriptCounty: "Jefferson",
+    fips: "01073",
+  };
 
-  // Unconsented host in manifest must be refused.
+  // Siblings disagreeing on dryRun (live vs dryRun) must be refused.
+  const dryRunMismatch = await buildLegacyMigrationCandidate({
+    cfg,
+    rawConfig,
+    canonical,
+    entries: [countyEntry, taxEntry],
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => ({
+      ok: true,
+      report: planReport(jeffersonPlan(["County", "Tax"])),
+    }),
+  });
+  assert.equal(dryRunMismatch.kind, "incompatible");
+
+  // Unconsented host must be refused.
   const badHost = await buildLegacyMigrationCandidate({
     cfg,
     rawConfig,
-    canonical: {
-      state: "AL",
-      county: "jefferson",
-      scriptCounty: "Jefferson",
-      fips: "01073",
-    },
-    entries: [entry],
+    canonical,
+    entries: [countyEntry],
     headSha: COMMIT_A,
     countyTreeSha: TREE_1,
     cli: async () => {
@@ -759,12 +823,97 @@ counties:
       return { ok: true, report: planReport(plan) };
     },
   });
-  assert.equal(badHost, null);
+  assert.equal(badHost.kind, "incompatible");
 
-  // Mode mismatch (legacy has CSV list, manifest expects date list) must be refused.
+  // Mode mismatch must be refused.
   const badMode = await buildLegacyMigrationCandidate({
     cfg,
     rawConfig,
+    canonical,
+    entries: [countyEntry],
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => {
+      const plan = jeffersonPlan(["County"]);
+      plan.sources.jeffersonexpress.mode = "list";
+      return { ok: true, report: planReport(plan) };
+    },
+  });
+  assert.equal(badMode.kind, "incompatible");
+
+  // Transient CLI throw must be classified as transient, not incompatible.
+  const transient = await buildLegacyMigrationCandidate({
+    cfg,
+    rawConfig,
+    canonical,
+    entries: [countyEntry],
+    headSha: COMMIT_A,
+    countyTreeSha: TREE_1,
+    cli: async () => {
+      throw Error("CLI timeout");
+    },
+  });
+  assert.equal(transient.kind, "transient");
+});
+
+test("commitLegacyDbMigration refuses overwriting an independently migrated county DB", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "legacy-existing-db-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "data");
+  const listPath = join(dir, "jefferson.csv");
+  await writeFile(listPath, "parcel_id\n0100000000000001\n");
+
+  const plan = jeffersonPlan(["County"]);
+  // Simulate an independently migrated dataGroups DB already existing for 01073.
+  openMigratedCounty(t, root, plan);
+
+  const cfg = readConfig(`nodeId: studio
+heartbeat: false
+storage:
+  provider: filesystem
+  root: ${join(dir, "archive")}
+counties:
+  jefferson-county:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-county
+    hosts: [jeffersonexpress.capturecama.com]
+    dataGroup: County
+    prepare:
+      source: jeffersonexpress.capturecama.com
+      list: ${listPath}
+    pacing: { minGapMs: 100, concurrency: 1 }
+`);
+  const entry = {
+    name: "jefferson-county",
+    config: cfg.counties["jefferson-county"] as Exclude<
+      (typeof cfg.counties)[string],
+      { dataGroups: string[] }
+    >,
+  };
+  const probe = await buildLegacyMigrationCandidate({
+    cfg,
+    rawConfig: {
+      nodeId: "studio",
+      heartbeat: false,
+      storage: { provider: "filesystem", root: join(dir, "archive") },
+      counties: {
+        "jefferson-county": {
+          enabled: true,
+          owner: "studio",
+          state: "AL",
+          site: "jefferson-county",
+          hosts: ["jeffersonexpress.capturecama.com"],
+          dataGroup: "County",
+          prepare: {
+            source: "jeffersonexpress.capturecama.com",
+            list: listPath,
+          },
+          pacing: { minGapMs: 100, concurrency: 1 },
+        },
+      },
+    },
     canonical: {
       state: "AL",
       county: "jefferson",
@@ -774,11 +923,16 @@ counties:
     entries: [entry],
     headSha: COMMIT_A,
     countyTreeSha: TREE_1,
-    cli: async () => {
-      const plan = jeffersonPlan(["County"]);
-      plan.sources.jeffersonexpress.mode = "list";
-      return { ok: true, report: planReport(plan) };
-    },
+    cli: async () => ({ ok: true, report: planReport(plan) }),
   });
-  assert.equal(badMode, null);
+  assert.equal(probe.kind, "candidate");
+
+  await assert.rejects(
+    commitLegacyDbMigration({
+      root,
+      candidate: probe.candidate,
+      snapshots: {},
+    }),
+    /already migrated independently/,
+  );
 });

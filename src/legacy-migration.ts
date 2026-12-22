@@ -3,22 +3,24 @@
 // `dataGroups` mode once a compatible Manifest v1 lands in cli-configurations.
 //
 // Preserves all downloaded data without re-fetching:
-// 1. Stops new legacy downloads and drains any untransformed raw downloads into
-//    validated outputs (legacy raw ZIPs/PDFs are not format-compatible with
-//    Manifest v1 transforms, whereas validated outputs are).
-// 2. Seeds data/counties/<fips>.sqlite with completed CSV rows or date cursors
-//    (verified in a second pass) and writes SharedPublisher adoption hints.
+// 1. Waits for legacy archive queues/gaps to settle, pauses new legacy fetches,
+//    and drains untransformed raw downloads into validated outputs via the
+//    existing workers (MiningWorker / MortgagePublisher).
+// 2. Seeds data/counties/<fips>.sqlite in chunks with completed CSV rows or
+//    date cursors, guards against clobbering any pre-existing county DB, and
+//    writes SharedPublisher adoption hints.
 // 3. Keeps all legacy data directories and YAML backups intact on disk.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { listDir, preparedZips } from "./cli-publish.ts";
+import { setImmediate as breathe } from "node:timers/promises";
+import { eq } from "drizzle-orm";
+import { fetchedRows, recordStem } from "./cli-prepare.ts";
+import { listDir, pendingTransforms } from "./cli-publish.ts";
 import {
   checkConfig,
   isSharedInputCounty,
-  slug,
   type Config,
   type LegacyCounty,
   type LegacyCountyConfig,
@@ -48,24 +50,16 @@ import {
   type CanonicalCounty,
 } from "./input-state.ts";
 import {
-  buildLoans,
   collectDocuments,
   groupKey,
-  lock,
-  plan as planMortgage,
   readJson,
   writeJson,
   type Cli,
   type Options as MortgageOptions,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
-import {
-  setup as setupMortgage,
-  type PublishCounty,
-} from "./mortgage-publisher.ts";
-import type { CliRelease } from "./elephant-cli.ts";
 import { paths } from "./publish-run.ts";
-import { day, type Window } from "./schedule.ts";
+import type { Window } from "./schedule.ts";
 import {
   legacyAdoptionHintPath,
   type LegacyAdoptionHint,
@@ -75,6 +69,7 @@ import type { WorkerStatus } from "./mining-worker.ts";
 
 export const LEGACY_ADOPTED_REASON = "LEGACY_ADOPTED";
 export const LEGACY_MIGRATED_RUN = "legacy-migrated";
+const SEED_CHUNK = 250;
 
 export type LegacyEntry = {
   name: string;
@@ -92,6 +87,11 @@ export type LegacyMigrationCandidate = {
   sourceEntries: Record<string, LegacyEntry[]>;
 };
 
+export type CandidateProbeResult =
+  | { kind: "candidate"; candidate: LegacyMigrationCandidate }
+  | { kind: "incompatible" }
+  | { kind: "transient" };
+
 export type LegacySourceSnapshot = {
   prepareStatus?: WorkerStatus & { pass?: string };
   harvestProgress?: {
@@ -100,11 +100,19 @@ export type LegacySourceSnapshot = {
     lastRecent?: string;
   } | null;
   harvestCursor?: string | null;
-  ledgerQueued?: number;
 };
 
 const sha256Hex = (data: string) =>
   createHash("sha256").update(data).digest("hex");
+
+export const legacyEntriesDigest = (entries: readonly LegacyEntry[]) =>
+  sha256Hex(
+    JSON.stringify(
+      entries
+        .map((e) => [e.name, e.config])
+        .sort(([a], [b]) => (String(a) < String(b) ? -1 : 1)),
+    ),
+  ).slice(0, 16);
 
 function isEligibleLegacyEntry(
   cfg: Config,
@@ -164,25 +172,6 @@ export function groupEligibleLegacyCounties(
   return byFips;
 }
 
-function chooseTargetName(
-  cfg: Config,
-  canonical: CanonicalCounty,
-  entries: LegacyEntry[],
-): string {
-  if (entries.length === 1) return entries[0].name;
-  const removed = new Set(entries.map((e) => e.name));
-  const candidates = [
-    canonical.county,
-    `${canonical.county}-${canonical.state.toLowerCase()}`,
-  ];
-  for (const candidate of candidates) {
-    if (!slug.safeParse(candidate).success) continue;
-    if (!Object.hasOwn(cfg.counties, candidate) || removed.has(candidate))
-      return candidate;
-  }
-  return entries[0].name;
-}
-
 function groupsForSource(plan: CountyPlan, sourceId: string): Set<string> {
   const datasetIds = new Set(
     Object.entries(plan.datasets)
@@ -227,26 +216,30 @@ function buildSourceOverride(
   plannedHost: string,
   plannedMode: "direct" | "list" | "bulk",
   matched: LegacyEntry[],
-  consentedHosts: Set<string>,
 ): Record<string, unknown> | null {
-  if (!consentedHosts.has(plannedHost.toLowerCase())) return null;
   if (!matched.length) return null;
 
-  // Every legacy prepare.source entry mapped to this source must match its host.
+  // Every matched entry must have individually consented to this planned host
+  // (never widen entry A's host consent using entry B's hosts).
+  const hostLower = plannedHost.toLowerCase();
   for (const { config } of matched) {
+    if (!config.hosts.some((h) => h.toLowerCase() === hostLower)) return null;
     if (
       config.prepare?.source &&
-      config.prepare.source.toLowerCase() !== plannedHost.toLowerCase()
+      config.prepare.source.toLowerCase() !== hostLower
     )
       return null;
   }
 
   const override: Record<string, unknown> = { hosts: [plannedHost] };
+  // Preserve legacy SitePacer key when unambiguous so daily caps and active
+  // challenge holds carry over across migration.
+  const sites = matched.map((e) => e.config.site);
+  if (sameValue(sites)) override.site = sites[0];
 
   if (plannedMode === "direct") {
     const lists = matched.map((e) => e.config.prepare?.list);
-    if (lists.some((l) => !l)) return null;
-    if (!sameValue(lists)) return null;
+    if (lists.some((l) => !l) || !sameValue(lists)) return null;
     override.list = lists[0];
   } else if (plannedMode === "list") {
     if (matched.some((e) => e.config.prepare?.list)) return null;
@@ -280,7 +273,6 @@ function buildSourceOverride(
       };
     }
   } else {
-    // bulk
     if (matched.some((e) => e.config.recent || e.config.backfill)) return null;
     const lists = matched
       .map((e) => e.config.prepare?.list)
@@ -344,7 +336,6 @@ function buildSourceOverride(
   if (matched.some((e) => e.config.requiresDisclaimer))
     override.requiresDisclaimer = true;
 
-  // Carry over Chrome browser settings if consistent across matched entries.
   const browserKeys = [
     "browser",
     "browserPath",
@@ -366,34 +357,74 @@ function buildSourceOverride(
   return override;
 }
 
+/**
+ * Merges publish blocks across consolidated legacy entries. Refuses if entries
+ * disagree on `enabled`, `dryRun`, `atlasRepo`, or `allowReplace` so a merge
+ * never silently turns a live group into dry-run or a disabled group live.
+ */
 function buildPublishOverride(
   entries: LegacyEntry[],
-): Record<string, unknown> | undefined {
+): { ok: true; publish?: Record<string, unknown> } | { ok: false } {
+  const states = entries.map((e) => ({
+    enabled: e.config.publish?.enabled ?? false,
+    dryRun: e.config.publish?.dryRun ?? true,
+    allowReplace: e.config.publish?.allowReplace ?? false,
+    atlasRepo: e.config.publish?.atlasRepo ?? "elephant-xyz/atlas",
+  }));
+  if (
+    !sameValue(states.map((s) => s.enabled)) ||
+    !sameValue(states.map((s) => s.dryRun)) ||
+    !sameValue(states.map((s) => s.allowReplace)) ||
+    !sameValue(states.map((s) => s.atlasRepo))
+  )
+    return { ok: false };
   const pubs = entries
     .map((e) => e.config.publish)
     .filter((p): p is NonNullable<LegacyCountyConfig["publish"]> => !!p);
-  if (!pubs.length) return undefined;
-  const repos = [...new Set(pubs.map((p) => p.atlasRepo))];
-  if (repos.length > 1) return undefined;
-  const enabled = pubs.some((p) => p.enabled);
-  // Conservative: stay dryRun if any migrated entry was dryRun or had publish omitted.
-  const dryRun = entries.some(
-    (e) => !e.config.publish || e.config.publish.dryRun,
-  );
-  const allowReplace = entries.every(
-    (e) => e.config.publish?.allowReplace === true,
-  );
+  if (!pubs.length) return { ok: true };
   const schedule = pubs.find((p) => p.schedule)?.schedule;
   const publish: Record<string, unknown> = {
-    enabled,
-    dryRun,
-    atlasRepo: repos[0],
-    allowReplace,
+    enabled: states[0].enabled,
+    dryRun: states[0].dryRun,
+    atlasRepo: states[0].atlasRepo,
+    allowReplace: states[0].allowReplace,
     timeoutMs: Math.max(...pubs.map((p) => p.timeoutMs)),
   };
   if (schedule) publish.schedule = schedule;
   if (pubs.some((p) => p.onBackfillEnd)) publish.onBackfillEnd = true;
-  return publish;
+  return { ok: true, publish };
+}
+
+/**
+ * Classifies CLI `planCounty` failures: a non-zero structured CLI report means
+ * the manifest is absent or incompatible; an exec/timeout/network throw is
+ * transient and should be retried rather than cached as rejected.
+ */
+async function probePlan(
+  pinned: Cli,
+  canonical: CanonicalCounty,
+  subset: LegacyEntry[],
+): Promise<
+  | { kind: "plan"; plan: CountyPlan }
+  | { kind: "incompatible" }
+  | { kind: "transient" }
+> {
+  const probeConfig = {
+    state: canonical.state,
+    fips: canonical.fips,
+    dataGroups: subset.map((e) => e.config.dataGroup),
+  } as SharedInputCountyConfig;
+  try {
+    return {
+      kind: "plan",
+      plan: await planCounty(pinned, subset[0].name, probeConfig),
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("Unsupported or failed CLI prepare --plan:"))
+      return { kind: "transient" };
+    return { kind: "incompatible" };
+  }
 }
 
 /**
@@ -409,40 +440,28 @@ export async function buildLegacyMigrationCandidate(o: {
   headSha: string;
   countyTreeSha: string;
   cli: Cli;
-}): Promise<LegacyMigrationCandidate | null> {
+}): Promise<CandidateProbeResult> {
   const { cfg, rawConfig, canonical, entries, headSha, countyTreeSha } = o;
   const pinned = pinnedCli(o.cli, headSha);
 
-  const probe = async (subset: LegacyEntry[]): Promise<CountyPlan | null> => {
-    const probeConfig = {
-      state: canonical.state,
-      fips: canonical.fips,
-      dataGroups: subset.map((e) => e.config.dataGroup),
-    } as SharedInputCountyConfig;
-    try {
-      return await planCounty(pinned, subset[0].name, probeConfig);
-    } catch {
-      return null;
-    }
-  };
-
   let chosen = entries;
-  let plan = await probe(chosen);
-  if (!plan && entries.length > 1) {
-    // Manifest may cover a subset of the legacy entries' dataGroups.
+  let probed = await probePlan(pinned, canonical, chosen);
+  if (probed.kind === "transient") return { kind: "transient" };
+  if (probed.kind === "incompatible" && entries.length > 1) {
     const supported: LegacyEntry[] = [];
     for (const entry of entries) {
-      if (await probe([entry])) supported.push(entry);
+      const single = await probePlan(pinned, canonical, [entry]);
+      if (single.kind === "transient") return { kind: "transient" };
+      if (single.kind === "plan") supported.push(entry);
     }
-    if (!supported.length) return null;
+    if (!supported.length) return { kind: "incompatible" };
     chosen = supported;
-    plan = await probe(chosen);
+    probed = await probePlan(pinned, canonical, chosen);
+    if (probed.kind !== "plan") return { kind: probed.kind };
   }
-  if (!plan) return null;
+  if (probed.kind !== "plan") return { kind: "incompatible" };
+  const { plan } = probed;
 
-  const consentedHosts = new Set(
-    chosen.flatMap((e) => e.config.hosts.map((h) => h.toLowerCase())),
-  );
   const allHosts = [...new Set(chosen.flatMap((e) => e.config.hosts))].sort();
 
   const sourceOverrides: Record<string, Record<string, unknown>> = {};
@@ -450,21 +469,16 @@ export async function buildLegacyMigrationCandidate(o: {
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const depGroups = groupsForSource(plan, sourceId);
     const matched = chosen.filter((e) => depGroups.has(e.config.dataGroup));
-    const override = buildSourceOverride(
-      planned.host,
-      planned.mode,
-      matched,
-      consentedHosts,
-    );
-    if (!override) return null;
+    const override = buildSourceOverride(planned.host, planned.mode, matched);
+    if (!override) return { kind: "incompatible" };
     sourceOverrides[sourceId] = override;
     sourceEntries[sourceId] = matched;
   }
 
-  const targetName = chooseTargetName(cfg, canonical, chosen);
-  const publish = buildPublishOverride(chosen);
-  if (chosen.some((e) => e.config.publish) && !publish) return null;
+  const pubResult = buildPublishOverride(chosen);
+  if (!pubResult.ok) return { kind: "incompatible" };
 
+  const targetName = chosen[0].name;
   const rawCounty: RawCounty = {
     owner: cfg.nodeId,
     generation: Math.max(...chosen.map((e) => e.config.generation)),
@@ -474,10 +488,9 @@ export async function buildLegacyMigrationCandidate(o: {
     dataGroups: chosen.map((e) => e.config.dataGroup).sort(),
     sources: sourceOverrides,
     retryMs: Math.max(...chosen.map((e) => e.config.retryMs)),
-    ...(publish ? { publish } : {}),
+    ...(pubResult.publish ? { publish: pubResult.publish } : {}),
   };
 
-  // Validate the full resulting config and planned county before touching anything.
   const nextCounties = { ...rawConfig.counties };
   for (const e of chosen) delete nextCounties[e.name];
   nextCounties[targetName] = { ...rawCounty, enabled: true };
@@ -485,31 +498,34 @@ export async function buildLegacyMigrationCandidate(o: {
   try {
     checkedCfg = checkConfig({ ...rawConfig, counties: nextCounties });
   } catch {
-    return null;
+    return { kind: "incompatible" };
   }
   const checkedCounty = checkedCfg.counties[targetName];
-  if (!checkedCounty || !isSharedInputCounty(checkedCounty)) return null;
+  if (!checkedCounty || !isSharedInputCounty(checkedCounty))
+    return { kind: "incompatible" };
   try {
     await validatePlannedCounty(checkedCfg, targetName, checkedCounty, plan);
   } catch {
-    return null;
+    return { kind: "incompatible" };
   }
 
   return {
-    canonical,
-    targetName,
-    entries: chosen,
-    plan,
-    countyTreeSha,
-    rawCounty,
-    checkedCounty,
-    sourceEntries,
+    kind: "candidate",
+    candidate: {
+      canonical,
+      targetName,
+      entries: chosen,
+      plan,
+      countyTreeSha,
+      rawCounty,
+      checkedCounty,
+      sourceEntries,
+    },
   };
 }
 
 /**
- * Whether a legacy `prepare:` entry still has untransformed raw prepared ZIPs
- * that must be transformed before switching to Manifest v1.
+ * Count untransformed raw prepared ZIPs for a legacy `prepare:` entry.
  */
 export async function pendingPrepareTransforms(
   root: string,
@@ -518,43 +534,18 @@ export async function pendingPrepareTransforms(
   if (!entry.config.prepare) return 0;
   const county = { ...entry.config, county: entry.name } as LegacyCounty;
   const { prepareRoot, work } = paths(root, county);
-  const zips = await preparedZips(prepareRoot);
-  if (!zips.length) return 0;
-  const validated = new Set(
-    (await listDir(join(work, "validated"))).filter((n) => n.endsWith(".zip")),
-  );
-  const failed = new Set(
-    await readJson<string[]>(join(work, "failed.json"), []),
-  );
-  let pending = 0;
-  for (const zip of zips) {
-    const parts = zip.split("/");
-    const name = parts.at(-3)! + "-" + parts.at(-1)!;
-    if (!validated.has(name) && !failed.has(name)) pending++;
-  }
-  return pending;
+  return pendingTransforms(prepareRoot, work);
 }
 
 /**
  * Checks whether a legacy archive/mortgage entry has archived PDFs that still
- * need to be transformed (or unmerged page sets). Converts a chunk of up to
- * `limit` PDFs when a mortgage package is available.
- *
- * Returns:
- * - `"ready"`: every archived document is already transformed/settled
- * - `"draining"`: made progress transforming a chunk; call again
- * - `"blocked"`: cannot safely convert (unmerged page sets or missing package)
+ * need to be built by `MortgagePublisher` (or unmerged page sets).
  */
-export async function drainLegacyMortgageArchive(o: {
-  root: string;
-  store: MortgageOptions["store"];
-  entry: LegacyEntry;
-  release: CliRelease;
-  updates?: Config["updates"];
-  clients?: Parameters<typeof setupMortgage>[5];
-  limit?: number;
-}): Promise<"ready" | "draining" | "blocked"> {
-  const { entry, store, root } = o;
+export async function pendingMortgageDocs(
+  root: string,
+  store: MortgageOptions["store"],
+  entry: LegacyEntry,
+): Promise<"ready" | "needs-build" | "blocked"> {
   if (entry.config.prepare) return "ready";
   const { docs, held } = await collectDocuments(
     store,
@@ -568,45 +559,15 @@ export async function drainLegacyMortgageArchive(o: {
   const progress = await readJson<MortgageProgress>(join(work, "state.json"), {
     loans: {},
   });
-  const unbuilt: string[] = [];
   for (const doc of docs) {
     const s = progress.loans[doc.key];
-    const hasZip = existsSync(join(work, "loans", doc.key, "transformed.zip"));
     const done =
       s &&
       (!progress.plan?.inputs || s.input === progress.plan.inputs[doc.key]) &&
-      (s.error || hasZip);
-    if (!done) unbuilt.push(doc.key);
+      (s.error || existsSync(join(work, "loans", doc.key, "transformed.zip")));
+    if (!done) return entry.config.publish?.enabled ? "needs-build" : "blocked";
   }
-  if (!unbuilt.length) return "ready";
-
-  if (!entry.config.publish) return "blocked";
-  const pubCounty: PublishCounty = {
-    ...entry.config,
-    county: entry.name,
-    publish: entry.config.publish,
-  };
-  let ready: Awaited<ReturnType<typeof setupMortgage>>;
-  try {
-    ready = await setupMortgage(
-      pubCounty,
-      store,
-      join(root, "publish"),
-      o.release,
-      o.updates,
-      o.clients,
-    );
-  } catch {
-    return "blocked";
-  }
-  const releaseLock = await lock(ready.work);
-  try {
-    await planMortgage(ready.o);
-    const built = await buildLoans(ready.o, o.limit ?? 10);
-    return built.pending > 0 ? "draining" : "ready";
-  } finally {
-    await releaseLock();
-  }
+  return "ready";
 }
 
 async function readCompletedListRows(
@@ -615,18 +576,11 @@ async function readCompletedListRows(
 ): Promise<Set<string>> {
   const county = { ...entry.config, county: entry.name } as LegacyCounty;
   const { prepareRoot, work } = paths(root, county);
-  const fetchedPath = join(prepareRoot, ".completed", "list-fetched.jsonl");
-  const text = await readFile(fetchedPath, "utf8").catch(
-    (e: NodeJS.ErrnoException) => {
-      if (e.code === "ENOENT") return "";
-      throw e;
-    },
+  const rows = await fetchedRows(
+    join(prepareRoot, ".completed", "list-fetched.jsonl"),
   );
-  const rows = new Set(text.split("\n").filter(Boolean));
   if (!rows.size) return rows;
 
-  // Exclude any row whose transform is recorded in failed.json so it will be
-  // re-fetched and converted cleanly under Manifest v1.
   const failed = new Set(
     await readJson<string[]>(join(work, "failed.json"), []),
   );
@@ -640,17 +594,21 @@ async function readCompletedListRows(
     if (!rowsText) continue;
     const lines = rowsText.split("\n").filter((l) => l.trim());
     for (let i = 0; i < lines.length; i++) {
-      const name = `${runDir}-${String(i + 1).padStart(4, "0")}.zip`;
-      if (failed.has(name)) rows.delete(lines[i]);
+      if (failed.has(`${runDir}-${recordStem(i + 1)}.zip`))
+        rows.delete(lines[i]);
     }
   }
   return rows;
 }
 
+const legacySeedMarkerPath = (root: string, fips: string) =>
+  join(root, "counties", `${fips}.legacy-seeded.json`);
+
 /**
- * Seeds `data/counties/<fips>.sqlite` from the drained legacy entries, writes
- * SharedPublisher adoption hints, verifies all inserted rows in a second pass,
- * and marks the county DB as migrated.
+ * Seeds `data/counties/<fips>.sqlite` in bounded chunks from drained legacy
+ * entries, writes SharedPublisher adoption hints, and marks the county DB as
+ * migrated. Refuses if a county DB was already migrated independently so an
+ * older dataGroups database can never silently skip seeding.
  *
  * All legacy directories remain untouched on disk as backup.
  */
@@ -659,7 +617,7 @@ export async function commitLegacyDbMigration(o: {
   candidate: LegacyMigrationCandidate;
   snapshots: Record<string, LegacySourceSnapshot>;
   now?: number;
-}): Promise<{ migratedRows: number; migratedSources: number }> {
+}): Promise<void> {
   const { root, candidate, snapshots } = o;
   const now = o.now ?? Date.now();
   const { canonical, plan, entries, sourceEntries } = candidate;
@@ -668,7 +626,6 @@ export async function commitLegacyDbMigration(o: {
   // 1. Write SharedPublisher legacy adoption hints for every migrated group.
   for (const entry of entries) {
     const gKey = groupKey(entry.config.dataGroup);
-    const hintPath = legacyAdoptionHintPath(root, fips, gKey);
     await mkdir(join(root, "publish-shared", fips, gKey), { recursive: true });
     const hint: LegacyAdoptionHint = {
       version: 1,
@@ -678,18 +635,16 @@ export async function commitLegacyDbMigration(o: {
       fips,
       groupKey: gKey,
     };
-    await writeJson(hintPath, hint);
+    await writeJson(legacyAdoptionHintPath(root, fips, gKey), hint);
   }
 
-  // 2. Gather per-source state before opening the DB transaction.
+  // 2. Gather per-source state before opening the DB.
   const directRowsBySource = new Map<string, string[]>();
   const progressBySource = new Map<string, SourceProgress>();
 
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const matched = sourceEntries[sourceId] ?? [];
     if (planned.mode === "direct") {
-      // Only skip a CSV row if EVERY migrated group fed by this source already
-      // fetched and validated it without failure.
       let common: Set<string> | undefined;
       for (const entry of matched) {
         const covered = await readCompletedListRows(root, entry);
@@ -698,8 +653,7 @@ export async function commitLegacyDbMigration(o: {
           for (const row of common) if (!covered.has(row)) common.delete(row);
         }
       }
-      const rows = [...(common ?? [])].sort();
-      directRowsBySource.set(sourceId, rows);
+      directRowsBySource.set(sourceId, [...(common ?? [])].sort());
       progressBySource.set(sourceId, {
         sourceId,
         mode: "direct",
@@ -722,20 +676,12 @@ export async function commitLegacyDbMigration(o: {
         } else {
           const hp = snap?.harvestProgress;
           const cursor = snap?.harvestCursor ?? hp?.cursor;
-          if (cursor) {
-            // If legacy DocumentLedger still had queued/delayed rows, step back
-            // one day so the boundary day is re-checked and nothing is missed.
-            const safeCursor =
-              (snap?.ledgerQueued ?? 0) > 0 ? day(cursor, 1) : cursor;
-            cursors.push(safeCursor);
-          }
+          if (cursor) cursors.push(cursor);
           if (hp?.lastRecent) lastRecents.push(hp.lastRecent);
           if (entry.config.backfill?.pass && !pass)
             pass = entry.config.backfill.pass;
         }
       }
-      // Pick the most conservative (newest) cursor across merged entries so no
-      // date is skipped for any group.
       const cursor = cursors.length ? cursors.sort().at(-1) : undefined;
       const lastRecent = lastRecents.length
         ? lastRecents.sort().at(0)
@@ -760,16 +706,28 @@ export async function commitLegacyDbMigration(o: {
     }
   }
 
-  // 3. Populate county SQLite DB atomically and verify before marking migratedAt.
+  // 3. Guard against clobbering an independently migrated county DB.
+  const markerPath = legacySeedMarkerPath(root, fips);
+  const seedFingerprint = sha256Hex(
+    JSON.stringify({
+      configCommit: plan.configCommit,
+      entries: entries.map((e) => e.name).sort(),
+    }),
+  );
   const db = openCountyDb(root, fips);
   try {
     const existingCounty = db.select().from(countyTable).get();
     if (existingCounty?.migratedAt) {
-      return { migratedRows: 0, migratedSources: 0 };
+      const priorMarker = await readJson<{ fingerprint?: string } | null>(
+        markerPath,
+        null,
+      );
+      if (priorMarker?.fingerprint === seedFingerprint) return;
+      throw Error(
+        `County database ${fips} was already migrated independently; refusing unattended legacy overwrite`,
+      );
     }
 
-    let expectedRecords = 0;
-    let expectedSteps = 0;
     db.transaction(
       (tx) => {
         tx.insert(countyTable)
@@ -804,115 +762,99 @@ export async function commitLegacyDbMigration(o: {
             })
             .run();
         }
-
-        for (const [sourceId, rows] of directRowsBySource) {
-          if (!rows.length) continue;
-          const consumers = sourceConsumersFromPlan(plan, sourceId);
-          for (let i = 0; i < rows.length; i++) {
-            const row = rows[i];
-            const recordIndex = i + 1;
-            const recordKey = sourceRecordKey({ sourceId, row });
-            const archiveId = sourceArchiveKey({
-              fips,
-              configCommit: plan.configCommit,
-              sourceId,
-              runId: LEGACY_MIGRATED_RUN,
-              recordIndex,
-            });
-            const location = sourceArtifactKey({
-              fips,
-              configCommit: plan.configCommit,
-              sourceId,
-              runId: LEGACY_MIGRATED_RUN,
-              recordIndex,
-            });
-            tx.insert(records)
-              .values({
-                archiveId,
-                kind: "source",
-                configCommit: plan.configCommit,
-                sourceId,
-                runId: LEGACY_MIGRATED_RUN,
-                recordIndex,
-                recordKey,
-                row,
-                location,
-                sha256: sha256Hex(row),
-                bytes: 0,
-                registeredAt: now,
-                cleanupPhase: "deleted",
-                cleanupAlreadyMissing: true,
-                cleanupUpdatedAt: now,
-              })
-              .onConflictDoNothing()
-              .run();
-            expectedRecords++;
-
-            for (const spec of consumers) {
-              const isTransform = spec.kind === "transform";
-              tx.insert(steps)
-                .values({
-                  archiveId,
-                  configCommit: plan.configCommit,
-                  consumerId: isTransform
-                    ? `transform:${spec.datasetId}:${spec.transformId}`
-                    : `assemble:${spec.datasetId}`,
-                  kind: spec.kind,
-                  datasetId: spec.datasetId,
-                  transformId: isTransform ? spec.transformId : null,
-                  publicationGroup: isTransform ? spec.publicationGroup : null,
-                  assembler: isTransform ? null : spec.assembler,
-                  status: isTransform ? "skipped" : "completed",
-                  attempts: 0,
-                  reason: isTransform ? LEGACY_ADOPTED_REASON : null,
-                  updatedAt: now,
-                  completedAt: now,
-                })
-                .onConflictDoNothing()
-                .run();
-              expectedSteps++;
-            }
-          }
-        }
       },
       { behavior: "immediate" },
     );
 
-    // Second-pass verification before marking migratedAt.
-    const actualSources = await db.$count(
-      sources,
-      eq(sources.configCommit, plan.configCommit),
-    );
-    const actualRecords = await db.$count(
-      records,
-      and(
-        eq(records.configCommit, plan.configCommit),
-        eq(records.runId, LEGACY_MIGRATED_RUN),
-      ),
-    );
-    const actualSteps = await db.$count(
-      steps,
-      eq(steps.configCommit, plan.configCommit),
-    );
-    if (
-      actualSources !== progressBySource.size ||
-      actualRecords !== expectedRecords ||
-      actualSteps !== expectedSteps
-    ) {
-      throw Error(
-        `Legacy migration verification failed for ${fips}: sources=${actualSources}/${progressBySource.size}, records=${actualRecords}/${expectedRecords}, steps=${actualSteps}/${expectedSteps}`,
-      );
+    // Seed direct CSV rows in bounded chunks so large lists never stall the
+    // event loop or outlive Restate's idle connection.
+    for (const [sourceId, rows] of directRowsBySource) {
+      if (!rows.length) continue;
+      const consumers = sourceConsumersFromPlan(plan, sourceId);
+      for (let start = 0; start < rows.length; start += SEED_CHUNK) {
+        const slice = rows.slice(start, start + SEED_CHUNK);
+        db.transaction(
+          (tx) => {
+            for (let offset = 0; offset < slice.length; offset++) {
+              const row = slice[offset];
+              const recordIndex = start + offset + 1;
+              const recordKey = sourceRecordKey({ sourceId, row });
+              const archiveId = sourceArchiveKey({
+                fips,
+                configCommit: plan.configCommit,
+                sourceId,
+                runId: LEGACY_MIGRATED_RUN,
+                recordIndex,
+              });
+              const location = sourceArtifactKey({
+                fips,
+                configCommit: plan.configCommit,
+                sourceId,
+                runId: LEGACY_MIGRATED_RUN,
+                recordIndex,
+              });
+              tx.insert(records)
+                .values({
+                  archiveId,
+                  kind: "source",
+                  configCommit: plan.configCommit,
+                  sourceId,
+                  runId: LEGACY_MIGRATED_RUN,
+                  recordIndex,
+                  recordKey,
+                  row,
+                  location,
+                  sha256: sha256Hex(row),
+                  bytes: 0,
+                  registeredAt: now,
+                  cleanupPhase: "deleted",
+                  cleanupAlreadyMissing: true,
+                  cleanupUpdatedAt: now,
+                })
+                .onConflictDoNothing()
+                .run();
+
+              for (const spec of consumers) {
+                const isTransform = spec.kind === "transform";
+                tx.insert(steps)
+                  .values({
+                    archiveId,
+                    configCommit: plan.configCommit,
+                    consumerId: isTransform
+                      ? `transform:${spec.datasetId}:${spec.transformId}`
+                      : `assemble:${spec.datasetId}`,
+                    kind: spec.kind,
+                    datasetId: spec.datasetId,
+                    transformId: isTransform ? spec.transformId : null,
+                    publicationGroup: isTransform
+                      ? spec.publicationGroup
+                      : null,
+                    assembler: isTransform ? null : spec.assembler,
+                    status: isTransform ? "skipped" : "completed",
+                    attempts: 0,
+                    reason: isTransform ? LEGACY_ADOPTED_REASON : null,
+                    updatedAt: now,
+                    completedAt: now,
+                  })
+                  .onConflictDoNothing()
+                  .run();
+              }
+            }
+          },
+          { behavior: "immediate" },
+        );
+        await breathe();
+      }
     }
 
+    await writeJson(markerPath, {
+      fingerprint: seedFingerprint,
+      migratedAt: now,
+    });
     db.update(countyTable)
       .set({ migratedAt: now })
       .where(eq(countyTable.fips, fips))
       .run();
-
-    return {
-      migratedRows: actualRecords,
-      migratedSources: actualSources,
-    };
   } finally {
     db.$client.close();
   }

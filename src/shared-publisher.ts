@@ -968,6 +968,7 @@ export function sharedPublisher(deps: {
         const mortgageCandidates: {
           dirName: string;
           legacyDir: string;
+          atlasMatches: boolean;
           keys: string[];
           hinted: boolean;
         }[] = [];
@@ -1022,13 +1023,13 @@ export function sharedPublisher(deps: {
                 );
               continue;
             }
-            if (
-              dirName !== assignment.entryName &&
-              !hinted &&
-              !atlasPages.length
-            )
-              continue;
-            mortgageCandidates.push({ dirName, legacyDir, keys, hinted });
+            mortgageCandidates.push({
+              dirName,
+              legacyDir,
+              atlasMatches: atlasPages.length > 0,
+              keys,
+              hinted,
+            });
           }
         }
 
@@ -1039,23 +1040,39 @@ export function sharedPublisher(deps: {
           throw new Blocked(
             "Cannot adopt legacy publish-runs into a verification subset scope; use a dedicated working directory",
           );
-        const preferredPrepare =
-          candidates.length > 1 && candidates.some((c) => c.hinted)
-            ? candidates.filter((c) => c.hinted)
-            : candidates;
+        const preferHinted = <T extends { hinted: boolean }>(list: T[]) =>
+          list.length > 1 && list.some((c) => c.hinted)
+            ? list.filter((c) => c.hinted)
+            : list;
+        const preferredPrepare = preferHinted(candidates);
         if (preferredPrepare.length > 1)
           throw new Blocked(
             `Ambiguous legacy publish-runs directories for ${county.state}/${county.county} (${county.fips}) ${gKey}: ${preferredPrepare.map((c) => `publish-runs/${c.dirName}/${gKey}`).join(", ")}; resolve duplicates before adopting`,
           );
-        const preferredMortgage =
-          mortgageCandidates.length > 1 &&
-          mortgageCandidates.some((c) => c.hinted)
-            ? mortgageCandidates.filter((c) => c.hinted)
-            : mortgageCandidates;
+        const preferredMortgage = preferHinted(mortgageCandidates);
         if (preferredMortgage.length > 1)
           throw new Blocked(
             `Ambiguous legacy mortgage publish directories for ${county.state}/${county.county} (${county.fips}): ${preferredMortgage.map((c) => `publish/${c.dirName}`).join(", ")}; resolve duplicates before adopting`,
           );
+
+        const verifyOwnership = async (
+          dirName: string,
+          label: string,
+          atlasMatches: boolean,
+          hinted: boolean,
+        ) => {
+          if (dirName === assignment.entryName || hinted) return;
+          const marker = await deps.archive.get(ownerKey(dirName));
+          let ownerOk = !marker;
+          try {
+            const id = marker && JSON.parse(String(marker)).nodeId;
+            ownerOk ||= !id || id === assignment.config.owner;
+          } catch {}
+          if (!atlasMatches || !ownerOk)
+            throw new Blocked(
+              `Found legacy directory ${label} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
+            );
+        };
 
         return openCatalog(expectedProgress(s), async (catalog) => {
           const summary = () => {
@@ -1075,7 +1092,14 @@ export function sharedPublisher(deps: {
           }
 
           if (!preferredPrepare.length && preferredMortgage.length) {
-            const [{ legacyDir, keys }] = preferredMortgage;
+            const [{ dirName, legacyDir, atlasMatches, keys, hinted }] =
+              preferredMortgage;
+            await verifyOwnership(
+              dirName,
+              `publish/${dirName}`,
+              atlasMatches,
+              hinted,
+            );
             const lastSaved = await readLast(legacyDir);
             const destDir = join(work, "legacy-validated");
             await mkdir(destDir, { recursive: true });
@@ -1124,18 +1148,12 @@ export function sharedPublisher(deps: {
 
           const [{ dirName, legacyDir, atlasMatches, validatedNames, hinted }] =
             preferredPrepare;
-          if (dirName !== assignment.entryName && !hinted) {
-            const marker = await deps.archive.get(ownerKey(dirName));
-            let ownerOk = !marker;
-            try {
-              const id = marker && JSON.parse(String(marker)).nodeId;
-              ownerOk ||= !id || id === assignment.config.owner;
-            } catch {}
-            if (!atlasMatches || !ownerOk)
-              throw new Blocked(
-                `Found legacy directory publish-runs/${dirName}/${gKey} that may belong to ${county.state}/${county.county} (${county.fips}), but cannot verify unambiguous ownership for config entry ${assignment.entryName}; rename or clean up the legacy directory before adopting`,
-              );
-          }
+          await verifyOwnership(
+            dirName,
+            `publish-runs/${dirName}/${gKey}`,
+            atlasMatches,
+            hinted,
+          );
 
           const stateFile = join(legacyDir, "state.json");
           let legacyState: PublishState = { cids: [] };
