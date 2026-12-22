@@ -229,10 +229,9 @@ const realRoots = new Map<string, Promise<string | null>>();
 function realRootOf(absRoot: string): Promise<string | null> {
   const cached = realRoots.get(absRoot);
   if (cached) return cached;
-  const pending = realpath(absRoot).catch((error) => {
+  const pending = realpath(absRoot).catch(() => {
     realRoots.delete(absRoot);
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
+    return null;
   });
   realRoots.set(absRoot, pending);
   return pending;

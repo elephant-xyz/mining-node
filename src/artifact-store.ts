@@ -129,8 +129,6 @@ async function inspectAndSyncStaged(
       );
     if (st.size <= 0)
       throw new StagedArtifactError(`${label} is empty: ${localPath}`);
-    if (expected && st.size !== expected.bytes)
-      throw Error("Staged artifact changed before commit: " + localPath);
     const { sha256, bytes } = await hashStream(
       createReadStream(localPath, {
         fd: fh,

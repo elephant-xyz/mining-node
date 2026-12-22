@@ -1,7 +1,7 @@
 // Fetches one listed row: a paced CLI call, the ZIP into the artifact store,
 // then the record, its steps and the end of its request in one transaction.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, max } from "drizzle-orm";
@@ -25,7 +25,7 @@ import {
   type StorageArchiveRef,
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
-import { short } from "./mortgage-publish.ts";
+import { short, writeJson } from "./mortgage-publish.ts";
 import type { PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -78,17 +78,9 @@ function sharedParamsFile(
   if (cached) return cached;
   const pending = (async () => {
     const target = await pathFor(root, `source-params/${hash}.json`);
-    const dir = dirname(target);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const temp = join(dir, `.params-${randomUUID()}`);
-    try {
-      await writeFile(temp, json, { mode: 0o600, flag: "wx" });
-      await rename(temp, target);
-      return target;
-    } catch (e) {
-      await unlink(temp).catch(() => {});
-      throw e;
-    }
+    await mkdir(dirname(target), { recursive: true });
+    await writeJson(target, params);
+    return target;
   })().catch((e) => {
     sharedParamsFiles.delete(cacheKey);
     throw e;
