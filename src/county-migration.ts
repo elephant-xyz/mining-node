@@ -218,8 +218,8 @@ async function stopOldWork(o: MigrationInput) {
             method: "PATCH",
             headers: FRESH,
           });
-          // 404: it ended by itself.
-          if (!res.ok && res.status !== 404)
+          // It ended by itself, just now (409) or longer ago (404).
+          if (!res.ok && res.status !== 404 && res.status !== 409)
             throw Error("A call could not be stopped: HTTP " + res.status);
         }),
       );

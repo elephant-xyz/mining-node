@@ -102,6 +102,7 @@ async function fakeAdmin(t: TestContext) {
     CREATE TABLE sys_invocation (id, target_service_name, target_service_key,
       target_handler_name, status, last_failure_error_code)`);
   let before: (sql: string) => void = () => {};
+  let beforeKill: (id: string) => void = () => {};
   let end = "]}";
   const server = createServer(async (req, res) => {
     // The copy blocks for longer than a server keeps an idle connection.
@@ -110,10 +111,15 @@ async function fakeAdmin(t: TestContext) {
       const [, , id, action] = req.url!.split("/");
       // A cancelled call would first replay its old journal on the new code.
       if (action !== "kill") return res.writeHead(405).end();
-      const done = db
-        .prepare("UPDATE sys_invocation SET status = 'completed' WHERE id = ?")
-        .run(id);
-      return res.writeHead(done.changes ? 200 : 404).end();
+      beforeKill(id);
+      const call = db
+        .prepare("SELECT status FROM sys_invocation WHERE id = ?")
+        .get(id);
+      db.prepare(
+        "UPDATE sys_invocation SET status = 'completed' WHERE id = ?",
+      ).run(id);
+      const ended = call?.status === "completed" ? 409 : 200;
+      return res.writeHead(call ? ended : 404).end();
     }
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -142,6 +148,9 @@ async function fakeAdmin(t: TestContext) {
     beforeQuery(hook: typeof before) {
       before = hook;
     },
+    beforeKill(hook: typeof beforeKill) {
+      beforeKill = hook;
+    },
     cutAnswers: () => void (end = ""),
   };
 }
@@ -167,6 +176,7 @@ async function oldNode(t: TestContext) {
     url: admin.url,
     admin: admin.db,
     beforeQuery: admin.beforeQuery,
+    beforeKill: admin.beforeKill,
     cutAnswers: admin.cutAnswers,
     migrate: (county = pinal) =>
       migrateCounty({
@@ -473,6 +483,23 @@ test("leftover calls of this county are stopped first, and no others", async (t)
       .map((r) => r.id),
     ["read", "other", "other-wake", "other-clean", "fleet", "this"],
   );
+});
+
+test("a leftover call that ends by itself is not a problem", async (t) => {
+  const node = await oldNode(t);
+  const add = node.admin.prepare(
+    "INSERT INTO sys_invocation VALUES (?, 'TransformWorker', ?, 'wake', 'running', NULL)",
+  );
+  add.run("ended", `04021~parcel_detail~tax~${A}`);
+  add.run("forgotten", `04021~parcel_detail~tax~${A}`);
+  node.beforeKill((id) => {
+    if (id === "ended")
+      node.admin.exec(
+        "UPDATE sys_invocation SET status = 'completed' WHERE id = 'ended'",
+      );
+    else node.admin.exec("DELETE FROM sys_invocation WHERE id = 'forgotten'");
+  });
+  assert.equal((await node.migrate()).state, "migrated");
 });
 
 test("an unreadable record does not stop another county's calls", async (t) => {
