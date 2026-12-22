@@ -1293,7 +1293,9 @@ export async function startRestate(
       server.kill();
       await exit;
     }
-    await rm(root, { recursive: true, force: true });
+    // The node is closed after this and may still write. If this failed, the
+    // node would never be closed and the test run would not end.
+    await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   for (let i = 0; i < 150; i++) {
     if (
