@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "f4f21c97-b41c-4d88-a20f-c42d37a8bb4a",
+  "id": "5038dbd5-66f2-45e9-b947-578a631a0657",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -403,16 +403,6 @@
       "notNull": true,
       "autoincrement": false,
       "default": null,
-      "generated": null,
-      "entityType": "columns"
-    },
-    {
-      "table": "publications",
-      "name": "redone",
-      "type": "integer",
-      "notNull": true,
-      "autoincrement": false,
-      "default": "false",
       "generated": null,
       "entityType": "columns"
     },
@@ -1110,7 +1100,7 @@
         }
       ],
       "isUnique": false,
-      "where": "\"publications\".\"redone\"",
+      "where": "\"publications\".\"lineage\" ->> 'redoRun' IS NOT NULL",
       "origin": "manual",
       "entityType": "indexes"
     },

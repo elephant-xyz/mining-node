@@ -64,7 +64,8 @@ export type CatalogMeta = {
 // Only records this node mined under the active pin, each counted once.
 export type CatalogMinedCounts = {
   records: number;
-  // Those whose current output is in the open or the merged proposal.
+  // Those whose current output is in the open or the merged proposal. While a
+  // redone output waits for the next one, the output it replaces counts.
   published: number;
   // How many outputs of the pin these counts cover.
   pinCursor: number;
@@ -523,6 +524,9 @@ export class SharedPublisherCatalog {
               COUNT(staged_work_id) AS records,
               COUNT(CASE WHEN staged_work_id = pending_work_id
                            OR staged_work_id = published_work_id
+                           OR (COALESCE(pending_work_id, published_work_id) IS NOT NULL
+                             AND (SELECT record_json ->> '$.lineage.redoRun' FROM works
+                                  WHERE work_id = staged_work_id) IS NOT NULL)
                          THEN 1 END) AS published
        FROM (SELECT * FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?)`,
     );

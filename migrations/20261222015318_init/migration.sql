@@ -42,8 +42,7 @@ CREATE TABLE `publications` (
 	`owner` text NOT NULL,
 	`generation` integer NOT NULL,
 	`cli_version` text NOT NULL,
-	`recorded_at` integer NOT NULL,
-	`redone` integer DEFAULT false NOT NULL
+	`recorded_at` integer NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `records` (
@@ -131,7 +130,7 @@ CREATE TABLE `steps` (
 --> statement-breakpoint
 CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,`listed_under`,`position`);--> statement-breakpoint
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
-CREATE INDEX `publications_redone` ON `publications` (`publication_group`,`listed_under`,`position`) WHERE "publications"."redone";--> statement-breakpoint
+CREATE INDEX `publications_redone` ON `publications` (`publication_group`,`listed_under`,`position`) WHERE "publications"."lineage" ->> 'redoRun' IS NOT NULL;--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
 CREATE INDEX `records_run` ON `records` (`source_id`,`config_commit`,`run_id`);--> statement-breakpoint
 CREATE INDEX `records_delivery` ON `records` (`source_id`,`config_commit`,`registered_at`,`archive_id`);--> statement-breakpoint

@@ -209,23 +209,26 @@ export function fetchRecord(deps: FetchDeps) {
     const archiveId = sourceArchiveKey(archiveKey(input));
     db.transaction(
       (tx) => {
-        const request = tx
+        const found = tx
           .select()
           .from(requests)
           .where(thisRequest(input))
           .get();
+        // After a redo was stopped, its number can go to another record.
+        const recordId = basename(got.archive.location, ".zip");
+        const request =
+          found?.archiveId && found.archiveId !== recordId ? undefined : found;
         // A redo was stopped meanwhile: nobody will read this ZIP. Its record
         // has to describe it, or the deletion would refuse another file.
         // The county's next version may still ask for the same ZIP.
         if (!request && runId === CATCH_UP_RUN) {
-          const { location, sha256, bytes } = got.archive;
-          const archiveId = basename(location, ".zip");
-          if (!tx.$count(requests, eq(requests.archiveId, archiveId)).sync())
+          const { sha256, bytes } = got.archive;
+          if (!tx.$count(requests, eq(requests.archiveId, recordId)).sync())
             tx.update(records)
               .set({ sha256, bytes, cleanupPhase: "deleting" })
               .where(
                 and(
-                  eq(records.archiveId, archiveId),
+                  eq(records.archiveId, recordId),
                   eq(records.cleanupPhase, "deleted"),
                 ),
               )

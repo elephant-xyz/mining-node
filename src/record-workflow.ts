@@ -91,6 +91,8 @@ type PlannedTransform = {
   datasetId: string;
   transformId: string;
   publicationGroup: string;
+  /** Set if the step has an output already, which the new one replaces. */
+  redoRun?: number;
 };
 
 type TransformResult =
@@ -239,19 +241,26 @@ function readJob(
       .concat(dueRedos(db, plan, active, now, { archiveId }))
       .map((s) => s.consumerId),
   );
-  return { record, todo: active.filter((p) => runnable.has(p.consumerId)) };
+  const completed = db
+    .select({ consumerId: steps.consumerId })
+    .from(steps)
+    .where(and(eq(steps.archiveId, archiveId), eq(steps.status, "completed")))
+    .all()
+    .map((s) => s.consumerId);
+  const todo = active
+    .filter((p) => runnable.has(p.consumerId))
+    .map((p) =>
+      completed.includes(p.consumerId) ? { ...p, redoRun: run } : p,
+    );
+  return { record, todo };
 }
-
-/** Outputs of an input that was downloaded again are told apart by its content. */
-const refetched = ({ fetchedCommit, sha256 }: RecordRow) =>
-  fetchedCommit ? { refetchedSha256: sha256 } : {};
 
 /** Runs the pinned transform, validates its output and stores the ZIP. */
 async function transformRecord(
   deps: Deps,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup }: PlannedTransform,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
   checkOwner: () => Promise<void>,
 ): Promise<TransformResult> {
   const { archiveId } = record;
@@ -355,7 +364,7 @@ async function transformRecord(
         transformId,
         publicationGroup,
         inputArchiveId: archiveId,
-        ...refetched(record),
+        redoRun,
       },
       outputZip,
     );
@@ -377,9 +386,8 @@ function storeOutput(
   tx: Tx,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup }: PlannedTransform,
+  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
   result: Extract<TransformResult, { kind: "completed" }>,
-  redone: boolean,
   now: number,
 ) {
   const { archive, scriptPath, scriptSha256, cliVersion } = result;
@@ -393,7 +401,7 @@ function storeOutput(
     recordKey: record.recordKey,
     ...(record.recordIndex !== null ? { recordIndex: record.recordIndex } : {}),
     inputSha256: record.sha256,
-    ...refetched(record),
+    ...(redoRun === undefined ? {} : { redoRun }),
   };
   const producer = { datasetId, transformId, scriptPath, scriptSha256 };
   const { configCommit } = plan;
@@ -433,7 +441,6 @@ function storeOutput(
       position: _position,
       recordedAt: _recordedAt,
       listedUnder: _listedUnder,
-      redone: _redone,
       ...prior
     } = existing;
     if (!isDeepStrictEqual(prior, output))
@@ -456,7 +463,6 @@ function storeOutput(
       listedUnder: configCommit,
       position: (last ?? -1) + 1,
       recordedAt: now,
-      redone,
     })
     .run();
 }
@@ -574,15 +580,7 @@ function storeResults(
             continue;
           if (result.value.kind === "completed")
             try {
-              storeOutput(
-                tx,
-                input,
-                record,
-                planned,
-                result.value,
-                step.status === "completed",
-                now,
-              );
+              storeOutput(tx, input, record, planned, result.value, now);
             } catch (e) {
               // A conflicting output fails its own transform, not its siblings.
               if (!(e instanceof r.TerminalError)) throw e;

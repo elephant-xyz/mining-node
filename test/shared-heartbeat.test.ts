@@ -1839,6 +1839,7 @@ async function setupRealPublisherHeartbeat(
     recordKey: string;
     recordIndex?: number;
     payload: string;
+    redoRun?: number;
   }) {
     await seedValidatedOutput({
       root,
@@ -1846,6 +1847,7 @@ async function setupRealPublisherHeartbeat(
       generation,
       ...opts,
     });
+    if (opts.redoRun !== undefined) return;
     completedByCommit.set(
       activeCommit,
       (completedByCommit.get(activeCommit) ?? 0) + 1,
@@ -2115,6 +2117,23 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   assert.equal(second.pending?.slotCount, 6);
   await expectDone(3);
   assert.equal((await env.beatOnce()).status, "COMPLETED");
+
+  // An output that is made again lowers no count while it waits.
+  await env.seedOutput({
+    runId: "r5",
+    recordKey: "500",
+    recordIndex: 5,
+    payload: "redone",
+    redoRun: 1,
+  });
+  await env.stopPublisherAfter(/^ingest-page:/);
+  await expectDone(3);
+  failPropose = true;
+  assert.equal((await env.runPublisher()).stage, "failed");
+  await expectDone(3);
+  failPropose = false;
+  assert.equal((await env.runPublisher()).pending?.slotCount, 6);
+  await expectDone(3);
   mergedPage = JSON.parse(proposed) as CountyPage;
   assert.equal((await env.runPublisher()).last?.slotCount, 6);
   await expectDone(3);
