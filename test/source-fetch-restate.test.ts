@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http2";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import * as r from "@restatedev/restate-sdk";
 import { readConfig } from "../src/config.ts";
+import { countyCommand } from "../src/county-cli.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records, requests, sources, steps } from "../src/county-schema.ts";
 import { start } from "../src/main.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { ServiceOptions } from "../src/services.ts";
+import { platformCheckId, platformFeed } from "../src/updates.ts";
 import {
   appliedSettings,
   changeCounties,
@@ -88,6 +93,46 @@ async function setup(
       t.after(() => node.close());
     },
     progress: () => db.select().from(sources).get()?.progress,
+    /** How many calls of a handler Restate knows, of all or of some states. */
+    async calls(handler: string, ...states: string[]) {
+      const among = states.length
+        ? ` AND status IN ('${states.join("', '")}')`
+        : "";
+      const query = `SELECT id FROM sys_invocation WHERE target = '${handler}'${among}`;
+      const ask = () =>
+        fetch(restate.admin + "/query", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ query }),
+        });
+      let res = await ask();
+      // A server that has just started cannot answer yet.
+      while (!res.ok) {
+        await wait(50);
+        res = await ask();
+      }
+      return ((await res.json()) as { rows: unknown[] }).rows.length;
+    },
+    /** Replaces what an object remembers. */
+    async seed(service: string, key: string, state: Record<string, unknown>) {
+      const res = await fetch(`${restate.admin}/services/${service}/state`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          object_key: key,
+          new_state: Object.fromEntries(
+            Object.entries(state).map(([name, value]) => [
+              name,
+              [...Buffer.from(JSON.stringify(value))],
+            ]),
+          ),
+        }),
+      });
+      assert.ok(res.ok);
+    },
     async finished() {
       const done = () =>
         db
@@ -161,6 +206,212 @@ test(
   },
 );
 
+const ADVANCE = "SourceWorker/pinal~assessor/advance";
+const SOURCE_DONE = "HarvestFleet/studio/sourceDone";
+const RECONCILE = "HarvestFleet/studio/reconcile";
+const ok = async () => ({ ok: true, report: {} });
+
+test(
+  "on real Restate, a source goes from turn to turn without the fleet",
+  live,
+  async (t) => {
+    const n = await setup(t, 20, { batchSize: 2, pacing: { minGapMs: 0 } });
+    // The fleet looks once, so nobody else could start the next turn.
+    n.settings.interval = 600_000;
+    await n.startNode(fakeCli(ok));
+    await n.finished();
+    while (!(await n.calls(SOURCE_DONE))) await wait(20);
+    assert.equal(await n.calls(ADVANCE), 10);
+    assert.equal(await n.calls(SOURCE_DONE), 1);
+  },
+);
+
+test(
+  "on real Restate, stop ends a source that goes on by itself",
+  live,
+  async (t) => {
+    const n = await setup(t, 400, { batchSize: 2, pacing: { minGapMs: 20 } });
+    n.settings.interval = 600_000;
+    let fetches = 0;
+    await n.startNode(
+      fakeCli(async () => {
+        fetches++;
+        return ok();
+      }),
+    );
+    while ((await n.calls(ADVANCE)) < 5) await wait(20);
+    while (!existsSync(join(n.root, "config.applied.json"))) await wait(20);
+    await countyCommand(n.settings, "stop", ["pinal"], () => {});
+    const stopped = Date.now();
+    const asked = fetches;
+    while (!(await n.calls(SOURCE_DONE))) await wait(20);
+    assert.ok(Date.now() - stopped < 5000);
+    const turns = await n.calls(ADVANCE);
+    await wait(500);
+    assert.equal(await n.calls(ADVANCE), turns);
+    // Those that already had their permit.
+    assert.ok(fetches - asked <= 2, `${fetches - asked} fetches`);
+    assert.ok(fetches < 400);
+  },
+);
+
+test(
+  "on real Restate, an update that waits ends a source that goes on by itself",
+  live,
+  async (t) => {
+    const n = await setup(t, 400, { batchSize: 2, pacing: { minGapMs: 20 } });
+    let fetches = 0;
+    await n.startNode(
+      fakeCli(async () => {
+        fetches++;
+        return ok();
+      }),
+    );
+    while ((await n.calls(ADVANCE)) < 5) await wait(20);
+
+    const { send } = process;
+    t.after(() => {
+      process.send = send;
+      delete process.env.MINING_RELEASES;
+    });
+    const upgrade = Promise.withResolvers<unknown>();
+    process.env.MINING_RELEASES = n.root;
+    process.send = (message: { upgrade?: string }) => {
+      if (message.upgrade) upgrade.resolve(message.upgrade);
+      return true;
+    };
+    const version = "9.9.9";
+    await n.seed("NodeUpdater", "studio", {
+      platform: {
+        checkedAt: Date.now(),
+        checkId: platformCheckId(platformFeed()!),
+        result: "staged",
+        version,
+      },
+    });
+    const staged = Date.now();
+    assert.equal(await upgrade.promise, version);
+    assert.ok(Date.now() - staged < 5000);
+    const asked = fetches;
+    await wait(500);
+    assert.equal(fetches, asked);
+    assert.ok(fetches < 400);
+    assert.equal(await n.calls(ADVANCE), await n.calls(ADVANCE, "completed"));
+  },
+);
+
+test(
+  "on real Restate, a cooldown of the site holds a source that goes on by itself",
+  live,
+  async (t) => {
+    const n = await setup(t, 400, { batchSize: 2, pacing: { minGapMs: 20 } });
+    let fetches = 0;
+    await n.startNode(
+      fakeCli(async () => {
+        fetches++;
+        return ok();
+      }),
+    );
+    while ((await n.calls(ADVANCE)) < 5) await wait(20);
+    // As another source of the same site would leave it after an HTTP 429.
+    await n.seed("SitePacer", "pinal~assessor", {
+      site: { leases: {}, next: Date.now() + 900_000, day: 0, count: 0 },
+    });
+    while (!(await n.calls(SOURCE_DONE))) await wait(20);
+    const asked = fetches;
+    const turns = await n.calls(ADVANCE);
+    await wait(1000);
+    assert.equal(fetches, asked);
+    assert.equal(await n.calls(ADVANCE), turns);
+    assert.ok(
+      n.db
+        .select()
+        .from(requests)
+        .all()
+        .every((r) => !r.attempts),
+    );
+  },
+);
+
+test(
+  "on real Restate, fleet passes that piled up shrink to one while work goes on being finished",
+  live,
+  async (t) => {
+    const n = await setup(t, 1, {});
+    n.settings.interval = 600_000;
+    await n.startNode(fakeCli(ok), {
+      diskProbe: async () => {
+        await wait(100);
+        return 500e9;
+      },
+    });
+    await n.finished();
+    // Each pass measures the disk, and so outlasts the work finished meanwhile.
+    await n.seed("GarbageCollector", "studio", {
+      status: { lastRun: { finishedAt: Date.now() + 86_400_000 } },
+    });
+
+    // Finishes some work of another county all the time.
+    const busyCounty = r.service({
+      name: "BusyCounty",
+      handlers: {
+        run: async (ctx: r.Context) => {
+          for (let i = 0; i < 1000; i++) {
+            ctx
+              .objectSendClient<{
+                done: (
+                  ctx: r.ObjectContext,
+                  result: { name: string; again: boolean },
+                ) => Promise<void>;
+              }>({ name: "HarvestFleet" }, "studio")
+              .done({ name: "other", again: true });
+            await ctx.sleep(20);
+          }
+        },
+      },
+    });
+    const server = createServer(
+      r.createEndpointHandler({ services: [busyCounty] }),
+    );
+    const { port, admin, ingress } = n.settings;
+    server.listen(port + 1, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const post = async (url: string, body?: object) => {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: body && JSON.stringify(body),
+      });
+      assert.ok(res.ok, url);
+    };
+    await post(admin + "/deployments", {
+      uri: `http://127.0.0.1:${port + 1}/`,
+    });
+
+    const waiting = () => n.calls(RECONCILE, "pending", "ready");
+    await post(ingress + "/BusyCounty/run/send");
+    // These carry no ID, like those that an earlier release left in the queue,
+    // each with finished work behind it.
+    for (let i = 0; i < 8; i++) {
+      await post(ingress + "/HarvestFleet/studio/reconcile/send");
+      await wait(50);
+    }
+    assert.ok((await waiting()) >= 5);
+    const before = await n.calls(RECONCILE);
+    while ((await n.calls(RECONCILE)) < before + 25) await wait(20);
+    for (let i = 0; i < 20; i++) {
+      const count = await waiting();
+      assert.ok(count <= 1, `${count} wait`);
+      await wait(20);
+    }
+    // The work goes on, and so do the passes.
+    const later = await n.calls(RECONCILE);
+    await wait(500);
+    assert.ok((await n.calls(RECONCILE)) > later);
+  },
+);
+
 test(
   "on real Restate, two sources of one site share its slots",
   live,
@@ -206,7 +457,7 @@ test(
       site: "portal",
       pacing: { minGapMs: 0, concurrency: 2 },
     });
-    const { config, admin, ingress } = n.settings;
+    const { config, ingress } = n.settings;
     const { counties } = await appliedSettings(config);
     // Off until the slots are taken, or the source would be faster.
     await writeFile(
@@ -226,15 +477,7 @@ test(
     const until = Date.now() + 6000;
     const day = Math.floor(Date.now() / 86400000);
     const site = { leases: { a: until, b: until }, next: 0, day, count: 2 };
-    const seeded = await fetch(admin + "/services/SitePacer/state", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        object_key: "portal",
-        new_state: { site: [...Buffer.from(JSON.stringify(site))] },
-      }),
-    });
-    assert.ok(seeded.ok);
+    await n.seed("SitePacer", "portal", { site });
     const status = async () =>
       (await fetch(ingress + "/SitePacer/portal/status")).text();
     while (!(await status()).includes("leases")) await wait(20);
@@ -285,7 +528,10 @@ test(
   "on real Restate, killing the node in mid-run loses nothing and repeats no stored fetch",
   live,
   async (t) => {
-    const n = await setup(t, 40, { pacing: { minGapMs: 100, concurrency: 4 } });
+    const n = await setup(t, 40, {
+      batchSize: 4,
+      pacing: { minGapMs: 100, concurrency: 4 },
+    });
     const log = join(n.root, "fetches.log");
     await writeFile(log, "");
     const script = join(n.root, "node.mjs");
@@ -338,6 +584,9 @@ await start({
 
     startNode();
     await n.finished();
+    // The turns went on where they were, each once.
+    while (!(await n.calls(SOURCE_DONE))) await wait(20);
+    assert.equal(await n.calls(ADVANCE), 10);
     const all = await fetched();
     // Only what was still downloading when the node died is asked for again.
     assert.ok(all.length <= 44, `${all.length} fetches`);

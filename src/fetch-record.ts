@@ -50,6 +50,8 @@ export type SourceInput = {
   plan: CountyPlan;
   sourceId: string;
   sourceProxy?: string;
+  /** On a turn the source started itself: when the fleet's own one began. */
+  assignedAt?: number;
 };
 export type FetchInput = SourceInput & { runId: string; recordIndex: number };
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import {
+import fs, {
   chmod,
   mkdir,
   mkdtemp,
@@ -11,6 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -26,7 +27,11 @@ import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
-import { markCountyMigrated } from "./shared-input-harness.ts";
+import {
+  markCountyMigrated,
+  pinalPlanReport,
+  tmpRoot,
+} from "./shared-input-harness.ts";
 
 /** Every record a node has fetched, oldest first, with the ZIP it stored. */
 async function fetchedRecords(root: string, fips: string) {
@@ -96,6 +101,7 @@ function fakeCtx(
     stateKeys: async () => [...state.keys()],
     date: { now: async () => current() },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    request: () => ({ id: "inv", headers: new Map() }),
     objectClient: client(false),
     workflowClient: client(false),
     objectSendClient: client(true),
@@ -127,6 +133,15 @@ const popSourceDone = (ctx: { sent: { method: string; input: unknown }[] }) => {
   assert.ok(done, "expected sourceDone completion message");
   ctx.sent.length = 0;
   return done.input;
+};
+
+/** The next round, which a source with more to fetch starts by itself. */
+const popNextRound = (ctx: { sent: { method: string; input: unknown }[] }) => {
+  assert.ok(!ctx.sent.some((s) => s.method === "sourceDone"));
+  const next = ctx.sent.findLast((s) => s.method === "advance");
+  assert.ok(next, "expected the source to go on");
+  ctx.sent.length = 0;
+  return next.input;
 };
 
 const COMMIT_A = "a".repeat(40);
@@ -298,6 +313,72 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
     ((await fleet.plan(ctx, "pinal")) as { configCommit: string }).configCommit,
     COMMIT_A,
   );
+});
+
+test("a pass reads a parcel list only if its file changed since it was last found valid", async (t) => {
+  const root = await tmpRoot(t, "unchanged-list-");
+  const listPath = join(root, "parcels.csv");
+  const parcels = (id: string) => "parcel_id\n" + (id + "\n").repeat(200_000);
+  await writeFile(listPath, parcels("100"));
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          hosts: ["assessor.pinal.example.org"],
+          dataGroups: ["County"],
+          sources: { assessor: { list: listPath } },
+        },
+      },
+    }),
+  );
+  markCountyMigrated(root, "pinal", cfg);
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    resolve: async () => ({
+      cli: async () => ({ ok: true, report: pinalPlanReport() }),
+      version: "test",
+    }),
+  });
+  t.after(() => runtime.close());
+  const fleet = handlersOf(runtime.definitions, "HarvestFleet");
+  const ctx = fakeCtx("studio");
+  const reads = t.mock.method(fs, "readFile").mock;
+  syncBuiltinESMExports();
+  t.after(() => {
+    reads.restore();
+    syncBuiltinESMExports();
+  });
+  /** What a pass says of the county, and how often it read the list. */
+  const pass = async () => {
+    reads.resetCalls();
+    await fleet.reconcile(ctx);
+    const { counties } = ctx.state.get("status") as {
+      counties: Record<string, string>;
+    };
+    const read = reads.calls.filter((c) => c.arguments[0] === listPath).length;
+    return [counties.pinal, read];
+  };
+  assert.deepEqual(await pass(), ["assigned", 1]);
+  assert.deepEqual(await pass(), ["running", 0]);
+
+  // Broken in place, with the size and the date it had.
+  const { atime, mtime } = await fs.stat(listPath);
+  await writeFile(listPath, parcels("1,0"));
+  await fs.utimes(listPath, atime, mtime);
+  const broken = "config error: A row does not match the header in " + listPath;
+  assert.deepEqual(await pass(), [broken, 1]);
+  assert.deepEqual(await pass(), [broken, 1]);
+
+  // Replaced by another file.
+  await writeFile(listPath + ".new", parcels("200"));
+  await fs.rename(listPath + ".new", listPath);
+  assert.deepEqual(await pass(), ["running", 1]);
+  assert.deepEqual(await pass(), ["running", 0]);
 });
 
 test("accepts standard CLI envelope fields and rejects malformed plans, non-full SHAs, bad references, unsupported CLI, and conflicting canonical FIPS", async (t) => {
@@ -1353,19 +1434,17 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
     s1Status.error || s1Status.blockedUntil || (s1Status.prepared ?? 0) === 0,
   );
 
-  // Deliver completions: permits_services5 has another backfill day (again: true).
+  // Both go on to their other backfill day; after that services1 can only wait.
+  await sourceWorker.advance(w1, popNextRound(w1));
   await fleet.sourceDone(ctx, popSourceDone(w1));
-  await fleet.sourceDone(ctx, popSourceDone(w5));
 
-  // Challenge permits_services1's site ONLY; permits_services5 still schedules and fetches day 2!
+  // Challenge permits_services1's site ONLY; permits_services5 fetches day 2!
   siteStatuses["sacramento~permits_services1"] = { challengedAt: 0 };
   ctx.sent.length = 0;
+  ctx.tick(60000);
   await fleet.reconcile(ctx);
-  assert.deepEqual(
-    ctx.sent.map((s) => s.key),
-    ["sacramento~permits_services5"],
-  );
-  await sourceWorker.advance(w5, ctx.sent[0].input);
+  assert.equal(ctx.sent.length, 0);
+  await sourceWorker.advance(w5, popNextRound(w5));
   assert.deepEqual(fetchedBySource.get("permits_services5"), [
     "permits_services5:2026-12-02:1",
     "permits_services5:2026-12-01:1",
@@ -1374,7 +1453,7 @@ test("two Sacramento feeds schedule independently and failure or challenge of on
   // Clear challenge on s1, fix s1, and verify s1 recovers independently.
   failS1 = false;
   delete siteStatuses["sacramento~permits_services1"];
-  await fleet.sourceDone(ctx, w5.sent.at(-1)!.input);
+  await fleet.sourceDone(ctx, popSourceDone(w5));
   ctx.sent.length = 0;
   ctx.tick(60000);
   await fleet.reconcile(ctx);
@@ -1816,7 +1895,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
   await fleet.reconcile(fleetCtx);
   const advanceA = fleetCtx.sent.shift()!.input;
   await sourceWorker.advance(workerCtx, advanceA);
-  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  const nextA = popNextRound(workerCtx);
   const [recordA1, ...others] = await deliveries();
   assert.equal(others.length, 0);
   assert.equal(recordA1.pin, SHARED_PREFIX_A);
@@ -1830,6 +1909,11 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
     join(root, "progress", "owners", "pinal.json"),
     JSON.stringify({ nodeId: "studio", generation: 2 }),
   );
+  // The round that was already on its way fetches nothing and hands back.
+  await sourceWorker.advance(workerCtx, nextA);
+  assert.equal((await deliveries()).length, 1);
+  await fleet.sourceDone(fleetCtx, popSourceDone(workerCtx));
+  fleetCtx.tick(3_600_000);
   fleetCtx.sent.length = 0;
   await fleet.reconcile(fleetCtx);
   const advanceB = fleetCtx.sent.find(

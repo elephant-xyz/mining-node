@@ -199,6 +199,7 @@ export function createRuntimeHarness(
         };
         return durable(pass());
       },
+      request: () => ({ id: "inv", headers: new Map() }),
       objectClient: makeClient(false),
       workflowClient: makeClient(false),
       objectSendClient: makeClient(true),

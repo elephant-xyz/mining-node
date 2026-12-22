@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as r from "@restatedev/restate-sdk";
 import { readConfig, settingsOf } from "../src/config.ts";
 import { services } from "../src/services.ts";
 import {
@@ -10,6 +12,7 @@ import {
   updatesSchema,
   verifiedPayload,
 } from "../src/updates.ts";
+import { tmpRoot } from "./shared-input-harness.ts";
 
 type Handlers = Record<
   string,
@@ -49,6 +52,7 @@ function fakeFleet(key: string, replies: Record<string, unknown>) {
     stateKeys: async () => [...state.keys()],
     date: { now: async () => now },
     run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    request: () => ({ id: randomUUID(), headers: new Map<string, string>() }),
     objectClient: client(false),
     objectSendClient: client(true),
   };
@@ -394,8 +398,64 @@ test("shared and legacy completions queue only one reconcile and release every w
     ctx.sent.map((s) => s.method),
     ["reconcile"],
   );
-  assert.deepEqual([...ctx.state.keys()], ["queued"]);
+  assert.deepEqual([...ctx.state.keys()], ["queued", "queued-id"]);
   await fleet.reconcile(ctx);
   await fleet.sourceDone(ctx, source);
   assert.equal(ctx.sent.length, 2);
+});
+
+test("passes that pile up shrink to one while work goes on being finished", async (t) => {
+  const root = await tmpRoot(t, "fleet-backlog-");
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {},
+    }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg);
+  t.after(() => runtime.close());
+  const fleet = handlersOf(
+    runtime.definitions.find((d) => d.name === "HarvestFleet"),
+  );
+  const ctx = fakeFleet("studio", {});
+  type Headers = Record<string, string>;
+  const waiting: Headers[] = [];
+  const finishWork = async () => {
+    await fleet.done(ctx, { name: "other", again: true });
+    for (const { method, input } of ctx.sent.splice(0))
+      if (method === "reconcile")
+        waiting.push(
+          (input as r.SendOpts<void> | undefined)?.getOpts().headers ?? {},
+        );
+    assert.ok(waiting.length, "nobody would see this work");
+  };
+  const pass = async () => {
+    const headers = new Map(Object.entries(waiting.shift()!));
+    ctx.request = () => ({ id: randomUUID(), headers });
+    await fleet.reconcile(ctx);
+  };
+  /** Work ends during each pass, as it does on a busy node. */
+  const passes = async (count: number) => {
+    for (let i = 0; i < count; i++) {
+      await pass();
+      await finishWork();
+    }
+  };
+  // What the release before left behind: its flag and passes without a header.
+  ctx.set("queued", true);
+  waiting.push({}, {}, {}, {}, {}, {});
+  await passes(12);
+  assert.equal(waiting.length, 1);
+
+  // The poll and the commands ask for passes of their own.
+  waiting.push({}, {}, {});
+  await passes(7);
+  assert.equal(waiting.length, 1);
+
+  // A pass that is killed while it waits is replaced after the next poll.
+  waiting.length = 0;
+  waiting.push({});
+  await passes(5);
+  assert.equal(waiting.length, 1);
 });
