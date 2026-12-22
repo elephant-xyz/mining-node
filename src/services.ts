@@ -68,6 +68,7 @@ import {
   type AssemblyRunInput,
 } from "./dataset-assembler.ts";
 import {
+  errText,
   transformWorker,
   transformWorkerKey,
   type TransformWakeInput,
@@ -1020,17 +1021,6 @@ export function services(
                     dispatchAssembly(ctx, { c: sharedCounty, plan, datasetId });
                 }
               }
-              const { fips } = plan;
-              const hasWork = await ctx.run(
-                "find-records:" + name,
-                async () =>
-                  countyMigrated(root, fips) &&
-                  nextRecords(countyDb(fips), plan, now, 1).length > 0,
-              );
-              if (hasWork)
-                ctx
-                  .objectSendClient(feeder, fips)
-                  .run({ c: sharedCounty, plan });
             }
             if (c.publish?.enabled) {
               for (const publicationGroup of Object.keys(plan.publications)) {
@@ -1133,6 +1123,37 @@ export function services(
         });
         return null;
       },
+      // Runs every minute. A crash can lose the call that starts a feeder, and
+      // records waiting for a retry have nobody else to start it.
+      feed: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
+        if ((await ctx.get<FleetStatus>("status"))?.draining) return;
+        const cfg = await ctx.run("read-config", () =>
+          load().catch(() => null),
+        );
+        const now = await ctx.date.now();
+        for (const [county, c] of Object.entries(cfg?.counties ?? {})) {
+          if (!c.enabled || !isSharedInputCounty(c)) continue;
+          const pinned = await ctx.get<PinnedCountyPlan>("plan:" + county);
+          if (!pinned) continue;
+          const { plan, fingerprint } = pinned;
+          const hasWork = await ctx.run("find-records:" + county, async () => {
+            try {
+              return (
+                planFingerprint(county, c) === fingerprint &&
+                countyMigrated(root, plan.fips) &&
+                nextRecords(countyDb(plan.fips), plan, now, 1).length > 0
+              );
+            } catch (e) {
+              console.error(county, "find-records", errText(e));
+              return false;
+            }
+          });
+          if (hasWork)
+            ctx
+              .objectSendClient(feeder, plan.fips)
+              .run({ c: { ...c, county }, plan });
+        }
+      }),
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
         ctx.get("status"),
       ),

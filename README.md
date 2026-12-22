@@ -801,7 +801,7 @@ curl -sS -X POST -H 'content-type: application/json' \
 curl -sS -X POST "$INGRESS/InputArchive/<archiveId>/status"
 ```
 
-Transform results are kept in the county database, `data/counties/<fips>.sqlite`. `RecordFeeder/<fips>` runs up to 8 records at once, each with all of its transforms in parallel. If a transform reports `blocked`, it pauses for every record of that `configCommit` until an operator reprocesses the blocked record; the other transforms continue. For a county that has moved to its database, `DatasetTracker`, `TransformWorker` and `InputArchive` only show its progress from before the move. Query the database instead:
+Transform results are kept in the county database, `data/counties/<fips>.sqlite`. `RecordFeeder/<fips>` runs up to 8 records at once, each with all of its transforms in parallel. If a transform reports `blocked`, it pauses for every record of that `configCommit` until an operator reprocesses the blocked record; the other transforms continue. The node looks once a minute for records with something to do and starts it if needed. For a county that has moved to its database, `DatasetTracker`, `TransformWorker` and `InputArchive` only show its progress from before the move. Query the database instead:
 
 ```bash
 # Counts per transform and outcome

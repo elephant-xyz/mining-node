@@ -463,21 +463,29 @@ test("waking a transform the old way does nothing", async (t) => {
   assert.equal(n.step(id, "tax").status, "ready");
 });
 
-test("the fleet pass starts the feeder only when a record has something to do", async (t) => {
+test("the fleet starts the feeder only for a county with something to do", async (t) => {
   const n = await pinal(t, () => {}, { migrated: false });
-  const pass = async () => {
+  const feed = async () => {
     n.h.sent.length = 0;
-    n.h.advanceClock(120000);
-    await n.reconcile();
-    return n.h.sent.filter((m) => m.to === "RecordFeeder").map((m) => m.key);
+    await n.h.invoke("HarvestFleet", "studio", "feed");
+    return n.h.sent.map((m) => [m.to, m.key]);
   };
+  const feeder = [["RecordFeeder", "04021"]];
   await n.seed(["P-1"]);
-  assert.deepEqual(await pass(), [], "waits for the migration");
+  assert.deepEqual(await feed(), [], "waits for the migration");
 
   n.db.update(county).set({ migratedAt: 1 }).run();
-  assert.deepEqual(await pass(), ["04021"]);
+  assert.deepEqual(await feed(), feeder);
+
+  const { config } = n.node;
+  n.node.config = { ...config, enabled: false };
+  assert.deepEqual(await feed(), [], "the county is disabled");
+  n.node.config = { ...config, dataGroups: ["Tax"] };
+  assert.deepEqual(await feed(), [], "the plan is for other settings");
+  n.node.config = config;
+  assert.deepEqual(await feed(), feeder);
+
   await n.feedIfSent();
   assert.equal(n.outputs("Tax").length, 1);
-
-  assert.deepEqual(await pass(), []);
+  assert.deepEqual(await feed(), []);
 });
