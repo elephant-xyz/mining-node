@@ -30,6 +30,7 @@ import {
 } from "../src/county-migration.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
+import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services, type ServiceOptions } from "../src/services.ts";
@@ -1257,6 +1258,238 @@ test("an edited list does not ask again for rows it already has", async (t) => {
       ["list-new", 8, 0],
       ["list-new", 9, 0],
     ],
+  );
+});
+
+const D = "d".repeat(40);
+const PINAL_NEXT = PINAL_SOURCE.replace(A, D);
+
+/**
+ * Pinal switched by hand from version A to D: its folders were copied, its
+ * records stayed under A. D went on with the same list and fetched six more.
+ */
+async function switchedNode(t: TestContext) {
+  const node = await oldNode(t);
+  const listed = join(node.root, run);
+  const more = [10, 11, 12, 13, 14, 15].map((i) => `{"parcel_id":"P${i}"}\n`);
+  await appendFile(join(listed, "rows.jsonl"), more.join(""));
+  await editFile(join(listed, "progress.json"), (p) => {
+    p.list.count = 15;
+    p.failed[0].error = `cannot open ${listed}records/0004.json`;
+  });
+  await cp(join(node.root, PINAL_SOURCE), join(node.root, PINAL_NEXT), {
+    recursive: true,
+  });
+  await editFile(
+    join(node.root, run.replace(A, D), "progress.json"),
+    (p) => void (p.next = 13),
+  );
+
+  // What D added is what A had, for other rows and under other ids.
+  const rows = node.admin
+    .prepare(
+      "SELECT * FROM state WHERE service_key LIKE '04021~%' OR value_utf8 LIKE '%\"fips\":\"04021\"%' OR service_key = 'pinal~assessor'",
+    )
+    .all() as Fixture["state"];
+  const ids = new Map([[A, D]]);
+  const fetched: string[] = [];
+  for (const { service_name, value_utf8 } of rows) {
+    if (service_name !== "InputArchive") continue;
+    const { archiveId, recordKey, sourceId, runId } = JSON.parse(value_utf8);
+    const recordIndex = 8 + fetched.length;
+    const row = [
+      '{"parcel_id":"P8 fetch-hangs"}',
+      '{"parcel_id":"P9"}',
+      ...more.map((r) => r.trim()),
+    ][fetched.length];
+    fetched.push(row);
+    ids.set(recordKey, sourceRecordKey({ sourceId, row }));
+    ids.set(
+      archiveId,
+      sourceArchiveKey({
+        fips: pinal.fips,
+        configCommit: D,
+        sourceId,
+        runId,
+        recordIndex,
+      }),
+    );
+  }
+  // Outputs and their slots: any other id will do.
+  const renamed = (text: string) =>
+    text
+      .replace(/[ot]-([0-9a-f]{64})/g, (id) => id.slice(0, -4) + "c0de")
+      .replace(/a{40}|[rs]-[0-9a-f]{64}/g, (id) => ids.get(id) ?? id);
+  let added = 0;
+  const add = node.admin.prepare("INSERT INTO state VALUES (?, ?, ?, ?)");
+  for (const { service_name, service_key, key, value_utf8 } of rows) {
+    if (service_name === "HarvestFleet" || key === "status") continue;
+    const value = JSON.parse(renamed(value_utf8));
+    let name = renamed(key);
+    if (service_name === "InputArchive") {
+      value.recordIndex = 8 + added;
+      value.row = fetched[added++];
+    }
+    if (service_name === "SourceWorker") value.prepared = 12;
+    if (service_name === "PublicationHandoff") {
+      const [family, id] = name.split(":");
+      if (name === "meta") continue;
+      if (family === "slotIdx") {
+        const { value_utf8: meta } = rows.find(
+          (r) => r.service_key === service_key && r.key === "meta",
+        )!;
+        name = `slotIdx:${JSON.parse(meta).slotCount + Number(id)}`;
+      }
+    }
+    add.run(service_name, renamed(service_key), name, JSON.stringify(value));
+  }
+  node.admin.exec(`UPDATE state SET value_utf8 = json_set(value_utf8,
+      '$.slotCount', 2 * (value_utf8 ->> '$.slotCount'),
+      '$.totalWorks', 2 * (value_utf8 ->> '$.totalWorks'))
+    WHERE service_name = 'PublicationHandoff' AND service_key LIKE '04021~%' AND key = 'meta'`);
+  node.edit(
+    "HarvestFleet",
+    "plan:pinal",
+    ({ plan }) => void (plan.configCommit = D),
+  );
+  for (const name of Object.keys(fixture.files))
+    if (name.startsWith("artifacts/v1/04021/"))
+      await cp(join(node.root, name), join(node.root, renamed(name)));
+  return node;
+}
+
+test("a county switched to a copied version keeps what the old one fetched", async (t) => {
+  const node = await switchedNode(t);
+  const result = await node.migrate();
+  assert.deepEqual(result.samples ?? [], []);
+  assert.equal(result.state, "migrated");
+  assert.deepEqual(result.counts, {
+    county: 1,
+    sources: 2,
+    requests: 3,
+    records: 12,
+    steps: 36,
+    datasets: 0,
+    publications: 26,
+  });
+  const { all } = node.open();
+  assert.deepEqual(
+    all(
+      "SELECT config_commit, record_index, attempts FROM requests ORDER BY 2",
+    ),
+    [
+      [D, 4, 1],
+      [D, 14, 0],
+      [D, 15, 0],
+    ],
+  );
+  assert.match(
+    String(all("SELECT last_error FROM requests WHERE attempts")[0]),
+    new RegExp(A),
+  );
+  for (const [table, rows] of [
+    ["records", 6],
+    ["publications", 13],
+    ["steps WHERE status = 'rejected' AND reason = 'BAD_ROW'", 1],
+  ])
+    assert.deepEqual(
+      all(`SELECT config_commit, count(*) FROM ${table} GROUP BY 1 ORDER BY 1`),
+      [
+        [A, rows],
+        [D, rows],
+      ],
+    );
+});
+
+test("a fetched row of a switched county must have a record somewhere", async (t) => {
+  const node = await switchedNode(t);
+  await editFile(
+    join(node.root, run.replace(A, D), "progress.json"),
+    (p) => void (p.next = 14),
+  );
+  const { state, samples } = await node.migrate();
+  assert.equal(state, "failed");
+  assert.deepEqual(
+    samples!.map(({ id, problem }) => [id, problem]),
+    [["assessor~list-eec84d8a09eb~14", "has no record"]],
+  );
+});
+
+test("the old version's open work counts only until the new one has begun", async (t) => {
+  const node = await switchedNode(t);
+  // D's progress was never saved, only its folder is there.
+  node.edit("SourceWorker", "rev:" + D, () => null);
+  assert.deepEqual((await node.migrate()).samples ?? [], []);
+  assert.deepEqual(
+    node
+      .open()
+      .all("SELECT config_commit, record_index FROM requests ORDER BY 2"),
+    [
+      [A, 4],
+      [A, 14],
+      [A, 15],
+    ],
+  );
+});
+
+test("a window open in both versions is asked for once", async (t) => {
+  const node = await switchedNode(t);
+  const day = "2026-12-01-recent-2026-12-02";
+  // The same row was fetched by the list, but a window fetches it anew.
+  for (const dir of [PINAL_SOURCE, PINAL_NEXT]) {
+    await mkdir(join(node.root, dir, day), { recursive: true });
+    await writeFile(
+      join(node.root, dir, day, "rows.jsonl"),
+      '{"parcel_id":"P1"}\n{"parcel_id":"W2"}\n',
+    );
+    await writeFile(
+      join(node.root, dir, day, "progress.json"),
+      JSON.stringify({ list: { count: 2 }, next: 0, failed: [] }),
+    );
+  }
+  node.admin
+    .exec(`UPDATE state SET value_utf8 = json_set(value_utf8, '$.recent',
+      json('{"to":"2026-12-01","through":"2026-12-02"}'))
+    WHERE service_key = 'pinal~assessor'`);
+  assert.deepEqual((await node.migrate()).samples ?? [], []);
+  assert.deepEqual(
+    node
+      .open()
+      .all(
+        "SELECT config_commit, record_index FROM requests WHERE run_id LIKE '%recent%' ORDER BY 2",
+      ),
+    [
+      [D, 1],
+      [D, 2],
+    ],
+  );
+});
+
+test("a ZIP that both versions still hold becomes one record", async (t) => {
+  const node = await switchedNode(t);
+  const runId = "list-eec84d8a09eb";
+  for (const dir of [PINAL_SOURCE, PINAL_NEXT]) {
+    const zip = join(node.root, dir, runId, "prepared/0014.zip");
+    await mkdir(dirname(zip), { recursive: true });
+    await writeFile(zip, "fourteen");
+    await writeFile(
+      join(node.root, dir, "pending-handoff.json"),
+      JSON.stringify([
+        {
+          runId,
+          recordIndex: 14,
+          row: '{"parcel_id":"P14"}',
+          archivePath: zip,
+        },
+      ]),
+    );
+  }
+  assert.deepEqual((await node.migrate()).samples ?? [], []);
+  assert.deepEqual(
+    node
+      .open()
+      .all("SELECT config_commit FROM records WHERE record_index = 14"),
+    [[D]],
   );
 });
 

@@ -881,8 +881,21 @@ async function readOldStores(
     const hasRecord = client.prepare(
       "SELECT 1 FROM records WHERE archive_id = ?",
     );
+    const hasRow = client.prepare(
+      `SELECT 1 FROM records WHERE source_id = ? AND record_key = ?
+        AND config_commit IN (SELECT value FROM json_each(?))
+        AND (? OR (run_id = ? AND record_index = ?)) LIMIT 1`,
+    );
+    const commits = new Set(
+      client
+        .prepare("SELECT DISTINCT config_commit FROM records")
+        .all()
+        .map((row) => String(row.config_commit)),
+    );
     for (const [county, plan] of await countyPlans(o)) {
-      const known = new Set<string>();
+      const versions = new Map<string, Map<string, SourceProgress>>();
+      const ofSource = (sourceId: string) =>
+        entry(versions, sourceId, () => new Map<string, SourceProgress>());
       for await (const { key, name, value } of oldState(
         o.admin,
         "SourceWorker",
@@ -896,21 +909,42 @@ async function readOldStores(
         }
         const configCommit = name.slice(4);
         const { running: _running, ...progress } = value as SourceProgress;
-        known.add(join(sourceId, configCommit));
+        ofSource(sourceId).set(configCommit, progress);
         insert(tables.sources, { sourceId, configCommit, progress });
-        await readSourceFiles({
-          dir: join(o.root, "prepare-sources", county, sourceId, configCommit),
-          sourceId,
-          configCommit,
-          progress,
-          readers: readersOf(sourceId, configCommit, plan),
-        });
       }
       const dir = join(o.root, "prepare-sources", county);
-      for (const sourceId of folders(dir))
-        for (const commit of folders(join(dir, sourceId)))
-          if (!known.has(join(sourceId, commit)))
-            report("SourceWorker", `${sourceId}~${commit}`, "missing progress");
+      for (const sourceId of folders(dir)) ofSource(sourceId);
+      for (const [sourceId, progress] of versions) {
+        // After a switch by hand both versions have the same files. The rows
+        // still to fetch are taken from the version in use, if it has begun.
+        const begun = progress.has(plan.configCommit);
+        const all = new Set([
+          ...(begun ? [plan.configCommit] : []),
+          ...progress.keys(),
+          ...folders(join(dir, sourceId)),
+        ]);
+        for (const configCommit of all) {
+          if (!progress.size) {
+            report(
+              "SourceWorker",
+              `${sourceId}~${configCommit}`,
+              "missing progress",
+            );
+            continue;
+          }
+          commits.add(configCommit);
+          await readSourceFiles({
+            dir: join(dir, sourceId, configCommit),
+            sourceId,
+            configCommit,
+            progress: progress.get(configCommit) ?? {},
+            readers: readersOf(sourceId, configCommit, plan),
+            replaced: begun
+              ? configCommit !== plan.configCommit
+              : !progress.has(configCommit),
+          });
+        }
+      }
     }
 
     function readersOf(
@@ -944,6 +978,8 @@ async function readOldStores(
       configCommit: string;
       progress: SourceProgress;
       readers: ArchiveConsumerSpec[];
+      /** Another version goes on with this one's rows. */
+      replaced: boolean;
     };
     type Fetched = {
       runId: string;
@@ -954,12 +990,9 @@ async function readOldStores(
     };
 
     async function readSourceFiles(s: SourceDir) {
-      const { dir, sourceId, configCommit, progress } = s;
-      const wasFetched = client.prepare(
-        "SELECT 1 FROM records WHERE source_id = ? AND config_commit = ? AND record_key = ?",
-      );
+      const { dir, sourceId, configCommit, progress, replaced } = s;
       const isRequested = client.prepare(
-        "SELECT 1 FROM requests WHERE source_id = ? AND config_commit = ? AND record_key = ?",
+        "SELECT 1 FROM requests WHERE source_id = ? AND record_key = ?",
       );
       const keyOf = (row: string) => sourceRecordKey({ sourceId, row });
       const request = (
@@ -982,7 +1015,8 @@ async function readOldStores(
         join(dir, "pending-handoff.json"),
       ) ?? [])
         if (!(await addFetched(s, fetched))) {
-          request(fetched);
+          if (!replaced || !isRequested.get(sourceId, keyOf(fetched.row)))
+            request(fetched);
           requested.add(`${fetched.runId}~${fetched.recordIndex}`);
         }
 
@@ -991,40 +1025,30 @@ async function readOldStores(
         const state = readJson<Progress>(join(run, "progress.json"));
         if (!state || existsSync(join(dir, ".completed", runId + ".json")))
           continue;
-        const fromList = /^(list|bulk)-/.test(runId);
         const failed = new Map(state.failed.map((f) => [f.record, f.error]));
         let recordIndex = 0;
         for (const row of lines(join(run, "rows.jsonl"))) {
           if (!row.trim()) continue;
           recordIndex++;
           const id = `${runId}~${recordIndex}`;
-          if (
-            requested.has(id) ||
-            hasRecord.get(
-              sourceArchiveKey({
-                fips,
-                configCommit,
-                sourceId,
-                runId,
-                recordIndex,
-              }),
-            ) ||
-            // An edited list never fetches the same row twice.
-            (fromList && wasFetched.get(sourceId, configCommit, keyOf(row)))
-          )
-            continue;
           const fetched = { runId, recordIndex, row };
+          if (requested.has(id) || isFetched(s, fetched)) continue;
+          const isReady = recordIndex === state.ready;
+          if (isReady && (await addFetched(s, fetched))) continue;
           const lastError = failed.get(recordIndex);
-          if (lastError !== undefined)
-            request(fetched, {
-              attempts: Math.max(1, retry?.attempt ?? 0),
-              nextRetryAt: retry?.due,
-              lastError,
-            });
-          else if (recordIndex === state.ready) {
-            if (!(await addFetched(s, fetched))) request(fetched);
-          } else if (recordIndex > state.next) request(fetched);
-          else report("prepare-sources", `${sourceId}~${id}`, "has no record");
+          if (lastError === undefined && !isReady && recordIndex <= state.next)
+            report("prepare-sources", `${sourceId}~${id}`, "has no record");
+          else if (!replaced)
+            request(
+              fetched,
+              lastError === undefined
+                ? undefined
+                : {
+                    attempts: Math.max(1, retry?.attempt ?? 0),
+                    nextRetryAt: retry?.due,
+                    lastError,
+                  },
+            );
         }
         if (recordIndex !== state.list.count)
           report("prepare-sources", `${sourceId}~${runId}`, "lost rows");
@@ -1035,12 +1059,37 @@ async function readOldStores(
         for (const row of lines(listed)) {
           if (!row) continue;
           const key = keyOf(row);
-          if (
-            !wasFetched.get(sourceId, configCommit, key) &&
-            !isRequested.get(sourceId, configCommit, key)
-          )
+          if (!hasKey(sourceId, key) && !isRequested.get(sourceId, key))
             report("prepare-sources", `${sourceId}~${key}`, "has no record");
         }
+    }
+
+    /** Under any version: a switch by hand leaves the records where they were. */
+    function hasKey(sourceId: string, key: string, run?: [string, number]) {
+      const versions = JSON.stringify([...commits]);
+      return !!hasRow.get(
+        sourceId,
+        key,
+        versions,
+        run ? 0 : 1,
+        ...(run ?? ["", 0]),
+      );
+    }
+
+    function isFetched(
+      { sourceId, configCommit }: SourceDir,
+      { runId, recordIndex, row }: Fetched,
+    ) {
+      const place = { fips, configCommit, sourceId, runId, recordIndex };
+      return (
+        !!hasRecord.get(sourceArchiveKey(place)) ||
+        hasKey(
+          sourceId,
+          sourceRecordKey({ sourceId, row }),
+          // An edited list never fetches the same row twice, a window may.
+          /^(list|bulk)-/.test(runId) ? undefined : [runId, recordIndex],
+        )
+      );
     }
 
     /** Saves a fetched ZIP as a record, or returns false if it is gone. */
@@ -1049,7 +1098,7 @@ async function readOldStores(
       const { runId, recordIndex, row, expected } = fetched;
       const place = { fips, configCommit, sourceId, runId, recordIndex };
       const archiveId = sourceArchiveKey(place);
-      if (hasRecord.get(archiveId)) return true;
+      if (isFetched(s, fetched)) return true;
       if (!readers.length) return false;
       const location = sourceArtifactKey(place);
       const saved =
