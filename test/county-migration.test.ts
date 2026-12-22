@@ -1564,7 +1564,7 @@ test("an output deleted after publishing is accepted only with proof", async (t)
 });
 
 /** The fleet of a node that the previous release left behind. */
-async function fleetOf(t: TestContext) {
+async function fleetOf(t: TestContext, others = {}) {
   const node = await oldNode(t);
   const cfg = readConfig(
     JSON.stringify({
@@ -1576,6 +1576,7 @@ async function fleetOf(t: TestContext) {
           owner: "studio",
           ...pinalConfig(join(node.root, "list.csv")),
         },
+        ...others,
       },
     }),
   );
@@ -1655,6 +1656,64 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
   assert.equal(next.county, "assigned");
   assert.ok(next.sent.includes("SourceWorker.advance"));
   assert.ok(!next.sent.includes("CountyDatabase.migrate"));
+});
+
+test("a new county starts beside a disabled entry for the same place", async (t) => {
+  const fleet = await fleetOf(t, {
+    "pinal-mortgage": {
+      enabled: false,
+      owner: "studio",
+      state: "AZ",
+      site: "portal",
+      hosts: ["portal.example"],
+      prepare: { source: "portal.example", county: "pinal" },
+      backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+    },
+  });
+  fleet.admin.exec(`DELETE FROM state WHERE service_key LIKE '04021%'
+    OR service_key LIKE 'pinal%' OR key = 'plan:pinal' OR value_utf8 LIKE '%"04021"%';
+    INSERT INTO sys_invocation VALUES
+      ('legacy', 'MiningWorker', 'pinal-mortgage', 'mine', 'running', NULL),
+      ('source', 'SourceWorker', 'pinal-mortgage~assessor', 'advance', 'pending', NULL)`);
+  await rm(join(fleet.root, "prepare-sources/pinal"), { recursive: true });
+  const legacy = [
+    "busy:cli:source:pinal-mortgage~assessor",
+    "after:source:pinal-mortgage~assessor",
+  ];
+  const state = new Map<string, unknown>(
+    legacy.map((key) => [key, Number.MAX_SAFE_INTEGER]),
+  );
+  fleet.stores.set("HarvestFleet::studio", state);
+
+  await fleet.reconcile();
+  await fleet.reconcile();
+  assert.deepEqual(
+    fleet.sent.filter((s) => s.to === "CountyDatabase").map((s) => s.key),
+    ["04021"],
+  );
+  const status = await fleet.sendMigrate();
+  assert.equal(status.state, "migrated");
+  assert.deepEqual(status.counts, {
+    county: 1,
+    sources: 0,
+    requests: 0,
+    records: 0,
+    steps: 0,
+    datasets: 0,
+    publications: 0,
+  });
+  assert.equal((await fleet.reconcile()).county, "assigned");
+  assert.deepEqual(
+    [...state.keys()].filter((key) => key.includes("pinal-mortgage")),
+    legacy,
+  );
+  assert.deepEqual(
+    fleet.admin
+      .prepare("SELECT id FROM sys_invocation WHERE status <> 'completed'")
+      .all()
+      .map(({ id }) => id),
+    ["legacy", "source"],
+  );
 });
 
 test("a failed migration says why, holds the county and is tried again", async (t) => {
