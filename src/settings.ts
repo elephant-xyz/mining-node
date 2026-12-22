@@ -1,7 +1,7 @@
 // The operator edits config.yaml and counties/<name>.yaml. The node runs on the
 // settings it was last told to apply, kept in config.applied.json and in memory.
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import {
@@ -20,6 +20,7 @@ import {
   slug,
   type Config,
   type RawConfig,
+  type RawCounty,
 } from "./config.ts";
 import { checkOtherCounties } from "./county-plan.ts";
 import type { FleetStatus } from "./mining-worker.ts";
@@ -150,6 +151,10 @@ export async function openSettings(configPath: string) {
 
   return {
     load: async () => config,
+    raw: (): RawConfig => ({
+      ...raw,
+      counties: { ...raw.counties },
+    }),
     /** For the command-line tools, which also try out a county's first file. */
     async loadWith(name: string) {
       if (Object.hasOwn(raw.counties, name) || !existsSync(countyPath(name)))
@@ -213,6 +218,58 @@ export async function openSettings(configPath: string) {
       const checked = check(next);
       if (command !== "stop") checkClashes(checked, names, planned);
       await use(next, checked);
+    },
+    /**
+     * Atomically replaces migrated legacy entries with one shared-input
+     * `dataGroups` entry in `config.applied.json` and `counties/<name>.yaml`,
+     * keeping `.legacy.bak` backups of every replaced county YAML file.
+     */
+    async migrateLegacy(input: {
+      remove: string[];
+      targetName: string;
+      county: RawCounty;
+      planned?: Record<string, string[]>;
+    }): Promise<Config> {
+      if (!committed)
+        throw Error(
+          "Settings are not committed yet; deferring legacy migration",
+        );
+      const releases = process.env.MINING_RELEASES;
+      if (releases && existsSync(join(releases, "pending")))
+        throw Error("Release pending; deferring legacy migration");
+      const counties = { ...raw.counties };
+      for (const name of input.remove) {
+        const cur = Object.hasOwn(counties, name) ? counties[name] : undefined;
+        if (!cur || cur.enabled !== true)
+          throw Error(`Legacy county ${name} is no longer active`);
+        delete counties[name];
+      }
+      counties[input.targetName] = { ...input.county, enabled: true };
+      const next: RawConfig = { ...raw, counties };
+      const checked = check(next);
+      checkClashes(checked, [input.targetName], input.planned ?? {});
+
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      for (const name of input.remove) {
+        const oldPath = countyPath(name);
+        const backupPath = join(folder, name + ".legacy.bak");
+        if (existsSync(oldPath) && !existsSync(backupPath)) {
+          const oldText = await readFile(oldPath, "utf8");
+          await save(backupPath, oldText);
+        }
+      }
+      const nextDoc = { ...input.county };
+      delete nextDoc.enabled;
+      await save(
+        countyPath(input.targetName),
+        new Document(nextDoc).toString({ lineWidth: 0 }),
+      );
+      await use(next, checked);
+      for (const name of input.remove) {
+        if (name !== input.targetName)
+          await rm(countyPath(name), { force: true });
+      }
+      return checked;
     },
     async status(): Promise<SettingsStatus> {
       const saved = await readdir(folder).catch(() => []);

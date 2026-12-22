@@ -64,6 +64,8 @@ export async function start({
   await upgradeCountyDbs(workRoot(serviceOptions), serviceOptions?.diskProbe);
   const runtime = services(initial, ingress, load, {
     admin,
+    rawConfig: settings.raw,
+    migrateLegacySettings: settings.migrateLegacy,
     ...serviceOptions,
   });
   const server = createServer(

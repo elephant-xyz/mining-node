@@ -21,10 +21,17 @@ import {
   type Config,
   type County,
   type PacingPolicy,
+  type RawConfig,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
+  cliConfigAutoEnabled,
+  createCliConfigsWatcher,
+  type CliConfigsWatcher,
+} from "./cli-configs-watch.ts";
+import {
   fingerprintVerificationSubset,
+  pinnedCli,
   planCounty,
   planFingerprint,
   sourceWorkerKey,
@@ -32,6 +39,16 @@ import {
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
+import { ensureElephantCli, type CliRelease } from "./elephant-cli.ts";
+import {
+  buildLegacyMigrationCandidate,
+  commitLegacyDbMigration,
+  drainLegacyMortgageArchive,
+  groupEligibleLegacyCounties,
+  pendingPrepareTransforms,
+  type LegacySourceSnapshot,
+} from "./legacy-migration.ts";
+import type { Settings } from "./settings.ts";
 import { configSwitcher, neverAdopted } from "./config-change.ts";
 import { countyDatabase } from "./county-migration.ts";
 import { canonicalCounty } from "./fips.ts";
@@ -121,6 +138,10 @@ export type ServiceOptions = {
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
+  cliConfigsWatcher?: CliConfigsWatcher;
+  rawConfig?: () => RawConfig;
+  migrateLegacySettings?: Settings["migrateLegacy"];
+  resolveMortgageCli?: () => Promise<CliRelease>;
 };
 
 export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
@@ -147,6 +168,17 @@ export function services(
     collect: options?.collectGarbage,
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
+  // Real nodes watch cli-configurations by default. Tests supplying a synthetic
+  // CLI resolver stay offline unless they inject a watcher explicitly.
+  const cliConfigs: CliConfigsWatcher =
+    options?.cliConfigsWatcher ??
+    (options?.resolve
+      ? {
+          countyTree: async () => null,
+          countyTreeAtCommit: async () => null,
+          hasManifest: async () => null,
+        }
+      : createCliConfigsWatcher());
   const switchConfig = configSwitcher(root);
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
   async function readOwner(countyName: string) {
@@ -519,10 +551,15 @@ export function services(
   });
   // Nudge each county's publisher at most once a minute while it is idle.
   // It decides whether its schedule or a finished backfill makes it due.
-  async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
+  async function nudgePublishers(
+    ctx: r.ObjectContext,
+    cfg: Config,
+    skip: ReadonlySet<string> = new Set(),
+  ) {
     const now = await ctx.date.now();
     for (const [name, c] of Object.entries(cfg.counties)) {
       if (
+        skip.has(name) ||
         c.prepare ||
         isSharedInputCounty(c) ||
         !c.publish?.enabled ||
@@ -865,11 +902,258 @@ export function services(
         }
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
-        await nudgePublishers(ctx, cfg);
         const diskPaused = await ctx
           .objectClient(gc.collector, cfg.nodeId)
           .check(garbageCollectionConfig(cfg));
         onHold = diskPaused;
+
+        // Detect and advance unattended migrations from legacy counties to
+        // shared-input dataGroups mode when a compatible Manifest v1 lands.
+        const migratingLegacy = new Set<string>();
+        const autoCliConfigs = cliConfigAutoEnabled(cfg.cliConfigurations);
+        if (
+          autoCliConfigs &&
+          options?.migrateLegacySettings &&
+          options?.rawConfig
+        ) {
+          const now = await ctx.date.now();
+          const eligibleLegacy = groupEligibleLegacyCounties(cfg);
+          for (const [fips, { canonical, entries }] of eligibleLegacy) {
+            const rejectedTree = await ctx.get<string>(
+              "legacyMigrRejected:" + fips,
+            );
+            const checked = await ctx.run(
+              "check-legacy-migration:" + fips,
+              async () => {
+                const tree = await cliConfigs.countyTree(
+                  canonical.state,
+                  canonical.scriptCounty,
+                );
+                if (!tree) return null;
+                if (tree.countyTreeSha === rejectedTree) return null;
+                const has = await cliConfigs.hasManifest(tree.countyTreeSha);
+                if (has === null) return null;
+                if (!has) return { reject: tree.countyTreeSha };
+                const { cli } = await resolveSharedCli();
+                const candidate = await buildLegacyMigrationCandidate({
+                  cfg,
+                  rawConfig: options.rawConfig!(),
+                  canonical,
+                  entries,
+                  headSha: tree.headSha,
+                  countyTreeSha: tree.countyTreeSha,
+                  cli,
+                });
+                if (!candidate) return { reject: tree.countyTreeSha };
+                return { candidate };
+              },
+            );
+            if (!checked) continue;
+            if ("reject" in checked) {
+              ctx.set("legacyMigrRejected:" + fips, checked.reject);
+              continue;
+            }
+            const { candidate } = checked;
+            const entryNames = candidate.entries.map((e) => e.name);
+            for (const entryName of entryNames) {
+              migratingLegacy.add(entryName);
+              counties[entryName] = "migrating";
+            }
+
+            // Phase 1a: Wait for any in-flight legacy worker on these entries.
+            let legacyBusy = false;
+            for (const entry of candidate.entries) {
+              const name = entry.name;
+              if (entry.config.prepare) {
+                for (const stage of ["prepare", "transform", "publish"]) {
+                  const key = `busy:cli:${name}-${stage}`;
+                  const until = await ctx.get<number>(key);
+                  if (until && until > now) legacyBusy = true;
+                  else if (until) ctx.clear(key);
+                }
+              } else {
+                if (await ctx.get("busy:" + name)) legacyBusy = true;
+                const pubBusy = await ctx.get<number>("publishing:" + name);
+                if (pubBusy && now - pubBusy < 86400000) legacyBusy = true;
+              }
+            }
+            if (legacyBusy) continue;
+
+            // Phase 1b: Drain untransformed raw downloads so nothing is lost.
+            let drainingRaw = false;
+            let blockedRaw = false;
+            for (const entry of candidate.entries) {
+              if (entry.config.prepare) {
+                const pending = await ctx.run(
+                  "legacy-pending-prepare:" + entry.name,
+                  () => pendingPrepareTransforms(root, entry),
+                );
+                if (pending > 0) {
+                  if (!entry.config.prepare.transform) {
+                    blockedRaw = true;
+                    break;
+                  }
+                  const key = entry.name + "-transform";
+                  ctx.set("busy:cli:" + key, now + 86400000);
+                  ctx.set("after:" + key, now + 60000);
+                  ctx.objectSendClient(mining, key).advance({
+                    c: { ...entry.config, county: entry.name },
+                    stage: "transform",
+                  });
+                  drainingRaw = true;
+                }
+              } else {
+                const drainOutcome = await ctx.run(
+                  "legacy-drain-mortgage:" + entry.name,
+                  async () => {
+                    const release = await (
+                      options.resolveMortgageCli ??
+                      (() => ensureElephantCli(join(root, "publish")))
+                    )();
+                    return drainLegacyMortgageArchive({
+                      root,
+                      store: archive,
+                      entry,
+                      release,
+                      updates: cfg.updates,
+                    });
+                  },
+                );
+                if (drainOutcome === "blocked") {
+                  blockedRaw = true;
+                  break;
+                }
+                if (drainOutcome === "draining") {
+                  drainingRaw = true;
+                  await queueReconcile(ctx);
+                }
+              }
+            }
+            if (blockedRaw) {
+              ctx.set("legacyMigrRejected:" + fips, candidate.countyTreeSha);
+              for (const entryName of entryNames) {
+                migratingLegacy.delete(entryName);
+                delete counties[entryName];
+              }
+              continue;
+            }
+            if (drainingRaw) continue;
+
+            // Phase 2: Snapshot legacy cursors, seed county DB, adopt outputs,
+            // and atomically switch config.applied.json + counties/<name>.yaml.
+            const snapshots: Record<string, LegacySourceSnapshot> = {};
+            for (const entry of candidate.entries) {
+              if (entry.config.prepare) {
+                const prepareStatus =
+                  (await ctx
+                    .objectClient(mining, entry.name + "-prepare")
+                    .status()) ?? undefined;
+                snapshots[entry.name] = { prepareStatus };
+              } else {
+                const harvestProgress = await ctx
+                  .objectClient(county, entry.name)
+                  .status();
+                const harvestCursor = entry.config.backfill
+                  ? await ctx
+                      .objectClient(county, entry.name)
+                      .cursor(entry.config.backfill.pass)
+                  : null;
+                const ledgerCounts = await ctx
+                  .objectClient(ledger, entry.name)
+                  .status();
+                const ledgerQueued = ledgerCounts
+                  ? ledgerCounts.recent +
+                    ledgerCounts.history +
+                    ledgerCounts.recovery +
+                    ledgerCounts.delayed
+                  : 0;
+                snapshots[entry.name] = {
+                  harvestProgress,
+                  harvestCursor,
+                  ledgerQueued,
+                };
+              }
+            }
+
+            const plannedByCounty: Record<string, string[]> = {};
+            for (const [otherName, otherCfg] of Object.entries(cfg.counties)) {
+              if (!otherCfg.enabled || !isSharedInputCounty(otherCfg)) continue;
+              const p = await ctx.get<PinnedCountyPlan>("plan:" + otherName);
+              if (p) plannedByCounty[otherName] = Object.keys(p.plan.sources);
+            }
+            plannedByCounty[candidate.targetName] = Object.keys(
+              candidate.plan.sources,
+            );
+
+            const committed = await ctx.run(
+              "commit-legacy-migration:" + fips,
+              async () => {
+                try {
+                  await commitLegacyDbMigration({
+                    root,
+                    candidate,
+                    snapshots,
+                    now,
+                  });
+                  const assigned = await archive.get(
+                    ownerKey(candidate.targetName),
+                  );
+                  if (!assigned)
+                    await archive.put(
+                      ownerKey(candidate.targetName),
+                      ownerMarker(candidate.checkedCounty),
+                    );
+                  else if (
+                    !assigned.equals(ownerMarker(candidate.checkedCounty))
+                  )
+                    throw Error(
+                      "Owner marker mismatch for " + candidate.targetName,
+                    );
+                  await options.migrateLegacySettings!({
+                    remove: entryNames,
+                    targetName: candidate.targetName,
+                    county: candidate.rawCounty,
+                    planned: plannedByCounty,
+                  });
+                  return { ok: true as const };
+                } catch (e) {
+                  console.warn(
+                    `Legacy migration deferred for ${fips}:`,
+                    errText(e),
+                  );
+                  return { ok: false as const, error: errText(e) };
+                }
+              },
+            );
+            if (!committed.ok) continue;
+
+            const fp = planFingerprint(
+              candidate.targetName,
+              candidate.checkedCounty,
+            );
+            ctx.set("plan:" + candidate.targetName, {
+              plan: candidate.plan,
+              fingerprint: fp,
+            });
+            ctx.set("cliConfigTree:" + candidate.targetName, {
+              configCommit: candidate.plan.configCommit,
+              treeSha: candidate.countyTreeSha,
+            });
+            ctx.clear("legacyMigrRejected:" + fips);
+            for (const oldName of entryNames) {
+              for (const stage of ["prepare", "transform", "publish"]) {
+                ctx.clear(`busy:cli:${oldName}-${stage}`);
+                ctx.clear(`after:${oldName}-${stage}`);
+              }
+              ctx.clear("busy:" + oldName);
+              ctx.clear("publishing:" + oldName);
+              ctx.clear("publishNudge:" + oldName);
+            }
+            await queueReconcile(ctx);
+          }
+        }
+
+        await nudgePublishers(ctx, cfg, migratingLegacy);
         const legacyState = await readPacers(
           ctx,
           Object.values(cfg.counties).filter(
@@ -970,6 +1254,91 @@ export function services(
               !adopting && existing?.fingerprint === fingerprint
                 ? existing.plan
                 : null;
+
+            // Automatically pick up cli-configurations updates that touch this
+            // county's subtree (states/<ST>/<scriptCounty>/), unless explicitly
+            // pinned, opted out, or scoped to a verification subset.
+            if (
+              plan &&
+              autoCliConfigs &&
+              !c.publish?.verificationId &&
+              !currentSubset
+            ) {
+              const savedTree = await ctx.get<{
+                configCommit: string;
+                treeSha: string;
+              }>("cliConfigTree:" + name);
+              const rejectedTree = await ctx.get<string>(
+                "cliConfigRejected:" + name,
+              );
+              const refreshed = await ctx.run(
+                "check-cli-config:" + name,
+                async () => {
+                  const tree = await cliConfigs.countyTree(
+                    plan!.state,
+                    plan!.scriptCounty,
+                  );
+                  if (!tree) return null;
+                  if (tree.headSha === plan!.configCommit)
+                    return { sameTree: tree.countyTreeSha };
+                  const pinnedTreeSha =
+                    savedTree?.configCommit === plan!.configCommit
+                      ? savedTree.treeSha
+                      : await cliConfigs.countyTreeAtCommit(
+                          plan!.configCommit,
+                          plan!.state,
+                          plan!.scriptCounty,
+                        );
+                  if (!pinnedTreeSha || pinnedTreeSha === tree.countyTreeSha)
+                    return { sameTree: tree.countyTreeSha };
+                  if (rejectedTree === tree.countyTreeSha) return null;
+                  try {
+                    const { cli } = await resolveSharedCli();
+                    const nextPlan = await planCounty(
+                      pinnedCli(cli, tree.headSha),
+                      name,
+                      c,
+                    );
+                    await validatePlannedCounty(cfg, name, c, nextPlan);
+                    if (nextPlan.configCommit === plan!.configCommit)
+                      return { sameTree: tree.countyTreeSha };
+                    return { nextPlan, treeSha: tree.countyTreeSha };
+                  } catch (e) {
+                    console.warn(
+                      `Skipping cli-configurations update for ${name} (${tree.headSha.slice(0, 8)}):`,
+                      errText(e),
+                    );
+                    return { rejectedTreeSha: tree.countyTreeSha };
+                  }
+                },
+              );
+              if (refreshed) {
+                if ("sameTree" in refreshed) {
+                  if (
+                    savedTree?.configCommit !== plan.configCommit ||
+                    savedTree.treeSha !== refreshed.sameTree
+                  )
+                    ctx.set("cliConfigTree:" + name, {
+                      configCommit: plan.configCommit,
+                      treeSha: refreshed.sameTree,
+                    });
+                } else if ("rejectedTreeSha" in refreshed) {
+                  ctx.set(
+                    "cliConfigRejected:" + name,
+                    refreshed.rejectedTreeSha,
+                  );
+                } else {
+                  adopting = { plan: refreshed.nextPlan, fingerprint };
+                  ctx.set("adopting:" + name, adopting);
+                  ctx.set("cliConfigTree:" + name, {
+                    configCommit: refreshed.nextPlan.configCommit,
+                    treeSha: refreshed.treeSha,
+                  });
+                  ctx.clear("cliConfigRejected:" + name);
+                  plan = null;
+                }
+              }
+            }
 
             if (!plan) {
               // Never mix revisions: wait until any busy source worker finishes before re-planning.
@@ -1177,6 +1546,7 @@ export function services(
             ].find((s) => states.includes(s))!;
             continue;
           }
+          if (migratingLegacy.has(name)) continue;
           const { challenged, cooldown } = legacyState(c, await ctx.date.now());
           if (challenged && !c.prepare) {
             counties[name] = "challenge";
