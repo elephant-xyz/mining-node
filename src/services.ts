@@ -158,11 +158,8 @@ export function services(
     const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
     const cached = ownerCache.get(countyName);
     if (cached?.version === version) return cached.bytes;
-    const bytes = await readFile(path).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    });
-    if (bytes) ownerCache.set(countyName, { version, bytes });
+    const bytes = await readFile(path);
+    ownerCache.set(countyName, { version, bytes });
     return bytes;
   }
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {

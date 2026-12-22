@@ -238,16 +238,11 @@ function realRootOf(absRoot: string): Promise<string | null> {
   return pending;
 }
 
-export type ResolvedPath = {
-  path: string;
-  stat: BigIntStats | null;
-};
-
 async function pathForSequential(
   root: string,
   target: string,
   segments: string[],
-): Promise<ResolvedPath> {
+) {
   let path = root;
   let stat: BigIntStats | null = null;
   for (let i = 0; i < segments.length; i++) {
@@ -264,10 +259,7 @@ async function pathForSequential(
   return { path: target, stat };
 }
 
-export async function pathForStat(
-  root: string,
-  key: string,
-): Promise<ResolvedPath> {
+export async function pathForStat(root: string, key: string) {
   const segments = key.split("/");
   const target = join(root, key);
   const clean =

@@ -230,9 +230,9 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
     async putFile(key, localPath, expected, options) {
       const label = options?.label ?? "staged artifact";
       if (options?.consume) {
-        const [{ sha256, bytes, nlink }, { path: target }] = await Promise.all([
+        const [{ sha256, bytes, nlink }, target] = await Promise.all([
           inspectAndSyncStaged(localPath, label, expected),
-          containedPathStat(key),
+          containedPath(key),
         ]);
         const dir = dirname(target);
         if (nlink === 1) {
