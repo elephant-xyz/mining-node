@@ -4,33 +4,51 @@ The first release discovers mortgage recordings, downloads PDFs or page images, 
 
 ## Standalone installation
 
-Use Node.js 24.10+ and Restate Server 1.8.1. In a private working directory, keep the settings that all counties share in `config.yaml`. Its `counties` stays empty: [each county has a file of its own](#settings-files-and-commands).
+### One-line install on a Mac
 
-```yaml
-nodeId: mac-studio
-storage:
-  provider: filesystem
-  root: /absolute/path/to/archive
-counties: {}
-```
+You need a Mac, a GitHub account with write access to `elephant-xyz/atlas`, and office or home internet (not a phone hotspot).
 
-For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. The node keeps files beside it, so that directory must be writable. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
+1. **Open Terminal.** Press <kbd>Command</kbd> + <kbd>Space</kbd>, type `Terminal`, and press <kbd>Return</kbd>. A window with a text prompt opens.
+2. **Paste this line and press <kbd>Return</kbd>:**
 
-On macOS use the following first-install sequence from a reviewed checkout. Place the checksum-verified arm64 server in `$HOME/.local/share/elephant-miner/bin/restate-server` first.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
+   ```
 
-```sh
-root="$HOME/.local/share/elephant-miner"
-release=$(git rev-parse --short=12 HEAD)
-mkdir -p "$root/releases/$release"
-git archive HEAD | tar -xf - -C "$root/releases/$release"
-(cd "$root/releases/$release" && npm ci --omit=dev --ignore-scripts)
-printf '%s' "$release" > "$root/releases/current"
-bash deploy/install-macos.sh
-```
+3. **Answer its questions as they come.** Steps that are already done on your Mac are skipped.
+   - **Mac password:** asked only if Homebrew has to be installed. Nothing appears while you type it; type it anyway and press <kbd>Return</kbd>.
+   - **GitHub sign-in:** asked only if you are not signed in yet. If it asks to authenticate Git with your GitHub credentials, press <kbd>Return</kbd> for yes. Choose `Login with a web browser`, copy the one-time code it shows and press <kbd>Return</kbd>. In the browser page that opens, paste the code and approve. (Or choose `Paste an authentication token` and paste a token with the `repo` scope.)
+4. **Wait for `==> Installed`.** It takes a few minutes. It prints the node's name, such as `samans-macbook-pro-2aabcc`: give that name to whoever assigns your counties.
+5. **Check it is running.** In the same Terminal window, paste:
 
-Install Kubo first with `brew install kubo`. The installer creates three per-user launch agents: Restate, the node's own IPFS node and the node. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. The supervised node automatically checks for signed `elephant-xyz/mining-node` releases every 15 minutes. Set `platform: false` to opt out. A standalone `npm start` has no supervisor and stays on its current version. At the end the installer names the command that [starts and stops counties](#settings-files-and-commands). See [signed GitHub updates](docs/updates.md) for custom feeds and upgrades from older versions.
+   ```sh
+   ~/.local/share/elephant-miner/bin/elephant-miner status
+   ```
+
+**What macOS may ask for:**
+
+- **An administrator account.** Installing Homebrew needs one. If Homebrew is already installed, any account works.
+- **Background items.** macOS may show "Background Items Added" for `restate-server`, `ipfs` and `node`. Leave them on in System Settings > General > Login Items; turned off, the node does not run.
+- **Incoming connections for `ipfs`.** With the firewall on, macOS may ask whether `ipfs` may accept incoming network connections. Click Allow. If "Block all incoming connections" is on, gateways cannot fetch what the node publishes; the installer warns about this.
+- **Staying awake.** A sleeping Mac stops mining. Keep it plugged in, and in System Settings > Battery > Options (or Energy) let it stay awake while the display is off.
+
+The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in.
+
+What the script does, in order:
+
+1. Installs Homebrew if it is missing.
+2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login; the script warns if the account cannot push to `elephant-xyz/atlas`.
+3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
+4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
+5. Names the node after the Mac plus a short code from its hardware ID, so the name is unique and survives a reinstall (set `ELEPHANT_NODE_ID` to choose it), writes `config.yaml` and runs `deploy/install-macos.sh`.
+
+The node's launch agent reads `gh auth token` each time it starts, so no token is stored in its files. An `ATLAS_GITHUB_TOKEN` set in the agent's environment takes precedence. To test changes to the deploy scripts before they are released, set `ELEPHANT_DEPLOY_REF` to a branch: `... | ELEPHANT_DEPLOY_REF=<branch> bash`.
+
+The installer creates three per-user launch agents: Restate, the node's own IPFS node and the node. They start after login and restart on failure. Data, logs, configuration, and the supervisor live outside versioned releases. The supervised node automatically checks for signed `elephant-xyz/mining-node` releases every 15 minutes. Set `platform: false` to opt out. A standalone `npm start` has no supervisor and stays on its current version. At the end the installer names the command that [starts and stops counties](#settings-files-and-commands). See [signed GitHub updates](docs/updates.md) for custom feeds and upgrades from older versions.
 
 Monitor disk capacity, rotate logs and arrange an independent liveness check. Use a trusted tunnel for remote inspection.
+
+For development, install with `npm ci --ignore-scripts`. Start the server with `restate-server -c deploy/restate.toml`, then start the node with `npm start` from the same directory. Set `MINING_CONFIG` for a different YAML path. The node keeps files beside it, so that directory must be writable. Keep ports 19070 (admin and UI), 18080 (ingress), 19080 (worker) and 15122 (server) on loopback. Only trusted users should have access to this machine. The service registers on first start and checks for new handlers at each restart. Back up `restate-data` with the server stopped.
 
 ### The node's IPFS node (Kubo)
 
