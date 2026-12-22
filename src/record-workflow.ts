@@ -163,8 +163,6 @@ export function nextRecords(
   running: string[] = [],
 ) {
   const found = new Map<string, { archiveId: string; runs: number }>();
-  // While the county moves to another version, results would be thrown away.
-  if (!isCurrentVersion(db, plan.configCommit)) return [];
   const active = activeTransforms(db, plan);
   // One small query per status and transform, so each is a plain index lookup.
   for (const runnable of runnableAt(now))
@@ -685,11 +683,18 @@ export function recordFeeder(
           for (; owned && turn < MAX_TURNS; turn++) {
             const now = await ctx.date.now();
             const next = await ctx.run("next-records", async () =>
-              nextRecords(db, plan, now, MAX_RUNNING_RECORDS - running.size, [
-                ...running.keys(),
-                ...killed,
-              ]),
+              isCurrentVersion(db, plan.configCommit)
+                ? nextRecords(
+                    db,
+                    plan,
+                    now,
+                    MAX_RUNNING_RECORDS - running.size,
+                    [...running.keys(), ...killed],
+                  )
+                : null,
             );
+            // The configuration changed: a run with the new plan goes on.
+            if (!next) break;
             for (const { archiveId, runs } of next)
               running.set(
                 archiveId,
