@@ -94,10 +94,18 @@ export async function resolvePackage(
   return { packagePath: join(cfg.directory, sha256 + ".zip"), sha256 };
 }
 
+export async function readIfAny(path: string) {
+  try {
+    return await readFile(path, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+}
+
 export async function stage(path: string, bytes: Buffer) {
   const tmp = path + "." + randomUUID();
   try {
-    await writeFile(tmp, bytes, { flag: "wx", mode: 0o600 });
+    await writeFile(tmp, bytes, { flag: "wx", mode: 0o600, flush: true });
     await rename(tmp, path);
   } finally {
     await rm(tmp, { force: true });

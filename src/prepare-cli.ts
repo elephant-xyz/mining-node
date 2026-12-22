@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
-import { mkdir, readFile, readdir } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import { join, dirname, basename } from "node:path";
 import {
   localCdpUrl,
@@ -10,11 +10,12 @@ import {
   validateRange,
 } from "./cli-prepare.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
-import { readConfig, type County } from "./config.ts";
+import type { County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
 import { stage } from "./updates.ts";
 import { elephantCli, groupKey, lock, type Cli } from "./mortgage-publish.ts";
 import { verifiedPackage } from "./runner.ts";
+import { loadCounty } from "./settings.ts";
 
 // The flags for a script elephant-cli has built in. Counties are named
 // "san-diego-ca" here and "San_Diego" there; the CLI matches in any case.
@@ -123,10 +124,9 @@ export async function prepareCounty(
   extra: Extra = {},
   log: (line: string) => void = console.log,
 ) {
-  const config = readConfig(await readFile(configPath, "utf8"));
+  const config = await loadCounty(configPath, county);
   const c = config.counties[county];
-  if (!c?.prepare)
-    throw Error(`${county} has no prepare block in ${configPath}`);
+  if (!c?.prepare) throw Error(`${county} has no prepare block`);
   const list = c.prepare.list ? await readList(c.prepare.list) : null;
   if (!list) validateRange(range);
   const root = join("data", "prepare", county, groupKey(c.dataGroup));

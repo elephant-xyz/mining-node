@@ -317,13 +317,15 @@ export async function planCounty(
   return parseCountyPlan(result.report, name, c);
 }
 
-export async function validatePlannedCounty(
-  cfg: Config,
+/**
+ * Whether a county with these sources can run beside the other enabled ones.
+ */
+export function checkOtherCounties(
+  cfg: Pick<Config, "counties">,
   name: string,
   c: SharedInputCountyConfig,
-  plan: CountyPlan,
-): Promise<void> {
-  validatePlannedVerificationSubset(name, c, plan);
+  sourceIds: string[],
+) {
   const canonical = canonicalCounty(name, c);
   const { recordGroup, recordSite } = policyTracker();
   const external: InteractiveEndpoint[] = [];
@@ -354,7 +356,7 @@ export async function validatePlannedCounty(
       }
       // Guard derived site collision when two shared-input counties share an explicit site.
       if (other.site === c.site)
-        for (const sourceId of Object.keys(plan.sources))
+        for (const sourceId of sourceIds)
           if (!Object.hasOwn(other.sources, sourceId))
             recordSite(`${other.site}~${sourceId}`, other.pacing);
     } else {
@@ -372,8 +374,24 @@ export async function validatePlannedCounty(
     }
   }
 
+  const planned = sourceIds.map((sourceId) => ({
+    label: `${name}.${sourceId}`,
+    target: resolveSourceConfig(c, sourceId),
+  }));
+  for (const { target } of planned) recordSite(target.site, target.pacing);
+  checkInteractiveIsolation([...external, ...planned], planned);
+}
+
+export async function validatePlannedCounty(
+  cfg: Config,
+  name: string,
+  c: SharedInputCountyConfig,
+  plan: CountyPlan,
+): Promise<void> {
+  validatePlannedVerificationSubset(name, c, plan);
+  checkOtherCounties(cfg, name, c, Object.keys(plan.sources));
+
   const plannedProfiles = new Map<string, string>();
-  const plannedEndpoints: InteractiveEndpoint[] = [];
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const label = `${name}.${sourceId}`;
     const resolved = resolveSourceConfig(c, sourceId);
@@ -433,9 +451,6 @@ export async function validatePlannedCounty(
         throw Error(`${label} bulk mode cannot use date schedules`);
       if (resolved.list) await readList(resolved.list);
     }
-
-    recordSite(resolved.site, resolved.pacing);
-    plannedEndpoints.push({ label, target: resolved });
   }
 
   for (const [sourceId, override] of Object.entries(c.sources)) {
@@ -451,9 +466,4 @@ export async function validatePlannedCounty(
         );
     }
   }
-
-  checkInteractiveIsolation(
-    [...external, ...plannedEndpoints],
-    plannedEndpoints,
-  );
 }

@@ -1,6 +1,5 @@
-import { readFile } from "node:fs/promises";
 import { createArchive, type MergeResult, type Row } from "./archive.ts";
-import { readConfig } from "./config.ts";
+import { loadCounty } from "./settings.ts";
 
 // Merges stored page sets into document.pdf. New downloads merge as they are
 // saved; this command covers page sets stored before that, or a failed merge.
@@ -9,8 +8,8 @@ import { readConfig } from "./config.ts";
 //   node <release>/src/merge.ts <county> <year>/<instrument>  one document
 //
 // Run it from the node's working directory (on macOS installs,
-// ~/.local/share/elephant-miner), so it reads the node's config.yaml (or
-// MINING_CONFIG) and records progress in the data/merge the heartbeat reads.
+// ~/.local/share/elephant-miner), so it uses the node's applied settings
+// and records progress in the data/merge the heartbeat reads.
 // `npm run merge` works too: npm moves into the package, so the command goes
 // back to the directory npm was started from.
 export async function mergeCounty(
@@ -19,7 +18,7 @@ export async function mergeCounty(
   only: string[] = [],
   log: (line: string) => void = console.log,
 ) {
-  const config = readConfig(await readFile(configPath, "utf8"));
+  const config = await loadCounty(configPath, county);
   const c = config.counties[county];
   if (!c) throw new Error(`Unknown county ${county}`);
   const archive = createArchive(config.storage);

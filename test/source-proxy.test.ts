@@ -16,7 +16,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import { prepareCommand, stopReason } from "../src/cli-prepare.ts";
 import {
   isSharedInputCounty,
+  checkConfig,
   readConfig,
+  readYaml,
   resolveSourceConfig,
   resolveSourceProxy,
 } from "../src/config.ts";
@@ -1106,7 +1108,6 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
 
   let currentProxyUrl = urlA;
   let otherProxyUrl = urlC;
-  let badConfig = false;
   const pinalCfg = sharedCounty({
     dataGroups: ["County"],
     sources: {
@@ -1120,7 +1121,7 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
     },
   });
   const currentProxies = () => ({
-    "mac-studio": { url: badConfig ? "http://bad-proxy" : currentProxyUrl },
+    "mac-studio": { url: currentProxyUrl },
     other: { url: otherProxyUrl },
   });
   const buildCfg = () =>
@@ -1247,14 +1248,6 @@ test("fences active SourceWorker on proxy URL reload, resets dead-route backoff 
   currentProxyUrl = urlC;
   await tick(h, 65_000);
   assert.equal(fetchProxies.length, callsAfterRateLimit);
-
-  // Invalid proxies edit stops fleet admissions with Invalid configuration.
-  badConfig = true;
-  await tick(h, 300_000);
-  const fleetStatus = (await h.invoke("HarvestFleet", "studio", "status")) as {
-    error?: string;
-  };
-  assert.equal(fleetStatus.error, "Invalid configuration");
 });
 
 test("normal per-record HTTP errors and silent CLI crashes (with argv echo) while the loopback proxy is healthy stay record failures rather than proxy outages", async (t) => {
@@ -1332,19 +1325,23 @@ test("reusable macOS launchd SSH SOCKS5 proxy template stays loopback-only, unat
     execFileSync("/usr/bin/plutil", ["-lint", plistPath], { stdio: "pipe" });
   }
 
-  // Verify the README per-source SOCKS5 proxy YAML example parses cleanly against readConfig.
+  // Verify the README per-source SOCKS5 proxy YAML example parses cleanly.
   const readme = await readFile("README.md", "utf8");
   const sectionStart = readme.indexOf("### Per-source SOCKS5 proxy");
   assert.ok(sectionStart >= 0);
-  const match = /```yaml\n([\s\S]*?)```/.exec(readme.slice(sectionStart));
-  assert.ok(
-    match,
-    "Expected YAML example in README Per-source SOCKS5 proxy section",
-  );
-  const parsed = readConfig(
-    "nodeId: mac-mini\nstorage:\n  provider: filesystem\n  root: /var/lib/elephant-miner/storage\n" +
-      match[1],
-  );
+  const [shared, county] = [
+    ...readme.slice(sectionStart).matchAll(/```yaml\n([\s\S]*?)```/g),
+  ].map((m) => m[1]);
+  assert.match(county, /^# counties\/pinal\.yaml/);
+  const parsed = checkConfig({
+    nodeId: "mac-mini",
+    storage: {
+      provider: "filesystem",
+      root: "/var/lib/elephant-miner/storage",
+    },
+    ...readYaml(shared),
+    counties: { pinal: { ...readYaml(county), enabled: false } },
+  });
   const pinal = parsed.counties.pinal;
   assert.ok(isSharedInputCounty(pinal));
   assert.equal(

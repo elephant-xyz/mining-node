@@ -12,7 +12,7 @@ import {
 import { join } from "node:path";
 import { z } from "zod";
 import AdmZip from "adm-zip";
-import { verifiedPayload, type Updates } from "./updates.ts";
+import { readIfAny, verifiedPayload, type Updates } from "./updates.ts";
 
 const manifest = z.strictObject({
   repository: z.string(),
@@ -22,13 +22,8 @@ const manifest = z.strictObject({
     .regex(/^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
-export async function rejected(directory: string) {
-  try {
-    return (await readFile(join(directory, "rejected"), "utf8")).trim();
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-}
+export const rejected = async (directory: string) =>
+  (await readIfAny(join(directory, "rejected")))?.trim();
 export async function stagePlatform(
   cfg: Updates,
   asset: (name: string, max: number) => Promise<Buffer>,

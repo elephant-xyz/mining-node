@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -11,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -50,10 +51,12 @@ import {
   type PublicationHandoffPage,
   type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
+import { countyCommand } from "../src/county-cli.ts";
 import { countOutputs } from "../src/shared-publisher.ts";
 import { canonicalCounty } from "../src/fips.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
 import { services } from "../src/services.ts";
+import { openSettings } from "../src/settings.ts";
 import { freePorts } from "./free-ports.ts";
 
 export type HandlerFn = (ctx: unknown, input?: unknown) => Promise<unknown>;
@@ -1308,3 +1311,28 @@ export async function startRestate(
   }
   return { port, ingress, admin };
 }
+
+/**
+ * Does what an operator does to change counties of a running node: edits their
+ * files, then stops and starts them.
+ */
+export async function changeCounties(
+  node: { config: string; ingress: string },
+  counties: Record<string, { enabled: boolean }>,
+) {
+  const files = join(dirname(node.config), "counties");
+  while (!existsSync(join(dirname(node.config), "config.applied.json")))
+    await wait(20);
+  const names: Record<"stop" | "start", string[]> = { stop: [], start: [] };
+  for (const [name, { enabled, ...settings }] of Object.entries(counties)) {
+    await writeFile(join(files, name + ".yaml"), JSON.stringify(settings));
+    names[enabled ? "start" : "stop"].push(name);
+  }
+  for (const command of ["stop", "start"] as const)
+    if (names[command].length)
+      await countyCommand(node, command, names[command], () => {});
+}
+
+/** The settings a node runs on. */
+export const appliedSettings = async (config: string) =>
+  (await openSettings(config)).load();

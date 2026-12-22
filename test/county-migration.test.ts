@@ -37,6 +37,8 @@ import { services, type ServiceOptions } from "../src/services.ts";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import { runningVersion } from "../src/updates.ts";
 import {
+  appliedSettings,
+  changeCounties,
   cliFlag,
   createRuntimeHarness,
   fakeAtlas,
@@ -46,9 +48,9 @@ import {
   pacing,
   pinalConfig,
   reprocessReq,
+  type ServiceDef,
   startRestate,
   toCliPlanReport,
-  type ServiceDef,
 } from "./shared-input-harness.ts";
 
 // Written by the real handlers of the release before county databases, on a
@@ -1806,8 +1808,8 @@ async function realNode(t: TestContext, counties: Record<string, object>) {
   const { port, ingress, admin } = await startRestate(t, restateBinary!, root);
   await writeOldFiles(root);
   const config = join(root, "config.yaml");
-  const writeConfig = (enabled: boolean) => {
-    const common = { enabled, owner: "testnode", retryMs: 3600000 };
+  const writeConfig = () => {
+    const common = { enabled: false, owner: "testnode", retryMs: 3600000 };
     const text = JSON.stringify({
       nodeId: "testnode",
       storage: { provider: "filesystem", root },
@@ -1854,7 +1856,7 @@ async function realNode(t: TestContext, counties: Record<string, object>) {
       change = (value: string) => value,
       state = fixture.state,
     ) {
-      await writeConfig(false);
+      await writeConfig();
       const app = await start({
         config,
         admin,
@@ -1879,9 +1881,13 @@ async function realNode(t: TestContext, counties: Record<string, object>) {
         });
       }
     },
-    /** Enables the counties and waits until all have moved. */
+    /** Starts the counties and waits until all have moved. */
     async migrate(moved: { fips: string }[]) {
-      await writeConfig(true);
+      const { counties } = await appliedSettings(config);
+      const on = Object.entries(counties).map(
+        ([name, c]) => [name, { ...c, enabled: true }] as const,
+      );
+      await changeCounties({ config, ingress }, Object.fromEntries(on));
       const status: Record<string, MigrationStatus | null> = {};
       for (const { fips } of moved)
         while (!["migrated", "failed"].includes(status[fips]?.state ?? "")) {

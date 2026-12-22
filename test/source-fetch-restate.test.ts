@@ -13,6 +13,8 @@ import { start } from "../src/main.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { ServiceOptions } from "../src/services.ts";
 import {
+  appliedSettings,
+  changeCounties,
   crash,
   handleFakeFetch,
   markCountyMigrated,
@@ -205,11 +207,14 @@ test(
       pacing: { minGapMs: 0, concurrency: 2 },
     });
     const { config, admin, ingress } = n.settings;
-    const enabled = await readFile(config, "utf8");
+    const { counties } = await appliedSettings(config);
     // Off until the slots are taken, or the source would be faster.
     await writeFile(
       config,
-      enabled.replace('"enabled":true', '"enabled":false'),
+      (await readFile(config, "utf8")).replace(
+        '"enabled":true',
+        '"enabled":false',
+      ),
     );
     const starts: number[] = [];
     await n.startNode(
@@ -233,7 +238,7 @@ test(
     const status = async () =>
       (await fetch(ingress + "/SitePacer/portal/status")).text();
     while (!(await status()).includes("leases")) await wait(20);
-    await writeFile(config, enabled);
+    await changeCounties(n.settings, counties);
 
     while (!n.progress()?.list) await wait(20);
     assert.ok(

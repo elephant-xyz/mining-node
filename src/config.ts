@@ -5,7 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
-const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
+export const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 export const logicalIdPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const logicalId = z.string().regex(logicalIdPattern);
 const CANONICAL_PROXY_URL_RE = /^socks5:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
@@ -777,7 +777,9 @@ export function policyTracker() {
     // Each may run its own number at once: the site counts them together.
     const settings = JSON.stringify({ ...p, concurrency: undefined });
     if (sites.has(site) && sites.get(site) !== settings)
-      throw Error("Inconsistent site policy for " + site);
+      throw Error(
+        `Inconsistent site policy for ${site}: running counties on one site need the same pacing`,
+      );
     sites.set(site, settings);
   };
   return { recordGroup, recordSite };
@@ -801,8 +803,21 @@ export function checkInteractiveIsolation(
   }
 }
 
-export function readConfig(yaml: string): Config {
-  const raw = parse(yaml, { maxAliasCount: 0 });
+type RawCounty = Record<string, unknown> & {
+  enabled?: unknown;
+  publish?: { dryRun?: unknown };
+};
+/** The settings as written, without defaults. */
+export type RawConfig = Record<string, unknown> & {
+  counties: Record<string, RawCounty>;
+};
+export const readYaml = (yaml: string) =>
+  parse(yaml, { maxAliasCount: 0, logLevel: "error" });
+
+export const readConfig = (yaml: string) => checkConfig(readYaml(yaml));
+
+/** The settings with their defaults, if they are valid and fit together. */
+export function checkConfig(raw: RawConfig): Config {
   const parsed = schema.parse(raw);
   const counties: Record<string, CountyConfig> = {};
   for (const [name, c] of Object.entries(parsed.counties))

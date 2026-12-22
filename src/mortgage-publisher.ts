@@ -151,13 +151,10 @@ export function mortgagePublisher(deps: {
     delete s.error;
     delete s.cliVersion;
     ctx.set("status", s);
-    const updates = await ctx.run("updates", async () => {
-      try {
-        return (await deps.load()).updates ?? null;
-      } catch {
-        return null;
-      }
-    });
+    const updates = await ctx.run(
+      "updates",
+      async () => (await deps.load()).updates ?? null,
+    );
     // Journal the verified version and immutable path once. A retry or a
     // concurrent upgrade must not switch CLI versions between steps.
     let pin: CliRelease;

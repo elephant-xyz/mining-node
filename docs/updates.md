@@ -59,7 +59,7 @@ Read the shared `NodeUpdater/<nodeId>/status` handler for the last attempt time 
 
 Supervised installations automatically follow signed releases from `elephant-xyz/mining-node`. The application includes the trusted Ed25519 public key. The supervisor supplies an absolute `MINING_RELEASES` directory and a communication channel for restarts. The Mac installer already supplies both. Standalone processes without the supervisor skip application updates.
 
-Omit `platform` or set `platform: true` for the official feed. Set `platform: false` to opt out. A custom `platform` block accepts the same three keys as `updates`. Supply the repository, an independently trusted public key and a directory matching `MINING_RELEASES`. A mismatch disables that feed. A staged version is valid only for the repository, key, directory and running version that checked it. County handler feeds are separate.
+Omit `platform` or set `platform: true` for the official feed. Set `platform: false` to opt out. Like all shared settings, `platform` and `updates` take effect with the [`apply` command](../README.md#settings-files-and-commands). A custom `platform` block accepts the same three keys as `updates`. Supply the repository, an independently trusted public key and a directory matching `MINING_RELEASES`. A mismatch disables that feed. A staged version is valid only for the repository, key, directory and running version that checked it. County handler feeds are separate.
 
 Older installations that have no active application feed need a one-time upgrade to a release containing these defaults. Keep the existing working directory, downloads, Restate data and configuration. Operators already using an explicit feed can keep it. Use `platform: false` only on versions that support the boolean setting.
 
@@ -70,6 +70,22 @@ Cut a release with `npm run release`, or with Run workflow on `main` in the Acti
 Restate polls the application feed every 15 minutes when running under the supervisor. It checks the repository, signature, version, compatibility and ZIP digest, then installs production dependencies using the lockfile with install scripts disabled. A candidate needs access to the npm registry or a populated npm cache. When all admitted county batches have finished the supervisor starts the candidate. A successful fleet reconcile within 60 seconds commits it. A startup failure restores the previous release and records the rejected version. The next release retries with a higher version. This check covers startup only. Keep the previous release and Restate data for recovery. Replace the supervisor and Restate server during controlled maintenance.
 
 Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure.
+
+## Settings files
+
+The first start of a version with the [`elephant-miner` command](../README.md#settings-files-and-commands) moves an installation that has all counties in `config.yaml`. It needs no edit, and the same counties go on with the same settings:
+
+1. The node starts on `config.yaml` as before.
+2. After its first successful fleet pass, and once the supervisor has accepted the release, it writes each county to `counties/<name>.yaml`. It never replaces a file that is already there.
+3. Last, it writes `config.applied.json`. From then on that file counts, and `config.yaml` only for shared settings that you `apply`.
+
+If the start fails or is interrupted before step 3, nothing has changed: `config.yaml` still decides, and the next start goes through the steps again. If the files cannot be written, for example in a read-only folder, the counties go on, commands are refused, the log says why, and the node tries again after each fleet pass.
+
+`config.yaml` itself is never changed. The counties left in it are ignored, but keep them while the supervisor may still restore an older release: that release reads them, with `enabled` as it was at the upgrade. To go back to an older release later, stop the node and copy `config.applied.json` over `config.yaml` first, so that the older release gets the current settings. When you upgrade again, delete `config.applied.json` and move the `counties` folder away while the node is stopped, or the changes made in between are not used.
+
+`config.applied.json` belongs in the backup of the node, and is as private as `config.yaml`. Without it the next start goes back to the counties of `config.yaml`. If it is damaged the node does not start, rather than run on other settings. Restore it from the backup. In an emergency you can also edit it with the node stopped: it has the layout of the old `config.yaml`, with `enabled` for each county.
+
+The supervised node also puts the `elephant-miner` command in place at each start, and logs one line about it. After a rollback to a release from before these commands, `elephant-miner` says so and changes nothing.
 
 ## County databases
 

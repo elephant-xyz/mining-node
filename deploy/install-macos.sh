@@ -47,3 +47,5 @@ curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:19070/
 # The node's own IPFS node. elephant-cli uploads the CAR and tables to it.
 bash "$(dirname "$0")/install-kubo-macos.sh"
 agent node "$node" "$root/bin/supervisor.mjs"
+# Runs the current release's commands, from any folder.
+"$node" "$root/releases/$(cat "$root/releases/current")/src/launcher.ts" "$root"

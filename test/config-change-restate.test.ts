@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { count, eq } from "drizzle-orm";
 import { start } from "../src/main.ts";
-import { readConfig } from "../src/config.ts";
 import { countyDbs, openCountyDb } from "../src/county-db.ts";
 import {
   publications,
@@ -18,6 +17,8 @@ import { HEARTBEAT_URL, heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import {
+  appliedSettings,
+  changeCounties,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -92,6 +93,15 @@ test(
       const owners = join(root, "progress", "owners");
       await mkdir(owners, { recursive: true });
       await writeOwner(join(owners, "pinal.json"), "studio", generation);
+      const counties = {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          generation,
+          ...pinalCountyCfg(list, HOURLY_LIVE, { retryMs: 1000 }),
+        },
+      };
+      if (app) return changeCounties({ config, ingress }, counties);
       await writeFile(
         config,
         JSON.stringify({
@@ -99,19 +109,12 @@ test(
           platform: false,
           storage: { provider: "filesystem", root },
           heartbeat: { ipAddress: "203.0.113.7" },
-          counties: {
-            pinal: {
-              enabled: true,
-              owner: "studio",
-              generation,
-              ...pinalCountyCfg(list, HOURLY_LIVE, { retryMs: 1000 }),
-            },
-          },
+          counties,
         }),
       );
     };
     await adopt(COMMIT_A);
-    const load = async () => readConfig(await readFile(config, "utf8"));
+    const load = () => appliedSettings(config);
     app = await start({
       config,
       admin,

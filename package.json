@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node src/app.ts",
+    "county": "node src/county-cli.ts",
     "merge": "node src/merge.ts",
     "publish-dry-run": "node src/publish-cli.ts",
     "prepare-run": "node src/prepare-cli.ts",

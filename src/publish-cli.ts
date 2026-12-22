@@ -1,9 +1,8 @@
 import { publicationStorage } from "./build-space.ts";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import { createArchive } from "./archive.ts";
-import { isSharedInputCounty, readConfig } from "./config.ts";
+import { isSharedInputCounty } from "./config.ts";
 import {
   buildLoans,
   finish,
@@ -13,6 +12,7 @@ import {
   readLast,
 } from "./mortgage-publish.ts";
 import { setup, type PublishCounty } from "./mortgage-publisher.ts";
+import { loadCounty } from "./settings.ts";
 
 // Runs one county's mortgage publish stage as a dry run: every loan is
 // transformed and validated, the county CAR is hashed, validated and exported,
@@ -22,19 +22,18 @@ import { setup, type PublishCounty } from "./mortgage-publisher.ts";
 //   node <release>/src/publish-cli.ts <county> [--limit <loans>]
 //
 // Run it from the node's working directory (on macOS installs,
-// ~/.local/share/elephant-miner) so it reads the node's config.yaml (or
-// MINING_CONFIG) and shares data/publish with the node, which resumes from
-// what it built. The county needs a publish block; it may still be disabled.
+// ~/.local/share/elephant-miner) so it uses the node's applied settings and
+// shares data/publish with the node, which resumes from what it built. The
+// county needs a publish block; it may still be disabled.
 export async function dryRunCounty(
   configPath: string,
   county: string,
   limit = Infinity,
   log: (line: string) => void = console.log,
 ) {
-  const config = readConfig(await readFile(configPath, "utf8"));
+  const config = await loadCounty(configPath, county);
   const configured = config.counties[county];
-  if (!configured?.publish)
-    throw Error(`${county} has no publish block in ${configPath}`);
+  if (!configured?.publish) throw Error(`${county} has no publish block`);
   if (isSharedInputCounty(configured))
     throw Error(
       `${county} uses dataGroups and is not supported by legacy mortgage publish`,
