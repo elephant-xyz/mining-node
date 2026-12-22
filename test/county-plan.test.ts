@@ -2462,6 +2462,7 @@ test(
       `#!/usr/bin/env node
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "serve") process.exit(2);
 if (args[0] === "--version") {
   process.stdout.write("elephant-cli 2.11.0\\n");
   process.exit(0);
