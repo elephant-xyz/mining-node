@@ -65,8 +65,9 @@ github_login() {
   fi
   echo "GitHub: signed in as $(gh api user --jq .login)"
   if [ "$(gh api "repos/$ATLAS_REPO" --jq .permissions.push 2>/dev/null)" != true ]; then
-    warn "This GitHub account cannot push to $ATLAS_REPO. The node can mine, but its" \
-      "Atlas pull requests stay blocked until the account gets write access."
+    echo "The node will open its Atlas pull requests from your fork of $ATLAS_REPO," \
+      "which it creates in your account. Send your GitHub username to an Elephant" \
+      "admin: Atlas merges pull requests only from accounts it knows."
   fi
 }
 

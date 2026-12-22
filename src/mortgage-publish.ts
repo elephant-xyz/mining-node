@@ -155,11 +155,14 @@ export async function publicPage(
 // group, updated in place by later publishes. The branch is always one commit
 // on the current base that changes only its own group. All groups of a county
 // share one file, so a branch left on an old base conflicts as soon as another
-// group merges.
+// group merges. A token that cannot push to Atlas keeps the branch in its
+// owner's fork, synced with Atlas first, and proposes it from there: miners
+// need no access to Atlas.
 export function githubAtlas(
   token: string,
   send: typeof fetch = fetch,
   verificationId?: string,
+  forkPollMs = 2000,
 ): AtlasClient {
   async function api(path: string, init: RequestInit = {}) {
     const res = await send("https://api.github.com" + path, {
@@ -172,10 +175,51 @@ export function githubAtlas(
       },
       signal: AbortSignal.timeout(30000),
     });
-    if (res.status === 404 && !init.method) return null;
+    if (res.status === 404 && (!init.method || init.method === "GET"))
+      return null;
     if (!res.ok)
       throw Error(`GitHub ${init.method ?? "GET"} ${path}: HTTP ${res.status}`);
     return res.status === 204 ? {} : await res.json();
+  }
+  // The repository that holds the branch: Atlas itself, or the token owner's
+  // fork of it, synced with Atlas so the branch's parent is there.
+  async function branchHome(
+    repo: string,
+    meta: { permissions?: { push?: boolean }; name: string },
+    base: string,
+    parent: string,
+  ): Promise<{ home: string; owner: string }> {
+    if (meta.permissions?.push !== false)
+      return { home: repo, owner: repo.split("/")[0] };
+    const { login } = await api("/user");
+    let fork = await api(`/repos/${login}/${meta.name}`);
+    if (!fork?.fork || fork.parent?.full_name !== repo) {
+      // Returns the existing fork when there is one under another name.
+      fork = await api(`/repos/${repo}/forks`, {
+        method: "POST",
+        body: JSON.stringify({ default_branch_only: true }),
+      });
+      // GitHub creates a fork in the background.
+      for (let i = 0; i < 30; i++) {
+        if (await api(`/repos/${fork.full_name}/git/ref/heads/${base}`)) break;
+        await new Promise((r) => setTimeout(r, forkPollMs));
+      }
+    }
+    const home: string = fork.full_name;
+    const synced = await api(`/repos/${home}/git/ref/heads/${base}`);
+    if (synced?.object?.sha !== parent) {
+      // A fork whose main went its own way is reset to Atlas main.
+      const merged = await api(`/repos/${home}/merge-upstream`, {
+        method: "POST",
+        body: JSON.stringify({ branch: base }),
+      }).catch(() => null);
+      if (!merged)
+        await api(`/repos/${home}/git/refs/heads/${base}`, {
+          method: "PATCH",
+          body: JSON.stringify({ sha: parent, force: true }),
+        });
+    }
+    return { home, owner: home.split("/")[0] };
   }
   return {
     page: (repo, path) => publicPage(repo, path, send),
@@ -199,17 +243,17 @@ export function githubAtlas(
       if (!meta) throw Error("Atlas repository not found: " + repo);
       const base: string = meta.default_branch;
       const head = await api(`/repos/${repo}/git/ref/heads/${base}`);
-      const owner = repo.split("/")[0];
+      const parent: string = head.object.sha;
+      const { home, owner } = await branchHome(repo, meta, base, parent);
       const [open] =
         (await api(
           `/repos/${repo}/pulls?state=open&head=${owner}:${encodeURIComponent(branch)}`,
         )) ?? [];
-      const ref = await api(`/repos/${repo}/git/ref/heads/${branch}`);
+      const ref = await api(`/repos/${home}/git/ref/heads/${branch}`);
       if (draft && (ref || open))
         throw new Blocked(
           "Atlas verification branch already exists. Use a fresh verification ID.",
         );
-      const parent: string = head.object.sha;
       const page = JSON.parse(content) as CountyPage;
       const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
       if (file) {
@@ -225,8 +269,8 @@ export function githubAtlas(
         );
       }
       const post = (to: string, body: unknown, method = "POST") =>
-        api(`/repos/${repo}/git/${to}`, { method, body: JSON.stringify(body) });
-      const base_tree = (await api(`/repos/${repo}/git/commits/${parent}`)).tree
+        api(`/repos/${home}/git/${to}`, { method, body: JSON.stringify(body) });
+      const base_tree = (await api(`/repos/${home}/git/commits/${parent}`)).tree
         .sha;
       const tree = await post("trees", {
         base_tree,
@@ -256,7 +300,13 @@ export function githubAtlas(
       }
       const pr = await api(`/repos/${repo}/pulls`, {
         method: "POST",
-        body: JSON.stringify({ title, body, head: branch, base, draft }),
+        body: JSON.stringify({
+          title,
+          body,
+          head: home === repo ? branch : `${owner}:${branch}`,
+          base,
+          draft,
+        }),
       });
       if (draft && pr.draft !== true)
         throw new Blocked("Atlas did not confirm a draft PR");
