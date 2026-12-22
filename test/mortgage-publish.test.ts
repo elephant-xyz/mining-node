@@ -579,6 +579,120 @@ test("the GitHub client keeps one ready pull request per group on the current ma
   ]);
 });
 
+test("without push access, the GitHub client proposes from a synced fork in the token owner's account", async () => {
+  let main = "main1";
+  let forked = false;
+  let forkMain = "stale";
+  let syncFails = false;
+  let branch: string | undefined;
+  let open = false;
+  const calls: string[] = [];
+  const send = (async (url: string, init: RequestInit = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const call = (init.method ?? "GET") + " " + pathname;
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push(call);
+    const missing = new Response(null, { status: 404 });
+    const name = "mining-node/mortgage-fl-duval";
+    switch (call) {
+      case "GET /repos/o/atlas":
+        return Response.json({
+          name: "atlas",
+          default_branch: "main",
+          permissions: { push: false },
+        });
+      case "GET /repos/o/atlas/git/ref/heads/main":
+        return Response.json({ object: { sha: main } });
+      case "GET /user":
+        return Response.json({ login: "miner" });
+      case "GET /repos/miner/atlas":
+        return forked
+          ? Response.json({
+              full_name: "miner/atlas",
+              fork: true,
+              parent: { full_name: "o/atlas" },
+            })
+          : missing;
+      case "POST /repos/o/atlas/forks":
+        forked = true;
+        return Response.json({ full_name: "miner/atlas" }, { status: 202 });
+      case "GET /repos/miner/atlas/git/ref/heads/main":
+        return forked ? Response.json({ object: { sha: forkMain } }) : missing;
+      case "POST /repos/miner/atlas/merge-upstream":
+        if (syncFails) return new Response("conflict", { status: 409 });
+        forkMain = main;
+        return Response.json({ merge_type: "fast-forward" });
+      case "PATCH /repos/miner/atlas/git/refs/heads/main":
+        assert.deepEqual(body, { sha: main, force: true });
+        forkMain = body.sha;
+        return Response.json({});
+      case "GET /repos/o/atlas/pulls":
+        assert.equal(searchParams.get("head"), "miner:" + name);
+        return Response.json(
+          open ? [{ number: 7, html_url: "https://pr/7" }] : [],
+        );
+      case "GET /repos/miner/atlas/git/ref/heads/" + name:
+        return branch ? Response.json({ object: { sha: branch } }) : missing;
+      case "GET /repos/o/atlas/contents/counties/FL/duval.json":
+        return missing;
+      case "GET /repos/miner/atlas/git/commits/" + main:
+        assert.equal(forkMain, main, "the fork has Atlas main");
+        return Response.json({ tree: { sha: "tree-" + main } });
+      case "POST /repos/miner/atlas/git/trees":
+        return Response.json({ sha: "tree" }, { status: 201 });
+      case "POST /repos/miner/atlas/git/commits":
+        assert.deepEqual(body.parents, [main]);
+        return Response.json({ sha: "commit-" + main }, { status: 201 });
+      case "POST /repos/miner/atlas/git/refs":
+        branch = body.sha;
+        return Response.json({}, { status: 201 });
+      case "PATCH /repos/miner/atlas/git/refs/heads/" + name:
+        branch = body.sha;
+        return Response.json({});
+      case "POST /repos/o/atlas/pulls":
+        assert.equal(body.head, "miner:" + name);
+        assert.equal(body.base, "main");
+        open = true;
+        return Response.json({ html_url: "https://pr/7" }, { status: 201 });
+      case "PATCH /repos/o/atlas/pulls/7":
+        return Response.json({});
+    }
+    throw Error("unexpected " + call);
+  }) as typeof fetch;
+  const atlas = githubAtlas("token", send, undefined, 0);
+  const proposal = {
+    repo: "o/atlas",
+    branch: "mining-node/mortgage-fl-duval",
+    path: "counties/FL/duval.json",
+    group: "mortgage",
+    content: JSON.stringify({ county: "duval", groups: { mortgage: {} } }),
+    title: "t",
+    body: "b",
+  };
+  assert.equal(await atlas.propose!(proposal), "https://pr/7");
+  assert.equal(branch, "commit-main1");
+  assert.equal(calls.filter((c) => c.endsWith("/forks")).length, 1);
+  // Atlas moved on and the fork cannot be synced: it is reset to Atlas main,
+  // reused, and the open pull request is updated.
+  main = "main2";
+  syncFails = true;
+  assert.equal(await atlas.propose!(proposal), "https://pr/7");
+  assert.equal(branch, "commit-main2");
+  assert.equal(calls.filter((c) => c.endsWith("/forks")).length, 1);
+  assert.ok(calls.includes("PATCH /repos/o/atlas/pulls/7"));
+  // Nothing is written to Atlas itself except its pull request.
+  assert.deepEqual(
+    calls.filter(
+      (c) =>
+        !c.startsWith("GET ") &&
+        c.includes("/repos/o/atlas/") &&
+        !c.includes("/pulls") &&
+        !c.endsWith("/forks"),
+    ),
+    [],
+  );
+});
+
 type Handlers = Record<
   string,
   (ctx: unknown, input?: unknown) => Promise<unknown>

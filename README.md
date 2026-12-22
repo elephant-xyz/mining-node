@@ -6,7 +6,7 @@ The first release discovers mortgage recordings, downloads PDFs or page images, 
 
 ### One-line install on a Mac
 
-You need a Mac, a GitHub account with write access to `elephant-xyz/atlas`, and office or home internet (not a phone hotspot).
+You need a Mac, a GitHub account, and office or home internet (not a phone hotspot).
 
 1. **Open Terminal.** Press <kbd>Command</kbd> + <kbd>Space</kbd>, type `Terminal`, and press <kbd>Return</kbd>. A window with a text prompt opens.
 2. **Paste this line and press <kbd>Return</kbd>:**
@@ -37,7 +37,7 @@ The node now runs in the background, starts again after every login and updates 
 What the script does, in order:
 
 1. Installs Homebrew if it is missing.
-2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login; the script warns if the account cannot push to `elephant-xyz/atlas`.
+2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login. Without write access to `elephant-xyz/atlas` it opens them from a fork in your account, so no access is needed; send your GitHub username to an Elephant admin, because Atlas merges automatically only from accounts it knows.
 3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
 4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
 5. Names the node after the Mac plus a short code from its hardware ID, so the name is unique and survives a reinstall (set `ELEPHANT_NODE_ID` to choose it), writes `config.yaml` and runs `deploy/install-macos.sh`.
@@ -272,7 +272,7 @@ The stage uses the `mortgage` package from the signed county-scripts release (`d
 
 `elephant-cli transform --input-zip <input.zip> --transform-zip <mortgage.zip> --data-group Mortgage --embed-captures --output-zip <output.zip>` runs OCR and writes the Mortgage group. The node adds a Seed group for loans with a known parcel and address. Other loans stay Seedless. The node runs `elephant-cli validate` on each ZIP, hashes the validated ZIPs into one county CAR, validates the CAR and exports the tables and Atlas page entry. When not a dry run, the CAR and tables are uploaded with `elephant-cli upload`. The node then opens or updates one ready-for-review pull request per county, on branch `mining-node/mortgage-<st>-<county>` of `atlasRepo`, with the `groups.mortgage` CIDs, loan count, change since the last publish and a field-completion summary. People review and merge it.
 
-- Uploads go to the node's own Kubo at `IPFS_API` (see [The node's IPFS node](#the-nodes-ipfs-node-kubo)). A hosted service still works with `IPFS_API` and `IPFS_API_TOKEN`, or `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`. The pull request uses `ATLAS_GITHUB_TOKEN`, a token with contents and pull-request write access to `atlasRepo`. Never put either in YAML.
+- Uploads go to the node's own Kubo at `IPFS_API` (see [The node's IPFS node](#the-nodes-ipfs-node-kubo)). A hosted service still works with `IPFS_API` and `IPFS_API_TOKEN`, or `FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY` and `FILEBASE_BUCKET`. The pull request uses `ATLAS_GITHUB_TOKEN`. With write access to `atlasRepo` the branch goes there. Without it the node forks `atlasRepo` into the token owner's account, syncs the fork's default branch with Atlas before each proposal (resetting it if it went its own way), writes the branch there and proposes it as `owner:branch`; the token then needs only the `repo` scope (or `public_repo`) on its own account. Atlas runs a first-time contributor's validation after a maintainer approves it, and merges automatically only for authors listed in its `AUTO_MERGE_AUTHORS`. Never put either token in YAML.
 - The fleet nudges each publishing county at most once a minute. A publish runs once the latest scheduled time has passed since the last attempt. Starting a county waits for its next scheduled time. With `onBackfillEnd`, it also runs once per backfill pass after the cursor passes `through` and the queue drains.
 - Work and per-loan progress live in `data/publish/<county>/` in the working directory. A restart resumes from there. A change to the CLI release or mortgage package triggers a fresh transform of all loans, including earlier failures. Otherwise only changed inputs are rebuilt. Nothing is uploaded while the CID equals the last publish.
 - If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
