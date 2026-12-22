@@ -71,6 +71,14 @@ export const requests = sqliteTable(
     uniqueIndex("requests_catch_up")
       .on(t.recordIndex)
       .where(sql`${t.archiveId} IS NOT NULL`),
+    // New rows have no retry time, which sorts them before every retry.
+    index("requests_next").on(
+      t.sourceId,
+      t.configCommit,
+      t.runId,
+      t.nextRetryAt,
+      t.recordIndex,
+    ),
   ],
 );
 
@@ -107,6 +115,7 @@ export const records = sqliteTable(
   },
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
+    index("records_run").on(t.sourceId, t.configCommit, t.runId),
     index("records_delivery").on(
       t.sourceId,
       t.configCommit,

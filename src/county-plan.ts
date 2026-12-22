@@ -96,21 +96,6 @@ export type PinnedCountyPlan = {
   fingerprint: string;
 };
 
-/** 3.3 / 3.4 / 3.5 integration boundary: at-least-once handoff of one staged source record. */
-export type AcquiredRecord = {
-  county: string;
-  sourceId: string;
-  runId: string;
-  recordIndex: number;
-  row: string;
-  archivePath: string;
-  plan: CountyPlan;
-};
-
-export type SourceAcquisitionSink = {
-  onRecordPrepared?(record: AcquiredRecord): Promise<void>;
-};
-
 const hasDuplicates = (items: readonly string[]) =>
   new Set(items).size !== items.length;
 

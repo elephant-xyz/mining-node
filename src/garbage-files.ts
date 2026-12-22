@@ -64,6 +64,9 @@ const KNOWN_TRANSFORM_SCRATCH_FILES = new Set([
   "input.zip",
   "output.zip",
   "validate.csv",
+  "params.json",
+  "record.json",
+  "rows.jsonl",
 ]);
 
 type Category =

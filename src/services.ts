@@ -25,7 +25,6 @@ import {
   validatePlannedCounty,
   type CountyPlan,
   type PinnedCountyPlan,
-  type SourceAcquisitionSink,
 } from "./county-plan.ts";
 import { configSwitcher } from "./config-change.ts";
 import { canonicalCounty } from "./fips.ts";
@@ -58,6 +57,7 @@ import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
+import { fetchRecord, type SharedCounty } from "./fetch-record.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
 import {
   datasetTracker,
@@ -108,11 +108,17 @@ type Progress = {
   unverified: number;
 };
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
+// Until record-workflow.ts brings the object itself.
+type RecordFeeder = {
+  run: (
+    ctx: r.ObjectContext,
+    input: { c: SharedCounty; plan: CountyPlan },
+  ) => Promise<void>;
+};
 export type ServiceOptions = {
   root?: string;
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
-  sink?: SourceAcquisitionSink;
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
@@ -613,22 +619,21 @@ export function services(
     countyDbs.set(fips, db);
     return db;
   };
+  const feedRecords = (
+    ctx: r.ObjectContext,
+    msg: { c: SharedCounty; plan: CountyPlan },
+  ) =>
+    ctx
+      .objectSendClient<RecordFeeder>({ name: "RecordFeeder" }, msg.plan.fips)
+      .run(msg);
   const assembler = datasetAssembler({
     root,
     artifacts,
     countyDb,
     verify,
     resolve: resolveSharedCli,
-    // TODO on merge: RecordFeeder and the deletion of finished inputs come
-    // with src/record-workflow.ts.
-    feedRecords: (ctx, msg) =>
-      ctx.genericSend({
-        service: "RecordFeeder",
-        method: "run",
-        key: msg.plan.fips,
-        parameter: msg,
-        inputSerde: r.serde.json,
-      }),
+    feedRecords,
+    // TODO on merge: this comes with src/record-workflow.ts.
     deleteInput: async () => {
       throw Error("Input deletion is not connected yet");
     },
@@ -640,14 +645,27 @@ export function services(
         datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
       )
       .run(msg);
-  const sources = sourceWorker({
+  const fetchDeps = {
     root,
+    db: countyDb,
     artifacts,
     gate: sourceGate,
     verify,
     resolve: resolveSharedCli,
-    sink: options?.sink,
-    dispatchTransform,
+  };
+  const sources = sourceWorker({
+    ...fetchDeps,
+    paused: async (ctx) => {
+      const status = (await ctx
+        .objectClient(fleet, initial.nodeId)
+        .status()) as FleetStatus | null;
+      if (status?.draining) return true;
+      const gcStatus = await ctx
+        .objectClient(gc.collector, initial.nodeId)
+        .status();
+      return gcStatus?.diskPressure?.level === "critical";
+    },
+    dispatchRecords: feedRecords,
     dispatchAssembly,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
@@ -1241,6 +1259,7 @@ export function services(
       publisher,
       mining,
       sources,
+      fetchRecord(fetchDeps),
       inputArchive,
       datasetTracker,
       assembler,
@@ -1252,8 +1271,8 @@ export function services(
       gc.sweep,
     ],
     close: async () => {
-      for (const db of countyDbs.values()) db.$client.close();
       await Promise.all(runners.map((runner) => runner.close()));
+      for (const db of countyDbs.values()) db.$client.close();
     },
   };
 }

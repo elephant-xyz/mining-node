@@ -290,6 +290,20 @@ export function createArtifactStore(config: Config["storage"]) {
       expected?: ArtifactIntegrity,
     ) => commitStorage(sourceArtifactKey(p), localPath, expected),
 
+    /** The ZIP an interrupted fetch already stored, if any. */
+    async storedSourceArchive(
+      p: SourceArtifactParams,
+    ): Promise<StorageArchiveRef | null> {
+      const location = sourceArtifactKey(p);
+      const stream = await backend.readStream(location).catch((e) => {
+        if (e instanceof MissingArtifact) return null;
+        throw e;
+      });
+      return (
+        stream && { kind: "storage", location, ...(await hashStream(stream)) }
+      );
+    },
+
     putAssembledArchive: async (
       p: AssembledArtifactParams,
       localPath: string,
