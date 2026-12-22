@@ -23,7 +23,10 @@ import { assertFips } from "./input-state.ts";
 export type CountyDb = ReturnType<typeof openCountyDb>;
 
 const BACKUPS_KEPT = 3;
-// macOS needs fullfsync for a commit to survive a power loss.
+// WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
+// on the event loop for every record commit.
+const WAL_NORMAL = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
+// macOS needs fullfsync for a one-off schema upgrade commit to survive power loss.
 const DURABLE =
   "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
 
@@ -77,7 +80,7 @@ export function openCountyDb(root: string, fips: string) {
     // Changing tables needs the database to itself, so only startup does it.
     if (!isCurrent(appliedMigrations(client)))
       throw Error("its tables are outdated, restart the node to update them");
-    client.exec(DURABLE);
+    client.exec(WAL_NORMAL);
     return drizzle({ client });
   } catch (e) {
     client?.close();
