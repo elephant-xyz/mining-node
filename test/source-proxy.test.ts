@@ -26,7 +26,7 @@ import {
   type CountyPlan,
 } from "../src/county-plan.ts";
 import { countyDbs } from "../src/county-db.ts";
-import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
+import { HEARTBEAT_URL, heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import { start } from "../src/main.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
@@ -1015,7 +1015,6 @@ test("route outage is observable, backs off exponentially without spinning or st
     JSON.stringify({
       ...cfg,
       heartbeat: {
-        url: "https://heartbeat.example.org/beat",
         ipAddress: "1.2.3.4",
       },
     }),
@@ -1023,7 +1022,7 @@ test("route outage is observable, backs off exponentially without spinning or st
   const sentBeats: Heartbeat[] = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url === "https://heartbeat.example.org/beat") {
+    if (url === HEARTBEAT_URL) {
       sentBeats.push(
         (JSON.parse(String(init?.body)) as { input: Heartbeat }).input,
       );
@@ -1038,7 +1037,6 @@ test("route outage is observable, backs off exponentially without spinning or st
     "http://127.0.0.1:18080",
     async () => hbCfg,
     countyDbs(root),
-    "hb-key",
     fakeFetch,
   );
   await beat();

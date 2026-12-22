@@ -44,8 +44,10 @@ import {
   type WorkerStatus,
 } from "./mining-worker.ts";
 
-// Heartbeats run on their own timer, outside Restate, so the API key never
-// enters a journal and a failed heartbeat never affects mining.
+// Heartbeats run on their own timer, outside Restate, so a failed heartbeat
+// never affects mining. The endpoint is public and needs no key.
+export const HEARTBEAT_URL =
+  "https://soofi-safavi.account.prismteam.ai/elephant/heartbeat";
 export type Status = "RUNNING" | "BLOCKED" | "STOPPED" | "COMPLETED";
 type CountStage = {
   status: Status;
@@ -362,7 +364,6 @@ export function heartbeats(
   ingress: string,
   load: () => Promise<Config>,
   countyDbs: Pick<CountyDbs, "migrated" | "get">,
-  key = process.env.HEARTBEAT_API_KEY,
   send: typeof fetch = fetch,
   detect = publicIp(send),
   merges = mergeLog("data/merge"),
@@ -1092,12 +1093,9 @@ export function heartbeats(
     ) => {
       const label = dataGroup ? `${name} (${dataGroup})` : name;
       try {
-        const res = await send(hb.url, {
+        const res = await send(HEARTBEAT_URL, {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(key && { "x-api-key": key }),
-          },
+          headers: { "content-type": "application/json" },
           body: JSON.stringify({ input: body }),
           signal: AbortSignal.timeout(30000),
         });

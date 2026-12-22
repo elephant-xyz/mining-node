@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  HEARTBEAT_URL,
   heartbeatFor,
   heartbeats,
   publicIp,
@@ -174,7 +175,7 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
   const cfg = readConfig(
     JSON.stringify({
       ...base,
-      heartbeat: { url: "https://x.example.org/hb", ipAddress: "203.0.113.7" },
+      heartbeat: { ipAddress: "203.0.113.7" },
     }),
   );
   assert.equal(cfg.heartbeat?.intervalMs, 60000);
@@ -182,15 +183,7 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
     readConfig(
       JSON.stringify({
         ...base,
-        heartbeat: { url: "http://x.example.org/", ipAddress: "203.0.113.7" },
-      }),
-    ),
-  );
-  assert.throws(() =>
-    readConfig(
-      JSON.stringify({
-        ...base,
-        heartbeat: { url: "https://x.example.org/", ipAddress: "nope" },
+        heartbeat: { ipAddress: "nope" },
       }),
     ),
   );
@@ -204,16 +197,17 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
   );
 });
 
-test("send without a key, add the key header when one is set, and stop after one STOPPED", async (t) => {
-  const cfg = {
+test("send without a key to the fixed URL, ignore an old configured one, and stop after one STOPPED", async (t) => {
+  const old = {
     nodeId: "studio",
+    storage: { provider: "filesystem", root: "/tmp/test" },
     heartbeat: {
       url: "https://hb.example.org/invocations",
       ipAddress: "203.0.113.7",
-      intervalMs: 60000,
     },
     counties: { dallas: county },
-  } as unknown as Config;
+  };
+  const cfg = readConfig(JSON.stringify(old));
   const sent: { url: string; headers: Record<string, string>; body: string }[] =
     [];
   const fake = (async (url: string, init: RequestInit) => {
@@ -232,17 +226,6 @@ test("send without a key, add the key header when one is set, and stop after one
     });
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
-  assert.deepEqual(
-    await heartbeats(
-      "http://ingress",
-      async () => cfg,
-      noDbs,
-      undefined,
-      fake,
-    )(),
-    [{ county: "dallas", status: "RUNNING", http: 200 }],
-  );
-  assert.equal("x-api-key" in sent.pop()!.headers, false);
   const dir = await mkdtemp(join(tmpdir(), "merge-log-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const merges = mergeLog(dir);
@@ -250,7 +233,6 @@ test("send without a key, add the key header when one is set, and stop after one
     "http://ingress",
     async () => cfg,
     noDbs,
-    "k",
     fake,
     undefined,
     merges,
@@ -271,7 +253,8 @@ test("send without a key, add the key header when one is set, and stop after one
     expected_count: 2,
     done_count: 1,
   });
-  assert.equal(sent[0].headers["x-api-key"], "k");
+  assert.equal(sent[0].url, HEARTBEAT_URL);
+  assert.deepEqual(sent[0].headers, { "content-type": "application/json" });
   assert.equal(
     JSON.parse(sent[0].body).input.source,
     "https://dallas.tx.publicsearch.us/",
@@ -300,14 +283,13 @@ test("publicIp keeps the last valid address and ignores bad answers", async () =
 test("heartbeats use the detected address when none is configured", async () => {
   const cfg = {
     nodeId: "n",
-    heartbeat: { url: "https://hb.example/x", intervalMs: 60000 },
+    heartbeat: { intervalMs: 60000 },
     counties: {},
   } as unknown as Config;
   const none = heartbeats(
     "http://ingress",
     async () => cfg,
     noDbs,
-    "k",
     (async () => new Response("{}")) as unknown as typeof fetch,
     async () => undefined,
   );
@@ -360,7 +342,6 @@ test("CLI heartbeats use the configured county but read progress by entry name",
       nodeId: "studio",
       storage: { provider: "filesystem", root: "/tmp/test" },
       heartbeat: {
-        url: "https://hb.example.org/send",
         ipAddress: "203.0.113.7",
       },
       counties: {
@@ -377,12 +358,11 @@ test("CLI heartbeats use the configured county but read progress by entry name",
   const requests: string[] = [];
   const beats: Heartbeat[] = [];
   const send = (async (url: string, init: RequestInit) => {
-    if (url === cfg.heartbeat!.url)
-      beats.push(JSON.parse(String(init.body)).input);
+    if (url === HEARTBEAT_URL) beats.push(JSON.parse(String(init.body)).input);
     else requests.push(new URL(url).pathname);
     return Response.json({});
   }) as typeof fetch;
-  await heartbeats("http://ingress", async () => cfg, noDbs, "key", send)();
+  await heartbeats("http://ingress", async () => cfg, noDbs, send)();
   assert.ok(requests.includes("/MiningWorker/parcel-sales-prepare/status"));
   assert.deepEqual(
     beats.map((b) => [b.county, b.data_group]),
@@ -546,7 +526,7 @@ async function workerBeat(
   site?: string,
   input: "list" | "backfill" | "recent" = "backfill",
   uploaded = 0,
-  days?: Parameters<typeof heartbeats>[8],
+  days?: Parameters<typeof heartbeats>[7],
 ) {
   const prepareOnly = mode === "prepare";
   const cfg = readConfig(
@@ -554,7 +534,6 @@ async function workerBeat(
       nodeId: "studio",
       storage: { provider: "filesystem", root: "/tmp/test" },
       heartbeat: {
-        url: "https://hb.example.org/send",
         ipAddress: "203.0.113.7",
       },
       counties: {
@@ -588,14 +567,13 @@ async function workerBeat(
       return Response.json({ counties: { dallas: site } });
     const stage = url.match(/\/MiningWorker\/dallas-(\w+)\/status$/)?.[1];
     if (stage) return Response.json(workers[stage] ?? null);
-    if (url === cfg.heartbeat!.url) body = JSON.parse(String(init.body)).input;
+    if (url === HEARTBEAT_URL) body = JSON.parse(String(init.body)).input;
     return Response.json({});
   }) as typeof fetch;
   await heartbeats(
     "http://ingress",
     async () => cfg,
     noDbs,
-    "key",
     send,
     undefined,
     undefined,

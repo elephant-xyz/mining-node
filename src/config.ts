@@ -440,12 +440,11 @@ const schema = z.strictObject({
   platform: z.union([z.boolean(), updatesSchema]).optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
-  // Send a status heartbeat per county. The endpoint needs no key. One that
-  // does gets it from the HEARTBEAT_API_KEY environment variable, never from
-  // this file.
+  // Send a status heartbeat per county to HEARTBEAT_URL.
   heartbeat: z
     .strictObject({
-      url: z.url({ protocol: /^https$/ }),
+      // Ignored. Older config files still have it.
+      url: z.string().optional(),
       // The miner's public IPv4. Leave it out to have the node detect it.
       ipAddress: z.ipv4().optional(),
       intervalMs: z.int().min(10000).max(600000).default(60000),
