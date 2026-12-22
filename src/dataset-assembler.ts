@@ -471,9 +471,10 @@ export function datasetAssembler(deps: {
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) => {
         const [fips, datasetId, configCommit] = ctx.key.split("~");
         datasetTrackerKey(fips, datasetId, configCommit);
-        // The migration reads the job of the previous release here.
-        if (!countyMigrated(deps.root, fips))
-          return ctx.get<AssemblyJobState>("job");
+        // The migration reads the job of the previous release here. Always read
+        // it, so a call repeated after the migration takes the same steps.
+        const old = await ctx.get<AssemblyJobState>("job");
+        if (!countyMigrated(deps.root, fips)) return old;
         return (
           deps
             .countyDb(fips)
