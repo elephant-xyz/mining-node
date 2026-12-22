@@ -657,7 +657,7 @@ test("a new config version does not wait for the old version's long queue", asyn
   assert.equal(n.step(id, "tax").status, "completed");
 });
 
-for (const state of ["began", "ended"])
+for (const state of ["began", "ended", "is being taken back"])
   test(`a configuration change that ${state} during a run keeps what is stored and does the rest once more under the new version`, async (t) => {
     const next = pinalPlan(COMMIT_B);
     let changed = false;
@@ -665,11 +665,21 @@ for (const state of ["began", "ended"])
       if (row !== "P-9" || changed) return;
       changed = true;
       if (state === "ended") await adoptConfig(n.db, next, n.plan);
-      else n.db.update(county).set({ configCommit: COMMIT_B }).run();
+      else if (state === "began")
+        n.db.update(county).set({ configCommit: COMMIT_B }).run();
+      // The county is back on its old version, this record not yet.
+      else
+        for (const table of [records, steps])
+          n.db
+            .update(table)
+            .set({ configCommit: COMMIT_B })
+            .where(eq(table.archiveId, ids[9]))
+            .run();
     });
     const n = await pinal(t, cli);
+    let ids: string[] = [];
     // More than the feeder has running at once: some are done, some not begun.
-    const ids = await n.seed(Array.from({ length: 20 }, (_, i) => "P-" + i));
+    ids = await n.seed(Array.from({ length: 20 }, (_, i) => "P-" + i));
 
     await n.feed();
     await adoptConfig(n.db, next, n.plan);

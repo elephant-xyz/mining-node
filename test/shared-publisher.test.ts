@@ -14,7 +14,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type Config } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
-import { publications } from "../src/county-schema.ts";
+import { county, publications } from "../src/county-schema.ts";
 import {
   transformArtifactKey,
   type CanonicalCounty,
@@ -995,6 +995,50 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
   assert.ok(carRollback.includes(sha256("parcel-100-LATE-OLD-PIN")));
   assert.ok(carRollback.includes(sha256("parcel-200-v1")));
 });
+
+for (const moment of ["count-outputs", "ingest-page:0"])
+  test(`a configuration change just before ${moment} ends the pass without an error`, async (t) => {
+    const { root, listPath } = await tmpRoot(t, "mid-move");
+    let moving = true;
+    const { h, runtime } = await setupSharedNode(
+      root,
+      "pinal",
+      pinalCountyCfg(listPath),
+      fakePublishCli(pinalPlanReport()).cli,
+      {
+        beforeRun: (service, _key, name) => {
+          if (service !== "SharedPublisher" || name !== moment || !moving)
+            return;
+          db.update(county).set({ configCommit: COMMIT_B }).run();
+          db.update(publications).set({ listedUnder: COMMIT_B }).run();
+        },
+      },
+      fakeAtlas().atlas,
+    );
+    t.after(() => runtime.close());
+    const pubKey = sharedPublisherKey("04021", "County");
+    await seedValidatedOutput({
+      root,
+      runId: "run-1",
+      recordKey: "100",
+      payload: "parcel-100",
+    });
+    const db = openCountyDb(root, "04021");
+    t.after(() => db.$client.close());
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    const run = () =>
+      h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", {});
+
+    const stopped = await run();
+    assert.equal(stopped.stage, "idle");
+    assert.equal(stopped.error, undefined);
+    assert.equal(stopped.pinCursor, 0);
+
+    moving = false;
+    db.update(county).set({ configCommit: COMMIT_A }).run();
+    db.update(publications).set({ listedUnder: COMMIT_A }).run();
+    assert.equal((await run()).stage, "published");
+  });
 
 test("preserves unsuperseded open pending and published records across repins while honoring closed/merged PR semantics", async (t) => {
   const { root, listPath } = await tmpRoot(
