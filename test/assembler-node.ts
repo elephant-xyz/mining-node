@@ -1,18 +1,15 @@
 // A node with only the DatasetAssembler and fake neighbours. Run as a program
 // it serves them to Restate and kills itself once in every phase.
 import { existsSync, writeFileSync } from "node:fs";
-import { appendFile, readFile, rm } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { createServer } from "node:http2";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import { eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { openCountyDb } from "../src/county-db.ts";
-import { records } from "../src/county-schema.ts";
 import {
   datasetAssembler,
   type AssemblyRunInput,
-  type DeleteInput,
   type ManifestInputEntry,
 } from "../src/dataset-assembler.ts";
 import { datasetTrackerKey } from "../src/input-state.ts";
@@ -63,17 +60,6 @@ export async function joinByParcel(args: string[]) {
   });
 }
 
-/** Stands in for the cleanup that finished records go through. */
-export const fakeDeleteInput =
-  (root: string): DeleteInput =>
-  async (db, archiveId, verifyOwner) => {
-    await verifyOwner();
-    const record = eq(records.archiveId, archiveId);
-    const row = db.select().from(records).where(record).get()!;
-    await rm(join(root, row.location), { force: true });
-    db.update(records).set({ cleanupPhase: "deleted" }).where(record).run();
-  };
-
 if (import.meta.main) {
   const [root, port] = process.argv.slice(2);
   const dieOnce = (phase: string) => {
@@ -83,14 +69,14 @@ if (import.meta.main) {
     process.kill(process.pid, "SIGKILL");
   };
   const db = openCountyDb(root, "12057");
-  // The only transaction stores a page of joined records.
+  // The first transaction stores a page of joined records.
   const transaction = db.transaction.bind(db);
   db.transaction = ((...args: Parameters<typeof transaction>) => {
-    transaction(...args);
+    const result = transaction(...args);
     dieOnce("commit");
+    return result;
   }) as typeof db.transaction;
   const artifacts = createArtifactStore({ provider: "filesystem", root });
-  const deleteInput = fakeDeleteInput(root);
   const feeder = r.object({
     name: "RecordFeeder",
     handlers: {
@@ -112,6 +98,11 @@ if (import.meta.main) {
         dieOnce("stage");
         return file;
       },
+      deleteInputArchive: async (...args) => {
+        const deleted = await artifacts.deleteInputArchive(...args);
+        dieOnce("ack");
+        return deleted;
+      },
     },
     countyDb: () => db,
     verify: async () => {},
@@ -125,10 +116,6 @@ if (import.meta.main) {
     }),
     feedRecords: (ctx, msg) =>
       ctx.objectSendClient(feeder, msg.plan.fips).run(msg as AssemblyRunInput),
-    deleteInput: async (...args) => {
-      await deleteInput(...args);
-      dieOnce("ack");
-    },
   });
   // Stands in for the source worker, which starts the join.
   const starter = r.service({

@@ -34,6 +34,7 @@ import {
   fakeAtlas,
   fakePublishCli,
   indexSource,
+  markMigrated,
   openGate,
   seedValidatedOutput,
   toCliPlanReport,
@@ -737,13 +738,13 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     makeConfig({ duval: sharedCounty(overrides) }, storageRoot);
   const seed = (
     root: string,
-    h: ReturnType<typeof createRuntimeHarness>,
+    dataRoot: string,
     recordKey: string,
     payload: string,
   ) =>
     seedValidatedOutput({
       root,
-      h,
+      dataRoot,
       county: duvalCounty,
       publicationGroup: "County",
       datasetId: "parcels",
@@ -761,6 +762,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
   const bootPub = async (initial: Config, root: string) => {
     const pub = fakePublishCli(planReport);
     const atlas = fakeAtlas();
+    markMigrated(root, duvalCounty);
     const h = boot({ initial, root, cli: pub.cli, atlas: atlas.atlas });
     await h.invoke("HarvestFleet", "studio", "reconcile");
     return { h, pub, atlas };
@@ -772,7 +774,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     pub: pubCli1,
     atlas: atlas1,
   } = await bootPub(duvalCfg(storageA, subsetOverrides(rawIds)), workDir);
-  await seed(storageA, h1, "parcel-VERIF100", "sampled-record-1");
+  await seed(storageA, workDir, "parcel-VERIF100", "sampled-record-1");
   const dryStatus = await runPub(h1, { dryRun: false });
   assert.equal(dryStatus.stage, "dry-run");
   assert.equal(pubCli1.uploads.length, 0);
@@ -833,7 +835,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     duvalCfg(fullStorage, { publish: { enabled: true, dryRun: true } }),
     fullWork,
   );
-  await seed(fullStorage, h4, "parcel-FULL1", "full-record-1");
+  await seed(fullStorage, fullWork, "parcel-FULL1", "full-record-1");
   assert.equal((await runPub(h4)).stage, "dry-run");
 
   const { h: h5 } = await bootPub(
@@ -935,8 +937,8 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     },
   );
   await hd.invoke("HarvestFleet", "studio", "reconcile");
-  await seed(storage, hd, "parcel-VERIF100", "first");
-  await seed(storage, hd, "parcel-VERIF200", "second");
+  await seed(storage, join(tmp, "draft-work"), "parcel-VERIF100", "first");
+  await seed(storage, join(tmp, "draft-work"), "parcel-VERIF200", "second");
   const draft = await runPub(hd);
   send.mock.restore();
   assert.equal(
@@ -957,7 +959,7 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
     join(tmp, "excess-work"),
   );
   for (const id of ["VERIF100", "VERIF200", "EXTRA"])
-    await seed(overflowStore, excess.h, "parcel-" + id, id);
+    await seed(overflowStore, join(tmp, "excess-work"), "parcel-" + id, id);
   const refused = await runPub(excess.h);
   assert.match(refused.error ?? "", /exceeds verification subset/i);
   assert.equal(excess.pub.uploads.length, 0);
@@ -992,7 +994,12 @@ test("SharedPublisher isolates verification drafts, blocks scope promotion acros
         },
       });
       await hFlip.invoke("HarvestFleet", "studio", "reconcile");
-      await seed(stepStorage, hFlip, `parcel-${stepName}`, `live-${stepName}`);
+      await seed(
+        stepStorage,
+        stepWork,
+        `parcel-${stepName}`,
+        `live-${stepName}`,
+      );
       const flipStatus = await runPub(hFlip);
       assert.equal(flipStatus.stage, "idle");
       if (stepName === "upload-artifacts")

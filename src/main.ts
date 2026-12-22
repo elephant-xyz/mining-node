@@ -75,11 +75,13 @@ export async function start({
   await once(server, "listening");
   let timer: NodeJS.Timeout | undefined;
   let beatTimer: NodeJS.Timeout | undefined;
+  let feedTimer: NodeJS.Timeout | undefined;
   let stopped = false;
   const close = async () => {
     stopped = true;
     clearTimeout(timer);
     clearTimeout(beatTimer);
+    clearTimeout(feedTimer);
     const closed = once(server, "close");
     server.close();
     for (const s of sessions) s.close();
@@ -170,7 +172,21 @@ export async function start({
     }
   }
   void poll();
-  const beat = heartbeats(ingress, load);
+  async function feed() {
+    try {
+      const res = await fetch(
+        ingress + "/HarvestFleet/" + initial.nodeId + "/feed",
+        { method: "POST", signal: AbortSignal.timeout(60000) },
+      );
+      if (!res.ok) throw Error("Fleet unavailable " + res.status);
+    } catch (e) {
+      if (!stopped) console.error("Starting record feeders failed", String(e));
+    } finally {
+      if (!stopped) feedTimer = setTimeout(feed, 60000);
+    }
+  }
+  feedTimer = setTimeout(feed, 5000);
+  const beat = heartbeats(ingress, load, runtime.countyDbs);
   async function pulse() {
     let interval = 60000;
     try {

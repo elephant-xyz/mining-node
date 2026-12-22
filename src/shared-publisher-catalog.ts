@@ -17,6 +17,7 @@ export type CatalogPendingMeta = {
   cid: string;
   snapshotHash: string;
   configCommit?: string;
+  // The whole publication, with inherited records and earlier config versions.
   slotCount: number;
   changedCount: number;
   proposedAt: number;
@@ -58,6 +59,15 @@ export type CatalogMeta = {
   legacyAdoption?: CatalogLegacyAdoption;
   pending?: CatalogPendingMeta;
   last?: CatalogLastMeta;
+};
+
+// Only records this node mined under the active pin, each counted once.
+export type CatalogMinedCounts = {
+  records: number;
+  // Those whose current output is in the open or the merged proposal.
+  published: number;
+  // How many outputs of the pin these counts cover.
+  pinCursor: number;
 };
 
 export type CatalogSnapshotSummary = {
@@ -154,6 +164,7 @@ type MetaRow = {
 const SCHEMA_VERSION = 1;
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
+const COUNT_CHUNK_SIZE = 20_000;
 const MAX_RETAINED_ATTEMPTS = 5;
 
 const yieldEventLoop = () =>
@@ -504,6 +515,37 @@ export class SharedPublisherCatalog {
     return this.count(
       "SELECT COUNT(*) AS c FROM slots WHERE published_work_id IS NOT NULL",
     );
+  }
+
+  async minedCounts(): Promise<CatalogMinedCounts> {
+    const page = this.db.prepare(
+      `SELECT MAX(slot_id) AS last,
+              COUNT(staged_work_id) AS records,
+              COUNT(CASE WHEN staged_work_id = pending_work_id
+                           OR staged_work_id = published_work_id
+                         THEN 1 END) AS published
+       FROM (SELECT * FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?)`,
+    );
+    // One read transaction, so all pages and the cursor belong together.
+    this.db.exec("BEGIN");
+    try {
+      const { pinCursor } = this.readMeta();
+      const mined = { records: 0, published: 0, pinCursor };
+      for (let after: string | null = ""; after !== null;) {
+        const row = page.get(after, COUNT_CHUNK_SIZE) as {
+          last: string | null;
+          records: number;
+          published: number;
+        };
+        mined.records += row.records;
+        mined.published += row.published;
+        after = row.last;
+        await yieldEventLoop();
+      }
+      return mined;
+    } finally {
+      this.db.exec("COMMIT");
+    }
   }
 
   legacyRecordsCount(): number {

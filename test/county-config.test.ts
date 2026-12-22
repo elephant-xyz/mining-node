@@ -13,6 +13,7 @@ import {
   resolveSourceConfig,
   settingsOf,
 } from "../src/config.ts";
+import { countyDbs } from "../src/county-db.ts";
 import { resolveCounty } from "../src/fips.ts";
 import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
 import { prepareCounty } from "../src/prepare-cli.ts";
@@ -739,24 +740,28 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
   );
   const posted: { county: string; data_group: string; status: string }[] = [];
   const hbIngressPaths: string[] = [];
-  const beat = heartbeats("http://ingress", async () => cfg, "key", (async (
-    url: string | URL,
-    init?: RequestInit,
-  ) => {
-    const rawUrl = String(url);
-    if (rawUrl === "https://hb.example.org/send") {
-      const body = JSON.parse(String(init?.body)) as {
-        input: { county: string; data_group: string; status: string };
-      };
-      posted.push(body.input);
+  const beat = heartbeats(
+    "http://ingress",
+    async () => cfg,
+    countyDbs(root),
+    "key",
+    (async (url: string | URL, init?: RequestInit) => {
+      const rawUrl = String(url);
+      if (rawUrl === "https://hb.example.org/send") {
+        const body = JSON.parse(String(init?.body)) as {
+          input: { county: string; data_group: string; status: string };
+        };
+        posted.push(body.input);
+        return new Response("{}");
+      }
+      const path = new URL(rawUrl).pathname;
+      hbIngressPaths.push(path);
+      if (path === "/HarvestFleet/studio/status") return Response.json(status);
+      if (path === "/HarvestFleet/studio/pinnedPlan")
+        return Response.json(null);
       return new Response("{}");
-    }
-    const path = new URL(rawUrl).pathname;
-    hbIngressPaths.push(path);
-    if (path === "/HarvestFleet/studio/status") return Response.json(status);
-    if (path === "/HarvestFleet/studio/pinnedPlan") return Response.json(null);
-    return new Response("{}");
-  }) as typeof fetch);
+    }) as typeof fetch,
+  );
   await beat();
   assert.deepEqual(
     posted.map((p) => [p.county, p.data_group, p.status]),
