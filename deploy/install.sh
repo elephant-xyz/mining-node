@@ -184,12 +184,19 @@ main() {
   version=$(install_release)
   echo "Release: $version"
   # The deploy scripts come from the release's tag, which must hold the
-  # source that was signed.
+  # source that was signed. ELEPHANT_DEPLOY_REF takes them from another
+  # branch instead, to test a change to them before it is released.
   mkdir "$tmp/source"
-  curl -fsSL "https://github.com/$REPO/archive/refs/tags/v$version.tar.gz" |
-    tar -xz -C "$tmp/source" --strip-components 1
-  diff -rq "$tmp/source/src" "$root/releases/$version/src" >/dev/null ||
-    fail "The tag v$version does not match its signed release."
+  if [ -n "${ELEPHANT_DEPLOY_REF:-}" ]; then
+    warn "Using the deploy scripts of $ELEPHANT_DEPLOY_REF, not of release v$version."
+    curl -fsSL "https://github.com/$REPO/archive/$ELEPHANT_DEPLOY_REF.tar.gz" |
+      tar -xz -C "$tmp/source" --strip-components 1
+  else
+    curl -fsSL "https://github.com/$REPO/archive/refs/tags/v$version.tar.gz" |
+      tar -xz -C "$tmp/source" --strip-components 1
+    diff -rq "$tmp/source/src" "$root/releases/$version/src" >/dev/null ||
+      fail "The tag v$version does not match its signed release."
+  fi
 
   write_config
   say "Starting the node"
