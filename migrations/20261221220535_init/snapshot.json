@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "37cf5bc3-3c66-4ebb-961b-a8522ed96021",
+  "id": "d8b3a5e2-286b-4e46-8eaa-5ae5c4df7d42",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
   "ddl": [
     {
@@ -942,6 +942,32 @@
         },
         {
           "value": "record_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "records",
+      "name": "records_delivery",
+      "columns": [
+        {
+          "value": "source_id",
+          "isExpression": false
+        },
+        {
+          "value": "config_commit",
+          "isExpression": false
+        },
+        {
+          "value": "registered_at",
+          "isExpression": false
+        },
+        {
+          "value": "archive_id",
           "isExpression": false
         }
       ],

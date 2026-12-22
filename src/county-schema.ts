@@ -6,7 +6,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
-import type { AssemblyJobState } from "./dataset-dispatch.ts";
+import type { AssemblyJobState } from "./dataset-assembler.ts";
 import type {
   AssemblyStatus,
   ConsumerStatus,
@@ -96,6 +96,12 @@ export const records = sqliteTable(
   },
   (t) => [
     index("records_source").on(t.sourceId, t.configCommit, t.recordKey),
+    index("records_delivery").on(
+      t.sourceId,
+      t.configCommit,
+      t.registeredAt,
+      t.archiveId,
+    ),
     index("records_dataset").on(t.datasetId, t.configCommit),
   ],
 );
