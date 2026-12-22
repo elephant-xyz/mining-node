@@ -164,6 +164,7 @@ type MetaRow = {
 const SCHEMA_VERSION = 1;
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
+const COUNT_CHUNK_SIZE = 20_000;
 const MAX_RETAINED_ATTEMPTS = 5;
 
 const yieldEventLoop = () =>
@@ -516,22 +517,35 @@ export class SharedPublisherCatalog {
     );
   }
 
-  minedCounts(): CatalogMinedCounts {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS records,
-                COUNT(CASE WHEN staged_work_id = pending_work_id
-                             OR staged_work_id = published_work_id
-                           THEN 1 END) AS published,
-                (SELECT pin_cursor FROM meta WHERE id = 1) AS pinCursor
-         FROM slots WHERE staged_work_id IS NOT NULL`,
-      )
-      .get()!;
-    return {
-      records: Number(row.records),
-      published: Number(row.published),
-      pinCursor: Number(row.pinCursor),
-    };
+  async minedCounts(): Promise<CatalogMinedCounts> {
+    const page = this.db.prepare(
+      `SELECT MAX(slot_id) AS last,
+              COUNT(staged_work_id) AS records,
+              COUNT(CASE WHEN staged_work_id = pending_work_id
+                           OR staged_work_id = published_work_id
+                         THEN 1 END) AS published
+       FROM (SELECT * FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?)`,
+    );
+    // One read transaction, so all pages and the cursor belong together.
+    this.db.exec("BEGIN");
+    try {
+      const { pinCursor } = this.readMeta();
+      const mined = { records: 0, published: 0, pinCursor };
+      for (let after: string | null = ""; after !== null;) {
+        const row = page.get(after, COUNT_CHUNK_SIZE) as {
+          last: string | null;
+          records: number;
+          published: number;
+        };
+        mined.records += row.records;
+        mined.published += row.published;
+        after = row.last;
+        await yieldEventLoop();
+      }
+      return mined;
+    } finally {
+      this.db.exec("COMMIT");
+    }
   }
 
   legacyRecordsCount(): number {

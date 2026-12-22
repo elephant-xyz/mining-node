@@ -980,7 +980,7 @@ export function heartbeats(
             !!up &&
             !!build &&
             build.configCommit === plan.configCommit &&
-            build.pinCursor === pub!.pinCursor &&
+            build.pinCursor === mined.pinCursor &&
             up.cid === build.cid &&
             up.snapshotHash === build.snapshotHash;
           // An older upload can hold every record but not its latest output.

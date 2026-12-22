@@ -1721,7 +1721,10 @@ export function sharedPublisher(deps: {
           },
         });
         catalog.insertCid(buildStep.cid);
-        return { ok: true as const, mined: catalog.minedCounts().records };
+        return {
+          ok: true as const,
+          mined: (await catalog.minedCounts()).records,
+        };
       }),
     );
 
@@ -1905,7 +1908,7 @@ export function sharedPublisher(deps: {
   async function readCatalog<T>(
     key: string,
     s: PublisherState | null,
-    fn: (catalog: SharedPublisherCatalog) => T,
+    fn: (catalog: SharedPublisherCatalog) => T | Promise<T>,
   ): Promise<T | undefined> {
     const { fips, groupKey: gKey } = parseKey(key);
     const catalog = await SharedPublisherCatalog.open(
@@ -1918,7 +1921,7 @@ export function sharedPublisher(deps: {
       },
     );
     try {
-      return catalog ? fn(catalog) : undefined;
+      return catalog ? await fn(catalog) : undefined;
     } finally {
       catalog?.close();
     }

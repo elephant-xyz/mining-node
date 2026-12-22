@@ -2078,6 +2078,8 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
       payload: "new",
     });
   await seedNew(5);
+  await env.stopPublisherAfter(/^ingest-page:/);
+  await expectDone(1);
   failPropose = true;
   assert.equal((await env.runPublisher()).stage, "failed");
   await expectDone(2, 1);
