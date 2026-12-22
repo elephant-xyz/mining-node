@@ -329,16 +329,19 @@ async function moveRecords(
             .map(({ key }) => key),
         );
         // A bulk source has one file, whose key names the version it is from.
-        const hasFile = tx
-          .select({ one: sql`1` })
-          .from(records)
-          .where(
-            and(owner, eq(records.configCommit, to), isBulk(records.runId)),
-          )
-          .limit(1)
-          .get();
-        const isDouble = ({ key, run }: (typeof page)[number]) =>
-          known.has(key) || (!!hasFile && run.startsWith("bulk-"));
+        const isBulkRun = ({ run }: { run: string }) => run.startsWith("bulk-");
+        const hasFile =
+          page.some(isBulkRun) &&
+          tx
+            .select({ one: sql`1` })
+            .from(records)
+            .where(
+              and(owner, eq(records.configCommit, to), isBulk(records.runId)),
+            )
+            .limit(1)
+            .get();
+        const isDouble = (row: (typeof page)[number]) =>
+          known.has(row.key) || (!!hasFile && isBulkRun(row));
         moving = page.filter((row) => !isDouble(row));
         const doubles = page.filter(isDouble).map(idOf);
         for (const table of [records, steps, requests])
