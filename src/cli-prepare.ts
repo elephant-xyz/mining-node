@@ -147,7 +147,7 @@ export async function stopReason(
 export async function prepareCommand(o: {
   cli: Cli;
   script: string[];
-  params: Record<string, unknown>;
+  params?: Record<string, unknown>;
   paramsPath: string;
   timeoutMs: number;
   cdpUrl?: string;
@@ -155,7 +155,8 @@ export async function prepareCommand(o: {
 }): Promise<
   (operation: "list" | "fetch", ...args: string[]) => ReturnType<Cli>
 > {
-  await writeFile(o.paramsPath, JSON.stringify(o.params));
+  if (o.params !== undefined)
+    await writeFile(o.paramsPath, JSON.stringify(o.params));
   const common = [
     ...o.script,
     "--params",

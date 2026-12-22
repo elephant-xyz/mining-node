@@ -1,12 +1,12 @@
 // Fetches one listed row: a paced CLI call, the ZIP into the artifact store,
 // then the record, its steps and the end of its request in one transaction.
-import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, max } from "drizzle-orm";
 import { pathFor } from "./archive.ts";
-import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
+import { StagedArtifactError, type ArtifactStore } from "./artifact-store.ts";
 import {
   localCdpUrl,
   prepareCommand,
@@ -65,6 +65,39 @@ export type FetchResult = { recordIndex: number; at: number } & (
 
 type Prepare = Awaited<ReturnType<typeof prepareCommand>>;
 
+const sharedParamsFiles = new Map<string, Promise<string>>();
+
+function sharedParamsFile(
+  root: string,
+  params: Record<string, unknown>,
+): Promise<string> {
+  const json = JSON.stringify(params);
+  const hash = createHash("sha256").update(json).digest("hex");
+  const cacheKey = `${resolve(root)}\0${hash}`;
+  const cached = sharedParamsFiles.get(cacheKey);
+  if (cached) return cached;
+  if (sharedParamsFiles.size >= 256) sharedParamsFiles.clear();
+  const pending = (async () => {
+    const target = await pathFor(root, `source-params/${hash}.json`);
+    const dir = dirname(target);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const temp = join(dir, `.params-${randomUUID()}`);
+    try {
+      await writeFile(temp, json, { mode: 0o600, flag: "wx" });
+      await rename(temp, target);
+      return target;
+    } catch (e) {
+      await unlink(temp).catch(() => {});
+      throw e;
+    }
+  })().catch((e) => {
+    sharedParamsFiles.delete(cacheKey);
+    throw e;
+  });
+  sharedParamsFiles.set(cacheKey, pending);
+  return pending;
+}
+
 /** Runs `work` with the source's paced and pinned CLI in its own scratch folder. */
 export async function withSourceCli<T>(
   deps: FetchDeps,
@@ -76,17 +109,20 @@ export async function withSourceCli<T>(
   // Laid out like a transform attempt, so garbage collection clears what a
   // crash leaves behind.
   const attempt = `${archiveId}-${randomUUID()}`;
-  const dir = await pathFor(
-    deps.root,
-    `transform-work/${fips}/${configCommit}/${sourceId}/fetch/${attempt}`,
+  const { site, pacing, params, profileDir, timeoutMs } = resolveSourceConfig(
+    c,
+    sourceId,
   );
+  const [dir, paramsPath, { cli }] = await Promise.all([
+    pathFor(
+      deps.root,
+      `transform-work/${fips}/${configCommit}/${sourceId}/fetch/${attempt}`,
+    ),
+    sharedParamsFile(deps.root, params),
+    deps.resolve(),
+  ]);
   await mkdir(dir, { recursive: true });
   try {
-    const { site, pacing, params, profileDir, timeoutMs } = resolveSourceConfig(
-      c,
-      sourceId,
-    );
-    const { cli } = await deps.resolve();
     const target = { county: c.county, sourceId, site, pacing };
     const prepare = await prepareCommand({
       cli: paced(
@@ -101,8 +137,7 @@ export async function withSourceCli<T>(
         "--source",
         sourceId,
       ],
-      params,
-      paramsPath: join(dir, "params.json"),
+      paramsPath,
       timeoutMs,
       cdpUrl: profileDir ? await localCdpUrl(profileDir) : undefined,
       sourceProxy,
@@ -174,16 +209,18 @@ export function fetchRecord(deps: FetchDeps) {
             ? { outcome: "stopped", stopped }
             : failed(short(result.report));
         }
-        const inspected = await inspectArtifactFile(zip, "fetched ZIP").catch(
-          (e) => failed(String(e)),
-        );
-        if ("outcome" in inspected) return inspected;
-        const { archive } = await deps.artifacts.putSourceArchive(
-          key,
-          zip,
-          inspected,
-        );
-        return { outcome: "fetched", archive };
+        try {
+          const { archive } = await deps.artifacts.putSourceArchive(
+            key,
+            zip,
+            undefined,
+            { consume: true, label: "fetched ZIP" },
+          );
+          return { outcome: "fetched", archive };
+        } catch (e) {
+          if (e instanceof StagedArtifactError) return failed(String(e));
+          throw e;
+        }
       },
     );
   }

@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, symlink } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Context, Service } from "@restatedev/restate-sdk";
-import { createArchive, pageCheckpoint } from "../src/archive.ts";
+import {
+  createArchive,
+  pageCheckpoint,
+  pathFor,
+  pathForStat,
+} from "../src/archive.ts";
 import type { Config, County } from "../src/config.ts";
 import { services } from "../src/services.ts";
 
@@ -299,6 +311,68 @@ test("filesystem keys cannot follow symlinks to another namespace", async (t) =>
     archive.put("alias/new", Buffer.from("data")),
     /symlink/i,
   );
+});
+
+test("pathFor and pathForStat resolve deep keys under symlinked roots and reject newly inserted or broken symlinks", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "pathfor-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const realRoot = join(base, "real-root");
+  const linkedRoot = join(base, "linked-root");
+  const outside = join(base, "outside");
+  await mkdir(join(realRoot, "a", "b", "c", "d"), { recursive: true });
+  await mkdir(outside, { recursive: true });
+  await symlink(realRoot, linkedRoot);
+  await writeFile(join(realRoot, "a", "b", "c", "d", "existing.zip"), "ok");
+
+  // Warm resolution through a symlinked root (like macOS /var -> /private/var).
+  const hit = await pathForStat(linkedRoot, "a/b/c/d/existing.zip");
+  assert.equal(hit.path, join(linkedRoot, "a/b/c/d/existing.zip"));
+  assert.equal(hit.parentExists, true);
+  assert.equal(hit.stat?.isFile(), true);
+
+  const miss = await pathForStat(linkedRoot, "a/b/c/d/missing.zip");
+  assert.equal(miss.path, join(linkedRoot, "a/b/c/d/missing.zip"));
+  assert.equal(miss.parentExists, true);
+  assert.equal(miss.stat, null);
+
+  // Broken leaf symlink and valid leaf symlink are both rejected.
+  await symlink(
+    join(outside, "nope"),
+    join(realRoot, "a", "b", "c", "d", "broken-leaf"),
+  );
+  await assert.rejects(pathFor(linkedRoot, "a/b/c/d/broken-leaf"), /symlink/i);
+
+  // Replacing an existing warm directory with a symlink is caught immediately.
+  await rename(join(realRoot, "a", "b", "c"), join(base, "moved-c"));
+  await symlink(join(base, "moved-c"), join(realRoot, "a", "b", "c"));
+  await assert.rejects(pathFor(linkedRoot, "a/b/c/d/existing.zip"), /symlink/i);
+  await assert.rejects(pathFor(linkedRoot, "a/b/c/d/missing.zip"), /symlink/i);
+
+  // Symlink pointing to a regular file before another segment throws symlink, not ENOTDIR.
+  await writeFile(join(outside, "regular"), "x");
+  await symlink(join(outside, "regular"), join(realRoot, "a", "file-link"));
+  await assert.rejects(pathFor(linkedRoot, "a/file-link/child"), /symlink/i);
+
+  // Broken intermediate symlink is rejected even though realpath returns ENOENT.
+  await symlink(join(outside, "missing-dir"), join(realRoot, "a", "dead-dir"));
+  await assert.rejects(pathFor(linkedRoot, "a/dead-dir/child"), /symlink/i);
+
+  // Regular file as intermediate parent (no symlink) still throws ENOTDIR.
+  await writeFile(join(realRoot, "a", "plain-file"), "x");
+  await assert.rejects(pathFor(linkedRoot, "a/plain-file/child"), {
+    code: "ENOTDIR",
+  });
+
+  // Non-existent root resolves without error and warms once created.
+  const futureRoot = join(base, "future-root");
+  const notYet = await pathForStat(futureRoot, "x/y/z.zip");
+  assert.equal(notYet.path, join(futureRoot, "x/y/z.zip"));
+  assert.equal(notYet.parentExists, false);
+  assert.equal(notYet.stat, null);
+  await mkdir(join(futureRoot, "x", "y"), { recursive: true });
+  const created = await pathForStat(futureRoot, "x/y/z.zip");
+  assert.equal(created.parentExists, true);
+  assert.equal(created.stat, null);
 });
 
 test("rejects sparse page arrays and non-byte file payloads from handlers", async (t) => {

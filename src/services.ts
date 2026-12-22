@@ -115,7 +115,10 @@ export type ServiceOptions = {
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
+  ownerCacheMs?: number;
 };
+
+const DEFAULT_OWNER_CACHE_MS = 2_000;
 
 export const workRoot = (options?: ServiceOptions) => options?.root ?? "data";
 
@@ -142,6 +145,40 @@ export function services(
   });
   const resolveSharedCli = sharedCli(root, options?.resolve);
   const switchConfig = configSwitcher(root);
+  const ownerCacheMs = Math.max(
+    0,
+    options?.ownerCacheMs ?? DEFAULT_OWNER_CACHE_MS,
+  );
+  const ownerCache = new Map<string, { bytes: Buffer; expiresAt: number }>();
+  const ownerReads = new Map<string, Promise<Buffer | null>>();
+  function readOwner(countyName: string) {
+    const pending = ownerReads.get(countyName);
+    if (pending) return pending;
+    const read = archive.get(ownerKey(countyName)).finally(() => {
+      if (ownerReads.get(countyName) === read) ownerReads.delete(countyName);
+    });
+    ownerReads.set(countyName, read);
+    return read;
+  }
+  async function ownsCounty(countyName: string, expected: Buffer) {
+    const started = performance.now();
+    if (ownerCacheMs > 0) {
+      const cached = ownerCache.get(countyName);
+      if (cached && started < cached.expiresAt && cached.bytes.equals(expected))
+        return true;
+    }
+    const actual = await readOwner(countyName);
+    if (actual?.equals(expected)) {
+      if (ownerCacheMs > 0)
+        ownerCache.set(countyName, {
+          bytes: actual,
+          expiresAt: started + ownerCacheMs,
+        });
+      return true;
+    }
+    ownerCache.delete(countyName);
+    return false;
+  }
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await load();
     const current = cfg.counties[c.county];
@@ -157,7 +194,7 @@ export function services(
       }) !== JSON.stringify(c) ||
       // Only shared pipelines bind work to a durable generation and subset.
       (isSharedInputCounty(current) &&
-        !(await archive.get(ownerKey(c.county)))?.equals(ownerMarker(current)))
+        !(await ownsCounty(c.county, ownerMarker(current))))
     )
       throw Error("Assignment changed");
     if (sourceId !== undefined && isSharedInputCounty(current)) {
@@ -685,6 +722,7 @@ export function services(
   ) {
     return ctx.run("claim-owner:" + name, async () => {
       try {
+        ownerCache.delete(name);
         const assigned = await archive.get(ownerKey(name));
         if (!assigned) await archive.put(ownerKey(name), ownerMarker(c));
         else if (!assigned.equals(ownerMarker(c))) return "owner mismatch";

@@ -1,12 +1,14 @@
 import { mergeLog } from "./merge-log.ts";
 import { pdfFromPngs } from "./pdf.ts";
 import { createHash, randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
 import {
   link,
   lstat,
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   unlink,
@@ -14,7 +16,7 @@ import {
 } from "node:fs/promises";
 import { types } from "node:util";
 import { crc32 } from "node:zlib";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export type Row = {
   state: string;
@@ -222,19 +224,90 @@ function checkKey(key: string) {
   }
 }
 
-export async function pathFor(root: string, key: string) {
+const realRoots = new Map<string, Promise<string | null>>();
+
+function realRootOf(absRoot: string): Promise<string | null> {
+  const cached = realRoots.get(absRoot);
+  if (cached) return cached;
+  if (realRoots.size >= 64) realRoots.clear();
+  const pending = realpath(absRoot).catch((error) => {
+    realRoots.delete(absRoot);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  });
+  realRoots.set(absRoot, pending);
+  return pending;
+}
+
+export type ResolvedPath = {
+  path: string;
+  stat: Stats | null;
+  parentExists: boolean;
+};
+
+async function pathForSequential(
+  root: string,
+  target: string,
+  segments: string[],
+): Promise<ResolvedPath> {
   let path = root;
-  for (const segment of key.split("/")) {
-    path = join(path, segment);
+  let stat: Stats | null = null;
+  let parentExists = false;
+  for (let i = 0; i < segments.length; i++) {
+    path = join(path, segments[i]);
     try {
-      if ((await lstat(path)).isSymbolicLink())
-        throw new Error("Archive key crosses a symlink");
+      const st = await lstat(path);
+      if (st.isSymbolicLink()) throw new Error("Archive key crosses a symlink");
+      if (i === segments.length - 2) parentExists = st.isDirectory();
+      if (i === segments.length - 1) stat = st;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
       throw error;
     }
   }
-  return join(root, key);
+  return { path: target, stat, parentExists };
+}
+
+export async function pathForStat(
+  root: string,
+  key: string,
+): Promise<ResolvedPath> {
+  const segments = key.split("/");
+  const target = join(root, key);
+  const clean =
+    segments.length > 1 &&
+    segments.every((s) => s && s !== "." && s !== "..") &&
+    !key.includes("\\");
+  if (clean) {
+    const absRoot = resolve(root);
+    const realRoot = await realRootOf(absRoot);
+    if (realRoot !== null) {
+      const expectedParent = join(realRoot, ...segments.slice(0, -1));
+      const [realParent, leaf] = await Promise.all([
+        realpath(dirname(target)).catch(() => null),
+        lstat(target).then(
+          (stat) => ({ ok: true as const, stat }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+      ]);
+      if (leaf.ok && leaf.stat.isSymbolicLink())
+        throw new Error("Archive key crosses a symlink");
+      if (realParent === expectedParent) {
+        if (!leaf.ok) {
+          if ((leaf.error as NodeJS.ErrnoException).code !== "ENOENT")
+            throw leaf.error;
+          return { path: target, stat: null, parentExists: true };
+        }
+        return { path: target, stat: leaf.stat, parentExists: true };
+      }
+      if (realParent !== null) realRoots.delete(absRoot);
+    }
+  }
+  return pathForSequential(root, target, segments);
+}
+
+export async function pathFor(root: string, key: string) {
+  return (await pathForStat(root, key)).path;
 }
 
 function filesystem(root: string) {

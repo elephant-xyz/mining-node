@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
+import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { adoptConfig } from "../src/config-change.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
@@ -28,6 +30,7 @@ import {
   COMMIT_C,
   createRuntimeHarness,
   handleFakeFetch,
+  markCountyMigrated,
   openGate,
   pacing,
   pinalConfig,
@@ -53,6 +56,7 @@ async function pinal(
     ids?: string[];
     source?: Record<string, unknown>;
     hooks?: HarnessHooks;
+    ownerCacheMs?: number;
     fetch?: (row: string, args: string[]) => ReturnType<Cli>;
     list?: (args: string[]) => ReturnType<Cli>;
   },
@@ -84,6 +88,10 @@ async function pinal(
     },
     cli,
     options.hooks,
+    undefined,
+    undefined,
+    undefined,
+    options.ownerCacheMs,
   );
   const db = openCountyDb(root, FIPS);
   t.after(() => db.$client.close());
@@ -348,6 +356,7 @@ test("an edited list replaces the old rows even if the node loses the county mea
   const n = await pinal(t, {
     ids: ["1", "2", "3"],
     source: { batchSize: 1 },
+    ownerCacheMs: 0,
     hooks: {
       afterRun: async (service, _key, name) => {
         if (service !== "SourceWorker" || name !== "save-progress" || !edited)
@@ -535,6 +544,7 @@ test("losing the assignment or disk space in mid-turn starts nothing new and kee
   const n = await pinal(t, {
     ids: ["1", "2", "3", "4"],
     source: { pacing },
+    ownerCacheMs: 0,
     fetch: async (row) => {
       if (idOf(row) === "2") await writeOwner(n.ownerFile, "other-node");
       return { ok: true, report: {} };
@@ -1116,4 +1126,153 @@ test("a dataset that newly joins a finished source starts once the deleted ZIPs 
   assert.equal(n.db.select().from(datasets).get()?.status, "ready");
   await advance();
   assert.equal(joins().length, 1);
+});
+
+test("verify caches owner marker by default, detects config/generation changes immediately, expires after TTL, and supports ownerCacheMs override", async (t) => {
+  const boot = async (ownerCacheMs?: number) => {
+    const root = await tmpRoot(t, "owner-cache-");
+    const listPath = join(root, "parcels.csv");
+    await writeFile(listPath, csv("1", "2", "3", "4"));
+    const makeCfg = (generation = 1, enabled = true) =>
+      readConfig(
+        JSON.stringify({
+          nodeId: "studio",
+          storage: { provider: "filesystem", root },
+          counties: {
+            pinal: {
+              enabled,
+              owner: "studio",
+              ...pinalConfig(listPath, generation),
+              sources: {
+                assessor: {
+                  ...pinalConfig(listPath, generation).sources.assessor,
+                  batchSize: 1,
+                },
+              },
+            },
+          },
+        }),
+      );
+    let activeCfg = makeCfg(1, true);
+    await mkdir(join(root, "progress", "owners"), { recursive: true });
+    const ownerFile = join(root, "progress", "owners", "pinal.json");
+    await writeOwner(ownerFile, "studio", 1);
+    markCountyMigrated(root, "pinal", activeCfg);
+    const fetched: string[] = [];
+    const cli: Cli = async (args) =>
+      handleFakeFetch(args, (raw) => {
+        fetched.push(idOf(raw));
+        return "zip:" + raw;
+      });
+    const runtime = services(
+      activeCfg,
+      "http://127.0.0.1:18080",
+      async () => activeCfg,
+      {
+        root,
+        gate: openGate,
+        resolve: async () => ({ cli, version: "2.11.0-test" }),
+        ...(ownerCacheMs !== undefined ? { ownerCacheMs } : {}),
+      },
+    );
+    t.after(() => runtime.close());
+    const h = createRuntimeHarness(
+      runtime.definitions as unknown as ServiceDef[],
+    );
+    const county = () => ({
+      ...(activeCfg.counties.pinal as SharedInputCountyConfig),
+      county: "pinal",
+    });
+    const advance = (override?: SharedInputCountyConfig & { county: string }) =>
+      advanceSource(h, override ?? county(), plan, "assessor");
+    const status = () =>
+      h.invoke<SourceWorkerStatus>("SourceWorker", "pinal~assessor", "status");
+    return {
+      h,
+      county,
+      ownerFile,
+      fetched,
+      advance,
+      status,
+      setCfg: (gen: number, enabled = true) => {
+        activeCfg = makeCfg(gen, enabled);
+      },
+    };
+  };
+
+  // 1. Omitted setting (default enabled): caches owner marker across rapid calls,
+  //    still detects config changes and generation bumps immediately.
+  const def = await boot();
+  await def.advance();
+  assert.deepEqual(def.fetched, ["1"]);
+  // Mutate disk owner within default TTL -> cached hit avoids re-reading disk.
+  await writeOwner(def.ownerFile, "other-node", 1);
+  await def.advance();
+  assert.deepEqual(def.fetched, ["1", "2"]);
+  // Generation bump updates both config and disk marker -> mismatch against cached
+  // marker triggers an immediate fresh read and succeeds without waiting for TTL.
+  await writeOwner(def.ownerFile, "studio", 2);
+  def.setCfg(2, true);
+  await def.advance();
+  assert.deepEqual(def.fetched, ["1", "2", "3"]);
+  // Disabling the county in config is detected immediately even within TTL.
+  const previousCounty = def.county();
+  def.setCfg(2, false);
+  await def.advance(previousCounty);
+  assert.match((await def.status()).error ?? "", /Assignment changed/);
+
+  // 2. Short TTL expires and detects external disk takeover; recovery is immediate
+  //    (negative results are never cached).
+  const ttl = await boot(25);
+  await ttl.advance();
+  assert.deepEqual(ttl.fetched, ["1"]);
+  await writeOwner(ttl.ownerFile, "other-node", 1);
+  await delay(40);
+  await ttl.advance();
+  assert.match((await ttl.status()).error ?? "", /Assignment changed/);
+  await writeOwner(ttl.ownerFile, "studio", 1);
+  ttl.h.advanceClock(60_000);
+  await ttl.advance();
+  assert.deepEqual(ttl.fetched, ["1", "2"]);
+
+  // 3. Explicit opt-out (ownerCacheMs: 0) reads fresh from disk on every check.
+  const uncached = await boot(0);
+  await uncached.advance();
+  assert.deepEqual(uncached.fetched, ["1"]);
+  await writeOwner(uncached.ownerFile, "other-node", 1);
+  await uncached.advance();
+  assert.match((await uncached.status()).error ?? "", /Assignment changed/);
+});
+
+test("FetchRecord reuses a shared params.json across fetches and classifies empty fetched ZIPs as failed rows", async (t) => {
+  const paramsPaths: string[] = [];
+  const n = await pinal(t, {
+    ids: ["1", "2", "3"],
+    source: { params: { region: "west", limit: 10 }, pacing },
+    fetch: async (row, args) => {
+      paramsPaths.push(cliFlag(args, "--params"));
+      if (idOf(row) === "3") {
+        await writeFile(cliFlag(args, "--output-zip"), Buffer.alloc(0));
+      }
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advance();
+
+  assert.equal(paramsPaths.length, 3);
+  assert.equal(new Set(paramsPaths).size, 1);
+  assert.ok(existsSync(paramsPaths[0]));
+  assert.ok(!paramsPaths[0].includes("transform-work"));
+  const { readFile } = await import("node:fs/promises");
+  assert.deepEqual(JSON.parse(await readFile(paramsPaths[0], "utf8")), {
+    region: "west",
+    limit: 10,
+  });
+
+  // Records 1 and 2 succeeded; record 3's empty ZIP is a failed row (retryable), not a halted source.
+  assert.equal(n.db.select().from(records).all().length, 2);
+  const failedReq = n.db.select().from(requests).get();
+  assert.equal(failedReq?.attempts, 1);
+  assert.match(failedReq?.lastError ?? "", /fetched ZIP is empty/i);
+  assert.equal((await n.status()).error, "Waiting to retry failed preparation");
 });

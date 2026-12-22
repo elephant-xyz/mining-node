@@ -45,7 +45,11 @@ const rejectsWith = (code: number, re = /./) => ({ code, message: re });
 async function pinal(
   t: TestContext,
   decide: (transform: string, row: string) => Decision,
-  { hooks, migrated = true }: { hooks?: HarnessHooks; migrated?: boolean } = {},
+  {
+    hooks,
+    migrated = true,
+    ownerCacheMs,
+  }: { hooks?: HarnessHooks; migrated?: boolean; ownerCacheMs?: number } = {},
 ) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "reprocess-");
@@ -88,6 +92,8 @@ async function pinal(
           counties: { pinal: node.config, ...node.otherCounties },
         }),
       ),
+    undefined,
+    ownerCacheMs,
   );
   const db = openMigratedCounty(t, root, plan);
   if (!migrated) db.update(county).set({ migratedAt: null }).run();
@@ -370,6 +376,7 @@ test("reprocess checks owner, generation, configuration and the current plan", a
     t,
     (transform) => (transform === "tax" ? reject : undefined),
     {
+      ownerCacheMs: 0,
       hooks: {
         beforeRun: async (service, _key, name) => {
           if (service !== "TransformWorker" || name !== "verify-owner") return;
