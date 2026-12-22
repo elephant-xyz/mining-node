@@ -62,6 +62,10 @@ const replaced = (commit: string) => REPLACED + commit;
 // Commits are hex, so they all sort before it.
 const isActive = (commit: AnySQLiteColumn) => lt(commit, REPLACED);
 
+/** A range, since LIKE cannot use the index. */
+const isBulk = (runId: AnySQLiteColumn) =>
+  and(gte(runId, "bulk-"), lt(runId, "bulk."))!;
+
 /** The versions these rows are under. One index lookup each, not a scan. */
 function versionsOf(
   db: CountyDb,
@@ -329,11 +333,7 @@ async function moveRecords(
           .select({ one: sql`1` })
           .from(records)
           .where(
-            and(
-              owner,
-              eq(records.configCommit, to),
-              like(records.runId, "bulk-%"),
-            ),
+            and(owner, eq(records.configCommit, to), isBulk(records.runId)),
           )
           .limit(1)
           .get();
@@ -453,6 +453,17 @@ async function moveRequests(
   // Another version may have fetched what this one still wanted. A window that
   // is mined again on purpose has a run of its own; a list never repeats a row.
   let last = { runId: "", index: 0 };
+  const fetched = (which: SQL | undefined) =>
+    db
+      .select({ one: sql`1` })
+      .from(records)
+      .where(
+        and(
+          eq(records.sourceId, requests.sourceId),
+          eq(records.configCommit, to),
+          which,
+        ),
+      );
   await inChunks(move, (tx) => {
     const page = tx
       .select({
@@ -481,29 +492,20 @@ async function moveRequests(
             page.map(({ rowid }) => rowid),
           ),
           isNull(requests.archiveId),
-          exists(
-            tx
-              .select({ one: sql`1` })
-              .from(records)
-              .where(
+          // Apart, so that each is one index lookup and not a scan.
+          or(
+            exists(
+              fetched(
                 and(
-                  eq(records.sourceId, requests.sourceId),
-                  eq(records.configCommit, to),
+                  eq(records.recordKey, requests.recordKey),
                   or(
-                    and(
-                      eq(records.recordKey, requests.recordKey),
-                      or(
-                        eq(records.runId, requests.runId),
-                        like(requests.runId, "list-%"),
-                      ),
-                    ),
-                    and(
-                      like(records.runId, "bulk-%"),
-                      like(requests.runId, "bulk-%"),
-                    ),
+                    eq(records.runId, requests.runId),
+                    like(requests.runId, "list-%"),
                   ),
                 ),
               ),
+            ),
+            and(isBulk(requests.runId), exists(fetched(isBulk(records.runId)))),
           ),
         ),
       )
