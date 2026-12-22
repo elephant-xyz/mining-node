@@ -6,19 +6,37 @@ The first release discovers mortgage recordings, downloads PDFs or page images, 
 
 ### One-line install on a Mac
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
-```
+You need a Mac, a GitHub account with write access to `elephant-xyz/atlas`, and office or home internet (not a phone hotspot).
 
-GitHub is the only account it needs. The script:
+1. **Open Terminal.** Press <kbd>Command</kbd> + <kbd>Space</kbd>, type `Terminal`, and press <kbd>Return</kbd>. A window with a text prompt opens.
+2. **Paste this line and press <kbd>Return</kbd>:**
 
-1. Installs Homebrew if it is missing (this asks for your Mac password).
-2. Installs the GitHub CLI if it is missing and, if you are not signed in, runs `gh auth login`. Log in with a browser or paste a token with the `repo` scope. The node opens its Atlas pull requests with this login, so the account needs write access to `elephant-xyz/atlas`; the script warns if it lacks it.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
+   ```
+
+3. **Answer its questions as they come.** Steps that are already done on your Mac are skipped.
+   - **Mac password:** asked only if Homebrew has to be installed. Nothing appears while you type it; type it anyway and press <kbd>Return</kbd>.
+   - **GitHub sign-in:** asked only if you are not signed in yet. Choose `GitHub.com`, then `HTTPS`, then `Login with a web browser`. Copy the code it shows, press <kbd>Return</kbd>, paste the code in the browser page that opens and approve. (You can paste a token with the `repo` scope instead.)
+   - **Node name:** press <kbd>Return</kbd> to use your Mac's name, or type a name in lowercase letters, digits and dashes.
+4. **Wait for `==> Installed`.** It takes a few minutes. Lines such as `curl: (7) Failed to connect` while the node starts are normal.
+5. **Check it is running.** In the same Terminal window, paste:
+
+   ```sh
+   ~/.local/share/elephant-miner/bin/elephant-miner status
+   ```
+
+The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in.
+
+What the script does, in order:
+
+1. Installs Homebrew if it is missing.
+2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login; the script warns if the account cannot push to `elephant-xyz/atlas`.
 3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
 4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
-5. Asks for a node name (default: the Mac's name; or set `ELEPHANT_NODE_ID`), writes `config.yaml` and runs `deploy/install-macos.sh`.
+5. Asks for the node name (or set `ELEPHANT_NODE_ID`), writes `config.yaml` and runs `deploy/install-macos.sh`.
 
-The node's launch agent reads `gh auth token` each time it starts, so no token is stored in its files. An `ATLAS_GITHUB_TOKEN` set in the agent's environment takes precedence. Running the script again on an installed node only checks the GitHub login: the node updates itself.
+The node's launch agent reads `gh auth token` each time it starts, so no token is stored in its files. An `ATLAS_GITHUB_TOKEN` set in the agent's environment takes precedence. To test changes to the deploy scripts before they are released, set `ELEPHANT_DEPLOY_REF` to a branch: `... | ELEPHANT_DEPLOY_REF=<branch> bash`.
 
 To install by hand instead, follow the steps below.
 
