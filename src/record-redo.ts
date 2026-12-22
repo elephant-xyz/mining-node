@@ -76,7 +76,7 @@ export type RedoPreview = {
   downloads: number;
   /** Left out: the input ZIP is gone and nothing can download it again. */
   withoutInput: number;
-  /** Left out of a source redo: a reader still works on the last download. */
+  /** Left out of a source redo: a reader has not finished the last download. */
   unfinished: number;
 };
 
@@ -171,7 +171,7 @@ async function* pick(
     : sql`s.status IN ('completed', 'skipped') AND s.made_commit <> ${configCommit}`;
   const unfinished = target.redownload
     ? sql`WHEN EXISTS (SELECT 1 FROM steps o WHERE o.archive_id = r.archive_id
-        AND o.status NOT IN ('completed', 'skipped', 'rejected')) THEN 'unfinished'`
+        AND o.status NOT IN ('completed', 'skipped')) THEN 'unfinished'`
     : sql`WHEN r.cleanup_phase IS NULL THEN 'ready'`;
   const last =
     db.get<{ id: number | null }>(sql`SELECT max(rowid) AS id FROM records`)
@@ -220,28 +220,22 @@ async function preview(db: CountyDb, plan: CountyPlan, q: RedoRequest) {
   return counts;
 }
 
-const sameRecord = sql`${redos.archiveId} = ${records.archiveId}`;
-
-/** Whether some reader still has to read the ZIP the record has now. */
-const inputInUse = sql`(
-  EXISTS (SELECT 1 FROM ${redos} WHERE ${sameRecord}
-    AND ${inArray(redos.status, ["ready", "failed", "blocked"])})
-  OR EXISTS (SELECT 1 FROM ${steps} WHERE ${steps.archiveId} = ${records.archiveId}
-    AND ${notInArray(steps.status, ["completed", "skipped"])}
-    AND NOT EXISTS (SELECT 1 FROM ${redos} WHERE ${sameRecord}
-      AND ${redos.consumerId} = ${steps.consumerId} AND ${redos.status} = 'pending')))`;
-
-/** Lets go of ZIPs only a redo was using, and keeps those a reader still needs. */
-function updateInputs(tx: Tx, archiveIds: string[], now: number) {
-  const these = oneOf(records.archiveId, archiveIds);
+/** Lets go of the ZIPs of these records that no reader or redo still needs. */
+function releaseInputs(tx: Tx, archiveIds: string[], now: number) {
   tx.update(records)
     .set({ cleanupPhase: "deleting", cleanupUpdatedAt: now })
-    .where(and(these, isNull(records.cleanupPhase), sql`NOT ${inputInUse}`))
-    .run();
-  // A deletion already under way still ends as deleted.
-  tx.update(records)
-    .set({ cleanupPhase: null, cleanupError: null, cleanupRetryAt: null })
-    .where(and(these, eq(records.cleanupPhase, "deleting"), inputInUse))
+    .where(
+      and(
+        oneOf(records.archiveId, archiveIds),
+        isNull(records.cleanupPhase),
+        sql`NOT EXISTS (SELECT 1 FROM ${redos}
+          WHERE ${redos.archiveId} = ${records.archiveId}
+            AND ${inArray(redos.status, ["ready", "failed", "blocked"])})`,
+        sql`NOT EXISTS (SELECT 1 FROM ${steps}
+          WHERE ${steps.archiveId} = ${records.archiveId}
+            AND ${notInArray(steps.status, ["completed", "skipped"])})`,
+      ),
+    )
     .run();
 }
 
@@ -262,13 +256,16 @@ async function startRedo(
     if (!queued.length) continue;
     db.transaction(
       (tx) => {
-        // Anything left from an earlier try starts afresh.
+        const ids = queued.map(({ archiveId }) => archiveId);
+        // Anything left from an earlier try starts afresh. New downloads also
+        // end the redos that still wanted the old ones.
+        if (target.redownload)
+          tx.delete(redos).where(oneOf(redos.archiveId, ids)).run();
         tx.run(sql`
           INSERT OR REPLACE INTO redos (archive_id, consumer_id, status, updated_at)
           SELECT value ->> 'archiveId', value ->> 'consumerId', value ->> 'state', ${now}
           FROM json_each(${JSON.stringify(queued)})`);
-        const ids = queued.map(({ archiveId }) => archiveId);
-        if (target.redownload) updateInputs(tx, ids, now);
+        if (target.redownload) releaseInputs(tx, ids, now);
         updateCatchUp(tx, plan.configCommit, ids);
       },
       { behavior: "immediate" },
@@ -305,7 +302,7 @@ async function stopRedo(
           .returning({ id: redos.archiveId })
           .all()
           .map(({ id }) => id);
-        updateInputs(tx, gone, now);
+        releaseInputs(tx, gone, now);
         updateCatchUp(tx, plan.configCommit, gone);
         return gone;
       },
@@ -357,6 +354,7 @@ function redoStatus(db: CountyDb): RedoStatus {
     .innerJoin(records, eq(records.archiveId, redos.archiveId))
     .where(
       and(
+        // Every transform there is, so that this can use the index.
         inArray(
           redos.consumerId,
           counted.map((row) => row.consumerId),
@@ -410,13 +408,6 @@ export function dueRedos(
           })
           .from(redos)
           .innerJoin(records, eq(records.archiveId, redos.archiveId))
-          .innerJoin(
-            steps,
-            and(
-              eq(steps.archiveId, redos.archiveId),
-              eq(steps.consumerId, redos.consumerId),
-            ),
-          )
           .where(
             and(
               eq(redos.consumerId, id),
@@ -424,8 +415,6 @@ export function dueRedos(
               archiveId ? eq(redos.archiveId, archiveId) : undefined,
               notInArray(redos.archiveId, running),
               eq(records.configCommit, configCommit),
-              // An open step does the same work itself.
-              inArray(steps.status, ["completed", "skipped", "rejected"]),
             ),
           )
           .limit(limit)

@@ -298,20 +298,19 @@ test("a source redo downloads finished records again and then runs all their rea
 
   const preview = await n.preview({ source: "assessor" });
   assert.deepEqual(preview, {
-    records: 2,
-    downloads: 2,
+    records: 1,
+    downloads: 1,
     withoutInput: 0,
-    unfinished: 1,
+    unfinished: 2,
   });
   await n.start({ source: "assessor" });
-  // The old ZIP must be gone before the new one takes its place.
-  assert.equal(n.record(rejected).cleanupPhase, "deleting");
-  assert.equal(n.record(busy).cleanupPhase, null);
+  // These still need the ZIP they have.
+  for (const id of [rejected, busy])
+    assert.equal(n.record(id).cleanupPhase, null);
   assert.deepEqual(n.run(done), []);
 
-  assert.deepEqual(n.download().sort(), ["cleaned", "rejected"]);
-  assert.equal(n.run(done).length, 6);
-  assert.equal(n.step(rejected, "tax").status, "completed");
+  assert.deepEqual(n.download(), ["cleaned"]);
+  assert.equal(n.run(done).length, 3);
   assert.equal(n.record(cleaned).fetchedCommit, COMMIT_B);
   assert.equal((await n.preview({ source: "assessor" })).records, 0);
 });
@@ -327,6 +326,22 @@ test("a result made from the old download does not end a source redo", async (t)
   n.download();
   // A workflow only stores results for the run it was started with.
   assert.equal(n.record(id).runs, runs + 1);
+  assert.equal((await n.status()).remaining, 3);
+});
+
+test("a source redo replaces every earlier redo of its records", async (t) => {
+  const n = await countyOnB(t);
+  const id = n.parcel("one");
+  // Left from a transform that the plan no longer has: it will never run.
+  const consumerId = "transform:parcel_detail:gone";
+  n.db
+    .insert(redos)
+    .values({ archiveId: id, consumerId, status: "ready", updatedAt: 1 })
+    .run();
+  await n.start({ source: "assessor" });
+  // The old ZIP must be gone before the new one takes its place.
+  assert.equal(n.record(id).cleanupPhase, "deleting");
+  assert.deepEqual(n.download(), ["one"]);
   assert.equal((await n.status()).remaining, 3);
 });
 
@@ -402,7 +417,12 @@ test("a blocked redo holds up only the redos of its transform until it is starte
   n.parcel("two");
   await n.start({ transform: "tax" });
   await n.start({ transform: "county", requestId: "op-2" });
-  const [first] = dueRedos(n.db, n.active.plan, [TAX], 100, { limit: 1 });
+  const due = (options: Parameters<typeof dueRedos>[4]) =>
+    dueRedos(n.db, n.active.plan, [TAX], 100, options);
+  const [first, ...more] = due({ limit: 1 });
+  assert.deepEqual(more, []);
+  assert.deepEqual(due({ archiveId: first.archiveId }), [first]);
+  assert.equal(due({ running: [first.archiveId] }).length, 1);
   n.db.transaction((tx) =>
     storeRedo(tx, openRedo(tx, first.archiveId, TAX)!, {
       status: "blocked",
@@ -531,18 +551,6 @@ test("stopping halfway keeps the new outputs, the old ones and the reasons, and 
   n.db.transaction((tx) =>
     assert.equal(openRedo(tx, downloaded, TAX), undefined),
   );
-});
-
-test("stopping a source redo keeps the ZIP a rejected reader still needs", async (t) => {
-  const n = await countyOnB(t);
-  const id = n.parcel("one", {
-    steps: { tax: { status: "rejected", madeCommit: null } },
-  });
-  await n.start({ source: "assessor" });
-  assert.equal(n.record(id).cleanupPhase, "deleting");
-  await n.stop({ source: "assessor", requestId: "op-2" });
-  assert.equal(n.record(id).cleanupPhase, null);
-  assert.equal(n.db.$count(requests).sync(), 0);
 });
 
 test("a crash halfway through the start is made good by running it again", async (t) => {
@@ -681,10 +689,11 @@ test("the output of a downloaded-again input gets a place of its own, all others
     transformOutputKey(output),
     "t-eb3d756a9b44f2be3365aeb44d77279be1760db681a8ce3792bda5e38e3a38e8",
   );
-  assert.notEqual(
-    transformOutputKey({ ...output, fetchedCommit: COMMIT_B }),
-    transformOutputKey(output),
+  // Even two downloads under one version can differ.
+  const refetched = ["1", "2"].map((digit) =>
+    transformOutputKey({ ...output, refetchedSha256: digit.repeat(64) }),
   );
+  assert.equal(new Set([transformOutputKey(output), ...refetched]).size, 3);
 });
 
 test("nothing is redone unless an operator asks", async (t) => {
