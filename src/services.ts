@@ -24,7 +24,6 @@ import {
   validatePlannedCounty,
   type CountyPlan,
   type PinnedCountyPlan,
-  type SourceAcquisitionSink,
 } from "./county-plan.ts";
 import { countyDatabase } from "./county-migration.ts";
 import { canonicalCounty } from "./fips.ts";
@@ -57,6 +56,7 @@ import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
 import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
+import { fetchRecord, type SharedCounty } from "./fetch-record.ts";
 import { sourceWorker, type SourceCompletion } from "./source-worker.ts";
 import {
   datasetTracker,
@@ -68,12 +68,7 @@ import {
   datasetAssembler,
   type AssemblyRunInput,
 } from "./dataset-assembler.ts";
-import {
-  errText,
-  transformWorker,
-  transformWorkerKey,
-  type TransformWakeInput,
-} from "./dataset-dispatch.ts";
+import { errText, transformWorker } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
 import {
   nextRecords,
@@ -115,7 +110,6 @@ export type ServiceOptions = {
   admin?: string;
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
-  sink?: SourceAcquisitionSink;
   atlas?: AtlasClient;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
@@ -564,38 +558,28 @@ export function services(
   };
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
+  const feedRecords = (
+    ctx: r.ObjectContext,
+    msg: { c: SharedCounty; plan: CountyPlan },
+  ) => ctx.objectSendClient(feeder, msg.plan.fips).run(msg);
   const transforms = transformWorker({
     root,
     db: databases.get,
     verify,
-    dispatchRecords: (ctx, msg) =>
-      ctx.objectSendClient(feeder, msg.plan.fips).run(msg),
+    dispatchRecords: feedRecords,
     nodeId: initial.nodeId,
     storage: initial.storage,
     archive,
     load,
     readPinnedPlan,
   });
-  const dispatchTransform = (ctx: r.ObjectContext, msg: TransformWakeInput) =>
-    ctx
-      .objectSendClient(
-        transforms,
-        transformWorkerKey(
-          msg.plan.fips,
-          msg.datasetId,
-          msg.transformId,
-          msg.plan.configCommit,
-        ),
-      )
-      .wake(msg);
   const assembler = datasetAssembler({
     root,
     artifacts,
     countyDb: databases.get,
     verify,
     resolve: resolveSharedCli,
-    feedRecords: (ctx, msg) =>
-      ctx.objectSendClient(feeder, msg.plan.fips).run(msg),
+    feedRecords,
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -604,14 +588,27 @@ export function services(
         datasetTrackerKey(msg.plan.fips, msg.datasetId, msg.plan.configCommit),
       )
       .run(msg);
-  const sources = sourceWorker({
+  const fetchDeps = {
     root,
+    db: databases.get,
     artifacts,
     gate: sourceGate,
     verify,
     resolve: resolveSharedCli,
-    sink: options?.sink,
-    dispatchTransform,
+  };
+  const sources = sourceWorker({
+    ...fetchDeps,
+    paused: async (ctx) => {
+      const status = (await ctx
+        .objectClient(fleet, initial.nodeId)
+        .status()) as FleetStatus | null;
+      if (status?.draining) return true;
+      const gcStatus = await ctx
+        .objectClient(gc.collector, initial.nodeId)
+        .status();
+      return gcStatus?.diskPressure?.level === "critical";
+    },
+    dispatchRecords: feedRecords,
     dispatchAssembly,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
@@ -1212,6 +1209,7 @@ export function services(
       publisher,
       mining,
       sources,
+      fetchRecord(fetchDeps),
       inputArchive,
       datasetTracker,
       assembler,

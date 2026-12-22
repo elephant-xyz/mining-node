@@ -6,18 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { TerminalError } from "@restatedev/restate-sdk";
 import AdmZip from "adm-zip";
-import { createArtifactStore } from "../src/artifact-store.ts";
+import { readConfig } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
+import { datasets, records } from "../src/county-schema.ts";
 import {
   datasetTracker,
-  datasetTrackerKey,
   inputArchive,
   transformArtifactKey,
   transformOutputKey,
   type CanonicalCounty,
-  type DatasetTrackerStatus,
-  type InputArchiveStatus,
   type StorageArchiveRef,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
@@ -32,24 +32,21 @@ import {
 } from "../src/publication-handoff.ts";
 import {
   advanceSource as advance,
-  archiveStatus,
   cliFlag,
+  countyRows,
+  markCountyMigrated,
   COMMIT_A,
   COMMIT_B,
   createRuntimeHarness,
   drainSent,
   fakeTransformReport,
   handleFakeFetch,
-  outputsCount,
   pacing,
   pinalConfig,
-  pinalPlan,
   setupSharedNode,
   startRestate,
   tmpRoot,
-  trackerStatus,
   validateOk,
-  wakeTransform as wake,
   type RuntimeHarness as Harness,
   type ServiceDef,
 } from "./shared-input-harness.ts";
@@ -99,18 +96,6 @@ function makeOutputArchive(params: {
     bytes: params.bytes,
   };
 }
-
-const drainDispatch = (
-  h: Harness,
-  { maxSteps = 200, includeDelayed = false } = {},
-) =>
-  drainSent(
-    h,
-    (m) =>
-      (m.to === "TransformWorker" || m.to === "DatasetAssembler") &&
-      (includeDelayed || !m.delayMs),
-    maxSteps,
-  );
 
 test("PublicationHandoff persists durable, idempotent, producer-distinct and pin-isolated outputs for 3.6", async () => {
   const h = createRuntimeHarness([
@@ -286,124 +271,7 @@ test("PublicationHandoff persists durable, idempotent, producer-distinct and pin
   );
 });
 
-// Runs again once fetching and transforms use the county database.
-test.skip("pass-through dispatches all selected transform branches immediately while the second fetch is blocked", async (t) => {
-  const root = await tmpRoot(t, "dispatch-pt-");
-  const listPath = join(root, "pinal.csv");
-  await writeFile(listPath, "parcel_id\n00101-A\n00102-B\n");
-
-  const secondStarted = Promise.withResolvers<void>();
-  const releaseSecond = Promise.withResolvers<void>();
-  const plan = pinalPlan(COMMIT_A);
-  const groupByTransform: Record<string, string> = {
-    county: "County",
-    tax: "Tax",
-    sales_history: "Sales History",
-  };
-  let fetchCount = 0;
-  let assembleCalls = 0;
-  const cliCalls: { args: string[]; ref?: string }[] = [];
-
-  const fakeCli: Cli = async (args, _timeout, env) => {
-    cliCalls.push({ args, ref: env?.ELEPHANT_CLI_CONFIGURATIONS_REF });
-    if (args[0] === "prepare" && args[1] === "assemble") {
-      assembleCalls++;
-      throw Error("pass-through must never invoke prepare assemble");
-    }
-    if (args[0] === "prepare" && args[1] === "fetch") {
-      fetchCount++;
-      return handleFakeFetch(args, async (row) => {
-        if (row.includes("00102-B")) {
-          secondStarted.resolve();
-          await releaseSecond.promise;
-        }
-        return `prepared:${row}`;
-      });
-    }
-    if (args[0] === "transform") {
-      assert.ok(!args.includes("--data-group"));
-      assert.ok(!args.includes("--source"));
-      assert.ok(args.includes("--embed-captures"));
-      const tid = cliFlag(args, "--transform");
-      await writeFile(
-        cliFlag(args, "--output-zip"),
-        `transformed:${tid}:${await readFile(cliFlag(args, "--input-zip"), "utf8")}`,
-      );
-      return fakeTransformReport({
-        transform: tid,
-        dataset: "parcel_detail",
-        dataGroup: groupByTransform[tid],
-        state: "AZ",
-        county: "Pinal",
-        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
-      });
-    }
-    if (args[0] === "validate") return validateOk();
-    throw Error("Unexpected CLI args: " + args.join(" "));
-  };
-
-  const { c, h } = await setupSharedNode(
-    root,
-    "pinal",
-    { retryMs: 1000, ...pinalConfig(listPath, 10) },
-    fakeCli,
-  );
-  const advancePromise = advance(h, c, plan, "assessor");
-
-  await secondStarted.promise;
-  assert.equal(fetchCount, 2);
-  assert.equal(h.sent.filter((m) => m.to === "TransformWorker").length, 3);
-
-  await drainDispatch(h);
-  assert.equal(assembleCalls, 0);
-
-  const dsKey = datasetTrackerKey("04021", "parcel_detail", COMMIT_A);
-  const dsMid = await trackerStatus(h, dsKey);
-  assert.equal(dsMid.counts.readyRecords, 1);
-  for (const tid of ["county", "tax", "sales_history"])
-    assert.equal(dsMid.counts.transforms[tid].completed, 1);
-
-  const store = createArtifactStore({ provider: "filesystem", root });
-  for (const [tid, group] of Object.entries(groupByTransform)) {
-    const page = await outputsPage(h, "04021", group, COMMIT_A);
-    assert.equal(page.total, 1);
-    const rec = page.items[0];
-    assert.equal(rec.configCommit, COMMIT_A);
-    assert.equal(rec.producer.transformId, tid);
-    assert.equal(rec.lineage.sourceId, "assessor");
-    const mat = await store.materialize(
-      rec.archive,
-      join(root, `verify-${tid}-1.zip`),
-    );
-    assert.equal(
-      await readFile(mat.path, "utf8"),
-      `transformed:${tid}:prepared:{"parcel_id":"00101-A"}`,
-    );
-  }
-
-  const workPage = await h.invoke<{ items: { archiveId: string }[] }>(
-    "DatasetTracker",
-    dsKey,
-    "listTransformWork",
-    { transformId: "county" },
-  );
-  assert.equal(
-    (await archiveStatus(h, workPage.items[0].archiveId)).cleanupEligible,
-    true,
-  );
-
-  releaseSecond.resolve();
-  await advancePromise;
-  await drainDispatch(h);
-  assert.equal(fetchCount, 2);
-  assert.equal(assembleCalls, 0);
-  for (const group of Object.values(groupByTransform))
-    assert.equal(await outputsCount(h, "04021", group, COMMIT_A), 2);
-  assert.ok(cliCalls.every((call) => call.ref === COMMIT_A));
-});
-
-// Runs again once fetching and transforms use the county database.
-test.skip("two independent producer feeds with identical local record IDs deliver distinct handoffs to one canonical county/group", async (t) => {
+test("two independent producer feeds with identical local record IDs deliver distinct handoffs to one canonical county/group", async (t) => {
   const root = await tmpRoot(t, "dispatch-sac-");
   const list1 = join(root, "s1.csv");
   const list5 = join(root, "s5.csv");
@@ -455,7 +323,7 @@ test.skip("two independent producer feeds with identical local record IDs delive
     throw Error("Unexpected CLI args: " + args.join(" "));
   };
 
-  const { c, h } = await setupSharedNode(
+  const { c, h, runtime } = await setupSharedNode(
     root,
     "sacramento",
     {
@@ -479,18 +347,15 @@ test.skip("two independent producer feeds with identical local record IDs delive
   );
   await advance(h, c, plan, "permits_services1");
   await advance(h, c, plan, "permits_services5");
-  await drainDispatch(h);
+  await h.invoke("RecordFeeder", "06067", "run", { c, plan });
 
-  const page = await h.invoke<PublicationHandoffPage>(
-    "PublicationHandoff",
-    publicationHandoffKey("06067", "Property Improvement"),
-    "listSlots",
+  const outputs = countyRows(runtime.countyDbs.get("06067")).outputs(
+    "Property Improvement",
   );
-  assert.equal(page.total, 2);
-  assert.equal(new Set(page.items.map((x) => x.slotId)).size, 2);
-  assert.equal(new Set(page.items.map((x) => x.workId)).size, 2);
-  assert.equal(new Set(page.items.map((x) => x.archive.location)).size, 2);
-  assert.deepEqual(page.items.map((x) => x.producer.transformId).sort(), [
+  assert.equal(outputs.length, 2);
+  for (const id of ["slotId", "workId", "location"] as const)
+    assert.equal(new Set(outputs.map((o) => o[id])).size, 2);
+  assert.deepEqual(outputs.map((o) => o.transformId).sort(), [
     "permits_s1",
     "permits_s5",
   ]);
@@ -501,9 +366,7 @@ const restateBinary = process.env.RESTATE_SERVER;
 test(
   "real Restate server runs pass-through dispatch during blocked 2nd fetch, automatic Tax backoff retry, and multi-source assembly end to end",
   {
-    skip:
-      !restateBinary ||
-      "joined datasets run end to end again once fetching and transforms use the county database",
+    skip: !restateBinary,
     timeout: 90000,
   },
   async (t) => {
@@ -729,6 +592,15 @@ process.exit(2);
       }),
     );
 
+    const cfg = readConfig(await readFile(configPath, "utf8"));
+    markCountyMigrated(root, "pinal", cfg);
+    markCountyMigrated(root, "hillsborough", cfg);
+    const pinalDb = openCountyDb(root, "04021");
+    const hillsDb = openCountyDb(root, "12057");
+    t.after(() => {
+      pinalDb.$client.close();
+      hillsDb.$client.close();
+    });
     const realCli = elephantCli(fakeCliPath);
     app = await start({
       config: configPath,
@@ -742,100 +614,38 @@ process.exit(2);
       },
     });
 
-    const getOutputs = (fips: string, group: string, commit: string) =>
-      fetch(
-        `${ingress}/PublicationHandoff/${publicationHandoffKey(fips, group)}/listOutputs`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ configCommit: commit }),
-        },
-      )
-        .then((res) =>
-          res.ok ? (res.json() as Promise<PublicationHandoffPage>) : null,
-        )
-        .catch(() => null);
+    const pinal = countyRows(pinalDb);
+    const until = async (what: string, check: () => boolean) => {
+      for (const end = Date.now() + 40_000; !check(); await wait(50))
+        assert.ok(Date.now() < end, "timed out waiting for " + what);
+    };
+    const groups = ["County", "Tax", "Sales History"];
+    const everyGroupHas = (n: number) => () =>
+      groups.every((group) => pinal.outputs(group).length === n);
 
     await secondStarted.promise;
-    let midDone = false;
-    for (let i = 0; i < 150; i++) {
-      const [cOut, tOut, sOut] = await Promise.all([
-        getOutputs("04021", "County", COMMIT_A),
-        getOutputs("04021", "Tax", COMMIT_A),
-        getOutputs("04021", "Sales History", COMMIT_A),
-      ]);
-      if (cOut?.total === 1 && tOut?.total === 1 && sOut?.total === 1) {
-        midDone = true;
-        break;
-      }
-      await wait(100);
-    }
-    assert.equal(
-      midDone,
-      true,
-      "all 3 pass-through branches must complete record #1 while fetch #2 is blocked",
-    );
+    await until("record 1 while fetch 2 is blocked", everyGroupHas(1));
 
     releaseSecond.resolve();
-    let allDone = false;
-    for (let i = 0; i < 200; i++) {
-      const [pC, pT, pS, hT, hDs] = await Promise.all([
-        getOutputs("04021", "County", COMMIT_A),
-        getOutputs("04021", "Tax", COMMIT_A),
-        getOutputs("04021", "Sales History", COMMIT_A),
-        getOutputs("12057", "Tax", COMMIT_B),
-        fetch(
-          `${ingress}/DatasetTracker/${datasetTrackerKey("12057", "parcel_enriched", COMMIT_B)}/status`,
-        )
-          .then((res) =>
-            res.ok
-              ? (res.json() as Promise<DatasetTrackerStatus | null>)
-              : null,
-          )
-          .catch(() => null),
-      ]);
-      if (
-        pC?.total === 2 &&
-        pT?.total === 2 &&
-        pS?.total === 2 &&
-        hT?.total === 1 &&
-        hDs?.assembly?.status === "completed"
-      ) {
-        allDone = true;
-        break;
-      }
-      await wait(100);
-    }
-    assert.equal(allDone, true);
+    await until("record 2 in every group", everyGroupHas(2));
+    assert.equal(new Set(pinal.outputs("County").map((o) => o.slotId)).size, 2);
+    const retried = pinal.outputs("Tax")[1].lineage.inputArchiveId;
+    assert.equal(pinal.step(retried, "tax").attempts, 2);
 
-    const slots = await fetch(
-      `${ingress}/PublicationHandoff/${publicationHandoffKey("04021", "County")}/listSlots`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-        signal: AbortSignal.timeout(5000),
-      },
+    await until(
+      "the joined record",
+      () => countyRows(hillsDb).outputs("Tax").length === 1,
     );
-    assert.equal(slots.status, 200);
-    const { items } = (await slots.json()) as PublicationHandoffPage;
-    assert.equal(new Set(items.map((item) => item.slotId)).size, 2);
-
-    const hillsKey = datasetTrackerKey("12057", "parcel_enriched", COMMIT_B);
-    for (const src of ["assessor", "permits"]) {
-      const srcPage = (await fetch(
-        `${ingress}/DatasetTracker/${hillsKey}/listSourceInputs`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sourceId: src }),
-        },
-      ).then((res) => res.json())) as { archiveIds: string[] };
-      const arc = (await fetch(
-        `${ingress}/InputArchive/${srcPage.archiveIds[0]}/status`,
-      ).then((res) => res.json())) as InputArchiveStatus;
-      assert.equal(arc.cleanupEligible, true);
-    }
+    await until("every input to be deleted", () =>
+      [pinalDb, hillsDb].every((db) =>
+        db
+          .select()
+          .from(records)
+          .all()
+          .every((record) => record.cleanupPhase === "deleted"),
+      ),
+    );
+    assert.equal(hillsDb.select().from(datasets).get()?.status, "completed");
   },
 );
 
@@ -845,10 +655,7 @@ const smokeSchemaDir = process.env.ELEPHANT_SCHEMA_CACHE_DIR;
 test(
   "pinned offline real elephant-cli smoke exercises multi-source prepare assemble -> transform -> validate -> durable handoff and deterministic replay",
   {
-    skip:
-      !smokeCliBin ||
-      !smokeSchemaDir ||
-      "joined datasets run end to end again once fetching and transforms use the county database",
+    skip: !smokeCliBin || !smokeSchemaDir,
     timeout: 60000,
   },
   async (t) => {
@@ -998,8 +805,8 @@ export async function assemble({emit,tools,sources,params}) {
       return realCli(args, timeout, { ...smokeEnv, ...env });
     };
 
-    let failHandoffOnce = true;
-    const { c, h } = await setupSharedNode(
+    let crashOnce = true;
+    const { c, h, runtime } = await setupSharedNode(
       root,
       "duval",
       {
@@ -1025,39 +832,32 @@ export async function assemble({emit,tools,sources,params}) {
       },
       hybridCli,
       {
-        beforeInvoke: (service, _key, method) => {
-          if (
-            service === "PublicationHandoff" &&
-            method === "recordOutput" &&
-            failHandoffOnce
-          ) {
-            failHandoffOnce = false;
-            throw Error("simulated crash after real CLI put before handoff");
-          }
+        beforeRun: (service, _key, name) => {
+          if (service !== "RecordWorkflow" || name !== "store-results") return;
+          if (!crashOnce) return;
+          crashOnce = false;
+          throw new TerminalError("stopped after storing the real CLI's ZIP");
         },
       },
     );
 
     await advance(h, c, plan, "roll");
     await advance(h, c, plan, "sales");
-    await assert.rejects(
-      () => drainDispatch(h, { maxSteps: 100 }),
-      /simulated crash after real CLI put/,
+    await drainSent(h, (m) => m.to === "DatasetAssembler");
+    const feed = () => h.invoke("RecordFeeder", "12031", "run", { c, plan });
+    const db = runtime.countyDbs.get("12031");
+    await feed();
+    assert.equal(crashOnce, false);
+    assert.equal(countyRows(db).outputs("County").length, 0);
+    await feed();
+
+    assert.equal(db.select().from(datasets).get()?.status, "completed");
+    const outputs = countyRows(db).outputs("County");
+    assert.equal(outputs.length, 1);
+    const { recordKey, inputKind, assembler } = outputs[0].lineage;
+    assert.deepEqual(
+      [recordKey, inputKind, assembler, outputs[0].configCommit],
+      ["0000060030R", "assembled", "match", pin],
     );
-    await wake(h, c, plan, "dossier", "property", "County");
-    await drainDispatch(h, { maxSteps: 100 });
-
-    const dsKey = datasetTrackerKey("12031", "dossier", pin);
-    const ds = await trackerStatus(h, dsKey);
-    assert.equal(ds.assembly?.status, "completed");
-    assert.equal(ds.counts.readyRecords, 1);
-    assert.equal(ds.counts.transforms.property.completed, 1);
-
-    const out = await outputsPage(h, "12031", "County", pin);
-    assert.equal(out.total, 1);
-    assert.equal(out.items[0].lineage.recordKey, "0000060030R");
-    assert.equal(out.items[0].lineage.inputKind, "assembled");
-    assert.equal(out.items[0].lineage.assembler, "match");
-    assert.equal(out.items[0].configCommit, pin);
   },
 );

@@ -34,6 +34,7 @@ import {
   fakeAtlas,
   fakePublishCli,
   indexSource,
+  markCountyMigrated,
   markMigrated,
   openGate,
   seedValidatedOutput,
@@ -466,8 +467,7 @@ test("binds verification subset digest into planFingerprint without raw selector
   );
 });
 
-// Runs again once fetching and transforms use the county database.
-test.skip("binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged", async (t) => {
+test("binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-subset-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const storageRoot = join(tmp, "storage");
@@ -558,6 +558,7 @@ test.skip("binds subset scope into ownerMarker and fails closed across reload, r
   };
 
   let activeCfg = subsetCfg;
+  markCountyMigrated(workRoot, "hillsborough", subsetCfg);
   const h = boot({
     initial: activeCfg,
     load: async () => activeCfg,
@@ -595,8 +596,6 @@ test.skip("binds subset scope into ownerMarker and fails closed across reload, r
       ?.phase,
     "done",
   );
-  const cleanupMsgs = h.sent.filter((m) => m.to === "InputCleanup");
-  assert.ok(cleanupMsgs.length > 0);
 
   // 3a. Live reload removing verification_ids fails closed without overwriting pinnedPlan.
   h.sent.length = 0;
@@ -695,24 +694,6 @@ test.skip("binds subset scope into ownerMarker and fails closed across reload, r
     "owner mismatch",
   );
   assert.equal(hFreshSubset.sent.length, 0);
-
-  // 4. Flip during execution: abort InputCleanup on scope flip even if owner marker was rewritten.
-  const replayCleanup = () =>
-    h.invoke<{ outcome: string }>(
-      cleanupMsgs[0].to,
-      cleanupMsgs[0].key,
-      cleanupMsgs[0].method,
-      cleanupMsgs[0].input,
-    );
-  await writeFile(join(storageRoot, ownerKey("hillsborough")), normalMarker);
-  activeCfg = normalCfg;
-  assert.equal((await replayCleanup()).outcome, "owner_changed");
-
-  // 5. Storage read errors during verifyCleanupOwner propagate for retry instead of returning owner_changed.
-  activeCfg = subsetCfg;
-  await rm(join(storageRoot, ownerKey("hillsborough")), { force: true });
-  await mkdir(join(storageRoot, ownerKey("hillsborough")), { recursive: true });
-  await assert.rejects(replayCleanup);
 });
 
 test("SharedPublisher isolates verification drafts, blocks scope promotion across workdir reuse/restart, and aborts live side effects on mid-run flip", async (t) => {

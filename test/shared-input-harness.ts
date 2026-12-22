@@ -444,6 +444,13 @@ export function markMigrated(root: string, target: CanonicalCounty) {
   db.$client.close();
 }
 
+/** The same for a county of the configuration. */
+export const markCountyMigrated = (root: string, name: string, cfg: Config) =>
+  markMigrated(root, {
+    state: cfg.counties[name].state,
+    ...canonicalCounty(name, cfg.counties[name]),
+  });
+
 export async function setupSharedNode(
   root: string,
   countyName: string,
@@ -471,7 +478,7 @@ export async function setupSharedNode(
     ...(cfg.counties[countyName] as SharedInputCountyConfig),
     county: countyName,
   };
-  markMigrated(root, { state: c.state, ...canonicalCounty(countyName, c) });
+  markCountyMigrated(root, countyName, cfg);
   const runtime = services(
     cfg,
     "http://127.0.0.1:18080",
