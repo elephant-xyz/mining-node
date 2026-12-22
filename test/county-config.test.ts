@@ -15,7 +15,7 @@ import {
 } from "../src/config.ts";
 import { countyDbs } from "../src/county-db.ts";
 import { resolveCounty } from "../src/fips.ts";
-import { heartbeatFor, heartbeats } from "../src/heartbeat.ts";
+import { HEARTBEAT_URL, heartbeatFor, heartbeats } from "../src/heartbeat.ts";
 import { prepareCounty } from "../src/prepare-cli.ts";
 import { dryRunCounty } from "../src/publish-cli.ts";
 import { publishCounty } from "../src/publish-run.ts";
@@ -699,7 +699,7 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
   const raw = JSON.stringify({
     nodeId: "studio",
     storage: { provider: "filesystem", root },
-    heartbeat: { url: "https://hb.example.org/send", ipAddress: "203.0.113.7" },
+    heartbeat: { ipAddress: "203.0.113.7" },
     counties: {
       pinal: {
         enabled: true,
@@ -806,10 +806,9 @@ test("never falls back to legacy pipelines, publishing, or Mortgage heartbeats f
     "http://ingress",
     async () => cfg,
     countyDbs(root),
-    "key",
     (async (url: string | URL, init?: RequestInit) => {
       const rawUrl = String(url);
-      if (rawUrl === "https://hb.example.org/send") {
+      if (rawUrl === HEARTBEAT_URL) {
         const body = JSON.parse(String(init?.body)) as {
           input: { county: string; data_group: string; status: string };
         };

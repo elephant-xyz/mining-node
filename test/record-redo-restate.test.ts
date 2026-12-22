@@ -23,7 +23,7 @@ import {
   requests,
   steps,
 } from "../src/county-schema.ts";
-import { heartbeats, type Heartbeat } from "../src/heartbeat.ts";
+import { HEARTBEAT_URL, heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import { sourceRecordKey } from "../src/input-state.ts";
 import type {
   RedoPreview,
@@ -81,7 +81,7 @@ async function pinalNode(t: TestContext, parcels: string[]) {
         nodeId: "studio",
         platform: false,
         storage: { provider: "filesystem", root },
-        heartbeat: { url: "https://beats.example.org", ipAddress: "10.0.0.1" },
+        heartbeat: { ipAddress: "10.0.0.1" },
         counties: {
           pinal: {
             enabled: true,
@@ -198,10 +198,8 @@ async function pinalNode(t: TestContext, parcels: string[]) {
         async () =>
           readConfig(await readFile(join(root, "config.yaml"), "utf8")),
         databases,
-        "key",
         async (url, init) => {
-          if (!String(url).startsWith("https://beats."))
-            return fetch(url, init);
+          if (url !== HEARTBEAT_URL) return fetch(url, init);
           const { input } = JSON.parse(String(init!.body)) as {
             input: Heartbeat;
           };
