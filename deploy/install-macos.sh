@@ -39,11 +39,13 @@ agent() {
   plutil -insert RunAtLoad -bool YES "$plist"
   plutil -insert KeepAlive -bool YES "$plist"
   plutil -insert ThrottleInterval -integer 15 "$plist"
-  plutil -lint "$plist"
+  plutil -lint "$plist" >/dev/null
   launchctl bootstrap "$domain" "$plist"
 }
 agent restate "$root/bin/restate-server" -c "$root/server.toml" --no-logo --log-filter warn
-curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:19070/health >/dev/null
+# Waits quietly while Restate starts: each refused attempt is expected.
+curl -fs --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:19070/health >/dev/null ||
+  { echo "Restate did not start. See $root/logs/xyz.elephant.miner.restate.log"; exit 1; }
 # The node's own IPFS node. elephant-cli uploads the CAR and tables to it.
 bash "$(dirname "$0")/install-kubo-macos.sh"
 # Atlas pull requests use the GitHub CLI's login, read each time the node starts.

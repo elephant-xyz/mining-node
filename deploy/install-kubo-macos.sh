@@ -36,10 +36,12 @@ if [ ! -e "$plist" ]; then
   plutil -insert RunAtLoad -bool YES "$plist"
   plutil -insert KeepAlive -bool YES "$plist"
   plutil -insert ThrottleInterval -integer 15 "$plist"
-  plutil -lint "$plist"
+  plutil -lint "$plist" >/dev/null
   launchctl bootstrap "$domain" "$plist"
 fi
-curl -fsS -X POST --retry 30 --retry-connrefused --retry-delay 1 "$api/api/v0/id" >/dev/null
+# Waits quietly while Kubo starts: each refused attempt is expected.
+curl -fs -X POST --retry 30 --retry-connrefused --retry-delay 1 "$api/api/v0/id" >/dev/null ||
+  { echo "The IPFS node did not start. See $root/logs/xyz.elephant.miner.ipfs.log"; exit 1; }
 # An installed miner uploads to this node from its next start.
 node_plist="$agents/xyz.elephant.miner.node.plist"
 if [ -e "$node_plist" ]; then

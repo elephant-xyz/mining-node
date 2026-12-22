@@ -18,7 +18,7 @@ You need a Mac, a GitHub account with write access to `elephant-xyz/atlas`, and 
 3. **Answer its questions as they come.** Steps that are already done on your Mac are skipped.
    - **Mac password:** asked only if Homebrew has to be installed. Nothing appears while you type it; type it anyway and press <kbd>Return</kbd>.
    - **GitHub sign-in:** asked only if you are not signed in yet. If it asks to authenticate Git with your GitHub credentials, press <kbd>Return</kbd> for yes. Choose `Login with a web browser`, copy the one-time code it shows and press <kbd>Return</kbd>. In the browser page that opens, paste the code and approve. (Or choose `Paste an authentication token` and paste a token with the `repo` scope.)
-4. **Wait for `==> Installed`.** It takes a few minutes. It prints the node's name, such as `samans-macbook-pro-2aabcc`: give that name to whoever assigns your counties. Lines such as `curl: (7) Failed to connect` while the node starts are normal.
+4. **Wait for `==> Installed`.** It takes a few minutes. It prints the node's name, such as `samans-macbook-pro-2aabcc`: give that name to whoever assigns your counties.
 5. **Check it is running.** In the same Terminal window, paste:
 
    ```sh
