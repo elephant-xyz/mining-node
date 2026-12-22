@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, asc, eq, getTableName, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
-import { adoptConfig } from "../src/config-change.ts";
+import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
   isCurrentVersion,
   openCountyDb,
@@ -1254,4 +1254,11 @@ test("after the one-time migration a county takes over the work of its older ver
   addRecord(db, sacramento, "assessor", "9");
   await pass();
   assert.equal(workUnder(db, B).records.length, 4);
+});
+
+test("a database that cannot be read does not count as switched", () => {
+  const get = () => {
+    throw Error("disk I/O error");
+  };
+  assert.equal(neverAdopted({ migrated: () => true, get }, FIPS), true);
 });

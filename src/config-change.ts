@@ -133,9 +133,10 @@ export function neverAdopted(
       migrated(fips) && !get(fips).select().from(county).get()?.configCommit
     );
   } catch (e) {
-    // Whoever needs this database says so; other counties go on.
+    // Going on might fetch old work again. The switch reports what is wrong and
+    // holds this county only; repeating it changes nothing.
     console.error(fips, "never-adopted", errText(e));
-    return false;
+    return true;
   }
 }
 
