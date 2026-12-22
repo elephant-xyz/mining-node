@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import { and, eq } from "drizzle-orm";
+import { and, eq, max } from "drizzle-orm";
 import { pathFor } from "./archive.ts";
 import { inspectArtifactFile, type ArtifactStore } from "./artifact-store.ts";
 import {
@@ -224,7 +224,19 @@ export function fetchRecord(deps: FetchDeps) {
         if (known && known.recordKey !== recordKey)
           throw Error("Conflicting record for archive " + archiveId);
         const { location, sha256, bytes } = got.archive;
-        if (!known)
+        if (!known) {
+          // Joins page through records by this time, so one that took long to
+          // save must not land before a page that was already read.
+          const last = tx
+            .select({ at: max(records.registeredAt) })
+            .from(records)
+            .where(
+              and(
+                eq(records.sourceId, sourceId),
+                eq(records.configCommit, configCommit),
+              ),
+            )
+            .get();
           tx.insert(records)
             .values({
               archiveId,
@@ -238,9 +250,10 @@ export function fetchRecord(deps: FetchDeps) {
               location,
               sha256,
               bytes,
-              registeredAt: at,
+              registeredAt: Math.max(at, (last?.at ?? 0) + 1),
             })
             .run();
+        }
         // Once its ZIP is being deleted, a record can take no more readers.
         if (!known?.cleanupPhase)
           tx.insert(steps)

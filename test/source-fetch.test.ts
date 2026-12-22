@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { gt } from "drizzle-orm";
+import { gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
@@ -475,6 +475,35 @@ test("saving a record twice changes nothing, and a record whose ZIP is being del
   assert.equal(n.db.select().from(requests).all().length, 0);
 });
 
+test("records sort in the order they were saved, however long a save took", async (t) => {
+  const others = Promise.withResolvers<void>();
+  let saves = 0;
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4", "5", "6"],
+    source: { pacing: { minGapMs: 100, concurrency: 2 } },
+    hooks: {
+      beforeRun: async (service, _key, name) => {
+        if (service !== "FetchRecord" || name !== "save") return;
+        if (++saves === 1) return others.promise;
+        n.h.advanceClock(10);
+        if (saves === 6) others.resolve();
+      },
+    },
+  });
+  await n.advance();
+  const ids = n.db.select({ id: records.archiveId }).from(records);
+  const saved = ids.orderBy(sql`rowid`).all();
+  assert.equal(saved.length, 6);
+  assert.deepEqual(
+    n.db
+      .select({ id: records.archiveId })
+      .from(records)
+      .orderBy(records.registeredAt, records.archiveId)
+      .all(),
+    saved,
+  );
+});
+
 test("a county that has not been migrated is left alone", async (t) => {
   const n = await pinal(t, { ids: ["1"] });
   const root = await tmpRoot(t, "unmigrated-");
@@ -682,7 +711,11 @@ test("a bulk source is one fetch, and a joined dataset is dispatched once its la
   const n = await pinal(t, { ids: ["1", "2"], source: { batchSize: 1 } });
   const assemblies = () => n.h.sent.filter((m) => m.to === "DatasetAssembler");
   const saved = () => n.db.select().from(datasets).get();
-  await advanceSource(n.h, n.c, joined, "roll");
+  // Before the county also asked for its Tax group.
+  const { tax: _tax, ...transforms } = joined.transforms;
+  const { Tax: _Tax, ...publications } = joined.publications;
+  const earlier = { ...joined, transforms, publications };
+  await advanceSource(n.h, n.c, earlier, "roll");
   const roll = await n.h.invoke<SourceWorkerStatus>(
     "SourceWorker",
     "pinal~roll",
@@ -707,6 +740,13 @@ test("a bulk source is one fetch, and a joined dataset is dispatched once its la
     "roll",
   ]);
   assert.equal(saved()!.status, "ready");
+  assert.deepEqual(saved()!.sources, ["assessor", "roll"]);
+  assert.deepEqual(
+    saved()!
+      .transforms.map((target) => target.publicationGroup)
+      .sort(),
+    ["County", "Sales History", "Tax"],
+  );
   assert.deepEqual(
     assemblies().map(({ key, input }) => [key, input]),
     [

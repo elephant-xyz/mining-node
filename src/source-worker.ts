@@ -212,6 +212,8 @@ function completeSource(
       const waiting = !known?.status || known.status === "waiting";
       const next = {
         completedSources,
+        // The county can ask for more data groups under the same config.
+        transforms,
         ...(waiting
           ? { status: ready ? ("ready" as const) : ("waiting" as const) }
           : {}),
@@ -222,7 +224,6 @@ function completeSource(
           datasetId,
           configCommit,
           sources,
-          transforms,
           assembler: assemble,
           attempts: 0,
           ...next,
