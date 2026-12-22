@@ -2243,11 +2243,13 @@ test(
       [[D, 15, 15]],
     );
     // The outputs of both versions are listed first, without a gap.
-    for (const [, made, last, before] of all(
+    const groups = all(
       `SELECT publication_group, count(*), max(position),
         sum(config_commit = '${A}') FROM publications
         WHERE listed_under = '${D}' GROUP BY 1`,
-    )) {
+    );
+    assert.equal(groups.length, 3);
+    for (const [, made, last, before] of groups) {
       assert.equal(last, Number(made) - 1);
       assert.ok(Number(before) >= 3);
     }
