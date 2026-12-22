@@ -1302,12 +1302,7 @@ export function services(
           if (cliConfigs && autoEnabled) {
             // 1. Auto-pull cli-configurations updates for running dataGroups counties.
             for (const [name, c] of Object.entries(cfg.counties)) {
-              if (
-                !c.enabled ||
-                !isSharedInputCounty(c) ||
-                c.publish?.verificationId
-              )
-                continue;
+              if (!c.enabled || !isSharedInputCounty(c)) continue;
               let fingerprint: string;
               try {
                 fingerprint = planFingerprint(name, c);

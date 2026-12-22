@@ -128,7 +128,6 @@ function isEligibleLegacyEntry(
 ): CanonicalCounty | null {
   if (!c.enabled) return null;
   if (c.owner !== cfg.nodeId) return null;
-  if (c.publish?.verificationId) return null;
   // Custom local workflow ZIPs do not come from cli-configurations.
   if (c.prepare && !c.prepare.source) return null;
   // CLI prepare in dataGroups mode rejects camoucat and SSM login.
@@ -367,12 +366,14 @@ function buildPublishOverride(
     dryRun: e.config.publish?.dryRun ?? true,
     allowReplace: e.config.publish?.allowReplace ?? false,
     atlasRepo: e.config.publish?.atlasRepo ?? "elephant-xyz/atlas",
+    verificationId: e.config.publish?.verificationId,
   }));
   if (
     !sameValue(states.map((s) => s.enabled)) ||
     !sameValue(states.map((s) => s.dryRun)) ||
     !sameValue(states.map((s) => s.allowReplace)) ||
-    !sameValue(states.map((s) => s.atlasRepo))
+    !sameValue(states.map((s) => s.atlasRepo)) ||
+    !sameValue(states.map((s) => s.verificationId))
   )
     return { ok: false };
   const pubs = entries
@@ -387,6 +388,8 @@ function buildPublishOverride(
     allowReplace: states[0].allowReplace,
     timeoutMs: Math.max(...pubs.map((p) => p.timeoutMs)),
   };
+  if (states[0].verificationId)
+    publish.verificationId = states[0].verificationId;
   if (schedule) publish.schedule = schedule;
   if (pubs.some((p) => p.onBackfillEnd)) publish.onBackfillEnd = true;
   return { ok: true, publish };
