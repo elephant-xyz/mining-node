@@ -14,7 +14,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createArtifactStore } from "../src/artifact-store.ts";
+import {
+  createArtifactStore,
+  createDirFsyncer,
+} from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records } from "../src/county-schema.ts";
@@ -889,4 +892,57 @@ test("staged artifact tampering after inspection fails before commit", async (t)
       access(join(root, "tamper-fs", sourceArtifactKey(tamperParams))),
     );
   }
+});
+
+test("createDirFsyncer coalesces concurrent callers into one follow-up sync without breaking durability or isolating errors", async () => {
+  const gates: { dir: string; gate: PromiseWithResolvers<void> }[] = [];
+  const fsync = createDirFsyncer(async (dir) => {
+    const gate = Promise.withResolvers<void>();
+    gates.push({ dir, gate });
+    await gate.promise;
+  });
+
+  // First caller starts sync #1 immediately; 3 callers arriving during sync #1
+  // must wait for a single follow-up sync #2 (not resolve on sync #1).
+  const first = fsync("/tmp/a");
+  const batch = [fsync("/tmp/a/."), fsync("/tmp/a"), fsync("/tmp/a")];
+  // A different directory runs in parallel without waiting for /tmp/a.
+  const other = fsync("/tmp/b");
+  assert.equal(gates.length, 2);
+  assert.equal(gates[0].dir, "/tmp/a");
+  assert.equal(gates[1].dir, "/tmp/b");
+
+  let batchDone = false;
+  void Promise.all(batch).then(
+    () => {
+      batchDone = true;
+    },
+    () => {},
+  );
+
+  gates[0].gate.resolve();
+  await first;
+  assert.equal(batchDone, false, "waiters must not resolve on an earlier sync");
+  assert.equal(gates.length, 3);
+  assert.equal(gates[2].dir, "/tmp/a");
+
+  // Error on sync #2 rejects only that batch; a caller queued during sync #2
+  // still gets sync #3 and succeeds independently.
+  const afterFailure = fsync("/tmp/a");
+  gates[2].gate.reject(new Error("boom"));
+  for (const p of batch) await assert.rejects(p, /boom/);
+
+  assert.equal(gates.length, 4);
+  assert.equal(gates[3].dir, "/tmp/a");
+  gates[3].gate.resolve();
+  await afterFailure;
+
+  gates[1].gate.resolve();
+  await other;
+
+  // After draining to idle, the next call starts immediately again.
+  const fresh = fsync("/tmp/a");
+  assert.equal(gates.length, 5);
+  gates[4].gate.resolve();
+  await fresh;
 });

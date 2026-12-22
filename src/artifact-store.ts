@@ -68,7 +68,7 @@ async function streamToTemp(
   return { sha256: hash.digest("hex"), bytes };
 }
 
-export async function fsyncDir(dir: string) {
+async function syncDirOnce(dir: string) {
   const fh = await open(dir, "r");
   try {
     await fh.sync();
@@ -76,6 +76,47 @@ export async function fsyncDir(dir: string) {
     await fh.close();
   }
 }
+
+/**
+ * Coalesces concurrent directory fsyncs with two-phase group commit: callers
+ * arriving while a sync is already running share one follow-up sync that starts
+ * strictly after they arrived, so every caller's prior link/rename is durable.
+ */
+export function createDirFsyncer(
+  sync: (dir: string) => Promise<void> = syncDirOnce,
+) {
+  type Slot = { pending?: PromiseWithResolvers<void> };
+  const active = new Map<string, Slot>();
+  return function fsyncDir(dir: string): Promise<void> {
+    const key = resolve(dir);
+    const existing = active.get(key);
+    if (existing) {
+      existing.pending ??= Promise.withResolvers<void>();
+      return existing.pending.promise;
+    }
+    const slot: Slot = {};
+    active.set(key, slot);
+    const run = async () => {
+      try {
+        await sync(key);
+      } finally {
+        if (slot.pending) {
+          const batch = slot.pending;
+          delete slot.pending;
+          void run().then(
+            () => batch.resolve(),
+            (err) => batch.reject(err),
+          );
+        } else {
+          active.delete(key);
+        }
+      }
+    };
+    return run();
+  };
+}
+
+export const fsyncDir = createDirFsyncer();
 
 export class MissingArtifact extends Error {}
 
@@ -221,9 +262,6 @@ function filesystemBackend(root: string): StorageBackend {
           return { alreadyMissing: true };
         throw e;
       }
-      await fsyncDir(dirname(checkedTarget)).catch((e) => {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      });
       return { alreadyMissing: false };
     },
   };
