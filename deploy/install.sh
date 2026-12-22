@@ -42,6 +42,8 @@ install_homebrew() {
   command -v brew >/dev/null || brew_env
   command -v brew >/dev/null && return
   say "Installing Homebrew"
+  id -Gn | tr ' ' '\n' | grep -qx admin ||
+    fail "Installing Homebrew needs an administrator account on this Mac. Sign in as one, or ask an administrator to install Homebrew from https://brew.sh, then run this again."
   has_tty || fail "Homebrew is needed. Install it from https://brew.sh, then run this again."
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty
   brew_env
@@ -165,6 +167,19 @@ write_config() {
     "$node_id" "$root" >"$root/config.yaml"
 }
 
+# Settings of this Mac that would stop the node, which only its user can change.
+mac_checks() {
+  case "$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null)" in
+  *"State = 1"*)
+    warn "The macOS firewall is on. If macOS asks whether \"ipfs\" may accept incoming" \
+      "network connections, click Allow: gateways fetch what the node publishes from it." ;;
+  *"State = 2"*)
+    warn "The macOS firewall blocks all incoming connections, so gateways cannot fetch what" \
+      "the node publishes. In System Settings > Network > Firewall > Options, turn off" \
+      "\"Block all incoming connections\"." ;;
+  esac
+}
+
 main() {
   [ "$(uname -s)" = Darwin ] || fail "This installer is for macOS."
   umask 077
@@ -206,6 +221,7 @@ main() {
   say "Starting the node"
   (cd "$tmp/source" && bash deploy/install-macos.sh)
 
+  mac_checks
   say "Installed"
   cat <<EOF
 The node runs now and after every login, and updates itself.
@@ -216,6 +232,9 @@ The node runs now and after every login, and updates itself.
   Add a county:    put its settings in $root/counties/<name>.yaml
   Start a county:  $root/bin/elephant-miner start <name>
   Logs:            $root/logs/
+
+If macOS shows "Background Items Added", leave them on: System Settings >
+General > Login Items must allow restate-server, ipfs and node.
 
 Run the node on office or home internet, not a phone hotspot: gateways must
 reach its IPFS node to fetch what it publishes.
