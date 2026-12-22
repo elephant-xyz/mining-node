@@ -172,12 +172,15 @@ export function fetchRecord(deps: FetchDeps) {
             ? { outcome: "stopped", stopped }
             : failed(short(result.report));
         }
-        try {
-          await inspectArtifactFile(zip, "fetched ZIP");
-        } catch (e) {
-          return failed(String(e));
-        }
-        const { archive } = await deps.artifacts.putSourceArchive(key, zip);
+        const inspected = await inspectArtifactFile(zip, "fetched ZIP").catch(
+          (e) => failed(String(e)),
+        );
+        if ("outcome" in inspected) return inspected;
+        const { archive } = await deps.artifacts.putSourceArchive(
+          key,
+          zip,
+          inspected,
+        );
         return { outcome: "fetched", archive };
       },
     );

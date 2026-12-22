@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gt } from "drizzle-orm";
@@ -253,6 +253,21 @@ test("a failed row keeps its error, waits out its own back-off, and goes after n
   assert.equal(done.listDone, true);
   assert.equal(done.error, undefined);
   assert.deepEqual(done.retries, []);
+});
+
+test("a fetch that reports success without a ZIP is a failed row", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1"],
+    fetch: async (_row, args) => {
+      await rm(cliFlag(args, "--output-zip"));
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advance();
+  assert.deepEqual(n.db.select().from(records).all(), []);
+  const row = n.db.select().from(requests).get();
+  assert.equal(row?.attempts, 1);
+  assert.match(row?.lastError ?? "", /ZIP|ENOENT/);
 });
 
 test("a push-back from the site starts nothing new and is not held against the rows in flight", async (t) => {
