@@ -309,7 +309,13 @@ await start({
 });
 `,
     );
-    const saved = () => n.db.select().from(records).all();
+    // Without the count of transform runs, which goes on meanwhile.
+    const saved = () =>
+      n.db
+        .select()
+        .from(records)
+        .all()
+        .map(({ runs: _runs, ...record }) => record);
     const fetched = async () =>
       (await readFile(log, "utf8")).split("\n").filter(Boolean);
 

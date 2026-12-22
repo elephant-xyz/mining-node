@@ -59,7 +59,10 @@ export async function start({
   // Before anything can use a county's tables. A failure ends this start, and
   // the supervisor restores the previous release.
   await upgradeCountyDbs(workRoot(serviceOptions), serviceOptions?.diskProbe);
-  const runtime = services(initial, ingress, load, serviceOptions);
+  const runtime = services(initial, ingress, load, {
+    admin,
+    ...serviceOptions,
+  });
   const server = createServer(
     r.createEndpointHandler({ services: runtime.definitions }),
   );

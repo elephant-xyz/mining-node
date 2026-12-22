@@ -27,6 +27,7 @@ import {
   type PinnedCountyPlan,
 } from "./county-plan.ts";
 import { configSwitcher, neverAdopted } from "./config-change.ts";
+import { countyDatabase } from "./county-migration.ts";
 import { canonicalCounty } from "./fips.ts";
 import { ledger, type Lane, type Outcome } from "./ledger.ts";
 import { planBatch } from "./batch.ts";
@@ -107,6 +108,8 @@ type Progress = {
 type Gap = { slice: Slice; attempt: number; reasons: string[]; due: number };
 export type ServiceOptions = {
   root?: string;
+  /** Restate's admin address, for the one-time county migration. */
+  admin?: string;
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   atlas?: AtlasClient;
@@ -687,6 +690,12 @@ export function services(
       }
     });
   }
+  const migration = countyDatabase({
+    admin: options?.admin,
+    root,
+    storage: initial.storage,
+    migrated: (ctx) => ctx.objectSendClient(fleet, initial.nodeId).reconcile(),
+  });
   // A single queued pass observes all the completions ahead of it.
   async function queueReconcile(ctx: r.ObjectContext): Promise<void> {
     if (await ctx.get("queued")) return;
@@ -869,6 +878,41 @@ export function services(
             if (scopeConflict) {
               counties[name] =
                 "config error: verification subset scope changed; use dedicated storage, state, Restate instance, and working directory";
+              continue;
+            }
+
+            const { fips } = canonical;
+            const migrated =
+              !options?.admin ||
+              (await ctx.run("migrated:" + name, async () => {
+                try {
+                  return countyMigrated(root, fips);
+                } catch {
+                  return false; // The migration reports what is wrong.
+                }
+              }));
+            if (!migrated) {
+              // Stopped workers never report back, so free their places.
+              const held = ["busy:cli:", "after:"].flatMap((prefix) => [
+                `${prefix}source:${name}~`,
+                `${prefix}publish:${fips}~`,
+              ]);
+              for (const key of await ctx.stateKeys())
+                if (held.some((prefix) => key.startsWith(prefix)))
+                  ctx.clear(key);
+              // After one whole pass of this version, so that a release which
+              // fails its startup check is rolled back with nothing moved.
+              // The release before leaves this version too, with "draining".
+              const last = await ctx.get<{
+                version?: string;
+                draining?: boolean;
+              }>("status");
+              if (last?.version === runningVersion && !last.draining)
+                ctx.objectSendClient(migration.definition, fips).migrate({
+                  county: { state: c.state, ...canonical },
+                  requestedAt: now,
+                });
+              counties[name] = "migrating";
               continue;
             }
 
@@ -1230,11 +1274,13 @@ export function services(
       inputCleanup,
       publicationHandoff,
       sharedPub,
+      migration.definition,
       gc.collector,
       gc.sweep,
     ],
     countyDbs: databases,
     close: async () => {
+      await migration.close();
       await Promise.all(runners.map((runner) => runner.close()));
       databases.close();
     },
