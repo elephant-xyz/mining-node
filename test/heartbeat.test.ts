@@ -204,7 +204,7 @@ test("config accepts heartbeat settings and FIPS, and rejects bad values", () =>
   );
 });
 
-test("send with the key header, skip without a key, and stop after one STOPPED", async (t) => {
+test("send without a key, add the key header when one is set, and stop after one STOPPED", async (t) => {
   const cfg = {
     nodeId: "studio",
     heartbeat: {
@@ -240,8 +240,9 @@ test("send with the key header, skip without a key, and stop after one STOPPED",
       undefined,
       fake,
     )(),
-    [],
+    [{ county: "dallas", status: "RUNNING", http: 200 }],
   );
+  assert.equal("x-api-key" in sent.pop()!.headers, false);
   const dir = await mkdtemp(join(tmpdir(), "merge-log-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const merges = mergeLog(dir);

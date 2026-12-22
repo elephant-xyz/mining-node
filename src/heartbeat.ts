@@ -1075,7 +1075,7 @@ export function heartbeats(
   return async function beat() {
     const cfg = await load();
     const hb = cfg.heartbeat;
-    if (!hb || !key) return [];
+    if (!hb) return [];
     const ip = hb.ipAddress ?? (await detect());
     if (!ip) return [];
     const fleet = await read<FleetStatus>(
@@ -1094,7 +1094,10 @@ export function heartbeats(
       try {
         const res = await send(hb.url, {
           method: "POST",
-          headers: { "content-type": "application/json", "x-api-key": key },
+          headers: {
+            "content-type": "application/json",
+            ...(key && { "x-api-key": key }),
+          },
           body: JSON.stringify({ input: body }),
           signal: AbortSignal.timeout(30000),
         });

@@ -440,8 +440,9 @@ const schema = z.strictObject({
   platform: z.union([z.boolean(), updatesSchema]).optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
-  // Send a status heartbeat per county. The API key comes from the
-  // HEARTBEAT_API_KEY environment variable, never from this file.
+  // Send a status heartbeat per county. The endpoint needs no key. One that
+  // does gets it from the HEARTBEAT_API_KEY environment variable, never from
+  // this file.
   heartbeat: z
     .strictObject({
       url: z.url({ protocol: /^https$/ }),
