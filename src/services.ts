@@ -62,12 +62,14 @@ import {
   datasetTrackerKey,
   inputArchive,
 } from "./input-state.ts";
-import { inputCleanup, type InputCleanupRequest } from "./input-cleanup.ts";
+import { inputCleanup } from "./input-cleanup.ts";
 import {
   datasetAssembler,
+  type AssemblyRunInput,
+} from "./dataset-assembler.ts";
+import {
   transformWorker,
   transformWorkerKey,
-  type AssemblyRunInput,
   type TransformWakeInput,
 } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
@@ -552,8 +554,6 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
-  const dispatchCleanup = (ctx: r.ObjectContext, msg: InputCleanupRequest) =>
-    ctx.objectSendClient(inputCleanup, msg.archiveId).cleanup(msg);
   const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
     ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
   const recordDeps = {
@@ -592,10 +592,14 @@ export function services(
   const assembler = datasetAssembler({
     root,
     artifacts,
+    countyDb,
     verify,
     resolve: resolveSharedCli,
-    dispatchTransform,
-    dispatchCleanup,
+    feedRecords: (ctx, msg) =>
+      ctx.objectSendClient(feeder, msg.plan.fips).run(msg),
+    deleteInput: async () => {
+      throw Error("Input deletion is not connected yet");
+    },
   });
   const dispatchAssembly = (ctx: r.ObjectContext, msg: AssemblyRunInput) =>
     ctx
@@ -1007,11 +1011,7 @@ export function services(
                   datasetId,
                   plan.configCommit,
                 );
-                const trackerStatus = await ctx
-                  .objectClient(datasetTracker, tKey)
-                  .status();
-                if (!trackerStatus) continue;
-                if (dataset.assemble && trackerStatus.assemblyReady) {
+                if (dataset.assemble) {
                   const asmStatus = await ctx
                     .objectClient(assembler, tKey)
                     .status();

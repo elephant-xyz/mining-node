@@ -459,7 +459,7 @@ const workerStatus = (
     "status",
   ) as Promise<SourceWorkerStatus>;
 
-// Needs every part on the database: enable once they are joined.
+// Runs again once fetching and transforms use the county database.
 test.skip("SourceWorker wires explicit --source-proxy only to proxied prepare list and fetch (normal and bulk) without leaking to params, env, other sources, assembly, transform, or publish", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-proxy-wire-"));
   t.after(() => rm(root, { recursive: true, force: true }));

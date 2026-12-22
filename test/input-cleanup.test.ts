@@ -711,7 +711,7 @@ async function pumpQueue(
   return ran;
 }
 
-// Needs every part on the database: enable once they are joined.
+// Runs again once fetching and transforms use the county database.
 test.skip("mixed pass-through and explicit assembler retains shared source during slow second fetch, releases source inputs after assembler ack + pass-through, and releases assembled archive after all downstream transforms", async (t) => {
   for (const passThroughFirst of [true, false]) {
     const root = await mkdtemp(
@@ -1742,7 +1742,12 @@ const restateBin = process.env.RESTATE_SERVER;
 // Needs every part on the database: enable once they are joined.
 test.skip(
   "real local Restate automatically cleans up durable source and assembled inputs, reclaims staging, and preserves validated outputs",
-  { skip: !restateBin, timeout: 60000 },
+  {
+    skip:
+      !restateBin ||
+      "runs again once fetching and transforms use the county database",
+    timeout: 60000,
+  },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "cleanup-restate-e2e-"));
     const { port, ingress, admin } = await startRestate(t, restateBin!, root);

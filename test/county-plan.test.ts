@@ -1609,7 +1609,8 @@ process.exit(2);
   await fleet.reconcile(ctx);
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    // The assembler is asked too and waits until its sources are complete.
+    ["franklin~county_roll", `39049~parcels~${COMMIT_A}`],
   );
   const firstAdvance = ctx.sent[0].input;
 
@@ -1676,7 +1677,7 @@ process.exit(2);
   );
   assert.deepEqual(
     ctx.sent.map((s) => s.key),
-    ["franklin~county_roll"],
+    ["franklin~county_roll", `39049~parcels~${COMMIT_B}`],
   );
   await sourceWorker.advance(workerCtx, ctx.sent[0].input);
   assert.equal(preparedRecords.length, 2);

@@ -112,5 +112,7 @@ CREATE TABLE `steps` (
 CREATE UNIQUE INDEX `publications_order` ON `publications` (`publication_group`,`config_commit`,`position`);--> statement-breakpoint
 CREATE INDEX `publications_slot` ON `publications` (`slot_id`);--> statement-breakpoint
 CREATE INDEX `records_source` ON `records` (`source_id`,`config_commit`,`record_key`);--> statement-breakpoint
+CREATE INDEX `records_delivery` ON `records` (`source_id`,`config_commit`,`registered_at`,`archive_id`);--> statement-breakpoint
 CREATE INDEX `records_dataset` ON `records` (`dataset_id`,`config_commit`);--> statement-breakpoint
+CREATE INDEX `records_cleanup` ON `records` (`cleanup_retry_at`) WHERE "records"."cleanup_phase" = 'deleting';--> statement-breakpoint
 CREATE INDEX `steps_progress` ON `steps` (`config_commit`,`consumer_id`,`status`,`next_retry_at`);

@@ -465,7 +465,7 @@ test("binds verification subset digest into planFingerprint without raw selector
   );
 });
 
-// Needs every part on the database: enable once they are joined.
+// Runs again once fetching and transforms use the county database.
 test.skip("binds subset scope into ownerMarker and fails closed across reload, restart, rename, and mid-execution flips while passing selectors unchanged", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "mining-node-verify-subset-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
