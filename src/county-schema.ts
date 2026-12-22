@@ -101,6 +101,8 @@ export const records = sqliteTable(
     registeredAt: integer("registered_at").notNull(),
     /** Finished workflow runs, so a retry gets a fresh workflow key. */
     runs: integer().notNull().default(0),
+    /** Config version of the latest download, if there was more than one. */
+    fetchedCommit: text("fetched_commit"),
     cleanupPhase:
       text("cleanup_phase").$type<
         Extract<InputArchiveCleanupPhase, "deleting" | "deleted">
@@ -153,6 +155,8 @@ export const steps = sqliteTable(
     reprocessedAt: integer("reprocessed_at"),
     updatedAt: integer("updated_at").notNull(),
     completedAt: integer("completed_at"),
+    /** Config version that finished this step, once the county has moved on. */
+    madeCommit: text("made_commit"),
   },
   (t) => [
     primaryKey({ columns: [t.archiveId, t.consumerId] }),
@@ -162,6 +166,34 @@ export const steps = sqliteTable(
       t.status,
       t.nextRetryAt,
     ),
+  ],
+);
+
+/**
+ * Finished steps an operator wants made again, see src/record-redo.ts. The
+ * step itself stays finished until its new result replaces the old one.
+ * A row goes away once that happens; what could not be redone stays here.
+ */
+export const redos = sqliteTable(
+  "redos",
+  {
+    archiveId: text("archive_id").notNull(),
+    consumerId: text("consumer_id").notNull(),
+    /** Pending: waits until the record has been downloaded again. */
+    status: text()
+      .$type<Exclude<ConsumerStatus, "running" | "completed">>()
+      .notNull(),
+    attempts: integer().notNull().default(0),
+    unknownAttempts: integer("unknown_attempts"),
+    reason: text(),
+    lastError: text("last_error"),
+    retryAttempt: integer("retry_attempt"),
+    nextRetryAt: integer("next_retry_at"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.archiveId, t.consumerId] }),
+    index("redos_progress").on(t.consumerId, t.status, t.nextRetryAt),
   ],
 );
 
@@ -218,6 +250,8 @@ export const publications = sqliteTable(
     generation: integer().notNull(),
     cliVersion: text("cli_version").notNull(),
     recordedAt: integer("recorded_at").notNull(),
+    /** Its finished step already had an output, which this one replaces. */
+    redone: integer({ mode: "boolean" }).notNull().default(false),
   },
   (t) => [
     uniqueIndex("publications_order").on(
@@ -226,5 +260,8 @@ export const publications = sqliteTable(
       t.position,
     ),
     index("publications_slot").on(t.slotId),
+    index("publications_redone")
+      .on(t.publicationGroup, t.listedUnder, t.position)
+      .where(sql`${t.redone}`),
   ],
 );

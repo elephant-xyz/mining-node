@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, gte, lt, max } from "drizzle-orm";
+import { and, eq, gte, lt, max, sql } from "drizzle-orm";
 import {
   retireAdoptedZip,
   inspectArtifactFile,
@@ -417,6 +417,24 @@ export function countOutputs(
   return (last ?? -1) + 1;
 }
 
+/** How many of a group's first outputs only replace an earlier one. */
+export const countRedone = (
+  db: CountyDb,
+  group: string,
+  configCommit: string,
+  before?: number,
+) =>
+  db
+    .$count(
+      publications,
+      and(
+        outputsOf(group, configCommit),
+        sql`${publications.redone}`,
+        before === undefined ? undefined : lt(publications.position, before),
+      ),
+    )
+    .sync();
+
 function readOutputs(
   db: CountyDb,
   county: CanonicalCounty,
@@ -788,6 +806,7 @@ export function sharedPublisher(deps: {
           transformId: entry.producer.transformId,
           publicationGroup,
           inputArchiveId: entry.lineage.inputArchiveId,
+          refetchedSha256: entry.lineage.refetchedSha256,
         },
         check,
       );

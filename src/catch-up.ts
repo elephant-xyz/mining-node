@@ -10,11 +10,12 @@ import {
   isNotNull,
   max,
   not,
+  or,
   sql,
   type SQLWrapper,
 } from "drizzle-orm";
 import type { CountyDb } from "./county-db.ts";
-import { records, requests, steps } from "./county-schema.ts";
+import { records, redos, requests, steps } from "./county-schema.ts";
 import {
   storedCommit,
   type SourceArtifactParams,
@@ -43,20 +44,30 @@ export function updateCatchUp(
   archiveIds: string[],
 ) {
   const isAwaited = (archiveId: SQLWrapper) =>
-    exists(
-      tx
-        .select({ one: sql`1` })
-        .from(steps)
-        .where(
-          and(
-            eq(steps.archiveId, archiveId),
-            // The + keeps SQLite off steps_progress: it would read all the
-            // steps of this version for every record.
-            sql`+${steps.configCommit} = ${configCommit}`,
-            eq(steps.status, "pending"),
+    or(
+      exists(
+        tx
+          .select({ one: sql`1` })
+          .from(redos)
+          .where(
+            and(eq(redos.archiveId, archiveId), eq(redos.status, "pending")),
           ),
-        ),
-    );
+      ),
+      exists(
+        tx
+          .select({ one: sql`1` })
+          .from(steps)
+          .where(
+            and(
+              eq(steps.archiveId, archiveId),
+              // The + keeps SQLite off steps_progress: it would read all the
+              // steps of this version for every record.
+              sql`+${steps.configCommit} = ${configCommit}`,
+              eq(steps.status, "pending"),
+            ),
+          ),
+      ),
+    )!;
   tx.delete(requests)
     .where(
       and(
@@ -135,6 +146,7 @@ export function storeCatchUp(
     .set({
       sha256,
       bytes,
+      fetchedCommit: sql`${records.configCommit}`,
       cleanupPhase: null,
       cleanupAttempt: null,
       cleanupAlreadyMissing: null,
@@ -154,6 +166,10 @@ export function storeCatchUp(
         eq(steps.status, "pending"),
       ),
     )
+    .run();
+  tx.update(redos)
+    .set({ status: "ready", updatedAt: now })
+    .where(and(eq(redos.archiveId, archiveId), eq(redos.status, "pending")))
     .run();
   tx.delete(requests).where(eq(requests.archiveId, archiveId)).run();
 }

@@ -33,6 +33,7 @@ import {
 } from "./dataset-dispatch.ts";
 import type { SourceWorkerStatus } from "./source-worker.ts";
 import {
+  countRedone,
   sharedPublisherKey,
   type SharedPublisherStatus,
 } from "./shared-publisher.ts";
@@ -666,13 +667,11 @@ export function heartbeats(
       );
     if (!plan) return withoutStages();
 
-    let migrated: boolean;
+    let db: CountyDb | undefined;
     let progress: RecordProgress | null;
     try {
-      migrated = countyDbs.migrated(plan.fips);
-      progress = migrated
-        ? recordProgress(countyDbs.get(plan.fips), plan)
-        : await oldRecordProgress(plan);
+      if (countyDbs.migrated(plan.fips)) db = countyDbs.get(plan.fips);
+      progress = db ? recordProgress(db, plan) : await oldRecordProgress(plan);
     } catch (e) {
       console.warn("Cannot read the database of", name, String(e));
       return withoutStages(true);
@@ -722,7 +721,7 @@ export function heartbeats(
         ? raw
         : (progress.sources.get(sourceId) ?? null);
     };
-    if (!migrated && !sourceIds.every(validSource)) return withoutStages();
+    if (!db && !sourceIds.every(validSource)) return withoutStages();
 
     const out: { group: string; body: Heartbeat }[] = [];
     for (const group of c.dataGroups) {
@@ -970,9 +969,13 @@ export function heartbeats(
         const mined = pub?.activePin
           ? pub.mined
           : { records: 0, published: 0, pinCursor: 0 };
+        // A redone output is one more for the publisher, but no new record.
+        const redone = (before?: number) =>
+          db ? countRedone(db, group, plan.configCommit, before) : 0;
+        const taken = mined?.pinCursor ?? 0;
         const unIngested = Math.max(
           0,
-          transformDoneCount - (mined?.pinCursor ?? 0),
+          transformDoneCount - (taken - redone(taken)),
         );
         const publishExpected =
           (mined?.records ?? 0) + unIngested + remainingUpstream;
@@ -1012,7 +1015,7 @@ export function heartbeats(
             !pubBusy &&
             pub.stage !== "idle" &&
             pub.stage !== "dry-run" &&
-            pub.pinCursor >= transformDoneCount;
+            pub.pinCursor >= transformDoneCount + redone();
           const nothingToPublish =
             settled &&
             transformRejectedCount === 0 &&
@@ -1062,7 +1065,7 @@ export function heartbeats(
       out.push(makeBeat(group, overallStatus, sourceUrl, stages));
     }
     // Nothing is final until the old progress has been moved and checked.
-    if (!migrated)
+    if (!db)
       for (const { body } of out)
         for (const part of [body, ...Object.values(body.stages!)])
           if (part.status === "COMPLETED") part.status = "RUNNING";

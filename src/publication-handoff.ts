@@ -32,6 +32,8 @@ export type ValidatedOutputLineage = {
   recordKey: string;
   recordIndex?: number;
   inputSha256?: string;
+  /** The same as `inputSha256`, only if the input was downloaded again. */
+  refetchedSha256?: string;
 };
 
 export type RecordValidatedOutputInput = {
@@ -126,6 +128,7 @@ export function validateHandoffInput(
     transformId: input.producer.transformId,
     publicationGroup: input.publicationGroup,
     inputArchiveId: input.lineage.inputArchiveId,
+    refetchedSha256: input.lineage.refetchedSha256,
   };
   const workId = transformOutputKey(artifactParams);
   assertArchiveRef(input.archive, transformArtifactKey(artifactParams));

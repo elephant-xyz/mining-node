@@ -4,6 +4,7 @@ import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import { createArchive, pageCheckpoint, type Row } from "./archive.ts";
 import { createArtifactStore } from "./artifact-store.ts";
+import { recordRedo } from "./record-redo.ts";
 import { createRunner } from "./runner.ts";
 import {
   garbageCollectionConfig,
@@ -549,7 +550,7 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });
-  const readPinnedPlan = (ctx: r.ObjectContext, countyName: string) =>
+  const readPinnedPlan = (ctx: r.ObjectSharedContext, countyName: string) =>
     ctx.objectClient(fleet, initial.nodeId).pinnedPlan(countyName);
   const recordDeps = {
     root,
@@ -573,6 +574,15 @@ export function services(
     storage: initial.storage,
     archive,
     load,
+    readPinnedPlan,
+  });
+  const redo = recordRedo({
+    root,
+    nodeId: initial.nodeId,
+    storage: initial.storage,
+    archive,
+    load,
+    countyDb: databases.get,
     readPinnedPlan,
   });
   const assembler = datasetAssembler({
@@ -1258,6 +1268,7 @@ export function services(
       datasetTracker,
       assembler,
       transforms,
+      redo,
       feeder,
       recordRuns,
       inputCleanup,

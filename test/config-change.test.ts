@@ -322,7 +322,7 @@ function workUnder(db: CountyDb, commit: string) {
       .where(eq(steps.configCommit, commit))
       .orderBy(asc(steps.archiveId), asc(steps.consumerId))
       .all()
-      .map(bare),
+      .map(({ madeCommit: _made, ...step }) => bare(step)),
     outputs: outputsUnder(db, commit).map(
       ({ listedUnder: _listed, ...output }) => output,
     ),

@@ -864,3 +864,36 @@ curl -fsS -X POST -H 'content-type: application/json' \
 
 - **Exact fields:** `requestId` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, unique per distinct operator recovery attempt; replaying the exact same `requestId` and payload under the same active owner, generation, and pinned plan is idempotent and returns `"duplicate": true` even after a repeat rejection/block, while reusing a `requestId` with different fields fails with HTTP `409`), `county`, `owner`, `generation`, `configCommit`, `archiveId`, `expectedStatus` (`"rejected"` or `"blocked"`), and optional `expectedReason`.
 - **Guards and behavior:** Fails closed with HTTP `400` (malformed input/key), `403` (disabled county, owner/generation/storage marker mismatch, or conflicting county ownership), `404` (unknown archive/consumer), `409` (stale/missing/mismatched pinned plan, `requestId` conflict, input already deleted or being deleted, or validated output already present for `(configCommit, slotId)`), `412` (status/reason precondition mismatch), or `503` (the county is still being moved to its database). On success, resets the unknown-error attempt budget to a fresh 3 attempts, resumes a paused transform **only** when `expectedStatus` is `"blocked"` and no other blocked records remain on it (`branchResumed: true`), and immediately starts `RecordFeeder` (`woken: true`) when nothing is blocked.
+
+#### Redoing finished records
+
+A new configuration version never repeats finished work. After a fix in a script, `RecordRedo` makes finished records again with the current one, and only when an operator asks. Start with the preview, which changes nothing:
+
+```bash
+REDO='{
+  "requestId": "tax-fix-1",
+  "county": "pinal",
+  "owner": "studio",
+  "generation": 1,
+  "configCommit": "<40-hex-configCommit>",
+  "transform": "taxes"
+}'
+curl -fsS -X POST -H 'content-type: application/json' -d "$REDO" "$INGRESS/RecordRedo/04021/preview"
+# {"records":15510,"downloads":15102,"withoutInput":0,"unfinished":0}
+```
+
+`records` will be made again, and `downloads` of them need a new download because their input ZIP was cleaned up. The same body starts the redo. Stop it with a `requestId` of its own:
+
+```bash
+curl -fsS -X POST -H 'content-type: application/json' -d "$REDO" "$INGRESS/RecordRedo/04021/start"
+curl -fsS -X POST "$INGRESS/RecordRedo/04021/status"
+curl -fsS -X POST -H 'content-type: application/json' -d "${REDO/tax-fix-1/tax-fix-1-stop}" "$INGRESS/RecordRedo/04021/stop"
+```
+
+- **What is redone:** `"transform"` repeats that one output for completed and skipped records. `"source"` instead downloads the source's records again and then runs all their transforms. Both take only work done under another configuration version than the active one.
+- **Trying it first:** `"recordKeys": ["r-..."]` (up to 1000) limits preview and start to those records. Find the keys with `sqlite3 -readonly data/counties/04021.sqlite "SELECT record_key, row FROM records WHERE row LIKE '%<parcel>%'"`.
+- **While it runs:** new records go first, and downloads obey the usual pacing, site holds and retries. A record keeps counting as finished, and its old output stays published until the new one is validated. If the redo is rejected or skipped, the old output stays for good. `status` reports how much `remaining` there is per transform and lists the first 100 `problems` with their reasons, including failed downloads that will be tried again. Heartbeats don't include redos.
+- **Stopping:** finished redos keep their new output, the rest keep the old one. A stop covers the whole transform or source. Starting again under a new `requestId` picks up what is left and retries what was rejected, skipped or blocked. Records that a source redo has already downloaded again are not downloaded twice, so start their transforms instead.
+- **A blocked redo** pauses the other redos of its transform, never its new records. Start the transform again once the cause is fixed.
+- **Left out:** `withoutInput` counts records whose input is gone and cannot be downloaded again, such as the cleaned-up records of a joined dataset. `unfinished` counts records that a source redo skips because a transform rejected or has not yet finished their last download. That ZIP is kept. A source that feeds a joined dataset is refused with HTTP `409`.
+- **Guards:** as for `reprocess`: HTTP `400` (malformed), `403` (owner, generation or assignment), `404` (unknown transform, source or record key), `409` (another configuration version, a county that is switching to one, or a `requestId` reused with other fields), `503` (county not moved to its database yet). Repeating the same request returns the first answer with `"duplicate": true`.

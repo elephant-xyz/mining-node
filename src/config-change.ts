@@ -384,7 +384,15 @@ function moveSteps(
       ),
     )
     .run();
-  tx.update(steps).set(planned).where(ofOtherVersion).run();
+  const isFinished = inArray(steps.status, ["completed", "skipped"]);
+  tx.update(steps)
+    .set({
+      ...planned,
+      // What finished it, for an operator who wants it made again.
+      madeCommit: sql`CASE WHEN ${isFinished} THEN coalesce(${steps.madeCommit}, ${steps.configCommit}) END`,
+    })
+    .where(ofOtherVersion)
+    .run();
   // A new reader waits if the ZIP was already cleaned up.
   const { transformId, publicationGroup, assembler } = {
     transformId: null,

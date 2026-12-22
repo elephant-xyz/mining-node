@@ -869,7 +869,11 @@ test("a new transform gets deleted ZIPs back into the same records, after every 
   assert.equal(after.cleanupPhase, null);
   assert.deepEqual(
     { ...after, cleanupPhase: "deleted" },
-    { ...before, configCommit: COMMIT_B },
+    {
+      ...before,
+      configCommit: COMMIT_B,
+      fetchedCommit: COMMIT_B,
+    },
   );
   assert.ok(existsSync(join(n.root, before.location)));
   assert.equal(n.db.$count(records).sync(), 5);

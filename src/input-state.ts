@@ -497,6 +497,8 @@ export function transformOutputKey(params: {
   transformId: string;
   publicationGroup: string;
   inputArchiveId: string;
+  /** Set if the input was downloaded again: its output must not clash. */
+  refetchedSha256?: string;
 }): string {
   assertFips(params.fips);
   assertFullCommit(params.configCommit);
@@ -518,6 +520,7 @@ export function transformOutputKey(params: {
       params.transformId,
       params.publicationGroup,
       params.inputArchiveId,
+      ...(params.refetchedSha256 ? [params.refetchedSha256] : []),
     ])
   );
 }

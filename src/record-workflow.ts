@@ -55,6 +55,7 @@ import {
   validateHandoffInput,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
+import { dueRedos, openRedo, storeRedo } from "./record-redo.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const MAX_RUNNING_RECORDS = 8;
@@ -198,6 +199,13 @@ export function nextRecords(
     .limit(limit - found.size)
     .all();
   for (const row of deletions) found.set(row.archiveId, row);
+  // Last, so that a redo never holds up a record that has no output yet.
+  if (found.size < limit)
+    for (const redo of dueRedos(db, plan, active, now, {
+      limit: limit - found.size,
+      running: [...running, ...found.keys()],
+    }))
+      if (found.size < limit) found.set(redo.archiveId, redo);
   return [...found.values()];
 }
 
@@ -228,10 +236,15 @@ function readJob(
         ),
       )
       .all()
+      .concat(dueRedos(db, plan, active, now, { archiveId }))
       .map((s) => s.consumerId),
   );
   return { record, todo: active.filter((p) => runnable.has(p.consumerId)) };
 }
+
+/** Outputs of an input that was downloaded again are told apart by its content. */
+const refetched = ({ fetchedCommit, sha256 }: RecordRow) =>
+  fetchedCommit ? { refetchedSha256: sha256 } : {};
 
 /** Runs the pinned transform, validates its output and stores the ZIP. */
 async function transformRecord(
@@ -342,6 +355,7 @@ async function transformRecord(
         transformId,
         publicationGroup,
         inputArchiveId: archiveId,
+        ...refetched(record),
       },
       outputZip,
     );
@@ -365,6 +379,7 @@ function storeOutput(
   record: RecordRow,
   { datasetId, transformId, publicationGroup }: PlannedTransform,
   result: Extract<TransformResult, { kind: "completed" }>,
+  redone: boolean,
   now: number,
 ) {
   const { archive, scriptPath, scriptSha256, cliVersion } = result;
@@ -378,6 +393,7 @@ function storeOutput(
     recordKey: record.recordKey,
     ...(record.recordIndex !== null ? { recordIndex: record.recordIndex } : {}),
     inputSha256: record.sha256,
+    ...refetched(record),
   };
   const producer = { datasetId, transformId, scriptPath, scriptSha256 };
   const { configCommit } = plan;
@@ -417,6 +433,7 @@ function storeOutput(
       position: _position,
       recordedAt: _recordedAt,
       listedUnder: _listedUnder,
+      redone: _redone,
       ...prior
     } = existing;
     if (!isDeepStrictEqual(prior, output))
@@ -439,13 +456,17 @@ function storeOutput(
       listedUnder: configCommit,
       position: (last ?? -1) + 1,
       recordedAt: now,
+      redone,
     })
     .run();
 }
 
 /** What a step's row becomes after an attempt. */
 function stepAfter(
-  step: typeof steps.$inferSelect,
+  step: Pick<
+    typeof steps.$inferSelect,
+    "attempts" | "retryAttempt" | "unknownAttempts"
+  >,
   result: Exclude<GuardedOutcome<TransformResult>, { outcome: "aborted" }>,
   retryMs: number,
   now: number,
@@ -539,6 +560,10 @@ function storeResults(
           !isCurrentVersion(tx, input.plan.configCommit)
         )
           continue;
+        // A finished step only runs for a redo, which may have been stopped.
+        const isRedo = step.status === "completed" || step.status === "skipped";
+        const redo = isRedo && openRedo(tx, archiveId, planned.consumerId);
+        if (isRedo && !redo) continue;
         if (result.outcome === "ok") {
           // One record is enough to pause a transform. The others that ran at
           // the same time stay as they were and run again after the pause.
@@ -549,17 +574,24 @@ function storeResults(
             continue;
           if (result.value.kind === "completed")
             try {
-              storeOutput(tx, input, record, planned, result.value, now);
+              storeOutput(
+                tx,
+                input,
+                record,
+                planned,
+                result.value,
+                step.status === "completed",
+                now,
+              );
             } catch (e) {
               // A conflicting output fails its own transform, not its siblings.
               if (!(e instanceof r.TerminalError)) throw e;
               result = { outcome: "failed", error: errText(e) };
             }
         }
-        tx.update(steps)
-          .set(stepAfter(step, result, input.c.retryMs, now))
-          .where(at)
-          .run();
+        const after = stepAfter(redo || step, result, input.c.retryMs, now);
+        if (redo) storeRedo(tx, redo, after);
+        else tx.update(steps).set(after).where(at).run();
       }
       tx.update(records)
         .set({ runs: run + 1 })
