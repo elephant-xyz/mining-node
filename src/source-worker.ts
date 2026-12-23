@@ -559,39 +559,40 @@ export function sourceWorker(
         let stopped: SiteStop | undefined;
         let halted: string | undefined;
         if (batched) {
-          if (waiting.length && !deps.onHold() && !(await deps.paused(ctx))) {
+          if (waiting.length && !(await deps.paused(ctx))) {
             const signal = ctx.request().attemptCompletedSignal;
-            const batch = await ctx.run("fetch-batch", async () => {
-              const began = Date.now();
-              const stamp = () => now + (Date.now() - began);
-              const queue = [...waiting];
-              const active = new Map<number, Promise<FetchResult>>();
-              let done = 0;
-              let batchStopped: SiteStop | undefined;
-              let batchHalted: string | undefined;
-              const fill = () => {
-                if (
-                  batchStopped ||
-                  batchHalted ||
-                  signal?.aborted ||
-                  deps.onHold() ||
-                  stamp() - now >= TURN_MS
-                ) {
-                  queue.length = 0;
-                  return;
-                }
-                while (active.size < width && queue.length) {
-                  const recordIndex = queue.shift()!;
-                  active.set(
-                    recordIndex,
-                    fetcher.fetchOne(
-                      { ...input, runId, recordIndex },
-                      { now: stamp, signal },
-                    ),
-                  );
-                }
-              };
-              try {
+            ({ fetched, stopped, halted } = await ctx.run(
+              "fetch-batch",
+              async () => {
+                const began = Date.now();
+                const stamp = () => now + (Date.now() - began);
+                const queue = [...waiting];
+                const active = new Map<number, Promise<FetchResult>>();
+                let done = 0;
+                let batchStopped: SiteStop | undefined;
+                let batchHalted: string | undefined;
+                const fill = () => {
+                  if (
+                    batchStopped ||
+                    batchHalted ||
+                    signal?.aborted ||
+                    deps.onHold() ||
+                    stamp() - now >= TURN_MS
+                  ) {
+                    queue.length = 0;
+                    return;
+                  }
+                  while (active.size < width && queue.length) {
+                    const recordIndex = queue.shift()!;
+                    active.set(
+                      recordIndex,
+                      fetcher.fetchOne(
+                        { ...input, runId, recordIndex },
+                        { now: stamp, signal },
+                      ),
+                    );
+                  }
+                };
                 fill();
                 while (active.size) {
                   const one = await Promise.race(active.values());
@@ -606,24 +607,20 @@ export function sourceWorker(
                     batchStopped = one.stopped;
                   fill();
                 }
-              } finally {
-                await Promise.allSettled(active.values());
-              }
-              return {
-                fetched: done,
-                stopped: batchStopped,
-                halted: batchHalted,
-              };
-            });
-            fetched = batch.fetched;
-            stopped = batch.stopped;
-            halted = batch.halted;
+                return {
+                  fetched: done,
+                  stopped: batchStopped,
+                  halted: batchHalted,
+                };
+              },
+            ));
             if (fetched) {
               if (!catchingUp) s.prepared = (s.prepared ?? 0) + fetched;
               ctx.set("status", { ...s, running: true });
             }
           }
         } else {
+          // ponytail: legacy per-record FetchRecord branch; remove once advance is drained during planned maintenance.
           const active = new Map<number, Promise<FetchResult>>();
           let checked = now;
           for (;;) {

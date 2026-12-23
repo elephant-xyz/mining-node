@@ -341,11 +341,7 @@ export function createRecordFetcher(deps: FetchDeps) {
 
   async function fetchOne(
     input: FetchInput,
-    {
-      now,
-      signal,
-      retryDelayMs = 1000,
-    }: { now: () => number; signal?: AbortSignal; retryDelayMs?: number },
+    { now, signal }: { now: () => number; signal?: AbortSignal },
   ): Promise<FetchResult> {
     const { c, sourceId, sourceProxy, recordIndex } = input;
     const halt = (e: unknown): FetchResult => ({
@@ -366,10 +362,13 @@ export function createRecordFetcher(deps: FetchDeps) {
           attempt < fetchTransportRetry.maxRetryAttempts &&
           !signal?.aborted
         ) {
-          await wait(retryDelayMs * 2 ** (attempt - 1), undefined, {
-            signal,
-            ref: false,
-          }).catch(() => {});
+          await wait(
+            fetchTransportRetry.initialRetryInterval.seconds *
+              1000 *
+              2 ** (attempt - 1),
+            undefined,
+            { signal, ref: false },
+          ).catch(() => {});
           if (signal?.aborted) return halt(e);
           continue;
         }
@@ -391,6 +390,7 @@ export function createRecordFetcher(deps: FetchDeps) {
   return { download, save, fetchOne };
 }
 
+// ponytail: kept for replay of in-flight FetchRecord workflows; remove once drained during planned maintenance.
 export function fetchRecord(deps: FetchDeps) {
   const { download, save } = createRecordFetcher(deps);
   return r.workflow({

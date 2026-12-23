@@ -479,9 +479,7 @@ test("createLocalPacer hydrates once, runs happy path in memory with zero per-re
     calls.push(url);
     return Response.json(null);
   });
-  const local = createLocalPacer("http://localhost", new Map(), {
-    refreshMs: 60_000,
-  });
+  const local = createLocalPacer("http://localhost", new Map(), 60_000);
   const targetA = {
     county: "pinal",
     sourceId: "assessor",
@@ -542,9 +540,7 @@ test("createLocalPacer preserves hydrated crashed leases and writes through 429 
       return Response.json(true);
     },
   );
-  const local = createLocalPacer("http://localhost", new Map(), {
-    refreshMs: 60_000,
-  });
+  const local = createLocalPacer("http://localhost", new Map(), 60_000);
   const target = {
     county: "pinal",
     sourceId: "assessor",
@@ -606,9 +602,7 @@ test("createLocalPacer picks up external Restate cooldowns after refreshMs and f
       return Response.json(true);
     },
   );
-  const local = createLocalPacer("http://localhost", new Map(), {
-    refreshMs: 30,
-  });
+  const local = createLocalPacer("http://localhost", new Map(), 30);
   const target = {
     county: "pinal",
     sourceId: "assessor",
@@ -656,4 +650,60 @@ test("createLocalPacer fails closed when Restate status hydration is unavailable
     async () => {},
   );
   await assert.rejects(() => gate.acquire(), /Pacer unavailable/);
+});
+
+test("createLocalPacer writes through immediately on reaching dailyCap, tolerates checkpoint failures without leaking permits, checkpoints on timer, and clears released foreign leases", async (t) => {
+  const posts: Array<[string, unknown]> = [];
+  let failSync = true;
+  const now = Date.now();
+  const day = Math.floor(now / 86400000);
+  let remoteSite: unknown = {
+    leases: { foreign: now + 60_000 },
+    next: 0,
+    day,
+    count: 0,
+  };
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/status")) return Response.json(remoteSite);
+      if (failSync) return new Response("err", { status: 503 });
+      posts.push([
+        url.replace("http://localhost", ""),
+        init?.body ? JSON.parse(String(init.body)) : null,
+      ]);
+      return Response.json(true);
+    },
+  );
+  const local = createLocalPacer("http://localhost", new Map(), 20, 25);
+  const target = {
+    county: "pinal",
+    sourceId: "assessor",
+    site: "shared",
+    pacing: { minGapMs: 0, concurrency: 2, dailyCap: 2, clearChallenge: 0 },
+  };
+  const gate = local.gate(target, async () => {});
+
+  // Wait >25ms so the first grant triggers the timer-based daily checkpoint.
+  await new Promise((r) => setTimeout(r, 30));
+  // Sync fails (503) — permit must still be returned and NOT leaked.
+  const id1 = await gate.acquire();
+  assert.ok(id1);
+  await gate.release(id1, 200);
+
+  // Foreign lease is released remotely; after refreshMs it must not block our slots.
+  remoteSite = { leases: {}, next: 0, day, count: 0 };
+  failSync = false;
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Second grant reaches dailyCap (2/2) and writes next=tomorrow through immediately.
+  const id2 = await gate.acquire();
+  assert.ok(id2);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/SitePacer/shared/sync");
+  const body = posts[0][1] as { count: number; next: number };
+  assert.equal(body.count, 2);
+  assert.ok(body.next >= (day + 1) * 86400000);
+  await gate.release(id2, 200);
 });

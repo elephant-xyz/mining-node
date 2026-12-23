@@ -307,9 +307,28 @@ export function sitePacer(load: () => Promise<Config>) {
   });
 }
 
-const DEFAULT_REFRESH_MS = 2_000;
 const DAILY_SYNC_EVERY = 25;
 const DAILY_SYNC_MS = 30_000;
+
+async function pacerCall<T>(
+  ingress: string,
+  path: string,
+  body?: object,
+  timeoutMs = 10_000,
+): Promise<T> {
+  const res = await fetch(`${ingress}/${path}`, {
+    ...(body
+      ? {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw Error("Pacer unavailable");
+  return res.json();
+}
 
 type LocalSiteEntry = {
   state?: State;
@@ -328,46 +347,17 @@ type LocalSiteEntry = {
 export function createLocalPacer(
   ingress: string,
   starts: Map<string, Promise<number>>,
-  options?: { refreshMs?: number },
+  refreshMs = 2_000,
+  dailySyncMs = DAILY_SYNC_MS,
 ) {
-  const refreshMs = options?.refreshMs ?? DEFAULT_REFRESH_MS;
   const ownPrefix = `lp-${randomUUID().slice(0, 8)}-`;
   const sites = new Map<string, LocalSiteEntry>();
   const providers = new Map<string, { next: number; hydratedAt: number }>();
-  const inflight = new Map<string, Promise<void>>();
-
-  async function post<T>(
-    site: string,
-    method: string,
-    body: object,
-    timeoutMs = 10_000,
-  ): Promise<T> {
-    const res = await fetch(`${ingress}/SitePacer/${site}/${method}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) throw Error("Pacer unavailable");
-    return res.json();
-  }
-
-  async function readStatus<T>(path: string): Promise<T | null> {
-    const res = await fetch(`${ingress}/${path}`, {
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw Error("Pacer unavailable");
-    return res.json();
-  }
 
   function mergeSite(entry: LocalSiteEntry, remote: State | null, now: number) {
     if (!remote) return;
     if (!entry.state) {
-      entry.state = {
-        ...remote,
-        leases: { ...remote.leases },
-        ...(remote.groups ? { groups: { ...remote.groups } } : {}),
-      };
+      entry.state = remote;
       return;
     }
     const local = entry.state;
@@ -383,32 +373,42 @@ export function createLocalPacer(
     } else if (remote.day === local.day) {
       local.count = Math.max(local.count, remote.count);
     }
-    for (const [leaseId, exp] of Object.entries(remote.leases)) {
+    for (const leaseId of Object.keys(local.leases))
+      if (!leaseId.startsWith(ownPrefix)) delete local.leases[leaseId];
+    for (const [leaseId, exp] of Object.entries(remote.leases))
       if (exp > now && !leaseId.startsWith(ownPrefix))
-        local.leases[leaseId] = Math.max(local.leases[leaseId] ?? 0, exp);
+        local.leases[leaseId] = exp;
+  }
+
+  async function refresh<T extends { hydratedAt: number }>(
+    entry: T,
+    load: () => Promise<void>,
+  ): Promise<T> {
+    if (!entry.hydratedAt || Date.now() - entry.hydratedAt >= refreshMs) {
+      await load();
+      entry.hydratedAt = Date.now();
     }
+    return entry;
   }
 
   function ensureSite(site: string): Promise<LocalSiteEntry> {
     let entry = sites.get(site);
     if (!entry) {
-      entry = { hydratedAt: 0, unsyncedDaily: 0, lastDailySyncAt: 0, clear: 0 };
+      entry = {
+        hydratedAt: 0,
+        unsyncedDaily: 0,
+        lastDailySyncAt: Date.now(),
+        clear: 0,
+      };
       sites.set(site, entry);
     }
-    const now = Date.now();
-    if (entry.hydratedAt && now - entry.hydratedAt < refreshMs)
-      return Promise.resolve(entry);
-    const key = `site:${site}`;
-    let pending = inflight.get(key);
-    if (!pending) {
-      pending = (async () => {
-        const remote = await readStatus<State>(`SitePacer/${site}/status`);
-        mergeSite(entry, remote, Date.now());
-        entry.hydratedAt = Date.now();
-      })().finally(() => inflight.delete(key));
-      inflight.set(key, pending);
-    }
-    return pending.then(() => entry);
+    return refresh(entry, async () => {
+      const remote = await pacerCall<State | null>(
+        ingress,
+        `SitePacer/${site}/status`,
+      );
+      mergeSite(entry, remote, Date.now());
+    });
   }
 
   function ensureProvider(
@@ -419,23 +419,13 @@ export function createLocalPacer(
       entry = { next: 0, hydratedAt: 0 };
       providers.set(group, entry);
     }
-    const now = Date.now();
-    if (entry.hydratedAt && now - entry.hydratedAt < refreshMs)
-      return Promise.resolve(entry);
-    const key = `group:${group}`;
-    let pending = inflight.get(key);
-    if (!pending) {
-      pending = (async () => {
-        const remote = await readStatus<number>(
-          `ProviderPacer/${group}/status`,
-        );
-        if (typeof remote === "number")
-          entry.next = Math.max(entry.next, remote);
-        entry.hydratedAt = Date.now();
-      })().finally(() => inflight.delete(key));
-      inflight.set(key, pending);
-    }
-    return pending.then(() => entry);
+    return refresh(entry, async () => {
+      const remote = await pacerCall<number | null>(
+        ingress,
+        `ProviderPacer/${group}/status`,
+      );
+      if (typeof remote === "number") entry.next = Math.max(entry.next, remote);
+    });
   }
 
   async function syncSite(
@@ -446,9 +436,9 @@ export function createLocalPacer(
   ) {
     const state = entry.state;
     if (!state) return;
-    await post(
-      site,
-      "sync",
+    await pacerCall(
+      ingress,
+      `SitePacer/${site}/sync`,
       {
         next: state.next,
         gap: state.gap,
@@ -492,11 +482,6 @@ export function createLocalPacer(
               ]);
               entry.clear = Math.max(entry.clear, c.pacing.clearChallenge);
               const now = Date.now();
-              if (
-                entry.state?.challengedAt !== undefined &&
-                c.pacing.clearChallenge <= entry.state.challengedAt
-              )
-                throw Error("Site paused");
               if (provider && provider.next > now) {
                 delay = provider.next - now;
                 continue;
@@ -519,10 +504,12 @@ export function createLocalPacer(
                   entry.unsyncedDaily++;
                   if (
                     entry.unsyncedDaily >= DAILY_SYNC_EVERY ||
-                    (entry.lastDailySyncAt > 0 &&
-                      now - entry.lastDailySyncAt >= DAILY_SYNC_MS)
+                    now - entry.lastDailySyncAt >= dailySyncMs ||
+                    state.count >= c.pacing.dailyCap
                   )
-                    await syncSite(c.site, entry);
+                    await syncSite(c.site, entry).catch((e) =>
+                      console.warn("Pacer sync failed:", String(e)),
+                    );
                 }
                 next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
                 current = decision.id;
@@ -576,7 +563,7 @@ export function createLocalPacer(
             );
           }
           if (
-            !(await post(c.site, "challenge", {
+            !(await pacerCall(ingress, `SitePacer/${c.site}/challenge`, {
               ...payload,
               clear: c.pacing.clearChallenge,
             }))
@@ -602,16 +589,8 @@ export function requestGate(
   starts: Map<string, Promise<number>>,
 ): Gate & { blocked: boolean } {
   const payload = { county: c.county, sourceId: c.sourceId };
-  async function post<T>(method: string, body: object): Promise<T> {
-    const res = await fetch(ingress + "/SitePacer/" + c.site + "/" + method, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw Error("Pacer unavailable");
-    return res.json();
-  }
+  const post = <T>(method: string, body: object) =>
+    pacerCall<T>(ingress, `SitePacer/${c.site}/${method}`, body);
   let current: string | undefined;
   return {
     blocked: false,
