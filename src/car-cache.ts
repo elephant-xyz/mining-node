@@ -6,6 +6,7 @@ import {
   link,
   lstat,
   mkdir,
+  open,
   readdir,
   rename,
   statfs,
@@ -123,6 +124,13 @@ async function commitValidatedCar(
       );
   }
   await assertRegularOrMissing(destPath, "Cached CAR");
+  // The ZIPs in it are deleted later. The CLI does not flush its output.
+  const file = await open(stagedPath);
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
 }
@@ -263,13 +271,24 @@ export async function requireBaseline(
   work: string,
   cid: string,
   cli: Cli,
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  return (
+    (await localBaseline(work, cid, cli, options?.previousOutput)) ??
+    (await downloadBaseline(work, cid, cli, gateway, options))
+  );
+}
+
+export async function downloadBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
   gateway = DEFAULT_IPFS_GATEWAY,
   options?: RequireBaselineOptions,
 ): Promise<string> {
-  const local = await localBaseline(work, cid, cli, options?.previousOutput);
-  if (local) return local;
-
-  const carsDir = join(work, "cars");
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
   const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
   try {
@@ -286,7 +305,7 @@ export async function pruneCars(
   keep: ReadonlySet<string>,
   retentionDays: number,
   now: number,
-  beforeDelete?: () => Promise<void>,
+  mayDelete?: () => Promise<boolean>,
 ): Promise<void> {
   for (const cid of keep) assertSafeCid(cid);
   if (!Number.isFinite(retentionDays) || retentionDays < 0)
@@ -326,8 +345,8 @@ export async function pruneCars(
 
     const retiredAt = Object.hasOwn(prev, cid) ? prev[cid] : now;
     if (now - retiredAt >= retentionMs) {
-      await beforeDelete?.();
-      beforeDelete = undefined;
+      if (mayDelete && !(await mayDelete())) return;
+      mayDelete = undefined;
       await unlink(filePath).catch(ignoreEnoent);
     } else next[cid] = retiredAt;
   }

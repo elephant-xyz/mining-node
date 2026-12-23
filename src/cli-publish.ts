@@ -102,7 +102,6 @@ type CarDelta = {
   preserved: number;
   duplicates?: number;
   outranked?: number;
-  protected?: number;
 };
 
 export async function buildGroupCar(o: {
@@ -163,6 +162,7 @@ export async function buildGroupCar(o: {
     car?: { root?: string };
     records?: CarDelta;
     packed?: number;
+    properties?: number;
   };
   const report = (await run("validate", [
     "validate",
@@ -196,16 +196,22 @@ export async function buildGroupCar(o: {
       );
     // The CLI counts by record key. Each input is in the CAR, was replaced by
     // a new one with its key, or is a copy: one with the same facts, or from a
-    // source the manifest ranks lower. It refuses any other pair with one key.
+    // source the manifest ranks lower. It refuses any other pair with one key,
+    // except a change to a record of unknown source: that one it leaves out as
+    // `protected`, which is a loss here.
     if (incremental.base?.records !== undefined) {
+      const changed = (await listDir(o.groupDir)).length;
+      if (hash.properties !== changed)
+        throw new Blocked(
+          `The rebuilt CAR took ${hash.properties} of ${changed} changed records; nothing was published`,
+        );
       const inputs = incremental.base.records + (hash.packed ?? 0);
       const accounted =
         delta.total +
         delta.updated +
         delta.unchanged +
         (delta.duplicates ?? 0) +
-        (delta.outranked ?? 0) +
-        (delta.protected ?? 0);
+        (delta.outranked ?? 0);
       if (accounted !== inputs)
         throw new Blocked(
           `The rebuilt CAR accounts for ${accounted} of ${inputs} records; nothing was published`,

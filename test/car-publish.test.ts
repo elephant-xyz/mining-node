@@ -9,7 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
@@ -132,29 +132,46 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
   const { cli, uploads } = fakePublishCli(report);
   const inputs: string[][] = [];
   const validations: string[] = [];
-  const faults: { lose?: string; crashAt?: string } = {};
+  const faults: {
+    lose?: string;
+    skip?: string;
+    protect?: string;
+    crashAt?: string;
+  } = {};
   const client: Cli = async (args, _timeout, env) => {
-    if (faults.crashAt === args[0] + (args.includes("--base-car") ? "+" : ""))
+    if (faults.crashAt === args[0] + (args.includes("--base-car") ? "+" : "")) {
+      // The real CLI writes the CAR beside its destination first.
+      if (args[0] === "hash")
+        await writeFile(
+          join(dirname(cliFlag(args, "--output-car")), ".tmpAb12Cd"),
+          "partial",
+        );
       throw Error("crash");
-    // Like the real CLI, a build without record keys keeps every record.
-    if (args[0] === "hash" && !args.includes("--identity-field")) {
-      const names = (await readdir(args[1])).sort();
-      const records = await Promise.all(
-        names.map((f) => readFile(join(args[1], f), "utf8")),
-      );
-      inputs.push(records.toSorted());
-      const car = records.sort().join(",");
-      await writeFile(cliFlag(args, "--output-car"), car);
-      return {
-        ok: true,
-        report: {
-          car: { root: "bagu" + sha256(car).slice(0, 16) },
-          properties: records.length,
-          packed: records.length,
-        },
-      };
     }
     if (args[0] === "hash") {
+      const changes = (
+        await Promise.all(
+          (await readdir(args[1])).map((f) =>
+            readFile(join(args[1], f), "utf8"),
+          ),
+        )
+      )
+        .filter((s) => s !== faults.skip)
+        .sort();
+      inputs.push(changes);
+      // Like the real CLI, a build without record keys keeps every record.
+      if (!args.includes("--identity-field")) {
+        const car = changes.join(",");
+        await writeFile(cliFlag(args, "--output-car"), car);
+        return {
+          ok: true,
+          report: {
+            car: { root: "bagu" + sha256(car).slice(0, 16) },
+            properties: changes.length,
+            packed: changes.length,
+          },
+        };
+      }
       if (ranked) {
         assert.equal(cliFlag(args, "--state"), "AZ");
         assert.equal(cliFlag(args, "--county"), report.input.county);
@@ -170,10 +187,6 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
             !args.includes("--data-group"),
         );
       }
-      const changes = await Promise.all(
-        (await readdir(args[1])).map((f) => readFile(join(args[1], f), "utf8")),
-      );
-      inputs.push(changes);
       const records = new Map<string, string>();
       if (args.includes("--base-car")) {
         const base = await readFile(cliFlag(args, "--base-car"), "utf8");
@@ -189,9 +202,11 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
         }
       }
       const prior = records.size;
-      for (const s of changes) records.set(s.split("=")[0], s);
+      // The manifest does not name the source of the record in the base.
+      const kept = changes.filter((s) => s !== faults.protect);
+      for (const s of kept) records.set(s.split("=")[0], s);
       const added = records.size - prior;
-      const updated = changes.length - added;
+      const updated = kept.length - added;
       if (faults.lose) records.delete(faults.lose);
       await writeFile(
         cliFlag(args, "--output-car"),
@@ -209,14 +224,16 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
               "bagu" +
               sha256([...records.values()].sort().join(",")).slice(0, 16),
           },
+          properties: changes.length,
           packed: changes.length,
           records: {
             total: records.size,
             added,
             updated,
             unchanged: 0,
-            preserved: records.size - changes.length,
+            preserved: records.size - kept.length,
             duplicates: 0,
+            protected: changes.length - kept.length,
           },
         },
       };
@@ -815,11 +832,7 @@ test("a published CAR that is gone is rebuilt from the published ZIPs, and later
   assert.equal(next.stage, "published", next.error);
   assert.equal(await car(), "100=changed,101=bulk,102=six,103=six");
   assert.deepEqual(inputs[0], ["100=one", "101=two", "102=six"]);
-  assert.deepEqual(inputs[1].toSorted(), [
-    "100=changed",
-    "101=bulk",
-    "103=six",
-  ]);
+  assert.deepEqual(inputs[1], ["100=changed", "101=bulk", "103=six"]);
   assert.ok((await stat(join(dir, "cars", liveCid + ".car"))).isFile());
   assert.ok((await stat(zips.a)).isFile());
 
@@ -829,6 +842,9 @@ test("a published CAR that is gone is rebuilt from the published ZIPs, and later
   assert.equal(later.stage, "published", later.error);
   assert.equal(await car(), "100=changed,101=bulk,102=six,103=six,200=new");
   assert.deepEqual(inputs.slice(2), [["200=new"]]);
+  // Also those a newer version had replaced before their CAR was confirmed.
+  for (const zip of Object.values(zips))
+    await assert.rejects(stat(zip), { code: "ENOENT" });
 });
 
 for (const [what, damage] of [
@@ -872,23 +888,31 @@ test("a catalog that lost a published record rebuilds nothing", async (t) => {
 test("a rebuilt CAR that is short of a record is not published and deletes nothing", async (t) => {
   const { seed, run, uploads, atlas, zips, dir, liveCid, faults } =
     await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
-  const added = await seed("d", "200=new");
-  for (faults.lose of ["101", "200"]) {
+  const added = [await seed("a", "100=changed"), await seed("d", "200=new")];
+  const cars = async () =>
+    (await readdir(join(dir, "cars"))).filter((f) => f.endsWith(".car"));
+  for (const [fault, record, error] of [
+    ["skip", "200=new", /took 1 of 2 changed records/],
+    ["protect", "100=changed", /accounts for 3 of 4 records/],
+    ["lose", "101", /accounts for 3 of 4 records/],
+    ["lose", "200", /accounts for 3 of 4 records/],
+  ] as const) {
+    faults[fault] = record;
     const next = await run();
+    delete faults[fault];
     assert.equal(next.stage, "blocked", next.error);
-    assert.match(next.error!, /accounts for 2 of 3 records/);
+    assert.match(next.error!, error);
+    assert.deepEqual(await cars(), []);
   }
   assert.equal(uploads.length, 2);
   assert.equal(atlas.proposals.length, 1);
-  for (const zip of [zips.a, zips.b, added])
+  for (const zip of [zips.a, zips.b, ...added])
     assert.ok((await stat(zip)).isFile());
-  assert.deepEqual(await readdir(join(dir, "cars")), []);
 
-  delete faults.lose;
   const next = await run();
   assert.equal(next.stage, "published", next.error);
   assert.deepEqual(
-    (await readdir(join(dir, "cars"))).toSorted(),
+    (await cars()).toSorted(),
     [liveCid + ".car", next.pending!.cid + ".car"].toSorted(),
   );
 });
@@ -939,10 +963,10 @@ test("a crash at any step of a rebuild leaves the ZIPs or a confirmed CAR", asyn
     const crashed = await run();
     assert.match(crashed.error!, /crash/, faults.crashAt);
     assert.equal(await left(), 3);
-    assert.deepEqual(
-      (await readdir(join(dir, "cars"))).filter((f) => f.startsWith(".tmp-")),
-      [],
+    assert.ok(
+      (await readdir(join(dir, "cars"))).every((f) => !f.startsWith(".tmp")),
     );
+    assert.ok(!existsSync(join(dir, "rebuilt")));
   }
   delete faults.crashAt;
   const propose = atlas.atlas.propose;
@@ -978,7 +1002,7 @@ test("a crash at any step of a rebuild leaves the ZIPs or a confirmed CAR", asyn
   assert.deepEqual(inputs, []);
 });
 
-test("a rebuild needs the space of all inputs", async (t) => {
+test("a rebuild needs the space of the published ZIPs", async (t) => {
   const { seed, run, cfg, inputs } = await publishedWithoutCar(t, {
     a: "100=one",
     b: "101=two",
@@ -995,9 +1019,25 @@ test("a rebuild needs the space of all inputs", async (t) => {
   await seed("d", "200=new");
   const next = await run();
   assert.equal(next.stage, "failed");
-  const bytes = "100=one101=two200=new".length * 2;
+  const bytes = "100=one101=two".length * 2;
   assert.match(next.error!, new RegExp(`need ${reserveGB * 1e9 + bytes} `));
   assert.deepEqual(inputs, []);
+});
+
+test("a damaged CAR is rebuilt even when an older one is due for deletion", async (t) => {
+  const { seed, run, dir, liveCid, car } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  const cars = join(dir, "cars");
+  await mkdir(cars);
+  await writeFile(join(cars, liveCid + ".car"), "damaged");
+  await writeFile(join(cars, "prior.car"), "older");
+  await writeFile(join(cars, ".retired.json"), JSON.stringify({ prior: 0 }));
+  await seed("d", "200=new");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(await car(), "100=one,200=new");
+  assert.ok((await stat(join(cars, "prior.car"))).isFile());
 });
 
 test("a CAR that took over another publisher's records is never rebuilt", async (t) => {

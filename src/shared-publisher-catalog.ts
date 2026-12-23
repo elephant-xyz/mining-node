@@ -297,6 +297,11 @@ const SCHEMA_SQL = `
   ) WITHOUT ROWID;
 `;
 
+const UNUSED_WORK = `NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = works.work_id)
+  AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = works.work_id)
+  AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = works.work_id)
+  AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = works.work_id)`;
+
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
 
@@ -663,14 +668,27 @@ export class SharedPublisherCatalog {
 
   private pruneWorkIds(workIds: Iterable<string>) {
     const delWork = this.db.prepare(
-      `DELETE FROM works
-       WHERE work_id = ?
-         AND NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = ?)
-         AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = ?)
-         AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = ?)
-         AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
+      `DELETE FROM works WHERE work_id = ? AND ${UNUSED_WORK}`,
     );
-    for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
+    for (const id of new Set(workIds)) delWork.run(id);
+  }
+
+  /** Published outputs that a newer published one has replaced. */
+  async retireReplaced(retire: (work: CatalogWork) => Promise<void>) {
+    await this.forEachKeysetChunk<{ work_id: string; record_json: string }>(
+      `SELECT work_id, record_json FROM works
+       WHERE work_id > ? AND ${UNUSED_WORK}
+       ORDER BY work_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (r) => r.work_id,
+      async (rows) => {
+        for (const row of rows) {
+          await retire(JSON.parse(row.record_json) as CatalogWork);
+          this.pruneWorkIds([row.work_id]);
+        }
+      },
+    );
   }
 
   private async clearColumnWhere(
@@ -772,7 +790,8 @@ export class SharedPublisherCatalog {
             if (row.prev_work_id && row.prev_work_id !== row.work_id)
               displaced.push(row.prev_work_id);
           }
-          if (displaced.length) this.pruneWorkIds(displaced);
+          // retireReplaced() needs the published ones to delete their ZIPs.
+          if (targetCol === "pending_work_id") this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -813,7 +832,7 @@ export class SharedPublisherCatalog {
               if (row.prev_work_id) displaced.push(row.prev_work_id);
             }
           }
-          if (displaced.length) this.pruneWorkIds(displaced);
+          if (targetCol === "pending_work_id") this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -866,7 +885,7 @@ export class SharedPublisherCatalog {
         }
         if (phase === 2) {
           const sel = this.db.prepare(
-            `SELECT slot_id, pending_work_id, published_work_id
+            `SELECT slot_id, pending_work_id
              FROM slots
              WHERE pending_work_id IS NOT NULL
              LIMIT ?`,
@@ -878,18 +897,9 @@ export class SharedPublisherCatalog {
             const rows = sel.all(MUTATE_CHUNK_SIZE) as {
               slot_id: string;
               pending_work_id: string;
-              published_work_id: string | null;
             }[];
-            const displaced: string[] = [];
-            for (const row of rows) {
+            for (const row of rows)
               promote.run(row.pending_work_id, row.slot_id);
-              if (
-                row.published_work_id &&
-                row.published_work_id !== row.pending_work_id
-              )
-                displaced.push(row.published_work_id);
-            }
-            if (displaced.length) this.pruneWorkIds(displaced);
             return rows.length;
           });
           phase = 3;
@@ -1402,18 +1412,20 @@ export class SharedPublisherCatalog {
     };
   }
 
-  buildInputBytes(deltaOnly: boolean) {
-    const filter = deltaOnly
-      ? " WHERE w.work_id IS NOT s.published_work_id"
-      : "";
+  buildInputBytes(mode: "effective" | "changes" | "published") {
     const inputs = this.db
-      .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
-      ON w.work_id=COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)${filter}`)
+      .prepare(
+        `SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
+      ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
+      ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`,
+      )
       .get()!;
     const legacy = this.db
       .prepare(
         "SELECT SUM(bytes) AS bytes FROM legacy_records" +
-          (deltaOnly ? " WHERE is_published=0" : ""),
+          (mode === "effective"
+            ? ""
+            : " WHERE is_published=" + Number(mode === "published")),
       )
       .get()!;
     return Number(inputs.bytes) + Number(legacy.bytes);

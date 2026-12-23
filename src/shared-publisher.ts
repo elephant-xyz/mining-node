@@ -1,11 +1,12 @@
 import { withBuildSpace, publicationStorage } from "./build-space.ts";
 import {
   cacheCandidate,
+  downloadBaseline,
   localBaseline,
   requireBaseline,
   pruneCars,
 } from "./car-cache.ts";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   copyFile,
   lstat,
@@ -886,7 +887,7 @@ export function sharedPublisher(deps: {
   ) {
     const { county, publicationGroup } = assignment;
     const check = () => checkCleanup(assignment);
-    await catalog.forEachSlot(async (_, entry) => {
+    const retire = async (entry: CatalogWork) => {
       verifySlotBinding(key, entry, county);
       await deps.artifacts.retireTransform(
         entry.archive,
@@ -901,7 +902,9 @@ export function sharedPublisher(deps: {
         },
         check,
       );
-    }, "published");
+    };
+    await catalog.forEachSlot((_, entry) => retire(entry), "published");
+    await catalog.retireReplaced(retire);
     await catalog.forEachLegacyRecord(async (name, rec) => {
       await retireAdoptedZip(work, name, rec, check);
     }, "published");
@@ -1654,19 +1657,27 @@ export function sharedPublisher(deps: {
 
           // An idle pass should only need to fetch Atlas and validate a potentially
           // very large CAR when something is actually going to be deleted.
-          const confirm = async () => {
+          const confirm = async (download: boolean) => {
             if (!base) {
               const pinned = pinnedCli(
                 (await deps.resolve()).cli,
                 plan.configCommit,
               );
-              const path = await requireBaseline(
-                work,
-                last.cid,
-                pinned,
-                publish.carBaseline?.gateway,
-                recovery,
-              );
+              const path = download
+                ? await requireBaseline(
+                    work,
+                    last.cid,
+                    pinned,
+                    publish.carBaseline?.gateway,
+                    recovery,
+                  )
+                : await localBaseline(
+                    work,
+                    last.cid,
+                    pinned,
+                    recovery.previousOutput,
+                  );
+              if (!path) return false;
               const head = await atlas.page(publish.atlasRepo, atlasPath);
               if (head?.groups?.[gKey]?.cid !== last.cid)
                 throw new Blocked(
@@ -1675,6 +1686,7 @@ export function sharedPublisher(deps: {
               base = { cid: last.cid, path };
             }
             await checkCleanup(assignment);
+            return true;
           };
           if (
             !meta.pending &&
@@ -1688,20 +1700,15 @@ export function sharedPublisher(deps: {
               throw new Blocked(
                 "Published snapshot does not match the confirmed CAR",
               );
-            await confirm();
+            await confirm(true);
             await retirePublished(catalog, assignment, work, ctx.key);
             builds.finish(last);
           }
-          // Deleting needs the CAR on Atlas here. After a rebuild it can be
-          // missing until the next proposal is merged.
-          if (await lstat(join(work, "cars", last.cid + ".car")).catch(() => 0))
-            await pruneCars(
-              work,
-              keep,
-              gc.retention.previousCarDays,
-              now,
-              confirm,
-            );
+          // Old CARs stay while the one on Atlas is not here. After a rebuild
+          // that can last until the next proposal is merged.
+          await pruneCars(work, keep, gc.retention.previousCarDays, now, () =>
+            confirm(false),
+          );
         }
         const same =
           !effectiveDryRun &&
@@ -1730,7 +1737,8 @@ export function sharedPublisher(deps: {
       });
       if (pre.done) return pre.done;
 
-      const rebuiltCar = join(work, "cars", `.tmp-${randomUUID()}.car`);
+      const rebuiltDir = join(work, "rebuilt");
+      const rebuiltCar = join(rebuiltDir, "base.car");
       return runPublishLimited(() => {
         attemptSignal?.throwIfAborted();
         return openCatalog(expectedProgress(s), async (catalog) => {
@@ -1877,7 +1885,7 @@ export function sharedPublisher(deps: {
               return;
             return withBuildSpace(
               work,
-              catalog.buildInputBytes(false) * inputMultiplier,
+              catalog.buildInputBytes("published") * inputMultiplier,
               reserveGB,
               async () => {
                 try {
@@ -1892,13 +1900,15 @@ export function sharedPublisher(deps: {
                     return;
                   throw error;
                 }
-                await mkdir(out, { recursive: true });
+                // The CLI leaves its unfinished CAR here if it is killed.
+                await rm(rebuiltDir, { recursive: true, force: true });
+                await mkdir(rebuiltDir);
                 const { ok, report } = await pinned([
                   "hash",
                   groupDir,
                   "--no-output-zip",
                   "--output-csv",
-                  join(out, "hash.csv"),
+                  join(rebuiltDir, "hash.csv"),
                   "--output-car",
                   rebuiltCar,
                 ]);
@@ -1935,7 +1945,7 @@ export function sharedPublisher(deps: {
               ? { cid: baseCid, path }
               : ((meta.last && (await rebuildPublished(meta.last))) ?? {
                   cid: baseCid,
-                  path: await requireBaseline(
+                  path: await downloadBaseline(
                     work,
                     baseCid,
                     pinned,
@@ -1945,7 +1955,8 @@ export function sharedPublisher(deps: {
                 });
           }
           const estimatedBytes =
-            catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
+            catalog.buildInputBytes(base ? "changes" : "effective") *
+              inputMultiplier +
             (base ? 2 * (await lstat(base.path)).size : 0);
           const { car, tablesDir, updated, entry, records, delta } =
             await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
@@ -2084,7 +2095,7 @@ export function sharedPublisher(deps: {
             reconciled: reconciledMerged,
             expectedAtlasCid: publishedCid,
           };
-        }).finally(() => rm(rebuiltCar, { force: true }));
+        }).finally(() => rm(rebuiltDir, { recursive: true, force: true }));
       });
     });
 
