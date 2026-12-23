@@ -17,8 +17,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
+  ArtifactIntegrityError,
   createArtifactStore,
   createDirFsyncer,
+  materializeAdoptedZip,
+  MissingArtifact,
   StagedArtifactError,
 } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
@@ -1189,4 +1192,308 @@ test("consuming putTransformOutput hard-links same-fs output, replays idempotent
       e instanceof StagedArtifactError &&
       /transform output ZIP is empty/.test(String(e)),
   );
+});
+
+test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "artifact-link-mat-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  const groupDir = join(root, "group");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+  await mkdir(groupDir, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+
+  const payload = Buffer.from("PK\x03\x04immutable-transform-zip-payload");
+  const staged = join(staging, "tx.zip");
+  await writeFile(staged, payload);
+  const params = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_detail",
+    transformId: "county",
+    publicationGroup: "County",
+    inputArchiveId: `s-${"b".repeat(64)}`,
+  };
+  const committed = await store.putTransformOutput(params, staged, {
+    consume: true,
+  });
+  const storedPath = join(storageRoot, committed.archive.location);
+  const storedBefore = await lstat(storedPath, { bigint: true });
+
+  // 1. Same-fs hardlink with dirExists: shares inode, nlink increments, unlink preserves stored copy.
+  const dest = join(groupDir, "slot-1.zip");
+  const linked = await store.materialize(committed.archive, dest, {
+    link: true,
+    dirExists: true,
+  });
+  assert.deepEqual(linked, {
+    path: dest,
+    sha256: committed.archive.sha256,
+    bytes: payload.length,
+  });
+  const destStat = await lstat(dest, { bigint: true });
+  assert.equal(destStat.ino, storedBefore.ino);
+  assert.equal(destStat.nlink, 2n);
+  assert.deepEqual(await readFile(dest), payload);
+
+  await rm(dest);
+  const storedAfterUnlink = await lstat(storedPath, { bigint: true });
+  assert.equal(storedAfterUnlink.ino, storedBefore.ino);
+  assert.equal(storedAfterUnlink.nlink, 1n);
+  assert.deepEqual(await readFile(storedPath), payload);
+
+  // 2. Creates parent directories when dirExists is omitted, and atomically replaces existing dest.
+  const nestedDest = join(root, "nested", "dir", "slot-1.zip");
+  await store.materialize(committed.archive, nestedDest, { link: true });
+  assert.equal(
+    (await lstat(nestedDest, { bigint: true })).ino,
+    storedBefore.ino,
+  );
+  await writeFile(nestedDest + ".existing", "old-bytes");
+  await store.materialize(committed.archive, nestedDest + ".existing", {
+    link: true,
+    dirExists: true,
+  });
+  assert.equal(
+    (await lstat(nestedDest + ".existing", { bigint: true })).ino,
+    storedBefore.ino,
+  );
+  assert.deepEqual(await readFile(nestedDest + ".existing"), payload);
+
+  // 3. Missing artifact throws MissingArtifact without creating destination.
+  const missingDest = join(groupDir, "missing.zip");
+  await assert.rejects(
+    store.materialize(
+      {
+        kind: "storage",
+        location: transformArtifactKey({
+          ...params,
+          inputArchiveId: `s-${"0".repeat(64)}`,
+        }),
+        sha256: committed.archive.sha256,
+        bytes: payload.length,
+      },
+      missingDest,
+      { link: true, dirExists: true },
+    ),
+    (e: unknown) => e instanceof MissingArtifact,
+  );
+  await assert.rejects(access(missingDest));
+
+  // 4. Size mismatch, empty file, and symlink escape fail without clobbering existing destination.
+  const sentinel = join(groupDir, "sentinel.zip");
+  await writeFile(sentinel, "keep-me");
+  await writeFile(storedPath, Buffer.from("short"));
+  await assert.rejects(
+    store.materialize(committed.archive, sentinel, {
+      link: true,
+      dirExists: true,
+    }),
+    /corrupt|size|mismatch/i,
+  );
+  assert.equal(await readFile(sentinel, "utf8"), "keep-me");
+  await writeFile(storedPath, Buffer.alloc(0));
+  await assert.rejects(
+    store.materialize(committed.archive, sentinel, {
+      link: true,
+      dirExists: true,
+    }),
+    /empty/i,
+  );
+  assert.equal(await readFile(sentinel, "utf8"), "keep-me");
+  await writeFile(storedPath, payload);
+
+  const outside = join(root, "outside-link");
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, "evil.zip"), payload);
+  const symDir = join(
+    storageRoot,
+    "artifacts",
+    "v1",
+    "88888",
+    COMMIT_A,
+    "transforms",
+    "ds",
+    "tx",
+  );
+  await mkdir(symDir, { recursive: true });
+  await symlink(outside, join(symDir, "grp"));
+  await assert.rejects(
+    store.materialize(
+      {
+        kind: "storage",
+        location: `artifacts/v1/88888/${COMMIT_A}/transforms/ds/tx/grp/evil.zip`,
+        sha256: sha256(payload),
+        bytes: payload.length,
+      },
+      sentinel,
+      { link: true, dirExists: true },
+    ),
+    /symlink/i,
+  );
+  assert.equal(await readFile(sentinel, "utf8"), "keep-me");
+
+  // 5. EXDEV and EMLINK fall back cleanly to verified streaming copy (and still catch corruption).
+  for (const code of ["EXDEV", "EMLINK"] as const) {
+    let linkAttempts = 0;
+    const fallbackStore = createArtifactStore(
+      { provider: "filesystem", root: storageRoot },
+      async () => {
+        linkAttempts++;
+        const err = new Error(`${code} simulated`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      },
+    );
+    const fbDest = join(groupDir, `fallback-${code}.zip`);
+    const fbMat = await fallbackStore.materialize(committed.archive, fbDest, {
+      link: true,
+      dirExists: true,
+    });
+    assert.equal(linkAttempts, 1);
+    assert.deepEqual(fbMat, {
+      path: fbDest,
+      sha256: committed.archive.sha256,
+      bytes: payload.length,
+    });
+    assert.notEqual(
+      (await lstat(fbDest, { bigint: true })).ino,
+      (await lstat(storedPath, { bigint: true })).ino,
+    );
+    assert.deepEqual(await readFile(fbDest), payload);
+
+    // Same-length bitflip is still detected on streaming fallback.
+    const flipped = Buffer.from(payload);
+    flipped[0] ^= 0xff;
+    await writeFile(storedPath, flipped);
+    await assert.rejects(
+      fallbackStore.materialize(committed.archive, sentinel, {
+        link: true,
+        dirExists: true,
+      }),
+      /corrupt|integrity/i,
+    );
+    assert.equal(await readFile(sentinel, "utf8"), "keep-me");
+    await writeFile(storedPath, payload);
+  }
+
+  // 6. Local archive refs with link: true fall back cleanly to verified streaming copy.
+  const localSrc = join(staging, "local-src.zip");
+  await writeFile(localSrc, "local-ref-bytes");
+  const localDest = join(groupDir, "local-dest.zip");
+  const localMat = await store.materialize(
+    { kind: "local", location: localSrc },
+    localDest,
+    { link: true, dirExists: true },
+  );
+  assert.equal(localMat.bytes, "local-ref-bytes".length);
+  assert.equal(localMat.sha256, sha256("local-ref-bytes"));
+  assert.equal(await readFile(localDest, "utf8"), "local-ref-bytes");
+});
+
+test("materializeAdoptedZip hardlinks legacy-validated ZIPs without double-read, enforces integrity/symlink safety, and falls back to single-pass verified copy on EXDEV", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "adopted-zip-link-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const legacyDir = join(work, "legacy-validated");
+  const groupDir = join(work, "group");
+  await mkdir(legacyDir, { recursive: true });
+  await mkdir(groupDir, { recursive: true });
+
+  const name = "run1-0001.zip";
+  const payload = Buffer.from("PK\x03\x04adopted-legacy-payload");
+  const legacySrc = join(legacyDir, name);
+  await writeFile(legacySrc, payload);
+  const expected = { sha256: sha256(payload), bytes: payload.length };
+  const srcBefore = await lstat(legacySrc, { bigint: true });
+
+  // 1. Same-fs hardlink preserves inode; removing dest leaves adopted ZIP intact.
+  const dest = join(groupDir, `l-${name}`);
+  const mat = await materializeAdoptedZip(work, name, dest, expected, {
+    dirExists: true,
+  });
+  assert.deepEqual(mat, { path: dest, ...expected });
+  const destStat = await lstat(dest, { bigint: true });
+  assert.equal(destStat.ino, srcBefore.ino);
+  assert.equal(destStat.nlink, 2n);
+  await rm(dest);
+  const srcAfter = await lstat(legacySrc, { bigint: true });
+  assert.equal(srcAfter.nlink, 1n);
+  assert.deepEqual(await readFile(legacySrc), payload);
+
+  // 2. Rejects traversal names, missing files, symlinks, empty files, and size mismatches.
+  for (const bad of ["../escape.zip", "sub/a.zip", "..", "."]) {
+    await assert.rejects(
+      materializeAdoptedZip(work, bad, join(groupDir, "bad.zip"), expected, {
+        dirExists: true,
+      }),
+      (e: unknown) => e instanceof ArtifactIntegrityError,
+    );
+  }
+  await assert.rejects(
+    materializeAdoptedZip(
+      work,
+      "missing-0002.zip",
+      join(groupDir, "missing.zip"),
+      expected,
+      { dirExists: true },
+    ),
+    (e: unknown) => e instanceof MissingArtifact,
+  );
+  const symName = "sym-0003.zip";
+  await symlink(legacySrc, join(legacyDir, symName));
+  await assert.rejects(
+    materializeAdoptedZip(work, symName, join(groupDir, "sym.zip"), expected, {
+      dirExists: true,
+    }),
+    (e: unknown) =>
+      e instanceof ArtifactIntegrityError && /symlink/i.test(e.message),
+  );
+  await writeFile(legacySrc, Buffer.from("wrong-size"));
+  await assert.rejects(
+    materializeAdoptedZip(work, name, dest, expected, { dirExists: true }),
+    (e: unknown) =>
+      e instanceof ArtifactIntegrityError && /corrupt/i.test(e.message),
+  );
+  await writeFile(legacySrc, payload);
+
+  // 3. EXDEV fallback performs single-pass verified copy and catches same-size corruption.
+  let linkCalls = 0;
+  const exdevLink = (async () => {
+    linkCalls++;
+    const err = new Error("EXDEV") as NodeJS.ErrnoException;
+    err.code = "EXDEV";
+    throw err;
+  }) as unknown as typeof link;
+  const fbDest = join(groupDir, "l-fallback.zip");
+  const fb = await materializeAdoptedZip(work, name, fbDest, expected, {
+    dirExists: true,
+    linkFile: exdevLink,
+  });
+  assert.equal(linkCalls, 1);
+  assert.deepEqual(fb, { path: fbDest, ...expected });
+  assert.notEqual(
+    (await lstat(fbDest, { bigint: true })).ino,
+    (await lstat(legacySrc, { bigint: true })).ino,
+  );
+  assert.deepEqual(await readFile(fbDest), payload);
+
+  const sentinel = join(groupDir, "sentinel-legacy.zip");
+  await writeFile(sentinel, "keep");
+  const flipped = Buffer.from(payload);
+  flipped[0] ^= 0xff;
+  await writeFile(legacySrc, flipped);
+  await assert.rejects(
+    materializeAdoptedZip(work, name, sentinel, expected, {
+      dirExists: true,
+      linkFile: exdevLink,
+    }),
+    (e: unknown) =>
+      e instanceof ArtifactIntegrityError && /corrupt/i.test(e.message),
+  );
+  assert.equal(await readFile(sentinel, "utf8"), "keep");
 });

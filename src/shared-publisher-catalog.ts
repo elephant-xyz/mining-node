@@ -171,6 +171,44 @@ const MAX_RETAINED_ATTEMPTS = 5;
 const yieldEventLoop = () =>
   new Promise<void>((resolve) => setImmediate(resolve));
 
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  const limit = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : 1;
+  if (limit === 1 || items.length <= 1) {
+    for (const item of items) await fn(item);
+    return;
+  }
+  let next = 0;
+  let failed = false;
+  let firstErrorIdx = Infinity;
+  let firstError: unknown;
+  const worker = async () => {
+    while (!failed) {
+      const idx = next++;
+      if (idx >= items.length) return;
+      try {
+        await fn(items[idx]);
+      } catch (err) {
+        failed = true;
+        if (idx < firstErrorIdx) {
+          firstErrorIdx = idx;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  if (firstErrorIdx < Infinity) throw firstError;
+}
+
 export function catalogDbPath(work: string): string {
   return join(work, "catalog.sqlite");
 }
@@ -1394,6 +1432,7 @@ export class SharedPublisherCatalog {
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
+    options?: { concurrency?: number },
   ): Promise<void> {
     const id =
       mode === "published"
@@ -1418,6 +1457,7 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.slot_id,
       async (rows) => {
+        const parsed: { slotId: string; work: CatalogWork }[] = [];
         for (const row of rows) {
           if (!row.work_id) continue;
           if (!row.record_json)
@@ -1434,8 +1474,13 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               "Inconsistent catalog work for slot " + row.slot_id,
             );
-          await fn(row.slot_id, work);
+          parsed.push({ slotId: row.slot_id, work });
         }
+        await runBounded(
+          parsed,
+          options?.concurrency ?? 1,
+          ({ slotId, work }) => fn(slotId, work),
+        );
       },
     );
   }
@@ -1443,6 +1488,7 @@ export class SharedPublisherCatalog {
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
+    options?: { concurrency?: number },
   ): Promise<void> {
     await this.forEachKeysetChunk<{
       name: string;
@@ -1458,8 +1504,9 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.name,
       async (rows) => {
-        for (const row of rows)
-          await fn(row.name, { sha256: row.sha256, bytes: row.bytes });
+        await runBounded(rows, options?.concurrency ?? 1, (row) =>
+          fn(row.name, { sha256: row.sha256, bytes: row.bytes }),
+        );
       },
     );
   }

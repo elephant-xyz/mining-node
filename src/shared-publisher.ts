@@ -7,15 +7,18 @@ import {
   mkdir,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, gte, lt, max, sql } from "drizzle-orm";
 import {
-  retireAdoptedZip,
+  ArtifactIntegrityError,
   inspectArtifactFile,
+  materializeAdoptedZip,
   MissingArtifact,
+  retireAdoptedZip,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import {
@@ -83,6 +86,7 @@ import {
 const INGEST_PAGE_SIZE = 1000;
 const MAX_INGEST_PAGES_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
+const MATERIALIZE_CONCURRENCY = 16;
 
 export const sharedPublisherKey = publicationHandoffKey;
 
@@ -1693,9 +1697,15 @@ export function sharedPublisher(deps: {
           };
         const out = join(work, "out");
         const groupDir = join(work, "group");
-        // Budget for working copies, optional hash ZIPs, CAR and exported tables.
+        // Budget for optional working copies (when cross-FS), optional hash
+        // ZIPs, CAR and exported tables.
+        const sameFs =
+          deps.storage.provider === "filesystem" &&
+          (await stat(work)).dev ===
+            (await stat(deps.storage.root).catch(() => null))?.dev;
+        const inputMultiplier = (identity ? 2 : 3) + (sameFs ? 0 : 1);
         const estimatedBytes =
-          catalog.buildInputBytes(Boolean(base)) * (identity ? 3 : 4) +
+          catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
           (base ? 2 * (await lstat(base.path)).size : 0);
         const { car, tablesDir, updated, entry, records, delta } =
           await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
@@ -1711,6 +1721,7 @@ export function sharedPublisher(deps: {
                   await deps.artifacts.materialize(
                     entry.archive,
                     join(groupDir, `${slotId}.zip`),
+                    { link: true, dirExists: true },
                   );
                 } catch (error) {
                   if (base && error instanceof MissingArtifact)
@@ -1721,19 +1732,30 @@ export function sharedPublisher(deps: {
                 }
               },
               base ? "changes" : "effective",
+              { concurrency: MATERIALIZE_CONCURRENCY },
             );
 
             await catalog.forEachLegacyRecord(
               async (name, rec) => {
-                const legacySrc = join(work, "legacy-validated", name);
-                const actual = await inspectLegacyZip(legacySrc);
-                if (actual.sha256 !== rec.sha256 || actual.bytes !== rec.bytes)
-                  throw new Blocked(
-                    `Adopted legacy archive corrupted: ${name}`,
+                try {
+                  await materializeAdoptedZip(
+                    work,
+                    name,
+                    join(groupDir, `l-${name}`),
+                    rec,
+                    { dirExists: true },
                   );
-                await copyFile(legacySrc, join(groupDir, `l-${name}`));
+                } catch (error) {
+                  if (
+                    error instanceof MissingArtifact ||
+                    error instanceof ArtifactIntegrityError
+                  )
+                    throw new Blocked(error.message);
+                  throw error;
+                }
               },
               base ? "changes" : "effective",
+              { concurrency: MATERIALIZE_CONCURRENCY },
             );
 
             return buildGroupCar({
