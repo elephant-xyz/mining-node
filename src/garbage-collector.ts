@@ -104,6 +104,20 @@ export function garbageCollector(deps: {
                     root: deps.workRoot,
                     config: gc,
                     now: sweepNow,
+                    loadCounties: async () => {
+                      const latest = await deps.load();
+                      const latestGc = garbageCollectionConfig(latest);
+                      if (
+                        latest.nodeId !== deps.nodeId ||
+                        latest.storage.root !== deps.archiveRoot ||
+                        !latestGc.enabled ||
+                        (!gc.dryRun && latestGc.dryRun) ||
+                        latestGc.retention.adoptedLegacyHours !==
+                          gc.retention.adoptedLegacyHours
+                      )
+                        throw Error("Garbage collection settings changed");
+                      return latest.counties;
+                    },
                   }),
                 };
               } catch (e) {

@@ -755,7 +755,6 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
           for (const f of files)
             contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
           await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
-          await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
           await writeFile(
             cliFlag(args, "--output-csv"),
             "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",

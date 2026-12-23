@@ -399,6 +399,7 @@ const source = z
 const gcRetention = z.strictObject({
   abandonedScratchHours: z.int().positive().default(24),
   temporaryFilesHours: z.int().positive().default(24),
+  adoptedLegacyHours: z.union([z.int().positive(), z.null()]).default(24),
   previousCarDays: z.int().positive().default(3),
   logsDays: z.int().positive().default(7),
   cliVersions: z.int().positive().default(2),
@@ -468,6 +469,10 @@ const schema = z.strictObject({
   // CPU parallelism on macOS and uncapped elsewhere. Set a positive integer to
   // cap explicitly, or false to disable the cap.
   transformConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
+  // Node-wide limit on simultaneous publication runs across all counties and
+  // groups. Defaults to 3. Set a positive integer to override, or false to
+  // disable the cap.
+  publishConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
@@ -480,6 +485,12 @@ export function resolveTransformConcurrency(
   if (configured === false) return null;
   if (typeof configured === "number") return configured;
   return platform === "darwin" ? Math.max(1, parallelism) : null;
+}
+
+export function resolvePublishConcurrency(
+  configured: Config["publishConcurrency"],
+): number | null {
+  return configured === false ? null : (configured ?? 3);
 }
 
 export function garbageCollectionConfig(

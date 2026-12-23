@@ -610,13 +610,20 @@ export function fakePublishCli(planReport: unknown) {
     if (args[0] === "prepare" && args.includes("--plan"))
       return { ok: true, report: planReport };
     if (args[0] === "hash") {
+      assert.ok(
+        args.includes("--no-output-zip") && !args.includes("--output-zip"),
+      );
       const dir = args[1];
       const files = (await readdir(dir)).sort();
       const contents: string[] = [];
       for (const f of files)
         contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
       await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
-      if (args.includes("--no-output-zip")) {
+      await writeFile(
+        cliFlag(args, "--output-csv"),
+        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
+      );
+      if (args.includes("--identity-field")) {
         assert.ok(
           !args.includes("--base-car"),
           "use a merge-aware CLI fixture for incremental updates",
@@ -640,11 +647,6 @@ export function fakePublishCli(planReport: unknown) {
           },
         };
       }
-      await mkdir(cliFlag(args, "--output-zip"), { recursive: true });
-      await writeFile(
-        cliFlag(args, "--output-csv"),
-        "propertyCid,dataGroupCid,dataCid,filePath,uploadedAt\n",
-      );
       return {
         ok: true,
         report: { command: "hash", ok: true, succeeded: files.length },

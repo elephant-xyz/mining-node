@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmod,
   link,
@@ -19,7 +20,9 @@ import {
   type GarbageCollectionConfig,
   type GarbageCollectionResult,
 } from "../src/garbage-files.ts";
+import { readConfig } from "../src/config.ts";
 import { lock, type Cli } from "../src/mortgage-publish.ts";
+import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import {
   cliFlag,
   COMMIT_A,
@@ -69,6 +72,7 @@ function baseConfig(overrides: ConfigOverrides = {}): GarbageCollectionConfig {
     retention: {
       abandonedScratchHours: 24,
       temporaryFilesHours: 24,
+      adoptedLegacyHours: 24,
       previousCarDays: 7,
       logsDays: 14,
       cliVersions: 2,
@@ -900,6 +904,14 @@ test("avoids starvation across all GC categories, protects CLI anomalies and sym
     }),
     /temporaryFilesHours/,
   );
+  await assert.rejects(
+    collectGarbage({
+      root,
+      config: baseConfig({ retention: { adoptedLegacyHours: 0 } }),
+      now: NOW,
+    }),
+    /adoptedLegacyHours/,
+  );
 });
 
 test("garbage collection leaves the files of a running transform alone", async (t) => {
@@ -1074,5 +1086,912 @@ test("evicts rejected release without displacing last known-good rollback and is
     await chmod(badWorkDir, 0o700).catch(() => {});
     await chmod(badGroup, 0o700).catch(() => {});
     await chmod(noSearchGroup, 0o700).catch(() => {});
+  }
+});
+
+const sha256 = (data: string | Buffer) =>
+  createHash("sha256").update(data).digest("hex");
+
+async function setTreeMtime(dir: string, mtimeMs: number) {
+  const when = new Date(mtimeMs);
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) await setTreeMtime(full, mtimeMs);
+    else if (entry.isFile()) await utimes(full, when, when);
+  }
+  await utimes(dir, when, when);
+}
+
+async function seedAdoptedPublishRuns(o: {
+  root: string;
+  fips: string;
+  entry: string;
+  group: string;
+  records: Record<string, string>;
+  adoptedAt: number;
+  mtimeMs: number;
+  sourceWorkDir?: string;
+  published?: string[];
+  compacted?: boolean;
+}) {
+  const legacyWork = join(o.root, "publish-runs", o.entry, o.group);
+  const sharedWork = join(o.root, "publish-shared", o.fips, o.group);
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+
+  await putFile(
+    join(legacyWork, "state.json"),
+    JSON.stringify({ cids: ["bafyold"], published: o.published ?? [] }),
+    o.mtimeMs,
+  );
+  await putFile(join(legacyWork, "out", "county.car"), "car-data", o.mtimeMs);
+  await mkdir(join(legacyWork, "group"), { recursive: true });
+  await mkdir(join(legacyWork, "transform"), { recursive: true });
+
+  for (const [name, body] of Object.entries(o.records)) {
+    const validatedPath = join(legacyWork, "validated", name);
+    await putFile(validatedPath, body, o.mtimeMs);
+    await link(validatedPath, join(legacyWork, "group", name));
+    if (!o.compacted) {
+      await putFile(
+        join(sharedWork, "legacy-validated", name),
+        body,
+        o.mtimeMs,
+      );
+    }
+    legacyRecords[name] = {
+      sha256: sha256(body),
+      bytes: Buffer.byteLength(body),
+    };
+  }
+  await setTreeMtime(legacyWork, o.mtimeMs);
+
+  const catalog = (await SharedPublisherCatalog.open(sharedWork, {
+    createIfMissing: true,
+  }))!;
+  try {
+    const last = o.compacted
+      ? {
+          cid: "bafycompacted",
+          snapshotHash: "snap-1",
+          slotCount: Object.keys(o.records).length,
+          publishedAt: o.adoptedAt,
+        }
+      : undefined;
+    catalog.saveLegacyAdoption({
+      adoption: {
+        checked: true,
+        adopted: {
+          sourceWorkDir: o.sourceWorkDir ?? legacyWork,
+          recordCount: Object.keys(o.records).length,
+          adoptedAt: o.adoptedAt,
+        },
+      },
+      legacyRecords,
+      publishedLegacyNames:
+        o.published ?? (o.compacted ? Object.keys(o.records) : []),
+      last,
+    });
+    if (o.compacted && last) {
+      const builds = catalog.carBuilds(
+        JSON.stringify(["elephant-xyz/atlas", `${o.fips}~${o.group}`, ["id"]]),
+      );
+      builds.record(last.cid, last.snapshotHash);
+      builds.finish(last);
+    }
+  } finally {
+    catalog.close();
+  }
+  return { legacyWork, sharedWork };
+}
+
+const noLegacy = async () => ({});
+
+test("sweeps verified adopted publish-runs directory past grace period, respects dryRun/disabled/overrides without creating WAL/lock sidecars, and removes empty parent", async (t) => {
+  const root = await tempRoot(t);
+  const oldMtime = NOW - 30 * HOUR;
+  const { legacyWork, sharedWork } = await seedAdoptedPublishRuns({
+    root,
+    fips: "12031",
+    entry: "duval",
+    group: "mortgage",
+    records: {
+      "2026-01-01-0001.zip": "zip-one-bytes",
+      "2026-01-01-0002.zip": "zip-two-bytes",
+    },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+
+  const beforeSharedEntries = (await readdir(sharedWork)).sort();
+
+  // Disabled does nothing.
+  const disabled = await collectGarbage({
+    root,
+    config: baseConfig({ enabled: false }),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.deepEqual(disabled, EMPTY);
+  assert.equal(await exists(legacyWork), true);
+
+  // dryRun reports 1 eligible dir without deleting or creating lock/WAL/SHM sidecars.
+  const dry = await collectGarbage({
+    root,
+    config: baseConfig({ dryRun: true }),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(dry.eligible, 1);
+  assert.equal(dry.deleted, 0);
+  assert.ok(dry.bytesEligible > 0);
+  assert.equal(dry.bytesDeleted, 0);
+  assert.deepEqual(dry.errors, []);
+  assert.equal(await exists(legacyWork), true);
+  assert.deepEqual((await readdir(sharedWork)).sort(), beforeSharedEntries);
+
+  // Explicit opt-out (adoptedLegacyHours: null) retains adopted legacy directories indefinitely
+  // (only disposable group/ hardlinks may be swept; state.json and validated/ stay intact).
+  await collectGarbage({
+    root,
+    config: baseConfig({ retention: { adoptedLegacyHours: null } }),
+    now: NOW + 30 * DAY,
+    loadCounties: noLegacy,
+  });
+  assert.equal(await exists(join(legacyWork, "state.json")), true);
+  assert.equal(
+    await exists(join(legacyWork, "validated", "2026-01-01-0001.zip")),
+    true,
+  );
+
+  // Explicit override (adoptedLegacyHours: 48) keeps a 30h-old adopted legacy directory.
+  await setTreeMtime(legacyWork, oldMtime);
+  const longerGrace = await collectGarbage({
+    root,
+    config: baseConfig({ retention: { adoptedLegacyHours: 48 } }),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(longerGrace.deleted, 0);
+  assert.equal(await exists(join(legacyWork, "state.json")), true);
+
+  // Real sweep removes the entire adopted publish-runs/<entry>/<group> and empty parent.
+  const res = await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(res.eligible, 1);
+  assert.equal(res.deleted, 1);
+  assert.equal(res.bytesDeleted, dry.bytesEligible);
+  assert.deepEqual(res.errors, []);
+  assert.equal(await exists(legacyWork), false);
+  assert.equal(await exists(join(root, "publish-runs", "duval")), false);
+  assert.equal(await exists(join(sharedWork, "catalog.sqlite")), true);
+  assert.equal(
+    await exists(join(sharedWork, "legacy-validated", "2026-01-01-0001.zip")),
+    true,
+  );
+  assert.equal(
+    await exists(join(sharedWork, "legacy-validated", "2026-01-01-0002.zip")),
+    true,
+  );
+});
+
+function legacyCountiesConfig(
+  counties: Record<string, Record<string, unknown>>,
+) {
+  return readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/archive" },
+      counties,
+    }),
+  ).counties;
+}
+
+test("never deletes adopted publish-runs when config is omitted, legacy county is configured, adoption is incomplete/corrupted, locked, young, symlinked, or raced via loadCounties", async (t) => {
+  const oldMtime = NOW - 30 * HOUR;
+
+  // 1. Omitted loadCounties fails closed.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    await collectGarbage({ root, config: baseConfig(), now: NOW });
+    assert.equal(
+      await exists(join(legacyWork, "validated", "2026-01-01-0001.zip")),
+      true,
+    );
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+  }
+
+  // 2. Configured legacy county (enabled OR disabled, by entry name OR resolved FIPS+group) protects it.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    const disabledByName = legacyCountiesConfig({
+      duval: {
+        enabled: false,
+        owner: "studio",
+        state: "FL",
+        site: "clerk",
+        hosts: ["clerk.example"],
+        prepare: {
+          source: "clerk.example",
+        },
+      },
+    });
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: async () => disabledByName,
+    });
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+
+    const enabledByFipsAlias = legacyCountiesConfig({
+      "duval-rollback": {
+        enabled: true,
+        owner: "studio",
+        state: "FL",
+        fips: "12031",
+        site: "clerk",
+        hosts: ["clerk.example"],
+        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+        prepare: {
+          source: "clerk.example",
+        },
+      },
+    });
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: async () => enabledByFipsAlias,
+    });
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+  }
+
+  // 3. Same-length SHA-256 mismatch, size mismatch, or missing legacy-validated file (uncompacted) blocks deletion.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork, sharedWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip-one-bytes" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    // Same byte length (13 bytes) but corrupted content -> delete-time SHA-256 check MUST block!
+    await writeFile(
+      join(sharedWork, "legacy-validated", "2026-01-01-0001.zip"),
+      "CORRUPT-BYTES",
+    );
+    const corruptRes = await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(corruptRes.deleted, 0);
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+
+    await writeFile(
+      join(sharedWork, "legacy-validated", "2026-01-01-0001.zip"),
+      "short",
+    );
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+
+    await rm(join(sharedWork, "legacy-validated", "2026-01-01-0001.zip"));
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+  }
+
+  // 4. Extra un-adopted validated ZIP in publish-runs blocks deletion.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    await putFile(
+      join(legacyWork, "validated", "2026-01-02-0001.zip"),
+      "unadopted",
+      oldMtime,
+    );
+    await setTreeMtime(legacyWork, oldMtime);
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(
+      await exists(join(legacyWork, "validated", "2026-01-02-0001.zip")),
+      true,
+    );
+  }
+
+  // 5. Within adoptedLegacyHours grace period (young adoptedAt OR young file mtime) blocks deletion.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork: youngAdoption } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: NOW - 2 * HOUR,
+      mtimeMs: oldMtime,
+    });
+    const { legacyWork: youngFile } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12099",
+      entry: "palm-beach",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip2" },
+      adoptedAt: oldMtime,
+      mtimeMs: NOW - 2 * HOUR,
+    });
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(await exists(join(youngAdoption, "state.json")), true);
+    assert.equal(await exists(join(youngFile, "state.json")), true);
+  }
+
+  // 6. Active locks on shared dir, legacy dir, or legacy transform dir block deletion.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork, sharedWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    for (const lockTarget of [
+      sharedWork,
+      legacyWork,
+      join(legacyWork, "transform"),
+    ]) {
+      const release = await lock(lockTarget);
+      try {
+        await collectGarbage({
+          root,
+          config: baseConfig(),
+          now: NOW,
+          loadCounties: noLegacy,
+        });
+        assert.equal(
+          await exists(join(legacyWork, "state.json")),
+          true,
+          `lock on ${lockTarget} must protect legacy dir`,
+        );
+      } finally {
+        await release();
+      }
+    }
+  }
+
+  // 7. Symlinks inside legacy dir or escaping sourceWorkDir block deletion.
+  {
+    const root = await tempRoot(t);
+    const outside = await tempRoot(t);
+    const secret = join(outside, "secret.txt");
+    await putFile(secret, "secret", oldMtime);
+
+    const { legacyWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    await symlink(secret, join(legacyWork, "out", "evil-link"));
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+    assert.equal(await exists(secret), true);
+
+    const { legacyWork: escaped } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12099",
+      entry: "palm-beach",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip2" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+      sourceWorkDir: `${root}/publish-runs/../publish-runs/palm-beach/mortgage`,
+    });
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(await exists(join(escaped, "state.json")), true);
+  }
+
+  // 8. TOCTOU: loadCounties re-checks config under locks right before rm and aborts if legacy county reappears.
+  {
+    const root = await tempRoot(t);
+    const { legacyWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "zip1" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+    });
+    let calls = 0;
+    const activeLegacy = legacyCountiesConfig({
+      duval: {
+        enabled: true,
+        owner: "studio",
+        state: "FL",
+        site: "clerk",
+        hosts: ["clerk.example"],
+        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+        prepare: { source: "clerk.example" },
+      },
+    });
+    const res = await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: async () => (++calls === 1 ? {} : activeLegacy),
+    });
+    assert.equal(calls, 2);
+    assert.equal(res.deleted, 0);
+    assert.equal(await exists(join(legacyWork, "state.json")), true);
+  }
+});
+
+test("cleans adopted publish-runs after legacy-validated compaction and matches relative data/ sourceWorkDir", async (t) => {
+  const oldMtime = NOW - 30 * HOUR;
+
+  // Compacted legacy records (legacy-validated/ retired via car_builds.compacted = 1)
+  const install = await tempRoot(t);
+  const root = join(install, "data");
+  await mkdir(root, { recursive: true });
+  const { legacyWork } = await seedAdoptedPublishRuns({
+    root,
+    fips: "12031",
+    entry: "duval",
+    group: "mortgage",
+    records: { "2026-01-01-0001.zip": "compacted-zip" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+    sourceWorkDir: "data/publish-runs/duval/mortgage",
+    compacted: true,
+  });
+
+  const res = await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(res.deleted, 1);
+  assert.deepEqual(res.errors, []);
+  assert.equal(await exists(legacyWork), false);
+
+  // Uncompacted build (car_builds.compacted = 0) with missing legacy-validated MUST NOT delete.
+  const root2 = await tempRoot(t);
+  const { legacyWork: uncompactedWork, sharedWork: uncompactedShared } =
+    await seedAdoptedPublishRuns({
+      root: root2,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { "2026-01-01-0001.zip": "uncompacted-zip" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+      published: ["2026-01-01-0001.zip"],
+    });
+  await rm(join(uncompactedShared, "legacy-validated", "2026-01-01-0001.zip"));
+  const catalog = (await SharedPublisherCatalog.open(uncompactedShared, {
+    createIfMissing: false,
+  }))!;
+  try {
+    const builds = catalog.carBuilds(
+      JSON.stringify(["elephant-xyz/atlas", "12031~mortgage", ["id"]]),
+    );
+    builds.record("bafyopen", "snap-open");
+  } finally {
+    catalog.close();
+  }
+  const res2 = await collectGarbage({
+    root: root2,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(await exists(join(uncompactedWork, "state.json")), true);
+  assert.equal(res2.errors.length, 0);
+});
+
+async function seedAdoptedMortgagePublish(o: {
+  root: string;
+  fips: string;
+  entry: string;
+  loans: Record<string, string>;
+  erroredLoans?: Record<string, string>;
+  adoptedAt: number;
+  mtimeMs: number;
+  sourceWorkDir?: string;
+}) {
+  const legacyWork = join(o.root, "publish", o.entry);
+  const sharedWork = join(o.root, "publish-shared", o.fips, "mortgage");
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+  const loanStates: Record<string, { input: string; error?: string }> = {};
+
+  for (const [key, body] of Object.entries(o.loans)) {
+    await putFile(
+      join(legacyWork, "loans", key, "transformed.zip"),
+      body,
+      o.mtimeMs,
+    );
+    await putFile(
+      join(sharedWork, "legacy-validated", `${key}.zip`),
+      body,
+      o.mtimeMs,
+    );
+    legacyRecords[`${key}.zip`] = {
+      sha256: sha256(body),
+      bytes: Buffer.byteLength(body),
+    };
+    loanStates[key] = { input: "in-1" };
+  }
+  for (const [key, body] of Object.entries(o.erroredLoans ?? {})) {
+    await putFile(
+      join(legacyWork, "loans", key, "transformed.zip"),
+      body,
+      o.mtimeMs,
+    );
+    loanStates[key] = { input: "in-err", error: "bad pdf" };
+  }
+  await putFile(
+    join(legacyWork, "state.json"),
+    JSON.stringify({ loans: loanStates }),
+    o.mtimeMs,
+  );
+  await putFile(
+    join(legacyWork, "last.json"),
+    JSON.stringify({ cid: "bafymortgage", keys: Object.keys(o.loans) }),
+    o.mtimeMs,
+  );
+  await setTreeMtime(legacyWork, o.mtimeMs);
+
+  const catalog = (await SharedPublisherCatalog.open(sharedWork, {
+    createIfMissing: true,
+  }))!;
+  try {
+    catalog.saveLegacyAdoption({
+      adoption: {
+        checked: true,
+        adopted: {
+          sourceWorkDir: o.sourceWorkDir ?? legacyWork,
+          recordCount: Object.keys(o.loans).length,
+          adoptedAt: o.adoptedAt,
+        },
+      },
+      legacyRecords,
+      publishedLegacyNames: Object.keys(o.loans).map((k) => `${k}.zip`),
+    });
+  } finally {
+    catalog.close();
+  }
+  return { legacyWork, sharedWork };
+}
+
+test("sweeps verified adopted mortgage publish/<entry> while protecting sibling CLI cache, un-adopted loans, active legacy config, and corrupt state", async (t) => {
+  const root = await tempRoot(t);
+  const oldMtime = NOW - 30 * HOUR;
+
+  // Adopted mortgage publish dir + sibling .elephant-cli cache
+  const { legacyWork, sharedWork } = await seedAdoptedMortgagePublish({
+    root,
+    fips: "12031",
+    entry: "duval",
+    loans: { "loan-1": "mortgage-zip-1" },
+    erroredLoans: { "loan-err": "partial" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  const cliBin = join(
+    root,
+    "publish",
+    ".elephant-cli",
+    `2.11.0-${"a".repeat(64)}`,
+  );
+  await putFile(cliBin, "binary", oldMtime);
+
+  // Un-adopted mortgage dir must stay untouched
+  const unadopted = join(root, "publish", "orange");
+  await putFile(join(unadopted, "last.json"), "{}", oldMtime);
+  await setTreeMtime(unadopted, oldMtime);
+
+  // Active legacy config protects publish/duval
+  const activeLegacy = legacyCountiesConfig({
+    duval: {
+      enabled: false,
+      owner: "studio",
+      state: "FL",
+      site: "acclaim",
+      hosts: ["or.duvalclerk.com"],
+      docTypes: ["MTG"],
+      packagePath: "/tmp/duval.zip",
+      sha256: "a".repeat(64),
+    },
+  });
+  await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: async () => activeLegacy,
+  });
+  assert.equal(await exists(legacyWork), true);
+
+  // Extra un-adopted non-error loan zip protects publish/duval
+  const extraLoan = join(legacyWork, "loans", "loan-2", "transformed.zip");
+  await putFile(extraLoan, "unadopted-loan", oldMtime);
+  await setTreeMtime(legacyWork, oldMtime);
+  await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(await exists(extraLoan), true);
+  await rm(join(legacyWork, "loans", "loan-2"), { recursive: true });
+  await setTreeMtime(legacyWork, oldMtime);
+
+  // Corrupt state.json protects publish/duval
+  const statePath = join(legacyWork, "state.json");
+  const goodState = JSON.stringify({
+    loans: {
+      "loan-1": { input: "in-1" },
+      "loan-err": { input: "in-err", error: "bad pdf" },
+    },
+  });
+  await putFile(statePath, "{not-json", oldMtime);
+  await setTreeMtime(legacyWork, oldMtime);
+  await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(await exists(legacyWork), true);
+  await putFile(statePath, goodState, oldMtime);
+  await setTreeMtime(legacyWork, oldMtime);
+
+  // Once clean & unconfigured, publish/duval is swept while publish/, .elephant-cli, orange, and shared catalog remain.
+  const res = await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  assert.equal(res.deleted, 1);
+  assert.deepEqual(res.errors, []);
+  assert.equal(await exists(legacyWork), false);
+  assert.equal(await exists(join(root, "publish")), true);
+  assert.equal(await exists(cliBin), true);
+  assert.equal(await exists(unadopted), true);
+  assert.equal(
+    await exists(join(sharedWork, "legacy-validated", "loan-1.zip")),
+    true,
+  );
+});
+
+test("sweeps adopted prepare/<entry>/<group> once all prepared ZIPs are transformed and adopted, even after publish-runs is already gone", async (t) => {
+  const root = await tempRoot(t);
+  const oldMtime = NOW - 30 * HOUR;
+
+  // 1. Both publish-runs and prepare present; all prepared ZIPs are in legacy_records.
+  const { legacyWork } = await seedAdoptedPublishRuns({
+    root,
+    fips: "12031",
+    entry: "duval",
+    group: "mortgage",
+    records: { "2026-01-01-0001.zip": "validated-1" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  const prepareDuval = join(root, "prepare", "duval", "mortgage");
+  await putFile(
+    join(prepareDuval, "2026-01-01", "prepared", "0001.zip"),
+    "raw-1",
+    oldMtime,
+  );
+  await putFile(
+    join(prepareDuval, ".completed", "list-fetched.jsonl"),
+    '{"id":"1"}\n',
+    oldMtime,
+  );
+  await putFile(join(prepareDuval, ".workflows", "wf.zip"), "wf", oldMtime);
+  await setTreeMtime(prepareDuval, oldMtime);
+
+  // 2. publish-runs already removed earlier; prepare still present with 0 ZIPs (all cleaned up).
+  const { legacyWork: leeRuns } = await seedAdoptedPublishRuns({
+    root,
+    fips: "12071",
+    entry: "lee",
+    group: "county",
+    records: { "2026-01-01-0001.zip": "validated-lee" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  await rm(leeRuns, { recursive: true, force: true });
+  const prepareLee = join(root, "prepare", "lee", "county");
+  await putFile(
+    join(prepareLee, ".completed", "list-fetched.jsonl"),
+    '{"id":"lee"}\n',
+    oldMtime,
+  );
+  await setTreeMtime(prepareLee, oldMtime);
+
+  const res = await collectGarbage({
+    root,
+    config: baseConfig(),
+    now: NOW,
+    loadCounties: noLegacy,
+  });
+  // Deletes: publish-runs/duval/mortgage, prepare/duval/mortgage, prepare/lee/county
+  assert.equal(res.deleted, 3);
+  assert.deepEqual(res.errors, []);
+  assert.equal(await exists(legacyWork), false);
+  assert.equal(await exists(prepareDuval), false);
+  assert.equal(await exists(join(root, "prepare", "duval")), false);
+  assert.equal(await exists(prepareLee), false);
+});
+
+test("never deletes prepare/<entry>/<group> with untransformed/failed/staged ZIPs, un-migrated state, active config, or locks", async (t) => {
+  const root = await tempRoot(t);
+  const oldMtime = NOW - 30 * HOUR;
+
+  // 1. Adopted publish-runs, but prepare has an untransformed/failed ZIP not in legacy_records.
+  await seedAdoptedPublishRuns({
+    root,
+    fips: "12031",
+    entry: "duval",
+    group: "mortgage",
+    records: { "2026-01-01-0001.zip": "validated-1" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  const prepareDuval = join(root, "prepare", "duval", "mortgage");
+  await putFile(
+    join(prepareDuval, "2026-01-01", "prepared", "0001.zip"),
+    "raw-1",
+    oldMtime,
+  );
+  await putFile(
+    join(prepareDuval, "2026-01-01", "prepared", "0002.zip"),
+    "raw-untransformed",
+    oldMtime,
+  );
+  await setTreeMtime(prepareDuval, oldMtime);
+
+  // 2. Adopted publish-runs, but prepare has a staged ZIP under records/.
+  await seedAdoptedPublishRuns({
+    root,
+    fips: "12071",
+    entry: "lee",
+    group: "mortgage",
+    records: { "2026-01-01-0001.zip": "validated-lee" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  const prepareLee = join(root, "prepare", "lee", "mortgage");
+  await putFile(
+    join(prepareLee, "2026-01-01", "records", "0002.zip"),
+    "staged",
+    oldMtime,
+  );
+  await setTreeMtime(prepareLee, oldMtime);
+
+  // 3. Un-migrated prepare dir with 0 ZIPs (only .completed/list-fetched.jsonl) -> must NOT delete!
+  const prepareOrange = join(root, "prepare", "orange", "mortgage");
+  await putFile(
+    join(prepareOrange, ".completed", "list-fetched.jsonl"),
+    '{"id":"keep"}\n',
+    oldMtime,
+  );
+  await setTreeMtime(prepareOrange, oldMtime);
+
+  // 4. Locked prepare dir -> must NOT delete!
+  await seedAdoptedPublishRuns({
+    root,
+    fips: "12086",
+    entry: "miami-dade",
+    group: "mortgage",
+    records: { "2026-01-01-0001.zip": "validated-md" },
+    adoptedAt: oldMtime,
+    mtimeMs: oldMtime,
+  });
+  const prepareMiami = join(root, "prepare", "miami-dade", "mortgage");
+  await putFile(
+    join(prepareMiami, "2026-01-01", "prepared", "0001.zip"),
+    "raw-md",
+    oldMtime,
+  );
+  await setTreeMtime(prepareMiami, oldMtime);
+
+  const release = await lock(prepareMiami);
+  try {
+    await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.equal(
+      await exists(join(prepareDuval, "2026-01-01", "prepared", "0002.zip")),
+      true,
+    );
+    assert.equal(
+      await exists(join(prepareLee, "2026-01-01", "records", "0002.zip")),
+      true,
+    );
+    assert.equal(
+      await exists(join(prepareOrange, ".completed", "list-fetched.jsonl")),
+      true,
+    );
+    assert.equal(
+      await exists(join(prepareMiami, "2026-01-01", "prepared", "0001.zip")),
+      true,
+    );
+  } finally {
+    await release();
   }
 });

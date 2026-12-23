@@ -8,6 +8,7 @@ import {
   readFile,
   readdir,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -115,6 +116,9 @@ test("a dry run transforms and validates each loan, then hashes, validates and e
       "export-tables",
     ],
   );
+  const hashCall = calls.find((c) => c.args[0] === "hash")!;
+  assert.ok(hashCall.args.includes("--no-output-zip"));
+  assert.ok(!hashCall.args.includes("--output-zip"));
   // Only the document whose clerk index has a parcel and address gets a Seed.
   const [first, , second] = calls;
   assert.equal(first.input!["captures/document.pdf"], pdf(1).toString());
@@ -1076,18 +1080,30 @@ test("Atlas verification creates an isolated draft and never writes an existing 
 test("mortgage build checks available space after planning before hashing", async (t) => {
   const { root, o, calls } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
-  await assert.rejects(
-    publishAll({
-      ...o,
-      repo: "example/atlas",
-      atlas: noPage,
-      dryRun: true,
-      reserveGB: 999999,
-    }),
-    /Insufficient disk space/,
+  const reserveGB = 100000;
+  const error = await publishAll({
+    ...o,
+    repo: "example/atlas",
+    atlas: noPage,
+    dryRun: true,
+    reserveGB,
+  }).then(
+    () => assert.fail("expected insufficient disk space"),
+    (e: Error) => e,
   );
   assert.equal(
     calls.some((c) => c.args[0] === "hash"),
     false,
+  );
+  const countyDir = join(o.work, "county");
+  let inputBytes = 0;
+  for (const name of await readdir(countyDir))
+    inputBytes += (await stat(join(countyDir, name))).size;
+  assert.ok(inputBytes > 0);
+  assert.match(
+    error.message,
+    new RegExp(
+      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
+    ),
   );
 });

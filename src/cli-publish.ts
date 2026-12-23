@@ -124,23 +124,17 @@ export async function buildGroupCar(o: {
   const hash = (await run("hash", [
     "hash",
     o.groupDir,
-    ...(incremental
+    "--no-output-zip",
+    ...(incremental?.identity.flatMap((field) => ["--identity-field", field]) ??
+      []),
+    ...(incremental?.base
       ? [
-          "--no-output-zip",
-          ...incremental.identity.flatMap((field) => [
-            "--identity-field",
-            field,
-          ]),
-          ...(incremental.base
-            ? [
-                "--base-car",
-                incremental.base.path,
-                "--base-cid",
-                incremental.base.cid,
-              ]
-            : []),
+          "--base-car",
+          incremental.base.path,
+          "--base-cid",
+          incremental.base.cid,
         ]
-      : ["--output-zip", join(o.outDir, "hashed")]),
+      : []),
     "--output-csv",
     join(o.outDir, "hash.csv"),
     "--output-car",
@@ -520,9 +514,10 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     await link(zip, join(group, name));
   }
 
+  // group/ is hardlinked from validated/; budget for the CAR and exported tables.
   const { car, tablesDir, updated, entry } = await withBuildSpace(
     o.work,
-    inputBytes * 3,
+    inputBytes * 2,
     o.reserveGB,
     () =>
       buildGroupCar({

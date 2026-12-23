@@ -5,13 +5,35 @@ import {
   readFile,
   realpath,
   rm,
+  rmdir,
   unlink,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { inspectArtifactFile } from "./artifact-store.ts";
 import { isCliInUse } from "./elephant-cli.ts";
-import { lock, lockOwnerAlive } from "./mortgage-publish.ts";
-
-import type { GarbageCollectionConfig as NodeGcConfig } from "./config.ts";
+import { resolveCounty } from "./fips.ts";
+import {
+  groupKey,
+  lock,
+  lockOwnerAlive,
+  type Progress as MortgageProgress,
+} from "./mortgage-publish.ts";
+import {
+  isSharedInputCounty,
+  type Config,
+  type GarbageCollectionConfig as NodeGcConfig,
+} from "./config.ts";
+import type { CatalogLegacyAdoption } from "./shared-publisher-catalog.ts";
 
 export type GarbageCollectionConfig = Pick<
   NodeGcConfig,
@@ -22,6 +44,7 @@ export type GarbageCollectionInput = {
   root: string;
   config: GarbageCollectionConfig;
   now?: number;
+  loadCounties?: () => Promise<Config["counties"]>;
 };
 
 export type GarbageCollectionResult = {
@@ -72,10 +95,21 @@ const KNOWN_TRANSFORM_SCRATCH_FILES = new Set([
 type Category =
   | "publish-shared"
   | "publish-runs"
+  | "adopted-legacy"
   | "transform-work"
   | "logs"
   | "cli"
   | "releases";
+
+type AdoptedLegacyKind = "publish-runs" | "publish" | "prepare";
+
+type AdoptedLegacyCheck = {
+  kind: AdoptedLegacyKind;
+  entry: string;
+  group: string;
+  fips: string;
+  sharedDir: string;
+};
 
 type FileDeleteUnit = {
   kind: "file";
@@ -94,6 +128,7 @@ type DirDeleteUnit = {
   mtimeMs: number;
   scratch?: boolean;
   releaseCheck?: { releasesDir: string; version: string };
+  adoptedLegacy?: AdoptedLegacyCheck;
 };
 
 type DeleteUnit = FileDeleteUnit | DirDeleteUnit;
@@ -109,9 +144,12 @@ type CandidateBucket = {
 type SweepCtx = {
   root: string;
   canonicalRoot: string;
+  dataRoot: string;
+  canonicalDataRoot: string;
   config: GarbageCollectionConfig;
   now: number;
   result: GarbageCollectionResult;
+  loadCounties?: () => Promise<Config["counties"]>;
 };
 
 function emptyResult(): GarbageCollectionResult {
@@ -133,8 +171,13 @@ function validateConfig(config: GarbageCollectionConfig, now: number) {
   for (const [name, value] of [
     ["abandonedScratchHours", retention.abandonedScratchHours],
     ["temporaryFilesHours", retention.temporaryFilesHours],
+    ["adoptedLegacyHours", retention.adoptedLegacyHours],
   ] as const) {
-    if (!Number.isFinite(value) || value <= 0)
+    if (
+      value === null
+        ? name !== "adoptedLegacyHours"
+        : !Number.isFinite(value) || value <= 0
+    )
       throw new Error(`Invalid garbage collection retention.${name}`);
   }
   for (const [name, value] of [
@@ -336,14 +379,24 @@ async function fileUnit(
 
 async function inspectContainedTree(
   rootDir: string,
-  options: { scratch?: boolean; initialRootMtimeMs?: number } = {},
+  options: {
+    scratch?: boolean;
+    allowSymlinks?: boolean;
+    initialDirMtimes?: Map<string, number>;
+  } = {},
 ): Promise<
   { safe: true; bytes: number; newestMtimeMs: number } | { safe: false }
 > {
   const rootStat = await safeLstat(rootDir).catch(() => null);
   if (!rootStat || !rootStat.isDirectory()) return { safe: false };
+  const allowSymlinks = options.allowSymlinks ?? !options.scratch;
   let bytes = 0;
-  let newestMtimeMs = options.initialRootMtimeMs ?? rootStat.mtimeMs;
+  let newestMtimeMs =
+    options.initialDirMtimes?.get(rootDir) ?? rootStat.mtimeMs;
+  const hardlinks = new Map<
+    string,
+    { size: number; nlink: number; seen: number }
+  >();
 
   async function walk(current: string): Promise<boolean> {
     let entries: Dirent[];
@@ -357,7 +410,7 @@ async function inspectContainedTree(
       const st = await safeLstat(full).catch(() => null);
       if (!st) return false;
       if (st.isSymbolicLink()) {
-        if (options.scratch) return false;
+        if (!allowSymlinks) return false;
         // Releases (npm ci --omit=dev) contain node_modules/.bin symlinks;
         // rm -rf unlinks symlinks directly without following targets.
         if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
@@ -365,18 +418,28 @@ async function inspectContainedTree(
       }
       if (st.isDirectory()) {
         if (options.scratch) return false;
-        if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
+        const dirMtime = options.initialDirMtimes?.get(full) ?? st.mtimeMs;
+        if (dirMtime > newestMtimeMs) newestMtimeMs = dirMtime;
         if (!(await walk(full))) return false;
       } else if (st.isFile()) {
         if (options.scratch && !isAllowedTransformScratchFile(entry.name)) {
           return false;
         }
-        const isLock = Boolean(
-          options.scratch && current === rootDir && entry.name === ".lock",
-        );
-        if (!isLock) {
+        const isIgnoredLock =
+          entry.name === ".lock" &&
+          (Boolean(options.scratch && current === rootDir) ||
+            Boolean(options.initialDirMtimes?.has(current)));
+        if (!isIgnoredLock) {
           if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
-          bytes += freedBytes(st);
+          if (st.nlink > 1) {
+            const key = `${st.dev}:${st.ino}`;
+            const prev = hardlinks.get(key);
+            if (prev) prev.seen++;
+            else
+              hardlinks.set(key, { size: st.size, nlink: st.nlink, seen: 1 });
+          } else {
+            bytes += st.size;
+          }
         }
       } else {
         return false;
@@ -386,6 +449,9 @@ async function inspectContainedTree(
   }
 
   if (!(await walk(rootDir))) return { safe: false };
+  for (const linkInfo of hardlinks.values()) {
+    if (linkInfo.seen >= linkInfo.nlink) bytes += linkInfo.size;
+  }
   return { safe: true, bytes, newestMtimeMs };
 }
 
@@ -432,6 +498,7 @@ async function scanPublisherWorkspaces(
   kind: "publish-shared" | "publish-runs",
   parentPattern: RegExp,
   ctx: SweepCtx,
+  excludeDirs?: Set<string>,
 ): Promise<CandidateBucket[]> {
   const baseDir = join(ctx.root, kind);
   const buckets: CandidateBucket[] = [];
@@ -440,6 +507,7 @@ async function scanPublisherWorkspaces(
     const parentDir = join(baseDir, parent);
     for (const group of await listSubdirs(parentDir, GROUP_KEY_RE, ctx)) {
       const workDir = join(parentDir, group);
+      if (excludeDirs?.has(workDir)) continue;
       if (await isLockedOrUnsafe(workDir)) {
         ctx.result.skipped++;
         continue;
@@ -496,6 +564,603 @@ async function scanPublisherWorkspaces(
     }
   }
   return buckets;
+}
+
+type CatalogLegacyRecordRow = {
+  sha256: string;
+  bytes: number;
+  isPublished: boolean;
+};
+
+type ParsedAdoptedSource = {
+  kind: "publish-runs" | "publish";
+  entry: string;
+  group: string;
+  dir: string;
+  prepareDir?: string;
+};
+
+type CatalogAdoptionSnapshot = {
+  adopted: NonNullable<CatalogLegacyAdoption["adopted"]>;
+  parsed: ParsedAdoptedSource;
+  legacyRecords: Map<string, CatalogLegacyRecordRow>;
+  hasCompactedBuild: boolean;
+};
+
+function isProtectedByLegacyConfig(
+  counties: Config["counties"],
+  target: Pick<AdoptedLegacyCheck, "kind" | "entry" | "group" | "fips">,
+): boolean {
+  for (const [name, c] of Object.entries(counties)) {
+    if (isSharedInputCounty(c)) continue;
+    const gKey = groupKey(c.dataGroup);
+    if (target.kind === "publish") {
+      if (name === target.entry && (!c.prepare || gKey === "mortgage"))
+        return true;
+    } else if (name === target.entry && gKey === target.group) {
+      return true;
+    }
+    const resolved = resolveCounty(name, c);
+    if (resolved.fips === target.fips && gKey === target.group) return true;
+  }
+  return false;
+}
+
+function isFlatZipName(name: string): boolean {
+  return (
+    name.endsWith(".zip") &&
+    name.length > 4 &&
+    basename(name) === name &&
+    !name.includes("\\")
+  );
+}
+
+function parseAdoptedSourceWorkDir(
+  sourceWorkDir: string,
+  sharedGroup: string,
+  dataRoot: string,
+  canonicalDataRoot: string,
+): ParsedAdoptedSource | null {
+  if (
+    !sourceWorkDir ||
+    sourceWorkDir.includes("\0") ||
+    sourceWorkDir.includes("\\") ||
+    sourceWorkDir.split("/").includes("..")
+  ) {
+    return null;
+  }
+  const candidate =
+    !isAbsolute(sourceWorkDir) &&
+    sourceWorkDir.startsWith(basename(dataRoot) + sep)
+      ? resolve(dirname(dataRoot), sourceWorkDir)
+      : resolve(sourceWorkDir);
+  const rel = isWithinDir(dataRoot, candidate)
+    ? relative(dataRoot, candidate)
+    : isWithinDir(canonicalDataRoot, candidate)
+      ? relative(canonicalDataRoot, candidate)
+      : null;
+  if (!rel) return null;
+
+  const parts = rel.split(sep);
+  if (
+    parts.length === 3 &&
+    parts[0] === "publish-runs" &&
+    COUNTY_SLUG_RE.test(parts[1]) &&
+    GROUP_KEY_RE.test(parts[2]) &&
+    parts[2] === sharedGroup
+  ) {
+    return {
+      kind: "publish-runs",
+      entry: parts[1],
+      group: parts[2],
+      dir: join(dataRoot, "publish-runs", parts[1], parts[2]),
+      prepareDir: join(dataRoot, "prepare", parts[1], parts[2]),
+    };
+  }
+  if (
+    parts.length === 2 &&
+    parts[0] === "publish" &&
+    COUNTY_SLUG_RE.test(parts[1]) &&
+    sharedGroup === "mortgage"
+  ) {
+    return {
+      kind: "publish",
+      entry: parts[1],
+      group: "mortgage",
+      dir: join(dataRoot, "publish", parts[1]),
+    };
+  }
+  return null;
+}
+
+async function readCatalogAdoption(
+  sharedDir: string,
+  group: string,
+  dataRoot: string,
+  canonicalDataRoot: string,
+): Promise<CatalogAdoptionSnapshot | null> {
+  const dbPath = join(sharedDir, "catalog.sqlite");
+  if (!(await noSymlinkSegments(dataRoot, dbPath))) return null;
+  const dbStat = await safeLstat(dbPath).catch(() => null);
+  if (!dbStat || !dbStat.isFile() || dbStat.size === 0) return null;
+
+  const walStat = await safeLstat(dbPath + "-wal").catch(() => null);
+  if (walStat && !walStat.isFile()) return null;
+
+  let db: DatabaseSync | undefined;
+  try {
+    const location = walStat
+      ? dbPath
+      : pathToFileURL(dbPath).href + "?immutable=1";
+    db = new DatabaseSync(location, { readOnly: true, timeout: 5000 });
+    const meta = db
+      .prepare(
+        `SELECT schema_version, legacy_adoption_json, op_json
+         FROM meta WHERE id = 1`,
+      )
+      .get() as
+      | {
+          schema_version: number;
+          legacy_adoption_json: string | null;
+          op_json: string | null;
+        }
+      | undefined;
+    if (
+      !meta ||
+      meta.schema_version !== 1 ||
+      meta.op_json !== null ||
+      !meta.legacy_adoption_json
+    ) {
+      return null;
+    }
+
+    const adoption = JSON.parse(
+      meta.legacy_adoption_json,
+    ) as CatalogLegacyAdoption;
+    const a = adoption?.checked === true ? adoption.adopted : undefined;
+    if (
+      !a ||
+      typeof a.sourceWorkDir !== "string" ||
+      !Number.isSafeInteger(a.recordCount) ||
+      a.recordCount < 0 ||
+      !Number.isFinite(a.adoptedAt)
+    ) {
+      return null;
+    }
+    const parsed = parseAdoptedSourceWorkDir(
+      a.sourceWorkDir,
+      group,
+      dataRoot,
+      canonicalDataRoot,
+    );
+    if (!parsed) return null;
+
+    const hasPrimary = Boolean(await safeLstat(parsed.dir).catch(() => null));
+    const hasPrepare = Boolean(
+      parsed.prepareDir &&
+      (await safeLstat(parsed.prepareDir).catch(() => null)),
+    );
+    if (!hasPrimary && !hasPrepare) return null;
+
+    const rows = db
+      .prepare("SELECT name, sha256, bytes, is_published FROM legacy_records")
+      .all() as {
+      name: string;
+      sha256: string;
+      bytes: number;
+      is_published: number;
+    }[];
+    const legacyRecords = new Map<string, CatalogLegacyRecordRow>();
+    for (const row of rows) {
+      if (
+        typeof row.name !== "string" ||
+        typeof row.sha256 !== "string" ||
+        !Number.isSafeInteger(row.bytes) ||
+        row.bytes <= 0
+      ) {
+        return null;
+      }
+      legacyRecords.set(row.name, {
+        sha256: row.sha256,
+        bytes: row.bytes,
+        isPublished: row.is_published === 1,
+      });
+    }
+
+    const hasCompactedBuild = Boolean(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
+        )
+        .get() &&
+      db.prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1").get(),
+    );
+
+    return { adopted: a, parsed, legacyRecords, hasCompactedBuild };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
+async function verifyCatalogLegacyRecords(
+  sharedDir: string,
+  dataRoot: string,
+  snap: CatalogAdoptionSnapshot,
+  verifyHash: boolean,
+): Promise<boolean> {
+  if (snap.legacyRecords.size < snap.adopted.recordCount) return false;
+  if (snap.legacyRecords.size === 0) return true;
+
+  const lvDir = join(sharedDir, "legacy-validated");
+  const lvStat = await safeLstat(lvDir).catch(() => null);
+  if (
+    lvStat &&
+    (!lvStat.isDirectory() || !(await noSymlinkSegments(dataRoot, lvDir)))
+  ) {
+    return false;
+  }
+
+  for (const [name, rec] of snap.legacyRecords) {
+    if (!isFlatZipName(name)) return false;
+    const filePath = join(lvDir, name);
+    const st = lvStat ? await safeLstat(filePath).catch(() => null) : null;
+    if (st) {
+      if (!st.isFile() || st.size !== rec.bytes) return false;
+      if (verifyHash) {
+        const actual = await inspectArtifactFile(
+          filePath,
+          "legacy validated file",
+        ).catch(() => null);
+        if (!actual || actual.sha256 !== rec.sha256) return false;
+      }
+    } else if (!rec.isPublished || !snap.hasCompactedBuild) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function verifyCanonicalLegacyTarget(
+  targetDir: string,
+  dataRoot: string,
+  canonicalDataRoot: string,
+): Promise<boolean> {
+  if (!(await noSymlinkSegments(dataRoot, targetDir))) return false;
+  const st = await safeLstat(targetDir).catch(() => null);
+  if (!st || !st.isDirectory()) return false;
+  const realTarget = await realpath(targetDir).catch(() => null);
+  return Boolean(
+    realTarget &&
+    realTarget !== canonicalDataRoot &&
+    isWithinDir(canonicalDataRoot, realTarget),
+  );
+}
+
+const readDirents = (dir: string) =>
+  readdir(dir, { withFileTypes: true }).catch(() => null);
+
+async function verifyAdoptedPublishRunsContents(
+  legacyDir: string,
+  snap: CatalogAdoptionSnapshot,
+): Promise<boolean> {
+  const validatedDir = join(legacyDir, "validated");
+  const valStat = await safeLstat(validatedDir).catch(() => null);
+  if (!valStat) return true;
+  if (!valStat.isDirectory()) return false;
+  const entries = await readDirents(validatedDir);
+  if (!entries) return false;
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".zip")) continue;
+    const full = join(validatedDir, entry.name);
+    const st = await safeLstat(full).catch(() => null);
+    if (!st || !st.isFile()) return false;
+    const rec = snap.legacyRecords.get(entry.name);
+    if (!rec || st.size !== rec.bytes) return false;
+  }
+  return true;
+}
+
+async function verifyAdoptedMortgagePublishContents(
+  legacyDir: string,
+  snap: CatalogAdoptionSnapshot,
+): Promise<boolean> {
+  const statePath = join(legacyDir, "state.json");
+  let progress: MortgageProgress = { loans: {} };
+  const stateStat = await safeLstat(statePath).catch(() => null);
+  if (stateStat) {
+    if (!stateStat.isFile()) return false;
+    try {
+      const parsed = JSON.parse(await readFile(statePath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        return false;
+      const loans = (parsed as MortgageProgress).loans;
+      if (loans !== undefined && (typeof loans !== "object" || !loans))
+        return false;
+      progress = {
+        ...(parsed as MortgageProgress),
+        loans: loans ?? {},
+      };
+    } catch {
+      return false;
+    }
+  }
+
+  const loansDir = join(legacyDir, "loans");
+  const loansStat = await safeLstat(loansDir).catch(() => null);
+  if (!loansStat) return true;
+  if (!loansStat.isDirectory()) return false;
+
+  const entries = await readDirents(loansDir);
+  if (!entries) return false;
+  for (const entry of entries) {
+    const keyDir = join(loansDir, entry.name);
+    const keyStat = await safeLstat(keyDir).catch(() => null);
+    if (!keyStat || !keyStat.isDirectory()) return false;
+    const sLoan = progress.loans[entry.name];
+    if (sLoan?.error) continue;
+    if (
+      progress.plan?.inputs &&
+      sLoan?.input !== progress.plan.inputs[entry.name]
+    ) {
+      continue;
+    }
+    const zipPath = join(keyDir, "transformed.zip");
+    const zipStat = await safeLstat(zipPath).catch(() => null);
+    if (!zipStat) continue;
+    if (!zipStat.isFile()) return false;
+    if (zipStat.size === 0) continue;
+    const rec = snap.legacyRecords.get(`${entry.name}.zip`);
+    if (!rec || zipStat.size !== rec.bytes) return false;
+  }
+  return true;
+}
+
+async function dirHasAnyZip(dir: string): Promise<boolean | null> {
+  const entries = await readDirents(dir);
+  if (!entries) return null;
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    const st = await safeLstat(full).catch(() => null);
+    if (!st || st.isSymbolicLink()) return null;
+    if (st.isDirectory()) {
+      const nested = await dirHasAnyZip(full);
+      if (nested !== false) return nested;
+    } else if (st.isFile()) {
+      if (entry.name.endsWith(".zip")) return true;
+    } else {
+      return null;
+    }
+  }
+  return false;
+}
+
+async function verifyAdoptedPrepareContents(
+  prepareDir: string,
+  snap: CatalogAdoptionSnapshot,
+): Promise<boolean> {
+  const topEntries = await readDirents(prepareDir);
+  if (!topEntries) return false;
+
+  for (const entry of topEntries) {
+    const full = join(prepareDir, entry.name);
+    const st = await safeLstat(full).catch(() => null);
+    if (!st || st.isSymbolicLink()) return false;
+
+    if (entry.name === ".workflows") continue;
+    if (!st.isDirectory()) {
+      if (entry.name.endsWith(".zip")) return false;
+      continue;
+    }
+
+    // Run directory: only <run>/prepared/*.zip may contain ZIPs, and every one
+    // must already be recorded in catalog.sqlite's legacy_records.
+    const runEntries = await readDirents(full);
+    if (!runEntries) return false;
+    for (const runEntry of runEntries) {
+      const subPath = join(full, runEntry.name);
+      const subStat = await safeLstat(subPath).catch(() => null);
+      if (!subStat || subStat.isSymbolicLink()) return false;
+
+      if (runEntry.name === "prepared") {
+        if (!subStat.isDirectory()) return false;
+        const prepEntries = await readDirents(subPath);
+        if (!prepEntries) return false;
+        for (const prepEntry of prepEntries) {
+          const zipPath = join(subPath, prepEntry.name);
+          const zipStat = await safeLstat(zipPath).catch(() => null);
+          if (!zipStat || !zipStat.isFile()) return false;
+          if (!prepEntry.name.endsWith(".zip")) continue;
+          if (!snap.legacyRecords.has(`${entry.name}-${prepEntry.name}`))
+            return false;
+        }
+        continue;
+      }
+
+      if (subStat.isDirectory()) {
+        if ((await dirHasAnyZip(subPath)) !== false) return false;
+      } else if (subStat.isFile()) {
+        if (runEntry.name.endsWith(".zip")) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function isPublishRunsBusy(runsDir: string): Promise<boolean> {
+  const runsStat = await safeLstat(runsDir).catch(() => null);
+  if (!runsStat) return false;
+  if (!runsStat.isDirectory() || (await isLockedOrUnsafe(runsDir))) return true;
+  const transformDir = join(runsDir, "transform");
+  const tStat = await safeLstat(transformDir).catch(() => null);
+  return Boolean(
+    tStat && (!tStat.isDirectory() || (await isLockedOrUnsafe(transformDir))),
+  );
+}
+
+async function inspectAdoptedTarget(
+  targetDir: string,
+  kind: AdoptedLegacyKind,
+  snap: CatalogAdoptionSnapshot,
+  cutoffMs: number,
+  now: number,
+  initialDirMtimes?: Map<string, number>,
+): Promise<
+  | { status: "ready"; bytes: number; newestMtimeMs: number }
+  | { status: "young" }
+  | { status: "unsafe" }
+> {
+  const contentsOk = await {
+    "publish-runs": verifyAdoptedPublishRunsContents,
+    publish: verifyAdoptedMortgagePublishContents,
+    prepare: verifyAdoptedPrepareContents,
+  }[kind](targetDir, snap);
+  if (!contentsOk) return { status: "unsafe" };
+  const tree = await inspectContainedTree(targetDir, {
+    allowSymlinks: false,
+    initialDirMtimes,
+  });
+  if (!tree.safe) return { status: "unsafe" };
+  if (
+    !isOldEnough(snap.adopted.adoptedAt, now, cutoffMs) ||
+    !isOldEnough(tree.newestMtimeMs, now, cutoffMs)
+  ) {
+    return { status: "young" };
+  }
+  return {
+    status: "ready",
+    bytes: tree.bytes,
+    newestMtimeMs: tree.newestMtimeMs,
+  };
+}
+
+async function scanAdoptedLegacy(
+  data: SweepCtx,
+  counties: Config["counties"],
+  adoptedLegacyHours: number,
+): Promise<{ buckets: CandidateBucket[]; claimedPublishRuns: Set<string> }> {
+  const sharedBase = join(data.root, "publish-shared");
+  const cutoffMs = adoptedLegacyHours * MS_PER_HOUR;
+
+  type AdoptionClaim = {
+    fips: string;
+    group: string;
+    sharedDir: string;
+    snap: CatalogAdoptionSnapshot;
+  };
+  const claims: AdoptionClaim[] = [];
+  const claimCounts = new Map<string, number>();
+  const bumpClaim = (dir: string) =>
+    claimCounts.set(dir, (claimCounts.get(dir) ?? 0) + 1);
+
+  for (const fips of await listSubdirs(sharedBase, FIPS_RE, data)) {
+    const fipsDir = join(sharedBase, fips);
+    for (const group of await listSubdirs(fipsDir, GROUP_KEY_RE, data)) {
+      const sharedDir = join(fipsDir, group);
+      if (await isLockedOrUnsafe(sharedDir)) {
+        data.result.skipped++;
+        continue;
+      }
+      const snap = await readCatalogAdoption(
+        sharedDir,
+        group,
+        data.dataRoot,
+        data.canonicalDataRoot,
+      );
+      if (!snap) continue;
+      claims.push({ fips, group, sharedDir, snap });
+      bumpClaim(snap.parsed.dir);
+      if (snap.parsed.prepareDir) bumpClaim(snap.parsed.prepareDir);
+    }
+  }
+
+  const buckets: CandidateBucket[] = [];
+  const claimedPublishRuns = new Set<string>();
+
+  for (const { fips, group, sharedDir, snap } of claims) {
+    const { parsed, adopted } = snap;
+    const bucketItems: DirDeleteUnit[] = [];
+    let catalogVerified: boolean | undefined;
+    const checkCatalog = async () => {
+      catalogVerified ??= await verifyCatalogLegacyRecords(
+        sharedDir,
+        data.dataRoot,
+        snap,
+        false,
+      );
+      return catalogVerified;
+    };
+
+    const consider = async (targetDir: string, kind: AdoptedLegacyKind) => {
+      if ((claimCounts.get(targetDir) ?? 0) > 1) {
+        data.result.skipped++;
+        return;
+      }
+      if (!(await safeLstat(targetDir).catch(() => null))) return;
+      data.result.scanned++;
+      const check: AdoptedLegacyCheck = {
+        kind,
+        entry: parsed.entry,
+        group: parsed.group,
+        fips,
+        sharedDir,
+      };
+      if (
+        isProtectedByLegacyConfig(counties, check) ||
+        !(await verifyCanonicalLegacyTarget(
+          targetDir,
+          data.dataRoot,
+          data.canonicalDataRoot,
+        )) ||
+        (await isLockedOrUnsafe(targetDir)) ||
+        (parsed.kind === "publish-runs" &&
+          (await isPublishRunsBusy(parsed.dir))) ||
+        !(await checkCatalog())
+      ) {
+        data.result.skipped++;
+        return;
+      }
+      const inspected = await inspectAdoptedTarget(
+        targetDir,
+        kind,
+        snap,
+        cutoffMs,
+        data.now,
+      );
+      if (inspected.status === "unsafe") {
+        data.result.skipped++;
+        return;
+      }
+      if (inspected.status === "young") return;
+      if (kind === "publish-runs") claimedPublishRuns.add(targetDir);
+      bucketItems.push({
+        kind: "dir",
+        path: targetDir,
+        bytes: inspected.bytes,
+        mtimeMs: Math.max(adopted.adoptedAt, inspected.newestMtimeMs),
+        adoptedLegacy: check,
+      });
+    };
+
+    await consider(parsed.dir, parsed.kind);
+    if (parsed.prepareDir) await consider(parsed.prepareDir, "prepare");
+
+    if (bucketItems.length) {
+      buckets.push({
+        category: "adopted-legacy",
+        key: `adopted-legacy:${fips}:${group}`,
+        lockDir: sharedDir,
+        items: bucketItems,
+      });
+    }
+  }
+
+  return { buckets, claimedPublishRuns };
 }
 
 async function scanTransformScratch(ctx: SweepCtx): Promise<CandidateBucket[]> {
@@ -855,10 +1520,119 @@ async function verifyContainedFile(
   return "ok";
 }
 
+async function deleteAdoptedLegacyDir(
+  ctx: SweepCtx,
+  targetPath: string,
+  check: AdoptedLegacyCheck,
+): Promise<{ status: "deleted" | "missing" | "unsafe"; bytes: number }> {
+  const adoptedLegacyHours = ctx.config.retention.adoptedLegacyHours;
+  if (!ctx.loadCounties || adoptedLegacyHours === null) {
+    return { status: "unsafe", bytes: 0 };
+  }
+
+  const initialStat = await safeLstat(targetPath);
+  if (!initialStat) return { status: "missing", bytes: 0 };
+  if (!initialStat.isDirectory()) return { status: "unsafe", bytes: 0 };
+
+  const snap = await readCatalogAdoption(
+    check.sharedDir,
+    check.group,
+    ctx.dataRoot,
+    ctx.canonicalDataRoot,
+  );
+  if (!snap) return { status: "unsafe", bytes: 0 };
+
+  const expectedDir =
+    check.kind === "prepare" ? snap.parsed.prepareDir : snap.parsed.dir;
+  if (
+    expectedDir !== targetPath ||
+    !(await verifyCanonicalLegacyTarget(
+      targetPath,
+      ctx.dataRoot,
+      ctx.canonicalDataRoot,
+    ))
+  ) {
+    return { status: "unsafe", bytes: 0 };
+  }
+
+  const initialDirMtimes = new Map<string, number>([
+    [targetPath, initialStat.mtimeMs],
+  ]);
+  const lockDirs: string[] = [targetPath];
+  const companionRunsDir =
+    snap.parsed.kind === "publish-runs" ? snap.parsed.dir : null;
+  if (companionRunsDir) {
+    const runsStat = await safeLstat(companionRunsDir).catch(() => null);
+    if (runsStat) {
+      if (!runsStat.isDirectory()) return { status: "unsafe", bytes: 0 };
+      if (companionRunsDir !== targetPath) lockDirs.push(companionRunsDir);
+      const transformDir = join(companionRunsDir, "transform");
+      const tStat = await safeLstat(transformDir).catch(() => null);
+      if (tStat) {
+        if (!tStat.isDirectory()) return { status: "unsafe", bytes: 0 };
+        if (companionRunsDir === targetPath) {
+          initialDirMtimes.set(transformDir, tStat.mtimeMs);
+        }
+        lockDirs.push(transformDir);
+      }
+    }
+  }
+
+  const releases: (() => Promise<void>)[] = [];
+  try {
+    for (const dir of lockDirs) {
+      const acquired = await tryAcquireManagedLock(ctx.dataRoot, dir);
+      if (acquired.status === "busy") return { status: "unsafe", bytes: 0 };
+      if (acquired.status === "error") throw new Error(acquired.message);
+      releases.push(acquired.release);
+    }
+
+    // Verify recovery by SHA-256 (or completed compaction) under locks before removing the legacy copy.
+    if (
+      !(await verifyCatalogLegacyRecords(
+        check.sharedDir,
+        ctx.dataRoot,
+        snap,
+        true,
+      ))
+    ) {
+      return { status: "unsafe", bytes: 0 };
+    }
+    const inspected = await inspectAdoptedTarget(
+      targetPath,
+      check.kind,
+      snap,
+      adoptedLegacyHours * MS_PER_HOUR,
+      ctx.now,
+      initialDirMtimes,
+    );
+    if (inspected.status !== "ready") return { status: "unsafe", bytes: 0 };
+
+    // Re-check active config immediately before rm to minimize TOCTOU against a legacy rollback.
+    const latestCounties = await ctx.loadCounties().catch(() => null);
+    if (!latestCounties || isProtectedByLegacyConfig(latestCounties, check)) {
+      return { status: "unsafe", bytes: 0 };
+    }
+
+    await rm(targetPath, { recursive: true, force: true });
+    if (check.kind !== "publish") {
+      await rmdir(dirname(targetPath)).catch(() => {});
+    }
+    return { status: "deleted", bytes: inspected.bytes };
+  } finally {
+    for (const release of releases.reverse()) {
+      await release().catch(() => {});
+    }
+  }
+}
+
 async function deleteContainedDir(
   ctx: SweepCtx,
   unit: DirDeleteUnit,
 ): Promise<{ status: "deleted" | "missing" | "unsafe"; bytes: number }> {
+  if (unit.adoptedLegacy) {
+    return deleteAdoptedLegacyDir(ctx, unit.path, unit.adoptedLegacy);
+  }
   const initialStat = await safeLstat(unit.path);
   if (!initialStat) return { status: "missing", bytes: 0 };
   if (
@@ -906,7 +1680,7 @@ async function deleteContainedDir(
   try {
     const tree = await inspectContainedTree(unit.path, {
       scratch: unit.scratch,
-      initialRootMtimeMs: initialStat.mtimeMs,
+      initialDirMtimes: new Map([[unit.path, initialStat.mtimeMs]]),
     });
     if (!tree.safe) return { status: "unsafe", bytes: 0 };
     const cutoffMs = ctx.config.retention.abandonedScratchHours * MS_PER_HOUR;
@@ -1049,6 +1823,7 @@ export async function collectGarbage({
   root,
   config,
   now = Date.now(),
+  loadCounties,
 }: GarbageCollectionInput): Promise<GarbageCollectionResult> {
   validateConfig(config, now);
   if (!config.enabled) return emptyResult();
@@ -1065,12 +1840,16 @@ export async function collectGarbage({
     process.env.MINING_RELEASES === join(dirname(resolvedRoot), "releases")
       ? dirname(resolvedRoot)
       : resolvedRoot;
+  const canonicalDataRoot = await realpath(resolvedRoot);
   const ctx: SweepCtx = {
     root: installRoot,
     canonicalRoot: await realpath(installRoot),
+    dataRoot: resolvedRoot,
+    canonicalDataRoot,
     config,
     now,
     result: emptyResult(),
+    loadCounties,
   };
 
   const data = { ...ctx, root: resolvedRoot };
@@ -1086,13 +1865,33 @@ export async function collectGarbage({
     }
   };
 
+  let claimedPublishRuns: Set<string> | undefined;
+  const adoptedLegacyBuckets =
+    loadCounties && config.retention.adoptedLegacyHours !== null
+      ? await scan("adopted-legacy", async () => {
+          const scanned = await scanAdoptedLegacy(
+            data,
+            await loadCounties(),
+            config.retention.adoptedLegacyHours!,
+          );
+          claimedPublishRuns = scanned.claimedPublishRuns;
+          return scanned.buckets;
+        })
+      : [];
+
   const buckets: CandidateBucket[] = [
     ...(await scan("publish-shared", () =>
       scanPublisherWorkspaces("publish-shared", FIPS_RE, data),
     )),
     ...(await scan("publish-runs", () =>
-      scanPublisherWorkspaces("publish-runs", COUNTY_SLUG_RE, data),
+      scanPublisherWorkspaces(
+        "publish-runs",
+        COUNTY_SLUG_RE,
+        data,
+        claimedPublishRuns,
+      ),
     )),
+    ...adoptedLegacyBuckets,
     ...(await scan("transform-work", () => scanTransformScratch(data))),
     ...(await scan("logs", () => scanRotatedLogs(ctx))),
     ...(await scan("cli", () => scanCliCaches(data))),

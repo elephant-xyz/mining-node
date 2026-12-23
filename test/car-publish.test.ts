@@ -119,7 +119,7 @@ async function makePublisher(t: TestContext) {
   const inputs: string[][] = [];
   const validations: string[] = [];
   const client: Cli = async (args) => {
-    if (args[0] === "hash" && args.includes("--no-output-zip")) {
+    if (args[0] === "hash" && args.includes("--identity-field")) {
       const changes = await Promise.all(
         (await readdir(args[1])).map((f) => readFile(join(args[1], f), "utf8")),
       );
@@ -377,6 +377,28 @@ test("publication defers a build before materialization when the reserved free s
   assert.ok(s.nextRetryAt);
   assert.equal(inputs.length, 0);
   assert.equal(uploads.length, 0);
+});
+
+test("non-incremental shared publication budgets 2x input bytes on same-FS without hashed ZIPs", async (t) => {
+  const { cfg, seed, run, repin } = await makePublisher(t);
+  await repin(COMMIT_B);
+  const reserveGB = 100000;
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      diskPressure: { enabled: true, criticalWatermarkGB: reserveGB },
+    },
+  });
+  const payload = "x".repeat(100);
+  await seed("100", payload);
+  const s = await run();
+  assert.equal(s.stage, "failed");
+  const expectedNeeded = reserveGB * 1e9 + Buffer.byteLength(payload) * 2;
+  assert.match(
+    s.error!,
+    new RegExp(`need ${expectedNeeded} bytes including reserve`),
+  );
 });
 
 const fixtures = process.env.ELEPHANT_CLI_FIXTURES;

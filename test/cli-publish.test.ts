@@ -743,21 +743,30 @@ test("a single-group publish keeps validated outputs and defers hashing if the b
   const s = await setup();
   await s.addRun("r1", 1);
   const { cli, calls } = fakeCli();
-  await assert.rejects(
-    publishPrepared({
-      ...base,
-      ...s,
-      cli,
-      atlas: fakeAtlas().atlas,
-      reserveGB: 999999,
-    }),
-    /Insufficient disk space/,
+  const reserveGB = 100000;
+  const error = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+    reserveGB,
+  }).then(
+    () => assert.fail("expected insufficient disk space"),
+    (e: Error) => e,
   );
   assert.equal(
     calls.some(([name]) => name === "hash"),
     false,
   );
-  assert.equal((await readdir(join(s.work, "validated"))).length, 1);
+  const validated = await readdir(join(s.work, "validated"));
+  assert.equal(validated.length, 1);
+  const inputBytes = (await stat(join(s.work, "validated", validated[0]))).size;
+  assert.match(
+    error.message,
+    new RegExp(
+      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
+    ),
+  );
 });
 
 test("successful legacy proposals reclaim the table and hash workspaces and keep validated inputs", async () => {
