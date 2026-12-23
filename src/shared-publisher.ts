@@ -1697,12 +1697,12 @@ export function sharedPublisher(deps: {
           };
         const out = join(work, "out");
         const groupDir = join(work, "group");
-        // Budget for optional working copies (when cross-FS), optional hash
-        // ZIPs, CAR and exported tables.
+        // Budget for optional working copies (when cross-FS), CAR and exported
+        // tables.
         const sameFs =
           (await stat(work)).dev ===
           (await stat(deps.storage.root).catch(() => null))?.dev;
-        const inputMultiplier = (identity ? 2 : 3) + (sameFs ? 0 : 1);
+        const inputMultiplier = sameFs ? 2 : 3;
         const estimatedBytes =
           catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
           (base ? 2 * (await lstat(base.path)).size : 0);
@@ -1773,10 +1773,7 @@ export function sharedPublisher(deps: {
           await cacheCandidate(work, car, entry.cid, "validated-build");
           builds.record(entry.cid, summary.snapshotHash);
         }
-        if (cleanup) {
-          await rm(groupDir, { recursive: true, force: true });
-          await rm(join(out, "hashed"), { recursive: true, force: true });
-        }
+        if (cleanup) await rm(groupDir, { recursive: true, force: true });
         const producers = [...(plan.publications[publicationGroup] ?? [])]
           .sort()
           .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
