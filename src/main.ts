@@ -94,6 +94,7 @@ export async function start({
     clearTimeout(timer);
     clearTimeout(beatTimer);
     clearTimeout(feedTimer);
+    await runtime.flushPacer();
     const closed = once(server, "close");
     server.close();
     for (const s of sessions) s.close();

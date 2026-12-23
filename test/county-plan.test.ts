@@ -2657,7 +2657,16 @@ process.exit(2);
     }
     assert.equal(process.env.ELEPHANT_CLI_CONFIGURATIONS_REF, beforeRef);
 
-    // Real SitePacer instances were hit per source.
+    // Happy-path permits run in-process without per-request Restate writes,
+    // and flush their per-source counts to SitePacer on shutdown.
+    assert.equal(
+      await fetch(ingress + "/SitePacer/pinal~assessor/status").then((r) =>
+        r.json(),
+      ),
+      null,
+    );
+    await app.close();
+    app = undefined;
     const pinalPacer = (await fetch(
       ingress + "/SitePacer/pinal~assessor/status",
     ).then((r) => r.json())) as { count: number };

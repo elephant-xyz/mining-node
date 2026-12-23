@@ -2068,10 +2068,10 @@ export function services(
     ],
     fleet,
     countyDbs: databases,
+    flushPacer: () => localPacer.close(),
     close: async () => {
       await migration.close();
       await Promise.all([
-        localPacer.close(),
         closeCliWorkers(),
         ...runners.map((runner) => runner.close()),
       ]);
