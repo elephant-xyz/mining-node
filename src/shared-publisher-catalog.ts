@@ -177,22 +177,19 @@ async function runBounded<T>(
   fn: (item: T) => Promise<void>,
 ): Promise<void> {
   let next = 0;
-  let failed = false;
   let firstErrorIdx = Infinity;
   let firstError: unknown;
   const worker = async () => {
-    while (!failed) {
+    while (firstErrorIdx === Infinity) {
       const idx = next++;
       if (idx >= items.length) return;
       try {
         await fn(items[idx]);
       } catch (err) {
-        failed = true;
         if (idx < firstErrorIdx) {
           firstErrorIdx = idx;
           firstError = err;
         }
-        return;
       }
     }
   };

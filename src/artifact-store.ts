@@ -148,13 +148,11 @@ export class MissingArtifact extends Error {}
 export class StagedArtifactError extends Error {}
 export class ArtifactIntegrityError extends Error {}
 
-function assertStoredFileStat(
+function assertReadableFileStat(
   stat: BigIntStats | null,
   target: string,
-  label: string,
-  expectedBytes: number,
-  mismatchMessage: string,
-) {
+  label = "artifact",
+): asserts stat is BigIntStats {
   if (!stat) throw new MissingArtifact(`Missing ${label}: ${target}`);
   if (!stat.isFile())
     throw new ArtifactIntegrityError(
@@ -162,25 +160,6 @@ function assertStoredFileStat(
     );
   if (stat.size <= 0n)
     throw new ArtifactIntegrityError(`${label} is empty: ${target}`);
-  if (stat.size !== BigInt(expectedBytes))
-    throw new ArtifactIntegrityError(mismatchMessage);
-}
-
-async function tryLinkFile(
-  sourcePath: string,
-  destPath: string,
-  linkFile: typeof link,
-  dirExists?: boolean,
-): Promise<boolean> {
-  if (!dirExists) await mkdir(dirname(destPath), { recursive: true });
-  try {
-    await linkFile(sourcePath, destPath);
-    return true;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code && LINK_FALLBACK_CODES.has(code)) return false;
-    throw e;
-  }
 }
 
 async function streamCopyToDest(
@@ -393,23 +372,28 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
 
     async readStream(key) {
       const { path: target, stat } = await containedPathStat(key);
-      if (!stat) throw new MissingArtifact(`Missing artifact: ${target}`);
-      if (!stat.isFile())
-        throw Error(`artifact must be a regular file: ${target}`);
-      if (stat.size <= 0n) throw Error(`artifact is empty: ${target}`);
+      assertReadableFileStat(stat, target);
       return createReadStream(target);
     },
 
     async linkTo(key, destPath, expected, options) {
       const { path: target, stat } = await containedPathStat(key);
-      assertStoredFileStat(
-        stat,
-        target,
-        options?.label ?? "artifact",
-        expected.bytes,
-        options?.mismatchMessage ?? `Corrupt artifact size mismatch for ${key}`,
-      );
-      return tryLinkFile(target, destPath, linkFile, options?.dirExists);
+      assertReadableFileStat(stat, target, options?.label);
+      if (stat.size !== BigInt(expected.bytes))
+        throw new ArtifactIntegrityError(
+          options?.mismatchMessage ??
+            `Corrupt artifact size mismatch for ${key}`,
+        );
+      if (!options?.dirExists)
+        await mkdir(dirname(destPath), { recursive: true });
+      try {
+        await linkFile(target, destPath);
+        return true;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code && LINK_FALLBACK_CODES.has(code)) return false;
+        throw e;
+      }
     },
 
     async deleteFile(key, expected, beforeDelete) {
