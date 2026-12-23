@@ -379,7 +379,7 @@ test("publication defers a build before materialization when the reserved free s
   assert.equal(uploads.length, 0);
 });
 
-test("non-incremental shared publication budgets 3x input bytes without hashed ZIPs", async (t) => {
+test("non-incremental shared publication budgets 2x input bytes on same-FS without hashed ZIPs", async (t) => {
   const { cfg, seed, run, repin } = await makePublisher(t);
   await repin(COMMIT_B);
   const reserveGB = 100000;
@@ -394,7 +394,7 @@ test("non-incremental shared publication budgets 3x input bytes without hashed Z
   await seed("100", payload);
   const s = await run();
   assert.equal(s.stage, "failed");
-  const expectedNeeded = reserveGB * 1e9 + Buffer.byteLength(payload) * 3;
+  const expectedNeeded = reserveGB * 1e9 + Buffer.byteLength(payload) * 2;
   assert.match(
     s.error!,
     new RegExp(`need ${expectedNeeded} bytes including reserve`),
