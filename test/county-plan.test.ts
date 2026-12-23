@@ -2667,13 +2667,20 @@ process.exit(2);
     );
     await app.close();
     app = undefined;
-    const pinalPacer = (await fetch(
-      ingress + "/SitePacer/pinal~assessor/status",
-    ).then((r) => r.json())) as { count: number };
-    const s5Pacer = (await fetch(
-      ingress + "/SitePacer/sacramento~permits_services5/status",
-    ).then((r) => r.json())) as { count: number };
-    assert.equal(pinalPacer.count, 2);
-    assert.equal(s5Pacer.count, 2); // 1 list + 1 fetch
+    const pacerState = async (site: string) => {
+      const { rows } = (await fetch(admin + "/query", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          query: `SELECT value_utf8 FROM state WHERE service_name = 'SitePacer' AND service_key = '${site}' AND key = 'site'`,
+        }),
+      }).then((r) => r.json())) as { rows: { value_utf8: string }[] };
+      return JSON.parse(rows[0].value_utf8) as { count: number };
+    };
+    assert.equal((await pacerState("pinal~assessor")).count, 2);
+    assert.equal((await pacerState("sacramento~permits_services5")).count, 2); // 1 list + 1 fetch
   },
 );
