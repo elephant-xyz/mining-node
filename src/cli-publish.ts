@@ -125,20 +125,14 @@ export async function buildGroupCar(o: {
     "hash",
     o.groupDir,
     "--no-output-zip",
-    ...(incremental
+    ...(incremental?.identity.flatMap((field) => ["--identity-field", field]) ??
+      []),
+    ...(incremental?.base
       ? [
-          ...incremental.identity.flatMap((field) => [
-            "--identity-field",
-            field,
-          ]),
-          ...(incremental.base
-            ? [
-                "--base-car",
-                incremental.base.path,
-                "--base-cid",
-                incremental.base.cid,
-              ]
-            : []),
+          "--base-car",
+          incremental.base.path,
+          "--base-cid",
+          incremental.base.cid,
         ]
       : []),
     "--output-csv",
