@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
 import { readConfig, type County } from "../src/config.ts";
 import {
+  createLocalPacer,
   permit,
   providerPacer,
   report,
@@ -418,4 +419,241 @@ test("local admission reads a zero gap and a zero wait as no delay", async (t) =
   assert.equal(await gate.acquire(), "a");
   assert.equal(await gate.acquire(), "b");
   assert.ok(performance.now() - begun < 2000);
+});
+
+test("SitePacer.sync merges cooldown, daily count, gap, and provider group cooldown monotonically", async () => {
+  const { ctx, object } = pacerFixture();
+  const extended: Array<[string, number]> = [];
+  (
+    ctx as unknown as {
+      objectClient: (
+        def: unknown,
+        key: string,
+      ) => { extend: (until: number) => Promise<void> };
+    }
+  ).objectClient = (_def, key) => ({
+    extend: async (until: number) => {
+      extended.push([key, until]);
+    },
+  });
+  const now = 100000000;
+  const day = Math.floor(now / 86400000);
+  await object.sync(ctx, {
+    next: now + 60_000,
+    gap: 500,
+    day,
+    count: 5,
+    clear: 1,
+    group: "shared-vendor",
+    groupUntil: now + 60_000,
+  });
+  let st = await object.status(ctx);
+  assert.equal(st?.next, now + 60_000);
+  assert.equal(st?.gap, 500);
+  assert.equal(st?.day, day);
+  assert.equal(st?.count, 5);
+  assert.deepEqual(extended, [["shared-vendor", now + 60_000]]);
+
+  // Lower values on the same day never overwrite higher durable cooldown or count.
+  await object.sync(ctx, {
+    next: now + 10_000,
+    day,
+    count: 3,
+    gap: 250,
+  });
+  st = await object.status(ctx);
+  assert.equal(st?.next, now + 60_000);
+  assert.equal(st?.count, 5);
+  assert.equal(st?.gap, 250);
+
+  // A newer day resets the count.
+  await object.sync(ctx, { day: day + 1, count: 1 });
+  st = await object.status(ctx);
+  assert.equal(st?.day, day + 1);
+  assert.equal(st?.count, 1);
+});
+
+test("createLocalPacer hydrates once, runs happy path in memory with zero per-request RPCs, and shares slots across sources", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return Response.json(null);
+  });
+  const local = createLocalPacer("http://localhost", new Map(), {
+    refreshMs: 60_000,
+  });
+  const targetA = {
+    county: "pinal",
+    sourceId: "assessor",
+    site: "portal",
+    pacing: { minGapMs: 0, concurrency: 2, clearChallenge: 0 },
+  };
+  const targetB = { ...targetA, sourceId: "permits" };
+  const gateA = local.gate(targetA, async () => {});
+  const gateB = local.gate(targetB, async () => {});
+
+  const id1 = await gateA.acquire();
+  const id2 = await gateB.acquire();
+  assert.notEqual(id1, id2);
+  // Third concurrent permit waits until one releases.
+  let thirdDone = false;
+  const third = gateA.acquire().then((id) => {
+    thirdDone = true;
+    return id;
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(thirdDone, false);
+  await gateA.release(id1, 200);
+  const id3 = await third;
+  assert.equal(thirdDone, true);
+  await gateB.release(id2, 200);
+  await gateA.release(id3, 200);
+
+  for (let i = 0; i < 8; i++) {
+    const id = await gateA.acquire();
+    await gateA.release(id, 200);
+  }
+  assert.deepEqual(calls, ["http://localhost/SitePacer/portal/status"]);
+});
+
+test("createLocalPacer preserves hydrated crashed leases and writes through 429 cooldowns and challenges", async (t) => {
+  const posts: Array<[string, unknown]> = [];
+  const now = Date.now();
+  const day = Math.floor(now / 86400000);
+  let remoteSite: unknown = {
+    leases: { crashed: now + 80 },
+    next: 0,
+    day,
+    count: 1,
+  };
+  let remoteGroup: unknown = null;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/SitePacer/portal/status"))
+        return Response.json(remoteSite);
+      if (url.endsWith("/ProviderPacer/vendor/status"))
+        return Response.json(remoteGroup);
+      posts.push([
+        url.replace("http://localhost", ""),
+        init?.body ? JSON.parse(String(init.body)) : null,
+      ]);
+      return Response.json(true);
+    },
+  );
+  const local = createLocalPacer("http://localhost", new Map(), {
+    refreshMs: 60_000,
+  });
+  const target = {
+    county: "pinal",
+    sourceId: "assessor",
+    site: "portal",
+    pacing: {
+      minGapMs: 0,
+      concurrency: 1,
+      clearChallenge: 0,
+      group: { name: "vendor", minGapMs: 0 },
+    },
+  };
+  const gate = local.gate(target, async () => {});
+
+  // Hydrated crashed lease delays acquisition until expiry.
+  const begun = Date.now();
+  const id = await gate.acquire();
+  assert.ok(Date.now() - begun >= 60, "waited for crashed lease");
+  assert.equal(posts.length, 0);
+
+  // 429 triggers immediate durable write-through via SitePacer/sync (including groupUntil).
+  await gate.release(id, 429, "1200");
+  assert.equal(gate.blocked, true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/SitePacer/portal/sync");
+  const syncBody = posts[0][1] as Record<string, unknown>;
+  assert.equal(syncBody.group, "vendor");
+  assert.ok((syncBody.groupUntil as number) >= now + 1_190_000);
+  assert.ok((syncBody.next as number) >= now + 1_190_000);
+
+  // Subsequent acquire immediately sees the local cooldown and throws Site paused.
+  await assert.rejects(() => gate.acquire(), /Site paused/);
+
+  // Challenge writes through to SitePacer/challenge.
+  await gate.challenge();
+  assert.equal(posts.at(-1)?.[0], "/SitePacer/portal/challenge");
+  assert.deepEqual(posts.at(-1)?.[1], {
+    county: "pinal",
+    sourceId: "assessor",
+    clear: 0,
+  });
+});
+
+test("createLocalPacer picks up external Restate cooldowns after refreshMs and flushes dailyCap on close", async (t) => {
+  const posts: Array<[string, unknown]> = [];
+  let remoteSite: unknown = null;
+  let statusCalls = 0;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/status")) {
+        statusCalls++;
+        return Response.json(remoteSite);
+      }
+      posts.push([
+        url.replace("http://localhost", ""),
+        init?.body ? JSON.parse(String(init.body)) : null,
+      ]);
+      return Response.json(true);
+    },
+  );
+  const local = createLocalPacer("http://localhost", new Map(), {
+    refreshMs: 30,
+  });
+  const target = {
+    county: "pinal",
+    sourceId: "assessor",
+    site: "capped",
+    pacing: { minGapMs: 0, concurrency: 1, dailyCap: 50, clearChallenge: 0 },
+  };
+  const gate = local.gate(target, async () => {});
+  const id = await gate.acquire();
+  await gate.release(id, 200);
+  assert.equal(statusCalls, 1);
+  assert.equal(posts.length, 0);
+
+  // External cooldown seeded in Restate is picked up after refreshMs.
+  remoteSite = {
+    leases: {},
+    next: Date.now() + 900_000,
+    day: Math.floor(Date.now() / 86400000),
+    count: 1,
+  };
+  await new Promise((r) => setTimeout(r, 40));
+  await assert.rejects(() => gate.acquire(), /Site paused/);
+  assert.equal(statusCalls, 2);
+
+  // close() flushes dirty dailyCap count to SitePacer/sync.
+  await local.close();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "/SitePacer/capped/sync");
+  assert.equal((posts[0][1] as { count: number }).count, 1);
+});
+
+test("createLocalPacer fails closed when Restate status hydration is unavailable", async (t) => {
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response("down", { status: 503 }),
+  );
+  const local = createLocalPacer("http://localhost", new Map());
+  const gate = local.gate(
+    {
+      county: "pinal",
+      sourceId: "assessor",
+      site: "down",
+      pacing: { minGapMs: 0, concurrency: 1, clearChallenge: 0 },
+    },
+    async () => {},
+  );
+  await assert.rejects(() => gate.acquire(), /Pacer unavailable/);
 });

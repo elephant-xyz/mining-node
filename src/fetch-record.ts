@@ -114,7 +114,13 @@ export async function withSourceCli<T>(
   ]);
   await mkdir(dir, { recursive: true });
   try {
-    const target = { county: c.county, sourceId, site, pacing };
+    const target = {
+      county: c.county,
+      sourceId,
+      site,
+      pacing,
+      leaseMs: Math.max(300000, timeoutMs + 120000),
+    };
     const prepare = await prepareCommand({
       cli: paced(
         pinnedCli(cli, configCommit),

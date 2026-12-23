@@ -92,6 +92,7 @@ export function report(
   return s;
 }
 
+import { randomUUID } from "node:crypto";
 import * as r from "@restatedev/restate-sdk";
 import { setTimeout as wait } from "node:timers/promises";
 import {
@@ -115,6 +116,17 @@ export type PacingTarget = {
   sourceId?: string;
   site: string;
   pacing: PacingPolicy;
+  leaseMs?: number;
+};
+
+export type PacerSync = {
+  next?: number;
+  gap?: number;
+  day?: number;
+  count?: number;
+  clear?: number;
+  group?: string;
+  groupUntil?: number;
 };
 
 function resolvePacingTarget(cfg: Config, county: string, sourceId?: string) {
@@ -258,11 +270,329 @@ export function sitePacer(load: () => Promise<Config>) {
         ctx.console.warn("Human review required for site", ctx.key);
         return true;
       },
+      sync: async (ctx: r.ObjectContext, req: PacerSync) => {
+        const now = await ctx.date.now();
+        const state = (await ctx.get<State>("site")) ?? {
+          leases: {},
+          next: 0,
+          day: req.day ?? Math.floor(now / 86400000),
+          count: 0,
+        };
+        if (req.next !== undefined) state.next = Math.max(state.next, req.next);
+        if (req.gap !== undefined) state.gap = req.gap;
+        if (req.day !== undefined && req.count !== undefined) {
+          if (req.day > state.day) {
+            state.day = req.day;
+            state.count = req.count;
+          } else if (req.day === state.day) {
+            state.count = Math.max(state.count, req.count);
+          }
+        }
+        if (req.group && req.groupUntil && req.groupUntil > now)
+          await ctx
+            .objectClient(providerPacer, req.group)
+            .extend(req.groupUntil);
+        ctx.set("site", state);
+        if (req.clear !== undefined)
+          ctx.set(
+            "clear",
+            Math.max((await ctx.get<number>("clear")) ?? 0, req.clear),
+          );
+        return true;
+      },
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
         ctx.get<State>("site"),
       ),
     },
   });
+}
+
+const DEFAULT_REFRESH_MS = 2_000;
+const DAILY_SYNC_EVERY = 25;
+const DAILY_SYNC_MS = 30_000;
+
+type LocalSiteEntry = {
+  state?: State;
+  hydratedAt: number;
+  unsyncedDaily: number;
+  lastDailySyncAt: number;
+  clear: number;
+};
+
+/**
+ * In-process site pacer that runs the same pure `permit()` / `report()` state
+ * machine in memory on the happy path and writes through to Restate `SitePacer`
+ * only for durable transitions (challenges, 403/429/503 cooldowns, and periodic
+ * `dailyCap` checkpoints).
+ */
+export function createLocalPacer(
+  ingress: string,
+  starts: Map<string, Promise<number>>,
+  options?: { refreshMs?: number },
+) {
+  const refreshMs = options?.refreshMs ?? DEFAULT_REFRESH_MS;
+  const ownPrefix = `lp-${randomUUID().slice(0, 8)}-`;
+  const sites = new Map<string, LocalSiteEntry>();
+  const providers = new Map<string, { next: number; hydratedAt: number }>();
+  const inflight = new Map<string, Promise<void>>();
+
+  async function post<T>(
+    site: string,
+    method: string,
+    body: object,
+    timeoutMs = 10_000,
+  ): Promise<T> {
+    const res = await fetch(`${ingress}/SitePacer/${site}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw Error("Pacer unavailable");
+    return res.json();
+  }
+
+  async function readStatus<T>(path: string): Promise<T | null> {
+    const res = await fetch(`${ingress}/${path}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw Error("Pacer unavailable");
+    return res.json();
+  }
+
+  function mergeSite(entry: LocalSiteEntry, remote: State | null, now: number) {
+    if (!remote) return;
+    if (!entry.state) {
+      entry.state = {
+        ...remote,
+        leases: { ...remote.leases },
+        ...(remote.groups ? { groups: { ...remote.groups } } : {}),
+      };
+      return;
+    }
+    const local = entry.state;
+    local.next = Math.max(local.next, remote.next);
+    if (remote.challengedAt !== undefined)
+      local.challengedAt = Math.max(
+        local.challengedAt ?? -Infinity,
+        remote.challengedAt,
+      );
+    if (remote.day > local.day) {
+      local.day = remote.day;
+      local.count = remote.count;
+    } else if (remote.day === local.day) {
+      local.count = Math.max(local.count, remote.count);
+    }
+    for (const [leaseId, exp] of Object.entries(remote.leases)) {
+      if (exp > now && !leaseId.startsWith(ownPrefix))
+        local.leases[leaseId] = Math.max(local.leases[leaseId] ?? 0, exp);
+    }
+  }
+
+  function ensureSite(site: string): Promise<LocalSiteEntry> {
+    let entry = sites.get(site);
+    if (!entry) {
+      entry = { hydratedAt: 0, unsyncedDaily: 0, lastDailySyncAt: 0, clear: 0 };
+      sites.set(site, entry);
+    }
+    const now = Date.now();
+    if (entry.hydratedAt && now - entry.hydratedAt < refreshMs)
+      return Promise.resolve(entry);
+    const key = `site:${site}`;
+    let pending = inflight.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const remote = await readStatus<State>(`SitePacer/${site}/status`);
+        mergeSite(entry, remote, Date.now());
+        entry.hydratedAt = Date.now();
+      })().finally(() => inflight.delete(key));
+      inflight.set(key, pending);
+    }
+    return pending.then(() => entry);
+  }
+
+  function ensureProvider(
+    group: string,
+  ): Promise<{ next: number; hydratedAt: number }> {
+    let entry = providers.get(group);
+    if (!entry) {
+      entry = { next: 0, hydratedAt: 0 };
+      providers.set(group, entry);
+    }
+    const now = Date.now();
+    if (entry.hydratedAt && now - entry.hydratedAt < refreshMs)
+      return Promise.resolve(entry);
+    const key = `group:${group}`;
+    let pending = inflight.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const remote = await readStatus<number>(
+          `ProviderPacer/${group}/status`,
+        );
+        if (typeof remote === "number")
+          entry.next = Math.max(entry.next, remote);
+        entry.hydratedAt = Date.now();
+      })().finally(() => inflight.delete(key));
+      inflight.set(key, pending);
+    }
+    return pending.then(() => entry);
+  }
+
+  async function syncSite(
+    site: string,
+    entry: LocalSiteEntry,
+    extra?: Partial<PacerSync>,
+    timeoutMs = 10_000,
+  ) {
+    const state = entry.state;
+    if (!state) return;
+    await post(
+      site,
+      "sync",
+      {
+        next: state.next,
+        gap: state.gap,
+        day: state.day,
+        count: state.count,
+        clear: entry.clear,
+        ...extra,
+      },
+      timeoutMs,
+    );
+    entry.unsyncedDaily = 0;
+    entry.lastDailySyncAt = Date.now();
+  }
+
+  return {
+    gate(
+      c: PacingTarget,
+      verify: () => Promise<void>,
+    ): Gate & { blocked: boolean } {
+      const payload = { county: c.county, sourceId: c.sourceId };
+      let current: string | undefined;
+      return {
+        blocked: false,
+        async acquire() {
+          this.blocked = true;
+          const group = c.pacing.group;
+          const key = group ? "group:" + group.name : c.site;
+          const previous = starts.get(key);
+          const turn = Promise.withResolvers<number>();
+          starts.set(key, turn.promise);
+          let next = (await previous) ?? 0;
+          try {
+            let delay = next - performance.now();
+            for (;;) {
+              if (delay > 15000) throw Error("Site paused");
+              if (delay > 0) await wait(Math.ceil(delay));
+              await verify();
+              const [entry, provider] = await Promise.all([
+                ensureSite(c.site),
+                group ? ensureProvider(group.name) : Promise.resolve(undefined),
+              ]);
+              entry.clear = Math.max(entry.clear, c.pacing.clearChallenge);
+              const now = Date.now();
+              if (
+                entry.state?.challengedAt !== undefined &&
+                c.pacing.clearChallenge <= entry.state.challengedAt
+              )
+                throw Error("Site paused");
+              if (provider && provider.next > now) {
+                delay = provider.next - now;
+                continue;
+              }
+              const leaseId = ownPrefix + randomUUID();
+              const { state, ...decision } = permit(
+                entry.state,
+                c.pacing,
+                now,
+                leaseId,
+                c.leaseMs,
+              );
+              entry.state = state;
+              if (decision.id) {
+                if (provider && group) {
+                  provider.next = now + (decision.gap ?? c.pacing.minGapMs);
+                  (state.groups ??= {})[decision.id] = group.name;
+                }
+                if (c.pacing.dailyCap !== undefined) {
+                  entry.unsyncedDaily++;
+                  if (
+                    entry.unsyncedDaily >= DAILY_SYNC_EVERY ||
+                    (entry.lastDailySyncAt > 0 &&
+                      now - entry.lastDailySyncAt >= DAILY_SYNC_MS)
+                  )
+                    await syncSite(c.site, entry);
+                }
+                next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
+                current = decision.id;
+                this.blocked = false;
+                return current;
+              }
+              if (decision.blocked) throw Error("Site paused");
+              delay = decision.wait ?? Infinity;
+            }
+          } finally {
+            turn.resolve(next);
+          }
+        },
+        async release(id, status, retryAfter) {
+          if (status === 429 || (status === 503 && retryAfter))
+            this.blocked = true;
+          if (current === id) current = undefined;
+          const entry = sites.get(c.site);
+          if (!entry?.state?.leases[id]) return;
+          const now = Date.now();
+          const group = entry.state.groups?.[id];
+          const until = cooldown(status, now, retryAfter);
+          report(entry.state, id, status, now, retryAfter);
+          if (until > now) {
+            if (group) {
+              const provider = providers.get(group);
+              if (provider) provider.next = Math.max(provider.next, until);
+            }
+            await syncSite(
+              c.site,
+              entry,
+              group ? { group, groupUntil: until } : undefined,
+            );
+          }
+        },
+        async challenge() {
+          this.blocked = true;
+          const entry = sites.get(c.site);
+          if (entry) {
+            const clear = Math.max(entry.clear, c.pacing.clearChallenge);
+            entry.clear = clear;
+            entry.state ??= {
+              leases: {},
+              next: 0,
+              day: Math.floor(Date.now() / 86400000),
+              count: 0,
+            };
+            entry.state.challengedAt = Math.max(
+              entry.state.challengedAt ?? -Infinity,
+              clear,
+            );
+          }
+          if (
+            !(await post(c.site, "challenge", {
+              ...payload,
+              clear: c.pacing.clearChallenge,
+            }))
+          )
+            throw Error("Challenge could not be recorded");
+        },
+      };
+    },
+    async close() {
+      await Promise.allSettled(
+        [...sites.entries()]
+          .filter(([, entry]) => entry.unsyncedDaily > 0)
+          .map(([site, entry]) => syncSite(site, entry, undefined, 3_000)),
+      );
+    },
+  };
 }
 
 export function requestGate(
