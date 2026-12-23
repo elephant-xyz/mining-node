@@ -59,23 +59,12 @@ const ONE_SHOT_DEFAULTS = {
   maxBufferBytes: 256 * 1024 * 1024,
 };
 
-export type OneShotCliTuning = Partial<typeof ONE_SHOT_DEFAULTS>;
-
 let oneShotTuning = { ...ONE_SHOT_DEFAULTS };
 
 export function configureOneShotCliForTest(
-  overrides: OneShotCliTuning | null,
+  overrides: Partial<typeof ONE_SHOT_DEFAULTS> | null,
 ): void {
   oneShotTuning = { ...ONE_SHOT_DEFAULTS, ...overrides };
-}
-
-function isProcessGroupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 type ActiveOneShot = {
@@ -85,15 +74,9 @@ type ActiveOneShot = {
 };
 
 const activeOneShotProcesses = new Set<ActiveOneShot>();
-let oneShotExitHookInstalled = false;
-
-function installOneShotExitHook(): void {
-  if (oneShotExitHookInstalled) return;
-  oneShotExitHookInstalled = true;
-  process.on("exit", () => {
-    for (const proc of activeOneShotProcesses) proc.killImmediately();
-  });
-}
+process.on("exit", () => {
+  for (const proc of activeOneShotProcesses) proc.killImmediately();
+});
 
 /**
  * Terminates all in-flight one-shot `elephant-cli` process groups (SIGTERM,
@@ -127,7 +110,6 @@ function runOneShot(
   env?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string }> {
   const { killGraceMs, maxBufferBytes } = oneShotTuning;
-  installOneShotExitHook();
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(binary, cliArgs, {
       detached: true,
@@ -137,19 +119,13 @@ function runOneShot(
 
     const chunks = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     const bytes = { stdout: 0, stderr: 0 };
-    let settled = false;
-    let closed = false;
     let timedOut = false;
     let bufferExceeded: "stdout" | "stderr" | null = null;
     let terminating = false;
-    let forceKilled = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
-
-    let resolveDone!: () => void;
-    const done = new Promise<void>((res) => {
-      resolveDone = res;
-    });
+    const { promise: done, resolve: resolveDone } =
+      Promise.withResolvers<void>();
 
     const finishTracking = () => {
       clearTimeout(killTimer);
@@ -158,20 +134,16 @@ function runOneShot(
     };
 
     const killImmediately = () => {
-      if (!activeOneShotProcesses.has(entry)) return;
-      forceKilled = true;
       child.stdout?.destroy();
       child.stderr?.destroy();
-      if (child.pid && isProcessGroupAlive(child.pid))
-        killGroup(child.pid, "SIGKILL");
-      if (closed) finishTracking();
+      if (child.pid) killGroup(child.pid, "SIGKILL");
     };
 
     const terminate = () => {
-      if (terminating || !activeOneShotProcesses.has(entry)) return;
+      if (terminating) return;
       terminating = true;
       if (child.pid) killGroup(child.pid, "SIGTERM");
-      killTimer = setTimeout(killImmediately, Math.max(0, killGraceMs));
+      killTimer = setTimeout(killImmediately, killGraceMs);
       killTimer.unref();
     };
 
@@ -203,40 +175,21 @@ function runOneShot(
     }
 
     child.on("error", (err: NodeJS.ErrnoException) => {
-      closed = true;
-      finishTracking();
-      if (settled) return;
-      settled = true;
       clearTimeout(timeoutTimer);
+      finishTracking();
       rejectRun(err);
     });
 
     child.on("close", (code, signal) => {
-      closed = true;
       clearTimeout(timeoutTimer);
-      if (
-        !terminating ||
-        forceKilled ||
-        !child.pid ||
-        !isProcessGroupAlive(child.pid)
-      )
-        finishTracking();
-      if (settled) return;
-      settled = true;
+      if (terminating && child.pid) killGroup(child.pid, "SIGKILL");
+      finishTracking();
 
-      const stdout = Buffer.concat(chunks.stdout, bytes.stdout).toString(
-        "utf8",
-      );
-      const stderr = Buffer.concat(chunks.stderr, bytes.stderr).toString(
-        "utf8",
-      );
+      const stdout = Buffer.concat(chunks.stdout).toString("utf8");
+      const stderr = Buffer.concat(chunks.stderr).toString("utf8");
       const reject = (message: string, errCode?: number | string) =>
         rejectRun(
-          Object.assign(new Error(message), {
-            ...(errCode !== undefined ? { code: errCode } : {}),
-            stdout,
-            stderr,
-          }),
+          Object.assign(new Error(message), { code: errCode, stdout, stderr }),
         );
 
       if (bufferExceeded)

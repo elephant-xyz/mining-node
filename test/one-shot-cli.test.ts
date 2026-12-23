@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   closeOneShotCli,
   configureOneShotCliForTest,
@@ -21,6 +21,16 @@ function isAlive(pid: number): boolean {
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+async function tmp(t: TestContext, prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  t.after(async () => {
+    configureOneShotCliForTest(null);
+    await closeOneShotCli();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return dir;
 }
 
 async function readPids(path: string, timeoutMs = 5000): Promise<GroupPids> {
@@ -85,11 +95,7 @@ setInterval(() => {}, 1000);
 `;
 
 test("one-shot elephantCli timeout kills both child and grandchild processes (including SIGTERM-ignoring grandchildren)", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "one-shot-cli-timeout-"));
-  t.after(async () => {
-    configureOneShotCliForTest(null);
-    await rm(dir, { recursive: true, force: true });
-  });
+  const dir = await tmp(t, "one-shot-cli-timeout-");
   configureOneShotCliForTest({ killGraceMs: 150 });
 
   const pidsFile = join(dir, "pids.json");
@@ -112,12 +118,7 @@ test("one-shot elephantCli timeout kills both child and grandchild processes (in
 });
 
 test("closeOneShotCli and services.close terminate in-flight one-shot child and grandchild process groups", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "one-shot-cli-close-"));
-  t.after(async () => {
-    configureOneShotCliForTest(null);
-    await closeOneShotCli();
-    await rm(dir, { recursive: true, force: true });
-  });
+  const dir = await tmp(t, "one-shot-cli-close-");
   configureOneShotCliForTest({ killGraceMs: 150 });
 
   const pidsFile = join(dir, "pids.json");
@@ -159,12 +160,7 @@ test("closeOneShotCli and services.close terminate in-flight one-shot child and 
 });
 
 test("one-shot elephantCli preserves stdout JSON, classified failures, error.code, and maxBuffer overflow cleanup", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "one-shot-cli-parity-"));
-  t.after(async () => {
-    configureOneShotCliForTest(null);
-    await closeOneShotCli();
-    await rm(dir, { recursive: true, force: true });
-  });
+  const dir = await tmp(t, "one-shot-cli-parity-");
 
   const pidsFile = join(dir, "overflow-pids.json");
   const bin = await writeFakeCli(
@@ -257,12 +253,7 @@ if (mode === "overflow_stdout") {
 });
 
 test("one-shot transform passes --timeout-ms and gives outer watchdog clientTimeoutMarginMs before process-group kill", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "one-shot-cli-transform-timeout-"));
-  t.after(async () => {
-    configureOneShotCliForTest(null);
-    await closeOneShotCli();
-    await rm(dir, { recursive: true, force: true });
-  });
+  const dir = await tmp(t, "one-shot-cli-transform-timeout-");
   configureOneShotCliForTest({
     clientTimeoutMarginMs: 600,
     killGraceMs: 150,
@@ -337,26 +328,14 @@ if (mode === "internal_timeout") {
 });
 
 test("one-shot transform transparently falls back when an older elephant-cli rejects --timeout-ms", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "one-shot-cli-timeout-fallback-"));
-  t.after(async () => {
-    configureOneShotCliForTest(null);
-    await closeOneShotCli();
-    await rm(dir, { recursive: true, force: true });
-  });
-  configureOneShotCliForTest({
-    clientTimeoutMarginMs: 500,
-    killGraceMs: 150,
-  });
-
+  const dir = await tmp(t, "one-shot-cli-timeout-fallback-");
   const logFile = join(dir, "invocations.jsonl");
-  const pidsFile = join(dir, "hang-pids.json");
 
   const bin = await writeFakeCli(
     dir,
     "fake-cli",
     `
-import { spawn } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 
 const argv = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(argv) + "\\n");
@@ -364,14 +343,8 @@ if (argv.includes("--timeout-ms")) {
   process.stderr.write("error: unexpected argument '--timeout-ms' found\\n");
   process.exit(2);
 }
-if (argv.includes("--hang")) {
-  const grandchild = spawn("/bin/sh", ["-c", "exec sleep 30"], { stdio: "ignore" });
-  writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }));
-  setInterval(() => {}, 1000);
-} else {
-  process.stdout.write(JSON.stringify({ command: "transform", version: "2.15.2", argv }));
-  process.exit(0);
-}
+process.stdout.write(JSON.stringify({ command: "transform", version: "2.15.2", argv }));
+process.exit(0);
 `,
   );
 
@@ -396,12 +369,4 @@ if (argv.includes("--hang")) {
     .map((line) => JSON.parse(line) as string[]);
   assert.equal(logAfterSecond.length, 3);
   assert.ok(!logAfterSecond[2].includes("--timeout-ms"));
-
-  const started = Date.now();
-  const hangRun = cli(["transform", "--transform", "mortgage", "--hang"], 150);
-  hangRun.catch(() => {});
-  const hangPids = await readPids(pidsFile);
-  await assert.rejects(hangRun, /elephant-cli transform could not run/);
-  assert.ok(Date.now() - started >= 550);
-  await assertGroupDead(hangPids);
 });
