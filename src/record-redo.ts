@@ -155,7 +155,11 @@ const isSuperseded = (record: string, consumerId: SQL) =>
       AND (newer.registered_at, newer.archive_id)
         > (${sql.raw(record)}.registered_at, ${sql.raw(record)}.archive_id))`;
 
-export const hasNewerAnswer = (tx: Tx, archiveId: string, consumerId: string) =>
+export const hasNewerAnswer = (
+  tx: CountyDb | Tx,
+  archiveId: string,
+  consumerId: string,
+) =>
   !!tx.get(sql`
     SELECT 1 FROM records WHERE archive_id = ${archiveId}
       AND ${isSuperseded("records", sql`${consumerId}`)}`);

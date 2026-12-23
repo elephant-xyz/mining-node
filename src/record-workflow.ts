@@ -168,6 +168,9 @@ type TransformResult =
       diagnostics?: string;
     };
 
+/** An old reject can work now, but must not replace a newer answer's output. */
+const SUPERSEDED: TransformResult = { kind: "skipped", reason: "SUPERSEDED" };
+
 type StepResult = {
   step: PlannedTransform;
   result: GuardedOutcome<TransformResult>;
@@ -224,9 +227,10 @@ const runnableAt = (now: number) => [...queued, ...dueRetries(now)];
 const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} = ${steps.updatedAt})`;
 
 /**
- * The next record for these transforms: new ones first, then old rejects. Due
- * retries go last, except that one goes first while none is running: it must not
- * wait for a long queue, nor hold up the queue if it keeps failing.
+ * The next record for these transforms: new ones first, longest waiting first,
+ * then old rejects. Due retries go last, except that one goes first while none
+ * is running: it must not wait for a long queue, nor hold up the queue if it
+ * keeps failing.
  */
 function firstRecord(
   db: CountyDb,
@@ -242,13 +246,15 @@ function firstRecord(
   for (const runnable of retrying
     ? [...queue, ...retries]
     : [...retries, ...queue]) {
+    // Any other order would keep SQLite off the partial index.
+    const rank = runnable === isNew ? sql`${steps}.rowid` : steps.nextRetryAt;
     const [next] = transforms
       .flatMap(({ consumerId }) =>
         db
           .select({
             archiveId: records.archiveId,
             runs: records.runs,
-            due: steps.nextRetryAt,
+            rank: sql<number>`coalesce(${rank}, 0)`.mapWith(Number),
           })
           .from(steps)
           .innerJoin(records, eq(records.archiveId, steps.archiveId))
@@ -260,12 +266,11 @@ function firstRecord(
               notInArray(steps.archiveId, taken),
             ),
           )
-          // Any other order would keep SQLite off the partial index.
-          .orderBy(runnable === isNew ? sql`${steps}.rowid` : steps.nextRetryAt)
+          .orderBy(rank)
           .limit(1)
           .all(),
       )
-      .sort((a, b) => (a.due ?? 0) - (b.due ?? 0));
+      .sort((a, b) => a.rank - b.rank);
     if (next) return next;
   }
 }
@@ -410,7 +415,13 @@ async function transformRecord(
   deps: Deps,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
+  {
+    consumerId,
+    datasetId,
+    transformId,
+    publicationGroup,
+    redoRun,
+  }: PlannedTransform,
   checkOwner: () => Promise<void>,
 ): Promise<TransformResult> {
   const { archiveId } = record;
@@ -506,6 +517,8 @@ async function transformRecord(
     }
     validateValidationReport(v.report, outputZip);
 
+    if (hasNewerAnswer(deps.db(plan.fips), archiveId, consumerId))
+      return SUPERSEDED;
     await checkOwner();
     // ponytail: transformArtifactKey is deterministic without runId,
     // relying on deterministic CLI ZIP output across crash-replay retries.
@@ -732,15 +745,13 @@ function storeResults(
             !active.some((a) => a.consumerId === planned.consumerId)
           )
             continue;
-          // An old reject can work now. Its output must not replace a newer one.
+          // Again, as the newer one can have finished meanwhile.
           if (
+            !redo &&
             result.value.kind === "completed" &&
             hasNewerAnswer(tx, archiveId, planned.consumerId)
           )
-            result = {
-              outcome: "ok",
-              value: { kind: "skipped", reason: "SUPERSEDED" },
-            };
+            result = { outcome: "ok", value: SUPERSEDED };
           if (result.value.kind === "completed")
             try {
               storeOutput(tx, input, record, planned, result.value, now);

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
   county,
   publications,
@@ -262,31 +262,54 @@ test("due retries get one place while new records wait, and all places after the
   assert.deepEqual(pick(1, [fresh[0]]), [due[2]]);
 });
 
-test("after a config change, new records go before old rejects, which are then checked again", async (t) => {
-  let fixed = false;
+test("after a config change, new records go before old rejects, whose output never replaces a newer one", async (t) => {
+  let works = false;
   const { cli } = transformCli((_transform, _row, args) =>
-    fixed ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
+    works ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
   );
   const n = await pinal(t, cli);
-  const [reject] = await n.seed(["old"]);
-  await n.feed();
-  const [fresh] = await n.seed(["new"], { firstIndex: 2 });
+  const [reject, outdated] = await n.seed(["old", "twice"]);
+  await n.drain();
+  works = true;
+  const [newer] = await n.seed(["twice"], { runId: "run-2" });
+  n.db
+    .update(records)
+    .set({ registeredAt: sql`${records.registeredAt} + 1` })
+    .where(eq(records.archiveId, newer))
+    .run();
+  await n.drain();
+  const [fresh] = await n.seed(["new"], { firstIndex: 3 });
   const plan = pinalPlan(COMMIT_B);
   await adoptConfig(n.db, plan, n.plan);
-  fixed = true;
 
   assert.equal(nextRecords(n.db, plan, 1, 1)[0].archiveId, fresh);
-  await n.h.invoke("RecordFeeder", plan.fips, "run", { c: n.c, plan });
+  await n.h.invoke("RecordFeeder", plan.fips, "drain", { c: n.c, plan });
 
-  assert.equal(n.step(fresh, "tax").status, "completed");
-  assert.equal(n.step(reject, "tax").status, "completed");
+  assert.deepEqual(
+    n
+      .outputs("Tax")
+      .map((o) => o.lineage.inputArchiveId)
+      .toSorted(),
+    [newer, fresh, reject].toSorted(),
+  );
   assert.equal(n.step(reject, "tax").attempts, 2);
+  assert.equal(n.step(outdated, "tax").reason, "SUPERSEDED");
 });
 
 test("a tried record counts as new if one of its steps is, or while an operator's reprocess waits", async (t) => {
   const n = await pinal(t, transformCli().cli);
-  const [reject, again, asked, partly] = await n.seed(["r", "g", "a", "p"]);
-  n.db.update(steps).set({ attempts: 1, updatedAt: 2 }).run();
+  const [reject, again, asked, partly, fresh] = await n.seed([
+    "r",
+    "g",
+    "a",
+    "p",
+    "f",
+  ]);
+  n.db
+    .update(steps)
+    .set({ attempts: 1, updatedAt: 2 })
+    .where(ne(steps.archiveId, fresh))
+    .run();
   const set = (archiveId: string, values: Partial<typeof steps.$inferInsert>) =>
     n.db
       .update(steps)
@@ -299,37 +322,9 @@ test("a tried record counts as new if one of its steps is, or while an operator'
   set(partly, { attempts: 0 });
 
   assert.deepEqual(
-    nextRecords(n.db, n.plan, 1, 4).map((r) => r.archiveId),
-    [asked, partly, reject, again],
+    nextRecords(n.db, n.plan, 1, 5).map((r) => r.archiveId),
+    [asked, partly, fresh, reject, again],
   );
-});
-
-test("an old reject that works now does not replace a newer download of the same row", async (t) => {
-  let fixed = false;
-  const { cli } = transformCli((_transform, _row, args) =>
-    fixed ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
-  );
-  const n = await pinal(t, cli);
-  const [reject] = await n.seed(["row"]);
-  await n.feed();
-  const [newer] = await n.seed(["row"], { runId: "run-2" });
-  n.db
-    .update(records)
-    .set({ registeredAt: Date.parse("2026-12-20T10:00:00Z") })
-    .where(eq(records.archiveId, newer))
-    .run();
-  const plan = pinalPlan(COMMIT_B);
-  await adoptConfig(n.db, plan, n.plan);
-  fixed = true;
-
-  await n.h.invoke("RecordFeeder", plan.fips, "drain", { c: n.c, plan });
-
-  assert.deepEqual(
-    n.outputs("Tax").map((o) => o.lineage.inputArchiveId),
-    [newer],
-  );
-  assert.equal(n.step(reject, "tax").status, "skipped");
-  assert.equal(n.step(reject, "tax").reason, "SUPERSEDED");
 });
 
 /** Gives a node a second dataset, last in the manifest: permits, read by tax. */
@@ -995,10 +990,10 @@ test("a record's steps are found by the record, not among all of its version", a
   const root = await tmpRoot(t, "record-steps-");
   const plan = pinalPlan(COMMIT_A);
   const db = openMigratedCounty(t, root, plan);
-  const { sql, params } = runnableSteps(db, plan, "s-1", 1).toSQL();
+  const lookup = runnableSteps(db, plan, "s-1", 1).toSQL();
   const lookups = db.$client
-    .prepare("EXPLAIN QUERY PLAN " + sql)
-    .all(...(params as string[]))
+    .prepare("EXPLAIN QUERY PLAN " + lookup.sql)
+    .all(...(lookup.params as string[]))
     .map((row) => String(row.detail));
   assert.deepEqual(lookups, [
     "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (archive_id=?)",
