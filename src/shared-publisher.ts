@@ -1789,7 +1789,15 @@ export function sharedPublisher(deps: {
               );
 
               return buildGroupCar({
-                incremental: identity ? { identity, base } : undefined,
+                incremental: identity
+                  ? {
+                      identity,
+                      base,
+                      manifest: plan.rankedGroups?.includes(publicationGroup)
+                        ? { county: plan.scriptCounty, group: publicationGroup }
+                        : undefined,
+                    }
+                  : undefined,
                 cli: pinned,
                 groupDir,
                 outDir: out,

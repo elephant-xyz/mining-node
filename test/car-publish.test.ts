@@ -104,7 +104,7 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
   await assert.rejects(build(), /hash report/);
 });
 
-async function makePublisher(t: TestContext) {
+async function makePublisher(t: TestContext, ranked = false) {
   const root = await tmpRoot(t, "base-pub-");
   const dir = join(root, "publish-shared", "04021", "county");
   const list = join(root, "list.csv");
@@ -115,11 +115,38 @@ async function makePublisher(t: TestContext) {
       | { County: string[] }
       | undefined,
   };
+  if (ranked) {
+    report.transforms.summary = { dataset: "parcels" };
+    report.publications.County.push("summary");
+    Object.assign(report, {
+      publication_priority: {
+        County: [
+          { transform: "property", hosts: ["assessor.pinal.example.org"] },
+          { transform: "summary", hosts: ["roll.example.org"] },
+        ],
+      },
+    });
+  }
   const { cli, uploads } = fakePublishCli(report);
   const inputs: string[][] = [];
   const validations: string[] = [];
-  const client: Cli = async (args) => {
+  const client: Cli = async (args, _timeout, env) => {
     if (args[0] === "hash" && args.includes("--identity-field")) {
+      if (ranked) {
+        assert.equal(cliFlag(args, "--state"), "AZ");
+        assert.equal(cliFlag(args, "--county"), report.input.county);
+        assert.equal(cliFlag(args, "--data-group"), "County");
+        assert.equal(
+          env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+          report.config_commit,
+        );
+      } else {
+        assert.ok(
+          !args.includes("--state") &&
+            !args.includes("--county") &&
+            !args.includes("--data-group"),
+        );
+      }
       const changes = await Promise.all(
         (await readdir(args[1])).map((f) => readFile(join(args[1], f), "utf8")),
       );
@@ -231,6 +258,18 @@ async function makePublisher(t: TestContext) {
     validations,
   };
 }
+
+test("ranked publications forward pinned manifest selectors on initial and incremental hash", async (t) => {
+  const { seed, run, atlas, inputs } = await makePublisher(t, true);
+  await seed("100", "100=before");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  await seed("101", "101=after");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(inputs.length, 2);
+});
 
 test("shared publisher builds from the merged CAR and only passes new ZIPs to hash", async (t) => {
   const { seed, run, dir, inputs, atlas } = await makePublisher(t);
