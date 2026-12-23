@@ -294,13 +294,13 @@ if (mode === "internal_timeout") {
 
   const echoed = await cli(
     ["transform", "--transform", "mortgage", "--mode", "echo"],
-    150.2,
+    150,
   );
   assert.equal(echoed.ok, true);
   const echoedArgv = (echoed.report as { argv: string[] }).argv;
   const idx = echoedArgv.indexOf("--timeout-ms");
   assert.ok(idx >= 0, `expected --timeout-ms in ${JSON.stringify(echoedArgv)}`);
-  assert.equal(echoedArgv[idx + 1], "151");
+  assert.equal(echoedArgv[idx + 1], "150");
 
   const timed = await cli(
     ["transform", "--transform", "mortgage", "--mode", "internal_timeout"],

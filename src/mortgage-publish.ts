@@ -88,14 +88,10 @@ export async function closeOneShotCli(): Promise<void> {
   await Promise.all(running.map((proc) => proc.done));
 }
 
-function isUnsupportedTimeoutMsError(error: OneShotError): boolean {
-  return (
-    error.code === 2 &&
-    Boolean(error.stderr) &&
-    /--timeout-ms/i.test(error.stderr!) &&
-    /(?:unexpected|unknown|unrecognized|wasn't expected)/i.test(error.stderr!)
-  );
-}
+const isUnsupportedTimeoutMsError = ({ code, stderr = "" }: OneShotError) =>
+  code === 2 &&
+  /--timeout-ms/i.test(stderr) &&
+  /unexpected|unknown|unrecognized|wasn't expected/i.test(stderr);
 
 type OneShotError = Error & {
   code?: number | string;
@@ -229,28 +225,20 @@ export function elephantCli(binary: string): Cli {
       const served = await runViaServe(binary, args, timeoutMs, env, route);
       if (!served.fallback) return served.result;
     }
-    const isTimedTransform =
-      args[0] === "transform" && Number.isFinite(timeoutMs) && timeoutMs > 0;
-    const baseArgs = ["--json", ...args];
+    const isTimedTransform = args[0] === "transform" && timeoutMs > 0;
     const outerTimeoutMs = isTimedTransform
-      ? Math.ceil(timeoutMs) + oneShotTuning.clientTimeoutMarginMs
+      ? timeoutMs + oneShotTuning.clientTimeoutMarginMs
       : timeoutMs;
+    const run = (extra: string[] = []) =>
+      runOneShot(binary, ["--json", ...args, ...extra], outerTimeoutMs, env);
     const execute = async () => {
-      if (!isTimedTransform || !timeoutFlagOk)
-        return runOneShot(binary, baseArgs, outerTimeoutMs, env);
+      if (!isTimedTransform || !timeoutFlagOk) return run();
       try {
-        return await runOneShot(
-          binary,
-          [...baseArgs, "--timeout-ms", String(Math.ceil(timeoutMs))],
-          outerTimeoutMs,
-          env,
-        );
+        return await run(["--timeout-ms", String(timeoutMs)]);
       } catch (e) {
-        if (isUnsupportedTimeoutMsError(e as OneShotError)) {
-          timeoutFlagOk = false;
-          return runOneShot(binary, baseArgs, outerTimeoutMs, env);
-        }
-        throw e;
+        if (!isUnsupportedTimeoutMsError(e as OneShotError)) throw e;
+        timeoutFlagOk = false;
+        return run();
       }
     };
     try {
