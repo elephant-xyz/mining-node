@@ -627,8 +627,11 @@ export function sharedPublisher(deps: {
     countyName: string,
   ) => Promise<PinnedCountyPlan | null>;
   atlas?: AtlasClient;
+  limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
+  const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
+    deps.limitPublish ? deps.limitPublish(fn) : fn();
   async function resolvePublisherConfig(
     fips: string,
     gKey: string,
@@ -855,8 +858,14 @@ export function sharedPublisher(deps: {
     )
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
+    const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
     const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
-      ctx.run<T | StepFailure>(name, () => fn().catch(classifyStepError));
+      ctx.run<T | StepFailure>(name, () =>
+        fn().catch((e) => {
+          if (attemptSignal?.aborted) throw e;
+          return classifyStepError(e);
+        }),
+      );
 
     const fenced = await fence(ctx, fips, gKey, "start", input);
     if (!fenced.ok) {
@@ -1534,9 +1543,9 @@ export function sharedPublisher(deps: {
     const buildStep = await step("build-snapshot", async () => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
-      return openCatalog(expectedProgress(s), async (catalog) => {
-        let meta = catalog.readMeta();
-        let summary = await catalog.computeSnapshotSummary();
+      const pre = await openCatalog(expectedProgress(s), async (catalog) => {
+        const meta = catalog.readMeta();
+        const summary = await catalog.computeSnapshotSummary();
         if (
           !effectiveDryRun &&
           live.subsetSize !== undefined &&
@@ -1544,7 +1553,13 @@ export function sharedPublisher(deps: {
         )
           throw new Blocked("Snapshot exceeds verification subset size");
         if (!summary.totalRecords)
-          return { ok: true as const, action: "empty" as const, records: 0 };
+          return {
+            done: {
+              ok: true as const,
+              action: "empty" as const,
+              records: 0,
+            },
+          };
 
         const builds = catalog.carBuilds(
           identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
@@ -1625,257 +1640,274 @@ export function sharedPublisher(deps: {
                 : null;
         if (same)
           return {
-            ok: true as const,
-            action: "unchanged" as const,
-            records: summary.totalRecords,
-            snapshotHash: summary.snapshotHash,
-            cid: same.cid,
-            ...("pr" in same && same.pr ? { pr: same.pr } : {}),
+            done: {
+              ok: true as const,
+              action: "unchanged" as const,
+              records: summary.totalRecords,
+              snapshotHash: summary.snapshotHash,
+              cid: same.cid,
+              pending: undefined as SharedPublishPending | undefined,
+              ...("pr" in same && same.pr ? { pr: same.pr } : {}),
+            },
           };
+        return { done: null, base, cleanup, reserveGB, recovery };
+      });
+      if (pre.done) return pre.done;
 
-        const page = await atlas.page(publish.atlasRepo, atlasPath);
-        const publishedCid = page?.groups?.[gKey]?.cid;
-
-        // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
-        // promote its exact snapshot into published before building the next CAR.
-        let reconciledMerged:
-          | { last?: SharedPublishLast; publishedSlots: number }
-          | undefined;
-        if (
-          !effectiveDryRun &&
-          !meta.pending &&
-          publishedCid &&
-          publishedCid !== meta.last?.cid &&
-          catalog.readAttempt(publishedCid)
-        ) {
-          reconciledMerged = await catalog.promoteAttemptToPublished(
-            publishedCid,
-            now,
+      return runPublishLimited(() => {
+        attemptSignal?.throwIfAborted();
+        return openCatalog(expectedProgress(s), async (catalog) => {
+          let meta = catalog.readMeta();
+          let summary = await catalog.computeSnapshotSummary();
+          const builds = catalog.carBuilds(
+            identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
           );
-          meta = catalog.readMeta();
-          summary = await catalog.computeSnapshotSummary();
+          let { base } = pre;
+          const { cleanup, reserveGB, recovery } = pre;
+          const page = await atlas.page(publish.atlasRepo, atlasPath);
+          const publishedCid = page?.groups?.[gKey]?.cid;
+
+          // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
+          // promote its exact snapshot into published before building the next CAR.
+          let reconciledMerged:
+            | { last?: SharedPublishLast; publishedSlots: number }
+            | undefined;
           if (
-            !summary.changedCount &&
-            meta.last?.snapshotHash === summary.snapshotHash
+            !effectiveDryRun &&
+            !meta.pending &&
+            publishedCid &&
+            publishedCid !== meta.last?.cid &&
+            catalog.readAttempt(publishedCid)
           ) {
+            reconciledMerged = await catalog.promoteAttemptToPublished(
+              publishedCid,
+              now,
+            );
+            meta = catalog.readMeta();
+            summary = await catalog.computeSnapshotSummary();
+            if (
+              !summary.changedCount &&
+              meta.last?.snapshotHash === summary.snapshotHash
+            ) {
+              return {
+                ok: true as const,
+                action: "recovered-published" as const,
+                records: summary.totalRecords,
+                publishedSlots: reconciledMerged.publishedSlots,
+                snapshotHash: summary.snapshotHash,
+                cid: meta.last.cid,
+                pr: meta.last.pr,
+                last: meta.last,
+              };
+            }
+          }
+
+          const foreign =
+            publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
+          if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
+            throw new Blocked(foreignCidBlocked(county, gKey, foreign));
+
+          const { cli, version } = await deps.resolve();
+          const pinned = pinnedCli(cli, plan.configCommit);
+          if (identity && meta.last && publishedCid !== meta.last.cid)
+            throw new Blocked("Atlas no longer references the confirmed CAR");
+          // On an authorized takeover the live Atlas root is the only baseline.
+          // Subset verification has its own isolated record set.
+          const baseCid =
+            meta.last?.cid ?? (!verificationSubset ? publishedCid : undefined);
+          if (identity && baseCid && base?.cid !== baseCid)
+            base = {
+              path: await requireBaseline(
+                work,
+                baseCid,
+                pinned,
+                publish.carBaseline?.gateway,
+                recovery,
+              ),
+              cid: baseCid,
+            };
+          const out = join(work, "out");
+          const groupDir = join(work, "group");
+          // Budget for optional working copies (when cross-FS), CAR and
+          // exported tables.
+          const sameFs =
+            (await stat(work)).dev ===
+            (await stat(deps.storage.root).catch(() => null))?.dev;
+          const inputMultiplier = sameFs ? 2 : 3;
+          const estimatedBytes =
+            catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
+            (base ? 2 * (await lstat(base.path)).size : 0);
+          const { car, tablesDir, updated, entry, records, delta } =
+            await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
+              await rm(out, { recursive: true, force: true });
+              await rm(groupDir, { recursive: true, force: true });
+              await mkdir(out, { recursive: true });
+              await mkdir(groupDir, { recursive: true });
+
+              await catalog.forEachSlot(
+                async (slotId, entry) => {
+                  verifySlotBinding(ctx.key, entry, county);
+                  try {
+                    await deps.artifacts.materialize(
+                      entry.archive,
+                      join(groupDir, `${slotId}.zip`),
+                      { link: true, dirExists: true },
+                    );
+                  } catch (error) {
+                    if (base && error instanceof MissingArtifact)
+                      throw new Blocked(
+                        `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
+                      );
+                    throw error;
+                  }
+                },
+                base ? "changes" : "effective",
+                MATERIALIZE_CONCURRENCY,
+              );
+
+              await catalog.forEachLegacyRecord(
+                async (name, rec) => {
+                  try {
+                    await materializeAdoptedZip(
+                      work,
+                      name,
+                      join(groupDir, `l-${name}`),
+                      rec,
+                      { dirExists: true },
+                    );
+                  } catch (error) {
+                    if (
+                      error instanceof MissingArtifact ||
+                      error instanceof ArtifactIntegrityError
+                    )
+                      throw new Blocked(error.message);
+                    throw error;
+                  }
+                },
+                base ? "changes" : "effective",
+                MATERIALIZE_CONCURRENCY,
+              );
+
+              return buildGroupCar({
+                incremental: identity ? { identity, base } : undefined,
+                cli: pinned,
+                groupDir,
+                outDir: out,
+                state: county.state,
+                county: county.county,
+                fips: county.fips,
+                groupKey: gKey,
+                page,
+              });
+            });
+          if (identity && !effectiveDryRun) {
+            await cacheCandidate(work, car, entry.cid, "validated-build");
+            builds.record(entry.cid, summary.snapshotHash);
+          }
+          if (cleanup) await rm(groupDir, { recursive: true, force: true });
+          const producers = [...(plan.publications[publicationGroup] ?? [])]
+            .sort()
+            .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
+            .join(", ");
+          const { title, body } = formatGroupPr({
+            state: county.state,
+            county: county.county,
+            fips: county.fips,
+            dataGroup: publicationGroup,
+            groupKey: gKey,
+            sourceLabel: verificationSubset
+              ? "verification subset (partial county coverage)"
+              : "shared-input outputs",
+            entry,
+            totalRecords: records ?? summary.totalRecords,
+            deltaNote: delta
+              ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
+              : `${summary.changedCount} added or updated`,
+            previousCid: meta.last?.cid,
+            foreignCid: foreign,
+            metaRows: [
+              ["config commit", plan.configCommit],
+              ["producers", producers],
+            ],
+            cliVersion: version,
+            dryRun: effectiveDryRun,
+          });
+          await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
+
+          if (effectiveDryRun)
+            return {
+              ok: true as const,
+              action: "dry-run" as const,
+              carRecords: records,
+              records: summary.totalRecords,
+              snapshotHash: summary.snapshotHash,
+              cid: entry.cid,
+              cliVersion: version,
+            };
+
+          if (meta.pending?.cid === entry.cid) {
+            const updatedPending = await catalog.updatePendingFromEffective(
+              summary.snapshotHash,
+              summary.totalRecords,
+              summary.changedCount,
+            );
+            return {
+              ok: true as const,
+              action: "unchanged" as const,
+              carRecords: records,
+              records: summary.totalRecords,
+              snapshotHash: summary.snapshotHash,
+              cid: entry.cid,
+              pr: updatedPending?.pr ?? meta.pending.pr,
+              pending: updatedPending,
+              cliVersion: version,
+            };
+          }
+
+          if (!meta.pending && !foreign && publishedCid === entry.cid) {
+            const pr = meta.last?.cid === entry.cid ? meta.last.pr : undefined;
+            const recovered = await catalog.recoverPublishedFromEffective({
+              cid: entry.cid,
+              pr,
+              snapshotHash: summary.snapshotHash,
+              configCommit: plan.configCommit,
+              slotCount: summary.totalRecords,
+              publishedAt: now,
+            });
             return {
               ok: true as const,
               action: "recovered-published" as const,
+              carRecords: records,
               records: summary.totalRecords,
-              publishedSlots: reconciledMerged.publishedSlots,
+              publishedSlots: recovered.publishedSlots,
               snapshotHash: summary.snapshotHash,
-              cid: meta.last.cid,
-              pr: meta.last.pr,
-              last: meta.last,
+              cid: entry.cid,
+              pr,
+              last: recovered.last,
+              cliVersion: version,
             };
           }
-        }
 
-        const foreign =
-          publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-        if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
-          throw new Blocked(foreignCidBlocked(county, gKey, foreign));
-
-        const { cli, version } = await deps.resolve();
-        const pinned = pinnedCli(cli, plan.configCommit);
-        if (identity && meta.last && publishedCid !== meta.last.cid)
-          throw new Blocked("Atlas no longer references the confirmed CAR");
-        // On an authorized takeover the live Atlas root is the only baseline.
-        // Subset verification has its own isolated record set.
-        const baseCid =
-          meta.last?.cid ?? (!verificationSubset ? publishedCid : undefined);
-        if (identity && baseCid && base?.cid !== baseCid)
-          base = {
-            path: await requireBaseline(
-              work,
-              baseCid,
-              pinned,
-              publish.carBaseline?.gateway,
-              recovery,
-            ),
-            cid: baseCid,
+          return {
+            ok: true as const,
+            action: "ready-to-upload" as const,
+            carRecords: records,
+            records: summary.totalRecords,
+            changedCount: summary.changedCount,
+            snapshotHash: summary.snapshotHash,
+            cid: entry.cid,
+            foreign,
+            car,
+            tablesDir,
+            atlasPath,
+            updatedContent: JSON.stringify(updated, null, 2) + "\n",
+            title,
+            body,
+            cliVersion: version,
+            reconciled: reconciledMerged,
+            expectedAtlasCid: publishedCid,
           };
-        const out = join(work, "out");
-        const groupDir = join(work, "group");
-        // Budget for optional working copies (when cross-FS), CAR and exported
-        // tables.
-        const sameFs =
-          (await stat(work)).dev ===
-          (await stat(deps.storage.root).catch(() => null))?.dev;
-        const inputMultiplier = sameFs ? 2 : 3;
-        const estimatedBytes =
-          catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
-          (base ? 2 * (await lstat(base.path)).size : 0);
-        const { car, tablesDir, updated, entry, records, delta } =
-          await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
-            await rm(out, { recursive: true, force: true });
-            await rm(groupDir, { recursive: true, force: true });
-            await mkdir(out, { recursive: true });
-            await mkdir(groupDir, { recursive: true });
-
-            await catalog.forEachSlot(
-              async (slotId, entry) => {
-                verifySlotBinding(ctx.key, entry, county);
-                try {
-                  await deps.artifacts.materialize(
-                    entry.archive,
-                    join(groupDir, `${slotId}.zip`),
-                    { link: true, dirExists: true },
-                  );
-                } catch (error) {
-                  if (base && error instanceof MissingArtifact)
-                    throw new Blocked(
-                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
-                    );
-                  throw error;
-                }
-              },
-              base ? "changes" : "effective",
-              MATERIALIZE_CONCURRENCY,
-            );
-
-            await catalog.forEachLegacyRecord(
-              async (name, rec) => {
-                try {
-                  await materializeAdoptedZip(
-                    work,
-                    name,
-                    join(groupDir, `l-${name}`),
-                    rec,
-                    { dirExists: true },
-                  );
-                } catch (error) {
-                  if (
-                    error instanceof MissingArtifact ||
-                    error instanceof ArtifactIntegrityError
-                  )
-                    throw new Blocked(error.message);
-                  throw error;
-                }
-              },
-              base ? "changes" : "effective",
-              MATERIALIZE_CONCURRENCY,
-            );
-
-            return buildGroupCar({
-              incremental: identity ? { identity, base } : undefined,
-              cli: pinned,
-              groupDir,
-              outDir: out,
-              state: county.state,
-              county: county.county,
-              fips: county.fips,
-              groupKey: gKey,
-              page,
-            });
-          });
-        if (identity && !effectiveDryRun) {
-          await cacheCandidate(work, car, entry.cid, "validated-build");
-          builds.record(entry.cid, summary.snapshotHash);
-        }
-        if (cleanup) await rm(groupDir, { recursive: true, force: true });
-        const producers = [...(plan.publications[publicationGroup] ?? [])]
-          .sort()
-          .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
-          .join(", ");
-        const { title, body } = formatGroupPr({
-          state: county.state,
-          county: county.county,
-          fips: county.fips,
-          dataGroup: publicationGroup,
-          groupKey: gKey,
-          sourceLabel: verificationSubset
-            ? "verification subset (partial county coverage)"
-            : "shared-input outputs",
-          entry,
-          totalRecords: records ?? summary.totalRecords,
-          deltaNote: delta
-            ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
-            : `${summary.changedCount} added or updated`,
-          previousCid: meta.last?.cid,
-          foreignCid: foreign,
-          metaRows: [
-            ["config commit", plan.configCommit],
-            ["producers", producers],
-          ],
-          cliVersion: version,
-          dryRun: effectiveDryRun,
         });
-        await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
-
-        if (effectiveDryRun)
-          return {
-            ok: true as const,
-            action: "dry-run" as const,
-            carRecords: records,
-            records: summary.totalRecords,
-            snapshotHash: summary.snapshotHash,
-            cid: entry.cid,
-            cliVersion: version,
-          };
-
-        if (meta.pending?.cid === entry.cid) {
-          const updatedPending = await catalog.updatePendingFromEffective(
-            summary.snapshotHash,
-            summary.totalRecords,
-            summary.changedCount,
-          );
-          return {
-            ok: true as const,
-            action: "unchanged" as const,
-            carRecords: records,
-            records: summary.totalRecords,
-            snapshotHash: summary.snapshotHash,
-            cid: entry.cid,
-            pr: updatedPending?.pr ?? meta.pending.pr,
-            pending: updatedPending,
-            cliVersion: version,
-          };
-        }
-
-        if (!meta.pending && !foreign && publishedCid === entry.cid) {
-          const pr = meta.last?.cid === entry.cid ? meta.last.pr : undefined;
-          const recovered = await catalog.recoverPublishedFromEffective({
-            cid: entry.cid,
-            pr,
-            snapshotHash: summary.snapshotHash,
-            configCommit: plan.configCommit,
-            slotCount: summary.totalRecords,
-            publishedAt: now,
-          });
-          return {
-            ok: true as const,
-            action: "recovered-published" as const,
-            carRecords: records,
-            records: summary.totalRecords,
-            publishedSlots: recovered.publishedSlots,
-            snapshotHash: summary.snapshotHash,
-            cid: entry.cid,
-            pr,
-            last: recovered.last,
-            cliVersion: version,
-          };
-        }
-
-        return {
-          ok: true as const,
-          action: "ready-to-upload" as const,
-          carRecords: records,
-          records: summary.totalRecords,
-          changedCount: summary.changedCount,
-          snapshotHash: summary.snapshotHash,
-          cid: entry.cid,
-          foreign,
-          car,
-          tablesDir,
-          atlasPath,
-          updatedContent: JSON.stringify(updated, null, 2) + "\n",
-          title,
-          body,
-          cliVersion: version,
-          reconciled: reconciledMerged,
-          expectedAtlasCid: publishedCid,
-        };
       });
     });
 
@@ -1954,22 +1986,25 @@ export function sharedPublisher(deps: {
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
-      openCatalog(expectedProgress(s), async (catalog) => {
-        const { cli } = await deps.resolve();
-        await uploadGroupArtifacts({
-          cli: pinnedCli(cli, plan.configCommit),
-          car: buildStep.car,
-          tablesDir: buildStep.tablesDir,
-          outDir: join(work, "out"),
-          beforeUpload: async () => {
-            await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
-          },
+      runPublishLimited(() => {
+        attemptSignal?.throwIfAborted();
+        return openCatalog(expectedProgress(s), async (catalog) => {
+          const { cli } = await deps.resolve();
+          await uploadGroupArtifacts({
+            cli: pinnedCli(cli, plan.configCommit),
+            car: buildStep.car,
+            tablesDir: buildStep.tablesDir,
+            outDir: join(work, "out"),
+            beforeUpload: async () => {
+              await verifyBeforeSideEffect(assignment, true, buildStep.foreign);
+            },
+          });
+          catalog.insertCid(buildStep.cid);
+          return {
+            ok: true as const,
+            mined: (await catalog.minedCounts()).records,
+          };
         });
-        catalog.insertCid(buildStep.cid);
-        return {
-          ok: true as const,
-          mined: (await catalog.minedCounts()).records,
-        };
       }),
     );
 

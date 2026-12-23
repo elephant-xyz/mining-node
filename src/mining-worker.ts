@@ -114,9 +114,12 @@ export function miningWorker(deps: {
   resolve?: ResolveCli;
   atlas?: AtlasClient;
   publicationStorage?: () => Promise<PublicationStorage>;
+  limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   done: (ctx: r.ObjectContext, result: Completion) => void;
 }) {
   const resolve = sharedCli(deps.root, deps.resolve);
+  const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
+    deps.limitPublish ? deps.limitPublish(fn) : fn();
   async function prepare(
     ctx: r.ObjectContext,
     c: County,
@@ -296,6 +299,7 @@ export function miningWorker(deps: {
           try {
             if (!c.enabled || !c.prepare) return;
             const now = await ctx.date.now();
+            const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
             if ((s.blockedUntil ?? 0) > now) return;
             delete s.blockedUntil;
             delete s.running;
@@ -308,6 +312,7 @@ export function miningWorker(deps: {
                   await deps.verify(c);
                   return await fn();
                 } catch (e) {
+                  if (attemptSignal?.aborted) throw e;
                   if (e instanceof Blocked)
                     throw new r.TerminalError("blocked: " + e.message);
                   console.warn(c.county, stage, String(e).slice(0, 300));
@@ -320,16 +325,19 @@ export function miningWorker(deps: {
             if (stage === "publish" && c.publish?.enabled) {
               s.armedAt ??= now;
               if (due(c.publish, s, now)) {
-                const published = await step(async () =>
-                  publishSnapshot(
-                    deps.root,
-                    c,
-                    resolve,
-                    () => deps.verify(c),
-                    deps.atlas,
-                    undefined,
-                    await deps.publicationStorage?.(),
-                  ),
+                const published = await step(() =>
+                  runPublishLimited(async () => {
+                    attemptSignal?.throwIfAborted();
+                    return publishSnapshot(
+                      deps.root,
+                      c,
+                      resolve,
+                      () => deps.verify(c),
+                      deps.atlas,
+                      undefined,
+                      await deps.publicationStorage?.(),
+                    );
+                  }),
                 );
                 s.lastAttempt = now;
                 if (published.outcome !== "dry-run")

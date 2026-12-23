@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as r from "@restatedev/restate-sdk";
@@ -12,7 +12,16 @@ import {
   updatesSchema,
   verifiedPayload,
 } from "../src/updates.ts";
-import { tmpRoot } from "./shared-input-harness.ts";
+import {
+  COMMIT_A,
+  hillsboroughConfig,
+  hillsboroughPlan,
+  openGate,
+  pinalConfig,
+  pinalPlan,
+  tmpRoot,
+  toCliPlanReport,
+} from "./shared-input-harness.ts";
 
 type Handlers = Record<
   string,
@@ -458,4 +467,273 @@ test("passes that pile up shrink to one while work goes on being finished", asyn
   waiting.push({});
   await passes(5);
   assert.equal(waiting.length, 1);
+});
+
+async function publishCapSetup(
+  t: import("node:test").TestContext,
+  prefix: string,
+  extraCounties: Record<string, unknown> = {},
+  initialCap?: number | false,
+) {
+  const root = await tmpRoot(t, prefix);
+  const list = join(root, "list.csv");
+  await writeFile(list, "parcel_id\n100\n");
+  const pPlan = pinalPlan(COMMIT_A);
+  const hPlan = hillsboroughPlan(COMMIT_A);
+  const makeCfg = (publishConcurrency?: number | false) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        ...(publishConcurrency !== undefined ? { publishConcurrency } : {}),
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            ...pinalConfig(list),
+            publish: { enabled: true },
+          },
+          hillsborough: {
+            enabled: true,
+            owner: "studio",
+            ...hillsboroughConfig(list, list),
+            publish: { enabled: true },
+          },
+          ...extraCounties,
+        },
+      }),
+    );
+  let cfg = makeCfg(initialCap);
+  const planCli = async (args: string[]) => {
+    if (args[0] === "prepare" && args[1] === "--plan") {
+      const countyArg = args[args.indexOf("--county") + 1];
+      return {
+        ok: true,
+        report: toCliPlanReport(countyArg === "pinal" ? pPlan : hPlan),
+      };
+    }
+    throw Error("Unexpected CLI call: " + args.join(" "));
+  };
+  const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
+    root,
+    gate: openGate,
+    resolve: async () => ({ cli: planCli, version: "2.11.0-test" }),
+  });
+  t.after(() => runtime.close());
+  return {
+    root,
+    fleet: handlersOf(
+      runtime.definitions.find((d) => d.name === "HarvestFleet"),
+    ),
+    setCap: (next?: number | false) => {
+      cfg = makeCfg(next);
+    },
+  };
+}
+
+test("HarvestFleet caps concurrent publish dispatches by default (3), honors overrides and false opt-out, and wakes waiting groups on completion", async (t) => {
+  const { root, fleet, setCap } = await publishCapSetup(t, "fleet-pub-cap-");
+  const ctx = fakeFleet("studio", {});
+  const sentPubs = () =>
+    ctx.sent
+      .filter((s) => s.to === "SharedPublisher" && s.method === "nudge")
+      .map((s) => s.key);
+
+  // 1. Omitted publishConcurrency defaults to 3 across all 6 publication groups.
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPubs(), [
+    "04021~county",
+    "04021~tax",
+    "04021~sales_history",
+  ]);
+
+  // While 3 are busy, another reconcile dispatches nothing more.
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPubs(), []);
+
+  // Completing one active publisher immediately queues a reconcile to pick up the 4th group.
+  ctx.sent.length = 0;
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~county", again: false });
+  assert.deepEqual(
+    ctx.sent.map((s) => s.method),
+    ["reconcile"],
+  );
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPubs(), ["12057~county"]);
+
+  // Completing the remaining two dispatches the last two groups; once none are deferred,
+  // a completion with again: false does not queue an extra reconcile.
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~tax", again: false });
+  await fleet.sharedPublishDone(ctx, {
+    pubKey: "04021~sales_history",
+    again: false,
+  });
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPubs(), ["12057~tax", "12057~sales_history"]);
+
+  ctx.sent.length = 0;
+  await fleet.sharedPublishDone(ctx, { pubKey: "12057~county", again: false });
+  assert.deepEqual(ctx.sent, []);
+
+  // Finish remaining and test explicit override (publishConcurrency: 2).
+  await fleet.sharedPublishDone(ctx, { pubKey: "12057~tax", again: false });
+  await fleet.sharedPublishDone(ctx, {
+    pubKey: "12057~sales_history",
+    again: false,
+  });
+  setCap(2);
+  ctx.tick(60000);
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.equal(sentPubs().length, 2);
+
+  // Explicit opt-out (publishConcurrency: false) dispatches all remaining immediately.
+  setCap(false);
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.equal(sentPubs().length, 4);
+
+  // Uncommitted upgrade (`MINING_RELEASES/pending`) stays on the legacy replay path
+  // so rollback never diverges; once `pending` clears, capped dispatch resumes.
+  const prevReleases = process.env.MINING_RELEASES;
+  t.after(() => {
+    if (prevReleases === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = prevReleases;
+  });
+  const releases = join(root, "releases");
+  await mkdir(releases, { recursive: true });
+  await writeFile(join(releases, "pending"), "0.1.999");
+  process.env.MINING_RELEASES = releases;
+  setCap(2);
+  const pendingCtx = fakeFleet("studio", {});
+  await fleet.reconcile(pendingCtx);
+  assert.equal(
+    pendingCtx.sent.filter(
+      (s) => s.to === "SharedPublisher" && s.method === "nudge",
+    ).length,
+    6,
+  );
+  assert.equal(pendingCtx.state.has("publishCursor"), false);
+  await rm(join(releases, "pending"));
+  const settledCtx = fakeFleet("studio", {});
+  await fleet.reconcile(settledCtx);
+  assert.equal(
+    settledCtx.sent.filter(
+      (s) => s.to === "SharedPublisher" && s.method === "nudge",
+    ).length,
+    2,
+  );
+});
+
+test("HarvestFleet rotates publish dispatch fairly so slow, failing, or multi-turn groups cannot starve waiting groups, and shares the cap with legacy publishers", async (t) => {
+  const sha256 = "a".repeat(64);
+  const { fleet } = await publishCapSetup(
+    t,
+    "fleet-pub-fair-",
+    {
+      "duval-cli": {
+        enabled: true,
+        owner: "studio",
+        state: "FL",
+        site: "clerk",
+        hosts: ["clerk.example"],
+        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+        prepare: {
+          workflowZip: "/tmp/w.zip",
+          sha256,
+          transform: { packagePath: "/tmp/t.zip", sha256 },
+        },
+        publish: { enabled: true },
+      },
+      "duval-legacy": {
+        owner: "studio",
+        state: "FL",
+        site: "acclaim",
+        hosts: ["or.duvalclerk.com"],
+        docTypes: ["MTG"],
+        packagePath: "/tmp/duval.zip",
+        sha256,
+        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+        publish: { enabled: true, onBackfillEnd: true },
+      },
+    },
+    2,
+  );
+  const ctx = fakeFleet("studio", {});
+  const sentPublishTargets = () =>
+    ctx.sent
+      .filter(
+        (s) =>
+          (s.to === "SharedPublisher" && s.method === "nudge") ||
+          (s.to === "MortgagePublisher" && s.method === "nudge") ||
+          (s.to === "MiningWorker" && s.key.endsWith("-publish")),
+      )
+      .map((s) => `${s.to}:${s.key}`);
+
+  // Wave 1: dispatches first 2 targets.
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPublishTargets(), [
+    "SharedPublisher:04021~county",
+    "SharedPublisher:04021~tax",
+  ]);
+
+  // Simulate 04021~county taking 90s (> 60s throttle window) and finishing with again: true.
+  // Round-robin must advance to 04021~sales_history rather than re-dispatching 04021~county.
+  ctx.tick(90000);
+  ctx.sent.length = 0;
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~county", again: true });
+  assert.ok(ctx.sent.some((s) => s.method === "reconcile"));
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentPublishTargets(), [
+    "SharedPublisher:04021~sales_history",
+  ]);
+
+  // Drain remaining 5 targets across shared, CLI, and mortgage publishers before wrapping back to 04021~county.
+  const order: string[] = [];
+  const finish = async (target: string) => {
+    const [svc, key] = target.split(":");
+    ctx.sent.length = 0;
+    if (svc === "SharedPublisher")
+      await fleet.sharedPublishDone(ctx, { pubKey: key, again: false });
+    else if (svc === "MiningWorker")
+      await fleet.miningDone(ctx, {
+        name: key.replace(/-publish$/, ""),
+        stage: "publish",
+        again: false,
+      });
+    else await fleet.publishDone(ctx, { name: key });
+    assert.ok(
+      ctx.sent.some((s) => s.method === "reconcile"),
+      `${target} completion must wake deferred publishes`,
+    );
+    ctx.sent.length = 0;
+    await fleet.reconcile(ctx);
+    order.push(...sentPublishTargets());
+  };
+
+  await finish("SharedPublisher:04021~tax");
+  await finish("SharedPublisher:04021~sales_history");
+  await finish("SharedPublisher:12057~county");
+  await finish("SharedPublisher:12057~tax");
+  await finish("SharedPublisher:12057~sales_history");
+  await finish("MiningWorker:duval-cli-publish");
+
+  assert.deepEqual(order, [
+    "SharedPublisher:12057~county",
+    "SharedPublisher:12057~tax",
+    "SharedPublisher:12057~sales_history",
+    "MiningWorker:duval-cli-publish",
+    "MortgagePublisher:duval-legacy",
+    "SharedPublisher:04021~county",
+  ]);
+
+  // Expired (>24h) busy markers must not permanently occupy slots.
+  ctx.tick(86400000 + 1000);
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.equal(sentPublishTargets().length, 2);
 });
