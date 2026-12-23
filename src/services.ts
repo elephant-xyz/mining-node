@@ -100,7 +100,6 @@ import { errText, transformWorker } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
 import {
   createTransformLimiter,
-  feederWakeKey,
   nextRecords,
   recordFeeder,
   recordWorkflow,
@@ -629,7 +628,7 @@ export function services(
       now === undefined
         ? undefined
         : r.rpc.sendOpts({
-            idempotencyKey: feederWakeKey(msg.c, msg.plan, now),
+            idempotencyKey: `${msg.plan.configCommit}:${msg.c.generation}:${Math.floor(now / 10_000)}`,
           }),
     );
   const transforms = transformWorker({

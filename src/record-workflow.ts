@@ -70,14 +70,6 @@ export const DRAIN_CONCURRENCY = 16;
 /** Records processed per Restate turn before yielding and self-continuing. */
 export const DRAIN_WAVE_RECORDS = 200;
 const MAX_DRAIN_TURNS = 100;
-const FEED_COALESCE_MS = 10_000;
-
-export const feederWakeKey = (
-  c: Pick<SharedCounty, "generation">,
-  plan: Pick<CountyPlan, "configCommit">,
-  now: number,
-) =>
-  `${plan.configCommit}:${c.generation}:${Math.floor(now / FEED_COALESCE_MS)}`;
 
 export type FeederInput = {
   c: SharedCounty;
@@ -259,54 +251,39 @@ export function nextRecords(
   limit: number,
   running: string[] = [],
   killed: string[] = [],
-  active: PlannedTransform[] = activeTransforms(db, plan),
 ) {
   const found = new Map<string, { archiveId: string; runs: number }>();
   const taken = () => [...running, ...killed, ...found.keys()];
+  const active = activeTransforms(db, plan);
   const waiting = Map.groupBy(active, (t) => t.datasetId);
-  const busy = new Map<string, number>();
-  if (running.length && waiting.size) {
-    for (const row of db
-      .select({
-        datasetId: steps.datasetId,
-        records: countDistinct(steps.archiveId),
-      })
-      .from(steps)
-      .where(
-        and(
-          inArray(steps.archiveId, running),
-          // The + keeps SQLite off steps_progress, as in updateCatchUp().
-          sql`+${steps.configCommit} = ${plan.configCommit}`,
-          or(...runnableAt(now)),
-        ),
-      )
-      .groupBy(steps.datasetId)
-      .all())
-      busy.set(row.datasetId, row.records);
-  }
   while (found.size < limit && waiting.size) {
+    const busy = new Map(
+      db
+        .select({
+          datasetId: steps.datasetId,
+          records: countDistinct(steps.archiveId),
+        })
+        .from(steps)
+        .where(
+          and(
+            inArray(steps.archiveId, [...running, ...found.keys()]),
+            // The + keeps SQLite off steps_progress, as in updateCatchUp().
+            sql`+${steps.configCommit} = ${plan.configCommit}`,
+            or(...runnableAt(now)),
+          ),
+        )
+        .groupBy(steps.datasetId)
+        .all()
+        .map((row) => [row.datasetId, row.records]),
+    );
     // ponytail: a tie goes to the first in the manifest. With more datasets
     // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
     const [datasetId] = [...waiting.keys()].sort(
       (a, b) => (busy.get(a) ?? 0) - (busy.get(b) ?? 0),
     );
     const next = firstRecord(db, plan, waiting.get(datasetId)!, now, taken());
-    if (next) {
-      found.set(next.archiveId, next);
-      // A record can feed multiple datasets; count it via its primary-key index.
-      for (const { datasetId: ds } of db
-        .selectDistinct({ datasetId: steps.datasetId })
-        .from(steps)
-        .where(
-          and(
-            eq(steps.archiveId, next.archiveId),
-            sql`+${steps.configCommit} = ${plan.configCommit}`,
-            or(...runnableAt(now)),
-          ),
-        )
-        .all())
-        busy.set(ds, (busy.get(ds) ?? 0) + 1);
-    } else waiting.delete(datasetId);
+    if (next) found.set(next.archiveId, next);
+    else waiting.delete(datasetId);
   }
   // Deletions that failed or were cut short. The partial index needs this text.
   const deletions = db
@@ -357,7 +334,6 @@ function readJob(
   archiveId: string,
   run: number,
   now: number,
-  active: PlannedTransform[] = activeTransforms(db, plan),
 ) {
   const record = db
     .select()
@@ -365,6 +341,7 @@ function readJob(
     .where(and(eq(records.archiveId, archiveId), eq(records.runs, run)))
     .get();
   if (!record) return null;
+  const active = activeTransforms(db, plan);
   const runnable = new Set(
     runnableSteps(db, plan, archiveId, now)
       .all()
@@ -799,11 +776,6 @@ export function recordWorkflow(deps: Deps) {
   });
 }
 
-type DrainWaveResult = {
-  processed: number;
-  stop: boolean;
-};
-
 /**
  * Processes up to `maxRecords` ready records in-process using a bounded
  * concurrency pool, avoiding per-record Restate workflow overhead.
@@ -816,17 +788,18 @@ async function drainWave(
   input: FeederInput,
   now: number,
   maxRecords: number,
-): Promise<DrainWaveResult> {
+  signal?: AbortSignal,
+) {
   const { c, plan } = input;
   const verify = () => deps.verify(c);
-  let active = activeTransforms(db, plan);
+  const began = Date.now();
+  const stamp = () => now + (Date.now() - began);
   const inFlight = new Map<string, Promise<void>>();
   let started = 0;
-  let processed = 0;
   let stop = false;
 
   const processRecord = async (archiveId: string, run: number) => {
-    const job = readJob(db, plan, archiveId, run, now, active);
+    const job = readJob(db, plan, archiveId, run, stamp());
     if (!job) return;
     const { record, todo } = job;
     const outcomes = await Promise.all(
@@ -841,30 +814,32 @@ async function drainWave(
       () => true,
       () => false,
     );
-    const kept = stillOwned ? results : [];
-    const released = storeResults(db, input, archiveId, run, kept, now);
-    if (
-      stillOwned &&
-      results.some(
-        (entry) =>
-          entry.result.outcome === "ok" &&
-          entry.result.value.kind === "blocked",
-      )
-    )
-      active = activeTransforms(db, plan);
+    const at = stamp();
+    const released = storeResults(
+      db,
+      input,
+      archiveId,
+      run,
+      stillOwned ? results : [],
+      at,
+    );
     if (stillOwned && released)
       await deleteInput(
         { db, fips: plan.fips, artifacts: deps.artifacts, verify },
         archiveId,
         c.retryMs,
-        now,
+        at,
       );
     if (!stillOwned) stop = true;
-    processed++;
   };
 
   const fill = () => {
-    if (stop || inFlight.size >= DRAIN_CONCURRENCY || started >= maxRecords)
+    if (
+      stop ||
+      signal?.aborted ||
+      inFlight.size >= DRAIN_CONCURRENCY ||
+      started >= maxRecords
+    )
       return;
     if (!isCurrentVersion(db, plan.configCommit)) {
       stop = true;
@@ -874,16 +849,9 @@ async function drainWave(
       DRAIN_CONCURRENCY - inFlight.size,
       maxRecords - started,
     );
-    const batch = nextRecords(
-      db,
-      plan,
-      now,
-      want,
-      [...inFlight.keys()],
-      [],
-      active,
-    );
-    for (const { archiveId, runs } of batch) {
+    for (const { archiveId, runs } of nextRecords(db, plan, stamp(), want, [
+      ...inFlight.keys(),
+    ])) {
       started++;
       const task = processRecord(archiveId, runs).finally(() => {
         inFlight.delete(archiveId);
@@ -901,7 +869,7 @@ async function drainWave(
   } finally {
     await Promise.allSettled(inFlight.values());
   }
-  return { processed, stop };
+  return { processed: started, stop };
 }
 
 /** Shared feeder preamble; preserves exact journal order for `run` and `drain`. */
@@ -1040,6 +1008,7 @@ export function recordFeeder(
           let totalProcessed = 0;
           let stop = false;
           let turn = 0;
+          const signal = ctx.request().attemptCompletedSignal;
           for (; turn < MAX_DRAIN_TURNS; turn++) {
             const now = await ctx.date.now();
             const wave = await ctx.run("drain-wave", () =>
@@ -1049,6 +1018,7 @@ export function recordFeeder(
                 { c, plan },
                 now,
                 DRAIN_WAVE_RECORDS - totalProcessed,
+                signal,
               ),
             );
             totalProcessed += wave.processed;
@@ -1063,8 +1033,10 @@ export function recordFeeder(
             await ctx.sleep(POLL_MS);
           }
           ctx.set("idleUntil", idleUntil);
-          if (stop) return;
-          if (totalProcessed < DRAIN_WAVE_RECORDS && turn < MAX_DRAIN_TURNS)
+          if (
+            stop ||
+            (totalProcessed < DRAIN_WAVE_RECORDS && turn < MAX_DRAIN_TURNS)
+          )
             return;
           ctx.set("resumeSent", await ctx.date.now());
           ctx.objectSendClient(self, ctx.key).drain({ c, plan, resumed: true });
