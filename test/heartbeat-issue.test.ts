@@ -15,7 +15,10 @@ import {
   needsLog,
   pickIssue,
   redact,
+  TEAM_LOG_RECIPIENT,
 } from "../src/heartbeat-issue.ts";
+import { identitiesIn, readIssueLog } from "../src/issue-log-cli.ts";
+import { readConfig } from "../src/config.ts";
 import { HEARTBEAT_URL, heartbeats } from "../src/heartbeat.ts";
 import { countyDbs } from "../src/county-db.ts";
 import type { Config } from "../src/config.ts";
@@ -295,4 +298,59 @@ test("until heartbeat-ingest takes the new fields, a 400 resends the old format 
   await beat();
   assert.equal(posted.length, 3);
   assert.ok(!("node_version" in posted[2]));
+});
+
+test("the built-in team key is set, and the config accepts it as logRecipient", () => {
+  assert.match(TEAM_LOG_RECIPIENT ?? "", /^age1pq1[0-9a-z]+$/);
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/test" },
+      heartbeat: { logRecipient: TEAM_LOG_RECIPIENT },
+      counties: {},
+    }),
+  );
+  assert.ok(cfg.heartbeat);
+  assert.equal(cfg.heartbeat.logRecipient, TEAM_LOG_RECIPIENT);
+});
+
+test("issue-log reads an ipfs:// log through Kubo and decrypts it with the key file", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "issue-log-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const identity = await generateIdentity();
+  let stored: Uint8Array<ArrayBuffer> | undefined;
+  const send = (async (url: string, init: RequestInit) => {
+    if (url.includes("/api/v0/add")) {
+      const file = (init.body as FormData).get("file") as Blob;
+      stored = new Uint8Array(await file.arrayBuffer());
+      return Response.json({ Hash: "bafkrei" + "a".repeat(52) });
+    }
+    if (url.includes("/api/v0/cat?arg=bafkrei" + "a".repeat(52)))
+      return new Response(stored);
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const uri = await issueLogs({
+    recipient: await identityToRecipient(identity),
+    api: "http://kubo",
+    send,
+    statePath: join(dir, "s.json"),
+    tail: async () => "tail line",
+  }).uri("k", "header");
+  const keyFile = "# public key: x\n" + identity + "\n";
+  assert.deepEqual(identitiesIn(keyFile), [identity]);
+  const text = await readIssueLog(uri!, keyFile, send, "http://kubo");
+  assert.match(text, /^header\n\n--- node log \(tail\) ---\ntail line/);
+  await assert.rejects(
+    readIssueLog(
+      "ipfs://bafkrei" + "b".repeat(52),
+      keyFile,
+      send,
+      "http://kubo",
+    ),
+    /cannot fetch/,
+  );
+  await assert.rejects(
+    readIssueLog(uri!, "# nothing", send, "http://kubo"),
+    /no AGE-SECRET-KEY/,
+  );
 });

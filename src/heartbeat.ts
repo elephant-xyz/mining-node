@@ -447,7 +447,7 @@ export function heartbeats(
   uploads = uploadedRecords,
   coverage = recordDays,
   logsFor: (recipient?: string) => ReturnType<typeof issueLogs> = (recipient) =>
-    issueLogs({ recipient }),
+    issueLogs({ recipient, send }),
 ) {
   const logsByRecipient = new Map<string, ReturnType<typeof issueLogs>>();
   const logsOf = (recipient?: string) => {
