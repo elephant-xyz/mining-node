@@ -1,4 +1,6 @@
-import { resolve as resolvePath } from "node:path";
+import { access, constants } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import {
   VERIFICATION_IDS_PARAM,
@@ -10,6 +12,7 @@ import {
   validateVerificationSubset,
   type Config,
   type InteractiveEndpoint,
+  type ResolvedSourceConfig,
   type SharedInputCountyConfig,
 } from "./config.ts";
 import { checkList, localCdpUrl } from "./cli-prepare.ts";
@@ -25,6 +28,13 @@ const fqdnHost = z
 const sourceSchema = z.strictObject({
   mode: z.enum(["direct", "list", "bulk"]),
   host: fqdnHost,
+  // The CLI starts and closes this browser itself, once per list or fetch.
+  browser: z
+    .strictObject({
+      required: z.literal(true),
+      engine: z.literal("camoucat"),
+    })
+    .optional(),
 });
 const datasetSchema = z
   .strictObject({
@@ -391,6 +401,41 @@ export function checkOtherCounties(
   checkInteractiveIsolation([...external, ...planned], planned);
 }
 
+/** The Python that runs the Camoucat a source requires, if it requires one. */
+export function camoucatPython(
+  planned: PlannedSource,
+  { browser }: Pick<ResolvedSourceConfig, "browser">,
+) {
+  if (!planned.browser) return undefined;
+  return browser?.engine === "camoucat"
+    ? browser.pythonPath
+    : join(homedir(), ".local/share/elephant-miner/camoucat-venv/bin/python");
+}
+
+async function checkRequiredBrowser(
+  label: string,
+  python: string,
+  { browser, browserPath, profileDir }: ResolvedSourceConfig,
+) {
+  // The CLI starts a clean session of its own, with its own settings.
+  if (
+    browserPath ||
+    profileDir ||
+    browser?.engine === "chrome" ||
+    (browser &&
+      (browser.headless !== true ||
+        !browser.geoip ||
+        browser.os ||
+        browser.diagnosticsDir))
+  )
+    throw Error(
+      `${label} requires Camoucat, started by the CLI: of the browser settings it takes only browser.engine and browser.pythonPath`,
+    );
+  await access(python, constants.X_OK).catch(() => {
+    throw Error(`${label} requires Camoucat, but ${python} cannot be run`);
+  });
+}
+
 export async function validatePlannedCounty(
   cfg: Config,
   name: string,
@@ -414,7 +459,9 @@ export async function validatePlannedCounty(
         `${label} planned host ${planned.host} is not in consented hosts`,
       );
 
-    if (resolved.browser?.engine === "camoucat")
+    const python = camoucatPython(planned, resolved);
+    if (python) await checkRequiredBrowser(label, python, resolved);
+    else if (resolved.browser?.engine === "camoucat")
       throw Error(`${label} camoucat browser is not supported on CLI prepare`);
     if (resolved.browserSearchUrl) {
       const searchUrl = new URL(resolved.browserSearchUrl);

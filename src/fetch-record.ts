@@ -17,7 +17,7 @@ import { CliTransportError } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
-import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { camoucatPython, pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { records, requests, steps } from "./county-schema.ts";
 import {
   buildConsumer,
@@ -101,10 +101,9 @@ export async function withSourceCli<T>(
   // Laid out like a transform attempt, so garbage collection clears what a
   // crash leaves behind.
   const attempt = `${archiveId}-${randomUUID()}`;
-  const { site, pacing, params, profileDir, timeoutMs } = resolveSourceConfig(
-    c,
-    sourceId,
-  );
+  const resolved = resolveSourceConfig(c, sourceId);
+  const { site, pacing, params, profileDir, timeoutMs } = resolved;
+  const python = camoucatPython(plan.sources[sourceId], resolved);
   const [dir, paramsPath, { cli }] = await Promise.all([
     pathFor(
       deps.root,
@@ -131,6 +130,7 @@ export async function withSourceCli<T>(
       ],
       paramsPath,
       timeoutMs,
+      env: python ? { ELEPHANT_CAMOUCAT_PYTHON: python } : undefined,
       cdpUrl: profileDir ? await localCdpUrl(profileDir) : undefined,
       sourceProxy,
     });

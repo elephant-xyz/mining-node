@@ -692,7 +692,8 @@ type AccessTarget = Omit<ResolvedSourceConfig, "sourceId" | "timeoutMs">;
 function validateAccess(label: string, target: AccessTarget, enabled: boolean) {
   if (
     target.proxy &&
-    (target.browser ||
+    // The CLI sends the Camoucat it starts itself through the proxy.
+    (target.browser?.engine === "chrome" ||
       target.browserPath ||
       target.profileDir ||
       target.operatorBrowser ||

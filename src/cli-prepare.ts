@@ -151,6 +151,7 @@ export async function prepareCommand(o: {
   params?: Record<string, unknown>;
   paramsPath: string;
   timeoutMs: number;
+  env?: NodeJS.ProcessEnv;
   cdpUrl?: string;
   sourceProxy?: string;
 }): Promise<
@@ -169,7 +170,11 @@ export async function prepareCommand(o: {
   ];
   return (operation, ...args) =>
     o
-      .cli(["prepare", operation, ...common, ...args], o.timeoutMs + 60000)
+      .cli(
+        ["prepare", operation, ...common, ...args],
+        o.timeoutMs + 60000,
+        o.env,
+      )
       .catch((e) => {
         if (e instanceof CliTransportError) throw e;
         return { ok: false, report: { error: String(e) } };

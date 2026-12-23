@@ -537,8 +537,11 @@ export function sourceWorker(
                 );
               });
 
-            // A dedicated browser profile holds one session.
-            const width = resolved.profileDir ? 1 : resolved.pacing.concurrency;
+            // One browser at a time for each source that needs one.
+            const width =
+              resolved.profileDir || planned.browser
+                ? 1
+                : resolved.pacing.concurrency;
 
             /** Fetches a turn's worth of a run's rows, several at a time. */
             const fetchRows = async (runId: string): Promise<Outcome> => {
