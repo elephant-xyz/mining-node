@@ -47,6 +47,7 @@ export type MaterializeOptions = {
 };
 
 const LINK_FALLBACK_CODES = new Set([
+  "EEXIST",
   "EXDEV",
   "EMLINK",
   "EPERM",
@@ -169,40 +170,15 @@ async function tryLinkFile(
   sourcePath: string,
   destPath: string,
   linkFile: typeof link,
-  options?: { dirExists?: boolean; missingMessage?: string },
+  dirExists?: boolean,
 ): Promise<boolean> {
-  const dir = dirname(destPath);
-  if (!options?.dirExists) await mkdir(dir, { recursive: true });
-  const checkMissing = async (err: unknown): Promise<never> => {
-    const srcExists = await lstat(sourcePath).then(
-      () => true,
-      () => false,
-    );
-    if (!srcExists)
-      throw new MissingArtifact(
-        options?.missingMessage ?? `Missing artifact: ${sourcePath}`,
-      );
-    throw err;
-  };
+  if (!dirExists) await mkdir(dirname(destPath), { recursive: true });
   try {
     await linkFile(sourcePath, destPath);
     return true;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code && LINK_FALLBACK_CODES.has(code)) return false;
-    if (code === "ENOENT") return checkMissing(e);
-    if (code !== "EEXIST") throw e;
-  }
-  const temp = join(dir, ".materialize-" + randomUUID());
-  try {
-    await linkFile(sourcePath, temp);
-    await rename(temp, destPath);
-    return true;
-  } catch (e) {
-    await unlink(temp).catch(() => {});
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code && LINK_FALLBACK_CODES.has(code)) return false;
-    if (code === "ENOENT") return checkMissing(e);
     throw e;
   }
 }
@@ -211,12 +187,12 @@ async function streamCopyToDest(
   stream: Readable,
   destPath: string,
   expected: { bytes?: number; sha256?: string },
-  options: { dirExists?: boolean; mismatchMessage: string },
+  mismatchMessage: string,
 ) {
   const dir = dirname(destPath);
   const temp = join(dir, ".materialize-" + randomUUID());
   try {
-    if (!options.dirExists) await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true });
     const { sha256, bytes } = await streamToTemp(stream, temp, {
       maxBytes: expected.bytes,
     });
@@ -224,7 +200,7 @@ async function streamCopyToDest(
       (expected.bytes !== undefined && bytes !== expected.bytes) ||
       (expected.sha256 !== undefined && sha256 !== expected.sha256)
     )
-      throw new ArtifactIntegrityError(options.mismatchMessage);
+      throw new ArtifactIntegrityError(mismatchMessage);
     await rename(temp, destPath);
     return { path: destPath, sha256, bytes };
   } catch (e) {
@@ -313,11 +289,11 @@ type StorageBackend = {
     options?: PutArtifactOptions,
   ): Promise<{ sha256: string; bytes: number; created: boolean }>;
   readStream(key: string): Promise<Readable>;
-  linkTo?(
+  linkTo(
     key: string,
     destPath: string,
     expected: ArtifactIntegrity,
-    options?: { dirExists?: boolean },
+    options?: { dirExists?: boolean; label?: string; mismatchMessage?: string },
   ): Promise<boolean>;
   deleteFile(
     key: string,
@@ -429,14 +405,11 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
       assertStoredFileStat(
         stat,
         target,
-        "artifact",
+        options?.label ?? "artifact",
         expected.bytes,
-        `Corrupt artifact size mismatch for ${key}`,
+        options?.mismatchMessage ?? `Corrupt artifact size mismatch for ${key}`,
       );
-      return tryLinkFile(target, destPath, linkFile, {
-        dirExists: options?.dirExists,
-        missingMessage: `Missing artifact: ${target}`,
-      });
+      return tryLinkFile(target, destPath, linkFile, options?.dirExists);
     },
 
     async deleteFile(key, expected, beforeDelete) {
@@ -515,41 +488,28 @@ export async function materializeAdoptedZip(
 ) {
   if (!name || name === "." || name === ".." || /[/\\]/.test(name))
     throw new ArtifactIntegrityError("Invalid legacy record name");
-  const legacyDirPrefix = resolve(work, "legacy-validated") + sep;
-  let resolved;
+  const key = "legacy-validated/" + name;
+  const mismatch = `Adopted legacy archive corrupted: ${name}`;
+  const backend = filesystemBackend(work, options?.linkFile);
+  let linked: boolean;
   try {
-    resolved = await pathForStat(work, "legacy-validated/" + name);
+    linked = await backend.linkTo(key, destPath, expected, {
+      dirExists: options?.dirExists,
+      label: "legacy validated file",
+      mismatchMessage: mismatch,
+    });
   } catch (e) {
     if (e instanceof Error && /symlink/i.test(e.message))
       throw new ArtifactIntegrityError(e.message);
     throw e;
   }
-  if (!resolve(resolved.path).startsWith(legacyDirPrefix))
-    throw new ArtifactIntegrityError("Invalid legacy record name");
-  const { path: legacySrc, stat } = resolved;
-  assertStoredFileStat(
-    stat,
-    legacySrc,
-    "legacy validated file",
-    expected.bytes,
-    `Adopted legacy archive corrupted: ${name}`,
-  );
-
-  const linked = await tryLinkFile(
-    legacySrc,
-    destPath,
-    options?.linkFile ?? link,
-    {
-      dirExists: options?.dirExists,
-      missingMessage: `Missing legacy validated file: ${legacySrc}`,
-    },
-  );
   if (linked) return { path: destPath, ...expected };
-
-  return streamCopyToDest(createReadStream(legacySrc), destPath, expected, {
-    dirExists: options?.dirExists,
-    mismatchMessage: `Adopted legacy archive corrupted: ${name}`,
-  });
+  return streamCopyToDest(
+    await backend.readStream(key),
+    destPath,
+    expected,
+    mismatch,
+  );
 }
 
 export function createArtifactStore(
@@ -677,7 +637,7 @@ export function createArtifactStore(
       options?: MaterializeOptions,
     ) {
       assertArchiveRef(ref);
-      if (options?.link && ref.kind === "storage" && backend.linkTo) {
+      if (options?.link && ref.kind === "storage") {
         const linked = await backend.linkTo(ref.location, destPath, ref, {
           dirExists: options.dirExists,
         });
@@ -689,11 +649,12 @@ export function createArtifactStore(
           ? await backend.readStream(ref.location)
           : (await assertRegularFile(ref.location, "local artifact"),
             createReadStream(ref.location));
-      return streamCopyToDest(stream, destPath, ref, {
-        dirExists: options?.dirExists,
-        mismatchMessage:
-          "Corrupt artifact integrity mismatch for " + ref.location,
-      });
+      return streamCopyToDest(
+        stream,
+        destPath,
+        ref,
+        "Corrupt artifact integrity mismatch for " + ref.location,
+      );
     },
   };
 }

@@ -1247,23 +1247,35 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   assert.equal(storedAfterUnlink.nlink, 1n);
   assert.deepEqual(await readFile(storedPath), payload);
 
-  // 2. Creates parent directories when dirExists is omitted, and atomically replaces existing dest.
-  const nestedDest = join(root, "nested", "dir", "slot-1.zip");
+  // 2. Creates parent directories when dirExists is omitted, and replaces existing destinations (including same-inode hardlinks) without leaving temp files.
+  const nestedDir = join(root, "nested", "dir");
+  const nestedDest = join(nestedDir, "slot-1.zip");
   await store.materialize(committed.archive, nestedDest, { link: true });
   assert.equal(
     (await lstat(nestedDest, { bigint: true })).ino,
     storedBefore.ino,
   );
+  // Overwriting an existing same-inode hardlink must not leave .materialize-* behind.
+  await store.materialize(committed.archive, nestedDest, {
+    link: true,
+    dirExists: true,
+  });
+  assert.deepEqual(await readFile(nestedDest), payload);
+  assert.deepEqual(
+    (await readdir(nestedDir)).filter((f) => f.startsWith(".materialize-")),
+    [],
+  );
+
   await writeFile(nestedDest + ".existing", "old-bytes");
   await store.materialize(committed.archive, nestedDest + ".existing", {
     link: true,
     dirExists: true,
   });
-  assert.equal(
-    (await lstat(nestedDest + ".existing", { bigint: true })).ino,
-    storedBefore.ino,
-  );
   assert.deepEqual(await readFile(nestedDest + ".existing"), payload);
+  assert.deepEqual(
+    (await readdir(nestedDir)).filter((f) => f.startsWith(".materialize-")),
+    [],
+  );
 
   // 3. Missing artifact throws MissingArtifact without creating destination.
   const missingDest = join(groupDir, "missing.zip");

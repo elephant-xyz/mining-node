@@ -1700,9 +1700,8 @@ export function sharedPublisher(deps: {
         // Budget for optional working copies (when cross-FS), optional hash
         // ZIPs, CAR and exported tables.
         const sameFs =
-          deps.storage.provider === "filesystem" &&
           (await stat(work)).dev ===
-            (await stat(deps.storage.root).catch(() => null))?.dev;
+          (await stat(deps.storage.root).catch(() => null))?.dev;
         const inputMultiplier = (identity ? 2 : 3) + (sameFs ? 0 : 1);
         const estimatedBytes =
           catalog.buildInputBytes(Boolean(base)) * inputMultiplier +
@@ -1732,7 +1731,7 @@ export function sharedPublisher(deps: {
                 }
               },
               base ? "changes" : "effective",
-              { concurrency: MATERIALIZE_CONCURRENCY },
+              MATERIALIZE_CONCURRENCY,
             );
 
             await catalog.forEachLegacyRecord(
@@ -1755,7 +1754,7 @@ export function sharedPublisher(deps: {
                 }
               },
               base ? "changes" : "effective",
-              { concurrency: MATERIALIZE_CONCURRENCY },
+              MATERIALIZE_CONCURRENCY,
             );
 
             return buildGroupCar({

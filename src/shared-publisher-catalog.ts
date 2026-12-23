@@ -176,13 +176,6 @@ async function runBounded<T>(
   concurrency: number,
   fn: (item: T) => Promise<void>,
 ): Promise<void> {
-  const limit = Number.isFinite(concurrency)
-    ? Math.max(1, Math.floor(concurrency))
-    : 1;
-  if (limit === 1 || items.length <= 1) {
-    for (const item of items) await fn(item);
-    return;
-  }
   let next = 0;
   let failed = false;
   let firstErrorIdx = Infinity;
@@ -204,7 +197,7 @@ async function runBounded<T>(
     }
   };
   await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, worker),
+    Array.from({ length: Math.min(concurrency, items.length) }, worker),
   );
   if (firstErrorIdx < Infinity) throw firstError;
 }
@@ -1432,7 +1425,7 @@ export class SharedPublisherCatalog {
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
-    options?: { concurrency?: number },
+    concurrency = 1,
   ): Promise<void> {
     const id =
       mode === "published"
@@ -1476,10 +1469,8 @@ export class SharedPublisherCatalog {
             );
           parsed.push({ slotId: row.slot_id, work });
         }
-        await runBounded(
-          parsed,
-          options?.concurrency ?? 1,
-          ({ slotId, work }) => fn(slotId, work),
+        await runBounded(parsed, concurrency, ({ slotId, work }) =>
+          fn(slotId, work),
         );
       },
     );
@@ -1488,7 +1479,7 @@ export class SharedPublisherCatalog {
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
-    options?: { concurrency?: number },
+    concurrency = 1,
   ): Promise<void> {
     await this.forEachKeysetChunk<{
       name: string;
@@ -1504,7 +1495,7 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.name,
       async (rows) => {
-        await runBounded(rows, options?.concurrency ?? 1, (row) =>
+        await runBounded(rows, concurrency, (row) =>
           fn(row.name, { sha256: row.sha256, bytes: row.bytes }),
         );
       },

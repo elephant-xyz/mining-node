@@ -442,7 +442,7 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
       active--;
     },
     "effective",
-    { concurrency: 4 },
+    4,
   );
   assert.equal(peak, 4);
   assert.equal(seenSlots.size, 12);
@@ -474,7 +474,7 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
         }
       },
       "effective",
-      { concurrency: 4 },
+      4,
     ),
     /slot-1-error/,
   );
@@ -488,7 +488,7 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
     `expected no new items started after failure, started ${startedSlots.length}`,
   );
 
-  // 3. Bounded parallelism and deterministic error handling on forEachLegacyRecord.
+  // 3. forEachLegacyRecord forwards bounded concurrency to the same worker pool.
   let legacyActive = 0;
   let legacyPeak = 0;
   const seenLegacy = new Set<string>();
@@ -503,37 +503,8 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
       legacyActive--;
     },
     "effective",
-    { concurrency: 4 },
+    4,
   );
   assert.equal(legacyPeak, 4);
   assert.equal(seenLegacy.size, 12);
-
-  let legacyInFlight = 0;
-  const l1Gate = Promise.withResolvers<void>();
-  const l3Gate = Promise.withResolvers<void>();
-  await assert.rejects(
-    catalog.forEachLegacyRecord(
-      async (name) => {
-        legacyInFlight++;
-        try {
-          if (name === "run-01.zip") {
-            await l1Gate.promise;
-            throw new Error("legacy-1-error");
-          }
-          if (name === "run-03.zip") {
-            l3Gate.resolve();
-            throw new Error("legacy-3-error");
-          }
-          await l3Gate.promise;
-          l1Gate.resolve();
-        } finally {
-          legacyInFlight--;
-        }
-      },
-      "effective",
-      { concurrency: 4 },
-    ),
-    /legacy-1-error/,
-  );
-  assert.equal(legacyInFlight, 0);
 });
