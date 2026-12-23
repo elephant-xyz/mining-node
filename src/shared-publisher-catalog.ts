@@ -259,6 +259,15 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_slots_staged_work
     ON slots(staged_work_id) WHERE staged_work_id IS NOT NULL;
 
+  -- Published outputs whose record has a newer published one. Their ZIPs are
+  -- deleted with those of the confirmed CAR.
+  CREATE TABLE IF NOT EXISTS replaced_works (
+    work_id TEXT PRIMARY KEY,
+    archive_sha256 TEXT NOT NULL,
+    archive_bytes INTEGER NOT NULL,
+    record_json TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS legacy_records (
     name TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,
@@ -297,10 +306,21 @@ const SCHEMA_SQL = `
   ) WITHOUT ROWID;
 `;
 
-const UNUSED_WORK = `NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = works.work_id)
-  AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = works.work_id)
-  AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = works.work_id)
-  AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = works.work_id)`;
+function parseWork(row: {
+  work_id: string | null;
+  archive_sha256: string;
+  archive_bytes: number;
+  record_json: string | null;
+}): CatalogWork {
+  const work = JSON.parse(row.record_json!) as CatalogWork;
+  if (
+    work.workId !== row.work_id ||
+    work.archive.sha256 !== row.archive_sha256 ||
+    work.archive.bytes !== row.archive_bytes
+  )
+    throw new Blocked("Inconsistent catalog work " + row.work_id);
+  return work;
+}
 
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
@@ -668,25 +688,45 @@ export class SharedPublisherCatalog {
 
   private pruneWorkIds(workIds: Iterable<string>) {
     const delWork = this.db.prepare(
-      `DELETE FROM works WHERE work_id = ? AND ${UNUSED_WORK}`,
+      `DELETE FROM works
+       WHERE work_id = ?
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
     );
-    for (const id of new Set(workIds)) delWork.run(id);
+    for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
 
-  /** Published outputs that a newer published one has replaced. */
+  private keepReplaced(workIds: string[]) {
+    const keep = this.db.prepare(
+      "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
+    );
+    for (const id of workIds) keep.run(id);
+  }
+
+  /** Replaced outputs that are not in use again, say after a rollback. */
   async retireReplaced(retire: (work: CatalogWork) => Promise<void>) {
-    await this.forEachKeysetChunk<{ work_id: string; record_json: string }>(
-      `SELECT work_id, record_json FROM works
-       WHERE work_id > ? AND ${UNUSED_WORK}
+    const done = this.db.prepare(
+      "DELETE FROM replaced_works WHERE work_id = ?",
+    );
+    await this.forEachKeysetChunk<{
+      work_id: string;
+      archive_sha256: string;
+      archive_bytes: number;
+      record_json: string;
+    }>(
+      `SELECT * FROM replaced_works r
+       WHERE work_id > ? AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_id = r.work_id)
        ORDER BY work_id LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
       (r) => r.work_id,
       async (rows) => {
-        for (const row of rows) {
-          await retire(JSON.parse(row.record_json) as CatalogWork);
-          this.pruneWorkIds([row.work_id]);
-        }
+        for (const row of rows) await retire(parseWork(row));
+        this.tx(() => {
+          for (const row of rows) done.run(row.work_id);
+        });
       },
     );
   }
@@ -790,8 +830,8 @@ export class SharedPublisherCatalog {
             if (row.prev_work_id && row.prev_work_id !== row.work_id)
               displaced.push(row.prev_work_id);
           }
-          // retireReplaced() needs the published ones to delete their ZIPs.
-          if (targetCol === "pending_work_id") this.pruneWorkIds(displaced);
+          if (targetCol === "published_work_id") this.keepReplaced(displaced);
+          this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -832,7 +872,8 @@ export class SharedPublisherCatalog {
               if (row.prev_work_id) displaced.push(row.prev_work_id);
             }
           }
-          if (targetCol === "pending_work_id") this.pruneWorkIds(displaced);
+          if (targetCol === "published_work_id") this.keepReplaced(displaced);
+          this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -885,7 +926,7 @@ export class SharedPublisherCatalog {
         }
         if (phase === 2) {
           const sel = this.db.prepare(
-            `SELECT slot_id, pending_work_id
+            `SELECT slot_id, pending_work_id, published_work_id
              FROM slots
              WHERE pending_work_id IS NOT NULL
              LIMIT ?`,
@@ -897,9 +938,19 @@ export class SharedPublisherCatalog {
             const rows = sel.all(MUTATE_CHUNK_SIZE) as {
               slot_id: string;
               pending_work_id: string;
+              published_work_id: string | null;
             }[];
-            for (const row of rows)
+            const displaced: string[] = [];
+            for (const row of rows) {
               promote.run(row.pending_work_id, row.slot_id);
+              if (
+                row.published_work_id &&
+                row.published_work_id !== row.pending_work_id
+              )
+                displaced.push(row.published_work_id);
+            }
+            this.keepReplaced(displaced);
+            this.pruneWorkIds(displaced);
             return rows.length;
           });
           phase = 3;
@@ -1414,11 +1465,9 @@ export class SharedPublisherCatalog {
 
   buildInputBytes(mode: "effective" | "changes" | "published") {
     const inputs = this.db
-      .prepare(
-        `SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
+      .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
       ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
-      ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`,
-      )
+      ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`)
       .get()!;
     const legacy = this.db
       .prepare(
@@ -1466,13 +1515,8 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               `Missing catalog work ${row.work_id} for ${row.slot_id}`,
             );
-          const work = JSON.parse(row.record_json) as CatalogWork;
-          if (
-            work.workId !== row.work_id ||
-            work.slotId !== row.slot_id ||
-            work.archive.sha256 !== row.archive_sha256 ||
-            work.archive.bytes !== row.archive_bytes
-          )
+          const work = parseWork(row);
+          if (work.slotId !== row.slot_id)
             throw new Blocked(
               "Inconsistent catalog work for slot " + row.slot_id,
             );

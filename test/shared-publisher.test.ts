@@ -1169,10 +1169,9 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     pubKey,
     "listRetainedWorks",
   );
-  // The replaced version stays listed until its ZIP is deleted.
   assert.deepEqual(
     new Set(retainedMerged.items.map((i) => i.workId)),
-    new Set([wA1v2.workId, wA2.workId, wB1.workId]),
+    new Set([wA2.workId, wB1.workId]),
   );
 
   // Pin rollback COMMIT_B -> COMMIT_A reads the list again: the newest output of either counts.

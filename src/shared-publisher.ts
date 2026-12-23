@@ -30,6 +30,7 @@ import {
 } from "./artifact-store.ts";
 import {
   buildGroupCar,
+  type CarBase,
   formatGroupPr,
   listDir,
   uploadGroupArtifacts,
@@ -904,7 +905,13 @@ export function sharedPublisher(deps: {
       );
     };
     await catalog.forEachSlot((_, entry) => retire(entry), "published");
-    await catalog.retireReplaced(retire);
+    await catalog.retireReplaced((entry) =>
+      retire(entry).catch((e) => {
+        // Nothing uses this ZIP any more, so it must not stop the publisher.
+        if (!(e instanceof ArtifactIntegrityError)) throw e;
+        console.error("Kept a replaced ZIP:", e.message);
+      }),
+    );
     await catalog.forEachLegacyRecord(async (name, rec) => {
       await retireAdoptedZip(work, name, rec, check);
     }, "published");
@@ -1644,7 +1651,7 @@ export function sharedPublisher(deps: {
         const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
         const cleanup =
           !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
-        let base: { cid: string; path: string; records?: number } | undefined;
+        let base: CarBase | undefined;
         const recovery = {
           previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
           minFreeBytes: Math.ceil(reserveGB * 1e9),
@@ -1741,7 +1748,7 @@ export function sharedPublisher(deps: {
       const rebuiltCar = join(rebuiltDir, "base.car");
       return runPublishLimited(() => {
         attemptSignal?.throwIfAborted();
-        return openCatalog(expectedProgress(s), async (catalog) => {
+        const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
           const builds = catalog.carBuilds(
@@ -1814,12 +1821,13 @@ export function sharedPublisher(deps: {
           ) => {
             await rm(groupDir, { recursive: true, force: true });
             await mkdir(groupDir, { recursive: true });
-            // A link proves only the size of the ZIP.
+            // A link proves only the size of the ZIP. These are deleted once
+            // the CAR is merged.
             const verify = async (
               path: string,
               ref: { sha256: string; bytes: number },
             ) => {
-              if (mode !== "published") return;
+              if (mode === "effective") return;
               const { sha256, bytes } = await inspectArtifactFile(path);
               if (sha256 !== ref.sha256 || bytes !== ref.bytes)
                 throw new ArtifactIntegrityError("Damaged ZIP " + path);
@@ -1930,7 +1938,11 @@ export function sharedPublisher(deps: {
                   throw new Blocked(
                     `Rebuilding the published CAR took ${records} of ${published.totalRecords} records; nothing was published`,
                   );
-                return { cid, path: rebuiltCar, records };
+                return {
+                  cid,
+                  path: rebuiltCar,
+                  rebuilt: { records, changes: summary.changedCount },
+                };
               },
             );
           };
@@ -2095,7 +2107,12 @@ export function sharedPublisher(deps: {
             reconciled: reconciledMerged,
             expectedAtlasCid: publishedCid,
           };
-        }).finally(() => rm(rebuiltDir, { recursive: true, force: true }));
+        };
+        return openCatalog(expectedProgress(s), (catalog) =>
+          build(catalog).finally(() =>
+            rm(rebuiltDir, { recursive: true, force: true }),
+          ),
+        );
       });
     });
 

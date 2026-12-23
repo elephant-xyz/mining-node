@@ -94,6 +94,13 @@ export async function listDir(dir: string) {
   }
 }
 
+// `rebuilt` counts what went into a base made here, and the changed ZIPs.
+export type CarBase = {
+  path: string;
+  cid: string;
+  rebuilt?: { records: number; changes: number };
+};
+
 type CarDelta = {
   total: number;
   added: number;
@@ -115,8 +122,7 @@ export async function buildGroupCar(o: {
   page: CountyPage | null;
   incremental?: {
     identity: string[];
-    // `records` is what went into a base that was rebuilt here.
-    base?: { path: string; cid: string; records?: number };
+    base?: CarBase;
     manifest?: { county: string; group: string };
   };
 }) {
@@ -128,6 +134,10 @@ export async function buildGroupCar(o: {
   const car = join(o.outDir, `${o.county}-${o.groupKey}.car`);
   const tablesDir = join(o.outDir, "tables");
   const { incremental } = o;
+  const rebuilt = incremental?.base?.rebuilt;
+  // A later pass may take the CAR above for the published one, so this one
+  // gets that name only after its records are accounted for.
+  const output = rebuilt ? join(o.outDir, "unchecked.car") : car;
   const hash = (await run("hash", [
     "hash",
     o.groupDir,
@@ -155,7 +165,7 @@ export async function buildGroupCar(o: {
     "--output-csv",
     join(o.outDir, "hash.csv"),
     "--output-car",
-    car,
+    output,
   ])) as {
     identity_fields?: string[];
     base_cid?: string | null;
@@ -166,7 +176,7 @@ export async function buildGroupCar(o: {
   };
   const report = (await run("validate", [
     "validate",
-    car,
+    output,
     "--output-csv",
     join(o.outDir, "car-validate.csv"),
   ])) as { valid?: boolean; root?: string; data_groups?: number };
@@ -199,13 +209,12 @@ export async function buildGroupCar(o: {
     // source the manifest ranks lower. It refuses any other pair with one key,
     // except a change to a record of unknown source: that one it leaves out as
     // `protected`, which is a loss here.
-    if (incremental.base?.records !== undefined) {
-      const changed = (await listDir(o.groupDir)).length;
-      if (hash.properties !== changed)
+    if (rebuilt) {
+      if (hash.properties !== rebuilt.changes)
         throw new Blocked(
-          `The rebuilt CAR took ${hash.properties} of ${changed} changed records; nothing was published`,
+          `The rebuilt CAR took ${hash.properties} of ${rebuilt.changes} changed records; nothing was published`,
         );
-      const inputs = incremental.base.records + (hash.packed ?? 0);
+      const inputs = rebuilt.records + (hash.packed ?? 0);
       const accounted =
         delta.total +
         delta.updated +
@@ -218,6 +227,7 @@ export async function buildGroupCar(o: {
         );
     }
   }
+  if (rebuilt) await rename(output, car);
 
   const atlasPage = join(
     o.outDir,

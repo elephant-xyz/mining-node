@@ -224,7 +224,7 @@ async function downloadCarFromGateway(
         yield chunk;
       }
     },
-    createWriteStream(tempPath, { flags: "wx", flush: true }),
+    createWriteStream(tempPath, { flags: "wx" }),
     { signal },
   );
   if (written === 0)

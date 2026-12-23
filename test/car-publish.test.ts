@@ -945,6 +945,78 @@ test("a merged rebuild deletes the ZIPs it contains, even without new records", 
   assert.deepEqual(inputs, [["300=later"]]);
 });
 
+test("a change the CLI leaves out is blocked again on the next pass", async (t) => {
+  const { seed, run, uploads, faults } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  const changed = await seed("a", "100=changed");
+  // The build equals the live CAR, which must not pass for a verified copy.
+  faults.protect = "100=changed";
+  for (let pass = 0; pass < 2; pass++) {
+    const next = await run();
+    assert.equal(next.stage, "blocked", next.error);
+    assert.match(next.error!, /accounts for 1 of 2 records/);
+  }
+  assert.equal(uploads.length, 2);
+  assert.ok((await stat(changed)).isFile());
+});
+
+test("a damaged changed ZIP is not published", async (t) => {
+  const { seed, run, uploads } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  await writeFile(await seed("d", "200=new"), "200=bad");
+  assert.match((await run()).error!, /Damaged ZIP/);
+  assert.equal(uploads.length, 2);
+});
+
+test("a replaced ZIP is deleted even if the configuration changed before the merge", async (t) => {
+  const { seed, run, atlas, zips, repin } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  const changed = await seed("a", "100=changed");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  await repin("d".repeat(40), ["parcel_identifier"]);
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  for (const zip of [zips.a, changed])
+    await assert.rejects(stat(zip), { code: "ENOENT" });
+});
+
+test("a damaged replaced ZIP stays and does not stop later publications", async (t) => {
+  const { seed, run, atlas, zips } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  await seed("a", "100=changed");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  await writeFile(zips.a, "100=bad");
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  await seed("d", "200=new");
+  const later = await run();
+  assert.equal(later.stage, "published", later.error);
+  assert.equal(await readFile(zips.a, "utf8"), "100=bad");
+});
+
+test("a replaced record that names another ZIP stops the cleanup", async (t) => {
+  const { seed, run, atlas, dir } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  await seed("a", "100=changed");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  try {
+    db.exec(`INSERT INTO replaced_works
+      SELECT 'other', archive_sha256, archive_bytes, record_json FROM works LIMIT 1`);
+  } finally {
+    db.close();
+  }
+  assert.match((await run()).error!, /Inconsistent catalog work/);
+});
+
 test("a crash at any step of a rebuild leaves the ZIPs or a confirmed CAR", async (t) => {
   const { cfg, seed, run, atlas, zips, dir, faults, inputs } =
     await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
