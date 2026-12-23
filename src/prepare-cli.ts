@@ -2,13 +2,14 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { mkdir, readdir } from "node:fs/promises";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, resolve as resolvePath } from "node:path";
 import {
   localCdpUrl,
   prepareRun,
   readList,
   validateRange,
 } from "./cli-prepare.ts";
+import { retireCliBinary } from "./cli-serve.ts";
 import { ensureElephantCli } from "./elephant-cli.ts";
 import type { County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
@@ -32,16 +33,22 @@ export function builtIn(c: County) {
   ];
 }
 
-export async function resolveCli(root: string) {
+export async function resolveCli(
+  root: string,
+): Promise<{ cli: Cli; version: string; binary?: string }> {
   // For testing an unreleased elephant-cli: the node uses this binary as it is.
   const local = process.env.ELEPHANT_CLI_BIN;
   if (local) {
     const { stdout } = await promisify(execFile)(local, ["--version"]);
     const version = stdout.trim().replace(/^elephant-cli /, "") + "-local";
-    return { cli: elephantCli(local), version };
+    return { cli: elephantCli(local), version, binary: resolvePath(local) };
   }
   const pin = await ensureElephantCli(join(root, "publish"));
-  return { cli: elephantCli(pin.binary), version: pin.version };
+  return {
+    cli: elephantCli(pin.binary),
+    version: pin.version,
+    binary: resolvePath(pin.binary),
+  };
 }
 
 // Share one verified release across counties and batches without a GitHub
@@ -56,14 +63,30 @@ export function sharedCli(
     if (!release || Date.now() >= refreshAt) {
       refreshAt = Date.now() + 900000;
       const previous = release;
-      release = (resolve?.() ?? resolveCli(root)).catch((e) => {
-        if (previous) {
-          console.warn("CLI refresh failed, keeping the last verified release");
-          return previous;
-        }
-        release = undefined;
-        throw e;
-      });
+      release = (resolve?.() ?? resolveCli(root)).then(
+        (next) => {
+          if (previous) {
+            void previous.then(
+              (prev) => {
+                if (prev.binary && next.binary && prev.binary !== next.binary)
+                  void retireCliBinary(prev.binary);
+              },
+              () => {},
+            );
+          }
+          return next;
+        },
+        (e) => {
+          if (previous) {
+            console.warn(
+              "CLI refresh failed, keeping the last verified release",
+            );
+            return previous;
+          }
+          release = undefined;
+          throw e;
+        },
+      );
     }
     return release;
   };

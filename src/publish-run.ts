@@ -5,6 +5,7 @@ import {
   transformPrepared,
   publishValidated,
 } from "./cli-publish.ts";
+import { CliTransportError } from "./cli-serve.ts";
 import { isSharedInputCounty, type County } from "./config.ts";
 import { resolveCounty } from "./fips.ts";
 import {
@@ -65,10 +66,13 @@ export async function transformBatch(
             await stage(transformZip, (await verifiedPackage(source)).bytes);
           cli = (await resolve()).cli;
         }
-        return cli(args, timeout).catch((e) => ({
-          ok: false,
-          report: { error: String(e) },
-        }));
+        return cli(args, timeout).catch((e) => {
+          if (e instanceof CliTransportError) throw e;
+          return {
+            ok: false,
+            report: { error: String(e) },
+          };
+        });
       },
     });
   } finally {

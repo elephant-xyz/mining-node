@@ -80,6 +80,7 @@ import {
   type FleetStatus,
 } from "./mining-worker.ts";
 import { mortgagePublisher, type PublishCounty } from "./mortgage-publisher.ts";
+import { closeCliWorkers } from "./cli-serve.ts";
 import { sharedCli } from "./prepare-cli.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -1903,7 +1904,10 @@ export function services(
     countyDbs: databases,
     close: async () => {
       await migration.close();
-      await Promise.all(runners.map((runner) => runner.close()));
+      await Promise.all([
+        closeCliWorkers(),
+        ...runners.map((runner) => runner.close()),
+      ]);
       databases.close();
     },
   };
