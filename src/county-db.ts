@@ -81,11 +81,24 @@ export function isCurrentVersion(
  * skips the sync, without saying so, while another connection is reading.
  */
 export function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
+  let syncError: unknown;
+  let failed = false;
   try {
     $client.exec(SYNC + " PRAGMA user_version = 0;");
-  } finally {
-    $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
+  } catch (e) {
+    failed = true;
+    syncError = e;
   }
+  try {
+    $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
+  } catch (restoreError) {
+    if (!failed) throw restoreError;
+    throw new AggregateError(
+      [syncError, restoreError],
+      `${syncError instanceof Error ? syncError.message : String(syncError)} (also failed to restore NORMAL durability)`,
+    );
+  }
+  if (failed) throw syncError;
 }
 
 /** Opens the county's database, creating it on first use. */

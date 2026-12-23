@@ -159,6 +159,27 @@ test("a sync that fails says so and leaves later writes fast", async (t) => {
   assert.throws(() => syncCountyDb(db), /inside a transaction/);
   db.$client.exec("ROLLBACK");
   assert.deepEqual(durability(db), NORMAL);
+
+  // If restoring NORMAL also fails, both errors are preserved.
+  const syncErr = Error("disk full");
+  const restoreErr = Error("i/o error");
+  let call = 0;
+  assert.throws(
+    () =>
+      syncCountyDb({
+        $client: {
+          exec() {
+            throw call++ === 0 ? syncErr : restoreErr;
+          },
+        } as unknown as CountyDb["$client"],
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AggregateError);
+      assert.deepEqual(err.errors, [syncErr, restoreErr]);
+      assert.match(err.message, /disk full/);
+      return true;
+    },
+  );
 });
 
 test("a county counts as migrated only once its marker is saved, and asking creates nothing", async (t) => {

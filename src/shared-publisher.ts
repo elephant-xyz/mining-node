@@ -465,6 +465,7 @@ async function countKeptOutputs(
     );
   for (let from = 0; from < pinCursor; from += INGEST_PAGE_SIZE) {
     const db = listDb();
+    const to = Math.min(from + INGEST_PAGE_SIZE, pinCursor);
     const page = db
       .select({
         position: publications.position,
@@ -474,13 +475,12 @@ async function countKeptOutputs(
         transformId: publications.transformId,
       })
       .from(publications)
-      .where(
-        and(
-          listed,
-          positions(from, Math.min(from + INGEST_PAGE_SIZE, pinCursor)),
-        ),
-      )
+      .where(and(listed, positions(from, to)))
       .all();
+    if (page.length !== to - from)
+      throw new Blocked(
+        `The county database is missing outputs of ${group} before ${pinCursor}; restore its latest copy`,
+      );
     for (const { position, slotId, workId, ...producer } of page) {
       if (
         !isPlannedProducer(plan, group, producer) ||
@@ -1518,6 +1518,7 @@ export function sharedPublisher(deps: {
     };
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
+    let verifiedPrefix = false;
     if (!s.inFlightIngest) {
       const counted = await step("count-outputs", () =>
         openCatalog(expectedProgress(s), async (catalog) => {
@@ -1536,6 +1537,7 @@ export function sharedPublisher(deps: {
           updateAttempt: true,
           scheduleRetry: true,
         });
+      verifiedPrefix = true;
       s.inFlightIngest = {
         configCommit: plan.configCommit,
         targetOffset: counted.total,
@@ -1553,6 +1555,8 @@ export function sharedPublisher(deps: {
       // the catalog skips what it already has.
       const ingested = await step("ingest-page:" + pageOffset, () =>
         openCatalog(expectedProgress(s), async (catalog) => {
+          if (!verifiedPrefix)
+            await countKeptOutputs(listDb, plan, publicationGroup, catalog);
           const db = listDb();
           // The cursor must never survive a power cut that these outputs do not.
           syncCountyDb(db);
@@ -1582,6 +1586,7 @@ export function sharedPublisher(deps: {
         return recordFailure(ctx, s, assignment, ingested, now, {
           updateAttempt: true,
         });
+      verifiedPrefix = true;
       s.pinCursor = ingested.nextCursor;
       s.counts.ingestedWorks = ingested.ingestedWorks;
       s.counts.activeSlots = ingested.activeSlots;
@@ -1604,6 +1609,8 @@ export function sharedPublisher(deps: {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
+        if (!verifiedPrefix)
+          await countKeptOutputs(listDb, plan, publicationGroup, catalog);
         const meta = catalog.readMeta();
         const summary = await catalog.computeSnapshotSummary();
         if (

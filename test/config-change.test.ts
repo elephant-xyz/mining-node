@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -385,17 +385,6 @@ function halfway(db: CountyDb, plan = sacramento) {
   addRequest(db, plan, "assessor", "5");
 }
 
-test("the adopted version is flushed to disk, even if nothing had to move", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "config-change-"));
-  const db = await openTestCounty(t, root);
-  const plan = { ...sacramento, configCommit: B };
-  await adoptConfig(db, plan, sacramento);
-  const log = join(root, "counties", FIPS + ".sqlite-wal");
-  const { size } = await stat(log);
-  await adoptConfig(db, plan, sacramento);
-  assert.ok((await stat(log)).size > size);
-});
-
 test("a new permit source leaves all existing work as it was", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
@@ -403,9 +392,12 @@ test("a new permit source leaves all existing work as it was", async (t) => {
   const synced: unknown[] = [];
   watchSyncs(t, () => synced.push(workUnder(db, B)));
 
-  await adoptConfig(db, withPermits(B), sacramento);
+  const next = withPermits(B);
+  await adoptConfig(db, next, sacramento);
+  // Adopting again when nothing has to move still runs the durability sync.
+  await adoptConfig(db, next, sacramento);
 
-  assert.deepEqual(synced, [before], "one sync, after the last row moved");
+  assert.deepEqual(synced, [before, before], "one sync per adoption");
   assert.deepEqual(workUnder(db, B), before);
   // Which version made an output is history.
   assert.ok(outputsUnder(db, B).every((o) => o.configCommit === A));

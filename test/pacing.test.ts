@@ -933,19 +933,100 @@ test("a late challenge without a permit is refused once the site was cleared", a
   assert.ok(await cleared.acquire());
 });
 
-test("a challenge met before any permit also stops a request that began meanwhile", async (t) => {
+test("a challenge met before any permit provisionally holds the site immediately, retains the hold on transport failure, and lifts on stale rejection", async (t) => {
   const restate = fakeRestate(t);
   const pacer = restate.pacer();
   // As in readTestConfig.
   const pacing = { ...open, clearChallenge: 1 };
-  const gate = () => pacer.gate({ county: "a", site: "x", pacing }, ready);
+  const gate = (clearChallenge = 1) =>
+    pacer.gate(
+      { county: "a", site: "x", pacing: { ...pacing, clearChallenge } },
+      ready,
+    );
+
+  // While /challenge is in flight, another gate is already blocked.
   const meanwhile = gate();
+  let blockedInFlight = false;
   restate.hooks.before = async (call) => {
     if (!call.endsWith("/challenge")) return;
-    await meanwhile.release(await meanwhile.acquire(), 200);
+    delete restate.hooks.before;
+    await assert.rejects(meanwhile.acquire(), /Site paused/);
+    blockedInFlight = true;
+    throw Error("Restate unreachable");
   };
-  await gate().challenge();
+  await assert.rejects(gate().challenge(), /Restate unreachable/);
+  assert.equal(blockedInFlight, true);
+  // Transport failure keeps the provisional local hold active.
   await assert.rejects(meanwhile.acquire(), /Site paused/);
+
+  // Shutdown retries the pending post-release challenge once Restate recovers.
+  await pacer.close();
+  assert.equal((await restate.site("x"))?.challengedAt, 1);
+  await assert.rejects(
+    restate.pacer().gate({ county: "a", site: "x", pacing }, ready).acquire(),
+    /Site paused/,
+  );
+
+  // Explicit stale rejection (clear 0 < config clear 1) lifts the provisional hold.
+  const fresh = restate.pacer();
+  await assert.rejects(
+    fresh
+      .gate(
+        { county: "a", site: "x", pacing: { ...open, clearChallenge: 0 } },
+        ready,
+      )
+      .challenge(),
+    /could not be recorded/,
+  );
+  // Higher clearance (2 > 1) is unaffected by the rejected stale challenge.
+  assert.ok(
+    await fresh
+      .gate(
+        { county: "a", site: "x", pacing: { ...open, clearChallenge: 2 } },
+        ready,
+      )
+      .acquire(),
+  );
+});
+
+test("close() retries failed admitted challenges and provider group cooldowns, and surfaces flush failures", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  const pacing = {
+    ...open,
+    clearChallenge: 1,
+    concurrency: 2,
+    group: { name: "g" },
+  };
+  const gate = (site: string, by = pacer) =>
+    by.gate({ county: "a", site, pacing }, ready);
+
+  // Site x hits a provider group 429 cooldown while Restate sync is down.
+  const gX = gate("x");
+  const idX = await gX.acquire();
+  // Site y hits an admitted challenge while Restate sync is down.
+  const gY = gate("y");
+  await gY.acquire();
+
+  restate.hooks.before = (call) => {
+    if (call.endsWith("/sync")) throw Error("Restate unavailable");
+  };
+  await assert.rejects(gX.release(idX, 429), /Restate unavailable/);
+  await assert.rejects(gY.challenge(), /Restate unavailable/);
+
+  // While Restate is still down, close() surfaces the failed flush.
+  await assert.rejects(pacer.close(), /Failed to flush pacer state/);
+
+  // Once Restate recovers, close() persists both the group cooldown and challenge.
+  delete restate.hooks.before;
+  await pacer.close();
+
+  const restarted = restate.pacer();
+  // Site y's admitted challenge survived restart.
+  assert.equal((await restate.site("y"))?.challengedAt, 1);
+  await assert.rejects(gate("y", restarted).acquire(), /Site paused/);
+  // Site z in the same provider group sees the extended provider cooldown after restart.
+  await assert.rejects(gate("z", restarted).acquire(), /Site paused/);
 });
 
 test("a challenge met while a site is being read leaves its learned gap alone", async (t) => {

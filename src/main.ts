@@ -94,7 +94,11 @@ export async function start({
     clearTimeout(timer);
     clearTimeout(beatTimer);
     clearTimeout(feedTimer);
-    await runtime.flushPacer();
+    await runtime
+      .flushPacer()
+      .catch((e) =>
+        console.error("Failed to flush pacer state on shutdown:", e),
+      );
     const closed = once(server, "close");
     server.close();
     for (const s of sessions) s.close();

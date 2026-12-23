@@ -982,6 +982,72 @@ test("outputs of transforms that are no longer planned do not stop the publisher
   assert.equal((await run()).stage, "blocked");
 });
 
+test("stops when an interior position before the cursor is missing", async (t) => {
+  const { root, proposals, run, add } = await pinalPublisher(
+    t,
+    "interior-gap",
+    ["100", "200"],
+  );
+  assert.equal((await run()).pinCursor, 2);
+
+  // Drop position 0 while leaving max(position) >= pinCursor intact.
+  const db = openCountyDb(root, "04021");
+  db.$client.exec("DELETE FROM publications WHERE position = 0");
+  db.$client.close();
+  await add("300");
+
+  const blocked = await run();
+  assert.equal(blocked.stage, "blocked");
+  assert.match(blocked.error ?? "", /missing outputs/);
+  assert.equal(proposals.length, 1);
+});
+
+test("revalidates the consumed prefix when resuming an interrupted ingest after rollback and refill", async (t) => {
+  let writer: ReturnType<typeof openCountyDb> | undefined;
+  let failOnce = true;
+  const { root, proposals, run, add } = await pinalPublisher(
+    t,
+    "resume-refill",
+    ["100", "200"],
+    {
+      beforeRun: (service, _key, name) => {
+        if (
+          service === "SharedPublisher" &&
+          name === "ingest-page:2" &&
+          failOnce
+        ) {
+          failOnce = false;
+          writer?.$client.exec("BEGIN IMMEDIATE");
+        }
+      },
+    },
+  );
+  assert.equal((await run()).pinCursor, 2);
+  assert.equal(proposals.length, 1);
+
+  // Second pass counts 3 outputs, keeps inFlightIngest, and fails ingest-page:2.
+  await add("300");
+  writer = openCountyDb(root, "04021");
+  t.after(() => writer?.$client.close());
+  const failed = await run();
+  assert.equal(failed.stage, "failed");
+  assert.equal(failed.pinCursor, 2);
+  writer.$client.exec("ROLLBACK");
+  writer.$client.close();
+  writer = undefined;
+
+  // County DB rolls back below the cursor and refills positions 1 and 2.
+  rollBack(root, 2);
+  await add("400");
+  await add("500");
+
+  const resumed = await run();
+  assert.equal(resumed.stage, "blocked");
+  assert.match(resumed.error ?? "", /lost outputs/);
+  assert.equal(resumed.pinCursor, 2);
+  assert.equal(proposals.length, 1);
+});
+
 test("replaces slots with unchanged counts, ignores late old-pin outputs, retains published slots across repin, recovers on A->B->A rollback, and tracks retained works for slice 3.7", async (t) => {
   const { root, listPath } = await tmpRoot(t, "repin", "parcel_id\n100\n200\n");
 

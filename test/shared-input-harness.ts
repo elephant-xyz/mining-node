@@ -1030,7 +1030,7 @@ export function watchSyncs(t: TestContext, onSync: () => void) {
     "exec",
     function (this: DatabaseSync, sql: string) {
       exec.call(this, sql);
-      if (sql.includes("synchronous = FULL")) onSync();
+      if (sql.includes("PRAGMA user_version = 0")) onSync();
     },
   );
 }

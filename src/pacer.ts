@@ -336,10 +336,19 @@ async function pacerCall<T>(
   return res.json();
 }
 
+type PendingPostChallenge = {
+  county: string;
+  sourceId?: string;
+  clear: number;
+};
+
 type LocalSiteEntry = {
   state?: State;
   hydratedAt: number;
   clear: number;
+  pendingChallenge?: number;
+  pendingGroups?: Map<string, number>;
+  pendingPostChallenges?: Set<PendingPostChallenge>;
 };
 
 /**
@@ -427,13 +436,13 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
     });
   }
 
-  async function syncSite(
+  async function syncState(
     site: string,
-    { state, clear }: LocalSiteEntry,
+    state: State,
+    clear: number,
     extra?: Partial<PacerSync>,
     timeoutMs = 10_000,
   ) {
-    if (!state) return;
     await pacerCall(
       ingress,
       `SitePacer/${site}/sync`,
@@ -447,6 +456,68 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
       },
       timeoutMs,
     );
+  }
+
+  async function flushSite(
+    site: string,
+    entry: LocalSiteEntry,
+    timeoutMs = 10_000,
+  ) {
+    if (entry.state) {
+      const now = Date.now();
+      const groups: Array<[string, number]> = [];
+      if (entry.pendingGroups) {
+        for (const [group, until] of entry.pendingGroups) {
+          if (until <= now) entry.pendingGroups.delete(group);
+          else groups.push([group, until]);
+        }
+      }
+      const challengedAt = entry.pendingChallenge;
+      const first = groups[0];
+      await syncState(
+        site,
+        entry.state,
+        entry.clear,
+        {
+          ...(challengedAt !== undefined ? { challengedAt } : {}),
+          ...(first ? { group: first[0], groupUntil: first[1] } : {}),
+        },
+        timeoutMs,
+      );
+      if (challengedAt !== undefined && entry.pendingChallenge === challengedAt)
+        delete entry.pendingChallenge;
+      if (first && entry.pendingGroups?.get(first[0]) === first[1])
+        entry.pendingGroups.delete(first[0]);
+      for (const [group, groupUntil] of groups.slice(1)) {
+        await syncState(
+          site,
+          entry.state,
+          entry.clear,
+          { group, groupUntil },
+          timeoutMs,
+        );
+        if (entry.pendingGroups?.get(group) === groupUntil)
+          entry.pendingGroups.delete(group);
+      }
+    }
+    if (entry.pendingPostChallenges?.size) {
+      for (const pending of entry.pendingPostChallenges) {
+        const accepted = await pacerCall<boolean>(
+          ingress,
+          `SitePacer/${site}/challenge`,
+          pending,
+          timeoutMs,
+        );
+        entry.pendingPostChallenges.delete(pending);
+        if (accepted) {
+          entry.state ??= { leases: {}, next: 0, day: 0, count: 0 };
+          entry.state.challengedAt = Math.max(
+            entry.state.challengedAt ?? -Infinity,
+            pending.clear,
+          );
+        }
+      }
+    }
   }
 
   return {
@@ -479,6 +550,13 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 group ? ensureProvider(group.name) : Promise.resolve(undefined),
               ]);
               entry.clear = Math.max(entry.clear, c.pacing.clearChallenge);
+              if (
+                entry.pendingPostChallenges &&
+                [...entry.pendingPostChallenges].some(
+                  (p) => c.pacing.clearChallenge <= p.clear,
+                )
+              )
+                throw Error("Site paused");
               const now = Date.now();
               const leaseId = ownPrefix + randomUUID();
               const decide = (state?: State) =>
@@ -495,11 +573,9 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 const { state, id } = decide(structuredClone(entry.state));
                 if (id) {
                   // The gap can change meanwhile, and this one would undo it.
-                  await syncSite(
-                    c.site,
-                    { ...entry, state },
-                    { gap: undefined },
-                  );
+                  await syncState(c.site, state, entry.clear, {
+                    gap: undefined,
+                  });
                   // Past midnight it has to be counted for the new day.
                   if (state.day !== Math.floor(Date.now() / 86400000)) {
                     delay = 0;
@@ -507,6 +583,13 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                   }
                 }
               }
+              if (
+                entry.pendingPostChallenges &&
+                [...entry.pendingPostChallenges].some(
+                  (p) => c.pacing.clearChallenge <= p.clear,
+                )
+              )
+                throw Error("Site paused");
               if (provider && provider.next > now) {
                 delay = provider.next - now;
                 continue;
@@ -542,12 +625,10 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
             if (group) {
               const provider = providers.get(group);
               if (provider) provider.next = Math.max(provider.next, until);
+              const pending = (entry.pendingGroups ??= new Map());
+              pending.set(group, Math.max(pending.get(group) ?? 0, until));
             }
-            await syncSite(
-              c.site,
-              entry,
-              group ? { group, groupUntil: until } : undefined,
-            );
+            await flushSite(c.site, entry);
           }
         },
         async challenge() {
@@ -558,35 +639,49 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
           if (entry?.state && held.size) {
             const { state, clear } = entry;
             state.challengedAt = Math.max(state.challengedAt ?? 0, clear);
-            return syncSite(c.site, entry, {
-              challengedAt: state.challengedAt,
-            });
+            entry.pendingChallenge = Math.max(
+              entry.pendingChallenge ?? -Infinity,
+              state.challengedAt,
+            );
+            return flushSite(c.site, entry);
           }
           const clear = c.pacing.clearChallenge;
-          if (
-            !(await pacerCall(ingress, `SitePacer/${c.site}/challenge`, {
-              county: c.county,
-              sourceId: c.sourceId,
-              clear,
-            }))
-          )
-            throw Error("Challenge could not be recorded");
-          // Another gate can have read the site before this hold was saved.
-          entry = sites.get(c.site);
-          if (entry) {
-            entry.state ??= { leases: {}, next: 0, day: 0, count: 0 };
-            const { challengedAt = 0 } = entry.state;
-            entry.state.challengedAt = Math.max(challengedAt, clear);
+          if (!entry) {
+            entry = { hydratedAt: 0, clear: 0 };
+            sites.set(c.site, entry);
           }
+          const pending: PendingPostChallenge = {
+            county: c.county,
+            sourceId: c.sourceId,
+            clear,
+          };
+          // Hold locally while recording so another gate cannot slip through on
+          // a transient Restate failure; release only on explicit stale reject.
+          (entry.pendingPostChallenges ??= new Set()).add(pending);
+          const accepted = await pacerCall<boolean>(
+            ingress,
+            `SitePacer/${c.site}/challenge`,
+            pending,
+          );
+          entry.pendingPostChallenges.delete(pending);
+          if (!accepted) throw Error("Challenge could not be recorded");
+          entry.state ??= { leases: {}, next: 0, day: 0, count: 0 };
+          const { challengedAt = 0 } = entry.state;
+          entry.state.challengedAt = Math.max(challengedAt, clear);
         },
       };
     },
     async close() {
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         [...sites.entries()].map(([site, entry]) =>
-          syncSite(site, entry, undefined, 3_000),
+          flushSite(site, entry, 3_000),
         ),
       );
+      const errors = results.flatMap((res) =>
+        res.status === "rejected" ? [res.reason] : [],
+      );
+      if (errors.length)
+        throw new AggregateError(errors, "Failed to flush pacer state");
     },
   };
 }
