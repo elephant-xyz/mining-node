@@ -153,7 +153,15 @@ test("a listed parcel is stored, registered with one step per reader, and handed
   assert.equal(n.db.select().from(sources).get()?.progress.listDone, true);
   assert.deepEqual(
     n.h.sent.filter((m) => m.to === "RecordFeeder"),
-    [{ to: "RecordFeeder", key: FIPS, method: "run", input: { c: n.c, plan } }],
+    [
+      {
+        to: "RecordFeeder",
+        key: FIPS,
+        method: "drain",
+        input: { c: n.c, plan },
+        idempotencyKey: `${COMMIT_A}:1:${Math.floor(Date.parse("2026-12-19T10:00:00Z") / 10_000)}`,
+      },
+    ],
   );
   await n.advance();
   assert.equal(n.fetched.length, 3);

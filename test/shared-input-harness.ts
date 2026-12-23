@@ -109,6 +109,7 @@ export function createRuntimeHarness(
     method: string;
     input: unknown;
     delayMs?: number;
+    idempotencyKey?: string;
   }[] = [];
   let now = Date.parse("2026-12-19T10:00:00Z");
   let runningSteps = 0;
@@ -129,15 +130,27 @@ export function createRuntimeHarness(
             get: (_t, method: string) => (input: unknown, opts?: unknown) => {
               guard(record ? "objectSendClient" : "objectClient");
               if (record) {
-                const delayMs = (
-                  opts as { getOpts?: () => { delay?: number } } | undefined
-                )?.getOpts?.().delay;
+                const sendOpts = (
+                  opts as
+                    | {
+                        getOpts?: () => {
+                          delay?: number;
+                          idempotencyKey?: string;
+                        };
+                      }
+                    | undefined
+                )?.getOpts?.();
+                const delayMs = sendOpts?.delay;
+                const idempotencyKey = sendOpts?.idempotencyKey;
                 sent.push({
                   to: def.name,
                   key: target,
                   method,
                   input,
                   ...(typeof delayMs === "number" ? { delayMs } : {}),
+                  ...(typeof idempotencyKey === "string"
+                    ? { idempotencyKey }
+                    : {}),
                 });
                 return null;
               }

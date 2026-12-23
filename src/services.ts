@@ -100,6 +100,7 @@ import { errText, transformWorker } from "./dataset-dispatch.ts";
 import { publicationHandoff } from "./publication-handoff.ts";
 import {
   createTransformLimiter,
+  feederWakeKey,
   nextRecords,
   recordFeeder,
   recordWorkflow,
@@ -621,7 +622,18 @@ export function services(
   const feedRecords = (
     ctx: r.ObjectContext,
     msg: { c: SharedCounty; plan: CountyPlan },
-  ) => ctx.objectSendClient(feeder, msg.plan.fips).run(msg);
+    now?: number,
+  ) => {
+    const client = ctx.objectSendClient(feeder, msg.plan.fips);
+    if (now === undefined) client.drain(msg);
+    else
+      client.drain(
+        msg,
+        r.rpc.sendOpts({
+          idempotencyKey: feederWakeKey(msg.c, msg.plan, now),
+        }),
+      );
+  };
   const transforms = transformWorker({
     root,
     db: databases.get,
@@ -1861,10 +1873,15 @@ export function services(
               return false;
             }
           });
-          if (hasWork)
-            ctx
-              .objectSendClient(feeder, plan.fips)
-              .run({ c: { ...c, county }, plan });
+          if (hasWork) {
+            const countyConfig = { ...c, county };
+            ctx.objectSendClient(feeder, plan.fips).drain(
+              { c: countyConfig, plan },
+              r.rpc.sendOpts({
+                idempotencyKey: feederWakeKey(countyConfig, plan, now),
+              }),
+            );
+          }
         }
       }),
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>

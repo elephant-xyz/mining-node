@@ -475,6 +475,7 @@ export function datasetAssembler(deps: {
   feedRecords: (
     ctx: r.ObjectContext,
     msg: { c: SharedCounty; plan: CountyPlan },
+    now?: number,
   ) => void;
 }) {
   const self: r.VirtualObjectDefinition<
@@ -1070,7 +1071,7 @@ export function datasetAssembler(deps: {
             }
 
             if (commitRes.outcome === "ok" && commitRes.value.stored)
-              deps.feedRecords(ctx, { c, plan });
+              deps.feedRecords(ctx, { c, plan }, storedAt);
             ctx.objectSendClient(self, ctx.key).run(input);
             return;
           }
