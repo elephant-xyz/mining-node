@@ -864,7 +864,8 @@ export async function assemble(o: Options, page: CountyPage | null) {
   await mkdir(out, { recursive: true });
   if (!keys.length) return { summary, keys, car: null };
 
-  return withBuildSpace(o.work, inputBytes * 3, o.reserveGB, async () => {
+  // county/ is hardlinked from loans/; budget for the CAR and exported tables.
+  return withBuildSpace(o.work, inputBytes * 2, o.reserveGB, async () => {
     const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
     const run = async (step: string, args: string[]) => {
       const r = await o.cli(args);
@@ -877,8 +878,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
     await run("hash", [
       "hash",
       county,
-      "--output-zip",
-      join(out, "hashed"),
+      "--no-output-zip",
       "--output-csv",
       join(out, "hash.csv"),
       "--output-car",
