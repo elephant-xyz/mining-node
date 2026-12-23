@@ -10,6 +10,7 @@ import {
   isSharedInputCounty,
   readConfig,
   resolveAssemblyConfig,
+  resolvePublishConcurrency,
   resolveSourceConfig,
   resolveTransformConcurrency,
   settingsOf,
@@ -1074,4 +1075,37 @@ test("transformConcurrency defaults to CPU parallelism on macOS, uncapped on Lin
   // Reject invalid values.
   for (const bad of [0, -1, 1.5, true, "8", null])
     assert.throws(() => parse({ transformConcurrency: bad }));
+});
+
+test("publishConcurrency defaults to 3 when omitted and supports explicit overrides and false opt-out", () => {
+  const parse = (extra: Record<string, unknown> = {}) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        ...extra,
+        counties: {},
+      }),
+    );
+
+  // Omitted setting defaults to 3.
+  const omitted = parse();
+  assert.equal(omitted.publishConcurrency, undefined);
+  assert.equal(resolvePublishConcurrency(omitted.publishConcurrency), 3);
+
+  // Explicit numeric cap applies and round-trips.
+  const capped = parse({ publishConcurrency: 2 });
+  assert.equal(capped.publishConcurrency, 2);
+  assert.deepEqual(readConfig(JSON.stringify(capped)), capped);
+  assert.equal(resolvePublishConcurrency(capped.publishConcurrency), 2);
+
+  // Explicit false disables the cap and round-trips.
+  const uncapped = parse({ publishConcurrency: false });
+  assert.equal(uncapped.publishConcurrency, false);
+  assert.deepEqual(readConfig(JSON.stringify(uncapped)), uncapped);
+  assert.equal(resolvePublishConcurrency(uncapped.publishConcurrency), null);
+
+  // Reject invalid values.
+  for (const bad of [0, -1, 1.5, true, "3", null])
+    assert.throws(() => parse({ publishConcurrency: bad }));
 });

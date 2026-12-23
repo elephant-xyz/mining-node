@@ -137,8 +137,11 @@ export function mortgagePublisher(deps: {
   load: () => Promise<Config>;
   clients?: typeof defaultClients;
   resolveCli?: typeof ensureElephantCli;
+  limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   done?: (ctx: r.ObjectContext, county: string) => void;
 }) {
+  const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
+    deps.limitPublish ? deps.limitPublish(fn) : fn();
   async function stage(
     ctx: r.ObjectContext,
     c: PublishCounty,
@@ -158,16 +161,19 @@ export function mortgagePublisher(deps: {
     // Journal the verified version and immutable path once. A retry or a
     // concurrent upgrade must not switch CLI versions between steps.
     let pin: CliRelease;
+    const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
     // Each step sets the stage up again (closures cannot cross a journal) and
     // holds the county's work directory.
     const step = <T>(
       name: string,
       fn: (ready: Awaited<ReturnType<typeof setup>>) => Promise<T>,
+      limited = false,
     ) =>
       ctx.run(
         name,
         async () => {
-          try {
+          const exec = async () => {
+            if (limited) attemptSignal?.throwIfAborted();
             const ready = await setup(
               c,
               deps.store,
@@ -182,6 +188,9 @@ export function mortgagePublisher(deps: {
             } finally {
               await release();
             }
+          };
+          try {
+            return await (limited ? runPublishLimited(exec) : exec());
           } catch (e) {
             if (e instanceof Blocked)
               throw new r.TerminalError("blocked: " + e.message);
@@ -224,51 +233,59 @@ export function mortgagePublisher(deps: {
         return succeed(s, "unchanged", backfill);
       }
       for (let i = 0; ; i++) {
-        const built = await step("build:" + i, ({ o }) => buildLoans(o, 10));
+        const built = await step(
+          "build:" + i,
+          ({ o }) => buildLoans(o, 10),
+          true,
+        );
         Object.assign(s.counts, { built: built.ok, failed: built.failed });
         ctx.set("status", s);
         if (!built.pending) break;
       }
       s.stage = "assemble";
       ctx.set("status", s);
-      const result = await step("finish", async ({ o, clients, work }) => {
-        // The block as it is now: a run can outlast a switch to a dry run or off.
-        const cfg = await deps.load();
-        const current = cfg.counties[c.county];
-        const now = !current?.prepare ? current?.publish : undefined;
-        if (!now?.enabled) throw new Blocked("publishing was turned off");
-        const saved = await readLast(work);
-        const last = s.last
-          ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
-          : undefined;
-        const done = await finish({
-          ...publicationStorage(cfg.garbageCollection),
-          ...o,
-          ...clients,
-          repo: c.publish.atlasRepo,
-          dryRun: c.publish.dryRun || now.dryRun,
-          allowReplace: now.allowReplace,
-          last,
-        });
-        if (done.outcome === "published") {
-          const record: Last = {
-            at: Date.now(),
-            cid: done.cid!,
-            loans: done.loans!,
-            keys: done.keys!,
-            cids: [...(last?.cids ?? []), done.cid!],
+      const result = await step(
+        "finish",
+        async ({ o, clients, work }) => {
+          // The block as it is now: a run can outlast a switch to a dry run or off.
+          const cfg = await deps.load();
+          const current = cfg.counties[c.county];
+          const now = !current?.prepare ? current?.publish : undefined;
+          if (!now?.enabled) throw new Blocked("publishing was turned off");
+          const saved = await readLast(work);
+          const last = s.last
+            ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
+            : undefined;
+          const done = await finish({
+            ...publicationStorage(cfg.garbageCollection),
+            ...o,
+            ...clients,
+            repo: c.publish.atlasRepo,
+            dryRun: c.publish.dryRun || now.dryRun,
+            allowReplace: now.allowReplace,
+            last,
+          });
+          if (done.outcome === "published") {
+            const record: Last = {
+              at: Date.now(),
+              cid: done.cid!,
+              loans: done.loans!,
+              keys: done.keys!,
+              cids: [...(last?.cids ?? []), done.cid!],
+              pr: done.pr,
+            };
+            await writeJson(join(work, "last.json"), record);
+          }
+          // Journal only what the status needs, never the loan list.
+          return {
+            outcome: done.outcome,
+            cid: done.cid,
+            loans: done.loans,
             pr: done.pr,
           };
-          await writeJson(join(work, "last.json"), record);
-        }
-        // Journal only what the status needs, never the loan list.
-        return {
-          outcome: done.outcome,
-          cid: done.cid,
-          loans: done.loans,
-          pr: done.pr,
-        };
-      });
+        },
+        true,
+      );
       const at = await ctx.date.now();
       if (result.cid && result.loans !== undefined) {
         s.counts.loans = result.loans;

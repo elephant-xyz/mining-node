@@ -595,6 +595,7 @@ test("HarvestFleet pauses shared source, mining prepare, and legacy document acq
     JSON.stringify({
       nodeId: "studio",
       storage: { provider: "filesystem", root: archiveRoot },
+      publishConcurrency: false,
       counties: {
         pinal: {
           enabled: true,

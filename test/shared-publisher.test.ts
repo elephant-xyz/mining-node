@@ -21,9 +21,11 @@ import {
   type CanonicalCounty,
 } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
+import { services } from "../src/services.ts";
 import {
   elephantCli,
   groupKey,
+  lock,
   type AtlasClient,
   type Cli,
   type CountyPage,
@@ -44,6 +46,7 @@ import {
   HOURLY_LIVE,
   markMigrated,
   openGate,
+  type ServiceDef,
   PINAL,
   pacing,
   pinalCountyCfg,
@@ -2622,3 +2625,201 @@ test(
     assert.equal(uploads.length, 8);
   },
 );
+
+test("in-process publishConcurrency caps simultaneous SharedPublisher builds across direct runs (default 3, override, reload, false) without holding work locks or blocking unchanged runs", async (t) => {
+  const { root, listPath } = await tmpRoot(
+    t,
+    "pub-limiter",
+    "parcel_id\n100\n",
+  );
+  const groups = [
+    "County",
+    "Tax",
+    "Sales History",
+    "Permit",
+    "Property Improvement",
+  ];
+  const tidOf = (g: string) => g.toLowerCase().replace(/\s+/g, "_");
+  const report = {
+    command: "prepare",
+    operation: "plan",
+    input: { state: "AZ", county: "pinal", data_groups: groups },
+    version: 1,
+    config_commit: COMMIT_A,
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms: Object.fromEntries(
+      groups.map((g) => [tidOf(g), { dataset: "parcels" }]),
+    ),
+    publications: Object.fromEntries(groups.map((g) => [g, [tidOf(g)]])),
+  };
+  const baseFake = fakePublishCli(report);
+  const pinal: CanonicalCounty = {
+    state: "AZ",
+    county: "pinal",
+    scriptCounty: "pinal",
+    fips: "04021",
+  };
+
+  let activeBuilds = 0;
+  let maxActiveBuilds = 0;
+  const gates: (() => void)[] = [];
+  const waitForBuilds = async (count: number) => {
+    for (let i = 0; i < 100 && gates.length < count; i++) await wait(10);
+    assert.equal(gates.length, count, `expected ${count} builds in flight`);
+  };
+  const releaseAll = () => {
+    while (gates.length) gates.shift()!();
+  };
+  const gatedCli: Cli = async (args, timeout, env) => {
+    if (args[0] === "hash") {
+      activeBuilds++;
+      maxActiveBuilds = Math.max(maxActiveBuilds, activeBuilds);
+      try {
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+        });
+        return await baseFake.cli(args, timeout, env);
+      } finally {
+        activeBuilds--;
+      }
+    }
+    return baseFake.cli(args, timeout, env);
+  };
+
+  const makeCfg = (publishConcurrency?: number | false) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        garbageCollection: { enabled: false },
+        ...(publishConcurrency !== undefined ? { publishConcurrency } : {}),
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            state: "AZ",
+            fips: "04021",
+            hosts: ["assessor.pinal.example.org"],
+            dataGroups: groups,
+            sources: { assessor: { list: listPath } },
+            publish: { ...HOURLY_LIVE, dryRun: true },
+          },
+        },
+      }),
+    );
+
+  let cfg = makeCfg();
+  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+    root,
+    gate: openGate,
+    resolve: async () => ({ cli: gatedCli, version: "2.11.0-test" }),
+    atlas: fakeAtlas().atlas,
+  });
+  t.after(() => runtime.close());
+  const h = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+  );
+  markMigrated(root, pinal);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+
+  const keys = groups.map((g) => sharedPublisherKey("04021", g));
+  const seedGroups = async (runId: string, subset = groups) => {
+    for (const g of subset)
+      await seedValidatedOutput({
+        root,
+        county: pinal,
+        publicationGroup: g,
+        transformId: tidOf(g),
+        runId,
+        recordKey: `p-${runId}`,
+        payload: `zip-${g}-${runId}`,
+      });
+  };
+  const runAll = (targetKeys = keys) =>
+    Promise.all(
+      targetKeys.map((k) =>
+        h.invoke<SharedPublisherStatus>("SharedPublisher", k, "run", {}),
+      ),
+    );
+
+  // 1. Omitted publishConcurrency defaults to 3 across 5 concurrent direct runs.
+  await seedGroups("run-1");
+  const defaultRuns = runAll();
+  await waitForBuilds(3);
+  await wait(30);
+  assert.equal(maxActiveBuilds, 3);
+  gates.shift()!();
+  await waitForBuilds(3);
+  gates.shift()!();
+  await waitForBuilds(3);
+  assert.equal(maxActiveBuilds, 3);
+  releaseAll();
+  assert.deepEqual(
+    (await defaultRuns).map((s) => s.stage),
+    Array(5).fill("dry-run"),
+  );
+
+  // 2. Explicit publishConcurrency: 2 caps runs at 2, releases work locks while queued,
+  //    leaves unchanged runs unblocked, and wakes queued builds when raised via reload.
+  cfg = makeCfg(2);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  maxActiveBuilds = 0;
+  await seedGroups("run-2", groups.slice(0, 4));
+
+  const cappedRuns = runAll(keys.slice(0, 4));
+  await waitForBuilds(2);
+  await wait(30);
+  assert.equal(maxActiveBuilds, 2);
+
+  // Queued groups must not hold their work-directory lock while waiting for a slot:
+  // only the 2 active builds should hold locks across the 4 running groups.
+  let locked = 0;
+  for (const g of groups.slice(0, 4)) {
+    const work = join(root, "publish-shared", "04021", tidOf(g));
+    try {
+      const unlock = await lock(work);
+      await unlock();
+    } catch {
+      locked++;
+    }
+  }
+  assert.equal(locked, 2);
+
+  // Unchanged 5th group completes immediately without waiting for busy slots.
+  const unchangedRes = await h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    keys[4],
+    "run",
+    {},
+  );
+  assert.equal(unchangedRes.stage, "unchanged");
+  assert.equal(activeBuilds, 2);
+
+  // Raising publishConcurrency via config reload immediately wakes queued builds.
+  cfg = makeCfg(4);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await waitForBuilds(4);
+  assert.equal(maxActiveBuilds, 4);
+  releaseAll();
+  assert.deepEqual(
+    (await cappedRuns).map((s) => s.stage),
+    Array(4).fill("dry-run"),
+  );
+
+  // 3. Opt-out (publishConcurrency: false) runs all 5 direct builds concurrently.
+  cfg = makeCfg(false);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  maxActiveBuilds = 0;
+  await seedGroups("run-3");
+  const uncappedRuns = runAll();
+  await waitForBuilds(5);
+  assert.equal(maxActiveBuilds, 5);
+  releaseAll();
+  assert.deepEqual(
+    (await uncappedRuns).map((s) => s.stage),
+    Array(5).fill("dry-run"),
+  );
+});

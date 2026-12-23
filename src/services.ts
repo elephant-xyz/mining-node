@@ -1,4 +1,5 @@
 import { publicationStorage } from "./build-space.ts";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { rejected } from "./platform.ts";
@@ -16,6 +17,7 @@ import {
   garbageCollectionConfig,
   settingsOf,
   isSharedInputCounty,
+  resolvePublishConcurrency,
   resolveSourceConfig,
   resolveSourceProxy,
   resolveTransformConcurrency,
@@ -176,11 +178,15 @@ export function services(
   const transformLimiter = createTransformLimiter(
     resolveTransformConcurrency(initial.transformConcurrency),
   );
+  const publishLimiter = createTransformLimiter(
+    resolvePublishConcurrency(initial.publishConcurrency),
+  );
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
       resolveTransformConcurrency(cfg.transformConcurrency),
     );
+    publishLimiter.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
     return cfg;
   };
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
@@ -548,12 +554,64 @@ export function services(
   const publisher = mortgagePublisher({
     store: archive,
     root: join("data", "publish"),
-    load,
+    load: loadConfig,
+    limitPublish: publishLimiter.run,
     done: (ctx, name) =>
       ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
   });
-  // Nudge each county's publisher at most once a minute while it is idle.
-  // It decides whether its schedule or a finished backfill makes it due.
+  type PublishCandidate =
+    | {
+        kind: "shared";
+        pubKey: string;
+        c: SharedInputCountyConfig;
+        plan: CountyPlan;
+      }
+    | { kind: "cli" | "mortgage"; name: string; c: County };
+  const candidateId = (candidate: PublishCandidate) =>
+    candidate.kind === "shared"
+      ? "shared:" + candidate.pubKey
+      : candidate.kind + ":" + candidate.name;
+  const sendSharedPublish = (
+    ctx: r.ObjectContext,
+    { pubKey, c, plan }: Extract<PublishCandidate, { kind: "shared" }>,
+    now: number,
+  ) => {
+    ctx.set("busy:cli:publish:" + pubKey, now + 86400000);
+    ctx.set("after:publish:" + pubKey, now + 60000);
+    ctx.objectSendClient(sharedPub, pubKey).nudge({
+      expectedOwner: c.owner,
+      expectedGeneration: c.generation,
+      expectedConfigCommit: plan.configCommit,
+      fromFleet: true,
+    });
+  };
+  async function sendMortgagePublish(
+    ctx: r.ObjectContext,
+    name: string,
+    c: County,
+    now: number,
+  ) {
+    let backfill: string | undefined;
+    if (c.publish?.onBackfillEnd && c.backfill) {
+      const backfillCursor = await ctx
+        .objectClient(county, name)
+        .cursor(c.backfill.pass);
+      const counts = await ctx.objectClient(ledger, name).status();
+      const queued = counts
+        ? counts.recent + counts.history + counts.recovery + counts.delayed
+        : 0;
+      if (backfillCursor && backfillCursor < c.backfill.through && !queued)
+        backfill = c.backfill.pass;
+    }
+    ctx.set("publishNudge:" + name, now);
+    ctx.set("publishing:" + name, now);
+    ctx.objectSendClient(publisher, name).nudge({
+      c: c as PublishCounty,
+      backfill,
+    });
+  }
+  // Legacy uncapped mortgage nudges for replaying passes started before this
+  // release or during an uncommitted upgrade (`MINING_RELEASES/pending`).
   async function nudgePublishers(ctx: r.ObjectContext, cfg: Config) {
     const now = await ctx.date.now();
     for (const [name, c] of Object.entries(cfg.counties)) {
@@ -565,36 +623,92 @@ export function services(
       )
         continue;
       const busy = await ctx.get<number>("publishing:" + name);
-      // A run can take hours; a lost completion frees the county after a day.
       if (busy && now - busy < 86400000) continue;
       if (now - ((await ctx.get<number>("publishNudge:" + name)) ?? 0) < 60000)
         continue;
-      let backfill: string | undefined;
-      if (c.publish.onBackfillEnd && c.backfill) {
-        const cursor = await ctx
-          .objectClient(county, name)
-          .cursor(c.backfill.pass);
-        const counts = await ctx.objectClient(ledger, name).status();
-        const queued = counts
-          ? counts.recent + counts.history + counts.recovery + counts.delayed
-          : 0;
-        if (cursor && cursor < c.backfill.through && !queued)
-          backfill = c.backfill.pass;
-      }
-      ctx.set("publishNudge:" + name, now);
-      ctx.set("publishing:" + name, now);
-      ctx.objectSendClient(publisher, name).nudge({
-        c: { ...c, county: name } as PublishCounty,
-        backfill,
-      });
+      await sendMortgagePublish(ctx, name, { ...c, county: name }, now);
     }
   }
+  // Dispatch eligible publishers in round-robin order up to `publishConcurrency`.
+  // Each publisher decides whether its schedule or a finished backfill makes it due.
+  async function dispatchPublishes(
+    ctx: r.ObjectContext,
+    cfg: Config,
+    candidates: PublishCandidate[],
+  ) {
+    const now = await ctx.date.now();
+    const limit = resolvePublishConcurrency(cfg.publishConcurrency);
+    const activeKeys = new Set<string>();
+    for (const key of await ctx.stateKeys()) {
+      if (
+        key.startsWith("busy:cli:publish:") ||
+        (key.startsWith("busy:cli:") &&
+          !key.startsWith("busy:cli:source:") &&
+          key.endsWith("-publish"))
+      ) {
+        if (((await ctx.get<number>(key)) ?? 0) > now) activeKeys.add(key);
+        else ctx.clear(key);
+      } else if (key.startsWith("publishing:")) {
+        const started = await ctx.get<number>(key);
+        // A run can take hours; a lost completion frees the county after a day.
+        if (started !== null && now - started < 86400000) activeKeys.add(key);
+        else ctx.clear(key);
+      }
+    }
+    let active = activeKeys.size;
+    const cursor = await ctx.get<string>("publishCursor");
+    const next =
+      candidates.findIndex((candidate) => candidateId(candidate) === cursor) +
+      1;
+    const ordered = [...candidates.slice(next), ...candidates.slice(0, next)];
+    let deferred = false;
+    let lastDispatched: string | undefined;
+    for (const candidate of ordered) {
+      const key =
+        candidate.kind === "shared"
+          ? "publish:" + candidate.pubKey
+          : candidate.name + "-publish";
+      if (candidate.kind === "mortgage") {
+        if (activeKeys.has("publishing:" + candidate.name)) continue;
+        const lastNudge = await ctx.get<number>(
+          "publishNudge:" + candidate.name,
+        );
+        if (lastNudge !== null && now - lastNudge < 60000) continue;
+      } else if (
+        activeKeys.has("busy:cli:" + key) ||
+        ((await ctx.get<number>("after:" + key)) ?? 0) > now
+      )
+        continue;
+      if (limit !== null && active >= limit) {
+        deferred = true;
+        break;
+      }
+      if (candidate.kind === "shared") sendSharedPublish(ctx, candidate, now);
+      else if (candidate.kind === "cli") {
+        ctx.set("busy:cli:" + key, now + 86400000);
+        ctx.set("after:" + key, now + 60000);
+        ctx
+          .objectSendClient(mining, key)
+          .advance({ c: candidate.c, stage: "publish" });
+      } else await sendMortgagePublish(ctx, candidate.name, candidate.c, now);
+      active++;
+      lastDispatched = candidateId(candidate);
+    }
+    if (lastDispatched !== undefined) ctx.set("publishCursor", lastDispatched);
+    if (deferred) ctx.set("publishDeferred", true);
+    else ctx.clear("publishDeferred");
+  }
+  const pendingRelease = () => {
+    const dir = process.env.MINING_RELEASES;
+    return Boolean(dir && existsSync(join(dir, "pending")));
+  };
   const mining = miningWorker({
     publicationStorage: async () =>
-      publicationStorage((await load()).garbageCollection),
+      publicationStorage((await loadConfig()).garbageCollection),
     root,
     gate,
     verify,
+    limitPublish: publishLimiter.run,
     // The fleet's status is a shared read: it never waits behind a reconcile.
     check: async (ctx, c, stage) => {
       const status = (await ctx
@@ -703,10 +817,11 @@ export function services(
     archive,
     artifacts,
     countyDbs: databases,
-    load,
+    load: loadConfig,
     resolve: resolveSharedCli,
     readPinnedPlan,
     atlas: options?.atlas,
+    limitPublish: publishLimiter.run,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
   });
@@ -821,10 +936,9 @@ export function services(
           { pubKey, again }: SharedPublishCompletion,
         ): Promise<void> => {
           ctx.clear("busy:cli:publish:" + pubKey);
-          if (again) {
-            ctx.clear("after:publish:" + pubKey);
+          if (again) ctx.clear("after:publish:" + pubKey);
+          if (again || (await ctx.get("publishDeferred")))
             await queueReconcile(ctx);
-          }
         },
       ),
       miningDone: r.handlers.object.exclusive(
@@ -839,7 +953,13 @@ export function services(
           if (again && (!paused || stage === "transform"))
             ctx.clear("after:" + key);
           if (fetched) ctx.clear("after:" + name + "-transform");
-          if (again || fetched || paused) await queueReconcile(ctx);
+          if (
+            again ||
+            fetched ||
+            paused ||
+            (stage === "publish" && (await ctx.get("publishDeferred")))
+          )
+            await queueReconcile(ctx);
         },
       ),
       publishDone: r.handlers.object.exclusive(
@@ -849,7 +969,11 @@ export function services(
           { name }: { name: string },
         ): Promise<void> => {
           ctx.clear("publishing:" + name);
-          if (await ctx.get("legacyPause:" + name)) await queueReconcile(ctx);
+          if (
+            (await ctx.get("legacyPause:" + name)) ||
+            (await ctx.get("publishDeferred"))
+          )
+            await queueReconcile(ctx);
         },
       ),
       done: r.handlers.object.exclusive(
@@ -869,7 +993,18 @@ export function services(
       ),
       reconcile: async (ctx: r.ObjectContext): Promise<string | null> => {
         ctx.clear("queued");
-        const cfg = await ctx.run("read-config", loadConfig);
+        // Passes started by an earlier release, or before the supervisor
+        // commits this one, stay on the previous journal order so upgrade and
+        // rollback replays never diverge on the exclusive fleet object.
+        const { _cappedPublish: cappedPublish, ...cfg } = await ctx.run(
+          "read-config",
+          async (): Promise<Config & { _cappedPublish?: true }> => {
+            const loaded = await loadConfig();
+            return pendingRelease()
+              ? loaded
+              : { ...loaded, _cappedPublish: true };
+          },
+        );
         if (
           ctx.key !== initial.nodeId ||
           cfg.nodeId !== initial.nodeId ||
@@ -920,7 +1055,8 @@ export function services(
         }
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
-        await nudgePublishers(ctx, cfg);
+        if (!cappedPublish) await nudgePublishers(ctx, cfg);
+        const publishCandidates: PublishCandidate[] = [];
         const diskPaused = await ctx
           .objectClient(gc.collector, cfg.nodeId)
           .check(garbageCollectionConfig(cfg));
@@ -932,6 +1068,18 @@ export function services(
           ),
         );
         for (const [name, c] of Object.entries(cfg.counties)) {
+          if (
+            cappedPublish &&
+            !c.prepare &&
+            !isSharedInputCounty(c) &&
+            c.publish?.enabled &&
+            c.owner === cfg.nodeId
+          )
+            publishCandidates.push({
+              kind: "mortgage",
+              name,
+              c: { ...c, county: name },
+            });
           if (!c.enabled) {
             counties[name] = "disabled";
             continue;
@@ -1206,6 +1354,10 @@ export function services(
             if (c.publish?.enabled) {
               for (const publicationGroup of Object.keys(plan.publications)) {
                 const pubKey = sharedPublisherKey(plan.fips, publicationGroup);
+                if (cappedPublish) {
+                  publishCandidates.push({ kind: "shared", pubKey, c, plan });
+                  continue;
+                }
                 if (
                   ((await ctx.get<number>("busy:cli:publish:" + pubKey)) ?? 0) >
                     now ||
@@ -1213,14 +1365,11 @@ export function services(
                     now
                 )
                   continue;
-                ctx.set("busy:cli:publish:" + pubKey, now + 86400000);
-                ctx.set("after:publish:" + pubKey, now + 60000);
-                ctx.objectSendClient(sharedPub, pubKey).nudge({
-                  expectedOwner: c.owner,
-                  expectedGeneration: c.generation,
-                  expectedConfigCommit: plan.configCommit,
-                  fromFleet: true,
-                });
+                sendSharedPublish(
+                  ctx,
+                  { kind: "shared", pubKey, c, plan },
+                  now,
+                );
               }
             }
             counties[name] = [
@@ -1271,7 +1420,7 @@ export function services(
                 (stage === "prepare" &&
                   (challenged || cooldown || diskPaused)) ||
                 (stage === "transform" && !c.prepare.transform) ||
-                (stage === "publish" && !c.publish?.enabled)
+                (stage === "publish" && (cappedPublish || !c.publish?.enabled))
               )
                 continue;
               const key = name + "-" + stage;
@@ -1286,6 +1435,12 @@ export function services(
                 .objectSendClient(mining, key)
                 .advance({ c: { ...c, county: name }, stage });
             }
+            if (cappedPublish && c.publish?.enabled)
+              publishCandidates.push({
+                kind: "cli",
+                name,
+                c: { ...c, county: name },
+              });
           } else if (pin) {
             ctx.set("busy:" + name, true);
             ctx
@@ -1293,6 +1448,7 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
+        if (cappedPublish) await dispatchPublishes(ctx, cfg, publishCandidates);
         // Trailing cli-configurations auto-refresh & unattended legacy migration.
         // Placed after the existing loop and gated on a settled version pass so
         // passes started by the previous release replay identically and a rolled-
