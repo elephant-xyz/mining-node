@@ -1148,6 +1148,18 @@ export const advanceSource = (
     sourceId,
   });
 
+export const advanceSourceBatched = (
+  h: RuntimeHarness,
+  c: SharedInputCountyConfig & { county: string },
+  plan: CountyPlan,
+  sourceId: string,
+) =>
+  h.invoke("SourceWorker", `${c.county}~${sourceId}`, "advanceBatched", {
+    c,
+    plan,
+    sourceId,
+  });
+
 export const taxOnlyPlan: CountyPlan = {
   ...pinalPlan(COMMIT_A),
   dataGroups: ["Tax"],

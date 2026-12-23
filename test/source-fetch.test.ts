@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
+import { CliTransportError } from "../src/cli-serve.ts";
 import { adoptConfig } from "../src/config-change.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
@@ -22,6 +23,7 @@ import { services } from "../src/services.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
   advanceSource,
+  advanceSourceBatched,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -96,6 +98,8 @@ async function pinal(
     /** The configuration version each fetch ran with. */
     pins,
     advance: () => advanceSource(node.h, node.c, plan, "assessor"),
+    advanceBatched: () =>
+      advanceSourceBatched(node.h, node.c, plan, "assessor"),
     status: () =>
       node.h.invoke<SourceWorkerStatus>(
         "SourceWorker",
@@ -589,7 +593,7 @@ test("losing the assignment or disk space in mid-turn starts nothing new and kee
 const afterRound = (h: RuntimeHarness) => {
   const { to, method, input } = h.sent.at(-1)!;
   assert.ok(
-    ["SourceWorker/advance", "HarvestFleet/sourceDone"].includes(
+    ["SourceWorker/advanceBatched", "HarvestFleet/sourceDone"].includes(
       `${to}/${method}`,
     ),
   );
@@ -605,7 +609,7 @@ test("a source goes on by itself for an hour, then asks the fleet", async (t) =>
     const { goesOn, input } = afterRound(n.h);
     assert.ok(goesOn);
     n.h.advanceClock(afterMs);
-    await n.h.invoke("SourceWorker", "pinal~assessor", "advance", input);
+    await n.h.invoke("SourceWorker", "pinal~assessor", "advanceBatched", input);
   };
   await n.advance();
   await nextRound(1_800_000);
@@ -1156,4 +1160,102 @@ test("FetchRecord reuses a shared params.json across fetches and classifies empt
   assert.equal(failedReq?.attempts, 1);
   assert.match(failedReq?.lastError ?? "", /fetched ZIP is empty/i);
   assert.equal((await n.status()).error, "Waiting to retry failed preparation");
+});
+
+test("SourceWorker/advanceBatched fetches a batch in-process with zero FetchRecord invocations and respects concurrency", async (t) => {
+  let running = 0;
+  let peak = 0;
+  let fetchRecordCalls = 0;
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4", "5", "6"],
+    source: { pacing: { minGapMs: 0, concurrency: 3 } },
+    hooks: {
+      beforeInvoke: (service) => {
+        if (service === "FetchRecord") fetchRecordCalls++;
+      },
+    },
+    fetch: async () => {
+      peak = Math.max(peak, ++running);
+      await new Promise((r) => setTimeout(r, 30));
+      running--;
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advanceBatched();
+  assert.equal(fetchRecordCalls, 0);
+  assert.equal(peak, 3);
+  assert.equal(n.fetched.length, 6);
+  assert.equal(n.db.select().from(records).all().length, 6);
+  assert.equal(n.db.select().from(steps).all().length, 18);
+  assert.equal(n.db.select().from(requests).all().length, 0);
+  const st = await n.status();
+  assert.equal(st.prepared, 6);
+  assert.equal(st.listDone, true);
+  assert.equal(n.h.sent.filter((m) => m.to === "RecordFeeder").length, 1);
+});
+
+test("SourceWorker/advanceBatched retries CliTransportError in-process without burning request attempts", async (t) => {
+  let tries = 0;
+  const n = await pinal(t, {
+    ids: ["1", "2"],
+    source: { pacing },
+    fetch: async (row) => {
+      if (idOf(row) === "1" && ++tries <= 2)
+        throw new CliTransportError("worker exited");
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advanceBatched();
+  assert.equal(tries, 3);
+  assert.equal(n.db.select().from(records).all().length, 2);
+  assert.equal(n.db.select().from(requests).all().length, 0);
+});
+
+test("SourceWorker/advanceBatched stops launching rows on rate limit or ownership loss while keeping finished rows", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4"],
+    source: { pacing },
+    fetch: async (row) =>
+      idOf(row) === "2" ? limited(120) : { ok: true, report: {} },
+  });
+  await n.advanceBatched();
+  assert.deepEqual(n.fetched, ["1", "2"]);
+  assert.equal(n.db.select().from(records).all().length, 1);
+  assert.ok((await n.status()).blockedUntil);
+  assert.ok(
+    n.db
+      .select()
+      .from(requests)
+      .all()
+      .every((r) => r.attempts === 0),
+  );
+
+  const owned = await pinal(t, {
+    ids: ["1", "2", "3", "4"],
+    source: { pacing },
+    fetch: async (row) => {
+      if (idOf(row) === "2") await writeOwner(owned.ownerFile, "other-node");
+      return { ok: true, report: {} };
+    },
+  });
+  await owned.advanceBatched();
+  assert.deepEqual(owned.fetched, ["1", "2"]);
+  assert.equal(owned.db.select().from(records).all().length, 2);
+  assert.match((await owned.status()).error ?? "", /Assignment changed/);
+});
+
+test("SourceWorker/advanceBatched reuses an already stored source archive without re-fetching after a crash", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1", "2"],
+    source: { pacing },
+    hooks: {
+      repeatRun: (service, name) =>
+        service === "SourceWorker" && name === "fetch-batch",
+    },
+  });
+  await n.advanceBatched();
+  // Even when fetch-batch is replayed completely, already-saved rows are skipped cleanly.
+  assert.deepEqual(n.fetched, ["1", "2"]);
+  assert.equal(n.db.select().from(records).all().length, 2);
+  assert.equal(n.db.select().from(requests).all().length, 0);
 });

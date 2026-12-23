@@ -203,10 +203,12 @@ test(
     assert.equal(most, 4);
     assert.equal(fetched.length, 30);
     assert.equal(n.progress()?.prepared, 30);
+    assert.equal(await n.calls("FetchRecord/run"), 0);
+    assert.equal(await n.calls("SitePacer/pinal~assessor/acquire"), 0);
   },
 );
 
-const ADVANCE = "SourceWorker/pinal~assessor/advance";
+const ADVANCE = "SourceWorker/pinal~assessor/advanceBatched";
 const SOURCE_DONE = "HarvestFleet/studio/sourceDone";
 const RECONCILE = "HarvestFleet/studio/reconcile";
 const ok = async () => ({ ok: true, report: {} });

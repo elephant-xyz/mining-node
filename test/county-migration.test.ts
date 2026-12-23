@@ -1711,7 +1711,7 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
   );
   const next = await fleet.reconcile();
   assert.equal(next.county, "assigned");
-  assert.ok(next.sent.includes("SourceWorker.advance"));
+  assert.ok(next.sent.includes("SourceWorker.advanceBatched"));
   assert.ok(!next.sent.includes("CountyDatabase.migrate"));
 });
 

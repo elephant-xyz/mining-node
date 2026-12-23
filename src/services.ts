@@ -808,7 +808,7 @@ export function services(
     dispatchAssembly,
     onHold: () => onHold,
     nextTurn: (ctx, input) =>
-      ctx.objectSendClient(sources, ctx.key).advance(input),
+      ctx.objectSendClient(sources, ctx.key).advanceBatched(input),
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
@@ -1320,7 +1320,7 @@ export function services(
               const sourceProxy = resolveSourceProxy(cfg, resolved);
               ctx.set("busy:cli:source:" + workerKey, now + 86400000);
               ctx.set("after:source:" + workerKey, now + 60000);
-              ctx.objectSendClient(sources, workerKey).advance({
+              ctx.objectSendClient(sources, workerKey).advanceBatched({
                 c: sharedCounty,
                 plan,
                 sourceId,

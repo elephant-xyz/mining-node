@@ -138,7 +138,7 @@ const popSourceDone = (ctx: { sent: { method: string; input: unknown }[] }) => {
 /** The next round, which a source with more to fetch starts by itself. */
 const popNextRound = (ctx: { sent: { method: string; input: unknown }[] }) => {
   assert.ok(!ctx.sent.some((s) => s.method === "sourceDone"));
-  const next = ctx.sent.findLast((s) => s.method === "advance");
+  const next = ctx.sent.findLast((s) => s.method === "advanceBatched");
   assert.ok(next, "expected the source to go on");
   ctx.sent.length = 0;
   return next.input;
@@ -261,7 +261,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   assert.deepEqual(
     ctx.sent.map((s) => [s.to, s.key, s.method]),
     [
-      ["SourceWorker", "pinal~assessor", "advance"],
+      ["SourceWorker", "pinal~assessor", "advanceBatched"],
       ["SharedPublisher", "04021~county", "nudge"],
       ["SharedPublisher", "04021~tax", "nudge"],
       ["SharedPublisher", "04021~sales_history", "nudge"],
@@ -1918,7 +1918,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
   fleetCtx.sent.length = 0;
   await fleet.reconcile(fleetCtx);
   const advanceB = fleetCtx.sent.find(
-    (m) => m.to === "SourceWorker" && m.method === "advance",
+    (m) => m.to === "SourceWorker" && m.method === "advanceBatched",
   )!.input;
 
   // Revision B goes on with the row that A left, and keeps the one A fetched.
