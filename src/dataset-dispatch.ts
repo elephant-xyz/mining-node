@@ -219,32 +219,37 @@ export function assertCanonicalReportCounty(
 export const errText = (e: unknown) =>
   (e instanceof Error ? e.message : String(e)).slice(0, 300);
 
+export async function runGuarded<T>(
+  verify: () => Promise<void>,
+  fn: (checkOwner: () => Promise<void>) => Promise<T>,
+): Promise<GuardedOutcome<T>> {
+  const checkOwner = async () => {
+    try {
+      await verify();
+    } catch {
+      throw new AssignmentAborted("Assignment changed");
+    }
+  };
+  try {
+    await checkOwner();
+    return { outcome: "ok", value: await fn(checkOwner) };
+  } catch (e) {
+    if (e instanceof AssignmentAborted) return { outcome: "aborted" };
+    return {
+      outcome: "failed",
+      error: errText(e),
+      transient: isTransientInfraError(e),
+    };
+  }
+}
+
 export function guardedRun<T>(
   ctx: r.Context,
   name: string,
   verify: () => Promise<void>,
   fn: (checkOwner: () => Promise<void>) => Promise<T>,
 ): r.RestatePromise<GuardedOutcome<T>> {
-  return ctx.run<GuardedOutcome<T>>(name, async () => {
-    const checkOwner = async () => {
-      try {
-        await verify();
-      } catch {
-        throw new AssignmentAborted("Assignment changed");
-      }
-    };
-    try {
-      await checkOwner();
-      return { outcome: "ok", value: await fn(checkOwner) };
-    } catch (e) {
-      if (e instanceof AssignmentAborted) return { outcome: "aborted" };
-      return {
-        outcome: "failed",
-        error: errText(e),
-        transient: isTransientInfraError(e),
-      };
-    }
-  });
+  return ctx.run<GuardedOutcome<T>>(name, () => runGuarded(verify, fn));
 }
 
 const CONFIG_REPOSITORY = "elephant-xyz/cli-configurations";

@@ -349,6 +349,7 @@ export function sourceWorker(
     dispatchRecords: (
       ctx: r.ObjectContext,
       msg: { c: SharedCounty; plan: CountyPlan },
+      now?: number,
     ) => void;
     dispatchAssembly: (ctx: r.ObjectContext, msg: AssemblyRunInput) => void;
     /** Whether the last fleet pass would start no source, for the same reasons. */
@@ -616,7 +617,7 @@ export function sourceWorker(
               if (fetched) {
                 delete s.proxyFailures;
                 delete s.proxyRoute;
-                deps.dispatchRecords(ctx, { c, plan });
+                deps.dispatchRecords(ctx, { c, plan }, now);
               }
               if (halted)
                 throw new r.TerminalError(

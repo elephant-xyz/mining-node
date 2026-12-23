@@ -30,6 +30,7 @@ import {
   isGenuineValidationFailure,
   isOwner,
   MAX_UNKNOWN_TRANSFORM_ATTEMPTS,
+  runGuarded,
   validateTransformOutcomeReport,
   validateTransformReport,
   validateValidationReport,
@@ -64,6 +65,11 @@ const MAX_RUNNING_RECORDS = 8;
 const MAX_TURNS = 500;
 const POLL_MS = 1000;
 const IDLE_MS = 60000;
+/** Concurrent records processed in-process inside one RecordFeeder/drain wave. */
+export const DRAIN_CONCURRENCY = 16;
+/** Records processed per Restate turn before yielding and self-continuing. */
+export const DRAIN_WAVE_RECORDS = 200;
+const MAX_DRAIN_TURNS = 100;
 
 export type FeederInput = {
   c: SharedCounty;
@@ -386,23 +392,27 @@ async function transformRecord(
     const { cli, version } = await deps.resolve();
     const pinned = pinnedCli(cli, plan.configCommit);
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
+    const callCli = <T>(fn: () => Promise<T>) =>
+      deps.limitTransform ? deps.limitTransform(fn) : fn();
 
-    const t = await pinned(
-      [
-        "transform",
-        "--state",
-        plan.state,
-        "--county",
-        plan.scriptCounty,
-        "--transform",
-        transformId,
-        "--input-zip",
-        inputZip,
-        "--output-zip",
-        outputZip,
-        "--embed-captures",
-      ],
-      timeoutMs,
+    const t = await callCli(() =>
+      pinned(
+        [
+          "transform",
+          "--state",
+          plan.state,
+          "--county",
+          plan.scriptCounty,
+          "--transform",
+          transformId,
+          "--input-zip",
+          inputZip,
+          "--output-zip",
+          outputZip,
+          "--embed-captures",
+        ],
+        timeoutMs,
+      ),
     );
     if (!t.ok) {
       const classified = validateTransformOutcomeReport(
@@ -437,9 +447,8 @@ async function transformRecord(
     if (!st?.isFile() || st.size <= 0)
       throw Error("transform produced missing or empty output zip");
 
-    const v = await pinned(
-      ["validate", outputZip, "--output-csv", validateCsv],
-      timeoutMs,
+    const v = await callCli(() =>
+      pinned(["validate", outputZip, "--output-csv", validateCsv], timeoutMs),
     );
     if (!v.ok) {
       if (isGenuineValidationFailure(v.report, outputZip)) {
@@ -732,17 +741,8 @@ export function recordWorkflow(deps: Deps) {
         const { record, todo } = job;
         const outcomes = await r.RestatePromise.all(
           todo.map((step) =>
-            guardedRun(
-              ctx,
-              "transform:" + step.transformId,
-              verify,
-              (check) => {
-                const run = async () => {
-                  await check();
-                  return transformRecord(deps, input, record, step, check);
-                };
-                return deps.limitTransform ? deps.limitTransform(run) : run();
-              },
+            guardedRun(ctx, "transform:" + step.transformId, verify, (check) =>
+              transformRecord(deps, input, record, step, check),
             ),
           ),
         );
@@ -776,37 +776,163 @@ export function recordWorkflow(deps: Deps) {
   });
 }
 
+/**
+ * Processes up to `maxRecords` ready records in-process using a bounded
+ * concurrency pool, avoiding per-record Restate workflow overhead.
+ * Crash recovery relies on SQLite (`records.runs`, `steps`, `publications`)
+ * and idempotent `putTransformOutput` / `deleteInput`.
+ */
+async function drainWave(
+  deps: Deps,
+  db: CountyDb,
+  input: FeederInput,
+  now: number,
+  maxRecords: number,
+  signal?: AbortSignal,
+) {
+  const { c, plan } = input;
+  const verify = () => deps.verify(c);
+  const began = Date.now();
+  const stamp = () => now + (Date.now() - began);
+  const inFlight = new Map<string, Promise<void>>();
+  let started = 0;
+  let stop = false;
+
+  const processRecord = async (archiveId: string, run: number) => {
+    const job = readJob(db, plan, archiveId, run, stamp());
+    if (!job) return;
+    const { record, todo } = job;
+    const outcomes = await Promise.all(
+      todo.map((step) =>
+        runGuarded(verify, (check) =>
+          transformRecord(deps, input, record, step, check),
+        ),
+      ),
+    );
+    const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
+    const stillOwned = await verify().then(
+      () => true,
+      () => false,
+    );
+    const at = stamp();
+    const released = storeResults(
+      db,
+      input,
+      archiveId,
+      run,
+      stillOwned ? results : [],
+      at,
+    );
+    if (stillOwned && released)
+      await deleteInput(
+        { db, fips: plan.fips, artifacts: deps.artifacts, verify },
+        archiveId,
+        c.retryMs,
+        at,
+      );
+    if (!stillOwned) stop = true;
+  };
+
+  const fill = () => {
+    const want = Math.min(
+      DRAIN_CONCURRENCY - inFlight.size,
+      maxRecords - started,
+    );
+    if (stop || signal?.aborted || want <= 0) return;
+    if (!isCurrentVersion(db, plan.configCommit)) {
+      stop = true;
+      return;
+    }
+    for (const { archiveId, runs } of nextRecords(db, plan, stamp(), want, [
+      ...inFlight.keys(),
+    ])) {
+      started++;
+      const task = processRecord(archiveId, runs).finally(() => {
+        inFlight.delete(archiveId);
+      });
+      inFlight.set(archiveId, task);
+    }
+  };
+
+  try {
+    fill();
+    while (inFlight.size) {
+      if (
+        !stop &&
+        !signal?.aborted &&
+        inFlight.size < DRAIN_CONCURRENCY &&
+        started < maxRecords
+      ) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const poll = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, POLL_MS);
+        });
+        try {
+          await Promise.race([...inFlight.values(), poll]);
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        await Promise.race(inFlight.values());
+      }
+      fill();
+    }
+  } finally {
+    await Promise.allSettled(inFlight.values());
+  }
+  return { processed: started, stop };
+}
+
+/** Shared feeder preamble; preserves exact journal order for `run` and `drain`. */
+async function feederStart(
+  ctx: r.ObjectContext,
+  deps: Deps,
+  input: FeederInput,
+) {
+  if (ctx.key !== input.plan.fips)
+    throw new r.TerminalError(
+      `RecordFeeder key mismatch: expected ${input.plan.fips}, got ${ctx.key}`,
+    );
+  // A continuation takes over the newest input, which can be for a
+  // newer config version than the queue it started with.
+  if (!input.resumed) ctx.set("newest", input);
+  const { c, plan } = (await ctx.get<FeederInput>("newest")) ?? input;
+  const start = await ctx.date.now();
+  // A long queue is worked off in several runs. Runs that others sent
+  // in the meantime leave it to the one that continues.
+  const resumeSent = await ctx.get<number>("resumeSent");
+  if (!input.resumed && start - (resumeSent ?? 0) < IDLE_MS) return null;
+  ctx.clear("resumeSent");
+  const migrated = await ctx.run("is-migrated", async () =>
+    countyMigrated(deps.root, plan.fips),
+  );
+  if (!migrated || !(await isOwner(ctx, () => deps.verify(c)))) return null;
+  // The last run already watched for new work until `idleUntil`, so runs
+  // queued behind it look once and end.
+  let idleUntil = (await ctx.get<number>("idleUntil")) ?? 0;
+  if (start - idleUntil > IDLE_MS) idleUntil = start + IDLE_MS;
+  return { c, plan, db: deps.db(plan.fips), idleUntil };
+}
+
 export function recordFeeder(
   deps: Deps & { workflow: ReturnType<typeof recordWorkflow> },
 ) {
   const self: r.VirtualObjectDefinition<
     "RecordFeeder",
-    { run: (ctx: r.ObjectContext, input: FeederInput) => Promise<void> }
+    {
+      run: (ctx: r.ObjectContext, input: FeederInput) => Promise<void>;
+      drain: (ctx: r.ObjectContext, input: FeederInput) => Promise<void>;
+    }
   > = r.object({
     name: "RecordFeeder",
     handlers: {
       run: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (ctx: r.ObjectContext, input: FeederInput): Promise<void> => {
-          if (ctx.key !== input.plan.fips)
-            throw new r.TerminalError(
-              `RecordFeeder key mismatch: expected ${input.plan.fips}, got ${ctx.key}`,
-            );
-          // A continuation takes over the newest input, which can be for a
-          // newer config version than the queue it started with.
-          if (!input.resumed) ctx.set("newest", input);
-          const { c, plan } = (await ctx.get<FeederInput>("newest")) ?? input;
-          const start = await ctx.date.now();
-          // A long queue is worked off in several runs. Runs that others sent
-          // in the meantime leave it to the one that continues.
-          const resumeSent = await ctx.get<number>("resumeSent");
-          if (!input.resumed && start - (resumeSent ?? 0) < IDLE_MS) return;
-          ctx.clear("resumeSent");
-          const migrated = await ctx.run("is-migrated", async () =>
-            countyMigrated(deps.root, plan.fips),
-          );
-          if (!migrated || !(await isOwner(ctx, () => deps.verify(c)))) return;
-          const db = deps.db(plan.fips);
+          const started = await feederStart(ctx, deps, input);
+          if (!started) return;
+          const { c, plan, db } = started;
+          let { idleUntil } = started;
           type Finished = {
             archiveId: string;
             runs: number;
@@ -815,10 +941,6 @@ export function recordFeeder(
           };
           const running = new Map<string, r.RestatePromise<Finished>>();
           const killed: string[] = [];
-          // The last run already watched for new work until `idleUntil`, so runs
-          // queued behind it look once and end.
-          let idleUntil = (await ctx.get<number>("idleUntil")) ?? 0;
-          if (start - idleUntil > IDLE_MS) idleUntil = start + IDLE_MS;
           let owned = true;
           let turn = 0;
           for (; owned && turn < MAX_TURNS; turn++) {
@@ -879,7 +1001,56 @@ export function recordFeeder(
           ctx.set("idleUntil", idleUntil);
           if (turn < MAX_TURNS || !owned) return;
           ctx.set("resumeSent", await ctx.date.now());
-          ctx.objectSendClient(self, ctx.key).run({ c, plan, resumed: true });
+          ctx.objectSendClient(self, ctx.key).drain({ c, plan, resumed: true });
+        },
+      ),
+      drain: r.handlers.object.exclusive(
+        {
+          ingressPrivate: true,
+          idempotencyRetention: { minutes: 5 },
+          inactivityTimeout: { minutes: 30 },
+          abortTimeout: { hours: 2 },
+        },
+        async (ctx: r.ObjectContext, input: FeederInput): Promise<void> => {
+          const started = await feederStart(ctx, deps, input);
+          if (!started) return;
+          const { c, plan, db } = started;
+          let { idleUntil } = started;
+          let totalProcessed = 0;
+          let stop = false;
+          let turn = 0;
+          const signal = ctx.request().attemptCompletedSignal;
+          for (; turn < MAX_DRAIN_TURNS; turn++) {
+            const now = await ctx.date.now();
+            const wave = await ctx.run("drain-wave", () =>
+              drainWave(
+                deps,
+                db,
+                { c, plan },
+                now,
+                DRAIN_WAVE_RECORDS - totalProcessed,
+                signal,
+              ),
+            );
+            totalProcessed += wave.processed;
+            stop = wave.stop;
+            if (wave.processed > 0) idleUntil = now + IDLE_MS;
+            if (
+              stop ||
+              totalProcessed >= DRAIN_WAVE_RECORDS ||
+              now >= idleUntil
+            )
+              break;
+            await ctx.sleep(POLL_MS);
+          }
+          ctx.set("idleUntil", idleUntil);
+          if (
+            stop ||
+            (totalProcessed < DRAIN_WAVE_RECORDS && turn < MAX_DRAIN_TURNS)
+          )
+            return;
+          ctx.set("resumeSent", await ctx.date.now());
+          ctx.objectSendClient(self, ctx.key).drain({ c, plan, resumed: true });
         },
       ),
     },

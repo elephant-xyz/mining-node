@@ -18,9 +18,12 @@ import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
   createTransformLimiter,
+  DRAIN_CONCURRENCY,
+  DRAIN_WAVE_RECORDS,
   nextRecords,
   runnableSteps,
 } from "../src/record-workflow.ts";
+import { CliTransportError } from "../src/cli-serve.ts";
 import {
   transformCli,
   outcome,
@@ -626,6 +629,8 @@ test("a long queue is worked off in several feeder runs", async (t) => {
   const first = calls.length;
   assert.ok(first >= 1500 && first < 1560, "ran " + first);
   assert.equal(n.h.sent.length, 1);
+  // Legacy `run` hands its continuation over to `drain` so backlogs leave the old path immediately.
+  assert.equal(n.h.sent[0].method, "drain");
 
   // Another sender's run in front of the continuation has nothing to add.
   await n.feed();
@@ -1024,4 +1029,265 @@ test("RecordWorkflow enforces node-wide transformConcurrency cap, honors false o
     uncappedMax > 2,
     `expected uncapped concurrency > 2, got ${uncappedMax}`,
   );
+});
+
+test("RecordFeeder/drain processes records inline without invoking RecordWorkflow, deletes inputs, and retries transient/CliTransportError failures without burning unknownAttempts", async (t) => {
+  let workflowCalls = 0;
+  let taxAttempts = 0;
+  const { cli, calls } = transformCli((transform, row, args) => {
+    if (transform === "tax" && row === "P-2" && taxAttempts++ < 4) {
+      if (taxAttempts <= 2) throw new CliTransportError("serve worker crashed");
+      return outcome(args, "retryable", "TEMPORARY_UNAVAILABLE");
+    }
+    if (transform === "sales_history" && row === "P-3")
+      return outcome(args, "skipped", "NO_QUALIFYING_SALE");
+  });
+  const n = await pinal(t, cli, {
+    beforeInvoke: (service) => {
+      if (service === "RecordWorkflow") workflowCalls++;
+    },
+  });
+  const ids = await n.seed(["P-1", "P-2", "P-3"]);
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  assert.equal(workflowCalls, 0, "drain must not spawn RecordWorkflow runs");
+  assert.equal(calls.filter((c) => c === "tax:P-2").length, 5);
+  assert.equal(n.outputs("County").length, 3);
+  assert.equal(n.outputs("Tax").length, 3);
+  assert.equal(n.outputs("Sales History").length, 2);
+  const tax2 = n.step(ids[1], "tax");
+  assert.equal(tax2.status, "completed");
+  assert.equal(tax2.attempts, 5);
+  assert.equal(tax2.unknownAttempts, null);
+  assert.equal(n.step(ids[2], "sales_history").status, "skipped");
+  for (const id of ids) {
+    assert.equal(n.record(id).cleanupPhase, "deleted");
+    assert.equal(existsSync(n.zip(id)), false);
+  }
+});
+
+test("RecordFeeder/drain pauses a blocked transform immediately mid-wave while completing siblings", async (t) => {
+  const { cli, calls } = transformCli((transform, _row, args) =>
+    transform === "tax"
+      ? outcome(args, "blocked", "INCOMPATIBLE_HANDLER")
+      : undefined,
+  );
+  const n = await pinal(t, cli);
+  const ids = await n.seed(
+    Array.from({ length: DRAIN_CONCURRENCY + 12 }, (_, i) => "P-" + i),
+  );
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  assert.equal(n.outputs("County").length, ids.length);
+  assert.equal(n.outputs("Sales History").length, ids.length);
+  const statuses = ids.map((id) => n.step(id, "tax").status);
+  assert.equal(statuses.filter((s) => s === "blocked").length, 1);
+  assert.equal(statuses.filter((s) => s === "ready").length, ids.length - 1);
+  assert.ok(
+    calls.filter((c) => c.startsWith("tax:")).length <= DRAIN_CONCURRENCY,
+  );
+});
+
+test("RecordFeeder/drain continues large backlogs in waves, adopts newer config, and suppresses redundant wakes", async (t) => {
+  const { cli } = transformCli();
+  const n = await pinal(t, cli);
+  const total = DRAIN_WAVE_RECORDS + 15;
+  await n.seed(Array.from({ length: total }, (_, i) => "P-" + i));
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  // First wave processed DRAIN_WAVE_RECORDS and scheduled a resumed continuation.
+  assert.equal(n.outputs("County").length, DRAIN_WAVE_RECORDS);
+  const resumed = n.h.sent.filter(
+    (m) => m.to === "RecordFeeder" && m.method === "drain",
+  );
+  assert.equal(resumed.length, 1);
+  assert.deepEqual(resumed[0].input, { c: n.c, plan: n.plan, resumed: true });
+
+  // A redundant non-resumed wake within IDLE_MS is a fast no-op.
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+  assert.equal(n.outputs("County").length, DRAIN_WAVE_RECORDS);
+
+  // Draining the resumed continuation finishes the remaining 15 records.
+  await drainAll(n.h);
+  assert.equal(n.outputs("County").length, total);
+  assert.equal(n.outputs("Tax").length, total);
+  assert.equal(n.outputs("Sales History").length, total);
+});
+
+test("RecordFeeder/drain stops cleanly on config change and ownership loss mid-wave", async (t) => {
+  // 1. Config change mid-wave
+  const next = pinalPlan(COMMIT_B);
+  let switched = false;
+  const { cli } = transformCli(async (_transform, row) => {
+    if (row !== "P-0" || switched) return;
+    switched = true;
+    await adoptConfig(n.db, next, n.plan);
+  });
+  const n = await pinal(t, cli);
+  const ids = await n.seed(
+    Array.from({ length: DRAIN_CONCURRENCY + 8 }, (_, i) => "P-" + i),
+  );
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+  assert.equal(
+    n.h.sent.filter((m) => m.to === "RecordFeeder").length,
+    0,
+    "config change must not self-resume old plan",
+  );
+  await n.h.invoke("RecordFeeder", next.fips, "drain", { c: n.c, plan: next });
+  assert.equal(n.outputs("County").length, ids.length);
+
+  // 2. Ownership loss mid-wave
+  let revoked = false;
+  const n2 = await pinal(
+    t,
+    transformCli(async (_transform, row) => {
+      if (row === "P-0" && !revoked) {
+        revoked = true;
+        await writeOwner(n2.ownerFile, "other-node", n2.c.generation);
+      }
+    }).cli,
+  );
+  await n2.seed(
+    Array.from({ length: DRAIN_CONCURRENCY + 8 }, (_, i) => "P-" + i),
+  );
+  await n2.h.invoke("RecordFeeder", n2.plan.fips, "drain", {
+    c: n2.c,
+    plan: n2.plan,
+  });
+  assert.ok(n2.outputs("County").length < DRAIN_CONCURRENCY + 8);
+  assert.equal(n2.h.sent.filter((m) => m.to === "RecordFeeder").length, 0);
+});
+
+test("RecordFeeder/drain is idempotent across crash-replay (repeatRun)", async (t) => {
+  const { cli } = transformCli();
+  const n = await pinal(t, cli, {
+    repeatRun: (_service, name) => name === "drain-wave",
+  });
+  const ids = await n.seed(["P-1", "P-2", "P-3", "P-4"]);
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  for (const group of ["County", "Tax", "Sales History"]) {
+    assert.deepEqual(
+      n.outputs(group).map((o) => o.position),
+      [0, 1, 2, 3],
+    );
+  }
+  for (const id of ids) {
+    assert.equal(n.record(id).cleanupPhase, "deleted");
+    assert.equal(n.record(id).runs, 1);
+  }
+});
+
+test("RecordFeeder/drain enforces transformConcurrency on CLI calls while letting FS work overlap", async (t) => {
+  let activeCli = 0;
+  let maxActiveCli = 0;
+  const { cli: baseCli } = transformCli();
+  const measuredCli: Cli = async (args, timeoutMs, env) => {
+    if (args[0] !== "transform" && args[0] !== "validate")
+      return baseCli(args, timeoutMs, env);
+    activeCli++;
+    maxActiveCli = Math.max(maxActiveCli, activeCli);
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      return await baseCli(args, timeoutMs, env);
+    } finally {
+      activeCli--;
+    }
+  };
+  const n = await pinal(t, measuredCli, undefined, { transformConcurrency: 2 });
+  await n.seed(["P-1", "P-2", "P-3", "P-4"]);
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  assert.equal(maxActiveCli, 2);
+  assert.equal(n.outputs("County").length, 4);
+  assert.equal(n.outputs("Tax").length, 4);
+  assert.equal(n.outputs("Sales History").length, 4);
+});
+
+test("RecordFeeder/drain resumes when hitting MAX_DRAIN_TURNS on trickling work", async (t) => {
+  let turn = 0;
+  const { cli } = transformCli();
+  const n = await pinal(t, cli, {
+    beforeRun: async (_service, _key, name) => {
+      if (name !== "drain-wave") return;
+      turn++;
+      // Seed 1 record every 20 turns so idleUntil keeps sliding past MAX_DRAIN_TURNS (100)
+      // without reaching DRAIN_WAVE_RECORDS (200).
+      if (turn <= 100 && turn % 20 === 0)
+        await n.seed([`trickle-${turn}`], { firstIndex: turn });
+    },
+  });
+  await n.seed(["trickle-0"], { firstIndex: 1 });
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  assert.equal(turn, 100);
+  assert.equal(n.outputs("County").length, 6);
+  const resumed = n.h.sent.filter(
+    (m) => m.to === "RecordFeeder" && m.method === "drain",
+  );
+  assert.equal(resumed.length, 1);
+  assert.deepEqual(resumed[0].input, { c: n.c, plan: n.plan, resumed: true });
+});
+
+test("RecordFeeder/drain polls and picks up newly arriving records while earlier records remain in flight", async (t) => {
+  const hold = Promise.withResolvers<void>();
+  const p1Started = Promise.withResolvers<void>();
+  const p2Done = Promise.withResolvers<void>();
+  let p2Count = 0;
+  const { cli } = transformCli(async (_transform, row) => {
+    if (row === "P-1") {
+      p1Started.resolve();
+      await hold.promise;
+    } else if (row === "P-2" && ++p2Count === 3) {
+      p2Done.resolve();
+    }
+  });
+  const n = await pinal(t, cli);
+  await n.seed(["P-1"], { firstIndex: 1 });
+
+  const draining = n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+  await p1Started.promise;
+  // Seed P-2 while P-1 is held in flight with free concurrency slots.
+  await n.seed(["P-2"], { firstIndex: 2 });
+  await p2Done.promise;
+  assert.equal(n.outputs("County").length <= 1, true);
+  hold.resolve();
+  await draining;
+  assert.equal(n.outputs("County").length, 2);
+  assert.equal(n.outputs("Tax").length, 2);
+  assert.equal(n.outputs("Sales History").length, 2);
 });
