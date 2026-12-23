@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DURABLE } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 
@@ -355,8 +356,10 @@ export class SharedPublisherCatalog {
         }
       };
 
-      if (createIfMissing)
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+      // Restate remembers what was committed here, so a power cut must not
+      // undo it. A publish pass commits rarely enough for full syncs. A reader
+      // needs them too: closing last, it moves the log into the file.
+      db.exec(createIfMissing ? DURABLE : "PRAGMA fullfsync = ON;");
 
       if (!info || info.size === 0) {
         initSchema();
@@ -564,6 +567,13 @@ export class SharedPublisherCatalog {
     } finally {
       this.db.exec("COMMIT");
     }
+  }
+
+  /** The output taken last for a slot under the active pin. */
+  stagedWorkId(slotId: string) {
+    return this.db
+      .prepare("SELECT staged_work_id AS id FROM slots WHERE slot_id = ?")
+      .get(slotId)?.id;
   }
 
   legacyRecordsCount(): number {

@@ -776,7 +776,16 @@ async function pinalPublisher(
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const run = () =>
     h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", null);
-  return { root, h, pubKey, proposals, run };
+  const add = (recordKey: string, transformId?: string) =>
+    seedValidatedOutput({
+      root,
+      runId: "run-2",
+      recordKey,
+      recordIndex: Number(recordKey),
+      transformId,
+      payload: `parcel-${recordKey}`,
+    });
+  return { root, h, pubKey, proposals, run, add };
 }
 
 test("leaves a county alone until its old progress has been moved", async (t) => {
@@ -824,7 +833,7 @@ test("takes each output once when the node stops between reading a page and savi
 });
 
 test("stops instead of skipping outputs when the database lost some", async (t) => {
-  const { root, proposals, run } = await pinalPublisher(t, "lost", [
+  const { root, proposals, run, add } = await pinalPublisher(t, "lost", [
     "100",
     "200",
     "300",
@@ -841,12 +850,7 @@ test("stops instead of skipping outputs when the database lost some", async (t) 
   assert.equal(gap.pinCursor, 0);
 
   // An older copy of the database: outputs taken before are not in it.
-  await seedValidatedOutput({
-    root,
-    runId: "run-2",
-    recordKey: "400",
-    payload: "parcel-400",
-  });
+  await add("400");
   const db = openCountyDb(root, "04021");
   db.$client.exec("UPDATE publications SET position = 1 WHERE position = 3");
   db.$client.close();
@@ -856,6 +860,126 @@ test("stops instead of skipping outputs when the database lost some", async (t) 
   assert.equal(behind.stage, "blocked");
   assert.match(behind.error ?? "", /1 outputs of County, but 3/);
   assert.equal(proposals.length, 1);
+});
+
+test("takes outputs only after the county database is safely on disk", async (t) => {
+  let writer: ReturnType<typeof openCountyDb> | undefined;
+  const { root, run } = await pinalPublisher(t, "flush", ["100"], {
+    beforeRun: (service, _key, name) => {
+      if (service === "SharedPublisher" && name === "ingest-page:0")
+        writer?.$client.exec("BEGIN IMMEDIATE");
+    },
+  });
+  // Another writer keeps the database from being flushed, but not from being read.
+  writer = openCountyDb(root, "04021");
+  t.after(() => writer?.$client.close());
+  const failed = await run();
+  assert.equal(failed.stage, "failed");
+  assert.match(failed.error ?? "", /locked/);
+  assert.equal(failed.pinCursor, 0);
+  assert.equal(failed.counts.ingestedWorks, 0);
+
+  writer.$client.exec("ROLLBACK");
+  writer.$client.close();
+  writer = undefined;
+  // An open reader does not keep it from being flushed.
+  const reader = openCountyDb(root, "04021");
+  t.after(() => reader.$client.close());
+  reader.$client.exec("BEGIN");
+  reader.select().from(publications).all();
+  const log = join(root, "counties", "04021.sqlite-wal");
+  const before = (await stat(log)).size;
+  const done = await run();
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(done.pinCursor, 1);
+  assert.ok((await stat(log)).size > before);
+});
+
+/** Takes the last `count` outputs away, as a power cut or an old backup would. */
+function rollBack(root: string, count: number) {
+  const db = openCountyDb(root, "04021");
+  db.$client.exec(`DELETE FROM publications WHERE position >=
+    (SELECT max(position) + 1 - ${count} FROM publications)`);
+  db.$client.close();
+}
+
+test("stops when new outputs took the places of lost ones", async (t) => {
+  const { root, proposals, run, add } = await pinalPublisher(t, "refilled", [
+    "100",
+    "200",
+  ]);
+  assert.equal((await run()).pinCursor, 2);
+
+  rollBack(root, 1);
+  await add("300");
+  const sameCount = await run();
+  assert.equal(sameCount.stage, "blocked");
+  assert.match(sameCount.error ?? "", /lost outputs/);
+
+  await add("400");
+  const more = await run();
+  assert.equal(more.stage, "blocked");
+  assert.equal(more.pinCursor, 2);
+  assert.equal(proposals.length, 1);
+});
+
+test("stops when outputs came back in another order, unless none was skipped", async (t) => {
+  const { root, run, add } = await pinalPublisher(t, "reordered", [
+    "100",
+    "200",
+    "300",
+  ]);
+  assert.equal((await run()).pinCursor, 3);
+
+  const db = openCountyDb(root, "04021");
+  t.after(() => db.$client.close());
+  await add("400");
+  const [first, second, third, fourth] = db
+    .select()
+    .from(publications)
+    .orderBy(publications.position)
+    .all();
+  const restore = (...outputs: (typeof first)[]) => {
+    const values = outputs.map((o, position) => ({ ...o, position }));
+    db.delete(publications).run();
+    db.insert(publications).values(values).run();
+  };
+  restore(third, first, second);
+  const kept = await run();
+  assert.equal(kept.stage, "unchanged", kept.error);
+
+  restore(fourth, first, second, third);
+  assert.equal((await run()).stage, "blocked");
+});
+
+test("goes on after an output was replaced by a later one", async (t) => {
+  const { root, run, add } = await pinalPublisher(t, "replaced", ["100"]);
+  await seedValidatedOutput({
+    root,
+    runId: "run-3",
+    recordKey: "100",
+    payload: "parcel-100-v2",
+  });
+  assert.equal((await run()).pinCursor, 2);
+  await add("200");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.pinCursor, 3);
+});
+
+test("outputs of transforms that are no longer planned do not stop the publisher", async (t) => {
+  const { root, run, add } = await pinalPublisher(t, "unplanned", ["100"]);
+  await add("200", "unplanned");
+  assert.equal((await run()).pinCursor, 2);
+  await add("300");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.pinCursor, 3);
+
+  rollBack(root, 2);
+  await add("400");
+  await add("500", "unplanned");
+  assert.equal((await run()).stage, "blocked");
 });
 
 test("replaces slots with unchanged counts, ignores late old-pin outputs, retains published slots across repin, recovers on A->B->A rollback, and tracks retained works for slice 3.7", async (t) => {

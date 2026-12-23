@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -384,6 +384,17 @@ function halfway(db: CountyDb, plan = sacramento) {
   });
   addRequest(db, plan, "assessor", "5");
 }
+
+test("the adopted version is flushed to disk, even if nothing had to move", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "config-change-"));
+  const db = await openTestCounty(t, root);
+  const plan = { ...sacramento, configCommit: B };
+  await adoptConfig(db, plan, sacramento);
+  const log = join(root, "counties", FIPS + ".sqlite-wal");
+  const { size } = await stat(log);
+  await adoptConfig(db, plan, sacramento);
+  assert.ok((await stat(log)).size > size);
+});
 
 test("a new permit source leaves all existing work as it was", async (t) => {
   const db = await openTestCounty(t);

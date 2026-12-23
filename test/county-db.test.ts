@@ -90,6 +90,12 @@ test("a county database keeps its data when it is opened again", async (t) => {
     "wal",
   );
   assert.deepEqual(durability(first), NORMAL);
+  // Moving the log into the file is rare, and must not undo what was flushed.
+  assert.equal(
+    first.$client.prepare("PRAGMA checkpoint_fullfsync").get()!
+      .checkpoint_fullfsync,
+    1,
+  );
   first.insert(county).values(sacramento).run();
   first.$client.close();
 

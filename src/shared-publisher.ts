@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, gte, lt, max, sql } from "drizzle-orm";
 import {
@@ -45,6 +46,7 @@ import {
 } from "./county-plan.ts";
 import {
   isCurrentVersion,
+  syncCountyDb,
   type CountyDb,
   type CountyDbs,
 } from "./county-db.ts";
@@ -409,7 +411,7 @@ function verifySlotBinding(
 function isPlannedProducer(
   plan: CountyPlan,
   publicationGroup: string,
-  producer: ValidatedOutputProducer,
+  producer: Pick<ValidatedOutputProducer, "datasetId" | "transformId">,
 ): boolean {
   const transforms = plan.publications[publicationGroup];
   return (
@@ -424,6 +426,9 @@ const outputsOf = (publicationGroup: string, configCommit: string) =>
     eq(publications.listedUnder, configCommit),
   );
 
+const positions = (from: number, to: number) =>
+  and(gte(publications.position, from), lt(publications.position, to));
+
 /** Positions start at 0 and have no gaps, so the last one tells the count. */
 export function countOutputs(
   db: CountyDb,
@@ -436,6 +441,65 @@ export function countOutputs(
     .where(outputsOf(group, configCommit))
     .get()?.position;
   return (last ?? -1) + 1;
+}
+
+/**
+ * Counts the outputs. A county database that lost some gives their positions
+ * to other ones, which the cursor would skip for good. So every planned output
+ * before the cursor must be the one the catalog took last for its slot, or
+ * have a later one in the list.
+ */
+async function countKeptOutputs(
+  listDb: () => CountyDb,
+  plan: CountyPlan,
+  group: string,
+  catalog: SharedPublisherCatalog,
+) {
+  // Can be ahead of Restate's cursor, if the node stopped in between.
+  const { pinCursor } = catalog.readMeta();
+  const listed = outputsOf(group, plan.configCommit);
+  const total = countOutputs(listDb(), group, plan.configCommit);
+  if (total < pinCursor)
+    throw new Blocked(
+      `The county database has ${total} outputs of ${group}, but ${pinCursor} were already taken from it; restore its latest copy`,
+    );
+  for (let from = 0; from < pinCursor; from += INGEST_PAGE_SIZE) {
+    const db = listDb();
+    const page = db
+      .select({
+        position: publications.position,
+        slotId: publications.slotId,
+        workId: publications.workId,
+        datasetId: publications.datasetId,
+        transformId: publications.transformId,
+      })
+      .from(publications)
+      .where(
+        and(
+          listed,
+          positions(from, Math.min(from + INGEST_PAGE_SIZE, pinCursor)),
+        ),
+      )
+      .all();
+    for (const { position, slotId, workId, ...producer } of page) {
+      if (
+        !isPlannedProducer(plan, group, producer) ||
+        catalog.stagedWorkId(slotId) === workId
+      )
+        continue;
+      // Without the hint SQLite reads the rest of the list for every output.
+      const later = db.get(sql`
+        SELECT 1 FROM ${publications} INDEXED BY publications_slot
+        WHERE ${listed} AND ${eq(publications.slotId, slotId)}
+          AND ${positions(position + 1, pinCursor)}`);
+      if (!later)
+        throw new Blocked(
+          `The county database lost outputs of ${group}: number ${position} was not taken, but the cursor is at ${pinCursor}; restore its latest copy`,
+        );
+    }
+    await breathe();
+  }
+  return total;
 }
 
 /** As in the index `publications_redone`. */
@@ -470,13 +534,7 @@ function readOutputs(
   const rows = db
     .select()
     .from(publications)
-    .where(
-      and(
-        outputsOf(group, configCommit),
-        gte(publications.position, from),
-        lt(publications.position, to),
-      ),
-    )
+    .where(and(outputsOf(group, configCommit), positions(from, to)))
     .orderBy(publications.position)
     .all();
   // The cursor counts positions, so going past a gap would lose an output.
@@ -1461,19 +1519,18 @@ export function sharedPublisher(deps: {
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
     if (!s.inFlightIngest) {
-      const counted = await step("count-outputs", async () => {
-        const total = countOutputs(
-          listDb(),
-          publicationGroup,
-          plan.configCommit,
-        );
-        // New outputs would reuse positions already consumed and never publish.
-        if (total < s.pinCursor)
-          throw new Blocked(
-            `The county database has ${total} outputs of ${publicationGroup}, but ${s.pinCursor} were already taken from it; restore its latest copy`,
+      const counted = await step("count-outputs", () =>
+        openCatalog(expectedProgress(s), async (catalog) => {
+          const total = await countKeptOutputs(
+            listDb,
+            plan,
+            publicationGroup,
+            catalog,
           );
-        return { ok: true as const, total };
-      });
+          syncCountyDb(listDb());
+          return { ok: true as const, total };
+        }),
+      );
       if (!counted.ok)
         return recordFailure(ctx, s, assignment, counted, now, {
           updateAttempt: true,
@@ -1496,8 +1553,11 @@ export function sharedPublisher(deps: {
       // the catalog skips what it already has.
       const ingested = await step("ingest-page:" + pageOffset, () =>
         openCatalog(expectedProgress(s), async (catalog) => {
+          const db = listDb();
+          // The cursor must never survive a power cut that these outputs do not.
+          syncCountyDb(db);
           const page = readOutputs(
-            listDb(),
+            db,
             county,
             publicationGroup,
             plan.configCommit,

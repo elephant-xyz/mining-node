@@ -24,10 +24,13 @@ export type CountyDb = ReturnType<typeof openCountyDb>;
 
 const BACKUPS_KEPT = 3;
 // WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
-// on the event loop for every record commit.
-const WAL_NORMAL = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
-// macOS needs fullfsync for a commit to survive power loss.
-const DURABLE = "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// on the event loop for every record commit. Moving the log into the file is
+// rare and overwrites the log, so macOS needs the full sync there.
+const WAL_NORMAL =
+  "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON;";
+const SYNC = "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// For commits that must survive power loss. macOS needs fullfsync for that.
+export const DURABLE = "PRAGMA journal_mode = WAL; " + SYNC;
 
 const countyDbPath = (root: string, fips: string) =>
   join(root, "counties", fips + ".sqlite");
@@ -79,7 +82,7 @@ export function isCurrentVersion(
  */
 export function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
   try {
-    $client.exec(DURABLE + "PRAGMA user_version = 0;");
+    $client.exec(SYNC + " PRAGMA user_version = 0;");
   } finally {
     $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
   }
@@ -150,6 +153,8 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
   });
   try {
     const applied = appliedMigrations(client);
+    // Also when nothing changes: closing it moves a leftover log into the file.
+    client.exec(DURABLE);
     if (isCurrent(applied)) return;
     const backups = join(dir, "backups");
     mkdirSync(backups, { recursive: true });
@@ -157,7 +162,6 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
     // backup instead of filling the disk.
     const saved = join(backups, `${fips}-${applied.at(-1)}.sqlite`);
     await backUp(client, saved, probe);
-    client.exec("PRAGMA journal_mode = WAL;" + DURABLE);
     applyMigrations(client);
     removeOldBackups(backups, fips);
     console.log(`County database ${fips} updated, previous copy in ${saved}`);
