@@ -448,6 +448,10 @@ export class SharedPublisherCatalog {
             "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
           )
           .run(last.cid, last.snapshotHash),
+      // A full build holds exactly its input snapshot. A build with record
+      // keys can also hold records of the CAR it started from.
+      isFull: (cid: string) =>
+        !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
       attempts: () =>
         this.db
           .prepare("SELECT cid FROM attempts")

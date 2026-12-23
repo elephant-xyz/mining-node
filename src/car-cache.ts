@@ -223,13 +223,13 @@ async function downloadCarFromGateway(
     throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
 }
 
-export async function requireBaseline(
+/** The verified local copy of a CAR, or null. */
+export async function localBaseline(
   work: string,
   cid: string,
   cli: Cli,
-  gateway = DEFAULT_IPFS_GATEWAY,
-  options?: RequireBaselineOptions,
-): Promise<string> {
+  previousOutput?: string,
+): Promise<string | null> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
@@ -245,18 +245,32 @@ export async function requireBaseline(
 
   // Upgrade from a pre-cache node. The last output may be an unrelated
   // dry run, so only adopt it after checking the entire CAR against Atlas.
-  if (!existing && options?.previousOutput) {
-    const file = await lstatOrNull(options.previousOutput);
+  if (!existing && previousOutput) {
+    const file = await lstatOrNull(previousOutput);
     if (file?.isFile() && file.size > 0) {
       try {
-        await cacheCandidate(work, options.previousOutput, cid, cli);
+        await cacheCandidate(work, previousOutput, cid, cli);
         return destPath;
       } catch (error) {
         if (!(error instanceof InvalidCar)) throw error;
       }
     }
   }
+  return null;
+}
 
+export async function requireBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway = DEFAULT_IPFS_GATEWAY,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  const local = await localBaseline(work, cid, cli, options?.previousOutput);
+  if (local) return local;
+
+  const carsDir = join(work, "cars");
+  const destPath = join(carsDir, `${cid}.car`);
   const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
   try {
     await downloadCarFromGateway(carsDir, cid, gateway, tempPath, options);

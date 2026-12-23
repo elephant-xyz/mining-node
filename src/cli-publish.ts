@@ -100,6 +100,9 @@ type CarDelta = {
   updated: number;
   unchanged: number;
   preserved: number;
+  duplicates?: number;
+  outranked?: number;
+  protected?: number;
 };
 
 export async function buildGroupCar(o: {
@@ -113,7 +116,8 @@ export async function buildGroupCar(o: {
   page: CountyPage | null;
   incremental?: {
     identity: string[];
-    base?: { path: string; cid: string };
+    // `records` is what went into a base that was rebuilt here.
+    base?: { path: string; cid: string; records?: number };
     manifest?: { county: string; group: string };
   };
 }) {
@@ -158,6 +162,7 @@ export async function buildGroupCar(o: {
     base_cid?: string | null;
     car?: { root?: string };
     records?: CarDelta;
+    packed?: number;
   };
   const report = (await run("validate", [
     "validate",
@@ -189,6 +194,23 @@ export async function buildGroupCar(o: {
       throw Error(
         "Incremental CAR hash report does not match the requested baseline, identities or validated CAR",
       );
+    // The CLI counts by record key. Each input is in the CAR, was replaced by
+    // a new one with its key, or is a copy: one with the same facts, or from a
+    // source the manifest ranks lower. It refuses any other pair with one key.
+    if (incremental.base?.records !== undefined) {
+      const inputs = incremental.base.records + (hash.packed ?? 0);
+      const accounted =
+        delta.total +
+        delta.updated +
+        delta.unchanged +
+        (delta.duplicates ?? 0) +
+        (delta.outranked ?? 0) +
+        (delta.protected ?? 0);
+      if (accounted !== inputs)
+        throw new Blocked(
+          `The rebuilt CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
+        );
+    }
   }
 
   const atlasPage = join(

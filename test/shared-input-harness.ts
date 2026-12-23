@@ -770,6 +770,7 @@ export function pinalPlanReport(configCommit = COMMIT_A, groups = ["County"]) {
     County: "property",
     Tax: "taxes",
     "Sales History": "sales",
+    Mortgage: "property",
   };
   for (const g of groups) {
     transforms[map[g]] = { dataset: "parcels" };
