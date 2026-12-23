@@ -176,27 +176,13 @@ async function runBounded<T>(
   concurrency: number,
   fn: (item: T) => Promise<void>,
 ): Promise<void> {
-  let next = 0;
-  let firstErrorIdx = Infinity;
-  let firstError: unknown;
-  const worker = async () => {
-    while (firstErrorIdx === Infinity) {
-      const idx = next++;
-      if (idx >= items.length) return;
-      try {
-        await fn(items[idx]);
-      } catch (err) {
-        if (idx < firstErrorIdx) {
-          firstErrorIdx = idx;
-          firstError = err;
-        }
-      }
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, worker),
-  );
-  if (firstErrorIdx < Infinity) throw firstError;
+  for (let i = 0; i < items.length; i += concurrency) {
+    const settled = await Promise.allSettled(
+      items.slice(i, i + concurrency).map((item) => fn(item)),
+    );
+    const failed = settled.find((s) => s.status === "rejected");
+    if (failed) throw failed.reason;
+  }
 }
 
 export function catalogDbPath(work: string): string {
