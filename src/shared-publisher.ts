@@ -38,6 +38,7 @@ import {
   type SharedInputCountyConfig,
 } from "./config.ts";
 import {
+  checkPriority,
   pinnedCli,
   planFingerprint,
   type CountyPlan,
@@ -68,6 +69,7 @@ import {
   type ValidatedOutputProducer,
 } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
+import { carIdentities, zipIdentity } from "./record-identity.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import {
   catalogDbPath,
@@ -75,6 +77,7 @@ import {
   type CatalogLastMeta,
   type CatalogLegacyAdoption,
   type CatalogLegacyRecord,
+  type CatalogMeta,
   type CatalogMinedCounts,
   type CatalogPendingMeta,
   type CatalogRetainedPage,
@@ -740,6 +743,8 @@ export function sharedPublisher(deps: {
       live.publish.carBaseline?.gateway !==
         assignment.publish.carBaseline?.gateway ||
       live.publish.verificationId !== assignment.publish.verificationId ||
+      String(live.publish.priority?.[live.publicationGroup]) !==
+        String(assignment.publish.priority?.[assignment.publicationGroup]) ||
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
@@ -894,6 +899,37 @@ export function sharedPublisher(deps: {
     // Identities use the manifest label (e.g. "Sales History"), while
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
+    const priority = publish.priority?.[publicationGroup];
+    const prioritize = async (catalog: SharedPublisherCatalog) => {
+      checkPriority(assignment.entryName, publish, plan);
+      await catalog.prioritize(
+        priority,
+        identity,
+        async ({ archive, configCommit, producer, lineage }) => {
+          try {
+            return zipIdentity(
+              await deps.artifacts.readArchive(archive),
+              identity!,
+            );
+          } catch (error) {
+            if (error instanceof MissingArtifact) return null;
+            if (!(error instanceof Blocked)) throw error;
+            throw new Blocked(
+              `${error.message} (${producer.transformId} output for input ${lineage.inputArchiveId} under ${configCommit})`,
+            );
+          }
+        },
+        MATERIALIZE_CONCURRENCY,
+      );
+    };
+    // All of an open PR can turn out to be outranked. Merging it would replace
+    // the preferred records, and there is nothing to update it with.
+    const refuseOutranked = ({ pending }: CatalogMeta) => {
+      if (priority && pending)
+        throw new Blocked(
+          `${pending.pr} has only records that publish.priority holds back. Close it without merging`,
+        );
+    };
     const getAtlas = (dryRun: boolean) =>
       deps.atlas ?? atlasClient({ ...publish, dryRun });
     const work = workDirFor(deps.root, fips, gKey);
@@ -1544,6 +1580,7 @@ export function sharedPublisher(deps: {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
+        await prioritize(catalog);
         const meta = catalog.readMeta();
         const summary = await catalog.computeSnapshotSummary();
         if (
@@ -1560,6 +1597,7 @@ export function sharedPublisher(deps: {
               records: 0,
             },
           };
+        if (!summary.changedCount) refuseOutranked(meta);
 
         const builds = catalog.carBuilds(
           identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
@@ -1603,7 +1641,10 @@ export function sharedPublisher(deps: {
             }
             await checkCleanup(assignment);
           };
+          // With several producers each one's ZIPs stay as evidence, and to
+          // publish the other's record if the order changes.
           if (
+            !priority &&
             !meta.pending &&
             !attempts.length &&
             builds.needsCompaction(last)
@@ -1629,10 +1670,12 @@ export function sharedPublisher(deps: {
         }
         const same =
           !effectiveDryRun &&
-          meta.pending?.snapshotHash === summary.snapshotHash
+          meta.pending?.snapshotHash === summary.snapshotHash &&
+          // A PR from before the priority has not been checked against it.
+          (!priority || catalog.isBaselineKnown(meta.pending.cid))
             ? meta.pending
             : !summary.changedCount &&
-                meta.last?.snapshotHash === summary.snapshotHash
+                (priority || meta.last?.snapshotHash === summary.snapshotHash)
               ? meta.last
               : effectiveDryRun &&
                   s.lastBuild?.snapshotHash === summary.snapshotHash
@@ -1726,6 +1769,29 @@ export function sharedPublisher(deps: {
               ),
               cid: baseCid,
             };
+          if (priority) {
+            if (base)
+              await catalog.learnBaseline(
+                base.cid,
+                carIdentities(base.path, identity!),
+              );
+            await prioritize(catalog);
+            summary = await catalog.computeSnapshotSummary();
+            // The CLI makes no CAR without a new record.
+            if (!summary.changedCount) {
+              refuseOutranked(meta);
+              return meta.last
+                ? {
+                    ok: true as const,
+                    action: "unchanged" as const,
+                    records: summary.totalRecords,
+                    snapshotHash: summary.snapshotHash,
+                    cid: meta.last.cid,
+                    pr: meta.last.pr,
+                  }
+                : { ok: true as const, action: "empty" as const, records: 0 };
+            }
+          }
           const out = join(work, "out");
           const groupDir = join(work, "group");
           // Budget for optional working copies (when cross-FS), CAR and
@@ -1803,6 +1869,8 @@ export function sharedPublisher(deps: {
           if (identity && !effectiveDryRun) {
             await cacheCandidate(work, car, entry.cid, "validated-build");
             builds.record(entry.cid, summary.snapshotHash);
+            if (priority && !catalog.hasUnpublishedLegacyRecords())
+              catalog.baselineKnown(entry.cid);
           }
           if (cleanup) await rm(groupDir, { recursive: true, force: true });
           const producers = [...(plan.publications[publicationGroup] ?? [])]

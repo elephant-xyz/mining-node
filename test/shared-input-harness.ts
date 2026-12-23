@@ -850,7 +850,7 @@ export async function seedValidatedOutput(params: {
   runId: string;
   recordKey: string;
   recordIndex?: number;
-  payload: string;
+  payload: string | Buffer;
   generation?: number;
   seedSourceArchive?: boolean;
   /** Set for an output that replaces an earlier one. */

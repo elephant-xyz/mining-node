@@ -11,6 +11,7 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
+import { carIdentities, zipIdentity } from "../src/record-identity.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar } from "../src/cli-publish.ts";
@@ -475,6 +476,7 @@ counties:
           zip.addFile(name, Buffer.from(text));
         }
         zip.writeZip(join(groupDir, id + ".zip"));
+        assert.equal(zipIdentity(zip.toBuffer(), identity!), `["${id}"]`);
       }
       return buildGroupCar({
         cli,
@@ -489,6 +491,12 @@ counties:
       });
     };
     const first = await run("first", { "12345": "A LLC", "12346": "B LLC" });
+    const identities = async (car: string) => {
+      const found: string[] = [];
+      for await (const id of carIdentities(car, identity!)) found.push(id);
+      return found.sort();
+    };
+    assert.deepEqual(await identities(first.car), ['["12345"]', '["12346"]']);
     const cid = first.entry.cid;
     await cacheCandidate(root, first.car, cid, cli);
     await rm(join(root, "first"), { recursive: true });
@@ -514,12 +522,18 @@ counties:
       base,
     );
     assert.equal(changed.records, 3);
+    assert.deepEqual(await identities(changed.car), [
+      '["12345"]',
+      '["12346"]',
+      '["12347"]',
+    ]);
     assert.deepEqual(changed.delta, {
       total: 3,
       added: 1,
       updated: 1,
       unchanged: 0,
       preserved: 1,
+      duplicates: 0,
     });
     const full = await run("clean", {
       "12345": "C LLC",

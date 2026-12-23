@@ -115,6 +115,20 @@ const publish = z.strictObject({
   timeoutMs: z.int().min(1000).max(600000).default(300000),
   // Record identities belong to the pinned county manifest.
   carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
+  // Several transforms can make a record with the same identity. This says, by
+  // data group, whose record to publish: transform IDs, the preferred first.
+  priority: z
+    .record(
+      dataGroupName,
+      z
+        .array(logicalId)
+        .min(2)
+        .refine(
+          (ids) => new Set(ids).size === ids.length,
+          "Duplicate transform",
+        ),
+    )
+    .optional(),
 });
 const browser = z.discriminatedUnion("engine", [
   z.strictObject({
@@ -281,6 +295,13 @@ const source = z
           message:
             "cannot combine dataGroups with dataGroup, prepare, or legacy handler settings",
         });
+      for (const group of Object.keys(publish?.priority ?? {}))
+        if (!dataGroups.includes(group))
+          ctx.addIssue({
+            code: "custom",
+            path: ["publish", "priority", group],
+            message: `${group} is not in dataGroups`,
+          });
       const {
         dataGroup: _dataGroup,
         prepare: _prepare,
@@ -314,14 +335,15 @@ const source = z
         assembly: county.assembly ?? {},
       };
     }
-    if (publish?.carBaseline !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["publish", "carBaseline"],
-        message: "publish.carBaseline requires dataGroups",
-      });
-      return z.NEVER;
-    }
+    for (const key of ["carBaseline", "priority"] as const)
+      if (publish?.[key] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["publish", key],
+          message: `publish.${key} requires dataGroups`,
+        });
+        return z.NEVER;
+      }
     if (county.sources !== undefined) {
       ctx.addIssue({
         code: "custom",

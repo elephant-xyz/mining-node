@@ -67,6 +67,8 @@ export type CatalogMinedCounts = {
   // Those whose current output is in the open or the merged proposal. While a
   // redone output waits for the next one, the output it replaces counts.
   published: number;
+  // Left out of both, as a preferred transform has their records.
+  withheld?: number;
   // How many outputs of the pin these counts cover.
   pinCursor: number;
 };
@@ -296,11 +298,67 @@ const SCHEMA_SQL = `
   ) WITHOUT ROWID;
 `;
 
+// Added after the first version. The previous release ignores these tables.
+const PRIORITY_SQL = `
+  -- The order of transforms and the identity fields everything below is for.
+  CREATE TABLE IF NOT EXISTS priority (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    transforms TEXT NOT NULL,
+    fields TEXT NOT NULL
+  );
+
+  -- Kept for good: an output can be listed again once its ZIP is gone. The
+  -- identity is NULL if the ZIP was gone before it could be read.
+  CREATE TABLE IF NOT EXISTS identities (
+    work_id TEXT PRIMARY KEY,
+    transform_id TEXT NOT NULL,
+    identity TEXT
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS idx_identities ON identities(identity, transform_id);
+
+  -- Whose record the CAR on Atlas has for each identity, NULL if unknown.
+  CREATE TABLE IF NOT EXISTS baseline (
+    identity TEXT PRIMARY KEY,
+    transform_id TEXT
+  ) WITHOUT ROWID;
+
+  -- The CARs whose every record is in the table above once they are merged.
+  CREATE TABLE IF NOT EXISTS baseline_cars (
+    cid TEXT PRIMARY KEY
+  ) WITHOUT ROWID;
+
+  -- Slots left out of the publication in favour of a preferred transform.
+  CREATE TABLE IF NOT EXISTS withheld (
+    slot_id TEXT PRIMARY KEY
+  ) WITHOUT ROWID;
+`;
+
+const LATEST =
+  "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+/** The output of slot `s` that belongs in the publication, if any. */
+const EFFECTIVE = `CASE WHEN EXISTS (
+    SELECT 1 FROM withheld h WHERE h.slot_id = s.slot_id
+  ) THEN NULL ELSE ${LATEST} END`;
+
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
+  /** Transform IDs, the preferred first. */
+  private order: string[] = [];
 
   private constructor(db: DatabaseSync) {
     this.db = db;
+    if (
+      !this.hasRow(
+        "SELECT 1 FROM sqlite_master WHERE name = 'withheld' LIMIT 1",
+      )
+    )
+      db.exec(`BEGIN IMMEDIATE; ${PRIORITY_SQL} COMMIT;`);
+    this.order = this.savedPriority()?.order ?? [];
+    // An unknown producer counts as the preferred one, so only that one can
+    // replace its record.
+    db.function("producer_rank", (id) =>
+      Math.max(0, this.order.indexOf(String(id))),
+    );
   }
 
   static async open(
@@ -535,28 +593,34 @@ export class SharedPublisherCatalog {
   async minedCounts(): Promise<CatalogMinedCounts> {
     const page = this.db.prepare(
       `SELECT MAX(slot_id) AS last,
-              COUNT(staged_work_id) AS records,
-              COUNT(CASE WHEN staged_work_id = pending_work_id
+              COUNT(CASE WHEN held IS NULL THEN staged_work_id END) AS records,
+              COUNT(CASE WHEN held IS NOT NULL THEN staged_work_id END) AS withheld,
+              COUNT(CASE WHEN held IS NOT NULL THEN NULL
+                         WHEN staged_work_id = pending_work_id
                            OR staged_work_id = published_work_id
                            OR (COALESCE(pending_work_id, published_work_id) IS NOT NULL
                              AND (SELECT record_json ->> '$.lineage.redoRun' FROM works
                                   WHERE work_id = staged_work_id) IS NOT NULL)
                          THEN 1 END) AS published
-       FROM (SELECT * FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?)`,
+       FROM (SELECT s.*, h.slot_id AS held
+             FROM slots s LEFT JOIN withheld h USING (slot_id)
+             WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?)`,
     );
     // One read transaction, so all pages and the cursor belong together.
     this.db.exec("BEGIN");
     try {
       const { pinCursor } = this.readMeta();
-      const mined = { records: 0, published: 0, pinCursor };
+      const mined: CatalogMinedCounts = { records: 0, published: 0, pinCursor };
       for (let after: string | null = ""; after !== null;) {
         const row = page.get(after, COUNT_CHUNK_SIZE) as {
           last: string | null;
           records: number;
           published: number;
+          withheld: number;
         };
         mined.records += row.records;
         mined.published += row.published;
+        if (row.withheld) mined.withheld = (mined.withheld ?? 0) + row.withheld;
         after = row.last;
         await yieldEventLoop();
       }
@@ -568,6 +632,12 @@ export class SharedPublisherCatalog {
 
   legacyRecordsCount(): number {
     return this.count("SELECT COUNT(*) AS c FROM legacy_records");
+  }
+
+  hasUnpublishedLegacyRecords() {
+    return this.hasRow(
+      "SELECT 1 FROM legacy_records WHERE is_published = 0 LIMIT 1",
+    );
   }
 
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
@@ -779,12 +849,12 @@ export class SharedPublisherCatalog {
       eff_work_id: string | null;
       prev_work_id: string | null;
     }>(
-      `SELECT slot_id,
-              COALESCE(staged_work_id, pending_work_id, published_work_id) AS eff_work_id,
-              ${targetCol} AS prev_work_id
-       FROM slots
-       WHERE slot_id > ?
-       ORDER BY slot_id ASC
+      `SELECT s.slot_id,
+              ${EFFECTIVE} AS eff_work_id,
+              s.${targetCol} AS prev_work_id
+       FROM slots s
+       WHERE s.slot_id > ?
+       ORDER BY s.slot_id ASC
        LIMIT ?`,
       startAfter,
       MUTATE_CHUNK_SIZE,
@@ -793,7 +863,6 @@ export class SharedPublisherCatalog {
         this.tx(() => {
           const displaced: string[] = [];
           for (const row of rows) {
-            if (!row.eff_work_id) continue;
             if (row.prev_work_id !== row.eff_work_id) {
               update.run(row.eff_work_id, row.slot_id);
               if (row.prev_work_id) displaced.push(row.prev_work_id);
@@ -882,6 +951,7 @@ export class SharedPublisherCatalog {
           this.tx(() => this.setOp({ ...op, phase: 3 }));
         }
         await this.clearAttempts({ exceptCid: op.keepAttemptCid });
+        await this.recordProducers();
         this.tx(() => {
           const pending = this.readMeta().pending;
           this.db.exec(
@@ -936,6 +1006,7 @@ export class SharedPublisherCatalog {
           phase = 3;
           this.tx(() => this.setOp({ ...op, phase: 3 }));
         }
+        await this.recordProducers();
         const attempt = this.readAttempt(op.cid);
         this.tx(() => {
           if (attempt) {
@@ -983,11 +1054,11 @@ export class SharedPublisherCatalog {
           slot_id: string;
           work_id: string | null;
         }>(
-          `SELECT slot_id,
-                  COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
-           FROM slots
-           WHERE slot_id > ?
-           ORDER BY slot_id ASC
+          `SELECT s.slot_id,
+                  ${EFFECTIVE} AS work_id
+           FROM slots s
+           WHERE s.slot_id > ?
+           ORDER BY s.slot_id ASC
            LIMIT ?`,
           op.afterSlot ?? "",
           MUTATE_CHUNK_SIZE,
@@ -1124,6 +1195,7 @@ export class SharedPublisherCatalog {
           (afterSlot) => this.setOp({ ...op, afterSlot }),
         );
         await this.clearAttempts();
+        await this.recordProducers();
         this.tx(() => {
           this.db.exec(
             "UPDATE legacy_records SET is_published = 1, is_pending = 0;",
@@ -1147,6 +1219,233 @@ export class SharedPublisherCatalog {
         return;
       }
     }
+  }
+
+  private savedPriority() {
+    const row = this.db
+      .prepare("SELECT transforms, fields FROM priority")
+      .get() as { transforms: string; fields: string } | undefined;
+    return (
+      row && {
+        order: JSON.parse(row.transforms) as string[],
+        fields: JSON.parse(row.fields) as string[],
+      }
+    );
+  }
+
+  /** Remembers whose records are on Atlas, also after their slots move on. */
+  private async recordProducers() {
+    if (!this.order.length) return;
+    const save = this.db.prepare(
+      `INSERT INTO baseline (identity, transform_id) VALUES (?, ?)
+       ON CONFLICT(identity) DO UPDATE SET transform_id = excluded.transform_id
+       WHERE baseline.transform_id IS NULL
+          OR producer_rank(excluded.transform_id) < producer_rank(baseline.transform_id)`,
+    );
+    // A record published before its identity was read came from its slot's
+    // transform, unless another transform may have replaced it since.
+    const { sole } = this.db
+      .prepare(
+        `SELECT CASE WHEN
+           (SELECT MIN(transform_id) FROM identities WHERE identity IS NULL) =
+           (SELECT MAX(transform_id) FROM identities WHERE identity IS NULL)
+         THEN 1 END AS sole`,
+      )
+      .get() as { sole: 1 | null };
+    const infer = this.db.prepare(
+      "UPDATE baseline SET transform_id = ? WHERE identity = ? AND transform_id IS NULL",
+    );
+    await this.forEachKeysetChunk<{
+      slot_id: string;
+      transform_id: string | null;
+      identity: string | null;
+      next: string | null;
+    }>(
+      `SELECT s.slot_id, p.transform_id, p.identity, l.identity AS next
+       FROM slots s
+       LEFT JOIN identities p ON p.work_id = s.published_work_id
+       LEFT JOIN identities l ON l.work_id = ${LATEST}
+       WHERE s.slot_id > ?
+       ORDER BY s.slot_id
+       LIMIT ?`,
+      "",
+      MUTATE_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) =>
+        this.tx(() => {
+          for (const { transform_id, identity, next } of rows) {
+            if (transform_id === null) continue;
+            if (identity !== null) save.run(identity, transform_id);
+            else if (sole && next !== null) infer.run(transform_id, next);
+          }
+        }),
+    );
+  }
+
+  /**
+   * Takes the identities in the CAR on Atlas, unless it was built from known
+   * ones. Its records come from an unknown producer, except those in our slots.
+   */
+  async learnBaseline(cid: string, identities: AsyncIterable<string>) {
+    if (this.isBaselineKnown(cid)) return;
+    this.db.exec("DELETE FROM baseline");
+    const save = this.db.prepare(
+      "INSERT OR IGNORE INTO baseline (identity, transform_id) VALUES (?, NULL)",
+    );
+    let chunk: string[] = [];
+    const flush = () => {
+      this.tx(() => {
+        for (const identity of chunk) save.run(identity);
+      });
+      chunk = [];
+    };
+    for await (const identity of identities)
+      if (chunk.push(identity) === MUTATE_CHUNK_SIZE) flush();
+    flush();
+    await this.recordProducers();
+    this.baselineKnown(cid);
+  }
+
+  isBaselineKnown(cid: string) {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM baseline_cars WHERE cid = ?").get(cid),
+    );
+  }
+
+  /** Call for a CAR built on a known baseline from identified outputs. */
+  baselineKnown(cid: string) {
+    this.db
+      .prepare("INSERT OR IGNORE INTO baseline_cars (cid) VALUES (?)")
+      .run(cid);
+  }
+
+  /**
+   * Leaves an output out of the publication while a preferred transform has a
+   * record with the same identity, here or on Atlas. It stays staged, so it
+   * comes back if that ever changes. Runs before each build, because any new
+   * output can change the outcome. `read` gives null if the ZIP is gone.
+   */
+  async prioritize(
+    order: string[] | undefined,
+    fields: string[] | undefined,
+    read: (work: CatalogWork) => Promise<string | null>,
+    concurrency = 1,
+  ) {
+    const saved = this.savedPriority();
+    const next = {
+      order: order ?? saved?.order,
+      fields: fields ?? saved?.fields,
+    };
+    if (!next.order || !next.fields) return;
+    this.order = next.order;
+    this.tx(() => {
+      if (saved && JSON.stringify(saved.fields) !== JSON.stringify(next.fields))
+        this.db.exec(
+          "DELETE FROM identities; DELETE FROM baseline; DELETE FROM baseline_cars;",
+        );
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO priority (id, transforms, fields) VALUES (1, ?, ?)",
+        )
+        .run(JSON.stringify(next.order), JSON.stringify(next.fields));
+    });
+
+    const save = this.db.prepare(
+      "INSERT INTO identities (work_id, transform_id, identity) VALUES (?, ?, ?)",
+    );
+    const isPublished = this.db.prepare(
+      "SELECT 1 FROM slots WHERE published_work_id = ?",
+    );
+    await this.forEachKeysetChunk<{
+      work_id: string;
+      record_json: string | null;
+    }>(
+      `SELECT w.work_id,
+              CASE WHEN i.work_id IS NULL THEN w.record_json END AS record_json
+       FROM works w LEFT JOIN identities i ON i.work_id = w.work_id
+       WHERE w.work_id > ?
+       ORDER BY w.work_id
+       LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.work_id,
+      async (rows) => {
+        const found: [string, string, string | null][] = [];
+        await runBounded(rows, concurrency, async (row) => {
+          if (row.record_json === null) return;
+          const work = JSON.parse(row.record_json) as CatalogWork;
+          const identity = await read(work);
+          // Without its ZIP, an output that is not on Atlas stops the build.
+          if (identity !== null || isPublished.get(row.work_id))
+            found.push([row.work_id, work.producer.transformId, identity]);
+        });
+        this.tx(() => {
+          for (const row of found) save.run(...row);
+        });
+      },
+    );
+    await this.recordProducers();
+    await this.withhold();
+
+    if (order) return;
+    const left = this.withheldCount();
+    if (left)
+      throw new Blocked(
+        `publish.priority was removed, but ${left} outputs are held back by it and would replace preferred records. Restore it, or first stop publishing the other transform in the county manifest`,
+      );
+    this.order = [];
+    this.tx(() =>
+      this.db.exec(
+        "DELETE FROM priority; DELETE FROM withheld; DELETE FROM baseline; DELETE FROM baseline_cars;",
+      ),
+    );
+  }
+
+  private async withhold() {
+    const add = this.db.prepare(
+      "INSERT OR IGNORE INTO withheld (slot_id) VALUES (?)",
+    );
+    const remove = this.db.prepare("DELETE FROM withheld WHERE slot_id = ?");
+    await this.forEachKeysetChunk<{ slot_id: string; outranked: number }>(
+      `SELECT s.slot_id,
+              i.identity IS NOT NULL AND (
+                EXISTS (
+                  SELECT 1 FROM baseline b
+                  WHERE b.identity = i.identity
+                    AND producer_rank(b.transform_id) < producer_rank(i.transform_id)
+                ) OR EXISTS (
+                  SELECT 1 FROM identities other
+                  WHERE other.identity = i.identity
+                    AND producer_rank(other.transform_id) < producer_rank(i.transform_id)
+                    AND EXISTS (
+                      SELECT 1 FROM slots s
+                      WHERE (s.staged_work_id = other.work_id
+                             OR s.pending_work_id = other.work_id
+                             OR s.published_work_id = other.work_id)
+                        AND ${LATEST} = other.work_id
+                    )
+                )
+              ) AS outranked
+       FROM slots s
+       LEFT JOIN identities i ON i.work_id = ${LATEST}
+       WHERE s.slot_id > ?
+       ORDER BY s.slot_id
+       LIMIT ?`,
+      "",
+      MUTATE_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) =>
+        this.tx(() => {
+          for (const row of rows)
+            (row.outranked ? add : remove).run(row.slot_id);
+        }),
+    );
+  }
+
+  withheldCount() {
+    return this.count(
+      "SELECT COUNT(*) AS c FROM withheld JOIN slots USING (slot_id)",
+    );
   }
 
   hasCid(cid: string): boolean {
@@ -1304,9 +1603,7 @@ export class SharedPublisherCatalog {
   async computeSnapshotSummary(
     publishedOnly = false,
   ): Promise<CatalogSnapshotSummary> {
-    const id = publishedOnly
-      ? "s.published_work_id"
-      : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+    const id = publishedOnly ? "s.published_work_id" : EFFECTIVE;
     const hash = createHash("sha256");
     let slotCount = 0;
     let legacyCount = 0;
@@ -1394,7 +1691,7 @@ export class SharedPublisherCatalog {
       : "";
     const inputs = this.db
       .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
-      ON w.work_id=COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)${filter}`)
+      ON w.work_id=${EFFECTIVE}${filter}`)
       .get()!;
     const legacy = this.db
       .prepare(
@@ -1410,10 +1707,7 @@ export class SharedPublisherCatalog {
     mode: "effective" | "changes" | "published" = "effective",
     concurrency = 1,
   ): Promise<void> {
-    const id =
-      mode === "published"
-        ? "s.published_work_id"
-        : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+    const id = mode === "published" ? "s.published_work_id" : EFFECTIVE;
     await this.forEachKeysetChunk<{
       slot_id: string;
       work_id: string | null;

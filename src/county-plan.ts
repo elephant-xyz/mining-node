@@ -17,7 +17,7 @@ import {
 } from "./config.ts";
 import { checkList, localCdpUrl } from "./cli-prepare.ts";
 import { canonicalCounty, resolveCounty, resolveStateCounty } from "./fips.ts";
-import { short, type Cli } from "./mortgage-publish.ts";
+import { Blocked, short, type Cli } from "./mortgage-publish.ts";
 
 export const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/;
 
@@ -436,6 +436,27 @@ async function checkRequiredBrowser(
   });
 }
 
+/** The order must decide between all transforms the manifest publishes. */
+export function checkPriority(
+  name: string,
+  publish: SharedInputCountyConfig["publish"],
+  plan: CountyPlan,
+) {
+  for (const [group, order] of Object.entries(publish?.priority ?? {})) {
+    const planned = plan.publications[group] ?? [];
+    if (planned.length && !plan.publicationIdentities?.[group])
+      throw new Blocked(
+        `${name} publish.priority: ${group} has no publication_identities in the county manifest`,
+      );
+    // It may also name transforms the manifest does not have yet, or any more.
+    const missing = planned.filter((id) => !order.includes(id));
+    if (missing.length)
+      throw new Blocked(
+        `${name} publish.priority: ${group} does not list ${missing.join(", ")}`,
+      );
+  }
+}
+
 export async function validatePlannedCounty(
   cfg: Config,
   name: string,
@@ -443,6 +464,7 @@ export async function validatePlannedCounty(
   plan: CountyPlan,
 ): Promise<void> {
   validatePlannedVerificationSubset(name, c, plan);
+  checkPriority(name, c.publish, plan);
   checkOtherCounties(cfg, name, c, Object.keys(plan.sources));
 
   const plannedProfiles = new Map<string, string>();

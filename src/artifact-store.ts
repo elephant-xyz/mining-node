@@ -8,6 +8,7 @@ import {
 import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { pathForStat } from "./archive.ts";
 import type { Config } from "./config.ts";
@@ -571,6 +572,18 @@ export function createArtifactStore(
       localPath: string,
       options?: PutArtifactOptions,
     ) => commitStorage(transformArtifactKey(p), localPath, undefined, options),
+
+    async readArchive(ref: StorageArchiveRef) {
+      const content = await buffer(await backend.readStream(ref.location));
+      if (
+        content.length !== ref.bytes ||
+        createHash("sha256").update(content).digest("hex") !== ref.sha256
+      )
+        throw new ArtifactIntegrityError(
+          "Corrupt artifact integrity mismatch for " + ref.location,
+        );
+      return content;
+    },
 
     async verifyArchive(ref: StorageArchiveRef) {
       await verifyStored(
