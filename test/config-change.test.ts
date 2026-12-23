@@ -43,6 +43,7 @@ import {
   COMMIT_A as A,
   COMMIT_B as B,
   COMMIT_C as C,
+  watchSyncs,
 } from "./shared-input-harness.ts";
 
 const FIPS = "06067";
@@ -388,9 +389,15 @@ test("a new permit source leaves all existing work as it was", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
   const before = workUnder(db, A);
+  const synced: unknown[] = [];
+  watchSyncs(t, () => synced.push(workUnder(db, B)));
 
-  await adoptConfig(db, withPermits(B), sacramento);
+  const next = withPermits(B);
+  await adoptConfig(db, next, sacramento);
+  // Adopting again when nothing has to move still runs the durability sync.
+  await adoptConfig(db, next, sacramento);
 
+  assert.deepEqual(synced, [before, before], "one sync per adoption");
   assert.deepEqual(workUnder(db, B), before);
   // Which version made an output is history.
   assert.ok(outputsUnder(db, B).every((o) => o.configCommit === A));

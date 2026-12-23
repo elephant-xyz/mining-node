@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import {
   access,
   mkdtemp,
@@ -12,12 +12,13 @@ import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import {
   countyMigrated,
   openCountyDb,
+  syncCountyDb,
   upgradeCountyDbs,
   type CountyDb,
 } from "../src/county-db.ts";
@@ -71,6 +72,12 @@ const sacramento = {
   scriptCounty: "sacramento",
 };
 
+const durability = ({ $client }: CountyDb) => [
+  $client.prepare("PRAGMA synchronous").get()!.synchronous,
+  $client.prepare("PRAGMA fullfsync").get()!.fullfsync,
+];
+const NORMAL = [1, 0];
+
 test("a county database keeps its data when it is opened again", async (t) => {
   const root = await tempRoot(t);
   const first = openCountyDb(root, "06067");
@@ -82,18 +89,12 @@ test("a county database keeps its data when it is opened again", async (t) => {
     ).journal_mode,
     "wal",
   );
+  assert.deepEqual(durability(first), NORMAL);
+  // Moving the log into the file is rare, and must not undo what was flushed.
   assert.equal(
-    (
-      first.$client.prepare("PRAGMA synchronous").get() as {
-        synchronous: number;
-      }
-    ).synchronous,
+    first.$client.prepare("PRAGMA checkpoint_fullfsync").get()!
+      .checkpoint_fullfsync,
     1,
-  );
-  assert.equal(
-    (first.$client.prepare("PRAGMA fullfsync").get() as { fullfsync: number })
-      .fullfsync,
-    0,
   );
   first.insert(county).values(sacramento).run();
   first.$client.close();
@@ -101,6 +102,84 @@ test("a county database keeps its data when it is opened again", async (t) => {
   const second = openCountyDb(root, "06067");
   t.after(() => second.$client.close());
   assert.equal(second.select().from(county).get()?.county, "Sacramento");
+});
+
+test("a sync commits with full durability even while another connection reads", async (t) => {
+  const root = await tempRoot(t);
+  const db = openCountyDb(root, "06067");
+  t.after(() => db.$client.close());
+  db.insert(county).values(sacramento).run();
+  const reader = openCountyDb(root, "06067");
+  t.after(() => reader.$client.close());
+  reader.$client.exec("BEGIN");
+  reader.select().from(county).all();
+  // Behind the reader's snapshot, where a passive checkpoint does not get.
+  db.update(county).set({ migratedAt: 1 }).run();
+  const wal = join(root, "counties", "06067.sqlite-wal");
+
+  // Twice: a write that changes nothing would leave the log as it is, and
+  // SQLite only syncs the log when a commit adds to it.
+  for (let i = 0; i < 2; i++) {
+    const before = statSync(wal).size;
+    const pragmas: string[] = [];
+    db.$client.setAuthorizer((action, name, value) => {
+      if (action === constants.SQLITE_PRAGMA) pragmas.push(`${name}=${value}`);
+      return constants.SQLITE_OK;
+    });
+    syncCountyDb(db);
+    db.$client.setAuthorizer(null);
+
+    assert.ok(statSync(wal).size > before, "nothing was committed to the log");
+    assert.deepEqual(pragmas, [
+      "synchronous=FULL",
+      "fullfsync=ON",
+      "user_version=0",
+      "fullfsync=OFF",
+      "synchronous=NORMAL",
+    ]);
+    assert.deepEqual(durability(db), NORMAL);
+  }
+});
+
+test("a sync that fails says so and leaves later writes fast", async (t) => {
+  const root = await tempRoot(t);
+  const db = openCountyDb(root, "06067");
+  t.after(() => db.$client.close());
+  const writer = openCountyDb(root, "06067");
+  t.after(() => writer.$client.close());
+  writer.$client.exec("BEGIN IMMEDIATE");
+  db.$client.exec("PRAGMA busy_timeout = 0");
+
+  assert.throws(() => syncCountyDb(db), /locked/);
+  assert.deepEqual(durability(db), NORMAL);
+  writer.$client.exec("ROLLBACK");
+
+  // SQLite cannot change `synchronous` halfway through a transaction.
+  db.$client.exec("BEGIN");
+  assert.throws(() => syncCountyDb(db), /inside a transaction/);
+  db.$client.exec("ROLLBACK");
+  assert.deepEqual(durability(db), NORMAL);
+
+  // If restoring NORMAL also fails, both errors are preserved.
+  const syncErr = Error("disk full");
+  const restoreErr = Error("i/o error");
+  let call = 0;
+  assert.throws(
+    () =>
+      syncCountyDb({
+        $client: {
+          exec() {
+            throw call++ === 0 ? syncErr : restoreErr;
+          },
+        } as unknown as CountyDb["$client"],
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AggregateError);
+      assert.deepEqual(err.errors, [syncErr, restoreErr]);
+      assert.match(err.message, /disk full/);
+      return true;
+    },
+  );
 });
 
 test("a county counts as migrated only once its marker is saved, and asking creates nothing", async (t) => {

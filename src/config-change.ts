@@ -31,6 +31,7 @@ import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
 import {
   countyMigrated,
   openCountyDb,
+  syncCountyDb,
   type CountyDb,
   type CountyDbs,
 } from "./county-db.ts";
@@ -154,8 +155,6 @@ export async function adoptConfig(
   // Every row is looked up by a random id, so the default 2 MB would read the
   // same pages from disk over and over. Gone when the caller closes `db`.
   db.run(sql`PRAGMA cache_size = -262144`);
-  // A power cut may undo the last chunks, which only means moving them again.
-  db.run(sql`PRAGMA synchronous = NORMAL`);
   const move = { db, to: plan.configCommit, now: Date.now(), chunk };
   // From here on, calls that still carry another version do nothing.
   db.update(county).set({ configCommit: move.to }).run();
@@ -166,13 +165,8 @@ export async function adoptConfig(
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
-  // Now it must stay: the caller goes on with the new version. Writing once
-  // with full sync also saves everything before it.
-  db.run(sql`PRAGMA fullfsync = ON`);
-  db.run(sql`PRAGMA synchronous = FULL`);
-  db.update(county).set({ configCommit: move.to }).run();
-  db.run(sql`PRAGMA synchronous = NORMAL`);
-  db.run(sql`PRAGMA fullfsync = OFF`);
+  // Now it must stay: the caller goes on with the new version.
+  syncCountyDb(db);
 }
 
 /** Runs `work` in transactions of its own until it says that it is done. */

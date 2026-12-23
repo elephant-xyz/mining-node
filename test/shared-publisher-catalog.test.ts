@@ -236,6 +236,21 @@ test(
   },
 );
 
+test("every catalog commit is synced to disk, since Restate remembers how far it got", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "shared-pub-durable-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  // Whoever closes the file last writes the log into it, also a reader.
+  for (const createIfMissing of [true, true, false]) {
+    const catalog = (await SharedPublisherCatalog.open(work, {
+      createIfMissing,
+    }))!;
+    const db = catalog["db"];
+    assert.equal(db.prepare("PRAGMA synchronous").get()!.synchronous, 2);
+    assert.equal(db.prepare("PRAGMA fullfsync").get()!.fullfsync, 1);
+    catalog.close();
+  }
+});
+
 test("recovers interrupted multi-chunk catalog operations on reopen and rejects reset catalogs against Restate progress", async (t) => {
   const work = await mkdtemp(join(tmpdir(), "shared-pub-crash-"));
   t.after(() => rm(work, { recursive: true, force: true }));

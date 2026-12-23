@@ -19,6 +19,7 @@ import type { ArtifactStore } from "./artifact-store.ts";
 import {
   countyMigrated,
   isCurrentVersion,
+  syncCountyDb,
   type CountyDb,
 } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
@@ -762,14 +763,15 @@ export function recordWorkflow(deps: Deps) {
           };
         });
         if (owned && released)
-          await ctx.run("delete-input", () =>
-            deleteInput(
+          await ctx.run("delete-input", () => {
+            syncCountyDb(db);
+            return deleteInput(
               { db, fips: plan.fips, artifacts: deps.artifacts, verify },
               archiveId,
               c.retryMs,
               now,
-            ),
-          );
+            );
+          });
         return { owned };
       },
     },
@@ -780,7 +782,8 @@ export function recordWorkflow(deps: Deps) {
  * Processes up to `maxRecords` ready records in-process using a bounded
  * concurrency pool, avoiding per-record Restate workflow overhead.
  * Crash recovery relies on SQLite (`records.runs`, `steps`, `publications`)
- * and idempotent `putTransformOutput` / `deleteInput`.
+ * and idempotent `putTransformOutput` / `deleteInput`. Input ZIPs go at the end
+ * of the wave, so that one database sync covers all of them.
  */
 async function drainWave(
   deps: Deps,
@@ -795,6 +798,7 @@ async function drainWave(
   const began = Date.now();
   const stamp = () => now + (Date.now() - began);
   const inFlight = new Map<string, Promise<void>>();
+  const released: string[] = [];
   let started = 0;
   let stop = false;
 
@@ -814,23 +818,33 @@ async function drainWave(
       () => true,
       () => false,
     );
-    const at = stamp();
-    const released = storeResults(
+    const canDelete = storeResults(
       db,
       input,
       archiveId,
       run,
       stillOwned ? results : [],
-      at,
+      stamp(),
     );
-    if (stillOwned && released)
-      await deleteInput(
-        { db, fips: plan.fips, artifacts: deps.artifacts, verify },
-        archiveId,
-        c.retryMs,
-        at,
-      );
+    if (stillOwned && canDelete) released.push(archiveId);
     if (!stillOwned) stop = true;
+  };
+
+  const deleteReleased = async () => {
+    if (!released.length) return;
+    syncCountyDb(db);
+    const cleanup = { db, fips: plan.fips, artifacts: deps.artifacts, verify };
+    const queue = released.values();
+    const deleteQueued = async () => {
+      for (const archiveId of queue)
+        await deleteInput(cleanup, archiveId, c.retryMs, stamp());
+    };
+    // Not Promise.all: a retry must not start while deletions still run.
+    const done = await Promise.allSettled(
+      Array.from({ length: DRAIN_CONCURRENCY }, deleteQueued),
+    );
+    const failed = done.find((d) => d.status === "rejected");
+    if (failed) throw failed.reason;
   };
 
   const fill = () => {
@@ -843,9 +857,14 @@ async function drainWave(
       stop = true;
       return;
     }
-    for (const { archiveId, runs } of nextRecords(db, plan, stamp(), want, [
-      ...inFlight.keys(),
-    ])) {
+    for (const { archiveId, runs } of nextRecords(
+      db,
+      plan,
+      stamp(),
+      want,
+      [...inFlight.keys()],
+      released,
+    )) {
       started++;
       const task = processRecord(archiveId, runs).finally(() => {
         inFlight.delete(archiveId);
@@ -879,6 +898,7 @@ async function drainWave(
     }
   } finally {
     await Promise.allSettled(inFlight.values());
+    await deleteReleased();
   }
   return { processed: started, stop };
 }

@@ -127,7 +127,11 @@ export type PacerSync = {
   clear?: number;
   group?: string;
   groupUntil?: number;
+  challengedAt?: number;
 };
+
+/** A permit outlives the longest request it can cover. */
+export const permitMs = (timeoutMs = 0) => Math.max(300000, timeoutMs + 120000);
 
 function resolvePacingTarget(cfg: Config, county: string, sourceId?: string) {
   const c = cfg.counties[county];
@@ -140,7 +144,7 @@ function resolvePacingTarget(cfg: Config, county: string, sourceId?: string) {
         enabled: c.enabled,
         site: source.site,
         pacing: source.pacing,
-        leaseMs: Math.max(300000, source.timeoutMs + 120000),
+        leaseMs: permitMs(source.timeoutMs),
       };
     } catch {
       return null;
@@ -151,9 +155,7 @@ function resolvePacingTarget(cfg: Config, county: string, sourceId?: string) {
     enabled: c.enabled,
     site: c.site,
     pacing: c.pacing,
-    leaseMs: c.prepare
-      ? Math.max(300000, c.prepare.timeoutMs + 120000)
-      : undefined,
+    leaseMs: permitMs(c.prepare?.timeoutMs),
   };
 }
 // A provider can throttle several independent clerk sites together.
@@ -288,6 +290,13 @@ export function sitePacer(load: () => Promise<Config>) {
             state.count = Math.max(state.count, req.count);
           }
         }
+        if (req.challengedAt !== undefined) {
+          state.challengedAt = Math.max(
+            state.challengedAt ?? 0,
+            req.challengedAt,
+          );
+          ctx.console.warn("Human review required for site", ctx.key);
+        }
         if (req.group && req.groupUntil && req.groupUntil > now)
           await ctx
             .objectClient(providerPacer, req.group)
@@ -306,9 +315,6 @@ export function sitePacer(load: () => Promise<Config>) {
     },
   });
 }
-
-const DAILY_SYNC_EVERY = 25;
-const DAILY_SYNC_MS = 30_000;
 
 async function pacerCall<T>(
   ingress: string,
@@ -330,30 +336,31 @@ async function pacerCall<T>(
   return res.json();
 }
 
+type PendingPostChallenge = {
+  county: string;
+  sourceId?: string;
+  clear: number;
+};
+
 type LocalSiteEntry = {
   state?: State;
   hydratedAt: number;
-  unsyncedDaily: number;
-  lastDailySyncAt: number;
   clear: number;
+  pendingChallenge?: number;
+  pendingGroups?: Map<string, number>;
+  pendingPostChallenges?: Set<PendingPostChallenge>;
 };
 
 /**
  * In-process site pacer that runs the same pure `permit()` / `report()` state
  * machine in memory on the happy path and writes through to Restate `SitePacer`
- * only for durable transitions (challenges, 403/429/503 cooldowns, and periodic
- * `dailyCap` checkpoints).
- *
- * ponytail: local grants are invisible to legacy Restate `acquire` callers
- * (only cooldowns/challenges sync) and a crash can overshoot `dailyCap` by up
- * to `DAILY_SYNC_EVERY - 1`.
+ * only for durable transitions (challenges, 403/429/503 cooldowns, and each
+ * request counted against a configured `dailyCap`). Every request of the node
+ * goes through one instance: the `SitePacer/acquire` handler cannot see the
+ * slots taken here, and stays only because handlers are never removed.
  */
-export function createLocalPacer(
-  ingress: string,
-  starts: Map<string, Promise<number>>,
-  refreshMs = 2_000,
-  dailySyncMs = DAILY_SYNC_MS,
-) {
+export function createLocalPacer(ingress: string, refreshMs = 2_000) {
+  const starts = new Map<string, Promise<number>>();
   const ownPrefix = `lp-${randomUUID().slice(0, 8)}-`;
   const sites = new Map<string, LocalSiteEntry>();
   const providers = new Map<string, { next: number; hydratedAt: number }>();
@@ -366,6 +373,8 @@ export function createLocalPacer(
     }
     const local = entry.state;
     local.next = Math.max(local.next, remote.next);
+    // A challenge can create the local state before the site was ever read.
+    local.gap ??= remote.gap;
     if (remote.challengedAt !== undefined)
       local.challengedAt = Math.max(
         local.challengedAt ?? -Infinity,
@@ -398,12 +407,7 @@ export function createLocalPacer(
   function ensureSite(site: string): Promise<LocalSiteEntry> {
     let entry = sites.get(site);
     if (!entry) {
-      entry = {
-        hydratedAt: 0,
-        unsyncedDaily: 0,
-        lastDailySyncAt: Date.now(),
-        clear: 0,
-      };
+      entry = { hydratedAt: 0, clear: 0 };
       sites.set(site, entry);
     }
     return refresh(entry, async () => {
@@ -432,14 +436,13 @@ export function createLocalPacer(
     });
   }
 
-  async function syncSite(
+  async function syncState(
     site: string,
-    entry: LocalSiteEntry,
+    state: State,
+    clear: number,
     extra?: Partial<PacerSync>,
     timeoutMs = 10_000,
   ) {
-    const state = entry.state;
-    if (!state) return;
     await pacerCall(
       ingress,
       `SitePacer/${site}/sync`,
@@ -448,13 +451,73 @@ export function createLocalPacer(
         gap: state.gap,
         day: state.day,
         count: state.count,
-        clear: entry.clear,
+        clear,
         ...extra,
       },
       timeoutMs,
     );
-    entry.unsyncedDaily = 0;
-    entry.lastDailySyncAt = Date.now();
+  }
+
+  async function flushSite(
+    site: string,
+    entry: LocalSiteEntry,
+    timeoutMs = 10_000,
+  ) {
+    if (entry.state) {
+      const now = Date.now();
+      const groups: Array<[string, number]> = [];
+      if (entry.pendingGroups) {
+        for (const [group, until] of entry.pendingGroups) {
+          if (until <= now) entry.pendingGroups.delete(group);
+          else groups.push([group, until]);
+        }
+      }
+      const challengedAt = entry.pendingChallenge;
+      const first = groups[0];
+      await syncState(
+        site,
+        entry.state,
+        entry.clear,
+        {
+          ...(challengedAt !== undefined ? { challengedAt } : {}),
+          ...(first ? { group: first[0], groupUntil: first[1] } : {}),
+        },
+        timeoutMs,
+      );
+      if (challengedAt !== undefined && entry.pendingChallenge === challengedAt)
+        delete entry.pendingChallenge;
+      if (first && entry.pendingGroups?.get(first[0]) === first[1])
+        entry.pendingGroups.delete(first[0]);
+      for (const [group, groupUntil] of groups.slice(1)) {
+        await syncState(
+          site,
+          entry.state,
+          entry.clear,
+          { group, groupUntil },
+          timeoutMs,
+        );
+        if (entry.pendingGroups?.get(group) === groupUntil)
+          entry.pendingGroups.delete(group);
+      }
+    }
+    if (entry.pendingPostChallenges?.size) {
+      for (const pending of entry.pendingPostChallenges) {
+        const accepted = await pacerCall<boolean>(
+          ingress,
+          `SitePacer/${site}/challenge`,
+          pending,
+          timeoutMs,
+        );
+        entry.pendingPostChallenges.delete(pending);
+        if (accepted) {
+          entry.state ??= { leases: {}, next: 0, day: 0, count: 0 };
+          entry.state.challengedAt = Math.max(
+            entry.state.challengedAt ?? -Infinity,
+            pending.clear,
+          );
+        }
+      }
+    }
   }
 
   return {
@@ -462,17 +525,20 @@ export function createLocalPacer(
       c: PacingTarget,
       verify: () => Promise<void>,
     ): Gate & { blocked: boolean } {
-      const payload = { county: c.county, sourceId: c.sourceId };
+      const held = new Set<string>();
       return {
         blocked: false,
         async acquire() {
           this.blocked = true;
+          // A late answer from Restate can compress the gap between actual starts.
+          // Queue only admission for this site. Downloads still run in parallel.
+          // Queue by site as well as by group: a site can join or leave a group.
           const group = c.pacing.group;
-          const key = group ? "group:" + group.name : c.site;
-          const previous = starts.get(key);
+          const keys = [c.site, ...(group ? ["group:" + group.name] : [])];
+          const previous = keys.map((key) => starts.get(key) ?? 0);
           const turn = Promise.withResolvers<number>();
-          starts.set(key, turn.promise);
-          let next = (await previous) ?? 0;
+          for (const key of keys) starts.set(key, turn.promise);
+          let next = Math.max(...(await Promise.all(previous)));
           try {
             let delay = next - performance.now();
             for (;;) {
@@ -484,38 +550,58 @@ export function createLocalPacer(
                 group ? ensureProvider(group.name) : Promise.resolve(undefined),
               ]);
               entry.clear = Math.max(entry.clear, c.pacing.clearChallenge);
+              if (
+                entry.pendingPostChallenges &&
+                [...entry.pendingPostChallenges].some(
+                  (p) => c.pacing.clearChallenge <= p.clear,
+                )
+              )
+                throw Error("Site paused");
               const now = Date.now();
+              const leaseId = ownPrefix + randomUUID();
+              const decide = (state?: State) =>
+                permit(state, c.pacing, now, leaseId, c.leaseMs);
+              // Save the count before granting, so a crash cannot forget it.
+              // The grant itself is decided afterwards: a cooldown or a
+              // challenge can arrive during the call.
+              // ponytail: a request stopped that way can still use up one of the
+              // day's quota; add a refund to SitePacer/sync if that matters.
+              if (
+                c.pacing.dailyCap !== undefined &&
+                !(provider && provider.next > now)
+              ) {
+                const { state, id } = decide(structuredClone(entry.state));
+                if (id) {
+                  // The gap can change meanwhile, and this one would undo it.
+                  await syncState(c.site, state, entry.clear, {
+                    gap: undefined,
+                  });
+                  // Past midnight it has to be counted for the new day.
+                  if (state.day !== Math.floor(Date.now() / 86400000)) {
+                    delay = 0;
+                    continue;
+                  }
+                }
+              }
+              if (
+                entry.pendingPostChallenges &&
+                [...entry.pendingPostChallenges].some(
+                  (p) => c.pacing.clearChallenge <= p.clear,
+                )
+              )
+                throw Error("Site paused");
               if (provider && provider.next > now) {
                 delay = provider.next - now;
                 continue;
               }
-              const leaseId = ownPrefix + randomUUID();
-              const { state, ...decision } = permit(
-                entry.state,
-                c.pacing,
-                now,
-                leaseId,
-                c.leaseMs,
-              );
+              const { state, ...decision } = decide(entry.state);
               entry.state = state;
               if (decision.id) {
-                if (provider && group) {
-                  provider.next = now + (decision.gap ?? c.pacing.minGapMs);
-                  (state.groups ??= {})[decision.id] = group.name;
-                }
-                if (c.pacing.dailyCap !== undefined) {
-                  entry.unsyncedDaily++;
-                  if (
-                    entry.unsyncedDaily >= DAILY_SYNC_EVERY ||
-                    now - entry.lastDailySyncAt >= dailySyncMs ||
-                    state.count >= c.pacing.dailyCap
-                  )
-                    await syncSite(c.site, entry).catch((e) =>
-                      console.warn("Pacer sync failed:", String(e)),
-                    );
-                }
-                next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
+                const gap = decision.gap ?? c.pacing.minGapMs;
+                if (provider) provider.next = now + gap;
+                next = performance.now() + gap;
                 this.blocked = false;
+                held.add(decision.id);
                 return decision.id;
               }
               if (decision.blocked) throw Error("Site paused");
@@ -528,122 +614,74 @@ export function createLocalPacer(
         async release(id, status, retryAfter) {
           if (status === 429 || (status === 503 && retryAfter))
             this.blocked = true;
+          held.delete(id);
           const entry = sites.get(c.site);
           if (!entry?.state?.leases[id]) return;
           const now = Date.now();
-          const group = entry.state.groups?.[id];
+          const group = c.pacing.group?.name;
           const until = cooldown(status, now, retryAfter);
           report(entry.state, id, status, now, retryAfter);
           if (until > now) {
             if (group) {
               const provider = providers.get(group);
               if (provider) provider.next = Math.max(provider.next, until);
+              const pending = (entry.pendingGroups ??= new Map());
+              pending.set(group, Math.max(pending.get(group) ?? 0, until));
             }
-            await syncSite(
-              c.site,
-              entry,
-              group ? { group, groupUntil: until } : undefined,
-            );
+            await flushSite(c.site, entry);
           }
         },
         async challenge() {
           this.blocked = true;
-          const entry = sites.get(c.site);
-          if (entry) {
-            const clear = Math.max(entry.clear, c.pacing.clearChallenge);
-            entry.clear = clear;
-            entry.state ??= {
-              leases: {},
-              next: 0,
-              day: Math.floor(Date.now() / 86400000),
-              count: 0,
-            };
-            entry.state.challengedAt = Math.max(
-              entry.state.challengedAt ?? -Infinity,
-              clear,
+          let entry = sites.get(c.site);
+          // The site met by an admitted request is on hold, even if the county
+          // was cleared or moved since. Later reports have to fit its settings.
+          if (entry?.state && held.size) {
+            const { state, clear } = entry;
+            state.challengedAt = Math.max(state.challengedAt ?? 0, clear);
+            entry.pendingChallenge = Math.max(
+              entry.pendingChallenge ?? -Infinity,
+              state.challengedAt,
             );
+            return flushSite(c.site, entry);
           }
-          if (
-            !(await pacerCall(ingress, `SitePacer/${c.site}/challenge`, {
-              ...payload,
-              clear: c.pacing.clearChallenge,
-            }))
-          )
-            throw Error("Challenge could not be recorded");
+          const clear = c.pacing.clearChallenge;
+          if (!entry) {
+            entry = { hydratedAt: 0, clear: 0 };
+            sites.set(c.site, entry);
+          }
+          const pending: PendingPostChallenge = {
+            county: c.county,
+            sourceId: c.sourceId,
+            clear,
+          };
+          // Hold locally while recording so another gate cannot slip through on
+          // a transient Restate failure; release only on explicit stale reject.
+          (entry.pendingPostChallenges ??= new Set()).add(pending);
+          const accepted = await pacerCall<boolean>(
+            ingress,
+            `SitePacer/${c.site}/challenge`,
+            pending,
+          );
+          entry.pendingPostChallenges.delete(pending);
+          if (!accepted) throw Error("Challenge could not be recorded");
+          entry.state ??= { leases: {}, next: 0, day: 0, count: 0 };
+          const { challengedAt = 0 } = entry.state;
+          entry.state.challengedAt = Math.max(challengedAt, clear);
         },
       };
     },
     async close() {
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         [...sites.entries()].map(([site, entry]) =>
-          syncSite(site, entry, undefined, 3_000),
+          flushSite(site, entry, 3_000),
         ),
       );
-    },
-  };
-}
-
-export function requestGate(
-  ingress: string,
-  c: PacingTarget,
-  verify: () => Promise<void>,
-  starts: Map<string, Promise<number>>,
-): Gate & { blocked: boolean } {
-  const payload = { county: c.county, sourceId: c.sourceId };
-  const post = <T>(method: string, body: object) =>
-    pacerCall<T>(ingress, `SitePacer/${c.site}/${method}`, body);
-  let current: string | undefined;
-  return {
-    blocked: false,
-    async acquire() {
-      this.blocked = true;
-      // A late permit response can compress the gap between actual starts.
-      // Queue only admission for this site. Downloads still run in parallel.
-      const group = c.pacing.group;
-      const key = group ? "group:" + group.name : c.site;
-      const previous = starts.get(key);
-      const turn = Promise.withResolvers<number>();
-      starts.set(key, turn.promise);
-      let next = (await previous) ?? 0;
-      try {
-        let delay = next - performance.now();
-        for (;;) {
-          if (delay > 15000) throw Error("Site paused");
-          if (delay > 0) await wait(Math.ceil(delay));
-          await verify();
-          const decision = await post<{
-            id?: string;
-            wait?: number;
-            gap?: number;
-          }>("acquire", payload);
-          if (decision.id) {
-            next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
-            current = decision.id;
-            this.blocked = false;
-            return current;
-          }
-          delay = decision.wait ?? Infinity;
-        }
-      } finally {
-        turn.resolve(next);
-      }
-    },
-    async release(id, status, retryAfter) {
-      if (status === 429 || (status === 503 && retryAfter)) this.blocked = true;
-      if (current === id) current = undefined;
-      await post("release", { id, status, retryAfter });
-    },
-    async challenge() {
-      this.blocked = true;
-      if (
-        !(await post(
-          "challenge",
-          current
-            ? { id: current }
-            : { ...payload, clear: c.pacing.clearChallenge },
-        ))
-      )
-        throw Error("Challenge could not be recorded");
+      const errors = results.flatMap((res) =>
+        res.status === "rejected" ? [res.reason] : [],
+      );
+      if (errors.length)
+        throw new AggregateError(errors, "Failed to flush pacer state");
     },
   };
 }

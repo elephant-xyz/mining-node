@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -220,6 +221,7 @@ export function createRuntimeHarness(
         return durable(pass());
       },
       request: () => ({ id: "inv", headers: new Map() }),
+      console: { warn() {} },
       objectClient: makeClient(false),
       workflowClient: makeClient(false),
       objectSendClient: makeClient(true),
@@ -1019,6 +1021,19 @@ export const crash = (error: string) => ({
   ok: false as const,
   report: { error },
 });
+
+/** Calls `onSync` after each syncCountyDb(), before its caller goes on. */
+export function watchSyncs(t: TestContext, onSync: () => void) {
+  const { exec } = DatabaseSync.prototype;
+  return t.mock.method(
+    DatabaseSync.prototype,
+    "exec",
+    function (this: DatabaseSync, sql: string) {
+      exec.call(this, sql);
+      if (sql.includes("PRAGMA user_version = 0")) onSync();
+    },
+  );
+}
 
 /** Reads what a test node stored for its records. */
 export const countyRows = (db: CountyDb) => ({

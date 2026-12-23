@@ -24,11 +24,13 @@ export type CountyDb = ReturnType<typeof openCountyDb>;
 
 const BACKUPS_KEPT = 3;
 // WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
-// on the event loop for every record commit.
-const WAL_NORMAL = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
-// macOS needs fullfsync for a one-off schema upgrade commit to survive power loss.
-const DURABLE =
-  "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// on the event loop for every record commit. Moving the log into the file is
+// rare and overwrites the log, so macOS needs the full sync there.
+const WAL_NORMAL =
+  "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON;";
+const SYNC = "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// For commits that must survive power loss. macOS needs fullfsync for that.
+export const DURABLE = "PRAGMA journal_mode = WAL; " + SYNC;
 
 const countyDbPath = (root: string, fips: string) =>
   join(root, "counties", fips + ".sqlite");
@@ -67,6 +69,36 @@ export function isCurrentVersion(
 ): boolean {
   const row = db.select({ now: county.configCommit }).from(county).get();
   return !row?.now || row.now === configCommit;
+}
+
+/**
+ * Puts everything committed so far on disk, where a power cut cannot undo it.
+ * Call it before deleting files that the stored results were made from.
+ *
+ * SQLite syncs the log when a commit adds to it, so this has to write. Updating
+ * a row to what it already holds adds nothing, but setting user_version, which
+ * nothing else uses, always does. A passive checkpoint is no substitute: it
+ * skips the sync, without saying so, while another connection is reading.
+ */
+export function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
+  let syncError: unknown;
+  let failed = false;
+  try {
+    $client.exec(SYNC + " PRAGMA user_version = 0;");
+  } catch (e) {
+    failed = true;
+    syncError = e;
+  }
+  try {
+    $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
+  } catch (restoreError) {
+    if (!failed) throw restoreError;
+    throw new AggregateError(
+      [syncError, restoreError],
+      `${syncError instanceof Error ? syncError.message : String(syncError)} (also failed to restore NORMAL durability)`,
+    );
+  }
+  if (failed) throw syncError;
 }
 
 /** Opens the county's database, creating it on first use. */
@@ -134,6 +166,8 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
   });
   try {
     const applied = appliedMigrations(client);
+    // Also when nothing changes: closing it moves a leftover log into the file.
+    client.exec(DURABLE);
     if (isCurrent(applied)) return;
     const backups = join(dir, "backups");
     mkdirSync(backups, { recursive: true });
@@ -141,7 +175,6 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
     // backup instead of filling the disk.
     const saved = join(backups, `${fips}-${applied.at(-1)}.sqlite`);
     await backUp(client, saved, probe);
-    client.exec(DURABLE);
     applyMigrations(client);
     removeOldBackups(backups, fips);
     console.log(`County database ${fips} updated, previous copy in ${saved}`);

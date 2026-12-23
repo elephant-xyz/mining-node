@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chmod, lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { eq, inArray } from "drizzle-orm";
@@ -42,6 +43,7 @@ import {
   seedRecords,
   setupSharedNode,
   tmpRoot,
+  watchSyncs,
   writeOwner,
   type HarnessHooks,
 } from "./shared-input-harness.ts";
@@ -88,7 +90,13 @@ async function pinal(
       seedRecords(root, db, plan, rows, options),
     ...rows,
     zip: (archiveId: string) => join(root, rows.record(archiveId).location),
+    releaseState: (archiveId: string) => [
+      rows.step(archiveId, "tax").status,
+      rows.record(archiveId).cleanupPhase,
+      existsSync(join(root, rows.record(archiveId).location)),
+    ],
     feed: () => h.invoke("RecordFeeder", plan.fips, "run", { c, plan }),
+    drain: () => h.invoke("RecordFeeder", plan.fips, "drain", { c, plan }),
   };
 }
 
@@ -477,7 +485,7 @@ test("a killed workflow neither stops the feeder nor blocks its own record", asy
   assert.equal(n.outputs("Tax").length, 3);
 });
 
-test("an input ZIP is deleted once every reader has completed or skipped", async (t) => {
+test("an input ZIP is deleted once every reader has completed or skipped and that is synced", async (t) => {
   const { cli } = transformCli((transform, row, args) =>
     transform === "sales_history"
       ? outcome(args, "skipped", "NO_QUALIFYING_SALE")
@@ -487,9 +495,12 @@ test("an input ZIP is deleted once every reader has completed or skipped", async
   );
   const n = await pinal(t, cli);
   const [done, rejected] = await n.seed(["P-1", "P-2"]);
+  const synced: unknown[] = [];
+  watchSyncs(t, () => synced.push(n.releaseState(done)));
 
   await n.feed();
 
+  assert.deepEqual(synced, [["completed", "deleting", true]]);
   assert.equal(n.record(done).cleanupPhase, "deleted");
   assert.equal(n.record(done).cleanupAttempt, 1);
   assert.equal(n.record(done).cleanupAlreadyMissing, false);
@@ -1068,6 +1079,60 @@ test("RecordFeeder/drain processes records inline without invoking RecordWorkflo
     assert.equal(n.record(id).cleanupPhase, "deleted");
     assert.equal(existsSync(n.zip(id)), false);
   }
+});
+
+test("RecordFeeder/drain syncs the database once per wave, after storing results and before deleting any input", async (t) => {
+  const { cli } = transformCli((transform, row, args) =>
+    transform === "tax" && row === "kept"
+      ? outcome(args, "rejected", "NO_HOUSE_NUMBER")
+      : undefined,
+  );
+  const n = await pinal(t, cli);
+  const seen: unknown[] = [];
+  let ids: string[] = [];
+  watchSyncs(t, () => seen.push(ids.map(n.releaseState)));
+
+  const [kept] = await n.seed(["kept"]);
+  await n.drain();
+  assert.equal(n.step(kept, "tax").status, "rejected");
+  assert.deepEqual(seen, [], "nothing to delete needs no sync");
+
+  ids = await n.seed(
+    Array.from({ length: DRAIN_CONCURRENCY + 4 }, (_, i) => "P-" + i),
+    { firstIndex: 2 },
+  );
+  await n.drain();
+  assert.deepEqual(seen, [ids.map(() => ["completed", "deleting", true])]);
+  for (const id of ids) {
+    assert.equal(n.record(id).cleanupPhase, "deleted");
+    assert.equal(n.record(id).runs, 1);
+    assert.equal(existsSync(n.zip(id)), false);
+  }
+  assert.equal(existsSync(n.zip(kept)), true);
+});
+
+test("RecordFeeder/drain ends no wave while its deletions still run, even if one of them breaks", async (t) => {
+  const n = await pinal(t, transformCli().cli);
+  const ids = await n.seed(
+    Array.from({ length: DRAIN_CONCURRENCY + 4 }, (_, i) => "P-" + i),
+  );
+  const left = () => ids.filter((id) => existsSync(n.zip(id))).length;
+  const syncs = watchSyncs(t, () => {
+    syncs.mock.restore();
+    // The next query is the first one of the first deletion.
+    const prepare = t.mock.method(DatabaseSync.prototype, "prepare", () => {
+      prepare.mock.restore();
+      throw Error("disk I/O error");
+    });
+  });
+
+  await assert.rejects(n.drain, (e: Error) =>
+    /disk I\/O error/.test(String(e.cause ?? e)),
+  );
+  assert.equal(left(), 1);
+
+  await n.drain();
+  assert.equal(left(), 0);
 });
 
 test("RecordFeeder/drain pauses a blocked transform immediately mid-wave while completing siblings", async (t) => {

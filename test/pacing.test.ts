@@ -1,15 +1,25 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import AdmZip from "adm-zip";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
-import { readConfig, type County } from "../src/config.ts";
+import { readConfig, type PacingPolicy } from "../src/config.ts";
 import {
   createLocalPacer,
   permit,
   providerPacer,
   report,
-  requestGate,
   sitePacer,
+  type SiteState,
 } from "../src/pacer.ts";
+import { services } from "../src/services.ts";
+import {
+  createRuntimeHarness,
+  sha256,
+  tmpRoot,
+  type ServiceDef,
+} from "./shared-input-harness.ts";
 
 const policy = {
   minGapMs: 100,
@@ -184,25 +194,6 @@ test("a rolled-back county policy cannot lower an existing hold", async () => {
   });
 });
 
-test("a challenge during release records the hold without relying on the retiring permit", async (t) => {
-  const calls: unknown[] = [];
-  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    calls.push([url.split("/").at(-1), JSON.parse(String(init.body))]);
-    return Response.json({ id: "last" });
-  });
-  const gate = requestGate(
-    "http://localhost",
-    { county: "a", site: "x", pacing: policy } as County,
-    async () => {},
-    new Map(),
-  );
-  const id = await gate.acquire();
-  await Promise.all([gate.release(id, 200), gate.challenge()]);
-  assert.deepEqual(calls.at(-1), ["challenge", { county: "a", clear: 0 }]);
-  assert.equal(calls.length, 3);
-  assert.equal(gate.blocked, true);
-});
-
 test("expired and released leases discard their provider assignments", () => {
   const { state } = permit(undefined, policy, 0, "old");
   const tracked = {
@@ -375,50 +366,27 @@ test("a site with no configured gap starts at one second", () => {
   assert.equal(permit(undefined, cfg.counties.a.pacing, 0, "a").gap, 1000);
 });
 
-test("local admission waits the gap the pacer granted", async (t) => {
-  const grants = [
-    { id: "a", gap: 40 },
-    { id: "b", gap: 40 },
-  ];
-  t.mock.method(globalThis, "fetch", async (url: string) =>
-    Response.json(url.endsWith("/acquire") ? grants.shift() : true),
-  );
-  const gate = requestGate(
-    "http://localhost",
-    {
-      county: "a",
-      site: "x",
-      pacing: { ...policy, minGapMs: 5000 },
-    } as County,
-    async () => {},
-    new Map(),
-  );
-  const begun = performance.now();
-  await gate.acquire();
-  await gate.acquire();
-  const spent = performance.now() - begun;
-  assert.ok(spent >= 35 && spent < 2000, "waited " + spent);
-});
-
-test("local admission reads a zero gap and a zero wait as no delay", async (t) => {
-  const answers = [{ id: "a", gap: 0 }, { wait: 0 }, { id: "b", gap: 0 }];
-  t.mock.method(globalThis, "fetch", async () =>
-    Response.json(answers.shift()),
-  );
-  const gate = requestGate(
-    "http://localhost",
-    {
-      county: "a",
-      site: "x",
-      pacing: { ...policy, minGapMs: 5000 },
-    } as County,
-    async () => {},
-    new Map(),
-  );
-  const begun = performance.now();
-  assert.equal(await gate.acquire(), "a");
-  assert.equal(await gate.acquire(), "b");
-  assert.ok(performance.now() - begun < 2000);
+test("admission waits the gap the site has learned, not the configured one", async (t) => {
+  for (const [gap, least] of [
+    [40, 35],
+    [0, 0],
+  ]) {
+    const saved = { leases: {}, next: 0, day: 0, count: 0, gap };
+    t.mock.method(globalThis, "fetch", async () => Response.json(saved));
+    const gate = createLocalPacer("http://localhost").gate(
+      {
+        county: "a",
+        site: "x",
+        pacing: { minGapMs: 5000, concurrency: 2, clearChallenge: 0 },
+      },
+      async () => {},
+    );
+    const begun = performance.now();
+    await gate.acquire();
+    await gate.acquire();
+    const spent = performance.now() - begun;
+    assert.ok(spent >= least && spent < 2000, "waited " + spent);
+  }
 });
 
 test("SitePacer.sync merges cooldown, daily count, gap, and provider group cooldown monotonically", async () => {
@@ -473,13 +441,13 @@ test("SitePacer.sync merges cooldown, daily count, gap, and provider group coold
   assert.equal(st?.count, 1);
 });
 
-test("createLocalPacer hydrates once, runs happy path in memory with zero per-request RPCs, and shares slots across sources", async (t) => {
+test("createLocalPacer hydrates once, runs happy path in memory with zero per-request RPCs, and shares slots across sources and counties", async (t) => {
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
     calls.push(url);
     return Response.json(null);
   });
-  const local = createLocalPacer("http://localhost", new Map(), 60_000);
+  const local = createLocalPacer("http://localhost", 60_000);
   const targetA = {
     county: "pinal",
     sourceId: "assessor",
@@ -489,13 +457,17 @@ test("createLocalPacer hydrates once, runs happy path in memory with zero per-re
   const targetB = { ...targetA, sourceId: "permits" };
   const gateA = local.gate(targetA, async () => {});
   const gateB = local.gate(targetB, async () => {});
+  const countyGate = local.gate(
+    { ...targetA, county: "other", sourceId: undefined },
+    async () => {},
+  );
 
   const id1 = await gateA.acquire();
   const id2 = await gateB.acquire();
   assert.notEqual(id1, id2);
   // Third concurrent permit waits until one releases.
   let thirdDone = false;
-  const third = gateA.acquire().then((id) => {
+  const third = countyGate.acquire().then((id) => {
     thirdDone = true;
     return id;
   });
@@ -505,7 +477,7 @@ test("createLocalPacer hydrates once, runs happy path in memory with zero per-re
   const id3 = await third;
   assert.equal(thirdDone, true);
   await gateB.release(id2, 200);
-  await gateA.release(id3, 200);
+  await countyGate.release(id3, 200);
 
   for (let i = 0; i < 8; i++) {
     const id = await gateA.acquire();
@@ -540,7 +512,7 @@ test("createLocalPacer preserves hydrated crashed leases and writes through 429 
       return Response.json(true);
     },
   );
-  const local = createLocalPacer("http://localhost", new Map(), 60_000);
+  const local = createLocalPacer("http://localhost", 60_000);
   const target = {
     county: "pinal",
     sourceId: "assessor",
@@ -583,7 +555,7 @@ test("createLocalPacer preserves hydrated crashed leases and writes through 429 
   });
 });
 
-test("createLocalPacer picks up external Restate cooldowns after refreshMs and flushes dailyCap on close", async (t) => {
+test("createLocalPacer picks up external Restate cooldowns after refreshMs and flushes the daily count on close", async (t) => {
   const posts: Array<[string, unknown]> = [];
   let remoteSite: unknown = null;
   let statusCalls = 0;
@@ -602,12 +574,12 @@ test("createLocalPacer picks up external Restate cooldowns after refreshMs and f
       return Response.json(true);
     },
   );
-  const local = createLocalPacer("http://localhost", new Map(), 30);
+  const local = createLocalPacer("http://localhost", 30);
   const target = {
     county: "pinal",
     sourceId: "assessor",
     site: "capped",
-    pacing: { minGapMs: 0, concurrency: 1, dailyCap: 50, clearChallenge: 0 },
+    pacing: { minGapMs: 0, concurrency: 1, clearChallenge: 0 },
   };
   const gate = local.gate(target, async () => {});
   const id = await gate.acquire();
@@ -626,7 +598,7 @@ test("createLocalPacer picks up external Restate cooldowns after refreshMs and f
   await assert.rejects(() => gate.acquire(), /Site paused/);
   assert.equal(statusCalls, 2);
 
-  // close() flushes dirty dailyCap count to SitePacer/sync.
+  // close() flushes the daily count to SitePacer/sync.
   await local.close();
   assert.equal(posts.length, 1);
   assert.equal(posts[0][0], "/SitePacer/capped/sync");
@@ -639,7 +611,7 @@ test("createLocalPacer fails closed when Restate status hydration is unavailable
     "fetch",
     async () => new Response("down", { status: 503 }),
   );
-  const local = createLocalPacer("http://localhost", new Map());
+  const local = createLocalPacer("http://localhost");
   const gate = local.gate(
     {
       county: "pinal",
@@ -652,58 +624,430 @@ test("createLocalPacer fails closed when Restate status hydration is unavailable
   await assert.rejects(() => gate.acquire(), /Pacer unavailable/);
 });
 
-test("createLocalPacer writes through immediately on reaching dailyCap, tolerates checkpoint failures without leaking permits, checkpoints on timer, and clears released foreign leases", async (t) => {
-  const posts: Array<[string, unknown]> = [];
-  let failSync = true;
-  const now = Date.now();
-  const day = Math.floor(now / 86400000);
-  let remoteSite: unknown = {
-    leases: { foreign: now + 60_000 },
-    next: 0,
-    day,
-    count: 0,
-  };
+/** Routes the pacer's calls to the real SitePacer and ProviderPacer handlers. */
+function fakeRestate(t: TestContext) {
+  const { invoke } = createRuntimeHarness([
+    sitePacer(readTestConfig),
+    providerPacer,
+  ] as unknown as ServiceDef[]);
+  const calls: string[] = [];
+  const hooks: { before?: (call: string) => unknown } = {};
+  // The clock runs on from midday: a wait must not reach the next day's quota.
+  const clock = Date.now;
+  const shift = 43200000 - (clock() % 86400000);
+  t.mock.method(Date, "now", () => clock() + shift);
   t.mock.method(
     globalThis,
     "fetch",
-    async (url: string, init?: RequestInit) => {
-      if (url.endsWith("/status")) return Response.json(remoteSite);
-      if (failSync) return new Response("err", { status: 503 });
-      posts.push([
-        url.replace("http://localhost", ""),
-        init?.body ? JSON.parse(String(init.body)) : null,
-      ]);
-      return Response.json(true);
+    async (url: string | URL, init?: RequestInit) => {
+      if (url instanceof URL) return new Response("a page of the county");
+      const call = url.replace("http://localhost/", "");
+      const [service, key, method] = call.split("/");
+      calls.push(call);
+      await hooks.before?.(call);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      return Response.json((await invoke(service, key, method, body)) ?? null);
     },
   );
-  const local = createLocalPacer("http://localhost", new Map(), 20, 25);
-  const target = {
-    county: "pinal",
-    sourceId: "assessor",
-    site: "shared",
-    pacing: { minGapMs: 0, concurrency: 2, dailyCap: 2, clearChallenge: 0 },
+  return {
+    hooks,
+    pacer: () => createLocalPacer("http://localhost"),
+    writes: () => calls.filter((call) => !call.endsWith("/status")),
+    site: (key: string) => invoke<SiteState | null>("SitePacer", key, "status"),
   };
-  const gate = local.gate(target, async () => {});
+}
+const readTestConfig = async () =>
+  readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/data" },
+      counties: { a: { ...county, site: "x", pacing: { clearChallenge: 1 } } },
+    }),
+  );
+const open = { minGapMs: 0, concurrency: 1, clearChallenge: 0 };
+const ready = async () => {};
 
-  // Wait >25ms so the first grant triggers the timer-based daily checkpoint.
-  await new Promise((r) => setTimeout(r, 30));
-  // Sync fails (503) — permit must still be returned and NOT leaked.
-  const id1 = await gate.acquire();
-  assert.ok(id1);
-  await gate.release(id1, 200);
+test("concurrent requests and crashes of counties and sources never exceed a configured dailyCap", async (t) => {
+  const restate = fakeRestate(t);
+  const target = {
+    county: "a",
+    site: "x",
+    pacing: { ...open, concurrency: 9, dailyCap: 5 },
+  };
+  const source = { ...target, county: "b", sourceId: "s" };
+  let granted = 0;
+  // Each pacer is dropped without close(), as in a crash.
+  for (const wanted of [1, 2, 9]) {
+    const pacer = restate.pacer();
+    await Promise.all(
+      Array.from({ length: wanted }, async (_, i) => {
+        const id = await pacer
+          .gate(i % 2 ? source : target, ready)
+          .acquire()
+          .catch((e) => assert.match(String(e), /Site paused/));
+        if (!id) return;
+        granted++;
+        const saved = (await restate.site("x"))?.count ?? 0;
+        assert.ok(saved >= granted, `${granted} granted, ${saved} saved`);
+      }),
+    );
+  }
+  assert.equal(granted, 5);
+  assert.equal((await restate.site("x"))?.count, 5);
 
-  // Foreign lease is released remotely; after refreshMs it must not block our slots.
-  remoteSite = { leases: {}, next: 0, day, count: 0 };
-  failSync = false;
-  await new Promise((r) => setTimeout(r, 30));
+  // The next day starts from zero, also for a pacer that saw the last one.
+  const pacer = restate.pacer();
+  await assert.rejects(pacer.gate(target, ready).acquire(), /Site paused/);
+  const tomorrow = Date.now() + 86400000;
+  t.mock.method(Date, "now", () => tomorrow);
+  await pacer.gate(target, ready).acquire();
+  const { day, count } = (await restate.site("x"))!;
+  assert.deepEqual([day, count], [Math.floor(tomorrow / 86400000), 1]);
+});
 
-  // Second grant reaches dailyCap (2/2) and writes next=tomorrow through immediately.
-  const id2 = await gate.acquire();
-  assert.ok(id2);
-  assert.equal(posts.length, 1);
-  assert.equal(posts[0][0], "/SitePacer/shared/sync");
-  const body = posts[0][1] as { count: number; next: number };
-  assert.equal(body.count, 2);
-  assert.ok(body.next >= (day + 1) * 86400000);
-  await gate.release(id2, 200);
+test("a request counted before midnight but granted after it counts for the new day", async (t) => {
+  const restate = fakeRestate(t);
+  const midnight = (Math.floor(Date.now() / 86400000) + 1) * 86400000;
+  let now = midnight - 5;
+  t.mock.method(Date, "now", () => now);
+  restate.hooks.before = (call) => {
+    if (call.endsWith("/sync")) now = midnight + 10;
+  };
+  const pacing = { ...open, concurrency: 2, dailyCap: 1 };
+  const gate = restate.pacer().gate({ county: "a", site: "x", pacing }, ready);
+  await gate.acquire();
+  const { day, count } = (await restate.site("x"))!;
+  assert.deepEqual([day, count], [midnight / 86400000, 1]);
+  await assert.rejects(gate.acquire(), /Site paused/);
+});
+
+test("a hold from an earlier day pauses a site with a dailyCap", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ leases: {}, next: 0, day: 0, count: 0, challengedAt: 0 }),
+  );
+  let asked = 0;
+  const gate = createLocalPacer("http://localhost").gate(
+    { county: "a", site: "x", pacing: { ...open, dailyCap: 1 } },
+    async () => assert.equal(++asked, 1),
+  );
+  await assert.rejects(gate.acquire(), /Site paused/);
+});
+
+test("requests on a site that joins a provider group are still counted one by one", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  const pacing = { ...open, concurrency: 9, dailyCap: 2 };
+  const target = { county: "a", site: "x", pacing };
+  const grouped = { ...target, pacing: { ...pacing, group: { name: "g" } } };
+  await Promise.all(
+    [target, grouped].map((c) => pacer.gate(c, ready).acquire()),
+  );
+  assert.equal((await restate.site("x"))?.count, 2);
+});
+
+test("a slot taken through Restate is free again once Restate says so", async (t) => {
+  let leases: Record<string, number> = { other: Date.now() + 60_000 };
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ leases, next: 0, day: 0, count: 0 }),
+  );
+  const target = { county: "a", site: "x", pacing: open };
+  const gate = createLocalPacer("http://localhost", 20).gate(target, ready);
+  setTimeout(() => (leases = {}), 40);
+  const begun = performance.now();
+  await gate.acquire();
+  assert.ok(performance.now() - begun >= 35);
+});
+
+test("a request that cannot be counted is refused without using up a slot or the quota", async (t) => {
+  const restate = fakeRestate(t);
+  const pacing = { ...open, dailyCap: 1 };
+  const gate = restate.pacer().gate({ county: "a", site: "x", pacing }, ready);
+  restate.hooks.before = (call) => {
+    if (call.endsWith("/sync")) throw Error("Restate is down");
+  };
+  await assert.rejects(gate.acquire(), /Restate is down/);
+  assert.equal(gate.blocked, true);
+  delete restate.hooks.before;
+  assert.ok(await gate.acquire());
+  // The last request of the day also tells the fleet to wait until tomorrow.
+  const saved = (await restate.site("x"))!;
+  assert.equal(saved.count, 1);
+  assert.equal(saved.next, (saved.day + 1) * 86400000);
+});
+
+test("a hold that arrives while a request is being counted stops that request", async (t) => {
+  for (const hold of ["cooldown", "group cooldown", "challenge"]) {
+    const restate = fakeRestate(t);
+    const pacer = restate.pacer();
+    const pacing = {
+      ...open,
+      clearChallenge: 1, // As in readTestConfig.
+      concurrency: 2,
+      dailyCap: 9,
+      group: { name: "g" },
+    };
+    const gate = (site: string) =>
+      pacer.gate({ county: "a", site, pacing }, ready);
+    const other = gate(hold === "group cooldown" ? "y" : "x");
+    const id = await other.acquire();
+    restate.hooks.before = async (call) => {
+      if (call !== "SitePacer/x/sync") return;
+      delete restate.hooks.before;
+      if (hold === "challenge") await other.challenge();
+      else await other.release(id, 429);
+    };
+    await assert.rejects(gate("x").acquire(), /Site paused/, hold);
+    const saved = await restate.site("x");
+    if (hold === "challenge") assert.equal(saved?.challengedAt, 1);
+    if (hold === "cooldown") assert.equal(saved?.gap, 500);
+  }
+});
+
+test("a county that searches by itself is paced in the process, like a source", async (t) => {
+  const restate = fakeRestate(t);
+  const root = await tmpRoot(t, "pacing-");
+  const zip = new AdmZip();
+  zip.addFile(
+    "handler.js",
+    Buffer.from(`
+    export async function open() {}
+    export async function list({ tools }) {
+      await tools.http.request({ url: "https://example.org/list" });
+      return { rows: [], truncated: false, portalTotal: 0 };
+    }`),
+  );
+  const packagePath = join(root, "handler.zip");
+  const bytes = zip.toBuffer();
+  await writeFile(packagePath, bytes);
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      counties: {
+        a: {
+          ...county,
+          site: "x",
+          packagePath,
+          sha256: sha256(bytes),
+          pacing: open,
+        },
+      },
+    }),
+  );
+  const runtime = services(cfg, "http://localhost", async () => cfg, { root });
+  t.after(() => runtime.close());
+  const { invoke } = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+  );
+  const c = { ...cfg.counties.a, county: "a" };
+  const slice = { date: "2026-12-01" };
+  const found = await invoke<{ verified: boolean }>(
+    "DiscoveryWindow",
+    "w",
+    "run",
+    { c, slice, lane: "recent" },
+  );
+  assert.equal(found.verified, true);
+  assert.deepEqual(restate.writes(), []);
+});
+
+test("a county and a source on one site share its spacing and cooldown", async (t) => {
+  const pair = (pacing: Partial<PacingPolicy>) => {
+    const pacer = fakeRestate(t).pacer();
+    const target = { county: "a", site: "x", pacing: { ...open, ...pacing } };
+    return {
+      county: pacer.gate(target, ready),
+      source: pacer.gate({ ...target, county: "b", sourceId: "s" }, ready),
+    };
+  };
+
+  const spaced = pair({ minGapMs: 60, concurrency: 2 });
+  const begun = performance.now();
+  await Promise.all([spaced.county.acquire(), spaced.source.acquire()]);
+  assert.ok(performance.now() - begun >= 55);
+
+  const limited = pair({});
+  await limited.county.release(await limited.county.acquire(), 429);
+  await assert.rejects(limited.source.acquire(), /Site paused/);
+});
+
+test("sites of one provider group take turns without asking Restate", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  const pacing = { ...open, minGapMs: 40, group: { name: "g" } };
+  const at: number[] = [];
+  await Promise.all(
+    ["x", "y", "z"].map(async (site) => {
+      await pacer.gate({ county: "a", site, pacing }, ready).acquire();
+      at.push(performance.now());
+    }),
+  );
+  assert.ok(at[1] - at[0] >= 35 && at[2] - at[1] >= 35, at.join());
+  assert.deepEqual(restate.writes(), []);
+});
+
+test("a challenge met by an admitted request is saved even if its county has changed since", async (t) => {
+  // readTestConfig has the county on site x with clearance 1: once the county
+  // was only cleared, once it also moved away.
+  for (const site of ["x", "old"]) {
+    const restate = fakeRestate(t);
+    const pacer = restate.pacer();
+    const gate = (clearChallenge: number, by = pacer) =>
+      by.gate(
+        {
+          county: "a",
+          site,
+          pacing: { ...open, concurrency: 2, clearChallenge },
+        },
+        ready,
+      );
+    const old = gate(0);
+    const id = await old.acquire();
+    await old.release(await old.acquire(), 200);
+    await gate(1).acquire();
+    await old.challenge();
+    await old.release(id, 200);
+    assert.equal(old.blocked, true);
+    // Still held after a restart.
+    await assert.rejects(
+      gate(1, restate.pacer()).acquire(),
+      /Site paused/,
+      site,
+    );
+  }
+});
+
+test("a late challenge without a permit is refused once the site was cleared", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  const gate = (clearChallenge: number) =>
+    pacer.gate(
+      { county: "a", site: "x", pacing: { ...open, clearChallenge } },
+      ready,
+    );
+  const old = gate(0);
+  await old.release(await old.acquire(), 200);
+  const cleared = gate(1);
+  await cleared.release(await cleared.acquire(), 200);
+  await assert.rejects(old.challenge(), /could not be recorded/);
+  assert.ok(await cleared.acquire());
+});
+
+test("a challenge met before any permit provisionally holds the site immediately, retains the hold on transport failure, and lifts on stale rejection", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  // As in readTestConfig.
+  const pacing = { ...open, clearChallenge: 1 };
+  const gate = (clearChallenge = 1) =>
+    pacer.gate(
+      { county: "a", site: "x", pacing: { ...pacing, clearChallenge } },
+      ready,
+    );
+
+  // While /challenge is in flight, another gate is already blocked.
+  const meanwhile = gate();
+  let blockedInFlight = false;
+  restate.hooks.before = async (call) => {
+    if (!call.endsWith("/challenge")) return;
+    delete restate.hooks.before;
+    await assert.rejects(meanwhile.acquire(), /Site paused/);
+    blockedInFlight = true;
+    throw Error("Restate unreachable");
+  };
+  await assert.rejects(gate().challenge(), /Restate unreachable/);
+  assert.equal(blockedInFlight, true);
+  // Transport failure keeps the provisional local hold active.
+  await assert.rejects(meanwhile.acquire(), /Site paused/);
+
+  // Shutdown retries the pending post-release challenge once Restate recovers.
+  await pacer.close();
+  assert.equal((await restate.site("x"))?.challengedAt, 1);
+  await assert.rejects(
+    restate.pacer().gate({ county: "a", site: "x", pacing }, ready).acquire(),
+    /Site paused/,
+  );
+
+  // Explicit stale rejection (clear 0 < config clear 1) lifts the provisional hold.
+  const fresh = restate.pacer();
+  await assert.rejects(
+    fresh
+      .gate(
+        { county: "a", site: "x", pacing: { ...open, clearChallenge: 0 } },
+        ready,
+      )
+      .challenge(),
+    /could not be recorded/,
+  );
+  // Higher clearance (2 > 1) is unaffected by the rejected stale challenge.
+  assert.ok(
+    await fresh
+      .gate(
+        { county: "a", site: "x", pacing: { ...open, clearChallenge: 2 } },
+        ready,
+      )
+      .acquire(),
+  );
+});
+
+test("close() retries failed admitted challenges and provider group cooldowns, and surfaces flush failures", async (t) => {
+  const restate = fakeRestate(t);
+  const pacer = restate.pacer();
+  const pacing = {
+    ...open,
+    clearChallenge: 1,
+    concurrency: 2,
+    group: { name: "g" },
+  };
+  const gate = (site: string, by = pacer) =>
+    by.gate({ county: "a", site, pacing }, ready);
+
+  // Site x hits a provider group 429 cooldown while Restate sync is down.
+  const gX = gate("x");
+  const idX = await gX.acquire();
+  // Site y hits an admitted challenge while Restate sync is down.
+  const gY = gate("y");
+  await gY.acquire();
+
+  restate.hooks.before = (call) => {
+    if (call.endsWith("/sync")) throw Error("Restate unavailable");
+  };
+  await assert.rejects(gX.release(idX, 429), /Restate unavailable/);
+  await assert.rejects(gY.challenge(), /Restate unavailable/);
+
+  // While Restate is still down, close() surfaces the failed flush.
+  await assert.rejects(pacer.close(), /Failed to flush pacer state/);
+
+  // Once Restate recovers, close() persists both the group cooldown and challenge.
+  delete restate.hooks.before;
+  await pacer.close();
+
+  const restarted = restate.pacer();
+  // Site y's admitted challenge survived restart.
+  assert.equal((await restate.site("y"))?.challengedAt, 1);
+  await assert.rejects(gate("y", restarted).acquire(), /Site paused/);
+  // Site z in the same provider group sees the extended provider cooldown after restart.
+  await assert.rejects(gate("z", restarted).acquire(), /Site paused/);
+});
+
+test("a challenge met while a site is being read leaves its learned gap alone", async (t) => {
+  const restate = fakeRestate(t);
+  await fetch("http://localhost/SitePacer/x/sync", {
+    method: "POST",
+    body: JSON.stringify({ gap: 60 }),
+  });
+  const pacer = restate.pacer();
+  const gate = (clearChallenge: number) => {
+    const pacing = { ...open, concurrency: 2, clearChallenge };
+    return pacer.gate({ county: "a", site: "x", pacing }, ready);
+  };
+  restate.hooks.before = async (call) => {
+    if (!call.endsWith("/status")) return;
+    delete restate.hooks.before;
+    await gate(1).challenge(); // Clearance 1, as in readTestConfig.
+  };
+  await assert.rejects(gate(1).acquire(), /Site paused/);
+  const begun = performance.now();
+  await gate(2).acquire();
+  await gate(2).acquire();
+  assert.ok(performance.now() - begun >= 55);
 });

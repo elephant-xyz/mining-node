@@ -362,23 +362,21 @@ test(
     const releaseLimited = Promise.withResolvers<void>();
     const limitedRequests: string[] = [];
     const fetchLocal = globalThis.fetch;
-    let permits = 0;
-    let delayNextGrant = false;
+    let failures = 0;
+    let acquired = 0;
     let requests = 0;
     t.mock.method(
       globalThis,
       "fetch",
       async (url: string, init?: RequestInit) => {
-        if (String(url) === ingress + "/SitePacer/demo/acquire") {
-          if (++permits === 1) return Response.json({ blocked: true });
-          const response = await fetchLocal(url, init);
-          // Restate can grant a permit well before its caller receives it.
-          if (delayNextGrant && (await response.clone().json()).id) {
-            delayNextGrant = false;
-            await wait(120);
-          }
-          return response;
-        }
+        // The node reads a site with GET; this test asks with POST.
+        if (
+          String(url) === ingress + "/SitePacer/demo/status" &&
+          !init?.method &&
+          !failures++
+        )
+          return new Response("down", { status: 503 });
+        if (/SitePacer\/.*\/acquire$/.test(String(url))) acquired++;
         if (String(url) === "https://example.invalid/list") {
           requests++;
           return new Response("ok");
@@ -431,7 +429,7 @@ test(
     await save();
     const held = await eventually(
       () => rpc("HarvestCounty/demo/status"),
-      (s) => permits > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
+      (s) => failures > 0 && (s.gaps > 0 || s.blockedUntil > Date.now()),
     );
     assert.equal(held.gaps, 0);
     assert.equal(held.cursor, "2026-11-02");
@@ -440,17 +438,15 @@ test(
     assert.equal(await receipt("2026-11-05"), null);
     assert.equal(held.lastIndex, "indexes/demo/legacy/20261103-20261105.jsonl");
     assert.equal(requests, 0);
-    assert.equal(permits, 1);
+    assert.equal(failures, 1);
     await eventually(
       () => rpc("HarvestCounty/demo/status"),
       (s) => s.lastSearch === "2026-11-02",
     );
     assert.equal(requests, 1);
-    assert.equal(permits, 2);
 
     // Either slot can get the first permit. Hold it until the other slot
     // has been refilled and saved the third row.
-    delayNextGrant = true;
     const parallelRows = (ids: (number | string)[], county = "demo") =>
       ids.map((i) =>
         JSON.stringify({
@@ -494,7 +490,7 @@ test(
     for (const i of [1, 2, 3, 4, 5, 6])
       assert.ok(await receipt("parallel-" + i));
     assert.equal(starts.length, 7);
-    assert.equal(delayNextGrant, false);
+    assert.equal(acquired, 0);
     for (let i = 1; i < starts.length; i++)
       assert.ok(
         starts[i] - starts[i - 1] >= 100,
