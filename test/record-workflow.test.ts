@@ -240,61 +240,55 @@ test("due retries get one place while new records wait, and all places after the
   assert.deepEqual(pick(1, [due[0]]), [fresh[0]]);
   assert.deepEqual(pick(1, [fresh[0]]), [due[0]]);
   assert.deepEqual(pick(9), [due[0], ...fresh, due[1], due[2]]);
+
+  // Retries of the first transform do not hold up those of the others.
+  n.db
+    .update(steps)
+    .set({ nextRetryAt: 0 })
+    .where(and(eq(steps.archiveId, due[2]), eq(steps.transformId, "tax")))
+    .run();
+  assert.deepEqual(pick(1), [due[2]]);
 });
 
-test("after a config change, new records go before the old rejects, which are then checked again", async (t) => {
-  const order: string[] = [];
+test("after a config change, new records go before old rejects, which are then checked again", async (t) => {
   let fixed = false;
-  const { cli } = transformCli((transform, row, args) => {
-    if (transform === "county") order.push(row);
-    return fixed ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER");
-  });
-  const n = await pinal(t, cli);
-  const old = await n.seed(Array.from({ length: 10 }, (_, i) => "old-" + i));
-  await n.feed();
-  const fresh = await n.seed(
-    Array.from({ length: 10 }, (_, i) => "new-" + i),
-    { firstIndex: 11 },
+  const { cli } = transformCli((_transform, _row, args) =>
+    fixed ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
   );
+  const n = await pinal(t, cli);
+  const [reject] = await n.seed(["old"]);
+  await n.feed();
+  const [fresh] = await n.seed(["new"], { firstIndex: 2 });
   const plan = pinalPlan(COMMIT_B);
   await adoptConfig(n.db, plan, n.plan);
-  order.length = 0;
   fixed = true;
 
+  assert.equal(nextRecords(n.db, plan, 1, 1)[0].archiveId, fresh);
   await n.h.invoke("RecordFeeder", plan.fips, "run", { c: n.c, plan });
 
-  assert.equal(order.length, 20);
-  assert.ok(order.slice(0, 10).every((row) => row.startsWith("new-")));
-  for (const id of [...old, ...fresh])
-    assert.equal(n.step(id, "tax").status, "completed");
-  assert.equal(n.step(old[0], "tax").attempts, 2);
+  assert.equal(n.step(fresh, "tax").status, "completed");
+  assert.equal(n.step(reject, "tax").status, "completed");
+  assert.equal(n.step(reject, "tax").attempts, 2);
 });
 
-test("a tried record counts as new if one of its steps is, or if an operator reprocesses it", async (t) => {
+test("a tried record counts as new if one of its steps is, or while an operator's reprocess waits", async (t) => {
   const n = await pinal(t, transformCli().cli);
-  const [reject, asked, partly] = await n.seed(["reject", "asked", "partly"]);
-  const [fresh] = await n.seed(["new"], { firstIndex: 4 });
-  const set = (
-    archiveId: string,
-    transformId: string,
-    values: Partial<typeof steps.$inferInsert>,
-  ) =>
+  const [reject, again, asked, partly] = await n.seed(["r", "g", "a", "p"]);
+  n.db.update(steps).set({ attempts: 1, updatedAt: 2 }).run();
+  const set = (archiveId: string, values: Partial<typeof steps.$inferInsert>) =>
     n.db
       .update(steps)
       .set(values)
-      .where(
-        and(eq(steps.archiveId, archiveId), eq(steps.transformId, transformId)),
-      )
+      .where(and(eq(steps.archiveId, archiveId), eq(steps.transformId, "tax")))
       .run();
-  for (const transform of ["county", "tax", "sales_history"]) {
-    set(reject, transform, { attempts: 1 });
-    set(asked, transform, { attempts: 1, reprocessedAt: 1 });
-    if (transform !== "county") set(partly, transform, { attempts: 1 });
-  }
+  // It was rejected again and reset by a config change since.
+  set(again, { reprocessedAt: 1 });
+  set(asked, { reprocessedAt: 2 });
+  set(partly, { attempts: 0 });
 
   assert.deepEqual(
     nextRecords(n.db, n.plan, 1, 4).map((r) => r.archiveId),
-    [asked, partly, fresh, reject],
+    [asked, partly, reject, again],
   );
 });
 

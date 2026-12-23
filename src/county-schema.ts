@@ -170,7 +170,7 @@ export const steps = sqliteTable(
     index("steps_new")
       .on(t.configCommit, t.consumerId, t.status)
       .where(
-        sql`${t.status} = 'ready' AND (${t.attempts} = 0 OR ${t.reprocessedAt} IS NOT NULL)`,
+        sql`${t.status} = 'ready' AND (${t.attempts} = 0 OR ${t.reprocessedAt} = ${t.updatedAt})`,
       ),
   ],
 );

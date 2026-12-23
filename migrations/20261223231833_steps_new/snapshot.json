@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "8d92adf5-d57b-4537-9e2b-cd993d6624c1",
+  "id": "886969d2-3a60-408a-a77a-104e413f908e",
   "prevIds": ["5038dbd5-66f2-45e9-b947-578a631a0657"],
   "ddl": [
     {
@@ -1334,7 +1334,7 @@
         }
       ],
       "isUnique": false,
-      "where": "\"steps\".\"status\" = 'ready' AND (\"steps\".\"attempts\" = 0 OR \"steps\".\"reprocessed_at\" IS NOT NULL)",
+      "where": "\"steps\".\"status\" = 'ready' AND (\"steps\".\"attempts\" = 0 OR \"steps\".\"reprocessed_at\" = \"steps\".\"updated_at\")",
       "origin": "manual",
       "entityType": "indexes"
     },

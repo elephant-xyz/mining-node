@@ -1,1 +1,0 @@
-CREATE INDEX `steps_new` ON `steps` (`config_commit`,`consumer_id`,`status`) WHERE "steps"."status" = 'ready' AND ("steps"."attempts" = 0 OR "steps"."reprocessed_at" IS NOT NULL);

@@ -203,26 +203,25 @@ function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
   );
 }
 
+const queued = [eq(steps.status, "ready"), eq(steps.status, "running")];
 const dueRetries = (now: number) => [
   and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
   and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
 ];
 
 /** Which steps can run at `now`. */
-const runnableAt = (now: number) => [
-  eq(steps.status, "ready"),
-  eq(steps.status, "running"),
-  ...dueRetries(now),
-];
-
-/** Never tried, or asked for by an operator. The partial index needs this text. */
-const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} IS NOT NULL)`;
+const runnableAt = (now: number) => [...queued, ...dueRetries(now)];
 
 /**
- * The next record for these transforms: new ones first, then what a config
- * change made ready again (those have attempts), then due retries. Only if none
- * is running, a due retry goes first: it must not wait for a long queue, and
- * retries that keep failing must not hold up the queue.
+ * Never tried, or just asked for by an operator. A config change makes old
+ * rejects ready again too. The partial index needs this text.
+ */
+const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} = ${steps.updatedAt})`;
+
+/**
+ * The next record for these transforms: new ones first, then old rejects. Due
+ * retries go last, except that one goes first while none is running: it must not
+ * wait for a long queue, nor hold up the queue if it keeps failing.
  */
 function firstRecord(
   db: CountyDb,
@@ -232,26 +231,36 @@ function firstRecord(
   taken: string[],
   retrying: boolean,
 ) {
-  const first = retrying ? [] : dueRetries(now);
+  const queue = [isNew, ...queued];
+  const retries = dueRetries(now);
   // One small query per status and transform, so each is a plain index lookup.
-  for (const runnable of [...first, isNew, ...runnableAt(now)])
-    for (const { consumerId } of transforms) {
-      const record = db
-        .select({ archiveId: records.archiveId, runs: records.runs })
-        .from(steps)
-        .innerJoin(records, eq(records.archiveId, steps.archiveId))
-        .where(
-          and(
-            eq(steps.configCommit, configCommit),
-            eq(steps.consumerId, consumerId),
-            runnable,
-            notInArray(steps.archiveId, taken),
-          ),
-        )
-        .limit(1)
-        .get();
-      if (record) return record;
-    }
+  for (const runnable of retrying
+    ? [...queue, ...retries]
+    : [...retries, ...queue]) {
+    const [next] = transforms
+      .flatMap(({ consumerId }) =>
+        db
+          .select({
+            archiveId: records.archiveId,
+            runs: records.runs,
+            due: steps.nextRetryAt,
+          })
+          .from(steps)
+          .innerJoin(records, eq(records.archiveId, steps.archiveId))
+          .where(
+            and(
+              eq(steps.configCommit, configCommit),
+              eq(steps.consumerId, consumerId),
+              runnable,
+              notInArray(steps.archiveId, taken),
+            ),
+          )
+          .limit(1)
+          .all(),
+      )
+      .sort((a, b) => (a.due ?? 0) - (b.due ?? 0));
+    if (next) return next;
+  }
 }
 
 /**
