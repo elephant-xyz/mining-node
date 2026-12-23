@@ -58,7 +58,12 @@ import {
   validateHandoffInput,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
-import { dueRedos, openRedo, storeRedo } from "./record-redo.ts";
+import {
+  dueRedos,
+  hasNewerAnswer,
+  openRedo,
+  storeRedo,
+} from "./record-redo.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const MAX_RUNNING_RECORDS = 8;
@@ -255,6 +260,8 @@ function firstRecord(
               notInArray(steps.archiveId, taken),
             ),
           )
+          // Any other order would keep SQLite off the partial index.
+          .orderBy(runnable === isNew ? sql`${steps}.rowid` : steps.nextRetryAt)
           .limit(1)
           .all(),
       )
@@ -292,6 +299,10 @@ export function nextRecords(
         .where(
           and(
             inArray(steps.archiveId, [...running, ...found.keys()]),
+            inArray(
+              steps.consumerId,
+              active.map((t) => t.consumerId),
+            ),
             // The + keeps SQLite off steps_progress, as in updateCatchUp().
             sql`+${steps.configCommit} = ${plan.configCommit}`,
             or(...runnableAt(now)),
@@ -721,6 +732,15 @@ function storeResults(
             !active.some((a) => a.consumerId === planned.consumerId)
           )
             continue;
+          // An old reject can work now. Its output must not replace a newer one.
+          if (
+            result.value.kind === "completed" &&
+            hasNewerAnswer(tx, archiveId, planned.consumerId)
+          )
+            result = {
+              outcome: "ok",
+              value: { kind: "skipped", reason: "SUPERSEDED" },
+            };
           if (result.value.kind === "completed")
             try {
               storeOutput(tx, input, record, planned, result.value, now);

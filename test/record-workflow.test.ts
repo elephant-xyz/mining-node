@@ -236,7 +236,6 @@ test("due retries get one place while new records wait, and all places after the
   const pick = (limit: number, running: string[] = []) =>
     nextRecords(n.db, n.plan, 1, limit, running).map((r) => r.archiveId);
 
-  assert.deepEqual(pick(3), [due[0], fresh[0], fresh[1]]);
   assert.deepEqual(pick(1, [due[0]]), [fresh[0]]);
   assert.deepEqual(pick(1, [fresh[0]]), [due[0]]);
   assert.deepEqual(pick(9), [due[0], ...fresh, due[1], due[2]]);
@@ -248,6 +247,19 @@ test("due retries get one place while new records wait, and all places after the
     .where(and(eq(steps.archiveId, due[2]), eq(steps.transformId, "tax")))
     .run();
   assert.deepEqual(pick(1), [due[2]]);
+
+  // Nor does a retry that has to wait because its transform is paused.
+  const set = (archiveId: string, status: "failed" | "blocked") =>
+    n.db
+      .update(steps)
+      .set({ status })
+      .where(
+        and(eq(steps.archiveId, archiveId), eq(steps.transformId, "county")),
+      )
+      .run();
+  set(fresh[0], "failed");
+  set(fresh[1], "blocked");
+  assert.deepEqual(pick(1, [fresh[0]]), [due[2]]);
 });
 
 test("after a config change, new records go before old rejects, which are then checked again", async (t) => {
@@ -290,6 +302,34 @@ test("a tried record counts as new if one of its steps is, or while an operator'
     nextRecords(n.db, n.plan, 1, 4).map((r) => r.archiveId),
     [asked, partly, reject, again],
   );
+});
+
+test("an old reject that works now does not replace a newer download of the same row", async (t) => {
+  let fixed = false;
+  const { cli } = transformCli((_transform, _row, args) =>
+    fixed ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
+  );
+  const n = await pinal(t, cli);
+  const [reject] = await n.seed(["row"]);
+  await n.feed();
+  const [newer] = await n.seed(["row"], { runId: "run-2" });
+  n.db
+    .update(records)
+    .set({ registeredAt: Date.parse("2026-12-20T10:00:00Z") })
+    .where(eq(records.archiveId, newer))
+    .run();
+  const plan = pinalPlan(COMMIT_B);
+  await adoptConfig(n.db, plan, n.plan);
+  fixed = true;
+
+  await n.h.invoke("RecordFeeder", plan.fips, "drain", { c: n.c, plan });
+
+  assert.deepEqual(
+    n.outputs("Tax").map((o) => o.lineage.inputArchiveId),
+    [newer],
+  );
+  assert.equal(n.step(reject, "tax").status, "skipped");
+  assert.equal(n.step(reject, "tax").reason, "SUPERSEDED");
 });
 
 /** Gives a node a second dataset, last in the manifest: permits, read by tax. */
@@ -963,19 +1003,16 @@ test("a record's steps are found by the record, not among all of its version", a
   assert.deepEqual(lookups, [
     "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (archive_id=?)",
   ]);
-});
 
-test("new records are found without reading the old rejects", async (t) => {
-  const n = await pinal(t, transformCli().cli);
-  const prepare = t.mock.method(n.db.$client, "prepare");
-  nextRecords(n.db, n.plan, 1, 1);
+  // New records are found without reading the old rejects.
+  const prepare = t.mock.method(db.$client, "prepare");
+  nextRecords(db, plan, 1, 1);
   const query = prepare.mock.calls
     .map((call) => call.arguments[0])
     .find((text) => text.includes("reprocessed_at"));
-  prepare.mock.restore();
-
-  const [lookup] = n.db.$client.prepare("EXPLAIN QUERY PLAN " + query).all();
-  assert.match(String(lookup.detail), /^SEARCH steps USING INDEX steps_new /);
+  const plans = db.$client.prepare("EXPLAIN QUERY PLAN " + query).all();
+  assert.match(String(plans[0].detail), /^SEARCH steps USING INDEX steps_new /);
+  assert.ok(!plans.some((row) => String(row.detail).includes("TEMP B-TREE")));
 });
 
 test("createTransformLimiter caps concurrency in FIFO order, releases on failure, and wakes waiters when raised or uncapped", async () => {

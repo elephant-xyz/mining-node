@@ -155,6 +155,11 @@ const isSuperseded = (record: string, consumerId: SQL) =>
       AND (newer.registered_at, newer.archive_id)
         > (${sql.raw(record)}.registered_at, ${sql.raw(record)}.archive_id))`;
 
+export const hasNewerAnswer = (tx: Tx, archiveId: string, consumerId: string) =>
+  !!tx.get(sql`
+    SELECT 1 FROM records WHERE archive_id = ${archiveId}
+      AND ${isSuperseded("records", sql`${consumerId}`)}`);
+
 type Picked = {
   archiveId: string;
   consumerId: string;
@@ -486,10 +491,7 @@ export function openRedo(tx: Tx, archiveId: string, consumerId: string) {
     .where(isRedo({ archiveId, consumerId }))
     .get();
   if (!redo || redo.status === "pending") return;
-  const superseded = tx.get(sql`
-    SELECT 1 FROM records WHERE archive_id = ${archiveId}
-      AND ${isSuperseded("records", sql`${consumerId}`)}`);
-  if (!superseded) return redo;
+  if (!hasNewerAnswer(tx, archiveId, consumerId)) return redo;
   tx.delete(redos).where(isRedo(redo)).run();
 }
 
