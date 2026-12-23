@@ -48,6 +48,7 @@ import {
   sha256,
   startRestate,
   tmpRoot,
+  watchSyncs,
   writeFakeAssemblyOutput,
   type HarnessHooks,
   type ServiceDef,
@@ -383,6 +384,56 @@ test("a source ZIP is deleted after the join only when no other dataset still re
   assert.ok(s.sourceRecords("permits").every((r) => !zipOf(s, r)));
   assert.equal(s.deleted().length, 5);
   assert.equal(s.assembleStep(third.archiveId).status, "completed");
+});
+
+test("a page is on disk before Restate learns of it, and before its inputs are deleted", async (t) => {
+  const work = () => ({
+    joined: s.joined().length,
+    acknowledged: s.db
+      .$count(
+        steps,
+        and(eq(steps.kind, "assemble"), eq(steps.status, "completed")),
+      )
+      .sync(),
+    zips: s.sourceRecords("permits").filter((r) => zipOf(s, r)).length,
+  });
+  const synced: ReturnType<typeof work>[] = [];
+  const s = await setup(t, {
+    hooks: {
+      // After a power cut Restate goes on from here, whatever SQLite has lost.
+      afterRun: (_service, _key, name) => {
+        if (name !== "commit-page" && name !== "acknowledge-page") return;
+        assert.deepEqual(s.dataset(), row, name);
+      },
+    },
+  });
+  let row = s.dataset();
+  watchSyncs(t, () => {
+    synced.push(work());
+    row = s.dataset();
+  });
+
+  await s.start(30);
+  await s.drain();
+
+  assert.deepEqual(synced, [
+    { joined: 25, acknowledged: 0, zips: 30 },
+    { joined: 30, acknowledged: 0, zips: 30 },
+    // Another dataset still reads the assessor's ZIPs.
+    { joined: 30, acknowledged: 25, zips: 30 },
+    { joined: 30, acknowledged: 30, zips: 30 },
+    { joined: 30, acknowledged: 55, zips: 30 },
+    { joined: 30, acknowledged: 60, zips: 5 },
+  ]);
+  assert.equal(work().zips, 0);
+
+  // A power cut now takes the job back to the last sync. The scratch files are
+  // gone, so there must be no page left to read.
+  assert.equal((await s.status())?.phase, "done");
+  s.db.update(datasets).set(row).run();
+  await s.run();
+  await s.drain();
+  assert.equal((await s.status())?.phase, "done");
 });
 
 /** Stops the assembler after its first stored page and rewinds its job. */

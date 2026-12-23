@@ -14,6 +14,7 @@ import { resolveAssemblyConfig } from "./config.ts";
 import {
   countyMigrated,
   isCurrentVersion,
+  syncCountyDb,
   type CountyDb,
 } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
@@ -1033,6 +1034,9 @@ export function datasetAssembler(deps: {
                     .where(thisDataset)
                     .run();
                 });
+                // Restate goes on from this page even if a power cut undoes it
+                // here. Its records would be lost once the inputs are deleted.
+                syncCountyDb(db);
                 return { stored: staged.length };
               },
             );
@@ -1082,6 +1086,11 @@ export function datasetAssembler(deps: {
             if (job.ackSourceIdx < sourcesRead.length) {
               const sourceId = sourcesRead[job.ackSourceIdx];
               const ackedAt = await ctx.date.now();
+              const acked = { ...job, ackOffset: job.ackOffset + PAGE_SIZE };
+              if (acked.ackOffset >= snapshotCounts[sourceId]) {
+                acked.ackSourceIdx++;
+                acked.ackOffset = 0;
+              }
               const ackRes = await guardedRun(
                 ctx,
                 "acknowledge-page",
@@ -1109,10 +1118,17 @@ export function datasetAssembler(deps: {
                           ),
                         )
                         .run();
+                      // Synced with the page: once the scratch files are gone,
+                      // the job must never come back to it.
+                      tx.update(datasets)
+                        .set({ job: acked })
+                        .where(thisDataset)
+                        .run();
                       return ids.filter((id) => releaseInput(tx, id, ackedAt));
                     },
                     { behavior: "immediate" },
                   );
+                  syncCountyDb(db);
                   for (const archiveId of unread)
                     await deleteInput(
                       {
@@ -1130,11 +1146,7 @@ export function datasetAssembler(deps: {
               if (ackRes.outcome === "aborted") return;
               if (ackRes.outcome === "failed")
                 return void (await retryPage(ackRes.error));
-              job.ackOffset += PAGE_SIZE;
-              if (job.ackOffset >= snapshotCounts[sourceId]) {
-                job.ackSourceIdx++;
-                job.ackOffset = 0;
-              }
+              job = acked;
               return void (await next());
             }
             await cleanup();

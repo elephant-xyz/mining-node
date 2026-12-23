@@ -26,9 +26,8 @@ const BACKUPS_KEPT = 3;
 // WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
 // on the event loop for every record commit.
 const WAL_NORMAL = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
-// macOS needs fullfsync for a one-off schema upgrade commit to survive power loss.
-const DURABLE =
-  "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// macOS needs fullfsync for a commit to survive power loss.
+const DURABLE = "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
 
 const countyDbPath = (root: string, fips: string) =>
   join(root, "counties", fips + ".sqlite");
@@ -67,6 +66,23 @@ export function isCurrentVersion(
 ): boolean {
   const row = db.select({ now: county.configCommit }).from(county).get();
   return !row?.now || row.now === configCommit;
+}
+
+/**
+ * Puts everything committed so far on disk, where a power cut cannot undo it.
+ * Call it before deleting files that the stored results were made from.
+ *
+ * SQLite syncs the log when a commit adds to it, so this has to write. Updating
+ * a row to what it already holds adds nothing, but setting user_version, which
+ * nothing else uses, always does. A passive checkpoint is no substitute: it
+ * skips the sync, without saying so, while another connection is reading.
+ */
+export function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
+  try {
+    $client.exec(DURABLE + "PRAGMA user_version = 0;");
+  } finally {
+    $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
+  }
 }
 
 /** Opens the county's database, creating it on first use. */
@@ -141,7 +157,7 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
     // backup instead of filling the disk.
     const saved = join(backups, `${fips}-${applied.at(-1)}.sqlite`);
     await backUp(client, saved, probe);
-    client.exec(DURABLE);
+    client.exec("PRAGMA journal_mode = WAL;" + DURABLE);
     applyMigrations(client);
     removeOldBackups(backups, fips);
     console.log(`County database ${fips} updated, previous copy in ${saved}`);
