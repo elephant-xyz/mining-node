@@ -885,6 +885,7 @@ export function sharedPublisher(deps: {
     assignment: FencedAssignment,
     work: string,
     key: string,
+    cid: string,
   ) {
     const { county, publicationGroup } = assignment;
     const check = () => checkCleanup(assignment);
@@ -905,7 +906,7 @@ export function sharedPublisher(deps: {
       );
     };
     await catalog.forEachSlot((_, entry) => retire(entry), "published");
-    await catalog.retireReplaced((entry) =>
+    await catalog.retireReplaced(cid, (entry) =>
       retire(entry).catch((e) => {
         // Nothing uses this ZIP any more, so it must not stop the publisher.
         if (!(e instanceof ArtifactIntegrityError)) throw e;
@@ -1708,7 +1709,7 @@ export function sharedPublisher(deps: {
                 "Published snapshot does not match the confirmed CAR",
               );
             await confirm(true);
-            await retirePublished(catalog, assignment, work, ctx.key);
+            await retirePublished(catalog, assignment, work, ctx.key, last.cid);
             builds.finish(last);
           }
           // Old CARs stay while the one on Atlas is not here. After a rebuild
@@ -1882,7 +1883,7 @@ export function sharedPublisher(deps: {
             const published = await catalog.computeSnapshotSummary(true);
             const adoptedFrom = meta.legacyAdoption?.adopted?.sourceWorkDir;
             if (
-              !catalog.isFullBuild(last.cid) ||
+              !builds.isFull(last.cid) ||
               published.snapshotHash !== last.snapshotHash ||
               // Adoption left out the loans of publish/<county> whose last
               // transform failed, although this CAR may contain them.
@@ -1891,9 +1892,9 @@ export function sharedPublisher(deps: {
                 basename(dirname(adoptedFrom)) === "publish")
             )
               return;
-            // Left over from a failed or killed build.
-            await rm(groupDir, { recursive: true, force: true });
-            await rm(rebuiltDir, { recursive: true, force: true });
+            // Left over from an earlier build, whose space this one needs.
+            for (const dir of [out, groupDir, rebuiltDir])
+              await rm(dir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
             return withBuildSpace(
               work,

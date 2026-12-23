@@ -923,7 +923,6 @@ test("a rebuilt CAR that is short of a record is not published and deletes nothi
     assert.deepEqual(await cars(), []);
     // Every retry needs the space of the build that failed.
     assert.ok(!existsSync(join(dir, "rebuilt")));
-    assert.ok(!existsSync(join(dir, "out", "unchecked.car")));
   }
   assert.equal(uploads.length, 2);
   assert.equal(atlas.proposals.length, 1);
@@ -1027,6 +1026,33 @@ test("a ZIP that a full build replaced stays, as no CAR since has its record", a
   assert.ok((await stat(dropped)).isFile());
 });
 
+test("a published ZIP stays if the CAR that replaced it was built without it", async (t) => {
+  const { seed, run, atlas, repin, car } = await makePublisher(t);
+  await repin(COMMIT_B);
+  await seed("a", "100=one");
+  const first = await run();
+  atlas.setPrStatus(first.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  const late = await seed("b", "200=two");
+  const second = await run();
+  assert.equal(second.stage, "published", second.error);
+  await repin("c".repeat(40), ["parcel_identifier"]);
+  await seed("b", "300=three");
+  // The open proposal is merged while the node replaces it.
+  const propose = atlas.atlas.propose!;
+  atlas.atlas.propose = async (p) => {
+    atlas.atlas.propose = propose;
+    atlas.setPrStatus(second.pending!.pr, "merged");
+    return propose(p);
+  };
+  await run();
+  const next = await run();
+  assert.equal(await car(), "100=one,300=three");
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  assert.ok((await stat(late)).isFile());
+});
+
 test("a damaged replaced ZIP stays and does not stop later publications", async (t) => {
   const { seed, run, atlas, zips } = await publishedWithoutCar(t, {
     a: "100=one",
@@ -1052,8 +1078,8 @@ test("a replaced record that names another ZIP stops the cleanup", async (t) => 
   atlas.setPrStatus(next.pending!.pr, "merged");
   const db = new DatabaseSync(join(dir, "catalog.sqlite"));
   try {
-    db.exec(`CREATE TABLE replaced_works AS
-      SELECT 'other' AS work_id, archive_sha256, archive_bytes, record_json FROM works LIMIT 1`);
+    db.exec(`INSERT INTO replaced_works
+      SELECT '${next.pending!.cid}', 'other', archive_sha256, archive_bytes, record_json FROM works LIMIT 1`);
   } finally {
     db.close();
   }

@@ -297,24 +297,6 @@ const SCHEMA_SQL = `
   ) WITHOUT ROWID;
 `;
 
-// Published outputs whose record has a newer published one, until their ZIPs
-// are deleted. Catalogs of older nodes lack this table.
-const CAR_BUILDS_SQL = `
-  CREATE TABLE IF NOT EXISTS car_builds (
-    cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
-    compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
-  ) WITHOUT ROWID;
-`;
-
-const REPLACED_SQL = `
-  CREATE TABLE IF NOT EXISTS replaced_works (
-    work_id TEXT PRIMARY KEY,
-    archive_sha256 TEXT NOT NULL,
-    archive_bytes INTEGER NOT NULL,
-    record_json TEXT NOT NULL
-  );
-`;
-
 type WorkRow = {
   work_id: string;
   archive_sha256: string;
@@ -452,7 +434,17 @@ export class SharedPublisherCatalog {
   // exact input snapshot after Atlas confirms the same CID. Older catalog
   // entries and unconfirmed attempts alone cannot authorize deletion.
   carBuilds(scope: string | undefined) {
-    this.db.exec(CAR_BUILDS_SQL);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS car_builds (
+      cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
+      compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
+    ) WITHOUT ROWID`);
+    // The published outputs that were in the base of the CAR `cid` and have a
+    // newer version in it.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_works (
+      cid TEXT NOT NULL, work_id TEXT NOT NULL, archive_sha256 TEXT NOT NULL,
+      archive_bytes INTEGER NOT NULL, record_json TEXT NOT NULL,
+      PRIMARY KEY(cid,work_id)
+    ) WITHOUT ROWID`);
     const first = this.db.prepare("SELECT scope FROM car_builds LIMIT 1").get();
     if (first && first.scope !== scope)
       throw new Blocked(
@@ -461,12 +453,25 @@ export class SharedPublisherCatalog {
     return {
       record: (cid: string, snapshot: string) => {
         if (!scope) throw new Blocked("Missing CAR identity");
-        this.db
-          .prepare(
-            "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
-          )
-          .run(cid, snapshot, scope);
+        this.tx(() => {
+          this.db
+            .prepare(
+              "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
+            )
+            .run(cid, snapshot, scope);
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO replaced_works
+               SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
+               WHERE s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)`,
+            )
+            .run(cid);
+        });
       },
+      // A full build holds exactly its input snapshot. A build with record
+      // keys can also hold records of the CAR it started from.
+      isFull: (cid: string) =>
+        !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
       needsCompaction: (last: CatalogLastMeta) =>
         Boolean(
           this.db
@@ -702,49 +707,26 @@ export class SharedPublisherCatalog {
     for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
 
-  /**
-   * A full build holds exactly its input snapshot. A build with record keys
-   * also keeps the records of the CAR it started from.
-   */
-  isFullBuild(cid: string) {
-    this.db.exec(CAR_BUILDS_SQL);
-    return !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid);
-  }
-
-  /** `cid` is the published CAR that has the newer outputs, if there is one. */
-  private dropDisplaced(workIds: string[], cid?: string) {
-    if (!workIds.length) return;
-    // After a full build no CAR may have what the replaced output held.
-    if (cid && !this.isFullBuild(cid)) {
-      this.db.exec(REPLACED_SQL);
-      const keep = this.db.prepare(
-        "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
-      );
-      for (const id of workIds) keep.run(id);
-    }
-    this.pruneWorkIds(workIds);
-  }
-
-  /** Replaced outputs that are not in use again, say after a rollback. */
-  async retireReplaced(retire: (work: CatalogWork) => Promise<void>) {
-    this.db.exec(REPLACED_SQL);
-    const done = this.db.prepare(
-      "DELETE FROM replaced_works WHERE work_id = ?",
-    );
+  /** The outputs that the confirmed CAR replaced, unless in use again. */
+  async retireReplaced(
+    cid: string,
+    retire: (work: CatalogWork) => Promise<void>,
+  ) {
     await this.forEachKeysetChunk<WorkRow>(
       `SELECT * FROM replaced_works r
-       WHERE work_id > ? AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_id = r.work_id)
+       WHERE cid = ? AND work_id > ?
+         AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_id = r.work_id)
        ORDER BY work_id LIMIT ?`,
       "",
       READ_CHUNK_SIZE,
       (r) => r.work_id,
       async (rows) => {
         for (const row of rows) await retire(parseWork(row));
-        this.tx(() => {
-          for (const row of rows) done.run(row.work_id);
-        });
       },
+      [cid],
     );
+    // No proposal is open here, so the other CARs were never merged.
+    this.db.exec("DELETE FROM replaced_works");
   }
 
   private async clearColumnWhere(
@@ -846,10 +828,7 @@ export class SharedPublisherCatalog {
             if (row.prev_work_id && row.prev_work_id !== row.work_id)
               displaced.push(row.prev_work_id);
           }
-          this.dropDisplaced(
-            displaced,
-            targetCol === "published_work_id" ? cid : undefined,
-          );
+          if (displaced.length) this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -861,7 +840,6 @@ export class SharedPublisherCatalog {
     targetCol: "published_work_id" | "pending_work_id",
     startAfter: string,
     saveCursor: (afterSlot: string) => void,
-    publishedCid?: string,
   ) {
     const update = this.db.prepare(
       `UPDATE slots SET ${targetCol} = ? WHERE slot_id = ?`,
@@ -891,7 +869,7 @@ export class SharedPublisherCatalog {
               if (row.prev_work_id) displaced.push(row.prev_work_id);
             }
           }
-          this.dropDisplaced(displaced, publishedCid);
+          if (displaced.length) this.pruneWorkIds(displaced);
           saveCursor(lastSlot);
         });
       },
@@ -967,7 +945,7 @@ export class SharedPublisherCatalog {
               )
                 displaced.push(row.published_work_id);
             }
-            this.dropDisplaced(displaced, this.readMeta().pending?.cid);
+            if (displaced.length) this.pruneWorkIds(displaced);
             return rows.length;
           });
           phase = 3;
@@ -1214,7 +1192,6 @@ export class SharedPublisherCatalog {
           "published_work_id",
           op.afterSlot ?? "",
           (afterSlot) => this.setOp({ ...op, afterSlot }),
-          op.cid,
         );
         await this.clearAttempts();
         this.tx(() => {
