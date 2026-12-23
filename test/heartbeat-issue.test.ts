@@ -4,21 +4,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  Decrypter,
-  generateIdentity,
-  identityToRecipient,
-} from "age-encryption";
-import {
   classify,
   detailOf,
   issueLogs,
   needsLog,
   pickIssue,
   redact,
-  TEAM_LOG_RECIPIENT,
 } from "../src/heartbeat-issue.ts";
-import { identitiesIn, readIssueLog } from "../src/issue-log-cli.ts";
-import { readConfig } from "../src/config.ts";
+import { readIssueLog } from "../src/issue-log-cli.ts";
 import { HEARTBEAT_URL, heartbeats } from "../src/heartbeat.ts";
 import { countyDbs } from "../src/county-db.ts";
 import type { Config } from "../src/config.ts";
@@ -121,22 +114,19 @@ test("pickIssue takes the earliest BLOCKED stage with a reason, then a stage def
   assert.equal(needsLog("UNKNOWN"), true);
 });
 
-test("issueLogs adds the redacted, encrypted log to Kubo once, reuses it, and unpins it later", async (t) => {
+test("issueLogs adds the redacted log to Kubo as plain text once, reuses it, and unpins it later", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "issue-logs-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const identity = await generateIdentity();
-  const recipient = await identityToRecipient(identity);
   const calls: { url: string; body?: Blob }[] = [];
   let clock = Date.parse("2026-12-23T00:00:00Z");
   const send = (async (url: string, init: RequestInit) => {
     const form = init.body instanceof FormData ? init.body : undefined;
     calls.push({ url, body: form?.get("file") as Blob | undefined });
     if (url.includes("/api/v0/add"))
-      return Response.json({ Name: "issue-log.age", Hash: "bafyTESTcid1" });
+      return Response.json({ Name: "issue-log.txt", Hash: "bafyTESTcid1" });
     return Response.json({});
   }) as typeof fetch;
   const logs = issueLogs({
-    recipient,
     api: "http://127.0.0.1:5001",
     send,
     statePath: join(dir, "issue-logs.json"),
@@ -152,11 +142,7 @@ test("issueLogs adds the redacted, encrypted log to Kubo once, reuses it, and un
   const add = calls.find((c) => c.url.includes("/api/v0/add"))!;
   assert.match(add.url, /cid-version=1/);
   assert.match(add.url, /pin=true/);
-  const encrypted = new Uint8Array(await add.body!.arrayBuffer());
-  assert.ok(!Buffer.from(encrypted).toString("latin1").includes("header"));
-  const d = new Decrypter();
-  d.addIdentity(identity);
-  const plain = await d.decrypt(encrypted, "text");
+  const plain = await add.body!.text();
   assert.match(plain, /^header\n\n--- node log \(tail\) ---\n/);
   assert.ok(!plain.includes("sekret") && !plain.includes("198.51.100.4"));
 
@@ -175,15 +161,12 @@ test("issueLogs adds the redacted, encrypted log to Kubo once, reuses it, and un
   );
 });
 
-test("issueLogs sends no log without a recipient or when Kubo refuses", async () => {
+test("issueLogs sends no log when Kubo refuses", async () => {
   const send = (async () =>
     new Response("down", { status: 500 })) as unknown as typeof fetch;
-  assert.equal(await issueLogs({ send }).uri("k", "h"), undefined);
-  const recipient = await identityToRecipient(await generateIdentity());
   const dir = await mkdtemp(join(tmpdir(), "issue-logs-"));
   try {
     const logs = issueLogs({
-      recipient,
       send,
       statePath: join(dir, "s.json"),
       tail: async () => "",
@@ -240,13 +223,13 @@ function setup(
     return new Response("{}", { status: heartbeatStatus(body) });
   }) as typeof fetch;
   const uris: string[] = [];
-  const logsFor = () => ({
+  const logs = {
     prune: async () => {},
     uri: async (key: string) => {
       uris.push(key);
       return "ipfs://bafyLOG";
     },
-  });
+  };
   const beat = heartbeats(
     "http://ingress",
     async () => cfg,
@@ -256,7 +239,7 @@ function setup(
     undefined,
     undefined,
     undefined,
-    logsFor,
+    logs,
   );
   return { beat, posted, uris };
 }
@@ -300,57 +283,34 @@ test("until heartbeat-ingest takes the new fields, a 400 resends the old format 
   assert.ok(!("node_version" in posted[2]));
 });
 
-test("the built-in team key is set, and the config accepts it as logRecipient", () => {
-  assert.match(TEAM_LOG_RECIPIENT ?? "", /^age1pq1[0-9a-z]+$/);
-  const cfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root: "/tmp/test" },
-      heartbeat: { logRecipient: TEAM_LOG_RECIPIENT },
-      counties: {},
-    }),
-  );
-  assert.ok(cfg.heartbeat);
-  assert.equal(cfg.heartbeat.logRecipient, TEAM_LOG_RECIPIENT);
-});
-
-test("issue-log reads an ipfs:// log through Kubo and decrypts it with the key file", async (t) => {
+test("issue-log reads an ipfs:// log through Kubo", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "issue-log-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const identity = await generateIdentity();
-  let stored: Uint8Array<ArrayBuffer> | undefined;
+  let stored = "";
+  const cid = "bafkrei" + "a".repeat(52);
   const send = (async (url: string, init: RequestInit) => {
     if (url.includes("/api/v0/add")) {
-      const file = (init.body as FormData).get("file") as Blob;
-      stored = new Uint8Array(await file.arrayBuffer());
-      return Response.json({ Hash: "bafkrei" + "a".repeat(52) });
+      stored = await ((init.body as FormData).get("file") as Blob).text();
+      return Response.json({ Hash: cid });
     }
-    if (url.includes("/api/v0/cat?arg=bafkrei" + "a".repeat(52)))
-      return new Response(stored);
+    if (url.endsWith("/api/v0/cat?arg=" + cid)) return new Response(stored);
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
   const uri = await issueLogs({
-    recipient: await identityToRecipient(identity),
     api: "http://kubo",
     send,
     statePath: join(dir, "s.json"),
     tail: async () => "tail line",
   }).uri("k", "header");
-  const keyFile = "# public key: x\n" + identity + "\n";
-  assert.deepEqual(identitiesIn(keyFile), [identity]);
-  const text = await readIssueLog(uri!, keyFile, send, "http://kubo");
+  assert.equal(uri, "ipfs://" + cid);
+  const text = await readIssueLog(uri!, send, "http://kubo");
   assert.match(text, /^header\n\n--- node log \(tail\) ---\ntail line/);
   await assert.rejects(
-    readIssueLog(
-      "ipfs://bafkrei" + "b".repeat(52),
-      keyFile,
-      send,
-      "http://kubo",
-    ),
+    readIssueLog("ipfs://bafkrei" + "b".repeat(52), send, "http://kubo"),
     /cannot fetch/,
   );
   await assert.rejects(
-    readIssueLog(uri!, "# nothing", send, "http://kubo"),
-    /no AGE-SECRET-KEY/,
+    readIssueLog("not a cid", send, "http://kubo"),
+    /ipfs:\/\//,
   );
 });

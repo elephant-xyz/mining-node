@@ -48,7 +48,6 @@ import {
   issueLogs,
   needsLog,
   pickIssue,
-  TEAM_LOG_RECIPIENT,
   type Issue,
   type Reason,
   type Reasons,
@@ -86,7 +85,7 @@ export type Heartbeat = {
   // Why the status is BLOCKED, for the earliest BLOCKED stage (model#156).
   issue?: Issue;
   issue_detail?: string;
-  // ipfs://<cid> of the redacted, encrypted log on this node's own IPFS node.
+  // ipfs://<cid> of the redacted log on this node's own IPFS node.
   issue_log_uri?: string;
   node_version?: string;
   cli_version?: string;
@@ -446,16 +445,8 @@ export function heartbeats(
   merges = mergeLog("data/merge"),
   uploads = uploadedRecords,
   coverage = recordDays,
-  logsFor: (recipient?: string) => ReturnType<typeof issueLogs> = (recipient) =>
-    issueLogs({ recipient, send }),
+  logs: ReturnType<typeof issueLogs> = issueLogs({ send }),
 ) {
-  const logsByRecipient = new Map<string, ReturnType<typeof issueLogs>>();
-  const logsOf = (recipient?: string) => {
-    const key = recipient ?? "";
-    let logs = logsByRecipient.get(key);
-    if (!logs) logsByRecipient.set(key, (logs = logsFor(recipient)));
-    return logs;
-  };
   // Until heartbeat-ingest takes the model#156 fields it refuses a beat that
   // carries them with a 400. Then send the old format for an hour.
   let oldFormatUntil = 0;
@@ -1235,7 +1226,6 @@ export function heartbeats(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     );
     const results: BeatResult[] = [];
-    const logs = logsOf(hb.logRecipient ?? TEAM_LOG_RECIPIENT);
     await logs.prune().catch(() => {});
 
     // Versions on every beat; for a BLOCKED beat, why, and for an issue one

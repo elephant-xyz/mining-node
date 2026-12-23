@@ -457,12 +457,6 @@ const schema = z.strictObject({
         // The miner's public IPv4. Leave it out to have the node detect it.
         ipAddress: z.ipv4().optional(),
         intervalMs: z.int().min(10000).max(600000).default(60000),
-        // The age public key issue logs are encrypted for, instead of the
-        // team's built-in one.
-        logRecipient: z
-          .string()
-          .regex(/^age1[0-9a-z]{20,}$/)
-          .optional(),
       }),
     ])
     .default({ intervalMs: 60000 }),

@@ -3,14 +3,14 @@
 //
 // The issue is one of the lexicon's mining_issue values and describes the
 // earliest stage that is BLOCKED. For issues a person cannot act on from one
-// line, the node attaches a log: redacted, encrypted for the team's age key,
-// and added to the node's own IPFS node. Only the CID leaves the machine. The
-// log is temporary diagnostics: it stays on this node and is unpinned after
-// LOG_DAYS, and nobody else pins it.
+// line, the node attaches a log: redacted and added, as plain text, to the
+// node's own IPFS node. Anyone with the CID can read it while the node is
+// online, so redaction must strip every secret. The log is temporary
+// diagnostics: it stays on this node and is unpinned after LOG_DAYS, and
+// nobody else pins it.
 
 import { readFile, writeFile, mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
-import { Encrypter } from "age-encryption";
 import { ipfsApi } from "./ipfs.ts";
 
 export const ISSUES = [
@@ -208,13 +208,6 @@ export function pickIssue(
   };
 }
 
-// The team's age public key that issue logs are encrypted for (a
-// post-quantum hybrid age1pq… key). Only the team's private key can read the
-// logs; it never goes to a miner. A node can use another key with the
-// config's heartbeat.logRecipient. Read a log with scripts/read-issue-log.ts.
-export const TEAM_LOG_RECIPIENT: string | undefined =
-  "age1pq15jtxlxasq8qgjcy8exyhvgqf59s4lremdypwdtz4e3lpv660jlamef83tf5ar28k77ycmcrf935s2rgfkmqj5362vya7ejsa7u2npqry3cmfsamuefz2jgdruc2fdywmje2z8q8nmx3fx5fnasqq009928m8406zyea2kfg9zl7yl46vhe6x2mh73fjydwg0wpvgv63vg5wt433payevre6pm24susu93jq5hpdf6p6l3zkde6j2mfw9hatzwk4d0s9wz2gpljt6uhy6q6u7xr45d2lf0vt8kaqkfkkk4fjqf3cwpvr62j4pct3ffnnqyn7jh8e8w5rqp5uwa7st904g0gyv48582x00wg650yr868puyh6a33fhct9q2ac4f8evwqepkfmysc6nk7hjrzxf72xq6gsmten5d3skzurpsjzfpy9ul502cvspj8zqlf6662ncqxe5xq5zgwhjsnd09xm9vp2nvfs2v2hrn6jwp09zkct24eata643gs8r5pypvjvegtxpqxcx06gvy9vn9t65shtc6epvgc3ddszs3aehwvr54tn0jcnrkqna5t950699k6u2erfc7p7k2q6a86f9nk6xd6t4d2evzj4mtkvtwr38e8hzv0rag6mwlsx7zyv0jcjrvuy6zn5eklvus6jq45jc9dkx7xvqywqhq3kt6j4kajupwje8l4hj32efjjqpdjn4zeqek5zy9p5kve7ugw3cj50eekqtlzy44fwjfpdag5ussxmpr9z4m494r7je826tc5d6k2xnz3s6q54naz9z9xeh3s8le30jqwjz7lunkg0e3pjhstxg8w3utas593vff7t80kj42at25jr2kek8f56xgc6m8ssu8q5zpw7xzzyjk8g4kr3yt80nj8lhuvcglwv83nrnj6f93h7gen4ja973addpggay807s3dd6ypkhzpqv6r9h60ru3qcenqpwyvwm09wmcq9y8hstjfr8fp9ze9zjwc0k0lxxarcc6ky99mjcfquf7n8zsseaywv6x7q2978zzjm2zzh0psccrrzecedzn0m7kgpmv43ddxrx00yr2h4mwf8ddjnknxu8qy5z26sf3c4uzqa0cyjmpvadvf94c7vc6hxjqxkkj63ta3uqe435g8v4f0sfwyr3ds4fzvq8pk4rvlqmzaetplx0p98a8g64zqfdczzsfetugsx7qdfptqvj2szuepv66sfrvj6x89lhzd8d2dywyer6lt0y86hj235rlyzs9yelp2yscagjcqh388aw65pt0kcgkrvxamlmwuvud9tpvvnfa8z88nfnt7tneehfksfnf2mjrqs4wemjn8qcs0m4c8xaxhzny652xtucpqhetyp0q4qcs2f9vcmut6nn7f4vjra6sa2kyaukyaaww59z4n3uwfcavvkaq7pdxq4uhdgxfxzfzwemjgfsnpd7h5cm95ts6zjv3kkkeqk7ly7lmffzf0ckvhfrfym3htnp67hvvayt3k5vt9hyz3fj82skvag9xa78dac8t6egp7v2z4h5x58zjlx9pcqfevtp2zamk6ln2eqj9wn5da5p7tfxsyxqfnauvae592msa86nkuuetyu8yl5v6lqvafgxnh7v56x6wzf5zusadgstjqrp4neccs6x5nj6sh0fs6uk5a6lsvyyhtyp37jlzem7e2nlalyg60qf6p0trkf0wdvvxplv2cpy89mgcw3fwch35lzw7ce0sszxu5ktwajhr9pyh3npstymj4phjjpvyn6nzdau0w57k9u0qsrl7fy5627fj7wp4q704s9pdf6azpa24f2jvmdqpywygtyh9wxfcvfv699ql4pkptm7mmk2nan4jmutr58fgc66l5e8sffqf2t6lxp70k4cus7v6r2ew8dx07j0tglr5aur84ahwauntyysqtmwrcn2hm2p";
-
 export const LOG_DAYS = 14;
 const LOG_TAIL_BYTES = 512 * 1024;
 const LOG_TAIL_LINES = 2000;
@@ -242,8 +235,6 @@ type Entry = { cid: string; at: number };
 type Store = Record<string, Entry>;
 
 export type IssueLogOptions = {
-  /** The team's age public key (age1…). Without one, no log is sent. */
-  recipient?: string;
   api?: string;
   send?: typeof fetch;
   statePath?: string;
@@ -254,7 +245,7 @@ export type IssueLogOptions = {
 /**
  * Adds an issue's log to the node's own IPFS node once, and gives the same
  * ipfs:// URI for as long as the same issue lasts. Never throws: a log that
- * cannot be made, encrypted or added is simply left out of the heartbeat.
+ * cannot be made or added is simply left out of the heartbeat.
  */
 export function issueLogs(o: IssueLogOptions = {}) {
   const send = o.send ?? fetch;
@@ -310,7 +301,6 @@ export function issueLogs(o: IssueLogOptions = {}) {
      * group and issue; a changed key (a new issue or message) makes a new log.
      */
     async uri(key: string, header: string, ownIp?: string) {
-      if (!o.recipient) return undefined;
       const s = await load();
       const known = s[key];
       if (known) return "ipfs://" + known.cid;
@@ -319,14 +309,11 @@ export function issueLogs(o: IssueLogOptions = {}) {
           header + "\n\n--- node log (tail) ---\n" + (await tail()),
           ownIp,
         );
-        const e = new Encrypter();
-        e.addRecipient(o.recipient);
-        const encrypted = await e.encrypt(body);
         const form = new FormData();
         form.append(
           "file",
-          new Blob([new Uint8Array(encrypted)]),
-          "issue-log.age",
+          new Blob([body], { type: "text/plain" }),
+          "issue-log.txt",
         );
         const res = await send(
           api() + "/api/v0/add?cid-version=1&pin=true&quieter=true",
