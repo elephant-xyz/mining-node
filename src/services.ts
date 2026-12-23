@@ -622,15 +622,17 @@ export function services(
     ctx: r.Context,
     msg: { c: SharedCounty; plan: CountyPlan },
     now?: number,
-  ) =>
-    ctx.objectSendClient(feeder, msg.plan.fips).drain(
-      msg,
-      now === undefined
-        ? undefined
-        : r.rpc.sendOpts({
-            idempotencyKey: `${msg.plan.configCommit}:${msg.c.generation}:${Math.floor(now / 10_000)}`,
-          }),
-    );
+  ) => {
+    const client = ctx.objectSendClient(feeder, msg.plan.fips);
+    if (now === undefined) client.drain(msg);
+    else
+      client.drain(
+        msg,
+        r.rpc.sendOpts({
+          idempotencyKey: `${msg.plan.configCommit}:${msg.c.generation}:${Math.floor(now / 10_000)}`,
+        }),
+      );
+  };
   const transforms = transformWorker({
     root,
     db: databases.get,

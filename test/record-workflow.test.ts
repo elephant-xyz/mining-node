@@ -1259,3 +1259,35 @@ test("RecordFeeder/drain resumes when hitting MAX_DRAIN_TURNS on trickling work"
   assert.equal(resumed.length, 1);
   assert.deepEqual(resumed[0].input, { c: n.c, plan: n.plan, resumed: true });
 });
+
+test("RecordFeeder/drain polls and picks up newly arriving records while earlier records remain in flight", async (t) => {
+  const hold = Promise.withResolvers<void>();
+  const p1Started = Promise.withResolvers<void>();
+  const p2Done = Promise.withResolvers<void>();
+  let p2Count = 0;
+  const { cli } = transformCli(async (_transform, row) => {
+    if (row === "P-1") {
+      p1Started.resolve();
+      await hold.promise;
+    } else if (row === "P-2" && ++p2Count === 3) {
+      p2Done.resolve();
+    }
+  });
+  const n = await pinal(t, cli);
+  await n.seed(["P-1"], { firstIndex: 1 });
+
+  const draining = n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+  await p1Started.promise;
+  // Seed P-2 while P-1 is held in flight with free concurrency slots.
+  await n.seed(["P-2"], { firstIndex: 2 });
+  await p2Done.promise;
+  assert.equal(n.outputs("County").length <= 1, true);
+  hold.resolve();
+  await draining;
+  assert.equal(n.outputs("County").length, 2);
+  assert.equal(n.outputs("Tax").length, 2);
+  assert.equal(n.outputs("Sales History").length, 2);
+});

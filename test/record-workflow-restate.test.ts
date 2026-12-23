@@ -16,6 +16,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { records, steps } from "../src/county-schema.ts";
 import { transformWorkerKey } from "../src/dataset-dispatch.ts";
+import { DRAIN_CONCURRENCY } from "../src/record-workflow.ts";
 import {
   COMMIT_A,
   countyRows,
@@ -218,7 +219,7 @@ test(
             .map((c) => c.row),
         ).size,
     );
-    assert.equal(Math.max(...running), 8);
+    assert.equal(Math.max(...running), DRAIN_CONCURRENCY);
 
     await writeFile(join(n.root, "block"), "");
     const later = await n.seed(rows("Q", 12), 61);

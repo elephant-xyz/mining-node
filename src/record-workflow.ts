@@ -834,21 +834,15 @@ async function drainWave(
   };
 
   const fill = () => {
-    if (
-      stop ||
-      signal?.aborted ||
-      inFlight.size >= DRAIN_CONCURRENCY ||
-      started >= maxRecords
-    )
-      return;
-    if (!isCurrentVersion(db, plan.configCommit)) {
-      stop = true;
-      return;
-    }
     const want = Math.min(
       DRAIN_CONCURRENCY - inFlight.size,
       maxRecords - started,
     );
+    if (stop || signal?.aborted || want <= 0) return;
+    if (!isCurrentVersion(db, plan.configCommit)) {
+      stop = true;
+      return;
+    }
     for (const { archiveId, runs } of nextRecords(db, plan, stamp(), want, [
       ...inFlight.keys(),
     ])) {
@@ -863,7 +857,24 @@ async function drainWave(
   try {
     fill();
     while (inFlight.size) {
-      await Promise.race(inFlight.values());
+      if (
+        !stop &&
+        !signal?.aborted &&
+        inFlight.size < DRAIN_CONCURRENCY &&
+        started < maxRecords
+      ) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const poll = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, POLL_MS);
+        });
+        try {
+          await Promise.race([...inFlight.values(), poll]);
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        await Promise.race(inFlight.values());
+      }
       fill();
     }
   } finally {
