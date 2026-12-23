@@ -111,7 +111,11 @@ export async function buildGroupCar(o: {
   fips: string;
   groupKey: string;
   page: CountyPage | null;
-  incremental?: { identity: string[]; base?: { path: string; cid: string } };
+  incremental?: {
+    identity: string[];
+    base?: { path: string; cid: string };
+    manifest?: { county: string; group: string };
+  };
 }) {
   const run = async (step: string, args: string[]) => {
     const res = await o.cli(args);
@@ -127,6 +131,16 @@ export async function buildGroupCar(o: {
     "--no-output-zip",
     ...(incremental?.identity.flatMap((field) => ["--identity-field", field]) ??
       []),
+    ...(incremental?.manifest
+      ? [
+          "--state",
+          o.state,
+          "--county",
+          incremental.manifest.county,
+          "--data-group",
+          incremental.manifest.group,
+        ]
+      : []),
     ...(incremental?.base
       ? [
           "--base-car",

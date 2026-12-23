@@ -72,6 +72,8 @@ const planEnvelopeSchema = z.object({
   datasets: z.record(logicalIdSchema, datasetSchema),
   transforms: z.record(logicalIdSchema, transformSchema),
   publications: z.record(z.string().min(1), z.array(logicalIdSchema).min(1)),
+  // The pinned CLI validates and resolves the rules. Only keep the group names.
+  publication_priority: z.record(z.string().min(1), z.unknown()).optional(),
   publication_identities: z
     .record(z.string().min(1), identityFields)
     .refine(
@@ -99,6 +101,7 @@ export type CountyPlan = {
   transforms: Record<string, PlannedTransform>;
   publications: Record<string, string[]>;
   publicationIdentities?: Record<string, string[]>;
+  rankedGroups?: string[];
 };
 
 export type PinnedCountyPlan = {
@@ -243,6 +246,11 @@ export function parseCountyPlan(
     if (!Object.hasOwn(plan.publications, group))
       throw Error("Unknown group in plan publication_identities: " + group);
 
+  const rankedGroups = Object.keys(plan.publication_priority ?? {});
+  for (const group of rankedGroups)
+    if (!Object.hasOwn(plan.publication_identities ?? {}, group))
+      throw Error("Missing identity for ranked publication: " + group);
+
   const referencedSources = new Set<string>();
   for (const [datasetId, dataset] of Object.entries(plan.datasets)) {
     if (hasDuplicates(dataset.sources))
@@ -294,6 +302,7 @@ export function parseCountyPlan(
     datasets: plan.datasets,
     transforms: plan.transforms,
     publications: plan.publications,
+    ...(rankedGroups.length > 0 && { rankedGroups }),
     ...(plan.publication_identities && {
       publicationIdentities: plan.publication_identities,
     }),
