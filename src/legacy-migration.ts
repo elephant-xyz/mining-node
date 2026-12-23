@@ -9,7 +9,10 @@
 // 2. Seeds data/counties/<fips>.sqlite in chunks with completed CSV rows or
 //    date cursors, guards against clobbering any pre-existing county DB, and
 //    writes SharedPublisher adoption hints.
-// 3. Keeps all legacy data directories and YAML backups intact on disk.
+// 3. Keeps legacy data directories and YAML backups intact on disk during
+//    migration; after SharedPublisher adopts and verifies them, garbage
+//    collection reclaims the legacy directories after `adoptedLegacyHours`
+//    (or retains them indefinitely when `adoptedLegacyHours: null`).
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
@@ -612,7 +615,9 @@ const legacySeedMarkerPath = (root: string, fips: string) =>
  * migrated. Refuses if a county DB was already migrated independently so an
  * older dataGroups database can never silently skip seeding.
  *
- * All legacy directories remain untouched on disk as backup.
+ * Migration leaves legacy directories untouched on disk; garbage collection
+ * reclaims them after SharedPublisher adopts and verifies them and
+ * `adoptedLegacyHours` elapses (unless `adoptedLegacyHours: null`).
  */
 async function readRetryFetchedRows(
   root: string,

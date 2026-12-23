@@ -1,8 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile, stat, utimes } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  writeFile,
+  stat,
+  utimes,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import {
   garbageCollectionConfig,
   readConfig,
@@ -62,6 +72,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
     retention: {
       abandonedScratchHours: 24,
       temporaryFilesHours: 24,
+      adoptedLegacyHours: 24,
       previousCarDays: 3,
       logsDays: 7,
       cliVersions: 2,
@@ -86,7 +97,11 @@ test("garbageCollection is optional on Config and resolves documented defaults w
       garbageCollection: {
         dryRun: true,
         schedule: "15 */2 * * *",
-        retention: { logsDays: 14, failedInputsDays: null },
+        retention: {
+          adoptedLegacyHours: 48,
+          logsDays: 14,
+          failedInputsDays: null,
+        },
         diskPressure: { lowWatermarkGB: 120, resumeWatermarkGB: 40 },
         limits: { batchSize: 250 },
       },
@@ -99,6 +114,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
     retention: {
       abandonedScratchHours: 24,
       temporaryFilesHours: 24,
+      adoptedLegacyHours: 48,
       previousCarDays: 3,
       logsDays: 14,
       cliVersions: 2,
@@ -118,6 +134,18 @@ test("garbageCollection is optional on Config and resolves documented defaults w
     },
   });
 
+  const withOptOut = readConfig(
+    baseConfig({
+      garbageCollection: {
+        retention: { adoptedLegacyHours: null },
+      },
+    }),
+  );
+  assert.equal(
+    garbageCollectionConfig(withOptOut).retention.adoptedLegacyHours,
+    null,
+  );
+
   // Adding garbageCollection at node level does not perturb county assignment digests.
   assert.equal(
     settingsOf({ ...withoutGc.counties.duval, county: "duval" }),
@@ -132,6 +160,9 @@ test("rejects invalid garbageCollection schedules, watermarks, retention, limits
     { schedule: "60 * * * *" },
     { retention: { abandonedScratchHours: 0 } },
     { retention: { temporaryFilesHours: -1 } },
+    { retention: { adoptedLegacyHours: 0 } },
+    { retention: { adoptedLegacyHours: -1 } },
+    { retention: { adoptedLegacyHours: 1.5 } },
     { retention: { previousCarDays: 0 } },
     { retention: { logsDays: 1.5 } },
     { retention: { cliVersions: 0 } },
@@ -962,3 +993,217 @@ test(
     await assert.rejects(stat(log), { code: "ENOENT" });
   },
 );
+
+test("GarbageCollector passes active counties to default-enabled collectGarbage so adopted legacy dirs are swept while configured legacy counties stay protected", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "gc-adopted-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const archiveRoot = join(dir, "archive");
+  const workRoot = join(dir, "work");
+  await mkdir(archiveRoot, { recursive: true });
+  await mkdir(workRoot, { recursive: true });
+
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+  const put = async (p: string, body: string, mtimeMs: number) => {
+    await mkdir(dirname(p), { recursive: true });
+    await writeFile(p, body);
+    const when = new Date(mtimeMs);
+    await utimes(p, when, when);
+  };
+  const setTree = async (rootDir: string, mtimeMs: number) => {
+    const when = new Date(mtimeMs);
+    for (const entry of await readdir(rootDir, { withFileTypes: true })) {
+      const full = join(rootDir, entry.name);
+      if (entry.isDirectory()) await setTree(full, mtimeMs);
+      else if (entry.isFile()) await utimes(full, when, when);
+    }
+    await utimes(rootDir, when, when);
+  };
+
+  // Start harness first to align old mtimes with harness clock (~2026-03-01T10:00Z).
+  let activeCfg: Config = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: archiveRoot },
+      counties: {
+        duval: {
+          enabled: true,
+          owner: "studio",
+          state: "FL",
+          fips: "12031",
+          hosts: ["clerk.duval.example"],
+          dataGroups: ["Mortgage"],
+        },
+        orange: {
+          enabled: true,
+          owner: "studio",
+          state: "FL",
+          fips: "12095",
+          site: "clerk-orange",
+          hosts: ["clerk.orange.example"],
+          backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+          prepare: { source: "clerk.orange.example" },
+        },
+      },
+    }),
+  );
+
+  const gc = garbageCollector({
+    nodeId: "studio",
+    archiveRoot,
+    workRoot,
+    load: async () => activeCfg,
+    probe: async () => 500 * DECIMAL_GB,
+  });
+  const h = createRuntimeHarness([
+    gc.collector as unknown as ServiceDef,
+    gc.sweep as unknown as ServiceDef,
+  ]);
+  const oldMtime = Date.parse("2026-12-17T10:00:00Z");
+
+  const seedAdopted = async (
+    fips: string,
+    entry: string,
+    group: string,
+    recName: string,
+    body: string,
+  ) => {
+    const runsDir = join(workRoot, "publish-runs", entry, group);
+    const prepDir = join(workRoot, "prepare", entry, group);
+    const sharedDir = join(workRoot, "publish-shared", fips, group);
+    await put(
+      join(runsDir, "state.json"),
+      JSON.stringify({ cids: [] }),
+      oldMtime,
+    );
+    await put(join(runsDir, "validated", recName), body, oldMtime);
+    await put(join(sharedDir, "legacy-validated", recName), body, oldMtime);
+    const [run, file] = recName.split(/-(?=\d+\.zip$)/);
+    await put(join(prepDir, run, "prepared", file), "raw", oldMtime);
+    await setTree(runsDir, oldMtime);
+    await setTree(prepDir, oldMtime);
+    const cat = (await SharedPublisherCatalog.open(sharedDir, {
+      createIfMissing: true,
+    }))!;
+    try {
+      cat.saveLegacyAdoption({
+        adoption: {
+          checked: true,
+          adopted: {
+            sourceWorkDir: runsDir,
+            recordCount: 1,
+            adoptedAt: oldMtime,
+          },
+        },
+        legacyRecords: {
+          [recName]: { sha256: sha(body), bytes: Buffer.byteLength(body) },
+        },
+      });
+    } finally {
+      cat.close();
+    }
+    return { runsDir, prepDir, sharedDir };
+  };
+
+  const duval = await seedAdopted(
+    "12031",
+    "duval",
+    "mortgage",
+    "2026-01-01-0001.zip",
+    "duval-zip",
+  );
+  const orange = await seedAdopted(
+    "12095",
+    "orange",
+    "mortgage",
+    "2026-01-01-0001.zip",
+    "orange-zip",
+  );
+
+  // Arm schedule at 10:00Z, then advance to 11:00Z to trigger default-enabled GC sweep.
+  const check = () =>
+    h.invoke<boolean>(
+      "GarbageCollector",
+      "studio",
+      "check",
+      garbageCollectionConfig(activeCfg),
+    );
+  await check();
+  h.advanceClock(60 * 60_000);
+  await check();
+  await drainSent(h);
+
+  const status = await h.invoke<GarbageCollectorStatus>(
+    "GarbageCollector",
+    "studio",
+    "status",
+  );
+  assert.equal(status.lastRun?.error, undefined);
+  assert.equal(status.lastRun?.result?.deleted, 2);
+
+  // Migrated duval legacy dirs are cleaned up while shared catalog + legacy-validated stay intact.
+  await assert.rejects(stat(duval.runsDir), { code: "ENOENT" });
+  await assert.rejects(stat(duval.prepDir), { code: "ENOENT" });
+  assert.ok(await stat(join(duval.sharedDir, "catalog.sqlite")));
+  assert.ok(
+    await stat(
+      join(duval.sharedDir, "legacy-validated", "2026-01-01-0001.zip"),
+    ),
+  );
+
+  // Active legacy orange dirs remain completely protected!
+  assert.ok(await stat(join(orange.runsDir, "state.json")));
+  assert.ok(
+    await stat(join(orange.prepDir, "2026-01-01", "prepared", "0001.zip")),
+  );
+
+  // Mid-sweep flip of adoptedLegacyHours to null aborts deletion of newly eligible adopted dirs.
+  const lee = await seedAdopted(
+    "12071",
+    "lee",
+    "mortgage",
+    "2026-01-01-0001.zip",
+    "lee-zip",
+  );
+  let loads = 0;
+  const gcReload = garbageCollector({
+    nodeId: "studio",
+    archiveRoot,
+    workRoot,
+    load: async () => {
+      if (++loads >= 3) {
+        return readConfig(
+          JSON.stringify({
+            nodeId: "studio",
+            storage: { provider: "filesystem", root: archiveRoot },
+            garbageCollection: { retention: { adoptedLegacyHours: null } },
+            counties: {},
+          }),
+        );
+      }
+      return activeCfg;
+    },
+    probe: async () => 500 * DECIMAL_GB,
+  });
+  const h2 = createRuntimeHarness([
+    gcReload.collector as unknown as ServiceDef,
+    gcReload.sweep as unknown as ServiceDef,
+  ]);
+  await h2.invoke<boolean>(
+    "GarbageCollector",
+    "studio",
+    "check",
+    garbageCollectionConfig(activeCfg),
+  );
+  h2.advanceClock(60 * 60_000);
+  await h2.invoke<boolean>(
+    "GarbageCollector",
+    "studio",
+    "check",
+    garbageCollectionConfig(activeCfg),
+  );
+  await drainSent(h2);
+  assert.ok(await stat(join(lee.runsDir, "state.json")));
+  assert.ok(
+    await stat(join(lee.prepDir, "2026-01-01", "prepared", "0001.zip")),
+  );
+});

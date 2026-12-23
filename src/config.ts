@@ -399,6 +399,7 @@ const source = z
 const gcRetention = z.strictObject({
   abandonedScratchHours: z.int().positive().default(24),
   temporaryFilesHours: z.int().positive().default(24),
+  adoptedLegacyHours: z.union([z.int().positive(), z.null()]).default(24),
   previousCarDays: z.int().positive().default(3),
   logsDays: z.int().positive().default(7),
   cliVersions: z.int().positive().default(2),
