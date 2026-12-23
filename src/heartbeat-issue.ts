@@ -211,6 +211,7 @@ export function pickIssue(
 export const LOG_DAYS = 14;
 const LOG_TAIL_BYTES = 512 * 1024;
 const LOG_TAIL_LINES = 2000;
+const RESTATE_INFO = /^\[restate\](\[[^\]]*\])* INFO: /;
 
 /** The last part of the node's own log, as launchd writes it in the working directory. */
 export async function logTail(path = "logs/xyz.elephant.miner.node.log") {
@@ -223,7 +224,12 @@ export async function logTail(path = "logs/xyz.elephant.miner.node.log") {
     await file.read(buf, 0, buf.length, start);
     const lines = buf.toString("utf8").split("\n");
     if (start > 0) lines.shift(); // a partial first line
-    return lines.slice(-LOG_TAIL_LINES).join("\n");
+    // Restate logs every invocation's start and end at INFO, which buries
+    // the node's own messages. Keep its warnings and errors.
+    return lines
+      .filter((l) => !RESTATE_INFO.test(l))
+      .slice(-LOG_TAIL_LINES)
+      .join("\n");
   } catch {
     return "";
   } finally {

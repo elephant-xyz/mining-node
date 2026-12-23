@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,7 @@ import {
   needsLog,
   pickIssue,
   redact,
+  logTail,
 } from "../src/heartbeat-issue.ts";
 import { readIssueLog } from "../src/issue-log-cli.ts";
 import { HEARTBEAT_URL, heartbeats } from "../src/heartbeat.ts";
@@ -112,6 +113,32 @@ test("pickIssue takes the earliest BLOCKED stage with a reason, then a stage def
   assert.equal(pickIssue(undefined, {}).issue, "UNKNOWN");
   assert.equal(needsLog("SOURCE_BLOCKED"), false);
   assert.equal(needsLog("UNKNOWN"), true);
+});
+
+test("logTail drops Restate's INFO lines and keeps the node's messages", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "log-tail-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "node.log");
+  await writeFile(
+    path,
+    [
+      "[restate][2026-12-23T22:02:15.308Z][HarvestFleet/n/status][inv_1] INFO: Starting invocation.",
+      "york-sc: 0003.zip failed: transform: Missing York property address",
+      "[restate][2026-12-23T22:02:15.308Z][HarvestFleet/n/status][inv_1] INFO: Invocation completed successfully.",
+      "[restate][2026-12-23T22:02:16.000Z][SharedPublisher/45091~county/run][inv_2] WARN: Error, retrying in 2s",
+      "[restate][2026-12-23T22:02:16.000Z] WARN: Accepting requests without validating request signatures",
+      "",
+    ].join("\n"),
+  );
+  assert.equal(
+    await logTail(path),
+    [
+      "york-sc: 0003.zip failed: transform: Missing York property address",
+      "[restate][2026-12-23T22:02:16.000Z][SharedPublisher/45091~county/run][inv_2] WARN: Error, retrying in 2s",
+      "[restate][2026-12-23T22:02:16.000Z] WARN: Accepting requests without validating request signatures",
+      "",
+    ].join("\n"),
+  );
 });
 
 test("issueLogs adds the redacted log to Kubo as plain text once, reuses it, and unpins it later", async (t) => {
