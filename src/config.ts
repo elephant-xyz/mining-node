@@ -473,6 +473,12 @@ const schema = z.strictObject({
   // groups. Defaults to 3. Set a positive integer to override, or false to
   // disable the cap.
   publishConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
+  // Limit on simultaneous shared-input OCR/mortgage transforms (which spawn
+  // mac-ocr). Omitted: defaults to min(4, parallelism) on macOS and uncapped
+  // elsewhere. Set a positive integer to cap explicitly, or false to disable.
+  ocrTransformConcurrency: z
+    .union([z.literal(false), z.int().min(1)])
+    .optional(),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
 });
@@ -491,6 +497,18 @@ export function resolvePublishConcurrency(
   configured: Config["publishConcurrency"],
 ): number | null {
   return configured === false ? null : (configured ?? 3);
+}
+
+export function resolveOcrTransformConcurrency(
+  configured: Config["ocrTransformConcurrency"],
+  platform: NodeJS.Platform = process.platform,
+  parallelism = availableParallelism(),
+): number | null {
+  return resolveTransformConcurrency(
+    configured,
+    platform,
+    Math.min(4, parallelism),
+  );
 }
 
 export function garbageCollectionConfig(

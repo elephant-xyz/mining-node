@@ -10,11 +10,13 @@ import {
   isSharedInputCounty,
   readConfig,
   resolveAssemblyConfig,
+  resolveOcrTransformConcurrency,
   resolvePublishConcurrency,
   resolveSourceConfig,
   resolveTransformConcurrency,
   settingsOf,
 } from "../src/config.ts";
+import { isOcrTransformId } from "../src/cli-serve.ts";
 import { countyDbs } from "../src/county-db.ts";
 import { resolveCounty } from "../src/fips.ts";
 import { HEARTBEAT_URL, heartbeatFor, heartbeats } from "../src/heartbeat.ts";
@@ -1108,4 +1110,55 @@ test("publishConcurrency defaults to 3 when omitted and supports explicit overri
   // Reject invalid values.
   for (const bad of [0, -1, 1.5, true, "3", null])
     assert.throws(() => parse({ publishConcurrency: bad }));
+});
+
+test("ocrTransformConcurrency defaults to min(4, parallelism) on macOS, uncapped on Linux, supports overrides/opt-out, and shares isOcrTransformId", () => {
+  const parse = (extra: Record<string, unknown> = {}) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        ...extra,
+        counties: {},
+      }),
+    );
+
+  for (const [configured, platform, parallelism, expected] of [
+    [undefined, "darwin", 12, 4],
+    [undefined, "darwin", 2, 2],
+    [undefined, "darwin", 0, 1],
+    [undefined, "linux", 16, null],
+    [2, "darwin", 18, 2],
+    [2, "linux", 16, 2],
+    [false, "darwin", 18, null],
+    [false, "linux", 16, null],
+  ] as const) {
+    const cfg = parse(
+      configured === undefined ? {} : { ocrTransformConcurrency: configured },
+    );
+    assert.equal(cfg.ocrTransformConcurrency, configured);
+    assert.deepEqual(readConfig(JSON.stringify(cfg)), cfg);
+    assert.equal(
+      resolveOcrTransformConcurrency(
+        cfg.ocrTransformConcurrency,
+        platform,
+        parallelism,
+      ),
+      expected,
+    );
+  }
+  for (const bad of [0, -1, 1.5, true, "4", null])
+    assert.throws(() => parse({ ocrTransformConcurrency: bad }));
+
+  for (const id of [
+    "mortgage",
+    "mortgage_v2",
+    "fl-mortgage",
+    "ocr",
+    "deed_ocr",
+    "OCR-v1",
+  ])
+    assert.equal(isOcrTransformId(id), true, `expected OCR: ${id}`);
+  for (const id of ["tax", "county", "sales_history", "micro", "mortgages"])
+    assert.equal(isOcrTransformId(id), false, `expected non-OCR: ${id}`);
 });

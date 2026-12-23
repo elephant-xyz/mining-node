@@ -17,6 +17,7 @@ import {
   garbageCollectionConfig,
   settingsOf,
   isSharedInputCounty,
+  resolveOcrTransformConcurrency,
   resolvePublishConcurrency,
   resolveSourceConfig,
   resolveSourceProxy,
@@ -107,7 +108,7 @@ import {
   recordWorkflow,
 } from "./record-workflow.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
-import type { AtlasClient } from "./mortgage-publish.ts";
+import { closeOneShotCli, type AtlasClient } from "./mortgage-publish.ts";
 import {
   ownerKey,
   ownerMarker,
@@ -181,12 +182,18 @@ export function services(
   const publishLimiter = createTransformLimiter(
     resolvePublishConcurrency(initial.publishConcurrency),
   );
+  const ocrLimiter = createTransformLimiter(
+    resolveOcrTransformConcurrency(initial.ocrTransformConcurrency),
+  );
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
       resolveTransformConcurrency(cfg.transformConcurrency),
     );
     publishLimiter.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
+    ocrLimiter.setLimit(
+      resolveOcrTransformConcurrency(cfg.ocrTransformConcurrency),
+    );
     return cfg;
   };
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();
@@ -729,6 +736,7 @@ export function services(
     resolve: resolveSharedCli,
     db: databases.get,
     limitTransform: transformLimiter.run,
+    limitOcrTransform: ocrLimiter.run,
   };
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
@@ -2070,6 +2078,7 @@ export function services(
       await migration.close();
       await Promise.all([
         closeCliWorkers(),
+        closeOneShotCli(),
         ...runners.map((runner) => runner.close()),
       ]);
       databases.close();

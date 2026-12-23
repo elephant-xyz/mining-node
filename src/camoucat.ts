@@ -396,7 +396,7 @@ if __name__ == "__main__":
     sys.exit(main())
 `;
 
-function killGroup(pid: number, signal: NodeJS.Signals) {
+export function killGroup(pid: number, signal: NodeJS.Signals) {
   try {
     process.kill(-pid, signal);
   } catch {

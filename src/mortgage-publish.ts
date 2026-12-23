@@ -20,7 +20,7 @@ import {
   withBuildSpace,
   type PublicationStorage,
 } from "./build-space.ts";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
@@ -32,8 +32,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 import AdmZip from "adm-zip";
+import { killGroup } from "./camoucat.ts";
 import {
   isClassifiedCliFailure,
   routeCliCommand,
@@ -53,6 +53,210 @@ export const short = (value: unknown) =>
 // Other errors stop the batch so the step can retry.
 class LoanFailed extends Error {}
 
+const ONE_SHOT_DEFAULTS = {
+  killGraceMs: 2_000,
+  clientTimeoutMarginMs: 15_000,
+  maxBufferBytes: 256 * 1024 * 1024,
+};
+
+export type OneShotCliTuning = Partial<typeof ONE_SHOT_DEFAULTS>;
+
+let oneShotTuning = { ...ONE_SHOT_DEFAULTS };
+
+export function configureOneShotCliForTest(
+  overrides: OneShotCliTuning | null,
+): void {
+  oneShotTuning = { ...ONE_SHOT_DEFAULTS, ...overrides };
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+type ActiveOneShot = {
+  terminate: () => void;
+  killImmediately: () => void;
+  done: Promise<void>;
+};
+
+const activeOneShotProcesses = new Set<ActiveOneShot>();
+let oneShotExitHookInstalled = false;
+
+function installOneShotExitHook(): void {
+  if (oneShotExitHookInstalled) return;
+  oneShotExitHookInstalled = true;
+  process.on("exit", () => {
+    for (const proc of activeOneShotProcesses) proc.killImmediately();
+  });
+}
+
+/**
+ * Terminates all in-flight one-shot `elephant-cli` process groups (SIGTERM,
+ * escalating to SIGKILL after `killGraceMs`). Hooked into runtime shutdown.
+ */
+export async function closeOneShotCli(): Promise<void> {
+  const running = Array.from(activeOneShotProcesses);
+  for (const proc of running) proc.terminate();
+  await Promise.all(running.map((proc) => proc.done));
+}
+
+function isUnsupportedTimeoutMsError(error: OneShotError): boolean {
+  return (
+    error.code === 2 &&
+    Boolean(error.stderr) &&
+    /--timeout-ms/i.test(error.stderr!) &&
+    /(?:unexpected|unknown|unrecognized|wasn't expected)/i.test(error.stderr!)
+  );
+}
+
+type OneShotError = Error & {
+  code?: number | string;
+  stdout?: string;
+  stderr?: string;
+};
+
+function runOneShot(
+  binary: string,
+  cliArgs: string[],
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
+  const { killGraceMs, maxBufferBytes } = oneShotTuning;
+  installOneShotExitHook();
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(binary, cliArgs, {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+    });
+
+    const chunks = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+    const bytes = { stdout: 0, stderr: 0 };
+    let settled = false;
+    let closed = false;
+    let timedOut = false;
+    let bufferExceeded: "stdout" | "stderr" | null = null;
+    let terminating = false;
+    let forceKilled = false;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    let resolveDone!: () => void;
+    const done = new Promise<void>((res) => {
+      resolveDone = res;
+    });
+
+    const finishTracking = () => {
+      clearTimeout(killTimer);
+      activeOneShotProcesses.delete(entry);
+      resolveDone();
+    };
+
+    const killImmediately = () => {
+      if (!activeOneShotProcesses.has(entry)) return;
+      forceKilled = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (child.pid && isProcessGroupAlive(child.pid))
+        killGroup(child.pid, "SIGKILL");
+      if (closed) finishTracking();
+    };
+
+    const terminate = () => {
+      if (terminating || !activeOneShotProcesses.has(entry)) return;
+      terminating = true;
+      if (child.pid) killGroup(child.pid, "SIGTERM");
+      killTimer = setTimeout(killImmediately, Math.max(0, killGraceMs));
+      killTimer.unref();
+    };
+
+    const entry: ActiveOneShot = { terminate, killImmediately, done };
+    activeOneShotProcesses.add(entry);
+
+    const onChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
+      if (bufferExceeded) return;
+      if (bytes[stream] + chunk.length > maxBufferBytes) {
+        bufferExceeded = stream;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        terminate();
+        return;
+      }
+      bytes[stream] += chunk.length;
+      chunks[stream].push(chunk);
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => onChunk("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer) => onChunk("stderr", chunk));
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, timeoutMs);
+      timeoutTimer.unref();
+    }
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      closed = true;
+      finishTracking();
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      rejectRun(err);
+    });
+
+    child.on("close", (code, signal) => {
+      closed = true;
+      clearTimeout(timeoutTimer);
+      if (
+        !terminating ||
+        forceKilled ||
+        !child.pid ||
+        !isProcessGroupAlive(child.pid)
+      )
+        finishTracking();
+      if (settled) return;
+      settled = true;
+
+      const stdout = Buffer.concat(chunks.stdout, bytes.stdout).toString(
+        "utf8",
+      );
+      const stderr = Buffer.concat(chunks.stderr, bytes.stderr).toString(
+        "utf8",
+      );
+      const reject = (message: string, errCode?: number | string) =>
+        rejectRun(
+          Object.assign(new Error(message), {
+            ...(errCode !== undefined ? { code: errCode } : {}),
+            stdout,
+            stderr,
+          }),
+        );
+
+      if (bufferExceeded)
+        return reject(
+          `${bufferExceeded} maxBuffer length exceeded`,
+          "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        );
+      if (timedOut) return reject(`Command timed out after ${timeoutMs}ms`);
+      if (code !== 0)
+        return reject(
+          signal
+            ? `Command killed with signal ${signal}`
+            : `Command failed with exit code ${code}`,
+          code ?? undefined,
+        );
+      resolveRun({ stdout, stderr });
+    });
+  });
+}
+
 // Return the JSON report for successful commands and failed checks.
 // Throw if the CLI could not complete the command.
 export type Cli = (
@@ -61,7 +265,8 @@ export type Cli = (
   env?: NodeJS.ProcessEnv,
 ) => Promise<{ ok: boolean; report: unknown }>;
 export function elephantCli(binary: string): Cli {
-  const run = promisify(execFile);
+  // ponytail: delete once elephant-cli with `transform --timeout-ms` is released.
+  let timeoutFlagOk = true;
   return async (args, timeoutMs = 3600000, env) => {
     // An upload to this machine's Kubo needs that node running: report it as
     // blocked rather than as a failed upload.
@@ -71,19 +276,35 @@ export function elephantCli(binary: string): Cli {
       const served = await runViaServe(binary, args, timeoutMs, env, route);
       if (!served.fallback) return served.result;
     }
+    const isTimedTransform =
+      args[0] === "transform" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    const baseArgs = ["--json", ...args];
+    const outerTimeoutMs = isTimedTransform
+      ? Math.ceil(timeoutMs) + oneShotTuning.clientTimeoutMarginMs
+      : timeoutMs;
+    const execute = async () => {
+      if (!isTimedTransform || !timeoutFlagOk)
+        return runOneShot(binary, baseArgs, outerTimeoutMs, env);
+      try {
+        return await runOneShot(
+          binary,
+          [...baseArgs, "--timeout-ms", String(Math.ceil(timeoutMs))],
+          outerTimeoutMs,
+          env,
+        );
+      } catch (e) {
+        if (isUnsupportedTimeoutMsError(e as OneShotError)) {
+          timeoutFlagOk = false;
+          return runOneShot(binary, baseArgs, outerTimeoutMs, env);
+        }
+        throw e;
+      }
+    };
     try {
-      const { stdout } = await run(binary, ["--json", ...args], {
-        maxBuffer: 256 * 1024 * 1024,
-        timeout: timeoutMs,
-        ...(env ? { env: { ...process.env, ...env } } : {}),
-      });
+      const { stdout } = await execute();
       return { ok: true, report: JSON.parse(stdout) };
     } catch (e) {
-      const error = e as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-      };
+      const error = e as OneShotError;
       if (error.stdout && typeof error.code === "number") {
         try {
           const report = JSON.parse(error.stdout);

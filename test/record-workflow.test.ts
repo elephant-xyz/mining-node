@@ -1291,3 +1291,112 @@ test("RecordFeeder/drain polls and picks up newly arriving records while earlier
   assert.equal(n.outputs("Tax").length, 2);
   assert.equal(n.outputs("Sales History").length, 2);
 });
+
+test("ocrTransformConcurrency caps concurrent OCR transforms without capping or starving non-OCR transforms, and honors false opt-out", async (t) => {
+  const mixedPlan = () => {
+    const base = pinalPlan(COMMIT_A);
+    return {
+      ...base,
+      dataGroups: ["County", "Tax", "Mortgage", "Deed"],
+      transforms: {
+        county: { dataset: "parcel_detail" },
+        tax: { dataset: "parcel_detail" },
+        mortgage: { dataset: "parcel_detail" },
+        deed_ocr: { dataset: "parcel_detail" },
+      },
+      publications: {
+        County: ["county"],
+        Tax: ["tax"],
+        Mortgage: ["mortgage"],
+        Deed: ["deed_ocr"],
+      },
+    };
+  };
+
+  async function runMixed(nodeConfig: Record<string, unknown>) {
+    const plan = mixedPlan();
+    let activeOcr = 0;
+    let maxOcr = 0;
+    let activeNonOcr = 0;
+    let maxNonOcr = 0;
+    const groupByTransform: Record<string, string> = {
+      county: "County",
+      tax: "Tax",
+      mortgage: "Mortgage",
+      deed_ocr: "Deed",
+    };
+    const { cli: baseCli } = transformCli();
+    const measuredCli: Cli = async (args, timeoutMs, env) => {
+      if (args[0] !== "transform") return baseCli(args, timeoutMs, env);
+      const id = cliFlag(args, "--transform");
+      const ocr = id === "mortgage" || id === "deed_ocr";
+      if (ocr) {
+        activeOcr++;
+        maxOcr = Math.max(maxOcr, activeOcr);
+      } else {
+        activeNonOcr++;
+        maxNonOcr = Math.max(maxNonOcr, activeNonOcr);
+      }
+      try {
+        await new Promise((r) => setTimeout(r, ocr ? 35 : 25));
+        const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+        await writeFile(cliFlag(args, "--output-zip"), `tx:${id}:${row}`);
+        return fakeTransformReport({
+          transform: id,
+          dataset: "parcel_detail",
+          dataGroup: groupByTransform[id],
+          state: "AZ",
+          county: "Pinal",
+          commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+        });
+      } finally {
+        if (ocr) activeOcr--;
+        else activeNonOcr--;
+      }
+    };
+    const root = await tmpRoot(t, "ocr-concurrency-");
+    const { c, h } = await setupSharedNode(
+      root,
+      "pinal",
+      {
+        ...pinalConfig(join(root, "unused.csv")),
+        dataGroups: ["County", "Tax", "Mortgage", "Deed"],
+        retryMs: 1000,
+      },
+      measuredCli,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      nodeConfig,
+    );
+    const db = openMigratedCounty(t, root, plan);
+    await seedRecords(root, db, plan, ["P-1", "P-2", "P-3", "P-4"]);
+    await h.invoke("RecordFeeder", plan.fips, "drain", { c, plan });
+    const rows = countyRows(db);
+    for (const group of ["County", "Tax", "Mortgage", "Deed"])
+      assert.equal(rows.outputs(group).length, 4);
+    return { maxOcr, maxNonOcr };
+  }
+
+  // 1. Capped OCR (2) with transformConcurrency (6): OCR stays <= 2 while non-OCR runs > 2 without starvation.
+  const capped = await runMixed({
+    transformConcurrency: 6,
+    ocrTransformConcurrency: 2,
+  });
+  assert.equal(capped.maxOcr, 2);
+  assert.ok(
+    capped.maxNonOcr >= 4,
+    `expected non-OCR concurrency >= 4 without starvation, got ${capped.maxNonOcr}`,
+  );
+
+  // 2. Explicit opt-out (`ocrTransformConcurrency: false`) lets OCR run uncapped.
+  const uncapped = await runMixed({
+    transformConcurrency: false,
+    ocrTransformConcurrency: false,
+  });
+  assert.ok(
+    uncapped.maxOcr > 2,
+    `expected uncapped OCR concurrency > 2, got ${uncapped.maxOcr}`,
+  );
+});

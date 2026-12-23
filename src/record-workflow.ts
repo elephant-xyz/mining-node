@@ -16,6 +16,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
+import { isOcrTransformId } from "./cli-serve.ts";
 import {
   countyMigrated,
   isCurrentVersion,
@@ -135,6 +136,7 @@ type Deps = {
   resolve: ResolveCli;
   db: (fips: string) => CountyDb;
   limitTransform?: TransformLimiter["run"];
+  limitOcrTransform?: TransformLimiter["run"];
 };
 
 type RecordRow = typeof records.$inferSelect;
@@ -394,8 +396,14 @@ async function transformRecord(
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
     const callCli = <T>(fn: () => Promise<T>) =>
       deps.limitTransform ? deps.limitTransform(fn) : fn();
+    // Acquire the OCR limiter outside the general transform limiter so queued
+    // OCR work never holds general slots or starves non-OCR transforms.
+    const callTransform = <T>(fn: () => Promise<T>) =>
+      isOcrTransformId(transformId) && deps.limitOcrTransform
+        ? deps.limitOcrTransform(() => callCli(fn))
+        : callCli(fn);
 
-    const t = await callCli(() =>
+    const t = await callTransform(() =>
       pinned(
         [
           "transform",
