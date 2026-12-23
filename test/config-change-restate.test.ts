@@ -15,6 +15,7 @@ import {
 } from "../src/county-schema.ts";
 import { HEARTBEAT_URL, heartbeats, type Heartbeat } from "../src/heartbeat.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
+import { DRAIN_CONCURRENCY } from "../src/record-workflow.ts";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import {
   appliedSettings,
@@ -208,7 +209,10 @@ test(
     );
     assert.ok(transformed.includes(`property ${COMMIT_A}`));
     assert.ok(transformed.includes(`property ${COMMIT_B}`));
-    assert.ok(transformed.length <= PARCELS + 8, `${transformed.length} runs`);
+    assert.ok(
+      transformed.length <= PARCELS + DRAIN_CONCURRENCY,
+      `${transformed.length} runs`,
+    );
     const made = db
       .select({ by: publications.configCommit, outputs: count() })
       .from(publications)
@@ -240,7 +244,8 @@ test(
       parcels.flatMap((id) => [id, id]),
     );
     assert.equal(
-      transformed.filter((x) => x.startsWith("property")).length <= PARCELS + 8,
+      transformed.filter((x) => x.startsWith("property")).length <=
+        PARCELS + DRAIN_CONCURRENCY,
       true,
     );
     assert.equal(db.$count(records).sync(), PARCELS);
