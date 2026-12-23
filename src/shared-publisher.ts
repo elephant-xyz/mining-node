@@ -1882,7 +1882,7 @@ export function sharedPublisher(deps: {
             const published = await catalog.computeSnapshotSummary(true);
             const adoptedFrom = meta.legacyAdoption?.adopted?.sourceWorkDir;
             if (
-              !builds.isFull(last.cid) ||
+              !catalog.isFullBuild(last.cid) ||
               published.snapshotHash !== last.snapshotHash ||
               // Adoption left out the loans of publish/<county> whose last
               // transform failed, although this CAR may contain them.
@@ -1891,6 +1891,10 @@ export function sharedPublisher(deps: {
                 basename(dirname(adoptedFrom)) === "publish")
             )
               return;
+            // Left over from a failed or killed build.
+            await rm(groupDir, { recursive: true, force: true });
+            await rm(rebuiltDir, { recursive: true, force: true });
+            await mkdir(rebuiltDir);
             return withBuildSpace(
               work,
               catalog.buildInputBytes("published") * inputMultiplier,
@@ -1904,13 +1908,12 @@ export function sharedPublisher(deps: {
                     error instanceof Blocked ||
                     error instanceof MissingArtifact ||
                     error instanceof ArtifactIntegrityError
-                  )
+                  ) {
+                    await rm(groupDir, { recursive: true, force: true });
                     return;
+                  }
                   throw error;
                 }
-                // The CLI leaves its unfinished CAR here if it is killed.
-                await rm(rebuiltDir, { recursive: true, force: true });
-                await mkdir(rebuiltDir);
                 const { ok, report } = await pinned([
                   "hash",
                   groupDir,
@@ -2000,8 +2003,8 @@ export function sharedPublisher(deps: {
             });
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
-          if (base?.path === rebuiltCar && base.cid === baseCid)
-            await cacheCandidate(work, rebuiltCar, baseCid, pinned);
+          if (base?.rebuilt && base.cid === baseCid)
+            await cacheCandidate(work, base.path, baseCid, pinned);
           if (identity && !effectiveDryRun) {
             await cacheCandidate(work, car, entry.cid, "validated-build");
             builds.record(entry.cid, summary.snapshotHash);

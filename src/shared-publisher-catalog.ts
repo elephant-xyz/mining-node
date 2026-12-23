@@ -299,6 +299,13 @@ const SCHEMA_SQL = `
 
 // Published outputs whose record has a newer published one, until their ZIPs
 // are deleted. Catalogs of older nodes lack this table.
+const CAR_BUILDS_SQL = `
+  CREATE TABLE IF NOT EXISTS car_builds (
+    cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
+    compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
+  ) WITHOUT ROWID;
+`;
+
 const REPLACED_SQL = `
   CREATE TABLE IF NOT EXISTS replaced_works (
     work_id TEXT PRIMARY KEY,
@@ -445,10 +452,7 @@ export class SharedPublisherCatalog {
   // exact input snapshot after Atlas confirms the same CID. Older catalog
   // entries and unconfirmed attempts alone cannot authorize deletion.
   carBuilds(scope: string | undefined) {
-    this.db.exec(`CREATE TABLE IF NOT EXISTS car_builds (
-      cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
-      compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
-    ) WITHOUT ROWID`);
+    this.db.exec(CAR_BUILDS_SQL);
     const first = this.db.prepare("SELECT scope FROM car_builds LIMIT 1").get();
     if (first && first.scope !== scope)
       throw new Blocked(
@@ -477,10 +481,6 @@ export class SharedPublisherCatalog {
             "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
           )
           .run(last.cid, last.snapshotHash),
-      // A full build holds exactly its input snapshot. A build with record
-      // keys can also hold records of the CAR it started from.
-      isFull: (cid: string) =>
-        !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
       attempts: () =>
         this.db
           .prepare("SELECT cid FROM attempts")
@@ -702,9 +702,20 @@ export class SharedPublisherCatalog {
     for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
 
-  private dropDisplaced(workIds: string[], published: boolean) {
+  /**
+   * A full build holds exactly its input snapshot. A build with record keys
+   * also keeps the records of the CAR it started from.
+   */
+  isFullBuild(cid: string) {
+    this.db.exec(CAR_BUILDS_SQL);
+    return !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid);
+  }
+
+  /** `cid` is the published CAR that has the newer outputs, if there is one. */
+  private dropDisplaced(workIds: string[], cid?: string) {
     if (!workIds.length) return;
-    if (published) {
+    // After a full build no CAR may have what the replaced output held.
+    if (cid && !this.isFullBuild(cid)) {
       this.db.exec(REPLACED_SQL);
       const keep = this.db.prepare(
         "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
@@ -835,7 +846,10 @@ export class SharedPublisherCatalog {
             if (row.prev_work_id && row.prev_work_id !== row.work_id)
               displaced.push(row.prev_work_id);
           }
-          this.dropDisplaced(displaced, targetCol === "published_work_id");
+          this.dropDisplaced(
+            displaced,
+            targetCol === "published_work_id" ? cid : undefined,
+          );
           saveCursor(lastSlot);
         });
       },
@@ -847,6 +861,7 @@ export class SharedPublisherCatalog {
     targetCol: "published_work_id" | "pending_work_id",
     startAfter: string,
     saveCursor: (afterSlot: string) => void,
+    publishedCid?: string,
   ) {
     const update = this.db.prepare(
       `UPDATE slots SET ${targetCol} = ? WHERE slot_id = ?`,
@@ -876,7 +891,7 @@ export class SharedPublisherCatalog {
               if (row.prev_work_id) displaced.push(row.prev_work_id);
             }
           }
-          this.dropDisplaced(displaced, targetCol === "published_work_id");
+          this.dropDisplaced(displaced, publishedCid);
           saveCursor(lastSlot);
         });
       },
@@ -952,7 +967,7 @@ export class SharedPublisherCatalog {
               )
                 displaced.push(row.published_work_id);
             }
-            this.dropDisplaced(displaced, true);
+            this.dropDisplaced(displaced, this.readMeta().pending?.cid);
             return rows.length;
           });
           phase = 3;
@@ -1199,6 +1214,7 @@ export class SharedPublisherCatalog {
           "published_work_id",
           op.afterSlot ?? "",
           (afterSlot) => this.setOp({ ...op, afterSlot }),
+          op.cid,
         );
         await this.clearAttempts();
         this.tx(() => {

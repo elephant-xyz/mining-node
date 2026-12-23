@@ -296,10 +296,12 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     });
     return join(root, archive.location);
   };
+  const car = () => readFile(join(dir, "out", "pinal-county.car"), "utf8");
   return {
     root,
     cfg,
     dir,
+    car,
     atlas,
     seed,
     run,
@@ -833,8 +835,7 @@ async function publishedWithoutCar(
     gateway: "https://127.0.0.1:1",
   };
   p.inputs.length = 0;
-  const car = () => readFile(join(p.dir, "out", "pinal-county.car"), "utf8");
-  return { ...p, zips, car, liveCid: first.pending!.cid };
+  return { ...p, zips, liveCid: first.pending!.cid };
 }
 
 test("a published CAR that is gone is rebuilt from the published ZIPs, and later passes are incremental", async (t) => {
@@ -920,6 +921,9 @@ test("a rebuilt CAR that is short of a record is not published and deletes nothi
     assert.equal(next.stage, "blocked", next.error);
     assert.match(next.error!, error);
     assert.deepEqual(await cars(), []);
+    // Every retry needs the space of the build that failed.
+    assert.ok(!existsSync(join(dir, "rebuilt")));
+    assert.ok(!existsSync(join(dir, "out", "unchecked.car")));
   }
   assert.equal(uploads.length, 2);
   assert.equal(atlas.proposals.length, 1);
@@ -999,6 +1003,28 @@ test("a replaced ZIP is deleted even if the configuration changed before the mer
   assert.equal((await run()).stage, "unchanged");
   for (const zip of [zips.a, changed])
     await assert.rejects(stat(zip), { code: "ENOENT" });
+});
+
+test("a ZIP that a full build replaced stays, as no CAR since has its record", async (t) => {
+  const { seed, run, atlas, repin, car } = await makePublisher(t);
+  await repin(COMMIT_B);
+  const dropped = await seed("a", "100=one");
+  for (const payload of ["100=one", "101=one"]) {
+    const replacing = await seed("a", payload);
+    const full = await run();
+    assert.equal(full.stage, "published", full.error);
+    atlas.setPrStatus(full.pending!.pr, "merged");
+    assert.equal((await run()).stage, "unchanged");
+    assert.ok((await stat(replacing)).isFile());
+  }
+  await repin("c".repeat(40), ["parcel_identifier"]);
+  await seed("d", "200=new");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(await car(), "101=one,200=new");
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  assert.ok((await stat(dropped)).isFile());
 });
 
 test("a damaged replaced ZIP stays and does not stop later publications", async (t) => {

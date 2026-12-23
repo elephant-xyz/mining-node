@@ -137,7 +137,9 @@ export async function buildGroupCar(o: {
   const rebuilt = incremental?.base?.rebuilt;
   // A later pass may take the CAR above for the published one, so this one
   // gets that name only after its records are accounted for.
-  const output = rebuilt ? join(o.outDir, "unchecked.car") : car;
+  const output = rebuilt
+    ? join(dirname(incremental.base!.path), "unchecked.car")
+    : car;
   const hash = (await run("hash", [
     "hash",
     o.groupDir,
