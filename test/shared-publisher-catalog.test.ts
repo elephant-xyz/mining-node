@@ -399,3 +399,112 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
     makeSyntheticWork(3, COMMIT_B, 1).workId,
   ]);
 });
+
+test("forEachSlot and forEachLegacyRecord support bounded concurrency with deterministic error handling and drained in-flight work", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-bounded-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+  for (let i = 0; i < 12; i++) {
+    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
+      sha256: "a".repeat(64),
+      bytes: 100 + i,
+    };
+  }
+  catalog.saveLegacyAdoption({
+    adoption: { checked: true },
+    legacyRecords,
+  });
+  await catalog.switchPin(COMMIT_A);
+  catalog.ingestPage({
+    pageOffset: 0,
+    pageLength: 12,
+    items: Array.from({ length: 12 }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+
+  // 1. Bounded parallelism on forEachSlot: reaches limit 4, never exceeds 4, visits all 12.
+  let active = 0;
+  let peak = 0;
+  const seenSlots = new Set<string>();
+  const wave = Promise.withResolvers<void>();
+  await catalog.forEachSlot(
+    async (slotId) => {
+      active++;
+      peak = Math.max(peak, active);
+      if (peak === 4) wave.resolve();
+      await wave.promise;
+      seenSlots.add(slotId);
+      active--;
+    },
+    "effective",
+    4,
+  );
+  assert.equal(peak, 4);
+  assert.equal(seenSlots.size, 12);
+
+  // 2. Deterministic error handling on forEachSlot: slot 3 fails first, slot 1 fails slower -> reports slot 1, drains in-flight, does not start later items.
+  const startedSlots: number[] = [];
+  let inFlight = 0;
+  const slot1Gate = Promise.withResolvers<void>();
+  const slot3Gate = Promise.withResolvers<void>();
+  await assert.rejects(
+    catalog.forEachSlot(
+      async (slotId) => {
+        const idx = Number(slotId.slice(2, 10));
+        startedSlots.push(idx);
+        inFlight++;
+        try {
+          if (idx === 1) {
+            await slot1Gate.promise;
+            throw new Error("slot-1-error");
+          }
+          if (idx === 3) {
+            slot3Gate.resolve();
+            throw new Error("slot-3-error");
+          }
+          await slot3Gate.promise;
+          slot1Gate.resolve();
+        } finally {
+          inFlight--;
+        }
+      },
+      "effective",
+      4,
+    ),
+    /slot-1-error/,
+  );
+  assert.equal(
+    inFlight,
+    0,
+    "all in-flight callbacks must settle before reject",
+  );
+  assert.ok(
+    startedSlots.length <= 4,
+    `expected no new items started after failure, started ${startedSlots.length}`,
+  );
+
+  // 3. forEachLegacyRecord forwards bounded concurrency to the same worker pool.
+  let legacyActive = 0;
+  let legacyPeak = 0;
+  const seenLegacy = new Set<string>();
+  const legacyWave = Promise.withResolvers<void>();
+  await catalog.forEachLegacyRecord(
+    async (name) => {
+      legacyActive++;
+      legacyPeak = Math.max(legacyPeak, legacyActive);
+      if (legacyPeak === 4) legacyWave.resolve();
+      await legacyWave.promise;
+      seenLegacy.add(name);
+      legacyActive--;
+    },
+    "effective",
+    4,
+  );
+  assert.equal(legacyPeak, 4);
+  assert.equal(seenLegacy.size, 12);
+});

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -2044,6 +2045,134 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
   assert.equal(replayed.stage, "unchanged");
   assert.equal(replayed.counts.ingestedWorks, 1);
   assert.equal(proposals.length, 1);
+});
+
+test("SharedPublisher hardlinks shared-storage and legacy-validated ZIPs into group/, preserves originals after cleanup, and blocks on corrupted/missing legacy ZIP", async (t) => {
+  const { root, listPath } = await tmpRoot(t, "hardlink-group");
+  const legacySrcDir = join(
+    root,
+    "publish-runs",
+    "pinal",
+    "county",
+    "validated",
+  );
+  await mkdir(legacySrcDir, { recursive: true });
+  await writeFile(join(legacySrcDir, "run1-0001.zip"), "legacy-zip-payload");
+
+  const storedBySlot = new Map<string, { path: string; payload: string }>();
+  const COUNT = 20;
+  for (let i = 0; i < COUNT; i++) {
+    const payload = `slot-zip-payload-${i}`;
+    const seeded = await seedValidatedOutput({
+      root,
+      runId: "run-hl",
+      recordKey: String(1000 + i),
+      recordIndex: i + 1,
+      payload,
+    });
+    storedBySlot.set(seeded.slotId, {
+      path: join(root, seeded.archive.location),
+      payload,
+    });
+  }
+
+  const work = join(root, "publish-shared", "04021", "county");
+  const adoptedLegacyPath = join(work, "legacy-validated", "run1-0001.zip");
+  let checkedHashInputs = 0;
+
+  const base = fakePublishCli(pinalPlanReport());
+  const cli: Cli = async (args, timeout, env) => {
+    if (args[0] === "hash") {
+      const groupDir = args[1];
+      for (const [slotId, { path: storedPath }] of storedBySlot) {
+        const [groupSt, storedSt] = await Promise.all([
+          lstat(join(groupDir, `${slotId}.zip`), { bigint: true }),
+          lstat(storedPath, { bigint: true }),
+        ]);
+        assert.equal(
+          groupSt.ino,
+          storedSt.ino,
+          `expected hardlink for slot ${slotId}`,
+        );
+        assert.equal(groupSt.nlink, 2n);
+        checkedHashInputs++;
+      }
+      const [legacyGroupSt, legacyStoredSt] = await Promise.all([
+        lstat(join(groupDir, "l-run1-0001.zip"), { bigint: true }),
+        lstat(adoptedLegacyPath, { bigint: true }),
+      ]);
+      assert.equal(
+        legacyGroupSt.ino,
+        legacyStoredSt.ino,
+        "expected hardlink for adopted legacy ZIP",
+      );
+      assert.equal(legacyGroupSt.nlink, 2n);
+      checkedHashInputs++;
+    }
+    return base.cli(args, timeout, env);
+  };
+
+  const { atlas } = fakeAtlas();
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    undefined,
+    atlas,
+  );
+  t.after(() => runtime.close());
+  const pubKey = sharedPublisherKey("04021", "County");
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+
+  const status = await h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    pubKey,
+    "run",
+    null,
+  );
+  assert.equal(status.stage, "published", status.error);
+  assert.equal(checkedHashInputs, COUNT + 1);
+
+  // group/ was cleaned up, and every underlying file stays intact with nlink === 1.
+  await assert.rejects(stat(join(work, "group")), { code: "ENOENT" });
+  for (const { path: storedPath, payload } of storedBySlot.values()) {
+    const st = await lstat(storedPath, { bigint: true });
+    assert.equal(st.nlink, 1n);
+    assert.equal(await readFile(storedPath, "utf8"), payload);
+  }
+  const legacyAfter = await lstat(adoptedLegacyPath, { bigint: true });
+  assert.equal(legacyAfter.nlink, 1n);
+  assert.equal(await readFile(adoptedLegacyPath, "utf8"), "legacy-zip-payload");
+
+  // Size-corrupted adopted legacy ZIP still blocks publication.
+  await writeFile(adoptedLegacyPath, "bad");
+  await seedValidatedOutput({
+    root,
+    runId: "run-hl-2",
+    recordKey: "9999",
+    recordIndex: COUNT + 1,
+    payload: "slot-zip-payload-extra",
+  });
+  const blockedCorrupt = await h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    pubKey,
+    "run",
+    null,
+  );
+  assert.equal(blockedCorrupt.stage, "blocked");
+  assert.match(blockedCorrupt.error ?? "", /corrupt/i);
+
+  // Missing adopted legacy ZIP still blocks publication.
+  await rm(adoptedLegacyPath);
+  const blockedMissing = await h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    pubKey,
+    "run",
+    null,
+  );
+  assert.equal(blockedMissing.stage, "blocked");
+  assert.match(blockedMissing.error ?? "", /missing/i);
 });
 
 const restateBinary = process.env.RESTATE_SERVER;

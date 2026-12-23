@@ -171,6 +171,20 @@ const MAX_RETAINED_ATTEMPTS = 5;
 const yieldEventLoop = () =>
   new Promise<void>((resolve) => setImmediate(resolve));
 
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += concurrency) {
+    const settled = await Promise.allSettled(
+      items.slice(i, i + concurrency).map((item) => fn(item)),
+    );
+    const failed = settled.find((s) => s.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+}
+
 export function catalogDbPath(work: string): string {
   return join(work, "catalog.sqlite");
 }
@@ -1394,6 +1408,7 @@ export class SharedPublisherCatalog {
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
+    concurrency = 1,
   ): Promise<void> {
     const id =
       mode === "published"
@@ -1418,6 +1433,7 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.slot_id,
       async (rows) => {
+        const parsed: { slotId: string; work: CatalogWork }[] = [];
         for (const row of rows) {
           if (!row.work_id) continue;
           if (!row.record_json)
@@ -1434,8 +1450,11 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               "Inconsistent catalog work for slot " + row.slot_id,
             );
-          await fn(row.slot_id, work);
+          parsed.push({ slotId: row.slot_id, work });
         }
+        await runBounded(parsed, concurrency, ({ slotId, work }) =>
+          fn(slotId, work),
+        );
       },
     );
   }
@@ -1443,6 +1462,7 @@ export class SharedPublisherCatalog {
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
     mode: "effective" | "changes" | "published" = "effective",
+    concurrency = 1,
   ): Promise<void> {
     await this.forEachKeysetChunk<{
       name: string;
@@ -1458,8 +1478,9 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.name,
       async (rows) => {
-        for (const row of rows)
-          await fn(row.name, { sha256: row.sha256, bytes: row.bytes });
+        await runBounded(rows, concurrency, (row) =>
+          fn(row.name, { sha256: row.sha256, bytes: row.bytes }),
+        );
       },
     );
   }

@@ -35,6 +35,26 @@ export type PutArtifactOptions = {
   label?: string;
 };
 
+export type MaterializeOptions = {
+  /**
+   * Hard-link immutable storage artifacts when on the same filesystem, falling
+   * back to a verified streaming copy on EXDEV/EMLINK/unsupported FS or local refs.
+   * Callers must treat the materialized path as read-only.
+   */
+  link?: boolean;
+  /** Skip per-file `mkdir(dirname(destPath), { recursive: true })` when the parent directory already exists. */
+  dirExists?: boolean;
+};
+
+const LINK_FALLBACK_CODES = new Set([
+  "EEXIST",
+  "EXDEV",
+  "EMLINK",
+  "EPERM",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+]);
+
 export type DeleteInputArchiveResult = {
   alreadyMissing: boolean;
 };
@@ -64,7 +84,7 @@ async function streamToTemp(
       for await (const chunk of chunks) {
         bytes += chunk.length;
         if (maxBytes !== undefined && bytes > maxBytes)
-          throw Error("Corrupt artifact size mismatch");
+          throw new ArtifactIntegrityError("Corrupt artifact size mismatch");
         hash.update(chunk);
         yield chunk;
       }
@@ -126,6 +146,48 @@ export const fsyncDir = createDirFsyncer();
 
 export class MissingArtifact extends Error {}
 export class StagedArtifactError extends Error {}
+export class ArtifactIntegrityError extends Error {}
+
+function assertReadableFileStat(
+  stat: BigIntStats | null,
+  target: string,
+  label = "artifact",
+): asserts stat is BigIntStats {
+  if (!stat) throw new MissingArtifact(`Missing ${label}: ${target}`);
+  if (!stat.isFile())
+    throw new ArtifactIntegrityError(
+      `${label} must be a regular file: ${target}`,
+    );
+  if (stat.size <= 0n)
+    throw new ArtifactIntegrityError(`${label} is empty: ${target}`);
+}
+
+async function streamCopyToDest(
+  stream: Readable,
+  destPath: string,
+  expected: { bytes?: number; sha256?: string },
+  mismatchMessage: string,
+) {
+  const dir = dirname(destPath);
+  const temp = join(dir, ".materialize-" + randomUUID());
+  try {
+    await mkdir(dir, { recursive: true });
+    const { sha256, bytes } = await streamToTemp(stream, temp, {
+      maxBytes: expected.bytes,
+    });
+    if (
+      (expected.bytes !== undefined && bytes !== expected.bytes) ||
+      (expected.sha256 !== undefined && sha256 !== expected.sha256)
+    )
+      throw new ArtifactIntegrityError(mismatchMessage);
+    await rename(temp, destPath);
+    return { path: destPath, sha256, bytes };
+  } catch (e) {
+    stream.destroy();
+    await unlink(temp).catch(() => {});
+    throw e;
+  }
+}
 
 async function assertRegularFile(filePath: string, label: string) {
   let st;
@@ -206,6 +268,12 @@ type StorageBackend = {
     options?: PutArtifactOptions,
   ): Promise<{ sha256: string; bytes: number; created: boolean }>;
   readStream(key: string): Promise<Readable>;
+  linkTo(
+    key: string,
+    destPath: string,
+    expected: ArtifactIntegrity,
+    options?: { dirExists?: boolean; label?: string; mismatchMessage?: string },
+  ): Promise<boolean>;
   deleteFile(
     key: string,
     expected: ArtifactIntegrity,
@@ -304,11 +372,28 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
 
     async readStream(key) {
       const { path: target, stat } = await containedPathStat(key);
-      if (!stat) throw new MissingArtifact(`Missing artifact: ${target}`);
-      if (!stat.isFile())
-        throw Error(`artifact must be a regular file: ${target}`);
-      if (stat.size <= 0n) throw Error(`artifact is empty: ${target}`);
+      assertReadableFileStat(stat, target);
       return createReadStream(target);
+    },
+
+    async linkTo(key, destPath, expected, options) {
+      const { path: target, stat } = await containedPathStat(key);
+      assertReadableFileStat(stat, target, options?.label);
+      if (stat.size !== BigInt(expected.bytes))
+        throw new ArtifactIntegrityError(
+          options?.mismatchMessage ??
+            `Corrupt artifact size mismatch for ${key}`,
+        );
+      if (!options?.dirExists)
+        await mkdir(dirname(destPath), { recursive: true });
+      try {
+        await linkFile(target, destPath);
+        return true;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code && LINK_FALLBACK_CODES.has(code)) return false;
+        throw e;
+      }
     },
 
     async deleteFile(key, expected, beforeDelete) {
@@ -375,6 +460,39 @@ export async function retireAdoptedZip(
     "legacy-validated/" + name,
     expected,
     beforeDelete,
+  );
+}
+
+export async function materializeAdoptedZip(
+  work: string,
+  name: string,
+  destPath: string,
+  expected: ArtifactIntegrity,
+  options?: { dirExists?: boolean; linkFile?: typeof link },
+) {
+  if (!name || name === "." || name === ".." || /[/\\]/.test(name))
+    throw new ArtifactIntegrityError("Invalid legacy record name");
+  const key = "legacy-validated/" + name;
+  const mismatch = `Adopted legacy archive corrupted: ${name}`;
+  const backend = filesystemBackend(work, options?.linkFile);
+  let linked: boolean;
+  try {
+    linked = await backend.linkTo(key, destPath, expected, {
+      dirExists: options?.dirExists,
+      label: "legacy validated file",
+      mismatchMessage: mismatch,
+    });
+  } catch (e) {
+    if (e instanceof Error && /symlink/i.test(e.message))
+      throw new ArtifactIntegrityError(e.message);
+    throw e;
+  }
+  if (linked) return { path: destPath, ...expected };
+  return streamCopyToDest(
+    await backend.readStream(key),
+    destPath,
+    expected,
+    mismatch,
   );
 }
 
@@ -497,34 +615,30 @@ export function createArtifactStore(
       );
     },
 
-    async materialize(ref: ArchiveRef, destPath: string) {
+    async materialize(
+      ref: ArchiveRef,
+      destPath: string,
+      options?: MaterializeOptions,
+    ) {
       assertArchiveRef(ref);
+      if (options?.link && ref.kind === "storage") {
+        const linked = await backend.linkTo(ref.location, destPath, ref, {
+          dirExists: options.dirExists,
+        });
+        if (linked)
+          return { path: destPath, sha256: ref.sha256, bytes: ref.bytes };
+      }
       const stream =
         ref.kind === "storage"
           ? await backend.readStream(ref.location)
           : (await assertRegularFile(ref.location, "local artifact"),
             createReadStream(ref.location));
-      const dir = dirname(destPath);
-      const temp = join(dir, ".materialize-" + randomUUID());
-      try {
-        await mkdir(dir, { recursive: true });
-        const { sha256, bytes } = await streamToTemp(stream, temp, {
-          maxBytes: ref.bytes,
-        });
-        if (
-          (ref.bytes !== undefined && bytes !== ref.bytes) ||
-          (ref.sha256 !== undefined && sha256 !== ref.sha256)
-        )
-          throw Error(
-            "Corrupt artifact integrity mismatch for " + ref.location,
-          );
-        await rename(temp, destPath);
-        return { path: destPath, sha256, bytes };
-      } catch (e) {
-        stream.destroy();
-        await unlink(temp).catch(() => {});
-        throw e;
-      }
+      return streamCopyToDest(
+        stream,
+        destPath,
+        ref,
+        "Corrupt artifact integrity mismatch for " + ref.location,
+      );
     },
   };
 }
