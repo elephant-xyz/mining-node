@@ -382,11 +382,12 @@ function moveSteps(
     eq(steps.consumerId, consumerId),
     ne(steps.configCommit, to),
   );
-  // The change may be the fix for what went wrong.
+  // The change may be the fix for what went wrong. Failed steps stay due
+  // retries, which do not wait behind new records as old rejects do.
   tx.update(steps)
     .set({
       ...planned,
-      status: "ready",
+      status: sql`CASE ${steps.status} WHEN 'failed' THEN 'failed' ELSE 'ready' END`,
       unknownAttempts: null,
       reason: null,
       lastError: null,

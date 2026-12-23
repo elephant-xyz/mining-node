@@ -700,7 +700,7 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
 - **Owner transfer:** Stop the county and drain the old owner, advance `generation` in `progress/owners/<county>.json` and the county's file, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus Restate state if preserving pacing/retry state) and that file to the new owner, then start it on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
 - **Configuration changes keep progress.** When the fleet pins another plan (a new `configCommit`, or other `dataGroups`), the county goes on with it. Sources, datasets and transforms are matched by their id in the plan:
   - Downloads, finished and skipped steps, cursors, open requests and outputs stay, even if a script changed. Nothing finished is fetched or transformed again.
-  - Failed, blocked and rejected steps are tried again, since the change may be the fix.
+  - Failed, blocked and rejected steps are tried again, since the change may be the fix. Blocked and rejected ones wait until their dataset has no records left that were never tried.
   - A new source starts from its beginning. A new transform runs on every record its source already has; if the input ZIP is deleted, the record is fetched again into the same record, after all records that are still missing.
   - A source whose `mode` or `host` changed lists its records again and skips those it has.
   - Ids that left the plan stop. Their rows and published data stay, and they go on if the id returns.

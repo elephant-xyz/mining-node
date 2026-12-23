@@ -203,24 +203,38 @@ function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
   );
 }
 
-/** Which steps can run at `now`: new ones first, then retries that are due. */
-const runnableAt = (now: number) => [
-  eq(steps.status, "ready"),
-  eq(steps.status, "running"),
+const dueRetries = (now: number) => [
   and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
   and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
 ];
 
-/** The next record for these transforms: new ones first, then due retries. */
+/** Which steps can run at `now`. */
+const runnableAt = (now: number) => [
+  eq(steps.status, "ready"),
+  eq(steps.status, "running"),
+  ...dueRetries(now),
+];
+
+/** Never tried, or asked for by an operator. The partial index needs this text. */
+const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} IS NOT NULL)`;
+
+/**
+ * The next record for these transforms: new ones first, then what a config
+ * change made ready again (those have attempts), then due retries. Only if none
+ * is running, a due retry goes first: it must not wait for a long queue, and
+ * retries that keep failing must not hold up the queue.
+ */
 function firstRecord(
   db: CountyDb,
   { configCommit }: CountyPlan,
   transforms: PlannedTransform[],
   now: number,
   taken: string[],
+  retrying: boolean,
 ) {
+  const first = retrying ? [] : dueRetries(now);
   // One small query per status and transform, so each is a plain index lookup.
-  for (const runnable of runnableAt(now))
+  for (const runnable of [...first, isNew, ...runnableAt(now)])
     for (const { consumerId } of transforms) {
       const record = db
         .select({ archiveId: records.archiveId, runs: records.runs })
@@ -263,6 +277,7 @@ export function nextRecords(
         .select({
           datasetId: steps.datasetId,
           records: countDistinct(steps.archiveId),
+          retrying: sql<number>`max(${steps.status} = 'failed')`,
         })
         .from(steps)
         .where(
@@ -275,14 +290,21 @@ export function nextRecords(
         )
         .groupBy(steps.datasetId)
         .all()
-        .map((row) => [row.datasetId, row.records]),
+        .map((row) => [row.datasetId, row]),
     );
     // ponytail: a tie goes to the first in the manifest. With more datasets
     // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
     const [datasetId] = [...waiting.keys()].sort(
-      (a, b) => (busy.get(a) ?? 0) - (busy.get(b) ?? 0),
+      (a, b) => (busy.get(a)?.records ?? 0) - (busy.get(b)?.records ?? 0),
     );
-    const next = firstRecord(db, plan, waiting.get(datasetId)!, now, taken());
+    const next = firstRecord(
+      db,
+      plan,
+      waiting.get(datasetId)!,
+      now,
+      taken(),
+      !!busy.get(datasetId)?.retrying,
+    );
     if (next) found.set(next.archiveId, next);
     else waiting.delete(datasetId);
   }
