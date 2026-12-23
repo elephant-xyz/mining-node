@@ -89,6 +89,21 @@ async function pinal(
     seed: (rows: string[], options?: Parameters<typeof seedRecords>[4]) =>
       seedRecords(root, db, plan, rows, options),
     ...rows,
+    setStep: (
+      archiveId: string,
+      transformId: string,
+      values: Partial<typeof steps.$inferInsert>,
+    ) =>
+      db
+        .update(steps)
+        .set(values)
+        .where(
+          and(
+            eq(steps.archiveId, archiveId),
+            eq(steps.transformId, transformId),
+          ),
+        )
+        .run(),
     zip: (archiveId: string) => join(root, rows.record(archiveId).location),
     releaseState: (archiveId: string) => [
       rows.step(archiveId, "tax").status,
@@ -241,24 +256,12 @@ test("due retries get one place while new records wait, and all places after the
   assert.deepEqual(pick(9), [due[0], ...fresh, due[1], due[2]]);
 
   // Retries of the first transform do not hold up those of the others.
-  n.db
-    .update(steps)
-    .set({ nextRetryAt: 0 })
-    .where(and(eq(steps.archiveId, due[2]), eq(steps.transformId, "tax")))
-    .run();
+  n.setStep(due[2], "tax", { nextRetryAt: 0 });
   assert.deepEqual(pick(1), [due[2]]);
 
   // Nor does a retry that has to wait because its transform is paused.
-  const set = (archiveId: string, status: "failed" | "blocked") =>
-    n.db
-      .update(steps)
-      .set({ status })
-      .where(
-        and(eq(steps.archiveId, archiveId), eq(steps.transformId, "county")),
-      )
-      .run();
-  set(fresh[0], "failed");
-  set(fresh[1], "blocked");
+  n.setStep(fresh[0], "county", { status: "failed" });
+  n.setStep(fresh[1], "county", { status: "blocked" });
   assert.deepEqual(pick(1, [fresh[0]]), [due[2]]);
 });
 
@@ -310,16 +313,10 @@ test("a tried record counts as new if one of its steps is, or while an operator'
     .set({ attempts: 1, updatedAt: 2 })
     .where(ne(steps.archiveId, fresh))
     .run();
-  const set = (archiveId: string, values: Partial<typeof steps.$inferInsert>) =>
-    n.db
-      .update(steps)
-      .set(values)
-      .where(and(eq(steps.archiveId, archiveId), eq(steps.transformId, "tax")))
-      .run();
   // It was rejected again and reset by a config change since.
-  set(again, { reprocessedAt: 1 });
-  set(asked, { reprocessedAt: 2 });
-  set(partly, { attempts: 0 });
+  n.setStep(again, "tax", { reprocessedAt: 1 });
+  n.setStep(asked, "tax", { reprocessedAt: 2 });
+  n.setStep(partly, "tax", { attempts: 0 });
 
   assert.deepEqual(
     nextRecords(n.db, n.plan, 1, 5).map((r) => r.archiveId),

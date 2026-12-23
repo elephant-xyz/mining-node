@@ -271,7 +271,7 @@ function firstRecord(
           .all(),
       )
       .sort((a, b) => a.rank - b.rank);
-    if (next) return next;
+    if (next) return { archiveId: next.archiveId, runs: next.runs };
   }
 }
 
@@ -415,16 +415,11 @@ async function transformRecord(
   deps: Deps,
   { c, plan }: FeederInput,
   record: RecordRow,
-  {
-    consumerId,
-    datasetId,
-    transformId,
-    publicationGroup,
-    redoRun,
-  }: PlannedTransform,
+  step: PlannedTransform,
   checkOwner: () => Promise<void>,
 ): Promise<TransformResult> {
   const { archiveId } = record;
+  const { datasetId, transformId, publicationGroup, redoRun } = step;
   const workDir = join(
     deps.root,
     "transform-work",
@@ -517,7 +512,7 @@ async function transformRecord(
     }
     validateValidationReport(v.report, outputZip);
 
-    if (hasNewerAnswer(deps.db(plan.fips), archiveId, consumerId))
+    if (hasNewerAnswer(deps.db(plan.fips), archiveId, step.consumerId))
       return SUPERSEDED;
     await checkOwner();
     // ponytail: transformArtifactKey is deterministic without runId,
