@@ -1165,7 +1165,7 @@ async function nodeWithNewConfig(t: TestContext, pinnedPlan = sacramento) {
             if (
               sends &&
               service.name === "SourceWorker" &&
-              method === "advance"
+              method === "advanceBatched"
             )
               started.push(input);
             return null;

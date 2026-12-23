@@ -62,6 +62,7 @@ import { day, schedule, type Window } from "./schedule.ts";
 import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import {
   all,
+  createLocalPacer,
   requestGate,
   sitePacer,
   providerPacer,
@@ -230,12 +231,13 @@ export function services(
     }
   }
   const starts = new Map<string, Promise<number>>();
+  const localPacer = createLocalPacer(ingress, starts);
   let onHold = false;
   const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
   const sourceGate = (target: PacingTarget, check: () => Promise<void>) =>
     options?.gate
       ? options.gate(target, check)
-      : requestGate(ingress, target, check, starts);
+      : localPacer.gate(target, check);
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
     if (isSharedInputCounty(c))
       throw Error(c.county + " uses dataGroups, not legacy document downloads");
@@ -806,7 +808,7 @@ export function services(
     dispatchAssembly,
     onHold: () => onHold,
     nextTurn: (ctx, input) =>
-      ctx.objectSendClient(sources, ctx.key).advance(input),
+      ctx.objectSendClient(sources, ctx.key).advanceBatched(input),
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
@@ -1318,7 +1320,7 @@ export function services(
               const sourceProxy = resolveSourceProxy(cfg, resolved);
               ctx.set("busy:cli:source:" + workerKey, now + 86400000);
               ctx.set("after:source:" + workerKey, now + 60000);
-              ctx.objectSendClient(sources, workerKey).advance({
+              ctx.objectSendClient(sources, workerKey).advanceBatched({
                 c: sharedCounty,
                 plan,
                 sourceId,
@@ -2066,6 +2068,7 @@ export function services(
     ],
     fleet,
     countyDbs: databases,
+    flushPacer: () => localPacer.close(),
     close: async () => {
       await migration.close();
       await Promise.all([

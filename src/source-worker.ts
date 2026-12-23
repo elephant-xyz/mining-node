@@ -44,6 +44,7 @@ import {
 } from "./county-schema.ts";
 import type { AssemblyRunInput } from "./dataset-dispatch.ts";
 import {
+  createRecordFetcher,
   withSourceCli,
   type fetchRecord,
   type FetchDeps,
@@ -358,6 +359,627 @@ export function sourceWorker(
     done: (ctx: r.ObjectContext, result: SourceCompletion) => void;
   },
 ) {
+  const fetcher = createRecordFetcher(deps);
+
+  async function runTurn(
+    ctx: r.ObjectContext,
+    input: SourceInput,
+    batched: boolean,
+  ): Promise<void> {
+    const { c, plan, sourceId, sourceProxy } = input;
+    const { configCommit } = plan;
+    const result: SourceCompletion = {
+      name: c.county,
+      sourceId,
+      again: false,
+    };
+    const planned = Object.hasOwn(plan.sources, sourceId)
+      ? plan.sources[sourceId]
+      : undefined;
+    const s: SourceProgress = {
+      sourceId,
+      mode: planned?.mode,
+      host: planned?.host,
+      configCommit,
+    };
+    let loaded = false;
+    const saveProgress = async () => {
+      if (loaded)
+        await ctx.run("save-progress", async () => {
+          deps
+            .db(plan.fips)
+            .insert(sources)
+            .values({ sourceId, configCommit, progress: s })
+            .onConflictDoUpdate({
+              target: [sources.sourceId, sources.configCommit],
+              set: { progress: s },
+            })
+            .run();
+        });
+      ctx.set("status", s);
+    };
+    let retryMs = c.retryMs;
+    let retryable = false;
+    let next: SourceInput | undefined;
+    try {
+      if (!c.enabled || !planned) return;
+      // The previous release's calls can arrive before its progress has.
+      if (
+        !(await ctx.run(
+          "migrated",
+          async () =>
+            countyMigrated(deps.root, plan.fips) &&
+            // Nor may a call do anything that carries an old plan.
+            isCurrentVersion(deps.db(plan.fips), configCommit),
+        ))
+      )
+        return;
+      if (!FULL_COMMIT_SHA.test(configCommit))
+        throw new r.TerminalError(
+          "Invalid pinned config commit: " + configCommit,
+        );
+      const prior = await ctx.run(
+        "load-progress",
+        async () =>
+          deps
+            .db(plan.fips)
+            .select({ progress: sources.progress })
+            .from(sources)
+            .where(
+              and(
+                eq(sources.sourceId, sourceId),
+                eq(sources.configCommit, configCommit),
+              ),
+            )
+            .get()?.progress ?? null,
+      );
+      Object.assign(s, { ...prior, ...s });
+      loaded = true;
+      const resolved = resolveSourceConfig(c, sourceId);
+      retryMs = resolved.retryMs;
+      if (resolved.proxy !== undefined) {
+        if (!isCanonicalProxyUrl(sourceProxy))
+          throw new r.TerminalError(
+            "Missing or invalid source proxy configuration",
+          );
+      } else if (sourceProxy !== undefined) {
+        throw new r.TerminalError(
+          "Unexpected source proxy for unproxied source",
+        );
+      }
+      if (s.proxyFailures && s.proxyRoute !== sourceProxy) {
+        delete s.blockedUntil;
+        delete s.proxyFailures;
+        delete s.proxyRoute;
+        delete s.error;
+      }
+      const now = await ctx.date.now();
+      const { assignedAt = now } = input;
+      if (now - assignedAt < ON_ITS_OWN_MS) next = { ...input, assignedAt };
+      if ((s.blockedUntil ?? 0) > now) return void ctx.set("status", s);
+      delete s.blockedUntil;
+
+      const step = async <T>(name: string, fn: () => T | Promise<T>) => {
+        ctx.set("status", { ...s, running: true });
+        const output = await ctx.run(name, async () => {
+          try {
+            await deps.verify(c, sourceId, sourceProxy);
+            return await fn();
+          } catch (e) {
+            console.warn(
+              `${c.county}.${sourceId}`,
+              name,
+              String(e).slice(0, 300),
+            );
+            throw new r.TerminalError(
+              `${sourceId} ${name} failed: ${String(e).slice(0, 200)}`,
+            );
+          }
+        });
+        delete s.error;
+        return output;
+      };
+
+      /** Lists a date unless its rows are already waiting. */
+      const listDate = (runId: string, date: string) =>
+        step("list", async (): Promise<Listing> => {
+          const run = { sourceId, configCommit, runId };
+          const db = deps.db(plan.fips);
+          if (hasRequests(db, run)) return { listed: true };
+          const scratch = sourceArchiveKey({
+            fips: plan.fips,
+            ...run,
+            recordIndex: 1,
+          });
+          return withSourceCli(deps, input, scratch, async (prepare, dir) => {
+            const path = join(dir, "rows.jsonl");
+            const label = `${c.county}.${sourceId}: list ${date}`;
+            const { ok, report } = await prepare(
+              "list",
+              "--from",
+              date,
+              "--to",
+              date,
+              "--output-jsonl",
+              path,
+            );
+            if (!ok) {
+              console.warn(`${label} failed: ${short(report)}`);
+              const stopped = await stopReason(report, sourceProxy);
+              return { listed: false, stopped };
+            }
+            const rows = await readRows(path);
+            if (!listComplete(listReport(report), rows.length)) {
+              console.warn(
+                `${label} is incomplete (${rows.length} rows): ${short(report)}`,
+              );
+              return { listed: false };
+            }
+            // Recent rows are mined again on purpose, except the
+            // first time.
+            const minedAgain = s.lastRecent && runId.includes("-recent-");
+            addWindow(db, run, rows, s.relisting && !minedAgain);
+            return { listed: true };
+          });
+        });
+
+      // One browser at a time for each source that needs one.
+      const width =
+        resolved.profileDir || planned.browser
+          ? 1
+          : resolved.pacing.concurrency;
+
+      /** Fetches a turn's worth of a run's rows, several at a time. */
+      const fetchRows = async (runId: string): Promise<Outcome> => {
+        const run = { sourceId, configCommit, runId };
+        const catchingUp = runId === CATCH_UP_RUN;
+        const picked = await step("pick", () => ({
+          // Keeps each start apart from an earlier one of the same row.
+          turn: crypto.randomUUID(),
+          rows: deps
+            .db(plan.fips)
+            .select({
+              index: requests.recordIndex,
+              due: requests.nextRetryAt,
+            })
+            .from(requests)
+            .where(
+              and(
+                inRun(run),
+                catchingUp ? oldZipDeleted(deps.db(plan.fips)) : undefined,
+              ),
+            )
+            .orderBy(requests.nextRetryAt, requests.recordIndex)
+            .limit(resolved.batchSize ?? TURN_ROWS)
+            .all()
+            .flatMap(({ index, due }) => ((due ?? 0) <= now ? index : [])),
+        }));
+        const waiting = picked.rows;
+        let fetched = 0;
+        let stopped: SiteStop | undefined;
+        let halted: string | undefined;
+        if (batched) {
+          if (waiting.length && !(await deps.paused(ctx))) {
+            const signal = ctx.request().attemptCompletedSignal;
+            ({ fetched, stopped, halted } = await ctx.run(
+              "fetch-batch",
+              async () => {
+                const began = Date.now();
+                const stamp = () => now + (Date.now() - began);
+                const queue = [...waiting];
+                const active = new Map<number, Promise<FetchResult>>();
+                let done = 0;
+                let batchStopped: SiteStop | undefined;
+                let batchHalted: string | undefined;
+                const fill = () => {
+                  if (
+                    batchStopped ||
+                    batchHalted ||
+                    signal?.aborted ||
+                    deps.onHold() ||
+                    stamp() - now >= TURN_MS
+                  ) {
+                    queue.length = 0;
+                    return;
+                  }
+                  while (active.size < width && queue.length) {
+                    const recordIndex = queue.shift()!;
+                    active.set(
+                      recordIndex,
+                      fetcher.fetchOne(
+                        { ...input, runId, recordIndex },
+                        { now: stamp, signal },
+                      ),
+                    );
+                  }
+                };
+                fill();
+                while (active.size) {
+                  const one = await Promise.race(active.values());
+                  active.delete(one.recordIndex);
+                  if (one.outcome === "fetched") done++;
+                  else if (one.outcome === "halted") batchHalted = one.error;
+                  else if (
+                    one.outcome === "stopped" &&
+                    (one.stopped.retryAfterSeconds ?? 0) >=
+                      (batchStopped?.retryAfterSeconds ?? 0)
+                  )
+                    batchStopped = one.stopped;
+                  fill();
+                }
+                return {
+                  fetched: done,
+                  stopped: batchStopped,
+                  halted: batchHalted,
+                };
+              },
+            ));
+            if (fetched) {
+              if (!catchingUp) s.prepared = (s.prepared ?? 0) + fetched;
+              ctx.set("status", { ...s, running: true });
+            }
+          }
+        } else {
+          // ponytail: legacy per-record FetchRecord branch; remove once advance is drained during planned maintenance.
+          const active = new Map<number, Promise<FetchResult>>();
+          let checked = now;
+          for (;;) {
+            while (active.size < width && waiting.length) {
+              const recordIndex = waiting.shift()!;
+              const key = `${sourceArchiveKey({ fips: plan.fips, ...run, recordIndex })}~${picked.turn}`;
+              active.set(
+                recordIndex,
+                ctx
+                  .workflowClient<ReturnType<typeof fetchRecord>>(
+                    { name: "FetchRecord" },
+                    key,
+                  )
+                  .run({ ...input, runId, recordIndex }),
+              );
+            }
+            if (!active.size) break;
+            const one = await firstOf([...active.values()]);
+            active.delete(one.recordIndex);
+            if (one.outcome === "fetched") {
+              fetched++;
+              if (!catchingUp) s.prepared = (s.prepared ?? 0) + 1;
+              ctx.set("status", { ...s, running: true });
+            } else if (one.outcome === "halted") halted = one.error;
+            else if (
+              one.outcome === "stopped" &&
+              (one.stopped.retryAfterSeconds ?? 0) >=
+                (stopped?.retryAfterSeconds ?? 0)
+            )
+              stopped = one.stopped;
+            if (waiting.length && one.at - checked >= PAUSE_CHECK_MS) {
+              checked = one.at;
+              if (await deps.paused(ctx)) waiting.length = 0;
+            }
+            if (stopped || halted || one.at - now >= TURN_MS)
+              waiting.length = 0;
+          }
+        }
+        if (fetched) {
+          delete s.proxyFailures;
+          delete s.proxyRoute;
+          deps.dispatchRecords(ctx, { c, plan }, now);
+        }
+        if (halted)
+          throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
+        if (catchingUp) return { more: false, retryOnly: false, stopped };
+        const left = await step("left", () =>
+          deps
+            .db(plan.fips)
+            .select({
+              rows: count(),
+              tried: count(requests.nextRetryAt),
+              due: min(requests.nextRetryAt),
+            })
+            .from(requests)
+            .where(inRun(run))
+            .get()!,
+        );
+        if (resolved.list || planned.mode === "bulk")
+          s.prepared = (s.expected ?? 0) - left.rows;
+        return {
+          more: left.rows > 0,
+          retryOnly: left.rows > 0 && left.tried === left.rows,
+          due: left.due ?? undefined,
+          stopped,
+        };
+      };
+
+      const runComplete = async () => {
+        for (const meta of datasetsForSource(plan, sourceId)) {
+          if (!meta.assemble) continue;
+          const at = await ctx.date.now();
+          const { datasetId } = meta;
+          if (
+            await step("source-complete", () =>
+              completeSource(deps.db(plan.fips), meta, sourceId, at),
+            )
+          )
+            deps.dispatchAssembly(ctx, { c, plan, datasetId });
+        }
+      };
+
+      const applyOutcome = async (
+        retries: Retry[],
+        retry: Retry | undefined,
+        date: string,
+        runId: string,
+        run: Outcome,
+      ) => {
+        const end = await ctx.date.now();
+        if (run.stopped?.reason === "proxy_error") {
+          const attempt = s.proxyFailures ?? 0;
+          s.proxyFailures = attempt + 1;
+          s.proxyRoute = sourceProxy;
+          s.blockedUntil = end + Math.min(86400000, retryMs * 2 ** attempt);
+          s.error = run.stopped.error ?? "Source proxy failed";
+          return { end, stopped: true };
+        }
+        delete s.proxyFailures;
+        delete s.proxyRoute;
+        if (run.stopped) {
+          s.blockedUntil =
+            end +
+            Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
+          return { end, stopped: true };
+        }
+        if (retry) retries.splice(retries.indexOf(retry), 1);
+        const attempt = retry?.attempt ?? 0;
+        if (run.retryOnly || (retry && run.more)) {
+          retries.push({
+            date,
+            run: runId,
+            attempt: run.retryOnly ? attempt + 1 : 0,
+            // Rows carry their own back-off; a failed listing has none.
+            due: run.retryOnly
+              ? (run.due ?? end + Math.min(86400000, retryMs * 2 ** attempt))
+              : end,
+          });
+        }
+        return { end, stopped: false };
+      };
+
+      /** What a new reader needs: ZIPs that were already deleted. */
+      const catchUpDue = () =>
+        ctx.run("catch-up-due", async () => {
+          const db = deps.db(plan.fips);
+          const run = { sourceId, configCommit, runId: CATCH_UP_RUN };
+          return !!db
+            .select({ index: requests.recordIndex })
+            .from(requests)
+            .where(
+              and(
+                inRun(run),
+                or(
+                  isNull(requests.nextRetryAt),
+                  lte(requests.nextRetryAt, now),
+                ),
+                oldZipDeleted(db),
+              ),
+            )
+            .limit(1)
+            .get();
+        });
+
+      /** A dataset that joins this source may be newer than its last run. */
+      const newJoin = () =>
+        ctx.run("new-join", async () =>
+          datasetsForSource(plan, sourceId).some(
+            ({ datasetId, assemble }) =>
+              assemble &&
+              !deps
+                .db(plan.fips)
+                .select({ done: datasets.completedSources })
+                .from(datasets)
+                .where(
+                  and(
+                    eq(datasets.datasetId, datasetId),
+                    eq(datasets.configCommit, configCommit),
+                  ),
+                )
+                .get()?.done[sourceId],
+          ),
+        );
+
+      /** Saves, and with nothing else due uses the turn to catch up. */
+      const endTurn = async (allFetched = false) => {
+        await saveProgress();
+        if (result.again || s.blockedUntil) return;
+        if (await catchUpDue()) {
+          const { error } = s;
+          const run = await fetchRows(CATCH_UP_RUN);
+          const { stopped } = await applyOutcome(
+            [],
+            undefined,
+            CATCH_UP_RUN,
+            CATCH_UP_RUN,
+            run,
+          );
+          s.error ??= error;
+          await saveProgress();
+          if (stopped) return;
+          result.again = await catchUpDue();
+        }
+        if (allFetched && !result.again && (await newJoin()))
+          await runComplete();
+      };
+
+      const runStatic = async (runId: string, onDone: () => void) => {
+        const retries = (s.retries ?? []).filter((r) => r.run === runId);
+        const retry = retries.find((r) => r.due <= now);
+        if (retries.length && !retry) {
+          s.error = "Waiting to retry failed preparation";
+          return endTurn();
+        }
+        const run = await fetchRows(runId);
+        const { end, stopped } = await applyOutcome(
+          retries,
+          retry,
+          runId,
+          runId,
+          run,
+        );
+        if (!stopped) {
+          if (!run.more) await runComplete();
+          s.retries = retries;
+          if (!run.more) onDone();
+          else if (!run.retryOnly || (run.due ?? 0) <= end) result.again = true;
+          else s.error = "Waiting to retry failed preparation";
+        }
+        await endTurn();
+      };
+
+      if (resolved.list) {
+        const path = resolved.list;
+        const state = await step("read-list", async () => {
+          const id = await listId(path);
+          const current =
+            !!s.list?.startsWith(id) &&
+            (s.listDone ||
+              hasRequests(deps.db(plan.fips), {
+                sourceId,
+                configCommit,
+                runId: s.list,
+              }));
+          return { id, current };
+        });
+        if (state.current && s.listDone) return await endTurn(true);
+        if (!state.current) {
+          // A new name for every later list keeps its row numbers, and
+          // so its ZIPs, apart from an earlier list's.
+          const runId = s.list ? `${state.id}-${now}` : state.id;
+          const run = { sourceId, configCommit, runId };
+          const expected = await step("add-list", async () => {
+            const list = await readList(path);
+            if (list.id !== state.id) throw Error("List changed");
+            const rows = [...uniqueRows(list.rows)];
+            const db = deps.db(plan.fips);
+            await addList(db, run, rows);
+            await dropOldLists(db, run);
+            return rows.length;
+          });
+          Object.assign(s, { list: runId, expected, listDone: false });
+          delete s.relisting;
+          await saveProgress();
+        }
+        return await runStatic(s.list!, () => {
+          s.listDone = true;
+        });
+      }
+
+      if (planned.mode === "bulk") {
+        if (s.bulkDone) return await endTurn(true);
+        const runId = await step("list", () => {
+          const db = deps.db(plan.fips);
+          const runId = bulkRun(db, sourceId, configCommit);
+          const run = { sourceId, configCommit, runId };
+          const row = { request_identifier: sourceId, run: runId };
+          if (!hasRequests(db, run)) addWindow(db, run, [JSON.stringify(row)]);
+          return runId;
+        });
+        s.expected = 1;
+        return await runStatic(runId, () => {
+          s.bulkDone = true;
+        });
+      }
+
+      // list mode (date windows: recent + backfill + retries)
+      if (resolved.backfill && s.pass !== resolved.backfill.pass) {
+        s.cursor = resolved.backfill.startFrom;
+        s.pass = resolved.backfill.pass;
+      }
+      if (resolved.recent && !s.recent) {
+        const window = schedule(resolved.recent, now, s.lastRecent);
+        if (window)
+          s.recent = {
+            from: s.lastRecent ?? day(window.from, -1),
+            to: day(window.to, -1),
+            through: window.to,
+          };
+      }
+      const recent = resolved.recent && s.recent;
+      const history = () =>
+        resolved.backfill && s.cursor && s.cursor >= resolved.backfill.through
+          ? s.cursor
+          : undefined;
+      const retries = (s.retries ??= []).filter(
+        (r) => !r.run.startsWith("list-") && !r.run.startsWith("bulk-"),
+      );
+      s.retries = retries;
+      const fresh = recent?.to ?? history();
+      const retry =
+        !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
+      const date = retry?.date ?? fresh;
+      if (!date) return await endTurn(!retries.length);
+      const runId =
+        retry?.run ??
+        date + (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
+      const listing = await listDate(runId, date);
+      const run = listing.listed
+        ? await fetchRows(runId)
+        : { more: true, retryOnly: true, stopped: listing.stopped };
+      const { end, stopped } = await applyOutcome(
+        retries,
+        retry,
+        date,
+        runId,
+        run,
+      );
+      if (!stopped) {
+        const advanceDate = !retry && (!run.more || run.retryOnly);
+        const nextCursor = advanceDate && !recent ? day(date, -1) : s.cursor;
+        const nextRecent =
+          advanceDate && recent
+            ? date > recent.from
+              ? { ...recent, to: day(date, -1) }
+              : undefined
+            : s.recent;
+        const nextHistory =
+          resolved.backfill &&
+          nextCursor &&
+          nextCursor >= resolved.backfill.through;
+        const open = !!(resolved.recent && nextRecent) || !!nextHistory;
+        if (!run.more && !open && !retries.length) {
+          await runComplete();
+          delete s.relisting;
+        }
+        s.retried = !!retry;
+        if (advanceDate) {
+          if (!recent) s.cursor = nextCursor;
+          else if (nextRecent) s.recent = nextRecent;
+          else {
+            s.lastRecent = recent.through;
+            delete s.recent;
+          }
+        }
+        result.again ||= open || retries.some((r) => r.due <= end);
+        if (!open && retries.length)
+          s.error = "Waiting to retry failed preparation";
+      }
+      await endTurn();
+    } catch (e) {
+      if (!(e instanceof r.TerminalError)) {
+        retryable = true;
+        throw e;
+      }
+      s.error = e.message;
+      s.blockedUntil = (await ctx.date.now()) + retryMs;
+      await saveProgress();
+    } finally {
+      // The fleet can take a minute to answer, and the site would idle.
+      // Nothing is journaled before either call: after a rollback the
+      // previous release has to be able to replay this turn.
+      if (!retryable) {
+        if (result.again && next && !deps.onHold()) deps.nextTurn(ctx, next);
+        else deps.done(ctx, result);
+      }
+    }
+  }
+
   return r.object({
     name: "SourceWorker",
     options: {
@@ -373,583 +995,13 @@ export function sourceWorker(
       ),
       advance: r.handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: r.ObjectContext, input: SourceInput): Promise<void> => {
-          const { c, plan, sourceId, sourceProxy } = input;
-          const { configCommit } = plan;
-          const result: SourceCompletion = {
-            name: c.county,
-            sourceId,
-            again: false,
-          };
-          const planned = Object.hasOwn(plan.sources, sourceId)
-            ? plan.sources[sourceId]
-            : undefined;
-          const s: SourceProgress = {
-            sourceId,
-            mode: planned?.mode,
-            host: planned?.host,
-            configCommit,
-          };
-          let loaded = false;
-          const saveProgress = async () => {
-            if (loaded)
-              await ctx.run("save-progress", async () => {
-                deps
-                  .db(plan.fips)
-                  .insert(sources)
-                  .values({ sourceId, configCommit, progress: s })
-                  .onConflictDoUpdate({
-                    target: [sources.sourceId, sources.configCommit],
-                    set: { progress: s },
-                  })
-                  .run();
-              });
-            ctx.set("status", s);
-          };
-          let retryMs = c.retryMs;
-          let retryable = false;
-          let next: SourceInput | undefined;
-          try {
-            if (!c.enabled || !planned) return;
-            // The previous release's calls can arrive before its progress has.
-            if (
-              !(await ctx.run(
-                "migrated",
-                async () =>
-                  countyMigrated(deps.root, plan.fips) &&
-                  // Nor may a call do anything that carries an old plan.
-                  isCurrentVersion(deps.db(plan.fips), configCommit),
-              ))
-            )
-              return;
-            if (!FULL_COMMIT_SHA.test(configCommit))
-              throw new r.TerminalError(
-                "Invalid pinned config commit: " + configCommit,
-              );
-            const prior = await ctx.run(
-              "load-progress",
-              async () =>
-                deps
-                  .db(plan.fips)
-                  .select({ progress: sources.progress })
-                  .from(sources)
-                  .where(
-                    and(
-                      eq(sources.sourceId, sourceId),
-                      eq(sources.configCommit, configCommit),
-                    ),
-                  )
-                  .get()?.progress ?? null,
-            );
-            Object.assign(s, { ...prior, ...s });
-            loaded = true;
-            const resolved = resolveSourceConfig(c, sourceId);
-            retryMs = resolved.retryMs;
-            if (resolved.proxy !== undefined) {
-              if (!isCanonicalProxyUrl(sourceProxy))
-                throw new r.TerminalError(
-                  "Missing or invalid source proxy configuration",
-                );
-            } else if (sourceProxy !== undefined) {
-              throw new r.TerminalError(
-                "Unexpected source proxy for unproxied source",
-              );
-            }
-            if (s.proxyFailures && s.proxyRoute !== sourceProxy) {
-              delete s.blockedUntil;
-              delete s.proxyFailures;
-              delete s.proxyRoute;
-              delete s.error;
-            }
-            const now = await ctx.date.now();
-            const { assignedAt = now } = input;
-            if (now - assignedAt < ON_ITS_OWN_MS)
-              next = { ...input, assignedAt };
-            if ((s.blockedUntil ?? 0) > now) return void ctx.set("status", s);
-            delete s.blockedUntil;
-
-            const step = async <T>(name: string, fn: () => T | Promise<T>) => {
-              ctx.set("status", { ...s, running: true });
-              const output = await ctx.run(name, async () => {
-                try {
-                  await deps.verify(c, sourceId, sourceProxy);
-                  return await fn();
-                } catch (e) {
-                  console.warn(
-                    `${c.county}.${sourceId}`,
-                    name,
-                    String(e).slice(0, 300),
-                  );
-                  throw new r.TerminalError(
-                    `${sourceId} ${name} failed: ${String(e).slice(0, 200)}`,
-                  );
-                }
-              });
-              delete s.error;
-              return output;
-            };
-
-            /** Lists a date unless its rows are already waiting. */
-            const listDate = (runId: string, date: string) =>
-              step("list", async (): Promise<Listing> => {
-                const run = { sourceId, configCommit, runId };
-                const db = deps.db(plan.fips);
-                if (hasRequests(db, run)) return { listed: true };
-                const scratch = sourceArchiveKey({
-                  fips: plan.fips,
-                  ...run,
-                  recordIndex: 1,
-                });
-                return withSourceCli(
-                  deps,
-                  input,
-                  scratch,
-                  async (prepare, dir) => {
-                    const path = join(dir, "rows.jsonl");
-                    const label = `${c.county}.${sourceId}: list ${date}`;
-                    const { ok, report } = await prepare(
-                      "list",
-                      "--from",
-                      date,
-                      "--to",
-                      date,
-                      "--output-jsonl",
-                      path,
-                    );
-                    if (!ok) {
-                      console.warn(`${label} failed: ${short(report)}`);
-                      const stopped = await stopReason(report, sourceProxy);
-                      return { listed: false, stopped };
-                    }
-                    const rows = await readRows(path);
-                    if (!listComplete(listReport(report), rows.length)) {
-                      console.warn(
-                        `${label} is incomplete (${rows.length} rows): ${short(report)}`,
-                      );
-                      return { listed: false };
-                    }
-                    // Recent rows are mined again on purpose, except the
-                    // first time.
-                    const minedAgain =
-                      s.lastRecent && runId.includes("-recent-");
-                    addWindow(db, run, rows, s.relisting && !minedAgain);
-                    return { listed: true };
-                  },
-                );
-              });
-
-            // One browser at a time for each source that needs one.
-            const width =
-              resolved.profileDir || planned.browser
-                ? 1
-                : resolved.pacing.concurrency;
-
-            /** Fetches a turn's worth of a run's rows, several at a time. */
-            const fetchRows = async (runId: string): Promise<Outcome> => {
-              const run = { sourceId, configCommit, runId };
-              const catchingUp = runId === CATCH_UP_RUN;
-              const picked = await step("pick", () => ({
-                // Keeps each start apart from an earlier one of the same row.
-                turn: crypto.randomUUID(),
-                rows: deps
-                  .db(plan.fips)
-                  .select({
-                    index: requests.recordIndex,
-                    due: requests.nextRetryAt,
-                  })
-                  .from(requests)
-                  .where(
-                    and(
-                      inRun(run),
-                      catchingUp
-                        ? oldZipDeleted(deps.db(plan.fips))
-                        : undefined,
-                    ),
-                  )
-                  .orderBy(requests.nextRetryAt, requests.recordIndex)
-                  .limit(resolved.batchSize ?? TURN_ROWS)
-                  .all()
-                  .flatMap(({ index, due }) =>
-                    (due ?? 0) <= now ? index : [],
-                  ),
-              }));
-              const waiting = picked.rows;
-              const active = new Map<number, Promise<FetchResult>>();
-              let fetched = 0;
-              let checked = now;
-              let stopped: SiteStop | undefined;
-              let halted: string | undefined;
-              for (;;) {
-                while (active.size < width && waiting.length) {
-                  const recordIndex = waiting.shift()!;
-                  const key = `${sourceArchiveKey({ fips: plan.fips, ...run, recordIndex })}~${picked.turn}`;
-                  active.set(
-                    recordIndex,
-                    ctx
-                      .workflowClient<ReturnType<typeof fetchRecord>>(
-                        { name: "FetchRecord" },
-                        key,
-                      )
-                      .run({ ...input, runId, recordIndex }),
-                  );
-                }
-                if (!active.size) break;
-                const one = await firstOf([...active.values()]);
-                active.delete(one.recordIndex);
-                if (one.outcome === "fetched") {
-                  fetched++;
-                  if (!catchingUp) s.prepared = (s.prepared ?? 0) + 1;
-                  ctx.set("status", { ...s, running: true });
-                } else if (one.outcome === "halted") halted = one.error;
-                else if (
-                  one.outcome === "stopped" &&
-                  (one.stopped.retryAfterSeconds ?? 0) >=
-                    (stopped?.retryAfterSeconds ?? 0)
-                )
-                  stopped = one.stopped;
-                if (waiting.length && one.at - checked >= PAUSE_CHECK_MS) {
-                  checked = one.at;
-                  if (await deps.paused(ctx)) waiting.length = 0;
-                }
-                if (stopped || halted || one.at - now >= TURN_MS)
-                  waiting.length = 0;
-              }
-              if (fetched) {
-                delete s.proxyFailures;
-                delete s.proxyRoute;
-                deps.dispatchRecords(ctx, { c, plan }, now);
-              }
-              if (halted)
-                throw new r.TerminalError(
-                  `${sourceId} fetch failed: ${halted}`,
-                );
-              if (catchingUp) return { more: false, retryOnly: false, stopped };
-              const left = await step("left", () =>
-                deps
-                  .db(plan.fips)
-                  .select({
-                    rows: count(),
-                    tried: count(requests.nextRetryAt),
-                    due: min(requests.nextRetryAt),
-                  })
-                  .from(requests)
-                  .where(inRun(run))
-                  .get()!,
-              );
-              if (resolved.list || planned.mode === "bulk")
-                s.prepared = (s.expected ?? 0) - left.rows;
-              return {
-                more: left.rows > 0,
-                retryOnly: left.rows > 0 && left.tried === left.rows,
-                due: left.due ?? undefined,
-                stopped,
-              };
-            };
-
-            const runComplete = async () => {
-              for (const meta of datasetsForSource(plan, sourceId)) {
-                if (!meta.assemble) continue;
-                const at = await ctx.date.now();
-                const { datasetId } = meta;
-                if (
-                  await step("source-complete", () =>
-                    completeSource(deps.db(plan.fips), meta, sourceId, at),
-                  )
-                )
-                  deps.dispatchAssembly(ctx, { c, plan, datasetId });
-              }
-            };
-
-            const applyOutcome = async (
-              retries: Retry[],
-              retry: Retry | undefined,
-              date: string,
-              runId: string,
-              run: Outcome,
-            ) => {
-              const end = await ctx.date.now();
-              if (run.stopped?.reason === "proxy_error") {
-                const attempt = s.proxyFailures ?? 0;
-                s.proxyFailures = attempt + 1;
-                s.proxyRoute = sourceProxy;
-                s.blockedUntil =
-                  end + Math.min(86400000, retryMs * 2 ** attempt);
-                s.error = run.stopped.error ?? "Source proxy failed";
-                return { end, stopped: true };
-              }
-              delete s.proxyFailures;
-              delete s.proxyRoute;
-              if (run.stopped) {
-                s.blockedUntil =
-                  end +
-                  Math.max(
-                    retryMs,
-                    (run.stopped.retryAfterSeconds ?? 0) * 1000,
-                  );
-                return { end, stopped: true };
-              }
-              if (retry) retries.splice(retries.indexOf(retry), 1);
-              const attempt = retry?.attempt ?? 0;
-              if (run.retryOnly || (retry && run.more)) {
-                retries.push({
-                  date,
-                  run: runId,
-                  attempt: run.retryOnly ? attempt + 1 : 0,
-                  // Rows carry their own back-off; a failed listing has none.
-                  due: run.retryOnly
-                    ? (run.due ??
-                      end + Math.min(86400000, retryMs * 2 ** attempt))
-                    : end,
-                });
-              }
-              return { end, stopped: false };
-            };
-
-            /** What a new reader needs: ZIPs that were already deleted. */
-            const catchUpDue = () =>
-              ctx.run("catch-up-due", async () => {
-                const db = deps.db(plan.fips);
-                const run = { sourceId, configCommit, runId: CATCH_UP_RUN };
-                return !!db
-                  .select({ index: requests.recordIndex })
-                  .from(requests)
-                  .where(
-                    and(
-                      inRun(run),
-                      or(
-                        isNull(requests.nextRetryAt),
-                        lte(requests.nextRetryAt, now),
-                      ),
-                      oldZipDeleted(db),
-                    ),
-                  )
-                  .limit(1)
-                  .get();
-              });
-
-            /** A dataset that joins this source may be newer than its last run. */
-            const newJoin = () =>
-              ctx.run("new-join", async () =>
-                datasetsForSource(plan, sourceId).some(
-                  ({ datasetId, assemble }) =>
-                    assemble &&
-                    !deps
-                      .db(plan.fips)
-                      .select({ done: datasets.completedSources })
-                      .from(datasets)
-                      .where(
-                        and(
-                          eq(datasets.datasetId, datasetId),
-                          eq(datasets.configCommit, configCommit),
-                        ),
-                      )
-                      .get()?.done[sourceId],
-                ),
-              );
-
-            /** Saves, and with nothing else due uses the turn to catch up. */
-            const endTurn = async (allFetched = false) => {
-              await saveProgress();
-              if (result.again || s.blockedUntil) return;
-              if (await catchUpDue()) {
-                const { error } = s;
-                const run = await fetchRows(CATCH_UP_RUN);
-                const { stopped } = await applyOutcome(
-                  [],
-                  undefined,
-                  CATCH_UP_RUN,
-                  CATCH_UP_RUN,
-                  run,
-                );
-                s.error ??= error;
-                await saveProgress();
-                if (stopped) return;
-                result.again = await catchUpDue();
-              }
-              if (allFetched && !result.again && (await newJoin()))
-                await runComplete();
-            };
-
-            const runStatic = async (runId: string, onDone: () => void) => {
-              const retries = (s.retries ?? []).filter((r) => r.run === runId);
-              const retry = retries.find((r) => r.due <= now);
-              if (retries.length && !retry) {
-                s.error = "Waiting to retry failed preparation";
-                return endTurn();
-              }
-              const run = await fetchRows(runId);
-              const { end, stopped } = await applyOutcome(
-                retries,
-                retry,
-                runId,
-                runId,
-                run,
-              );
-              if (!stopped) {
-                if (!run.more) await runComplete();
-                s.retries = retries;
-                if (!run.more) onDone();
-                else if (!run.retryOnly || (run.due ?? 0) <= end)
-                  result.again = true;
-                else s.error = "Waiting to retry failed preparation";
-              }
-              await endTurn();
-            };
-
-            if (resolved.list) {
-              const path = resolved.list;
-              const state = await step("read-list", async () => {
-                const id = await listId(path);
-                const current =
-                  !!s.list?.startsWith(id) &&
-                  (s.listDone ||
-                    hasRequests(deps.db(plan.fips), {
-                      sourceId,
-                      configCommit,
-                      runId: s.list,
-                    }));
-                return { id, current };
-              });
-              if (state.current && s.listDone) return await endTurn(true);
-              if (!state.current) {
-                // A new name for every later list keeps its row numbers, and
-                // so its ZIPs, apart from an earlier list's.
-                const runId = s.list ? `${state.id}-${now}` : state.id;
-                const run = { sourceId, configCommit, runId };
-                const expected = await step("add-list", async () => {
-                  const list = await readList(path);
-                  if (list.id !== state.id) throw Error("List changed");
-                  const rows = [...uniqueRows(list.rows)];
-                  const db = deps.db(plan.fips);
-                  await addList(db, run, rows);
-                  await dropOldLists(db, run);
-                  return rows.length;
-                });
-                Object.assign(s, { list: runId, expected, listDone: false });
-                delete s.relisting;
-                await saveProgress();
-              }
-              return await runStatic(s.list!, () => {
-                s.listDone = true;
-              });
-            }
-
-            if (planned.mode === "bulk") {
-              if (s.bulkDone) return await endTurn(true);
-              const runId = await step("list", () => {
-                const db = deps.db(plan.fips);
-                const runId = bulkRun(db, sourceId, configCommit);
-                const run = { sourceId, configCommit, runId };
-                const row = { request_identifier: sourceId, run: runId };
-                if (!hasRequests(db, run))
-                  addWindow(db, run, [JSON.stringify(row)]);
-                return runId;
-              });
-              s.expected = 1;
-              return await runStatic(runId, () => {
-                s.bulkDone = true;
-              });
-            }
-
-            // list mode (date windows: recent + backfill + retries)
-            if (resolved.backfill && s.pass !== resolved.backfill.pass) {
-              s.cursor = resolved.backfill.startFrom;
-              s.pass = resolved.backfill.pass;
-            }
-            if (resolved.recent && !s.recent) {
-              const window = schedule(resolved.recent, now, s.lastRecent);
-              if (window)
-                s.recent = {
-                  from: s.lastRecent ?? day(window.from, -1),
-                  to: day(window.to, -1),
-                  through: window.to,
-                };
-            }
-            const recent = resolved.recent && s.recent;
-            const history = () =>
-              resolved.backfill &&
-              s.cursor &&
-              s.cursor >= resolved.backfill.through
-                ? s.cursor
-                : undefined;
-            const retries = (s.retries ??= []).filter(
-              (r) => !r.run.startsWith("list-") && !r.run.startsWith("bulk-"),
-            );
-            s.retries = retries;
-            const fresh = recent?.to ?? history();
-            const retry =
-              !fresh || !s.retried
-                ? retries.find((r) => r.due <= now)
-                : undefined;
-            const date = retry?.date ?? fresh;
-            if (!date) return await endTurn(!retries.length);
-            const runId =
-              retry?.run ??
-              date +
-                (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
-            const listing = await listDate(runId, date);
-            const run = listing.listed
-              ? await fetchRows(runId)
-              : { more: true, retryOnly: true, stopped: listing.stopped };
-            const { end, stopped } = await applyOutcome(
-              retries,
-              retry,
-              date,
-              runId,
-              run,
-            );
-            if (!stopped) {
-              const advanceDate = !retry && (!run.more || run.retryOnly);
-              const nextCursor =
-                advanceDate && !recent ? day(date, -1) : s.cursor;
-              const nextRecent =
-                advanceDate && recent
-                  ? date > recent.from
-                    ? { ...recent, to: day(date, -1) }
-                    : undefined
-                  : s.recent;
-              const nextHistory =
-                resolved.backfill &&
-                nextCursor &&
-                nextCursor >= resolved.backfill.through;
-              const open = !!(resolved.recent && nextRecent) || !!nextHistory;
-              if (!run.more && !open && !retries.length) {
-                await runComplete();
-                delete s.relisting;
-              }
-              s.retried = !!retry;
-              if (advanceDate) {
-                if (!recent) s.cursor = nextCursor;
-                else if (nextRecent) s.recent = nextRecent;
-                else {
-                  s.lastRecent = recent.through;
-                  delete s.recent;
-                }
-              }
-              result.again ||= open || retries.some((r) => r.due <= end);
-              if (!open && retries.length)
-                s.error = "Waiting to retry failed preparation";
-            }
-            await endTurn();
-          } catch (e) {
-            if (!(e instanceof r.TerminalError)) {
-              retryable = true;
-              throw e;
-            }
-            s.error = e.message;
-            s.blockedUntil = (await ctx.date.now()) + retryMs;
-            await saveProgress();
-          } finally {
-            // The fleet can take a minute to answer, and the site would idle.
-            // Nothing is journaled before either call: after a rollback the
-            // previous release has to be able to replay this turn.
-            if (!retryable) {
-              if (result.again && next && !deps.onHold())
-                deps.nextTurn(ctx, next);
-              else deps.done(ctx, result);
-            }
-          }
-        },
+        async (ctx: r.ObjectContext, input: SourceInput): Promise<void> =>
+          runTurn(ctx, input, false),
+      ),
+      advanceBatched: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (ctx: r.ObjectContext, input: SourceInput): Promise<void> =>
+          runTurn(ctx, input, true),
       ),
     },
   });

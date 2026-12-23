@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, max } from "drizzle-orm";
 import { pathFor } from "./archive.ts";
@@ -114,7 +115,13 @@ export async function withSourceCli<T>(
   ]);
   await mkdir(dir, { recursive: true });
   try {
-    const target = { county: c.county, sourceId, site, pacing };
+    const target = {
+      county: c.county,
+      sourceId,
+      site,
+      pacing,
+      leaseMs: Math.max(300000, timeoutMs + 120000),
+    };
     const prepare = await prepareCommand({
       cli: paced(
         pinnedCli(cli, configCommit),
@@ -151,7 +158,7 @@ const fetchTransportRetry = {
   initialRetryInterval: { seconds: 1 },
 };
 
-export function fetchRecord(deps: FetchDeps) {
+export function createRecordFetcher(deps: FetchDeps) {
   const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
     and(
       eq(requests.sourceId, sourceId),
@@ -332,6 +339,60 @@ export function fetchRecord(deps: FetchDeps) {
     );
   }
 
+  async function fetchOne(
+    input: FetchInput,
+    { now, signal }: { now: () => number; signal?: AbortSignal },
+  ): Promise<FetchResult> {
+    const { c, sourceId, sourceProxy, recordIndex } = input;
+    const halt = (e: unknown): FetchResult => ({
+      recordIndex,
+      at: now(),
+      outcome: "halted",
+      error: String(e).slice(0, 200),
+    });
+    let got: Download;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await deps.verify(c, sourceId, sourceProxy);
+        got = await download(input);
+        break;
+      } catch (e) {
+        if (
+          e instanceof CliTransportError &&
+          attempt < fetchTransportRetry.maxRetryAttempts &&
+          !signal?.aborted
+        ) {
+          await wait(
+            fetchTransportRetry.initialRetryInterval.seconds *
+              1000 *
+              2 ** (attempt - 1),
+            undefined,
+            { signal, ref: false },
+          ).catch(() => {});
+          if (signal?.aborted) return halt(e);
+          continue;
+        }
+        return halt(e);
+      }
+    }
+    const at = now();
+    const result = { recordIndex, at };
+    if (got.outcome !== "fetched" && got.outcome !== "failed")
+      return { ...result, ...got };
+    try {
+      save(input, got, at);
+      return { ...result, outcome: got.outcome };
+    } catch (e) {
+      return halt(e);
+    }
+  }
+
+  return { download, save, fetchOne };
+}
+
+// ponytail: kept for replay of in-flight FetchRecord workflows; remove once drained during planned maintenance.
+export function fetchRecord(deps: FetchDeps) {
+  const { download, save } = createRecordFetcher(deps);
   return r.workflow({
     name: "FetchRecord",
     options: {

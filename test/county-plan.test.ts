@@ -138,7 +138,7 @@ const popSourceDone = (ctx: { sent: { method: string; input: unknown }[] }) => {
 /** The next round, which a source with more to fetch starts by itself. */
 const popNextRound = (ctx: { sent: { method: string; input: unknown }[] }) => {
   assert.ok(!ctx.sent.some((s) => s.method === "sourceDone"));
-  const next = ctx.sent.findLast((s) => s.method === "advance");
+  const next = ctx.sent.findLast((s) => s.method === "advanceBatched");
   assert.ok(next, "expected the source to go on");
   ctx.sent.length = 0;
   return next.input;
@@ -261,7 +261,7 @@ test("one direct input shared by three groups plans via CLI, pins config_commit 
   assert.deepEqual(
     ctx.sent.map((s) => [s.to, s.key, s.method]),
     [
-      ["SourceWorker", "pinal~assessor", "advance"],
+      ["SourceWorker", "pinal~assessor", "advanceBatched"],
       ["SharedPublisher", "04021~county", "nudge"],
       ["SharedPublisher", "04021~tax", "nudge"],
       ["SharedPublisher", "04021~sales_history", "nudge"],
@@ -1918,7 +1918,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
   fleetCtx.sent.length = 0;
   await fleet.reconcile(fleetCtx);
   const advanceB = fleetCtx.sent.find(
-    (m) => m.to === "SourceWorker" && m.method === "advance",
+    (m) => m.to === "SourceWorker" && m.method === "advanceBatched",
   )!.input;
 
   // Revision B goes on with the row that A left, and keeps the one A fetched.
@@ -2657,14 +2657,30 @@ process.exit(2);
     }
     assert.equal(process.env.ELEPHANT_CLI_CONFIGURATIONS_REF, beforeRef);
 
-    // Real SitePacer instances were hit per source.
-    const pinalPacer = (await fetch(
-      ingress + "/SitePacer/pinal~assessor/status",
-    ).then((r) => r.json())) as { count: number };
-    const s5Pacer = (await fetch(
-      ingress + "/SitePacer/sacramento~permits_services5/status",
-    ).then((r) => r.json())) as { count: number };
-    assert.equal(pinalPacer.count, 2);
-    assert.equal(s5Pacer.count, 2); // 1 list + 1 fetch
+    // Happy-path permits run in-process without per-request Restate writes,
+    // and flush their per-source counts to SitePacer on shutdown.
+    assert.equal(
+      await fetch(ingress + "/SitePacer/pinal~assessor/status").then((r) =>
+        r.json(),
+      ),
+      null,
+    );
+    await app.close();
+    app = undefined;
+    const pacerState = async (site: string) => {
+      const { rows } = (await fetch(admin + "/query", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          query: `SELECT value_utf8 FROM state WHERE service_name = 'SitePacer' AND service_key = '${site}' AND key = 'site'`,
+        }),
+      }).then((r) => r.json())) as { rows: { value_utf8: string }[] };
+      return JSON.parse(rows[0].value_utf8) as { count: number };
+    };
+    assert.equal((await pacerState("pinal~assessor")).count, 2);
+    assert.equal((await pacerState("sacramento~permits_services5")).count, 2); // 1 list + 1 fetch
   },
 );
