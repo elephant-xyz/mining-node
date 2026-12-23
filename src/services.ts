@@ -620,20 +620,18 @@ export function services(
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });
   const feedRecords = (
-    ctx: r.ObjectContext,
+    ctx: r.Context,
     msg: { c: SharedCounty; plan: CountyPlan },
     now?: number,
-  ) => {
-    const client = ctx.objectSendClient(feeder, msg.plan.fips);
-    if (now === undefined) client.drain(msg);
-    else
-      client.drain(
-        msg,
-        r.rpc.sendOpts({
-          idempotencyKey: feederWakeKey(msg.c, msg.plan, now),
-        }),
-      );
-  };
+  ) =>
+    ctx.objectSendClient(feeder, msg.plan.fips).drain(
+      msg,
+      now === undefined
+        ? undefined
+        : r.rpc.sendOpts({
+            idempotencyKey: feederWakeKey(msg.c, msg.plan, now),
+          }),
+    );
   const transforms = transformWorker({
     root,
     db: databases.get,
@@ -1873,15 +1871,7 @@ export function services(
               return false;
             }
           });
-          if (hasWork) {
-            const countyConfig = { ...c, county };
-            ctx.objectSendClient(feeder, plan.fips).drain(
-              { c: countyConfig, plan },
-              r.rpc.sendOpts({
-                idempotencyKey: feederWakeKey(countyConfig, plan, now),
-              }),
-            );
-          }
+          if (hasWork) feedRecords(ctx, { c: { ...c, county }, plan }, now);
         }
       }),
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>

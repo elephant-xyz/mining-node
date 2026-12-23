@@ -629,6 +629,8 @@ test("a long queue is worked off in several feeder runs", async (t) => {
   const first = calls.length;
   assert.ok(first >= 1500 && first < 1560, "ran " + first);
   assert.equal(n.h.sent.length, 1);
+  // Legacy `run` hands its continuation over to `drain` so backlogs leave the old path immediately.
+  assert.equal(n.h.sent[0].method, "drain");
 
   // Another sender's run in front of the continuation has nothing to add.
   await n.feed();
@@ -1227,4 +1229,33 @@ test("RecordFeeder/drain enforces transformConcurrency on CLI calls while lettin
   assert.equal(n.outputs("County").length, 4);
   assert.equal(n.outputs("Tax").length, 4);
   assert.equal(n.outputs("Sales History").length, 4);
+});
+
+test("RecordFeeder/drain resumes when hitting MAX_DRAIN_TURNS on trickling work", async (t) => {
+  let turn = 0;
+  const { cli } = transformCli();
+  const n = await pinal(t, cli, {
+    beforeRun: async (_service, _key, name) => {
+      if (name !== "drain-wave") return;
+      turn++;
+      // Seed 1 record every 20 turns so idleUntil keeps sliding past MAX_DRAIN_TURNS (100)
+      // without reaching DRAIN_WAVE_RECORDS (200).
+      if (turn <= 100 && turn % 20 === 0)
+        await n.seed([`trickle-${turn}`], { firstIndex: turn });
+    },
+  });
+  await n.seed(["trickle-0"], { firstIndex: 1 });
+
+  await n.h.invoke("RecordFeeder", n.plan.fips, "drain", {
+    c: n.c,
+    plan: n.plan,
+  });
+
+  assert.equal(turn, 100);
+  assert.equal(n.outputs("County").length, 6);
+  const resumed = n.h.sent.filter(
+    (m) => m.to === "RecordFeeder" && m.method === "drain",
+  );
+  assert.equal(resumed.length, 1);
+  assert.deepEqual(resumed[0].input, { c: n.c, plan: n.plan, resumed: true });
 });
