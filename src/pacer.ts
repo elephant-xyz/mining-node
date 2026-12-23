@@ -343,6 +343,10 @@ type LocalSiteEntry = {
  * machine in memory on the happy path and writes through to Restate `SitePacer`
  * only for durable transitions (challenges, 403/429/503 cooldowns, and periodic
  * `dailyCap` checkpoints).
+ *
+ * ponytail: local grants are invisible to legacy Restate `acquire` callers
+ * (only cooldowns/challenges sync) and a crash can overshoot `dailyCap` by up
+ * to `DAILY_SYNC_EVERY - 1`.
  */
 export function createLocalPacer(
   ingress: string,
@@ -459,7 +463,6 @@ export function createLocalPacer(
       verify: () => Promise<void>,
     ): Gate & { blocked: boolean } {
       const payload = { county: c.county, sourceId: c.sourceId };
-      let current: string | undefined;
       return {
         blocked: false,
         async acquire() {
@@ -512,9 +515,8 @@ export function createLocalPacer(
                     );
                 }
                 next = performance.now() + (decision.gap ?? c.pacing.minGapMs);
-                current = decision.id;
                 this.blocked = false;
-                return current;
+                return decision.id;
               }
               if (decision.blocked) throw Error("Site paused");
               delay = decision.wait ?? Infinity;
@@ -526,7 +528,6 @@ export function createLocalPacer(
         async release(id, status, retryAfter) {
           if (status === 429 || (status === 503 && retryAfter))
             this.blocked = true;
-          if (current === id) current = undefined;
           const entry = sites.get(c.site);
           if (!entry?.state?.leases[id]) return;
           const now = Date.now();
@@ -574,9 +575,9 @@ export function createLocalPacer(
     },
     async close() {
       await Promise.allSettled(
-        [...sites.entries()]
-          .filter(([, entry]) => entry.unsyncedDaily > 0)
-          .map(([site, entry]) => syncSite(site, entry, undefined, 3_000)),
+        [...sites.entries()].map(([site, entry]) =>
+          syncSite(site, entry, undefined, 3_000),
+        ),
       );
     },
   };
