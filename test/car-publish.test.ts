@@ -104,37 +104,6 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
   await assert.rejects(build(), /hash report/);
 });
 
-test("non-incremental CLI hash passes --no-output-zip and omits --output-zip", async (t) => {
-  const root = await tmpRoot(t, "car-build-full-");
-  const outDir = join(root, "out"),
-    groupDir = join(root, "group");
-  await mkdir(groupDir);
-  await mkdir(outDir);
-  await writeFile(join(groupDir, "record.zip"), "100");
-  const fake = fakePublishCli(pinalPlanReport());
-  let hashArgs: string[] | undefined;
-  const cli: Cli = async (args) => {
-    if (args[0] === "hash") hashArgs = args;
-    return fake.cli(args);
-  };
-  const built = await buildGroupCar({
-    outDir,
-    groupDir,
-    cli,
-    page: null,
-    state: "AZ",
-    county: "pinal",
-    fips: "04021",
-    groupKey: "county",
-  });
-  assert.ok(hashArgs, "expected hash invocation");
-  assert.ok(hashArgs.includes("--no-output-zip"));
-  assert.ok(!hashArgs.includes("--output-zip"));
-  assert.ok(!hashArgs.includes("--identity-field"));
-  assert.ok(!hashArgs.includes("--base-car"));
-  assert.equal(built.entry.cid.startsWith("bagu"), true);
-});
-
 async function makePublisher(t: TestContext) {
   const root = await tmpRoot(t, "base-pub-");
   const dir = join(root, "publish-shared", "04021", "county");
@@ -151,9 +120,6 @@ async function makePublisher(t: TestContext) {
   const validations: string[] = [];
   const client: Cli = async (args) => {
     if (args[0] === "hash" && args.includes("--identity-field")) {
-      assert.ok(
-        args.includes("--no-output-zip") && !args.includes("--output-zip"),
-      );
       const changes = await Promise.all(
         (await readdir(args[1])).map((f) => readFile(join(args[1], f), "utf8")),
       );

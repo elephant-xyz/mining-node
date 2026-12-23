@@ -744,19 +744,15 @@ test("a single-group publish keeps validated outputs and defers hashing if the b
   await s.addRun("r1", 1);
   const { cli, calls } = fakeCli();
   const reserveGB = 100000;
-  let error: Error | undefined;
-  await assert.rejects(
-    publishPrepared({
-      ...base,
-      ...s,
-      cli,
-      atlas: fakeAtlas().atlas,
-      reserveGB,
-    }),
-    (e: Error) => {
-      error = e;
-      return /Insufficient disk space/.test(e.message);
-    },
+  const error = await publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+    reserveGB,
+  }).then(
+    () => assert.fail("expected insufficient disk space"),
+    (e: Error) => e,
   );
   assert.equal(
     calls.some(([name]) => name === "hash"),
@@ -766,9 +762,9 @@ test("a single-group publish keeps validated outputs and defers hashing if the b
   assert.equal(validated.length, 1);
   const inputBytes = (await stat(join(s.work, "validated", validated[0]))).size;
   assert.match(
-    error!.message,
+    error.message,
     new RegExp(
-      `need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
+      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
     ),
   );
 });

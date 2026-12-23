@@ -1081,19 +1081,15 @@ test("mortgage build checks available space after planning before hashing", asyn
   const { root, o, calls } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
   const reserveGB = 100000;
-  let error: Error | undefined;
-  await assert.rejects(
-    publishAll({
-      ...o,
-      repo: "example/atlas",
-      atlas: noPage,
-      dryRun: true,
-      reserveGB,
-    }),
-    (e: Error) => {
-      error = e;
-      return /Insufficient disk space/.test(e.message);
-    },
+  const error = await publishAll({
+    ...o,
+    repo: "example/atlas",
+    atlas: noPage,
+    dryRun: true,
+    reserveGB,
+  }).then(
+    () => assert.fail("expected insufficient disk space"),
+    (e: Error) => e,
   );
   assert.equal(
     calls.some((c) => c.args[0] === "hash"),
@@ -1105,9 +1101,9 @@ test("mortgage build checks available space after planning before hashing", asyn
     inputBytes += (await stat(join(countyDir, name))).size;
   assert.ok(inputBytes > 0);
   assert.match(
-    error!.message,
+    error.message,
     new RegExp(
-      `need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
+      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
     ),
   );
 });
