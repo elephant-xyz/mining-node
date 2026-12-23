@@ -115,6 +115,7 @@ test("the operator can name another Camoucat, only for a source that requires it
   const pythonPath = await python(join(await home(t), "own/python"));
   const browser = { engine: "camoucat", pythonPath };
   await check({ browser });
+  await check({ browser, proxy: "relay" });
   await assert.rejects(
     check({ browser: { ...browser, pythonPath: pythonPath + "-missing" } }),
     /Camoucat.*-missing/,
@@ -205,14 +206,13 @@ test("listing and fetching with a required browser name its Python, one at a tim
       pythons: [...new Set(calls.map(({ python }) => python))],
     };
   };
-  const browser = { browser: { required: true, engine: "camoucat" } };
-  assert.deepEqual(await run({}, browser, "list"), {
+  assert.deepEqual(await run({}, { browser: required }, "list"), {
     most: 1,
     operations: new Set(["list", "fetch"]),
     pythons: [venv],
   });
   const own = { engine: "camoucat", pythonPath: "/own/python" };
-  assert.deepEqual(await run({ browser: own }, browser, "bulk"), {
+  assert.deepEqual(await run({ browser: own }, { browser: required }, "bulk"), {
     most: 1,
     operations: new Set(["fetch"]),
     pythons: ["/own/python"],

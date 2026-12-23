@@ -226,12 +226,6 @@ test("rejects browser settings combined with source proxy and prevents silent di
   }[] = [
     { label: "chrome browser", source: { browser: { engine: "chrome" } } },
     {
-      label: "camoucat browser",
-      source: {
-        browser: { engine: "camoucat", pythonPath: "/usr/bin/python3" },
-      },
-    },
-    {
       label: "chrome path+profile",
       source: { browserPath: "/usr/bin/chrome", profileDir: "/tmp/p1" },
     },
@@ -272,13 +266,6 @@ test("rejects browser settings combined with source proxy and prevents silent di
     {
       label: "inherited county profileDir/browserPath",
       county: { browserPath: "/usr/bin/chrome", profileDir: "/tmp/p1" },
-      source: {},
-    },
-    {
-      label: "inherited county camoucat",
-      county: {
-        browser: { engine: "camoucat", pythonPath: "/usr/bin/python3" },
-      },
       source: {},
     },
   ];
