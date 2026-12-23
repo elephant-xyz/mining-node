@@ -210,11 +210,13 @@ export async function buildGroupCar(o: {
     // except a change to a record of unknown source: that one it leaves out as
     // `protected`, which is a loss here.
     if (rebuilt) {
-      if (hash.properties !== rebuilt.changes)
+      const packed = hash.packed ?? 0;
+      const changes = Math.min(hash.properties ?? 0, packed);
+      if (changes < rebuilt.changes)
         throw new Blocked(
-          `The rebuilt CAR took ${hash.properties} of ${rebuilt.changes} changed records; nothing was published`,
+          `The rebuilt CAR took ${changes} of ${rebuilt.changes} changed records; nothing was published`,
         );
-      const inputs = rebuilt.records + (hash.packed ?? 0);
+      const inputs = rebuilt.records + packed;
       const accounted =
         delta.total +
         delta.updated +

@@ -135,6 +135,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
   const faults: {
     lose?: string;
     skip?: string;
+    empty?: string;
     protect?: string;
     crashAt?: string;
   } = {};
@@ -203,7 +204,8 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       }
       const prior = records.size;
       // The manifest does not name the source of the record in the base.
-      const kept = changes.filter((s) => s !== faults.protect);
+      const packed = changes.filter((s) => s !== faults.empty);
+      const kept = packed.filter((s) => s !== faults.protect);
       for (const s of kept) records.set(s.split("=")[0], s);
       const added = records.size - prior;
       const updated = kept.length - added;
@@ -225,7 +227,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
               sha256([...records.values()].sort().join(",")).slice(0, 16),
           },
           properties: changes.length,
-          packed: changes.length,
+          packed: packed.length,
           records: {
             total: records.size,
             added,
@@ -233,7 +235,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
             unchanged: 0,
             preserved: records.size - kept.length,
             duplicates: 0,
-            protected: changes.length - kept.length,
+            protected: packed.length - kept.length,
           },
         },
       };
@@ -907,6 +909,7 @@ test("a rebuilt CAR that is short of a record is not published and deletes nothi
     (await readdir(join(dir, "cars"))).filter((f) => f.endsWith(".car"));
   for (const [fault, record, error] of [
     ["skip", "200=new", /took 1 of 2 changed records/],
+    ["empty", "200=new", /took 1 of 2 changed records/],
     ["protect", "100=changed", /accounts for 3 of 4 records/],
     ["lose", "101", /accounts for 3 of 4 records/],
     ["lose", "200", /accounts for 3 of 4 records/],

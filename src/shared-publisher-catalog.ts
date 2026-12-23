@@ -308,13 +308,15 @@ const REPLACED_SQL = `
   );
 `;
 
-function parseWork(row: {
-  work_id: string | null;
+type WorkRow = {
+  work_id: string;
   archive_sha256: string;
   archive_bytes: number;
-  record_json: string | null;
-}): CatalogWork {
-  const work = JSON.parse(row.record_json!) as CatalogWork;
+  record_json: string;
+};
+
+function parseWork(row: WorkRow): CatalogWork {
+  const work = JSON.parse(row.record_json) as CatalogWork;
   if (
     work.workId !== row.work_id ||
     work.archive.sha256 !== row.archive_sha256 ||
@@ -700,12 +702,16 @@ export class SharedPublisherCatalog {
     for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
 
-  private keepReplaced(workIds: string[]) {
-    this.db.exec(REPLACED_SQL);
-    const keep = this.db.prepare(
-      "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
-    );
-    for (const id of workIds) keep.run(id);
+  private dropDisplaced(workIds: string[], published: boolean) {
+    if (!workIds.length) return;
+    if (published) {
+      this.db.exec(REPLACED_SQL);
+      const keep = this.db.prepare(
+        "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
+      );
+      for (const id of workIds) keep.run(id);
+    }
+    this.pruneWorkIds(workIds);
   }
 
   /** Replaced outputs that are not in use again, say after a rollback. */
@@ -714,12 +720,7 @@ export class SharedPublisherCatalog {
     const done = this.db.prepare(
       "DELETE FROM replaced_works WHERE work_id = ?",
     );
-    await this.forEachKeysetChunk<{
-      work_id: string;
-      archive_sha256: string;
-      archive_bytes: number;
-      record_json: string;
-    }>(
+    await this.forEachKeysetChunk<WorkRow>(
       `SELECT * FROM replaced_works r
        WHERE work_id > ? AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_id = r.work_id)
        ORDER BY work_id LIMIT ?`,
@@ -834,8 +835,7 @@ export class SharedPublisherCatalog {
             if (row.prev_work_id && row.prev_work_id !== row.work_id)
               displaced.push(row.prev_work_id);
           }
-          if (targetCol === "published_work_id") this.keepReplaced(displaced);
-          this.pruneWorkIds(displaced);
+          this.dropDisplaced(displaced, targetCol === "published_work_id");
           saveCursor(lastSlot);
         });
       },
@@ -876,8 +876,7 @@ export class SharedPublisherCatalog {
               if (row.prev_work_id) displaced.push(row.prev_work_id);
             }
           }
-          if (targetCol === "published_work_id") this.keepReplaced(displaced);
-          this.pruneWorkIds(displaced);
+          this.dropDisplaced(displaced, targetCol === "published_work_id");
           saveCursor(lastSlot);
         });
       },
@@ -953,8 +952,7 @@ export class SharedPublisherCatalog {
               )
                 displaced.push(row.published_work_id);
             }
-            this.keepReplaced(displaced);
-            this.pruneWorkIds(displaced);
+            this.dropDisplaced(displaced, true);
             return rows.length;
           });
           phase = 3;
@@ -1493,13 +1491,7 @@ export class SharedPublisherCatalog {
       mode === "published"
         ? "s.published_work_id"
         : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
-    await this.forEachKeysetChunk<{
-      slot_id: string;
-      work_id: string | null;
-      archive_bytes: number;
-      archive_sha256: string;
-      record_json: string | null;
-    }>(
+    await this.forEachKeysetChunk<WorkRow & { slot_id: string }>(
       `SELECT s.slot_id,
               ${id} AS work_id, w.archive_bytes,w.archive_sha256,w.record_json
        FROM slots s

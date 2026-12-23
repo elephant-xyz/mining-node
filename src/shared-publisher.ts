@@ -1920,6 +1920,8 @@ export function sharedPublisher(deps: {
                   "--output-car",
                   rebuiltCar,
                 ]);
+                // Copies on another disk would take the space of the next build.
+                await rm(groupDir, { recursive: true, force: true });
                 const built = report as {
                   car?: { root?: string };
                   properties?: number;
