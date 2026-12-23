@@ -14,7 +14,7 @@ import { test, type TestContext } from "node:test";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { planCounty } from "../src/county-plan.ts";
-import { buildGroupCar } from "../src/cli-publish.ts";
+import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
 import AdmZip from "adm-zip";
 import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
@@ -548,7 +548,7 @@ counties:
     const run = async (
       pass: string,
       records: Record<string, string>,
-      base?: { path: string; cid: string; records?: number },
+      base?: CarBase,
     ) => {
       const groupDir = join(root, pass, "group");
       const outDir = join(root, pass, "out");
@@ -596,7 +596,7 @@ counties:
       fetch: async () => new Response(original),
     });
     assert.deepEqual(await readFile(path), original);
-    const base = { path, cid, records: 2 };
+    const base = { path, cid, rebuilt: { records: 2, changes: 2 } };
     const changed = await run(
       "next",
       { "12345": "C LLC", "12347": "D LLC" },
@@ -619,8 +619,16 @@ counties:
     assert.equal(changed.entry.cid, full.entry.cid);
     assert.equal(changed.entry.tables, full.entry.tables);
     await assert.rejects(
-      run("short", { "12347": "D LLC" }, { ...base, records: 3 }),
+      run(
+        "short",
+        { "12347": "D LLC" },
+        { ...base, rebuilt: { records: 3, changes: 1 } },
+      ),
       /accounts for 3 of 4 records/,
+    );
+    await assert.rejects(
+      run("unseen", { "12347": "D LLC" }, base),
+      /took 1 of 2 changed records/,
     );
     await assert.rejects(
       run("wrong", { "12345": "E LLC" }, { ...base, cid: changed.entry.cid }),
@@ -812,6 +820,12 @@ async function publishedWithoutCar(
   assert.equal((await p.run()).stage, "unchanged");
   await rm(join(p.dir, "out"), { recursive: true });
   await assert.rejects(stat(join(p.dir, "cars")), { code: "ENOENT" });
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  try {
+    db.exec("DROP TABLE IF EXISTS replaced_works");
+  } finally {
+    db.close();
+  }
   await p.repin("c".repeat(40), ["parcel_identifier"]);
   p.cfg.counties.pinal.publish!.carBaseline = {
     gateway: "https://127.0.0.1:1",
@@ -1009,8 +1023,8 @@ test("a replaced record that names another ZIP stops the cleanup", async (t) => 
   atlas.setPrStatus(next.pending!.pr, "merged");
   const db = new DatabaseSync(join(dir, "catalog.sqlite"));
   try {
-    db.exec(`INSERT INTO replaced_works
-      SELECT 'other', archive_sha256, archive_bytes, record_json FROM works LIMIT 1`);
+    db.exec(`CREATE TABLE replaced_works AS
+      SELECT 'other' AS work_id, archive_sha256, archive_bytes, record_json FROM works LIMIT 1`);
   } finally {
     db.close();
   }

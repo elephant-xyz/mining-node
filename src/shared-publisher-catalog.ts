@@ -259,15 +259,6 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_slots_staged_work
     ON slots(staged_work_id) WHERE staged_work_id IS NOT NULL;
 
-  -- Published outputs whose record has a newer published one. Their ZIPs are
-  -- deleted with those of the confirmed CAR.
-  CREATE TABLE IF NOT EXISTS replaced_works (
-    work_id TEXT PRIMARY KEY,
-    archive_sha256 TEXT NOT NULL,
-    archive_bytes INTEGER NOT NULL,
-    record_json TEXT NOT NULL
-  );
-
   CREATE TABLE IF NOT EXISTS legacy_records (
     name TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,
@@ -304,6 +295,17 @@ const SCHEMA_SQL = `
     name TEXT NOT NULL,
     PRIMARY KEY (cid, name)
   ) WITHOUT ROWID;
+`;
+
+// Published outputs whose record has a newer published one, until their ZIPs
+// are deleted. Catalogs of older nodes lack this table.
+const REPLACED_SQL = `
+  CREATE TABLE IF NOT EXISTS replaced_works (
+    work_id TEXT PRIMARY KEY,
+    archive_sha256 TEXT NOT NULL,
+    archive_bytes INTEGER NOT NULL,
+    record_json TEXT NOT NULL
+  );
 `;
 
 function parseWork(row: {
@@ -699,6 +701,7 @@ export class SharedPublisherCatalog {
   }
 
   private keepReplaced(workIds: string[]) {
+    this.db.exec(REPLACED_SQL);
     const keep = this.db.prepare(
       "INSERT OR REPLACE INTO replaced_works SELECT * FROM works WHERE work_id = ?",
     );
@@ -707,6 +710,7 @@ export class SharedPublisherCatalog {
 
   /** Replaced outputs that are not in use again, say after a rollback. */
   async retireReplaced(retire: (work: CatalogWork) => Promise<void>) {
+    this.db.exec(REPLACED_SQL);
     const done = this.db.prepare(
       "DELETE FROM replaced_works WHERE work_id = ?",
     );
