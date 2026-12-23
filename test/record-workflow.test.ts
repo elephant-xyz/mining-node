@@ -90,19 +90,14 @@ async function pinal(
       seedRecords(root, db, plan, rows, options),
     ...rows,
     setStep: (
-      archiveId: string,
-      transformId: string,
+      id: string,
+      transform: string,
       values: Partial<typeof steps.$inferInsert>,
     ) =>
       db
         .update(steps)
         .set(values)
-        .where(
-          and(
-            eq(steps.archiveId, archiveId),
-            eq(steps.transformId, transformId),
-          ),
-        )
+        .where(and(eq(steps.archiveId, id), eq(steps.transformId, transform)))
         .run(),
     zip: (archiveId: string) => join(root, rows.record(archiveId).location),
     releaseState: (archiveId: string) => [
@@ -267,9 +262,17 @@ test("due retries get one place while new records wait, and all places after the
 
 test("after a config change, new records go before old rejects, whose output never replaces a newer one", async (t) => {
   let works = false;
-  const { cli } = transformCli((_transform, _row, args) =>
-    works ? undefined : outcome(args, "rejected", "NO_HOUSE_NUMBER"),
-  );
+  let moved = false;
+  const { cli } = transformCli(async (transform, row, args) => {
+    if (!works) return outcome(args, "rejected", "NO_HOUSE_NUMBER");
+    if (!moved || transform !== "county") return;
+    await writeFile(cliFlag(args, "--output-zip"), "moved:" + row);
+    return fakeTransformReport({
+      ...pinalMeta(transform),
+      dataGroup: "Sales History",
+      commit: COMMIT_B,
+    });
+  });
   const n = await pinal(t, cli);
   const [reject, outdated] = await n.seed(["old", "twice"]);
   await n.drain();
@@ -283,6 +286,11 @@ test("after a config change, new records go before old rejects, whose output nev
   await n.drain();
   const [fresh] = await n.seed(["new"], { firstIndex: 3 });
   const plan = pinalPlan(COMMIT_B);
+  // In its new group this transform has no output yet that could be replaced.
+  plan.dataGroups = ["Tax", "Sales History"];
+  delete plan.publications.County;
+  plan.publications["Sales History"] = ["county", "sales_history"];
+  moved = true;
   await adoptConfig(n.db, plan, n.plan);
 
   assert.equal(nextRecords(n.db, plan, 1, 1)[0].archiveId, fresh);
@@ -297,17 +305,13 @@ test("after a config change, new records go before old rejects, whose output nev
   );
   assert.equal(n.step(reject, "tax").attempts, 2);
   assert.equal(n.step(outdated, "tax").reason, "SUPERSEDED");
+  assert.equal(n.step(outdated, "county").status, "completed");
 });
 
 test("a tried record counts as new if one of its steps is, or while an operator's reprocess waits", async (t) => {
   const n = await pinal(t, transformCli().cli);
-  const [reject, again, asked, partly, fresh] = await n.seed([
-    "r",
-    "g",
-    "a",
-    "p",
-    "f",
-  ]);
+  const ids = await n.seed(["r", "g", "a", "p", "f"]);
+  const [reject, again, asked, partly, fresh] = ids;
   n.db
     .update(steps)
     .set({ attempts: 1, updatedAt: 2 })

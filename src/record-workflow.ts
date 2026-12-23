@@ -55,15 +55,11 @@ import {
 import { lock, short } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
+  publicationSlotKey,
   validateHandoffInput,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
-import {
-  dueRedos,
-  hasNewerAnswer,
-  openRedo,
-  storeRedo,
-} from "./record-redo.ts";
+import { dueRedos, openRedo, storeRedo } from "./record-redo.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const MAX_RUNNING_RECORDS = 8;
@@ -291,6 +287,7 @@ export function nextRecords(
   const found = new Map<string, { archiveId: string; runs: number }>();
   const taken = () => [...running, ...killed, ...found.keys()];
   const active = activeTransforms(db, plan);
+  const consumerIds = active.map((t) => t.consumerId);
   const waiting = Map.groupBy(active, (t) => t.datasetId);
   while (found.size < limit && waiting.size) {
     const busy = new Map(
@@ -304,10 +301,7 @@ export function nextRecords(
         .where(
           and(
             inArray(steps.archiveId, [...running, ...found.keys()]),
-            inArray(
-              steps.consumerId,
-              active.map((t) => t.consumerId),
-            ),
+            inArray(steps.consumerId, consumerIds),
             // The + keeps SQLite off steps_progress, as in updateCatchUp().
             sql`+${steps.configCommit} = ${plan.configCommit}`,
             or(...runnableAt(now)),
@@ -512,7 +506,10 @@ async function transformRecord(
     }
     validateValidationReport(v.report, outputZip);
 
-    if (hasNewerAnswer(deps.db(plan.fips), archiveId, step.consumerId))
+    if (
+      redoRun === undefined &&
+      hasNewerOutput(deps.db(plan.fips), plan.fips, record, step)
+    )
       return SUPERSEDED;
     await checkOwner();
     // ponytail: transformArtifactKey is deterministic without runId,
@@ -541,6 +538,34 @@ async function transformRecord(
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
     await releaseWorkLock?.().catch(() => {});
   }
+}
+
+/** Whether a later download of the same row already gave this output. */
+function hasNewerOutput(
+  tx: CountyDb | Tx,
+  fips: string,
+  { recordKey, registeredAt, archiveId }: RecordRow,
+  { publicationGroup, datasetId, transformId }: PlannedTransform,
+) {
+  const slotId = publicationSlotKey({
+    fips,
+    publicationGroup,
+    datasetId,
+    transformId,
+    recordKey,
+  });
+  const input = sql`${publications.lineage} ->> 'inputArchiveId'`;
+  return !!tx
+    .select({ one: sql`1` })
+    .from(publications)
+    .innerJoin(records, eq(records.archiveId, input))
+    .where(
+      and(
+        eq(publications.slotId, slotId),
+        sql`(${records.registeredAt}, ${records.archiveId}) > (${registeredAt}, ${archiveId})`,
+      ),
+    )
+    .get();
 }
 
 /** Adds a validated output at the end of its group's list. */
@@ -744,7 +769,7 @@ function storeResults(
           if (
             !redo &&
             result.value.kind === "completed" &&
-            hasNewerAnswer(tx, archiveId, planned.consumerId)
+            hasNewerOutput(tx, input.plan.fips, record, planned)
           )
             result = { outcome: "ok", value: SUPERSEDED };
           if (result.value.kind === "completed")
