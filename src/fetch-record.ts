@@ -28,7 +28,7 @@ import {
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
 import { short, writeJson } from "./mortgage-publish.ts";
-import type { PacingTarget } from "./pacer.ts";
+import { permitMs, type PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
 
@@ -120,7 +120,7 @@ export async function withSourceCli<T>(
       sourceId,
       site,
       pacing,
-      leaseMs: Math.max(300000, timeoutMs + 120000),
+      leaseMs: permitMs(timeoutMs),
     };
     const prepare = await prepareCommand({
       cli: paced(

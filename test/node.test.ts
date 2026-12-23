@@ -215,52 +215,44 @@ test("a challenged site remains stopped until an operator advances the clearance
   );
 });
 
-import { requestGate } from "../src/pacer.ts";
+import { createLocalPacer } from "../src/pacer.ts";
 import type { County } from "../src/config.ts";
 const demo = {
   county: "demo",
   site: "demo",
-  pacing: { minGapMs: 100 },
+  pacing: { minGapMs: 100, concurrency: 1, clearChallenge: 0 },
 } as County;
 test(
   "an ownership failure unblocks the next county on that site without stalling another site",
   { timeout: 3000 },
   async (t) => {
-    const starts = new Map<string, Promise<number>>();
     const owner = Promise.withResolvers<void>();
-    const calls: string[] = [];
-    t.mock.method(
-      globalThis,
-      "fetch",
-      async (_url: string, init: RequestInit) => {
-        const { county } = JSON.parse(String(init.body));
-        calls.push(county);
-        return Response.json({ id: county });
-      },
-    );
-    const gate = (c: County, verify = async () => {}) =>
-      requestGate("http://localhost", c, verify, starts);
+    const granted: string[] = [];
+    t.mock.method(globalThis, "fetch", async () => Response.json(null));
+    const { gate } = createLocalPacer("http://localhost");
+    const acquire = async (c: County, verify = async () => {}) => {
+      await gate(c, verify).acquire();
+      granted.push(c.county);
+    };
     const first = assert.rejects(
-      gate(demo, () => owner.promise).acquire(),
+      acquire(demo, () => owner.promise),
       /owner changed/,
     );
-    const next = gate({ ...demo, county: "next" }).acquire();
-    await gate({ ...demo, site: "other", county: "other" }).acquire();
-    assert.deepEqual(calls, ["other"]);
+    const next = acquire({ ...demo, county: "next" });
+    await acquire({ ...demo, site: "other", county: "other" });
+    assert.deepEqual(granted, ["other"]);
     owner.reject(Error("owner changed"));
     await first;
-    assert.equal(await next, "next");
-    assert.deepEqual(calls, ["other", "next"]);
+    await next;
+    assert.deepEqual(granted, ["other", "next"]);
   },
 );
 
 test("a 429 stops slot refills without charging the document a retry", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => Response.json({ id: "held" }));
-  const access = requestGate(
-    "http://localhost",
+  t.mock.method(globalThis, "fetch", async () => Response.json(null));
+  const access = createLocalPacer("http://localhost").gate(
     demo,
     async () => {},
-    new Map(),
   );
   const id = await access.acquire();
   assert.equal(access.blocked, false);
@@ -268,42 +260,17 @@ test("a 429 stops slot refills without charging the document a retry", async (t)
   assert.equal(access.blocked, true);
 });
 
-test("a source waits for a slot on a site it shares instead of giving up", async (t) => {
-  const pacing = { minGapMs: 0, concurrency: 1, clearChallenge: 0 };
-  const { state } = permit(undefined, pacing, Date.now(), "other source");
-  let refused = 0;
-  t.mock.method(globalThis, "fetch", async () => {
-    const decision = permit(state, pacing, Date.now(), "ours");
-    if (!decision.id && ++refused === 2)
-      report(state, "other source", 200, Date.now());
-    return Response.json({ id: decision.id, wait: decision.wait });
-  });
-  const gate = requestGate(
-    "http://localhost",
-    { ...demo, pacing } as County,
-    async () => {},
-    new Map(),
-  );
-  assert.equal(await gate.acquire(), "ours");
-  assert.equal(refused, 2);
-});
-
-test("each request checks ownership then contacts only the shared site pacer", async (t) => {
+test("each request checks ownership before the site pacer", async (t) => {
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
     calls.push(url);
-    return Response.json({ id: "lease" });
+    return Response.json(null);
   });
   let assigned = true;
-  const gate = requestGate(
-    "http://localhost",
-    demo,
-    async () => {
-      calls.push("verify");
-      if (!assigned) throw Error("owner changed");
-    },
-    new Map(),
-  );
+  const gate = createLocalPacer("http://localhost").gate(demo, async () => {
+    calls.push("verify");
+    if (!assigned) throw Error("owner changed");
+  });
   const id = await gate.acquire();
   await gate.release(id, 200);
   assigned = false;
@@ -311,8 +278,7 @@ test("each request checks ownership then contacts only the shared site pacer", a
   assert.ok(gate.blocked);
   assert.deepEqual(calls, [
     "verify",
-    "http://localhost/SitePacer/demo/acquire",
-    "http://localhost/SitePacer/demo/release",
+    "http://localhost/SitePacer/demo/status",
     "verify",
   ]);
 });

@@ -63,7 +63,7 @@ import { cachedSlice, discover, type Slice } from "./discovery.ts";
 import {
   all,
   createLocalPacer,
-  requestGate,
+  permitMs,
   sitePacer,
   providerPacer,
   type SiteState,
@@ -230,14 +230,13 @@ export function services(
       if (expectedProxy !== sourceProxy) throw Error("Assignment changed");
     }
   }
-  const starts = new Map<string, Promise<number>>();
-  const localPacer = createLocalPacer(ingress, starts);
+  // The only pacer in this process: counties and sources on one site share it.
+  const localPacer = createLocalPacer(ingress);
   let onHold = false;
-  const gate = (c: County) => requestGate(ingress, c, () => verify(c), starts);
-  const sourceGate = (target: PacingTarget, check: () => Promise<void>) =>
-    options?.gate
-      ? options.gate(target, check)
-      : localPacer.gate(target, check);
+  const gate = (c: County) =>
+    localPacer.gate({ ...c, leaseMs: permitMs(c.prepare?.timeoutMs) }, () =>
+      verify(c),
+    );
   async function download(c: County, row: Row, slot: number): Promise<Outcome> {
     if (isSharedInputCounty(c))
       throw Error(c.county + " uses dataGroups, not legacy document downloads");
@@ -788,7 +787,7 @@ export function services(
     root,
     db: databases.get,
     artifacts,
-    gate: sourceGate,
+    gate: options?.gate ?? localPacer.gate,
     verify,
     resolve: resolveSharedCli,
   };
