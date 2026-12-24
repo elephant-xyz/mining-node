@@ -7,7 +7,6 @@ import * as r from "@restatedev/restate-sdk";
 import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
   ArtifactIntegrityError,
-  hashStream,
   inspectArtifactFile,
   StagedArtifactError,
   type ArtifactStore,
@@ -76,6 +75,8 @@ export type AssemblyJobState = {
   declaredCount?: number;
   indexSha256?: string;
   indexBytes?: number;
+  /** Concatenated 64-char SHA-256 hex digests, one per PAGE_SIZE index page. */
+  pageDigests?: string;
   rebuildAttempts?: number;
   scratchFailed?: boolean;
   commitOffset: number;
@@ -258,16 +259,7 @@ function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
   };
 }
 
-async function readIndexLinesPage(
-  indexPath: string,
-  start: number,
-  limit: number,
-  verify?: { bytes?: number; sha256?: string },
-): Promise<{
-  records: AssemblyIndexRecord[];
-  nextByteOffset: number;
-  eof: boolean;
-}> {
+async function openIndexFile(indexPath: string) {
   let fh;
   try {
     fh = await open(
@@ -280,29 +272,55 @@ async function readIndexLinesPage(
       throw Error("Missing or unsafe assembly index.jsonl");
     throw e;
   }
-  const hash = verify?.sha256 ? createHash("sha256") : null;
+  const st = await fh.stat().catch(async (e) => {
+    await fh.close().catch(() => {});
+    throw e;
+  });
+  if (!st.isFile()) {
+    await fh.close().catch(() => {});
+    throw Error("Missing or unsafe assembly index.jsonl");
+  }
+  return { fh, size: st.size };
+}
+
+async function readIndexLinesPage(
+  indexPath: string,
+  start: number,
+  limit: number,
+  verify?: { bytes?: number; pageSha256?: string; indexSha256?: string },
+): Promise<{
+  records: AssemblyIndexRecord[];
+  nextByteOffset: number;
+  eof: boolean;
+}> {
+  const { fh, size } = await openIndexFile(indexPath);
+  if (verify?.bytes !== undefined && size !== verify.bytes) {
+    await fh.close();
+    throw Error(
+      `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${size}`,
+    );
+  }
+  const fullHash =
+    !verify?.pageSha256 && verify?.indexSha256 ? createHash("sha256") : null;
+  const pageHash = verify?.pageSha256 ? createHash("sha256") : null;
   const stream = createReadStream(indexPath, {
     fd: fh,
     autoClose: false,
-    start: hash ? 0 : start,
+    start: fullHash ? 0 : start,
   });
   try {
-    const st = await fh.stat();
-    if (!st.isFile()) throw Error("Missing or unsafe assembly index.jsonl");
-    if (verify?.bytes !== undefined && st.size !== verify.bytes)
-      throw Error(
-        `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${st.size}`,
-      );
-    const size = st.size;
-    if (!hash && start >= size)
+    if (!fullHash && start >= size) {
+      if (pageHash && pageHash.digest("hex") !== verify!.pageSha256)
+        throw Error("Assembly index.jsonl digest mismatch before commit");
       return { records: [], nextByteOffset: size, eof: true };
+    }
     const rawLines: string[] = [];
-    let pos = hash ? 0 : start;
+    let pos = fullHash ? 0 : start;
     let consumed = start;
     let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     for await (const raw of stream) {
       const chunk = raw as Buffer;
-      if (hash) hash.update(chunk);
+      if (fullHash) fullHash.update(chunk);
       const chunkEnd = pos + chunk.length;
       if (rawLines.length < limit && chunkEnd > start) {
         const slice = pos < start ? chunk.subarray(start - pos) : chunk;
@@ -313,38 +331,46 @@ async function readIndexLinesPage(
           rawLines.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
           off = nl + 1
         ) {
+          const lineWithNl = buf.subarray(off, nl + 1);
+          if (pageHash) pageHash.update(lineWithNl);
           rawLines.push(buf.subarray(off, nl).toString("utf8"));
           consumed += nl - off + 1;
         }
         if (rawLines.length >= limit) {
           carry = Buffer.alloc(0);
-          if (!hash) break;
-        } else {
-          carry = Buffer.from(buf.subarray(off));
-          if (carry.length > MAX_INDEX_LINE_BYTES)
-            throw Error("Assembly index.jsonl line exceeds maximum length");
+          pos = chunkEnd;
+          if (!fullHash) break;
+          continue;
         }
+        carry = Buffer.from(buf.subarray(off));
+        if (carry.length > MAX_INDEX_LINE_BYTES)
+          throw Error("Assembly index.jsonl line exceeds maximum length");
       }
       pos = chunkEnd;
     }
-    if (hash) {
+    const totalSize = fullHash ? pos : size;
+    if (fullHash) {
       if (verify?.bytes !== undefined && pos !== verify.bytes)
         throw Error(
           `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${pos}`,
         );
-      if (hash.digest("hex") !== verify!.sha256)
+      if (fullHash.digest("hex") !== verify!.indexSha256)
         throw Error("Assembly index.jsonl digest mismatch before commit");
     }
-    if (start >= pos) return { records: [], nextByteOffset: pos, eof: true };
+    if (start >= totalSize)
+      return { records: [], nextByteOffset: totalSize, eof: true };
     if (rawLines.length < limit && carry.length) {
+      if (pageHash) pageHash.update(carry);
       rawLines.push(carry.toString("utf8"));
-      consumed = pos;
+      consumed = totalSize;
     }
-    const nextByteOffset = rawLines.length >= limit ? consumed : pos;
+    if (pageHash && pageHash.digest("hex") !== verify!.pageSha256)
+      throw Error("Assembly index.jsonl digest mismatch before commit");
+    const nextByteOffset = rawLines.length >= limit ? consumed : totalSize;
     return {
       records: rawLines.map(parseAssemblyIndexLine),
       nextByteOffset,
-      eof: nextByteOffset >= pos,
+      eof: nextByteOffset >= totalSize,
     };
   } finally {
     stream.destroy();
@@ -356,49 +382,77 @@ async function verifyAssembledIndex(
   outDir: string,
   declaredCount: number,
   stagedBySourceKey: Map<string, { ref: string | null; sha256: string }>,
-): Promise<{ sha256: string; bytes: number }> {
+): Promise<{ sha256: string; bytes: number; pageDigests: string }> {
   const indexPath = join(outDir, "index.jsonl");
-  const idxStat = await lstat(indexPath).catch(() => null);
-  if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
-    throw Error("Missing or unsafe assembly index.jsonl");
-  const indexIntegrity = await hashStream(createReadStream(indexPath));
-
+  const { fh } = await openIndexFile(indexPath);
+  const fullHash = createHash("sha256");
+  let pageHash = createHash("sha256");
+  let pageCount = 0;
+  let pageDigests = "";
+  let bytes = 0;
   const seenKeys = new Set<string>();
-  let offset = 0;
   let total = 0;
-  while (true) {
-    const page = await readIndexLinesPage(indexPath, offset, 100);
-    for (const rec of page.records) {
-      if (seenKeys.has(rec.record_key))
-        throw Error(
-          "Duplicate record_key in assembly index: " + rec.record_key,
-        );
-      seenKeys.add(rec.record_key);
-      for (const src of rec.sources) {
-        const expected = stagedBySourceKey.get(`${src.source_id}\0${src.key}`);
-        if (
-          !expected ||
-          expected.sha256 !== src.sha256 ||
-          expected.ref !== src.ref
-        )
-          throw Error(
-            `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
-          );
-      }
-      const { path: abs } = await resolveConfinedAssemblyFile(outDir, rec);
-      const actual = await inspectArtifactFile(abs);
-      if (actual.sha256 !== rec.archive_sha256)
-        throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
-      total++;
+
+  const verifyRecord = async (lineWithNl: Buffer, lineText: string) => {
+    pageHash.update(lineWithNl);
+    pageCount++;
+    if (pageCount === PAGE_SIZE) {
+      pageDigests += pageHash.digest("hex");
+      pageHash = createHash("sha256");
+      pageCount = 0;
     }
-    offset = page.nextByteOffset;
-    if (page.eof) break;
+    const rec = parseAssemblyIndexLine(lineText);
+    if (seenKeys.has(rec.record_key))
+      throw Error("Duplicate record_key in assembly index: " + rec.record_key);
+    seenKeys.add(rec.record_key);
+    for (const src of rec.sources) {
+      const expected = stagedBySourceKey.get(`${src.source_id}\0${src.key}`);
+      if (
+        !expected ||
+        expected.sha256 !== src.sha256 ||
+        expected.ref !== src.ref
+      )
+        throw Error(
+          `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
+        );
+    }
+    const { path: abs } = await resolveConfinedAssemblyFile(outDir, rec);
+    const actual = await inspectArtifactFile(abs);
+    if (actual.sha256 !== rec.archive_sha256)
+      throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
+    total++;
+  };
+
+  const stream = createReadStream(indexPath, { fd: fh, autoClose: false });
+  try {
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    for await (const raw of stream) {
+      const chunk = raw as Buffer;
+      bytes += chunk.length;
+      fullHash.update(chunk);
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      let off = 0;
+      for (let nl: number; (nl = buf.indexOf(0x0a, off)) !== -1; off = nl + 1) {
+        await verifyRecord(
+          buf.subarray(off, nl + 1),
+          buf.subarray(off, nl).toString("utf8"),
+        );
+      }
+      carry = Buffer.from(buf.subarray(off));
+      if (carry.length > MAX_INDEX_LINE_BYTES)
+        throw Error("Assembly index.jsonl line exceeds maximum length");
+    }
+    if (carry.length) await verifyRecord(carry, carry.toString("utf8"));
+    if (pageCount > 0) pageDigests += pageHash.digest("hex");
+  } finally {
+    stream.destroy();
+    await fh.close();
   }
   if (total !== declaredCount)
     throw Error(
       `Assembly index count mismatch: declared ${declaredCount}, found ${total}`,
     );
-  return indexIntegrity;
+  return { sha256: fullHash.digest("hex"), bytes, pageDigests };
 }
 
 async function writeAssemblyManifestFromPages(
@@ -920,6 +974,7 @@ export function datasetAssembler(deps: {
                   count,
                   indexSha256: indexIntegrity.sha256,
                   indexBytes: indexIntegrity.bytes,
+                  pageDigests: indexIntegrity.pageDigests,
                 };
               },
             );
@@ -938,6 +993,7 @@ export function datasetAssembler(deps: {
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
             job.indexBytes = asmRes.value.indexBytes;
+            job.pageDigests = asmRes.value.pageDigests;
             job.phase = "commit";
             return void (await next());
           }
@@ -963,12 +1019,33 @@ export function datasetAssembler(deps: {
                     };
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
                 const staged: StagedCommitItem[] = [];
+                let consumed = false;
                 try {
+                  let pageSha256: string | undefined;
+                  if (
+                    job!.pageDigests !== undefined &&
+                    job!.committedRecords % PAGE_SIZE === 0 &&
+                    (job!.declaredCount ?? 0) > 0
+                  ) {
+                    const pageIdx = job!.committedRecords / PAGE_SIZE;
+                    pageSha256 = job!.pageDigests.slice(
+                      pageIdx * 64,
+                      (pageIdx + 1) * 64,
+                    );
+                    if (pageSha256.length !== 64)
+                      throw Error(
+                        "Assembly index.jsonl digest mismatch before commit",
+                      );
+                  }
                   page = await readIndexLinesPage(
                     join(outDir, "index.jsonl"),
                     job!.commitOffset,
                     PAGE_SIZE,
-                    { bytes: job!.indexBytes, sha256: job!.indexSha256 },
+                    {
+                      bytes: job!.indexBytes,
+                      pageSha256,
+                      indexSha256: job!.indexSha256,
+                    },
                   );
                   if (
                     page.eof &&
@@ -1022,20 +1099,17 @@ export function datasetAssembler(deps: {
                             "Stored assembly archive SHA-256 mismatch for " +
                             rec.archive,
                         };
+                      consumed = true;
                       staged.push({ rec, kind: "stored", archive: stored });
                     }
                   }
                 } catch (e) {
                   if (e instanceof ArtifactIntegrityError)
                     return { permanentError: errText(e) };
-                  return {
-                    scratchError: errText(e),
-                    consumed: staged.some((item) => item.kind === "stored"),
-                  };
+                  return { scratchError: errText(e), consumed };
                 }
 
                 const joined: (typeof records.$inferInsert)[] = [];
-                let consumed = staged.some((item) => item.kind === "stored");
                 for (const item of staged) {
                   await checkOwner();
                   const { rec } = item;

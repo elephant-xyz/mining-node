@@ -1086,9 +1086,10 @@ async function drainWave(
 
   const laneWant = (lane: DrainLane) => {
     // While OCR is holding this wave open, let fast work continue draining so
-    // non-OCR transforms never stall at the wave boundary behind slow OCR.
+    // non-OCR transforms never stall at the wave boundary behind slow OCR,
+    // while bounding accumulated pending input deletions.
     const budget =
-      lane === "fast" && laneCount.ocr > 0
+      lane === "fast" && laneCount.ocr > 0 && released.length < maxRecords
         ? DRAIN_CONCURRENCY
         : maxRecords - laneStarted[lane];
     return Math.min(DRAIN_CONCURRENCY - laneCount[lane], budget);

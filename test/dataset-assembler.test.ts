@@ -1358,64 +1358,65 @@ test("DatasetAssembler commits assembled ZIPs via consuming hard link and recove
   }
 });
 
-test("DatasetAssembler catches forward and backward equal-length index substitutions, fails closed on corrupt or truncated recovered storage, and preserves runId on first-page partial consumption failures", async (t) => {
-  // 1a. Forward equal-length substitution on page 1 replacing P-0001 with P-0026.
-  let outDir0 = "";
-  const s0 = await setup(t, {
-    cli: async (args) => {
-      const report = await joinByParcel(args);
-      outDir0 = cliFlag(args, "--output");
-      return report;
-    },
-    hooks: beforeCommit(1, async () => {
-      const idxPath = join(outDir0, "index.jsonl");
-      const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
-      assert.equal(lines[0].length, lines[25].length);
-      lines[0] = lines[25];
-      await writeFile(idxPath, lines.join("\n") + "\n");
-    }),
-  });
-  await s0.start(27);
-  await s0.drain();
-  assert.equal(
-    s0.joined().length,
-    0,
-    "tampered page 1 must never commit before index authentication",
-  );
-  await s0.retryAfter(1000);
-  assert.equal((await s0.status())?.phase, "done");
-  assert.equal(s0.node.joins, 2);
-  assert.deepEqual(
-    s0.joined().map((r) => r.recordKey),
-    parcels(27),
-  );
+test("DatasetAssembler verifies and commits 100 and 101 record assemblies cleanly with per-page digest authentication", async (t) => {
+  for (const total of [100, 101]) {
+    const s = await setup(t);
+    await s.start(total);
+    await s.drain();
+    assert.equal((await s.status())?.phase, "done", `count=${total}`);
+    assert.equal(s.node.joins, 1, `count=${total}`);
+    assert.equal(s.joined().length, total, `count=${total}`);
+    assert.deepEqual(
+      s.joined().map((r) => r.recordKey),
+      parcels(total),
+    );
+  }
+});
 
-  // 1b. Backward equal-length substitution on page 2 replacing P-0026 with already-committed P-0001.
-  let outDir1 = "";
-  const s1 = await setup(t, {
-    cli: async (args) => {
-      const report = await joinByParcel(args);
-      outDir1 = cliFlag(args, "--output");
-      return report;
+test("DatasetAssembler catches forward and backward equal-length index substitutions, fails closed on corrupt or truncated recovered storage, and preserves runId on first-page partial consumption failures", async (t) => {
+  // 1. Forward (page 1: P-0001 <- P-0026) and backward (page 2: P-0026 <- P-0001)
+  //    equal-length index substitutions are both caught before committing tampered records.
+  for (const { commitPage, dst, src, retries, assertBeforeRetry } of [
+    {
+      commitPage: 1,
+      dst: 0,
+      src: 25,
+      retries: 1,
+      assertBeforeRetry: (joinedCount: number) =>
+        assert.equal(
+          joinedCount,
+          0,
+          "tampered page 1 must never commit before index authentication",
+        ),
     },
-    hooks: beforeCommit(2, async () => {
-      const idxPath = join(outDir1, "index.jsonl");
-      const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
-      assert.equal(lines[0].length, lines[25].length);
-      lines[25] = lines[0];
-      await writeFile(idxPath, lines.join("\n") + "\n");
-    }),
-  });
-  await s1.start(27);
-  await s1.drain();
-  await s1.retryAfter(1000);
-  await s1.retryAfter(1000);
-  assert.equal((await s1.status())?.phase, "done");
-  assert.equal(s1.node.joins, 2);
-  assert.deepEqual(
-    s1.joined().map((r) => r.recordKey),
-    parcels(27),
-  );
+    { commitPage: 2, dst: 25, src: 0, retries: 2 },
+  ]) {
+    let outDir = "";
+    const s = await setup(t, {
+      cli: async (args) => {
+        const report = await joinByParcel(args);
+        outDir = cliFlag(args, "--output");
+        return report;
+      },
+      hooks: beforeCommit(commitPage, async () => {
+        const idxPath = join(outDir, "index.jsonl");
+        const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
+        assert.equal(lines[dst].length, lines[src].length);
+        lines[dst] = lines[src];
+        await writeFile(idxPath, lines.join("\n") + "\n");
+      }),
+    });
+    await s.start(27);
+    await s.drain();
+    assertBeforeRetry?.(s.joined().length);
+    for (let i = 0; i < retries; i++) await s.retryAfter(1000);
+    assert.equal((await s.status())?.phase, "done");
+    assert.equal(s.node.joins, 2);
+    assert.deepEqual(
+      s.joined().map((r) => r.recordKey),
+      parcels(27),
+    );
+  }
 
   // 2. Corrupt or 0-byte truncated consumed archive in permanent storage fails closed.
   for (const badBytes of ["corrupted-permanent-bytes", ""]) {
