@@ -335,7 +335,9 @@ export async function packCar(
 
 const isDamaged = (error: unknown) =>
   error instanceof InvalidCar ||
-  /^(ZSTD_|Z_|ERR_TRAILING_JUNK)/.test(String((error as NodeJS.ErrnoException).code));
+  /^(ZSTD_|Z_|ERR_TRAILING_JUNK)/.test(
+    String((error as NodeJS.ErrnoException).code),
+  );
 
 /**
  * Reads a packed CAR to its end, against its own checksum. That is enough to
