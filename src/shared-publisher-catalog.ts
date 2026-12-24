@@ -207,7 +207,7 @@ async function runBounded<T>(
 ): Promise<void> {
   for (let i = 0; i < items.length; i += concurrency) {
     const settled = await Promise.allSettled(
-      items.slice(i, i + concurrency).map((item) => fn(item)),
+      items.slice(i, i + concurrency).map(async (item) => fn(item)),
     );
     const failed = settled.find((s) => s.status === "rejected");
     if (failed) throw failed.reason;
@@ -973,7 +973,7 @@ export class SharedPublisherCatalog {
       "",
       READ_CHUNK_SIZE,
       (r) => r.work_id,
-      (rows) => runBounded(rows, concurrency, (row) => retire(parseWork(row))),
+      (rows) => runBounded(rows.map(parseWork), concurrency, retire),
       [cid],
     );
     // No proposal is open here, so the other CARs were never merged.

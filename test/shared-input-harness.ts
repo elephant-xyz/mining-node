@@ -548,9 +548,7 @@ export function toCliPlanReport(plan: CountyPlan) {
     datasets: plan.datasets,
     transforms: plan.transforms,
     publications: plan.publications,
-    ...(plan.publicationIdentities
-      ? { publication_identities: plan.publicationIdentities }
-      : {}),
+    publication_identities: plan.publicationIdentities,
   };
 }
 
@@ -1254,21 +1252,7 @@ export const pinalMeta = (tid: string, env?: NodeJS.ProcessEnv) => ({
   commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
 });
 
-export const planReport = (plan: CountyPlan) => ({
-  command: "prepare",
-  operation: "plan",
-  input: {
-    state: plan.state,
-    county: plan.scriptCounty,
-    data_groups: plan.dataGroups,
-  },
-  version: 1,
-  config_commit: plan.configCommit,
-  sources: plan.sources,
-  datasets: plan.datasets,
-  transforms: plan.transforms,
-  publications: plan.publications,
-});
+export const planReport = toCliPlanReport;
 
 export const listWork = (
   h: RuntimeHarness,

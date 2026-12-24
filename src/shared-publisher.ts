@@ -196,8 +196,13 @@ export type SharedPublishCompletion = {
   again?: boolean;
 };
 
+export type SharedCompactInput = SharedPublishNudgeInput & {
+  lease?: number;
+};
+
 export type SharedCompactCompletion = {
   pubKey: string;
+  lease?: number;
 };
 
 export type LegacyAdoptionHint = {
@@ -1019,6 +1024,12 @@ export function sharedPublisher(deps: {
     return kept;
   }
 
+  const getAtlas = (publish: FencedAssignment["publish"], dryRun: boolean) =>
+    deps.atlas ?? atlasClient({ ...publish, dryRun });
+
+  const migrated = (ctx: r.ObjectContext, fips: string) =>
+    ctx.run("county-migrated", async () => deps.countyDbs.migrated(fips));
+
   async function reconcilePendingOnCatalog(
     catalog: SharedPublisherCatalog,
     atlas: AtlasClient,
@@ -1032,11 +1043,13 @@ export function sharedPublisher(deps: {
     outcome: "closed" | "merged";
     last?: SharedPublishLast;
     publishedSlots?: number;
+    activeSlots: number;
   }> {
     const { county, groupKey: gKey, publish } = assignment;
+    const activeSlots = () => catalog.readMeta().activeSlots;
     if (prStatus === "closed") {
       if (!options?.keepAttemptCid) await catalog.clearPending();
-      return { outcome: "closed" };
+      return { outcome: "closed", activeSlots: activeSlots() };
     }
     const page = await atlas.page(publish.atlasRepo, atlasPath);
     const liveCid = page?.groups?.[gKey]?.cid;
@@ -1047,7 +1060,7 @@ export function sharedPublisher(deps: {
         pendingRef.pr,
         options?.keepAttemptCid,
       );
-      return { outcome: "merged", ...promoted };
+      return { outcome: "merged", ...promoted, activeSlots: activeSlots() };
     }
     if (
       liveCid &&
@@ -1060,50 +1073,50 @@ export function sharedPublisher(deps: {
         pendingRef.pr,
         options?.keepAttemptCid,
       );
-      return { outcome: "merged", ...promoted };
+      return { outcome: "merged", ...promoted, activeSlots: activeSlots() };
     }
     if (!meta.pending && meta.last?.pr === pendingRef.pr) {
       return {
         outcome: "merged",
         last: meta.last,
         publishedSlots: catalog.publishedSlotsCount(),
+        activeSlots: activeSlots(),
       };
     }
     if (liveCid && !catalog.hasCid(liveCid)) {
       if (!options?.keepAttemptCid) await catalog.clearPending();
-      return { outcome: "closed" };
+      return { outcome: "closed", activeSlots: activeSlots() };
     }
     if (options?.strictMergeMatch !== false) {
       throw Error(
         `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
       );
     }
-    return { outcome: "closed" };
+    return { outcome: "closed", activeSlots: activeSlots() };
   }
 
   async function cleanupCatalog(input: {
     catalog: SharedPublisherCatalog;
     s: PublisherState;
     assignment: FencedAssignment;
-    atlas: AtlasClient;
+    atlas?: AtlasClient;
     atlasPath: string;
     work: string;
     key: string;
     now: number;
     effectiveDryRun: boolean;
-    hasChanges: () => boolean;
+    changedCount?: number;
   }) {
     const {
       catalog,
       s,
       assignment,
-      atlas,
       atlasPath,
       work,
       key,
       now,
       effectiveDryRun,
-      hasChanges,
+      changedCount,
     } = input;
     const {
       plan,
@@ -1112,6 +1125,8 @@ export function sharedPublisher(deps: {
       groupKey: gKey,
       publish,
     } = assignment;
+    let atlas = input.atlas;
+    const liveAtlas = () => (atlas ??= getAtlas(publish, effectiveDryRun));
     const identity = plan.publicationIdentities?.[publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
@@ -1156,7 +1171,7 @@ export function sharedPublisher(deps: {
           (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
         )
       ) {
-        const head = await atlas.page(publish.atlasRepo, atlasPath);
+        const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
         const cid = head?.groups?.[gKey]?.cid;
         if (cid) keep.add(cid);
       }
@@ -1190,7 +1205,7 @@ export function sharedPublisher(deps: {
             (await listDir(join(work, "cars"))).includes(last.cid + ".car")
           )
             return false;
-          const head = await atlas.page(publish.atlasRepo, atlasPath);
+          const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
           if (head?.groups?.[gKey]?.cid !== last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           if (path) base = { cid: last.cid, path };
@@ -1201,7 +1216,8 @@ export function sharedPublisher(deps: {
       const settled = !meta.pending && !attempts.length && last;
       if (settled && builds.isUnchecked(last)) {
         kept = await keptZips(catalog, work);
-        if (!kept.count && !hasChanges()) builds.finish(last);
+        if (!kept.count && !(changedCount ?? catalog.changedInputs()))
+          builds.finish(last);
       } else if (settled && builds.needsCompaction(last)) {
         if (
           (await catalog.computeSnapshotSummary(true)).snapshotHash !==
@@ -1236,12 +1252,12 @@ export function sharedPublisher(deps: {
     step: ReturnType<typeof makeStep>,
     s: PublisherState,
     assignment: FencedAssignment,
-    atlas: AtlasClient,
     atlasPath: string,
     work: string,
     now: number,
   ): Promise<{ ok: true; changed: boolean } | StepFailure> {
     const prCheck = await step("check-pending-pr", async () => {
+      const atlas = getAtlas(assignment.publish, false);
       if (!atlas.status)
         throw new Blocked(
           "Checking a pull request needs a GitHub Atlas client",
@@ -1275,6 +1291,8 @@ export function sharedPublisher(deps: {
     if (changed) {
       delete s.pending;
       s.counts.pendingSlots = 0;
+      if (prCheck.activeSlots !== undefined)
+        s.counts.activeSlots = prCheck.activeSlots;
       if (prCheck.outcome === "closed") delete s.lastUpload;
       if (prCheck.outcome === "merged" && prCheck.last) {
         s.last = prCheck.last;
@@ -1287,17 +1305,11 @@ export function sharedPublisher(deps: {
 
   async function compactGroup(
     ctx: r.ObjectContext,
-    input: SharedPublishNudgeInput,
+    input: SharedCompactInput,
   ): Promise<void> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = await ctx.get<PublisherState>("status");
-    if (!s) return;
-    if (
-      !(await ctx.run("county-migrated", async () =>
-        deps.countyDbs.migrated(fips),
-      ))
-    )
-      return;
+    if (!s || !(await migrated(ctx, fips))) return;
     const now = await ctx.date.now();
     const step = makeStep(ctx);
 
@@ -1309,7 +1321,6 @@ export function sharedPublisher(deps: {
     if (publish.dryRun || publish.verificationId) return;
     if (!plan.publicationIdentities?.[publicationGroup]) return;
 
-    const atlas = deps.atlas ?? atlasClient({ ...publish, dryRun: false });
     const atlasPath = `counties/${county.state}/${county.county}.json`;
     const work = workDirFor(deps.root, fips, gKey);
 
@@ -1318,7 +1329,6 @@ export function sharedPublisher(deps: {
         step,
         s,
         assignment,
-        atlas,
         atlasPath,
         work,
         now,
@@ -1344,22 +1354,19 @@ export function sharedPublisher(deps: {
       await verifyBeforeSideEffect(assignment, true);
       await withCatalog(
         work,
-        expectedProgress(s, { allowClearedPending: true }),
+        expectedProgress(s),
         verificationSubset,
-        async (catalog) => {
-          await cleanupCatalog({
+        (catalog) =>
+          cleanupCatalog({
             catalog,
             s,
             assignment,
-            atlas,
             atlasPath,
             work,
             key: ctx.key,
             now,
             effectiveDryRun: false,
-            hasChanges: () => catalog.changedInputs() > 0,
-          });
-        },
+          }),
       );
       return { ok: true as const };
     });
@@ -1378,11 +1385,7 @@ export function sharedPublisher(deps: {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
     // Calls queued by the previous release arrive before the migration has run.
-    if (
-      !(await ctx.run("county-migrated", async () =>
-        deps.countyDbs.migrated(fips),
-      ))
-    )
+    if (!(await migrated(ctx, fips)))
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
@@ -1415,8 +1418,6 @@ export function sharedPublisher(deps: {
     // Identities use the manifest label (e.g. "Sales History"), while
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
-    const getAtlas = (dryRun: boolean) =>
-      deps.atlas ?? atlasClient({ ...publish, dryRun });
     const work = workDirFor(deps.root, fips, gKey);
     const openCatalog = <T>(
       expected: ExpectedCatalogProgress | undefined,
@@ -1842,7 +1843,6 @@ export function sharedPublisher(deps: {
         step,
         s,
         assignment,
-        getAtlas(false),
         atlasPath,
         work,
         now,
@@ -2044,7 +2044,7 @@ export function sharedPublisher(deps: {
     };
     const buildSnapshot = async () => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
-      const atlas = getAtlas(effectiveDryRun);
+      const atlas = getAtlas(publish, effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
         if (!verifiedPrefix)
           await countKeptOutputs(listDb, plan, publicationGroup, catalog);
@@ -2077,7 +2077,7 @@ export function sharedPublisher(deps: {
             key: ctx.key,
             now,
             effectiveDryRun,
-            hasChanges: () => Boolean(summary.changedCount),
+            changedCount: summary.changedCount,
           });
         const current = meta.pending ?? meta.last;
         // Only the CAR tells what is left to publish once there is a newest one.
@@ -2954,7 +2954,7 @@ export function sharedPublisher(deps: {
     if (abortedPrePropose) return abortedPrePropose;
 
     const proposeStep = await step("propose-pr", async () => {
-      const atlas = getAtlas(false);
+      const atlas = getAtlas(publish, false);
       if (!atlas.propose)
         throw new Blocked("Publishing needs a GitHub Atlas client");
 
@@ -3198,12 +3198,13 @@ export function sharedPublisher(deps: {
         { ingressPrivate: true },
         async (
           ctx: r.ObjectContext,
-          input: SharedPublishNudgeInput,
+          input: SharedCompactInput,
         ): Promise<void> => {
           try {
             await compactGroup(ctx, input ?? {});
           } finally {
-            if (input?.fromFleet) deps.compactDone?.(ctx, { pubKey: ctx.key });
+            if (input?.fromFleet)
+              deps.compactDone?.(ctx, { pubKey: ctx.key, lease: input.lease });
           }
         },
       ),

@@ -577,12 +577,10 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   let active = 0;
   let peak = 0;
   const retired: string[] = [];
-  const wave = Promise.withResolvers<void>();
   const track = async (id: string) => {
     active++;
     peak = Math.max(peak, active);
-    if (peak === 4) wave.resolve();
-    await wave.promise;
+    await Promise.resolve();
     retired.push(id);
     active--;
   };
@@ -595,94 +593,98 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   assert.equal(retired.length, 8);
   assert.equal(catalog.hasTakenZips(), false);
 
-  // Also verify retireReplaced bounds concurrency and keeps failed chunks queued.
+  // Also verify retireReplaced bounds concurrency, drains on failure, and keeps failed chunks queued.
   const dir2 = await mkdtemp(join(tmpdir(), "catalog-retire-replaced-"));
   t.after(() => rm(dir2, { recursive: true, force: true }));
   const cat2 = (await SharedPublisherCatalog.open(dir2))!;
   t.after(() => cat2.close());
   cat2.saveLegacyAdoption({ adoption: { checked: true } });
-  await cat2.switchPin(COMMIT_A);
-  cat2.ingestPage({
-    pageOffset: 0,
-    pageLength: 6,
-    items: Array.from({ length: 6 }, (_, i) => ({
-      idx: i,
-      slot: makeSyntheticWork(i, COMMIT_A, 1),
-    })),
-  });
-  const s1 = await cat2.computeSnapshotSummary();
-  await cat2.recordAttemptFromEffective(
-    {
-      cid: "cid-v1",
-      snapshotHash: s1.snapshotHash,
-      configCommit: COMMIT_A,
-      slotCount: 6,
-      changedCount: 6,
-    },
-    1000,
-  );
-  await cat2.commitAttemptToPending("cid-v1", "pr/1", 1000);
-  await cat2.promotePendingToPublished(1500, "pr/1");
-  await cat2.switchPin(COMMIT_B);
-  cat2.ingestPage({
-    pageOffset: 0,
-    pageLength: 6,
-    items: Array.from({ length: 6 }, (_, i) => ({
-      idx: i,
-      slot: makeSyntheticWork(i, COMMIT_B, 2),
-    })),
-  });
-  const s2 = await cat2.computeSnapshotSummary();
-  cat2.carBuilds("scope").record("cid-v2", s2.snapshotHash, true);
-  await cat2.recordAttemptFromEffective(
-    {
-      cid: "cid-v2",
-      snapshotHash: s2.snapshotHash,
-      configCommit: COMMIT_B,
-      slotCount: 6,
-      changedCount: 6,
-    },
-    2000,
-  );
-  await cat2.commitAttemptToPending("cid-v2", "pr/2", 2000);
-  await cat2.promotePendingToPublished(2500, "pr/2");
+  for (const [commit, ver] of [
+    [COMMIT_A, 1],
+    [COMMIT_B, 2],
+  ] as const) {
+    await cat2.switchPin(commit);
+    cat2.ingestPage({
+      pageOffset: 0,
+      pageLength: 6,
+      items: Array.from({ length: 6 }, (_, i) => ({
+        idx: i,
+        slot: makeSyntheticWork(i, commit, ver),
+      })),
+    });
+    const s = await cat2.computeSnapshotSummary();
+    if (ver === 2)
+      cat2.carBuilds("scope").record("cid-v2", s.snapshotHash, true);
+    await cat2.recordAttemptFromEffective(
+      {
+        cid: `cid-v${ver}`,
+        snapshotHash: s.snapshotHash,
+        configCommit: commit,
+        slotCount: 6,
+        changedCount: 6,
+      },
+      ver * 1000,
+    );
+    await cat2.commitAttemptToPending(`cid-v${ver}`, `pr/${ver}`, ver * 1000);
+    await cat2.promotePendingToPublished(ver * 1000 + 500, `pr/${ver}`);
+  }
 
+  // A malformed replacement row fails before starting deletions, leaving nothing in flight.
+  const corruptDb = new DatabaseSync(catalogDbPath(dir2));
+  const origJson = corruptDb
+    .prepare(
+      "SELECT work_id, record_json FROM replaced_works ORDER BY work_id LIMIT 1 OFFSET 1",
+    )
+    .get() as { work_id: string; record_json: string };
+  corruptDb
+    .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
+    .run("{not-json", origJson.work_id);
+  let startedOnCorrupt = 0;
   await assert.rejects(
     cat2.retireReplaced(
       "cid-v2",
       async () => {
-        throw Error("boom-replaced");
+        startedOnCorrupt++;
+      },
+      3,
+    ),
+  );
+  assert.equal(startedOnCorrupt, 0);
+  corruptDb
+    .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
+    .run(origJson.record_json, origJson.work_id);
+  corruptDb.close();
+
+  // Synchronous throw on a sibling drains already-started deletions before rejecting.
+  let inFlight = 0;
+  let callIndex = 0;
+  await assert.rejects(
+    cat2.retireReplaced(
+      "cid-v2",
+      () => {
+        if (++callIndex === 2) throw Error("boom-replaced");
+        inFlight++;
+        return new Promise<void>((resolve) =>
+          setTimeout(() => {
+            inFlight--;
+            resolve();
+          }, 10),
+        );
       },
       3,
     ),
     /boom-replaced/,
   );
+  assert.equal(inFlight, 0);
 
-  let repActive = 0;
-  let repPeak = 0;
-  const repRetired: string[] = [];
-  const repWave = Promise.withResolvers<void>();
+  peak = 0;
+  retired.length = 0;
+  await cat2.retireReplaced("cid-v2", (w) => track(w.workId), 3);
+  assert.equal(peak, 3);
+  assert.equal(retired.length, 6);
   await cat2.retireReplaced(
     "cid-v2",
-    async (w) => {
-      repActive++;
-      repPeak = Math.max(repPeak, repActive);
-      if (repPeak === 3) repWave.resolve();
-      await repWave.promise;
-      repRetired.push(w.workId);
-      repActive--;
-    },
+    async () => assert.fail("already retired"),
     3,
   );
-  assert.equal(repPeak, 3);
-  assert.equal(repRetired.length, 6);
-  const again: string[] = [];
-  await cat2.retireReplaced(
-    "cid-v2",
-    async (w) => {
-      again.push(w.workId);
-    },
-    3,
-  );
-  assert.deepEqual(again, []);
 });
