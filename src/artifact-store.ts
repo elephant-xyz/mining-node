@@ -277,7 +277,12 @@ type StorageBackend = {
     localPath: string,
     expected?: ArtifactIntegrity,
     options?: PutArtifactOptions,
-  ): Promise<{ sha256: string; bytes: number; created: boolean }>;
+  ): Promise<{
+    sha256: string;
+    bytes: number;
+    created: boolean;
+    consumed?: boolean;
+  }>;
   readStream(key: string): Promise<Readable>;
   linkTo(
     key: string,
@@ -302,14 +307,18 @@ function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
   );
 }
 
-function sameLinkedFile(inspected: BigIntStats, linked: BigIntStats): boolean {
-  // POSIX link(2) updates ctime and increments nlink from 1 to 2.
+function sameLinkedFile(
+  inspected: BigIntStats,
+  linked: BigIntStats,
+  expectedNlink: bigint,
+): boolean {
+  // POSIX link(2)/unlink(2) update ctime and nlink while preserving dev/ino/size/mtimeNs.
   return (
     inspected.dev === linked.dev &&
     inspected.ino === linked.ino &&
     inspected.size === linked.size &&
     inspected.mtimeNs === linked.mtimeNs &&
-    linked.nlink === 2n
+    linked.nlink === expectedNlink
   );
 }
 
@@ -381,7 +390,7 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
           }
           if (created) {
             const targetStat = await lstat(target, { bigint: true });
-            if (!sameLinkedFile(inspected, targetStat)) {
+            if (!sameLinkedFile(inspected, targetStat, 2n)) {
               await unlink(target).catch(() => {});
               throw new StagedArtifactError(
                 "Staged artifact changed before commit: " + localPath,
@@ -389,6 +398,19 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
             }
           }
           await fsyncDir(dir);
+          if (created) {
+            await unlink(localPath);
+            // Re-verify after detaching the scratch path so an in-place write
+            // during fsyncDir cannot enter permanent storage undetected.
+            const detachedStat = await lstat(target, { bigint: true });
+            if (!sameLinkedFile(inspected, detachedStat, 1n)) {
+              await unlink(target).catch(() => {});
+              throw new StagedArtifactError(
+                "Staged artifact changed before commit: " + localPath,
+              );
+            }
+            return { sha256, bytes, created, consumed: true };
+          }
           return { sha256, bytes, created };
         }
         return copyToTarget(target, dir, localPath, { sha256, bytes });
@@ -552,7 +574,7 @@ export function createArtifactStore(
     expected?: ArtifactIntegrity,
     options?: PutArtifactOptions,
   ) {
-    const { sha256, bytes, created } = await backend.putFile(
+    const { sha256, bytes, created, consumed } = await backend.putFile(
       key,
       localPath,
       expected,
@@ -561,7 +583,7 @@ export function createArtifactStore(
     if (!created) {
       await verifyStored(key, sha256, bytes, "Artifact conflict at " + key);
     }
-    if (options?.consume) await unlink(localPath);
+    if (options?.consume && !consumed) await unlink(localPath);
     const archive: StorageArchiveRef = {
       kind: "storage",
       location: key,

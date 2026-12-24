@@ -1273,6 +1273,32 @@ test("putAssembledArchive supports consume: true hard-linking, StagedArtifactErr
     (e: unknown) => e instanceof StagedArtifactError,
   );
   assert.equal(await store.storedAssembledArchive(raceParams), null);
+
+  // In-place scratch mutation after link identity check (before unlink detaches
+  // scratch) is caught after detach and removes the mutated permanent target.
+  const mutateParams = { ...params, recordKey: "P-0003" };
+  const mutateStaged = join(staging, "p3.zip");
+  await writeFile(mutateStaged, payload);
+  const mutateStore = createArtifactStore(
+    { provider: "filesystem", root: storageRoot },
+    async (src, dst) => {
+      await link(src, dst);
+      // Schedule an in-place scratch write while fsyncDir awaits.
+      queueMicrotask(() => {
+        void writeFile(String(src), Buffer.from("mutated-in-place-bytes!!"));
+      });
+    },
+  );
+  await assert.rejects(
+    mutateStore.putAssembledArchive(
+      mutateParams,
+      mutateStaged,
+      { sha256: sha256(payload), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(mutateParams), null);
 });
 
 test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {

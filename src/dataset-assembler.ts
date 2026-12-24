@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants, createReadStream } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rm } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -75,8 +83,8 @@ export type AssemblyJobState = {
   declaredCount?: number;
   indexSha256?: string;
   indexBytes?: number;
-  /** Concatenated 64-char SHA-256 hex digests, one per PAGE_SIZE index page. */
-  pageDigests?: string;
+  /** Immutable SHA-256 Merkle root over per-page index digests. */
+  pageRoot?: string;
   rebuildAttempts?: number;
   scratchFailed?: boolean;
   commitOffset: number;
@@ -283,11 +291,61 @@ async function openIndexFile(indexPath: string) {
   return { fh, size: st.size };
 }
 
+async function verifyPageMerkle(
+  treePath: string,
+  pageIdx: number,
+  pageDigest: Buffer,
+  expectedRoot: string,
+): Promise<void> {
+  let fh;
+  try {
+    fh = await open(
+      treePath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP")
+      throw Error("Missing or unsafe assembly page-tree.bin");
+    throw e;
+  }
+  try {
+    const { size } = await fh.stat();
+    const width = size / 64;
+    if (
+      size <= 0 ||
+      size % 64 !== 0 ||
+      (width & (width - 1)) !== 0 ||
+      pageIdx >= width
+    )
+      throw Error("Assembly index.jsonl digest mismatch before commit");
+    let cur = pageDigest;
+    const sibling = Buffer.alloc(32);
+    for (let idx = width + pageIdx; idx > 1; idx >>= 1) {
+      const { bytesRead } = await fh.read(sibling, 0, 32, (idx ^ 1) * 32);
+      if (bytesRead !== 32)
+        throw Error("Assembly index.jsonl digest mismatch before commit");
+      const hash = createHash("sha256");
+      if ((idx & 1) === 0) hash.update(cur).update(sibling);
+      else hash.update(sibling).update(cur);
+      cur = hash.digest();
+    }
+    if (cur.toString("hex") !== expectedRoot)
+      throw Error("Assembly index.jsonl digest mismatch before commit");
+  } finally {
+    await fh.close();
+  }
+}
+
 async function readIndexLinesPage(
   indexPath: string,
   start: number,
   limit: number,
-  verify?: { bytes?: number; pageSha256?: string; indexSha256?: string },
+  verify?: {
+    bytes?: number;
+    pageMerkle?: { treePath: string; pageIdx: number; root: string };
+    indexSha256?: string;
+  },
 ): Promise<{
   records: AssemblyIndexRecord[];
   nextByteOffset: number;
@@ -301,19 +359,14 @@ async function readIndexLinesPage(
     );
   }
   const fullHash =
-    !verify?.pageSha256 && verify?.indexSha256 ? createHash("sha256") : null;
-  const pageHash = verify?.pageSha256 ? createHash("sha256") : null;
+    !verify?.pageMerkle && verify?.indexSha256 ? createHash("sha256") : null;
+  const pageHash = verify?.pageMerkle ? createHash("sha256") : null;
   const stream = createReadStream(indexPath, {
     fd: fh,
     autoClose: false,
     start: fullHash ? 0 : start,
   });
   try {
-    if (!fullHash && start >= size) {
-      if (pageHash && pageHash.digest("hex") !== verify!.pageSha256)
-        throw Error("Assembly index.jsonl digest mismatch before commit");
-      return { records: [], nextByteOffset: size, eof: true };
-    }
     const rawLines: string[] = [];
     let pos = fullHash ? 0 : start;
     let consumed = start;
@@ -331,8 +384,7 @@ async function readIndexLinesPage(
           rawLines.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
           off = nl + 1
         ) {
-          const lineWithNl = buf.subarray(off, nl + 1);
-          if (pageHash) pageHash.update(lineWithNl);
+          if (pageHash) pageHash.update(buf.subarray(off, nl + 1));
           rawLines.push(buf.subarray(off, nl).toString("utf8"));
           consumed += nl - off + 1;
         }
@@ -357,20 +409,29 @@ async function readIndexLinesPage(
       if (fullHash.digest("hex") !== verify!.indexSha256)
         throw Error("Assembly index.jsonl digest mismatch before commit");
     }
-    if (start >= totalSize)
-      return { records: [], nextByteOffset: totalSize, eof: true };
     if (rawLines.length < limit && carry.length) {
       if (pageHash) pageHash.update(carry);
       rawLines.push(carry.toString("utf8"));
       consumed = totalSize;
     }
-    if (pageHash && pageHash.digest("hex") !== verify!.pageSha256)
-      throw Error("Assembly index.jsonl digest mismatch before commit");
-    const nextByteOffset = rawLines.length >= limit ? consumed : totalSize;
+    const nextByteOffset =
+      start >= totalSize
+        ? totalSize
+        : rawLines.length >= limit
+          ? consumed
+          : totalSize;
+    const eof = nextByteOffset >= totalSize;
+    if (pageHash)
+      await verifyPageMerkle(
+        verify!.pageMerkle!.treePath,
+        verify!.pageMerkle!.pageIdx,
+        pageHash.digest(),
+        verify!.pageMerkle!.root,
+      );
     return {
       records: rawLines.map(parseAssemblyIndexLine),
       nextByteOffset,
-      eof: nextByteOffset >= totalSize,
+      eof,
     };
   } finally {
     stream.destroy();
@@ -380,27 +441,21 @@ async function readIndexLinesPage(
 
 async function verifyAssembledIndex(
   outDir: string,
+  treePath: string,
   declaredCount: number,
   stagedBySourceKey: Map<string, { ref: string | null; sha256: string }>,
-): Promise<{ sha256: string; bytes: number; pageDigests: string }> {
+): Promise<{ sha256: string; bytes: number; pageRoot: string }> {
   const indexPath = join(outDir, "index.jsonl");
   const { fh } = await openIndexFile(indexPath);
   const fullHash = createHash("sha256");
   let pageHash = createHash("sha256");
-  let pageCount = 0;
-  let pageDigests = "";
+  const pageDigests: Buffer[] = [];
   let bytes = 0;
   const seenKeys = new Set<string>();
   let total = 0;
 
   const verifyRecord = async (lineWithNl: Buffer, lineText: string) => {
     pageHash.update(lineWithNl);
-    pageCount++;
-    if (pageCount === PAGE_SIZE) {
-      pageDigests += pageHash.digest("hex");
-      pageHash = createHash("sha256");
-      pageCount = 0;
-    }
     const rec = parseAssemblyIndexLine(lineText);
     if (seenKeys.has(rec.record_key))
       throw Error("Duplicate record_key in assembly index: " + rec.record_key);
@@ -421,6 +476,10 @@ async function verifyAssembledIndex(
     if (actual.sha256 !== rec.archive_sha256)
       throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
     total++;
+    if (total % PAGE_SIZE === 0) {
+      pageDigests.push(pageHash.digest());
+      pageHash = createHash("sha256");
+    }
   };
 
   const stream = createReadStream(indexPath, { fd: fh, autoClose: false });
@@ -443,7 +502,7 @@ async function verifyAssembledIndex(
         throw Error("Assembly index.jsonl line exceeds maximum length");
     }
     if (carry.length) await verifyRecord(carry, carry.toString("utf8"));
-    if (pageCount > 0) pageDigests += pageHash.digest("hex");
+    if (total % PAGE_SIZE !== 0) pageDigests.push(pageHash.digest());
   } finally {
     stream.destroy();
     await fh.close();
@@ -452,7 +511,27 @@ async function verifyAssembledIndex(
     throw Error(
       `Assembly index count mismatch: declared ${declaredCount}, found ${total}`,
     );
-  return { sha256: fullHash.digest("hex"), bytes, pageDigests };
+  // Build a binary SHA-256 Merkle tree over per-page digests so datasets.job
+  // holds only an immutable 64-byte root while each commit page verifies in
+  // O(page size + log pages) from page-tree.bin.
+  let pageRoot = "";
+  if (pageDigests.length) {
+    let width = 1;
+    while (width < pageDigests.length) width *= 2;
+    const tree = Buffer.alloc(width * 2 * 32);
+    for (let i = 0; i < pageDigests.length; i++)
+      pageDigests[i].copy(tree, (width + i) * 32);
+    for (let i = width - 1; i >= 1; i--) {
+      createHash("sha256")
+        .update(tree.subarray(i * 2 * 32, (i * 2 + 1) * 32))
+        .update(tree.subarray((i * 2 + 1) * 32, (i * 2 + 2) * 32))
+        .digest()
+        .copy(tree, i * 32);
+    }
+    await writeFile(treePath, tree);
+    pageRoot = tree.subarray(32, 64).toString("hex");
+  }
+  return { sha256: fullHash.digest("hex"), bytes, pageRoot };
 }
 
 async function writeAssemblyManifestFromPages(
@@ -752,6 +831,7 @@ export function datasetAssembler(deps: {
           const pagesDir = join(runDir, "manifest-pages");
           const manifestPath = join(runDir, "inputs.json");
           const outDir = join(runDir, "output");
+          const treePath = join(runDir, "page-tree.bin");
 
           const cleanup = () =>
             ctx.run("cleanup-assembly-scratch", () =>
@@ -967,6 +1047,7 @@ export function datasetAssembler(deps: {
                 );
                 const indexIntegrity = await verifyAssembledIndex(
                   outDir,
+                  treePath,
                   count,
                   await loadStagedManifestMap(manifestPath),
                 );
@@ -974,7 +1055,7 @@ export function datasetAssembler(deps: {
                   count,
                   indexSha256: indexIntegrity.sha256,
                   indexBytes: indexIntegrity.bytes,
-                  pageDigests: indexIntegrity.pageDigests,
+                  pageRoot: indexIntegrity.pageRoot,
                 };
               },
             );
@@ -993,7 +1074,7 @@ export function datasetAssembler(deps: {
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
             job.indexBytes = asmRes.value.indexBytes;
-            job.pageDigests = asmRes.value.pageDigests;
+            job.pageRoot = asmRes.value.pageRoot;
             job.phase = "commit";
             return void (await next());
           }
@@ -1021,29 +1102,23 @@ export function datasetAssembler(deps: {
                 const staged: StagedCommitItem[] = [];
                 let consumed = false;
                 try {
-                  let pageSha256: string | undefined;
-                  if (
-                    job!.pageDigests !== undefined &&
+                  const pageMerkle =
+                    job!.pageRoot &&
                     job!.committedRecords % PAGE_SIZE === 0 &&
                     (job!.declaredCount ?? 0) > 0
-                  ) {
-                    const pageIdx = job!.committedRecords / PAGE_SIZE;
-                    pageSha256 = job!.pageDigests.slice(
-                      pageIdx * 64,
-                      (pageIdx + 1) * 64,
-                    );
-                    if (pageSha256.length !== 64)
-                      throw Error(
-                        "Assembly index.jsonl digest mismatch before commit",
-                      );
-                  }
+                      ? {
+                          treePath,
+                          pageIdx: job!.committedRecords / PAGE_SIZE,
+                          root: job!.pageRoot,
+                        }
+                      : undefined;
                   page = await readIndexLinesPage(
                     join(outDir, "index.jsonl"),
                     job!.commitOffset,
                     PAGE_SIZE,
                     {
                       bytes: job!.indexBytes,
-                      pageSha256,
+                      pageMerkle,
                       indexSha256: job!.indexSha256,
                     },
                   );

@@ -1657,6 +1657,102 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     maxUncappedOcr > 1,
     `expected uncapped OCR concurrency > 1 even with transformConcurrency=1, got ${maxUncappedOcr}`,
   );
+
+  // 3. Separate fast-only dataset (> DRAIN_WAVE_RECORDS records releasing inputs)
+  //    continues draining and deleting inputs without stalling while OCR dataset is held.
+  const separatePlan = {
+    ...pinalPlan(COMMIT_A),
+    dataGroups: ["County", "Mortgage"],
+    sources: {
+      assessor: { mode: "direct" as const, host: "assessor.pinal.example.org" },
+      clerk: { mode: "direct" as const, host: "clerk.pinal.example.org" },
+    },
+    datasets: {
+      parcel_detail: { sources: ["assessor"] },
+      mortgage_docs: { sources: ["clerk"] },
+    },
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      mortgage: { dataset: "mortgage_docs" },
+    },
+    publications: {
+      County: ["county"],
+      Mortgage: ["mortgage"],
+    },
+  };
+  const separateFastTotal = DRAIN_WAVE_RECORDS + 5;
+  const sepOcrStarted = Promise.withResolvers<void>();
+  const sepReleaseOcr = Promise.withResolvers<void>();
+  const sepFastDone = Promise.withResolvers<void>();
+  let sepFastCount = 0;
+  const sepCli: Cli = async (args) => {
+    if (args[0] === "validate") return validateOk();
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    if (transform === "mortgage") {
+      sepOcrStarted.resolve();
+      await sepReleaseOcr.promise;
+    } else {
+      await new Promise((r) => setImmediate(r));
+    }
+    await writeFile(cliFlag(args, "--output-zip"), `out:${transform}:${row}`);
+    if (transform === "county" && ++sepFastCount === separateFastTotal)
+      sepFastDone.resolve();
+    return fakeTransformReport({
+      transform,
+      dataset: transform === "county" ? "parcel_detail" : "mortgage_docs",
+      dataGroup: transform === "county" ? "County" : "Mortgage",
+      state: separatePlan.state,
+      county: separatePlan.scriptCounty,
+      commit: COMMIT_A,
+    });
+  };
+  const root3 = await tmpRoot(t, "ocr-separate-ds-");
+  const { c: c3, h: h3 } = await setupSharedNode(
+    root3,
+    "pinal",
+    {
+      state: "AZ",
+      hosts: ["assessor.pinal.example.org", "clerk.pinal.example.org"],
+      dataGroups: ["County", "Mortgage"],
+      sources: {
+        assessor: { list: join(root3, "a.csv") },
+        clerk: { list: join(root3, "c.csv") },
+      },
+      retryMs: 1000,
+    },
+    sepCli,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { transformConcurrency: 4, ocrTransformConcurrency: 1 },
+  );
+  const db3 = openMigratedCounty(t, root3, separatePlan);
+  const rows3 = countyRows(db3);
+  await seedRecords(root3, db3, separatePlan, ["M-1"], { sourceId: "clerk" });
+  const fastIds = await seedRecords(
+    root3,
+    db3,
+    separatePlan,
+    Array.from({ length: separateFastTotal }, (_, i) => `F-${i + 1}`),
+    { sourceId: "assessor" },
+  );
+  const sepDrain = h3.invoke("RecordFeeder", separatePlan.fips, "drain", {
+    c: c3,
+    plan: separatePlan,
+  });
+  await sepOcrStarted.promise;
+  await sepFastDone.promise;
+  sepReleaseOcr.resolve();
+  await sepDrain;
+  await drainAll(h3);
+  assert.equal(rows3.outputs("County").length, separateFastTotal);
+  assert.equal(rows3.outputs("Mortgage").length, 1);
+  assert.ok(
+    fastIds.every((id) => rows3.record(id).cleanupPhase === "deleted"),
+    "all fast-only inputs deleted across flushed batches",
+  );
 });
 
 test("transformRecord hard-links immutable input ZIPs without creating a workDir lock file and preserves stored inputs on sibling failure", async (t) => {

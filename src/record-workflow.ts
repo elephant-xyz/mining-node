@@ -228,16 +228,14 @@ function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
 }
 
 const queued = [eq(steps.status, "ready"), eq(steps.status, "running")];
-const dueRetries = (now: number | ReturnType<typeof sql.placeholder>) => [
+const dueRetries = [
   and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
-  and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
+  and(
+    eq(steps.status, "failed"),
+    lte(steps.nextRetryAt, sql.placeholder("now")),
+  ),
 ];
-
-/** Which steps can run at `now`. */
-const runnableAt = (now: number | ReturnType<typeof sql.placeholder>) => [
-  ...queued,
-  ...dueRetries(now),
-];
+const runnableAtPlaceholder = or(...queued, ...dueRetries);
 
 /**
  * Never tried, or just asked for by an operator. A config change makes old
@@ -298,7 +296,7 @@ function prepareWorkflowStatements(db: CountyDb | Tx) {
           sql`${steps.consumerId} IN (SELECT value FROM json_each(${sql.placeholder("consumers")}))`,
           // The + keeps SQLite off steps_progress, as in updateCatchUp().
           sql`+${steps.configCommit} = ${sql.placeholder("configCommit")}`,
-          or(...runnableAt(sql.placeholder("now"))),
+          runnableAtPlaceholder,
         ),
       )
       .groupBy(steps.datasetId)
@@ -309,7 +307,7 @@ function prepareWorkflowStatements(db: CountyDb | Tx) {
         pred === isNew ? sql`${steps}.rowid` : steps.nextRetryAt,
       ),
     ),
-    firstRetries: dueRetries(sql.placeholder("now")).map((pred) =>
+    firstRetries: dueRetries.map((pred) =>
       firstStepQuery(pred, steps.nextRetryAt),
     ),
     // Deletions that failed or were cut short. The partial index needs this text.
@@ -341,7 +339,7 @@ function prepareWorkflowStatements(db: CountyDb | Tx) {
           eq(steps.archiveId, sql.placeholder("archiveId")),
           // The + keeps SQLite off steps_progress, as in updateCatchUp().
           sql`+${steps.configCommit} = ${sql.placeholder("configCommit")}`,
-          or(...runnableAt(sql.placeholder("now"))),
+          runnableAtPlaceholder,
         ),
       )
       .prepare(),
@@ -1030,6 +1028,10 @@ async function drainWave(
   const laneCount: Record<DrainLane, number> = { all: 0, fast: 0, ocr: 0 };
   const laneStarted: Record<DrainLane, number> = { all: 0, fast: 0, ocr: 0 };
   const released: string[] = [];
+  let deletingIds: string[] = [];
+  let deleting: Promise<void> | undefined;
+  let deleteErr: unknown;
+  let hasDeleteErr = false;
   let stop = false;
 
   const processRecord = async (
@@ -1063,21 +1065,47 @@ async function drainWave(
     if (!stillOwned) stop = true;
   };
 
+  const startDeleteBatch = () => {
+    if (deleting || !released.length) return;
+    const batch = released.splice(0);
+    deletingIds = batch;
+    deleting = (async () => {
+      try {
+        syncCountyDb(db);
+        const cleanup = {
+          db,
+          fips: plan.fips,
+          artifacts: deps.artifacts,
+          verify,
+        };
+        const queue = batch.values();
+        const deleteQueued = async () => {
+          for (const archiveId of queue)
+            await deleteInput(cleanup, archiveId, c.retryMs, stamp());
+        };
+        // Not Promise.all: a retry must not start while deletions still run.
+        const done = await Promise.allSettled(
+          Array.from({ length: DRAIN_CONCURRENCY }, deleteQueued),
+        );
+        const failed = done.find((d) => d.status === "rejected");
+        if (failed) throw failed.reason;
+      } catch (err) {
+        deleteErr = err;
+        hasDeleteErr = true;
+        stop = true;
+      } finally {
+        deletingIds = [];
+        deleting = undefined;
+      }
+    })();
+  };
+
   const deleteReleased = async () => {
-    if (!released.length) return;
-    syncCountyDb(db);
-    const cleanup = { db, fips: plan.fips, artifacts: deps.artifacts, verify };
-    const queue = released.values();
-    const deleteQueued = async () => {
-      for (const archiveId of queue)
-        await deleteInput(cleanup, archiveId, c.retryMs, stamp());
-    };
-    // Not Promise.all: a retry must not start while deletions still run.
-    const done = await Promise.allSettled(
-      Array.from({ length: DRAIN_CONCURRENCY }, deleteQueued),
-    );
-    const failed = done.find((d) => d.status === "rejected");
-    if (failed) throw failed.reason;
+    await deleting;
+    if (hasDeleteErr) throw deleteErr;
+    startDeleteBatch();
+    await deleting;
+    if (hasDeleteErr) throw deleteErr;
   };
 
   const lanes: readonly DrainLane[] = hasMixedTransforms
@@ -1085,9 +1113,9 @@ async function drainWave(
     : ["all"];
 
   const laneWant = (lane: DrainLane) => {
-    // While OCR is holding this wave open, let fast work continue draining so
-    // non-OCR transforms never stall at the wave boundary behind slow OCR,
-    // while bounding accumulated pending input deletions.
+    // While OCR is holding this wave open, let fast work continue draining
+    // (flushing released input deletions in bounded batches so fast-only
+    // datasets never stall behind OCR either).
     const budget =
       lane === "fast" && laneCount.ocr > 0 && released.length < maxRecords
         ? DRAIN_CONCURRENCY
@@ -1099,13 +1127,16 @@ async function drainWave(
     const want = laneWant(lane);
     if (stop || signal?.aborted || want <= 0) return;
     const nowAt = stamp();
+    const excludeReleased = deletingIds.length
+      ? [...released, ...deletingIds]
+      : released;
     for (const { archiveId, runs } of nextRecords(
       db,
       plan,
       nowAt,
       want,
       [...inFlight.keys()],
-      released,
+      excludeReleased,
       lane,
     )) {
       const job = readJob(db, plan, archiveId, runs, nowAt);
@@ -1125,6 +1156,7 @@ async function drainWave(
   };
 
   const fill = () => {
+    if (laneCount.ocr > 0 && released.length >= maxRecords) startDeleteBatch();
     if (stop || signal?.aborted || !lanes.some((l) => laneWant(l) > 0)) return;
     if (!isCurrentVersion(db, plan.configCommit)) {
       stop = true;
@@ -1136,18 +1168,20 @@ async function drainWave(
   try {
     fill();
     while (inFlight.size) {
+      const waits: Promise<void>[] = [...inFlight.values()];
+      if (deleting) waits.push(deleting);
       if (!stop && !signal?.aborted && lanes.some((l) => laneWant(l) > 0)) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const poll = new Promise<void>((resolve) => {
           timer = setTimeout(resolve, POLL_MS);
         });
         try {
-          await Promise.race([...inFlight.values(), poll]);
+          await Promise.race([...waits, poll]);
         } finally {
           clearTimeout(timer);
         }
       } else {
-        await Promise.race(inFlight.values());
+        await Promise.race(waits);
       }
       fill();
     }
