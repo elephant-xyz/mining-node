@@ -3092,7 +3092,30 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
     runtime.definitions as unknown as ServiceDef[],
   );
   markMigrated(root, PINAL);
-  await h.invoke("HarvestFleet", "studio", "reconcile");
+  // One pass of the fleet, with the publishers it starts left running.
+  const runs = new Map<string, Promise<void>>();
+  const pass = async () => {
+    h.sent.length = 0;
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    for (const { to, key, input } of [...h.sent])
+      if (to === "SharedPublisher")
+        runs.set(
+          key,
+          h.invoke("SharedPublisher", key, "nudge", input).then(() =>
+            h.invoke("HarvestFleet", "studio", "sharedPublishDone", {
+              pubKey: key,
+              again: false,
+            }),
+          ),
+        );
+  };
+  // The first nudge of a group only starts its schedule.
+  for (const _ of groups) {
+    await pass();
+    await Promise.all(runs.values());
+  }
+  assert.equal(runs.size, groups.length);
+  h.advanceClock(2 * 3_600_000);
   for (const g of groups)
     await seedValidatedOutput({
       root,
@@ -3107,12 +3130,12 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
     for (let i = 0; i < 300 && !done(); i++) await wait(10);
     assert.ok(done(), what);
   };
-  const runs: Promise<SharedPublisherStatus>[] = [];
   for (const [i, g] of groups.entries()) {
-    runs.push(
-      h.invoke("SharedPublisher", sharedPublisherKey("04021", g), "run", {}),
-    );
-    await until(() => built.length === i + 1, `${g} waited for an upload`);
+    for (let n = 0; n < 300 && built.length <= i; n++) {
+      await pass();
+      await wait(10);
+    }
+    assert.equal(built.length, i + 1, `${g} waited for an upload`);
   }
   await until(() => uploading.size === 2, "no large and small upload");
   await wait(30);
@@ -3130,8 +3153,13 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   uploading.get("mortgage")!();
   await until(() => uploading.has("permit"), "the second large file waited");
   uploading.get("permit")!();
-  assert.deepEqual(
-    (await Promise.all(runs)).map((s) => s.stage),
-    groups.map(() => "published"),
-  );
+  await Promise.all(runs.values());
+  for (const key of runs.keys()) {
+    const status = await h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      key,
+      "status",
+    );
+    assert.equal(status.stage, "published");
+  }
 });

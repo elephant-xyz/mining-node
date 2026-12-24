@@ -632,15 +632,14 @@ export function services(
       await sendMortgagePublish(ctx, name, { ...c, county: name }, now);
     }
   }
-  // Dispatch eligible publishers in round-robin order up to `publishConcurrency`.
+  // Dispatch eligible publishers in round-robin order while fewer than `limit` run.
   // Each publisher decides whether its schedule or a finished backfill makes it due.
   async function dispatchPublishes(
     ctx: r.ObjectContext,
-    cfg: Config,
     candidates: PublishCandidate[],
+    limit: number | null,
   ) {
     const now = await ctx.date.now();
-    const limit = resolvePublishConcurrency(cfg.publishConcurrency);
     const activeKeys = new Set<string>();
     for (const key of await ctx.stateKeys()) {
       if (
@@ -1000,13 +999,26 @@ export function services(
         // Passes started by an earlier release, or before the supervisor
         // commits this one, stay on the previous journal order so upgrade and
         // rollback replays never diverge on the exclusive fleet object.
-        const { _cappedPublish: cappedPublish, ...cfg } = await ctx.run(
+        const {
+          _cappedPublish: cappedPublish,
+          _publishLimit: publishLimit,
+          ...cfg
+        } = await ctx.run(
           "read-config",
-          async (): Promise<Config & { _cappedPublish?: true }> => {
+          async (): Promise<
+            Config & { _cappedPublish?: true; _publishLimit?: number | null }
+          > => {
             const loaded = await loadConfig();
-            return pendingRelease()
-              ? loaded
-              : { ...loaded, _cappedPublish: true };
+            if (pendingRelease()) return loaded;
+            const builds = resolvePublishConcurrency(loaded.publishConcurrency);
+            return {
+              ...loaded,
+              _cappedPublish: true,
+              // A publisher whose file is or waits to be uploaded builds
+              // nothing. Journaled, because a replay would count others.
+              _publishLimit:
+                builds === null ? null : builds + uploadLanes.pending(),
+            };
           },
         );
         if (
@@ -1452,7 +1464,17 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
-        if (cappedPublish) await dispatchPublishes(ctx, cfg, publishCandidates);
+        if (cappedPublish)
+          await dispatchPublishes(
+            ctx,
+            publishCandidates,
+            // Passes of earlier releases journaled no limit: it was 3.
+            publishLimit === undefined
+              ? cfg.publishConcurrency === false
+                ? null
+                : (cfg.publishConcurrency ?? 3)
+              : publishLimit,
+          );
         // Trailing cli-configurations auto-refresh & unattended legacy migration.
         // Placed after the existing loop and gated on a settled version pass so
         // passes started by the previous release replay identically and a rolled-
