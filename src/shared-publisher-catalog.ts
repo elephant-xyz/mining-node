@@ -1742,26 +1742,6 @@ export class SharedPublisherCatalog {
     };
   }
 
-  /**
-   * Estimated bytes the ZIPs add to a CAR. Scans keep their size, but a CAR
-   * holds JSON uncompressed. A sample with parcel geometry grew by 24%. A few
-   * single records grow by more than allowed here, but no checked group did.
-   */
-  buildInputBytes(mode: InputMode) {
-    const { slot, legacy: record } = this.inputsOf(mode);
-    const sum = (bytes: string) =>
-      `SELECT SUM(${bytes} + MIN(${bytes} / 2, 65536)) AS bytes`;
-    const inputs = this.db
-      .prepare(`${sum("w.archive_bytes")} FROM slots s JOIN works w
-      ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
-      WHERE ${slot}`)
-      .get()!;
-    const legacy = this.db
-      .prepare(`${sum("bytes")} FROM legacy_records WHERE ${record}`)
-      .get()!;
-    return Number(inputs.bytes) + Number(legacy.bytes);
-  }
-
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
     mode: InputMode = "effective",

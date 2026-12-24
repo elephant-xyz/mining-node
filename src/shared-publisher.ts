@@ -1,4 +1,4 @@
-import { withBuildSpace, publicationStorage } from "./build-space.ts";
+import { publicationStorage } from "./build-space.ts";
 import {
   downloadBaseline,
   localBaseline,
@@ -63,6 +63,7 @@ import {
   type CountyDbs,
 } from "./county-db.ts";
 import { publications } from "./county-schema.ts";
+import { availableBytesAt } from "./disk-pressure.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
@@ -70,7 +71,9 @@ import {
   publishTimeouts,
   uploadGroupArtifacts,
   groupKey,
+  keepFree,
   lock,
+  NoSpace,
   readJson,
   readLast,
   short,
@@ -984,14 +987,11 @@ export function sharedPublisher(deps: {
     }, "published");
   }
 
-  /** Published ZIPs that no cleanup has deleted, sized like buildInputBytes. */
+  /** Counts the published ZIPs that no cleanup has deleted. */
   async function keptZips(catalog: SharedPublisherCatalog, work: string) {
-    const kept = { count: 0, bytes: 0 };
+    let kept = 0;
     const add = async (path: string) => {
-      const size = (await lstatOrNull(path))?.size;
-      if (size === undefined) return;
-      kept.count++;
-      kept.bytes += size + Math.min(Math.floor(size / 2), 65536);
+      if (await lstatOrNull(path)) kept++;
     };
     await catalog.forEachSlot(
       (_, { archive }) => add(join(deps.storage.root, archive.location)),
@@ -1798,7 +1798,7 @@ export function sharedPublisher(deps: {
         const cleanup =
           !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
         let base: CarBase | undefined;
-        let kept: Awaited<ReturnType<typeof keptZips>> | undefined;
+        let kept = 0;
         const recovery = {
           previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
           minFreeBytes: Math.ceil(reserveGB * 1e9),
@@ -1878,7 +1878,7 @@ export function sharedPublisher(deps: {
           const settled = !meta.pending && !attempts.length && last;
           if (settled && builds.isUnchecked(last)) {
             kept = await keptZips(catalog, work);
-            if (!kept.count && !summary.changedCount) builds.finish(last);
+            if (!kept && !summary.changedCount) builds.finish(last);
           } else if (settled && builds.needsCompaction(last)) {
             if (
               (await catalog.computeSnapshotSummary(true)).snapshotHash !==
@@ -1898,7 +1898,7 @@ export function sharedPublisher(deps: {
         const current = meta.pending ?? meta.last;
         // Only the CAR tells what is left to publish once there is a newest one.
         // ZIPs that were kept go through a build before the CAR replaces them.
-        const same = kept?.count
+        const same = kept
           ? null
           : newest && !effectiveDryRun
             ? !catalog.changedInputs() && current?.cid === newest.cid && current
@@ -1952,7 +1952,6 @@ export function sharedPublisher(deps: {
           );
           let { base } = pre;
           const { cleanup, reserveGB, recovery } = pre;
-          const space = { reserveGB, signal: attemptSignal };
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
 
@@ -2015,7 +2014,9 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await deps.resolve();
-          const pinned = pinnedCli(cli, plan.configCommit);
+          const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
+            reserveGB,
+          });
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
@@ -2122,7 +2123,6 @@ export function sharedPublisher(deps: {
           const sameFs =
             (await stat(work)).dev ===
             (await stat(deps.storage.root).catch(() => null))?.dev;
-          const copies = sameFs ? 0 : 1;
 
           // With "unchanged" it adds those that are still there.
           const fillGroupDir = async (mode: InputMode) => {
@@ -2147,6 +2147,18 @@ export function sharedPublisher(deps: {
                 verifySlotBinding(ctx.key, entry, county);
                 const zip = join(groupDir, `${slotId}.zip`);
                 try {
+                  if (!sameFs) {
+                    // ponytail: parallel copies can each pass this and take a
+                    // few ZIPs of the reserve. Copy one by one if that matters.
+                    const free = await availableBytesAt(work);
+                    const needed = recovery.minFreeBytes + entry.archive.bytes;
+                    if (free < needed)
+                      throw new NoSpace(
+                        free,
+                        needed,
+                        "Cannot copy the ZIPs from the storage disk",
+                      );
+                  }
                   await deps.artifacts.materialize(entry.archive, zip, {
                     link: true,
                     dirExists: true,
@@ -2222,62 +2234,53 @@ export function sharedPublisher(deps: {
             for (const dir of [groupDir, rebuiltDir])
               await rm(dir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
-            return withBuildSpace(
-              work,
-              // Without record keys, hash writes the CAR directly.
-              catalog.buildInputBytes("published") * (1 + copies),
-              space,
-              async () => {
-                try {
-                  await fillGroupDir("published");
-                } catch (error) {
-                  // Without every published record there is nothing to rebuild.
-                  if (
-                    error instanceof Blocked ||
-                    error instanceof MissingArtifact ||
-                    error instanceof ArtifactIntegrityError
-                  ) {
-                    await rm(groupDir, { recursive: true, force: true });
-                    return;
-                  }
-                  throw error;
-                }
-                const { ok, report } = await pinned([
-                  "hash",
-                  groupDir,
-                  "--no-output-zip",
-                  "--output-csv",
-                  join(rebuiltDir, "hash.csv"),
-                  "--output-car",
-                  rebuiltCar,
-                ]);
-                // Copies on another disk would take the space of the next build.
-                await rm(groupDir, { recursive: true, force: true });
-                const built = report as {
-                  car?: { root?: string };
-                  properties?: number;
-                  packed?: number;
-                } | null;
-                const cid = built?.car?.root;
-                if (!ok || !cid)
-                  throw Error(
-                    "Rebuilding the published CAR failed: " + short(report),
-                  );
-                const records = built.packed ?? 0;
-                if (
-                  built.properties !== published.totalRecords ||
-                  records < published.totalRecords
-                )
-                  throw new Blocked(
-                    `Rebuilding the published CAR took ${records} of ${published.totalRecords} records; nothing was published`,
-                  );
-                return {
-                  cid,
-                  path: rebuiltCar,
-                  rebuilt: { records, changes: summary.changedCount },
-                };
-              },
-            );
+            try {
+              await fillGroupDir("published");
+            } catch (error) {
+              await rm(groupDir, { recursive: true, force: true });
+              // Without every published record there is nothing to rebuild.
+              if (
+                !(error instanceof NoSpace) &&
+                (error instanceof Blocked ||
+                  error instanceof MissingArtifact ||
+                  error instanceof ArtifactIntegrityError)
+              )
+                return;
+              throw error;
+            }
+            const { ok, report } = await pinned([
+              "hash",
+              groupDir,
+              "--no-output-zip",
+              "--output-csv",
+              join(rebuiltDir, "hash.csv"),
+              "--output-car",
+              rebuiltCar,
+              // Copies on another disk would take the space of the next build.
+            ]).finally(() => rm(groupDir, { recursive: true, force: true }));
+            const built = report as {
+              car?: { root?: string };
+              properties?: number;
+              packed?: number;
+            } | null;
+            const cid = built?.car?.root;
+            if (!ok || !cid)
+              throw Error(
+                "Rebuilding the published CAR failed: " + short(report),
+              );
+            const records = built.packed ?? 0;
+            if (
+              built.properties !== published.totalRecords ||
+              records < published.totalRecords
+            )
+              throw new Blocked(
+                `Rebuilding the published CAR took ${records} of ${published.totalRecords} records; nothing was published`,
+              );
+            return {
+              cid,
+              path: rebuiltCar,
+              rebuilt: { records, changes: summary.changedCount },
+            };
           };
           const changes = catalog.changedInputs();
           // Up to v0.1.281 a CAR could lack a change that its snapshot names.
@@ -2355,18 +2358,6 @@ export function sharedPublisher(deps: {
           // With a newest CAR, out/ has nothing that is needed again.
           if (newest) await rm(out, { recursive: true, force: true });
           else if (!base?.rebuilt) await freeFailedBuild(mode);
-          const inputBytes =
-            catalog.buildInputBytes(mode) +
-            (recheck ? (await keptZips(catalog, work)).bytes : 0);
-          const carBytes =
-            inputBytes + (base ? (await lstat(base.path)).size : 0);
-          // With record keys, hash keeps every new block in an unlinked file
-          // until the CAR is complete. The tables come after that. They were at
-          // most 27% of the CAR in the published groups checked.
-          const estimatedBytes =
-            inputBytes * copies +
-            carBytes +
-            Math.max(inputBytes, Math.ceil(carBytes / 3));
           const target = {
             cli: pinned,
             outDir: out,
@@ -2376,69 +2367,70 @@ export function sharedPublisher(deps: {
             groupKey: gKey,
             page,
           };
-          const { car, tablesDir, updated, entry, records, delta } =
-            await withBuildSpace(
+          if (identity) {
+            const protectedCids = new Set(builds.attempts());
+            if (meta.pending) protectedCids.add(meta.pending.cid);
+            if (publishedCid) protectedCids.add(publishedCid);
+            if (previous) protectedCids.add(previous.cid);
+            await protectOutput(
               work,
-              resend
-                ? Math.ceil((await lstat(base!.path)).size / 3)
-                : estimatedBytes,
-              space,
-              async () => {
-                if (identity) {
-                  const protectedCids = new Set(builds.attempts());
-                  if (meta.pending) protectedCids.add(meta.pending.cid);
-                  if (publishedCid) protectedCids.add(publishedCid);
-                  if (previous) protectedCids.add(previous.cid);
-                  await protectOutput(
-                    work,
-                    recovery.previousOutput,
-                    protectedCids,
-                    pinned,
-                  );
-                }
-                await rm(out, { recursive: true, force: true });
-                await mkdir(out, { recursive: true });
-                if (resend) {
-                  await link(base!.path, recovery.previousOutput);
-                  const exported = await exportGroupCar({
-                    ...target,
-                    car: recovery.previousOutput,
-                  });
-                  if (exported.entry.cid !== newest.cid)
-                    throw Error("export-tables changed the newest CAR root");
-                  return {
-                    ...exported,
-                    records: newest.records,
-                    delta: undefined,
-                  };
-                }
-                await fillGroupDir(mode);
-                if (recheck) await fillGroupDir("unchanged");
-
-                return buildGroupCar({
-                  incremental: identity
-                    ? {
-                        identity,
-                        base,
-                        inputs: base?.rebuilt ?? {
-                          records: base
-                            ? Math.max(recordsIn(base.cid), published)
-                            : 0,
-                          changes: changes + rechecked,
-                        },
-                        manifest: plan.rankedGroups?.includes(publicationGroup)
-                          ? {
-                              county: plan.scriptCounty,
-                              group: publicationGroup,
-                            }
-                          : undefined,
-                      }
-                    : undefined,
-                  ...target,
-                  groupDir,
-                });
-              },
+              recovery.previousOutput,
+              protectedCids,
+              pinned,
             );
+          }
+          await rm(out, { recursive: true, force: true });
+          await mkdir(out, { recursive: true });
+          const runBuild = async () => {
+            if (resend) {
+              await link(base!.path, recovery.previousOutput);
+              const exported = await exportGroupCar({
+                ...target,
+                car: recovery.previousOutput,
+              });
+              if (exported.entry.cid !== newest.cid)
+                throw Error("export-tables changed the newest CAR root");
+              return {
+                ...exported,
+                records: newest.records,
+                delta: undefined,
+              };
+            }
+            await fillGroupDir(mode);
+            if (recheck) await fillGroupDir("unchanged");
+
+            return buildGroupCar({
+              incremental: identity
+                ? {
+                    identity,
+                    base,
+                    inputs: base?.rebuilt ?? {
+                      records: base
+                        ? Math.max(recordsIn(base.cid), published)
+                        : 0,
+                      changes: changes + rechecked,
+                    },
+                    manifest: plan.rankedGroups?.includes(publicationGroup)
+                      ? {
+                          county: plan.scriptCounty,
+                          group: publicationGroup,
+                        }
+                      : undefined,
+                  }
+                : undefined,
+              ...target,
+              groupDir,
+            });
+          };
+          const { car, tablesDir, updated, entry, records, delta } =
+            await runBuild().catch(async (error) => {
+              // Until the next run its files would only take more space. The
+              // CARs that count are in cars/ by now.
+              if (error instanceof NoSpace)
+                for (const dir of [out, groupDir])
+                  await rm(dir, { recursive: true, force: true });
+              throw error;
+            });
           filesReady = true;
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.

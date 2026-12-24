@@ -59,6 +59,7 @@ async function setup(t: TestContext, continuous = false) {
     bad: "",
     missingZip: "",
     offline: false,
+    full: false,
     releaseOffline: false,
     corrupt: false,
     aborted: false,
@@ -107,6 +108,16 @@ async function setup(t: TestContext, continuous = false) {
     if (args[0] === "validate") return { ok: true, report: {} };
     if (args[0] === "hash") {
       if (portal.offline) throw Error("disk offline");
+      if (portal.full)
+        return {
+          ok: false,
+          report: {
+            error: "no room",
+            error_kind: "insufficient_disk_space",
+            available_bytes: 8e9,
+            needed_bytes: 9e9,
+          },
+        };
       hashes.push(await readdir(args[1]));
     } else if (args[0] === "export-tables") {
       await writeFile(
@@ -386,6 +397,29 @@ test("a failed hourly build releases the worker, backs off, then retries the sam
   const retried = await s.advance("publish");
   assert.equal(retried.error, undefined);
   assert.equal(retried.published, 1);
+});
+
+test("a build refused for lack of space frees the worker and waits for the next hour", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  s.tick(3600000);
+  s.portal.full = true;
+  const refused = await s.advance("publish");
+  assert.equal(
+    refused.error,
+    "blocked: Insufficient disk space: 8.0 GB available, 9.0 GB needed. no room",
+  );
+  assert.equal(s.completed.at(-1)?.stage, "publish");
+  s.portal.full = false;
+  s.tick(s.c.retryMs);
+  await s.advance("publish");
+  assert.deepEqual(s.hashes, []);
+  s.tick(3600000);
+  const next = await s.advance("publish");
+  assert.equal(next.error, undefined);
+  assert.equal(next.published, 1);
 });
 
 test("an attempt that ended while it waited for its upload does not upload", async (t) => {

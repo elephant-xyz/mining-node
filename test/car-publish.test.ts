@@ -142,9 +142,26 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     /** Leaves `protected` out of the report. */
     silent?: boolean;
     crashAt?: string;
+    /** The step for which elephant-cli finds too little space. */
+    fullAt?: string;
   } = {};
   const client: Cli = async (args, _timeout, env) => {
-    if (faults.crashAt === args[0] + (args.includes("--base-car") ? "+" : "")) {
+    const at = args[0] + (args.includes("--base-car") ? "+" : "");
+    if (at.startsWith("hash") || at === "export-tables") {
+      const keep = Number(cliFlag(args, "--keep-free"));
+      assert.ok(Number.isSafeInteger(keep));
+      if (keep >= RESERVE_GB * 1e9 || faults.fullAt === at)
+        return {
+          ok: false,
+          report: {
+            error: "not enough space for " + args[0],
+            error_kind: "insufficient_disk_space",
+            available_bytes: 45e9,
+            needed_bytes: 90e9,
+          },
+        };
+    }
+    if (faults.crashAt === at) {
       // The real CLI writes the CAR beside its destination first.
       if (args[0] === "hash")
         await writeFile(
@@ -604,7 +621,7 @@ test("a successful publication discards the input copies and table workspace but
     await assert.rejects(stat(join(dir, path)), { code: "ENOENT" });
 });
 
-// Every build fails on space, and the error names what it asked for.
+// No disk has this much to spare, so every build and download is refused.
 const RESERVE_GB = 100000;
 const noSpace = {
   garbageCollection: {
@@ -614,48 +631,89 @@ const noSpace = {
     diskPressure: { enabled: true, criticalWatermarkGB: RESERVE_GB },
   },
 };
-const neededBytes = (error?: string) =>
-  Number(/need (\d+) bytes including reserve/.exec(error ?? "")?.[1]) -
-  RESERVE_GB * 1e9;
 
-test("publication defers a build before materialization when the reserved free space would be exhausted", async (t) => {
-  const { cfg, seed, run, inputs, uploads } = await makePublisher(t);
-  Object.assign(cfg, noSpace);
-  await seed("100", "100=one");
-  const s = await run();
-  assert.equal(s.stage, "failed");
-  assert.match(s.error!, /insufficient.*space/i);
-  assert.ok(s.nextRetryAt);
-  assert.equal(inputs.length, 0);
-  assert.equal(uploads.length, 0);
-});
+for (const step of ["hash", "hash+", "export-tables"])
+  test(`a build refused for lack of space at ${step} keeps every file and succeeds in the next hourly run`, async (t) => {
+    const { dir, seed, run, h, atlas, faults, inputs, uploads, mined } =
+      await makePublisher(t);
+    if (step !== "hash") {
+      await seed("100", "100=one");
+      atlas.setPrStatus((await run()).pending!.pr, "merged");
+      await run();
+    }
+    const zip = await seed("200", "200=two");
+    const files = async () =>
+      Promise.all(
+        (await carNames(dir)).map(async (cid) => [
+          cid,
+          await readCar(dir, cid),
+        ]),
+      );
+    const nudge = async () => {
+      await h.invoke("SharedPublisher", "04021~county", "nudge", {});
+      return h.invoke<SharedPublisherStatus>(
+        "SharedPublisher",
+        "04021~county",
+        "status",
+        {},
+      );
+    };
+    await mkdir(join(dir, "cars"), { recursive: true });
+    const before = await files();
+    const uploaded = uploads.length;
+    // Arms the schedule of a new group.
+    await nudge();
+    faults.fullAt = step;
+    h.advanceClock(3600_000);
+    h.sent.length = 0;
+    const refused = await nudge();
+    assert.equal(refused.stage, "blocked");
+    assert.equal(
+      refused.error,
+      `Insufficient disk space: 45.0 GB available, 90.0 GB needed. not enough space for ${step.replace("+", "")}`,
+    );
+    assert.deepEqual(await files(), before);
+    assert.ok(existsSync(zip));
+    assert.equal((await mined())!.records, step === "hash" ? 1 : 2);
+    // What the build wrote itself would only take more of the space.
+    for (const name of ["out", "group"])
+      assert.ok(!existsSync(join(dir, name)), name);
 
-test("a full build of small records needs the CAR and its spool, with room for unpacked JSON", async (t) => {
-  const { cfg, seed, run } = await makePublisher(t);
-  Object.assign(cfg, noSpace);
-  await seed("100", "x".repeat(100));
-  assert.equal(neededBytes((await run()).error), 300);
-  // Archived ZIPs on another disk are copied, not linked.
-  cfg.storage.root = "/dev";
-  assert.equal(neededBytes((await run()).error), 450);
-});
-
-for (const [what, bytes, needed] of [
-  // Base 1,000,000 + two times 3,000,000 of documents and 65,536 of JSON.
-  ["scanned documents", 3_000_000, 7_131_072],
-  // CAR of 1,000,150, then its tables: the spool is smaller.
-  ["one small record", 100, 1_333_534],
-] as const)
-  test(`an incremental build of ${what} needs the new CAR and the larger of spool and tables`, async (t) => {
-    const { cfg, seed, run, atlas } = await makePublisher(t);
-    await seed("100", "100=".padEnd(1_000_000, "x"));
-    const first = await run();
-    atlas.setPrStatus(first.pending!.pr, "merged");
-    await run();
-    await seed("200", "200=".padEnd(bytes, "y"));
-    Object.assign(cfg, noSpace);
-    assert.equal(neededBytes((await run()).error), needed);
+    // It waits for the schedule, whatever the fleet sends until then.
+    assert.deepEqual(h.sent, []);
+    const tries = inputs.length;
+    delete faults.fullAt;
+    h.advanceClock(60_000);
+    assert.equal((await nudge()).stage, "blocked");
+    assert.equal(inputs.length, tries);
+    h.advanceClock(3600_000);
+    const next = await nudge();
+    assert.equal(next.stage, "published", next.error);
+    assert.equal(
+      await readCar(dir, next.pending!.cid),
+      step === "hash" ? "200=two" : "100=one,200=two",
+    );
+    assert.equal(uploads.length, uploaded + 2);
   });
+
+test("ZIPs on another disk are copied only while the reserve stays free", async (t) => {
+  const { cfg, dir, seed, run, inputs } = await makePublisher(t);
+  const zip = await seed("100", "100=one");
+  Object.assign(cfg, noSpace);
+  cfg.storage.root = "/dev";
+  const refused = await run();
+  assert.equal(refused.stage, "blocked");
+  assert.match(
+    refused.error!,
+    /^Insufficient disk space: .* GB available, 100000\.0 GB needed\. .*copy/,
+  );
+  assert.ok(!existsSync(join(dir, "group")));
+  assert.deepEqual(inputs, []);
+  assert.ok(existsSync(zip));
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+});
 
 const fixtures = process.env.ELEPHANT_CLI_FIXTURES;
 const binary = process.env.ELEPHANT_CLI_INCREMENTAL;
@@ -1322,18 +1380,36 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
   );
 });
 
-test("a rebuild needs the space of the published ZIPs", async (t) => {
-  const { seed, run, cfg, inputs } = await publishedWithoutCar(t, {
-    a: "100=one",
-    b: "101=two",
-  });
-  Object.assign(cfg, noSpace);
+test("a rebuild refused for lack of space keeps the published ZIPs for the next try", async (t) => {
+  const { cfg, seed, run, car, dir, faults, inputs, zips } =
+    await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
   await seed("d", "200=new");
+  // Copies from another disk that do not fit are no reason to download the CAR.
+  const { root } = cfg.storage;
+  cfg.storage.root = "/dev";
+  Object.assign(cfg, noSpace);
+  assert.match((await run()).error!, /Cannot copy the ZIPs/);
+  cfg.storage.root = root;
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  // First for the published CAR, then for the one with the change.
+  for (const [step, built] of [
+    ["hash", 0],
+    ["hash+", 1],
+  ] as const) {
+    faults.fullAt = step;
+    inputs.length = 0;
+    const refused = await run();
+    assert.equal(refused.stage, "blocked");
+    assert.match(refused.error!, /^Insufficient disk space: 45\.0 GB/);
+    assert.equal(inputs.length, built);
+    for (const zip of Object.values(zips)) assert.ok(existsSync(zip));
+    for (const name of ["rebuilt", "group"])
+      assert.ok(!existsSync(join(dir, name)), name);
+  }
+  delete faults.fullAt;
   const next = await run();
-  assert.equal(next.stage, "failed");
-  // Two ZIPs of 7 bytes, each with 3 for unpacked JSON. No spool, no tables.
-  assert.equal(neededBytes(next.error), 20);
-  assert.deepEqual(inputs, []);
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(await car(), "100=one,101=two,200=new");
 });
 
 test("a damaged CAR is rebuilt even when an older one is due for deletion", async (t) => {

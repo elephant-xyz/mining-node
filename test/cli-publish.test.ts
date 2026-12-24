@@ -871,34 +871,42 @@ test("record days group each run's records by date and remember failed transform
   assert.equal(second.days["2026-12-15"].validated.length, 2);
 });
 
-test("a single-group publish keeps validated outputs and defers hashing if the build cannot fit", async () => {
+test("a single-group build refused for lack of space keeps its inputs and succeeds later", async () => {
   const s = await setup();
   await s.addRun("r1", 1);
   const { cli, calls } = fakeCli();
-  const reserveGB = 100000;
-  const error = await publishPrepared({
-    ...base,
-    ...s,
-    cli,
-    atlas: fakeAtlas().atlas,
-    reserveGB,
-  }).then(
-    () => assert.fail("expected insufficient disk space"),
-    (e: Error) => e,
-  );
-  assert.equal(
-    calls.some(([name]) => name === "hash"),
-    false,
-  );
-  const validated = await readdir(join(s.work, "validated"));
-  assert.equal(validated.length, 1);
-  const inputBytes = (await stat(join(s.work, "validated", validated[0]))).size;
-  assert.match(
-    error.message,
-    new RegExp(
-      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
-    ),
-  );
+  let full = true;
+  const publish = () =>
+    publishPrepared({
+      ...base,
+      ...s,
+      cli: async (args, ...rest) => {
+        if (args[0] === "hash") {
+          assert.deepEqual(args.slice(-2), ["--keep-free", "7000000000"]);
+          if (full)
+            return {
+              ok: false,
+              report: {
+                error: "no room",
+                error_kind: "insufficient_disk_space",
+                available_bytes: 8e9,
+                needed_bytes: 9e9,
+              },
+            };
+        }
+        return cli(args, ...rest);
+      },
+      atlas: fakeAtlas().atlas,
+      reserveGB: 7,
+    });
+  await assert.rejects(publish(), {
+    message:
+      "Insufficient disk space: 8.0 GB available, 9.0 GB needed. no room",
+  });
+  assert.equal((await readdir(join(s.work, "validated"))).length, 1);
+  assert.ok(!calls.some(([name]) => name === "upload"));
+  full = false;
+  assert.equal((await publish()).outcome, "published");
 });
 
 test("successful legacy proposals reclaim the table and hash workspaces and keep validated inputs", async () => {

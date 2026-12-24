@@ -156,6 +156,7 @@ export function isClassifiedCliFailure(
   if (exitCode !== 2) return false;
   const r =
     typeof report === "object" ? (report as Record<string, unknown>) : null;
+  if (r?.error_kind === "insufficient_disk_space") return true;
   const errStr = typeof r?.error === "string" ? r.error : undefined;
   if (args[0] === "validate" && args[1]?.endsWith(".car"))
     return carFormatError(errStr);

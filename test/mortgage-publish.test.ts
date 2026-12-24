@@ -8,7 +8,6 @@ import {
   readFile,
   readdir,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -879,6 +878,61 @@ test("a finished backfill is covered by a publish, not by an empty build", async
   }
 });
 
+test("a mortgage build refused for lack of space keeps the loans and waits for the schedule", async (t) => {
+  const { root, store, source } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { cli, calls } = fakeCli();
+  const c = liveDuval(source);
+  Object.assign(c.publish, {
+    schedule: { cron: "0 * * * *", timeZone: "UTC" },
+  });
+  let full = true;
+  const publisher = mortgagePublisher({
+    store,
+    root,
+    load: async () => ({ counties: { duval: c } }) as never,
+    resolveCli: testCli,
+    clients: () => ({
+      cli: async (args, ...rest) => {
+        if (full && args[0] === "export-tables") {
+          assert.deepEqual(args.slice(-2), ["--keep-free", "10000000000"]);
+          return {
+            ok: false,
+            report: {
+              error: "no room",
+              error_kind: "insufficient_disk_space",
+              available_bytes: 11e9,
+              needed_bytes: 12e9,
+            },
+          };
+        }
+        return cli(args, ...rest);
+      },
+      atlas: { ...noPage, propose: async () => "https://pr/1" },
+    }),
+  });
+  const ctx = fakeContext("duval");
+  const nudge = async (ms: number) => {
+    ctx.tick(ms);
+    await handlersOf(publisher).nudge(ctx, { c });
+    return ctx.state.get("status") as PublisherStatus;
+  };
+  await nudge(0);
+  const refused = await nudge(3600000);
+  assert.equal(refused.stage, "blocked");
+  assert.equal(
+    refused.error,
+    "blocked: Insufficient disk space: 11.0 GB available, 12.0 GB needed. no room",
+  );
+  full = false;
+  const before = calls.length;
+  assert.equal((await nudge(60000)).stage, "blocked");
+  assert.equal(calls.length, before);
+  assert.equal((await nudge(3600000)).stage, "published");
+  // Every loan was still there.
+  assert.ok(!calls.slice(before).some((x) => x.args[0] === "transform"));
+});
+
 test("a publish that waited for its upload does not upload once its settings changed or its attempt ended", async (t) => {
   for (const change of [
     { enabled: false },
@@ -1131,35 +1185,4 @@ test("Atlas verification creates an isolated draft and never writes an existing 
   writes.length = 0;
   await assert.rejects(atlas.propose!(proposal), /already exists/);
   assert.deepEqual(writes, []);
-});
-
-test("mortgage build checks available space after planning before hashing", async (t) => {
-  const { root, o, calls } = await setup();
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const reserveGB = 100000;
-  const error = await publishAll({
-    ...o,
-    repo: "example/atlas",
-    atlas: noPage,
-    dryRun: true,
-    reserveGB,
-  }).then(
-    () => assert.fail("expected insufficient disk space"),
-    (e: Error) => e,
-  );
-  assert.equal(
-    calls.some((c) => c.args[0] === "hash"),
-    false,
-  );
-  const countyDir = join(o.work, "county");
-  let inputBytes = 0;
-  for (const name of await readdir(countyDir))
-    inputBytes += (await stat(join(countyDir, name))).size;
-  assert.ok(inputBytes > 0);
-  assert.match(
-    error.message,
-    new RegExp(
-      `Insufficient disk space.*need ${reserveGB * 1e9 + inputBytes * 2} bytes including reserve`,
-    ),
-  );
 });
