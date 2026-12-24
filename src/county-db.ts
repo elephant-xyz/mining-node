@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  promises as fsPromises,
   readdirSync,
   renameSync,
   rmSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
@@ -23,19 +25,72 @@ import { assertFips } from "./input-state.ts";
 export type CountyDb = ReturnType<typeof openCountyDb>;
 
 const BACKUPS_KEPT = 3;
+const CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024;
+const CHECKPOINT_INTERVAL_MS = 5000;
+const JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024;
+// Runs PASSIVE only (never acquires WAL_WRITE_LOCK) off the main JS event loop
+// so APFS F_FULLFSYNC checkpoints never stall Node or foreground writers.
+const CHECKPOINT_WORKER = `
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { parentPort } from "node:worker_threads";
+parentPort.on("message", ({ path }) => {
+  if (!existsSync(path)) {
+    parentPort.postMessage({ path, complete: true });
+    return;
+  }
+  try {
+    using client = new DatabaseSync(path, { timeout: 0 });
+    client.exec("PRAGMA checkpoint_fullfsync = ON;");
+    const p = client.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+    parentPort.postMessage({
+      path,
+      complete: !!p && p.busy === 0 && p.log >= 0 && p.checkpointed === p.log,
+    });
+  } catch (e) {
+    parentPort.postMessage({
+      path,
+      complete: false,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+});
+`;
 // WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
-// on the event loop for every record commit. Moving the log into the file is
-// rare and overwrites the log, so macOS needs the full sync there.
-const WAL_NORMAL =
-  "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON;";
-const SYNC = "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+// on the event loop for every record commit. Moving the log into the file (and
+// restarting the WAL header) needs checkpoint_fullfsync = ON on macOS. Keep temp
+// B-tree subjournals in memory, give each county a 64 MB page cache, trim -wal
+// on reset, and raise the foreground auto-checkpoint threshold to 40 MB behind
+// the 16 MiB background worker.
+const WAL_NORMAL = `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000; PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT};`;
 // For commits that must survive power loss. macOS needs fullfsync for that.
-export const DURABLE = "PRAGMA journal_mode = WAL; " + SYNC;
+export const DURABLE =
+  "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+
+/**
+ * SQLite's WAL-reset bug (fixed in 3.51.3 and backported to 3.50.7 and 3.44.6)
+ * can skip committed frames when another thread checkpoints concurrently with writers.
+ */
+export function isWalResetSafe(version: string): boolean {
+  const [major, minor, patch] = version.split(".").map(Number);
+  return (
+    major > 3 ||
+    (major === 3 &&
+      (minor > 51 ||
+        (minor === 51 && patch >= 3) ||
+        (minor === 50 && patch >= 7) ||
+        (minor === 44 && patch >= 6)))
+  );
+}
 
 const countyDbPath = (root: string, fips: string) =>
   join(root, "counties", fips + ".sqlite");
 
 const migrated = new Set<string>();
+const syncedWalInodes = new WeakMap<CountyDb["$client"], string>();
+// Checked against SELECT sqlite_version() (not compile-time process.versions.sqlite)
+// because Homebrew node@24 dynamically links libsqlite3 on macOS.
+let runtimeWalResetSafe: boolean | undefined;
 
 /**
  * Whether the county's old progress has been moved into its database. Until
@@ -92,30 +147,44 @@ export function isCurrentVersion(
  * Puts everything committed so far on disk, where a power cut cannot undo it.
  * Call it before deleting files that the stored results were made from.
  *
- * SQLite syncs the log when a commit adds to it, so this has to write. Updating
- * a row to what it already holds adds nothing, but setting user_version, which
- * nothing else uses, always does. A passive checkpoint is no substitute: it
- * skips the sync, without saying so, while another connection is reading.
+ * Opens only the `-wal` file with `r+` (never the main `.sqlite` or `-shm`
+ * files, whose POSIX fcntl locks would be dropped by `close()`) and calls
+ * `FileHandle.sync()` asynchronously on the libuv threadpool, which issues
+ * `F_FULLFSYNC` on macOS (with libuv's standard fallback on filesystems that
+ * reject `F_FULLFSYNC`, matching SQLite's own `full_fsync`) without blocking
+ * the JS event loop or acquiring SQLite's write lock. A passive checkpoint is
+ * no substitute: it skips frames behind an active reader's snapshot.
  */
-export function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
-  let syncError: unknown;
-  let failed = false;
-  try {
-    $client.exec(SYNC + " PRAGMA user_version = 0;");
-  } catch (e) {
-    failed = true;
-    syncError = e;
+export async function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
+  if (!$client.isOpen) throw Error("county database is closed");
+  if ($client.isTransaction)
+    throw Error("cannot sync county database inside a transaction");
+  const dbPath = $client.location();
+  if (!dbPath) return;
+  const walPath = dbPath + "-wal";
+  await fsPromises.access(dbPath);
+  let dev: bigint;
+  let ino: bigint;
+  {
+    await using handle = await fsPromises.open(walPath, "r+");
+    await handle.sync();
+    ({ dev, ino } = await handle.stat({ bigint: true }));
   }
-  try {
-    $client.exec("PRAGMA fullfsync = OFF; PRAGMA synchronous = NORMAL;");
-  } catch (restoreError) {
-    if (!failed) throw restoreError;
-    throw new AggregateError(
-      [syncError, restoreError],
-      `${syncError instanceof Error ? syncError.message : String(syncError)} (also failed to restore NORMAL durability)`,
-    );
+  const inodeKey = `${dev}:${ino}`;
+  const prior = syncedWalInodes.get($client);
+  if (prior !== undefined && prior !== inodeKey)
+    throw Error("county database WAL inode changed while connection was open");
+  if (prior === undefined) {
+    await using dir = await fsPromises.open(dirname(walPath), "r");
+    await dir.sync();
   }
-  if (failed) throw syncError;
+  const [liveWal] = await Promise.all([
+    fsPromises.stat(walPath, { bigint: true }),
+    fsPromises.access(dbPath),
+  ]);
+  if (liveWal.dev !== dev || liveWal.ino !== ino)
+    throw Error("county database WAL was replaced during sync");
+  syncedWalInodes.set($client, inodeKey);
 }
 
 /** Opens the county's database, creating it on first use. */
@@ -130,6 +199,8 @@ export function openCountyDb(root: string, fips: string) {
     if (!isCurrent(appliedMigrations(client)))
       throw Error("its tables are outdated, restart the node to update them");
     client.exec(WAL_NORMAL);
+    // Ensure the WAL file is initialized so syncCountyDb can fail closed on ENOENT.
+    client.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
     return drizzle({ client });
   } catch (e) {
     client?.close();
@@ -139,18 +210,136 @@ export function openCountyDb(root: string, fips: string) {
 
 export type CountyDbs = ReturnType<typeof countyDbs>;
 
-/** Opens each county's database once and keeps it open. */
-export function countyDbs(root: string) {
+/**
+ * Opens each county's database once, keeps it open, and checkpoints growing
+ * WAL files off the main thread when the bundled SQLite is WAL-reset safe.
+ */
+export function countyDbs(
+  root: string,
+  options?: { checkpointBytes?: number; checkpointIntervalMs?: number },
+) {
+  const checkpointBytes = options?.checkpointBytes ?? CHECKPOINT_WAL_BYTES;
+  const checkpointIntervalMs =
+    options?.checkpointIntervalMs ?? CHECKPOINT_INTERVAL_MS;
+  const journalLimit = Math.min(
+    JOURNAL_SIZE_LIMIT,
+    Math.max(0, checkpointBytes - 1),
+  );
   const open = new Map<string, CountyDb>();
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  let sweepPromise: Promise<void> | undefined;
+  const pending = new Map<
+    string,
+    { stamp: string; done: () => void; promise: Promise<void> }
+  >();
+  const checkpointed = new Map<string, string>();
+
+  const ensureWorker = () => {
+    if (worker) return worker;
+    const w = new Worker(CHECKPOINT_WORKER, { eval: true });
+    w.on(
+      "message",
+      (msg: { path: string; complete: boolean; error?: string }) => {
+        const job = pending.get(msg.path);
+        if (!job) return;
+        pending.delete(msg.path);
+        if (msg.error !== undefined) {
+          if (!closed)
+            console.warn("County WAL checkpoint failed:", msg.path, msg.error);
+        } else if (msg.complete) {
+          checkpointed.set(msg.path, job.stamp);
+        }
+        job.done();
+      },
+    );
+    w.on("error", (err) => {
+      if (!closed) console.warn("County WAL checkpoint worker error:", err);
+    });
+    w.on("exit", () => {
+      if (worker === w) worker = undefined;
+      for (const job of pending.values()) job.done();
+      pending.clear();
+    });
+    // Must be called after attaching the "message" listener, which re-refs the port.
+    w.unref();
+    worker = w;
+    return w;
+  };
+
+  const sweep = () => {
+    if (closed || sweepPromise) return;
+    sweepPromise = (async () => {
+      for (const db of open.values()) {
+        if (closed) return;
+        const dbPath = db.$client.isOpen ? db.$client.location() : null;
+        if (!dbPath || pending.has(dbPath)) continue;
+        let st;
+        try {
+          st = await fsPromises.stat(dbPath + "-wal", { bigint: true });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT" && !closed)
+            console.warn("County WAL stat failed:", dbPath, e);
+          continue;
+        }
+        if (closed || st.size < BigInt(checkpointBytes)) continue;
+        const stamp = `${st.size}:${st.mtimeNs}`;
+        if (checkpointed.get(dbPath) === stamp) continue;
+        const { promise, resolve } = Promise.withResolvers<void>();
+        pending.set(dbPath, { stamp, done: resolve, promise });
+        try {
+          ensureWorker().postMessage({ path: dbPath });
+        } catch (e) {
+          pending.delete(dbPath);
+          if (!closed)
+            console.warn("County WAL checkpoint dispatch failed:", dbPath, e);
+        }
+      }
+    })()
+      .catch((e) => {
+        if (!closed) console.warn("County WAL checkpoint sweep failed:", e);
+      })
+      .finally(() => {
+        sweepPromise = undefined;
+      });
+  };
+
   return {
     migrated: (fips: string) => countyMigrated(root, fips),
     get(fips: string) {
-      const db = open.get(fips) ?? openCountyDb(root, fips);
-      open.set(fips, db);
+      if (closed) throw Error("county databases are closed");
+      let db = open.get(fips);
+      if (!db) {
+        db = openCountyDb(root, fips);
+        if (runtimeWalResetSafe === undefined) {
+          const { v } = db.$client
+            .prepare("SELECT sqlite_version() AS v")
+            .get() as { v: string };
+          runtimeWalResetSafe = isWalResetSafe(v);
+        }
+        if (journalLimit !== JOURNAL_SIZE_LIMIT)
+          db.$client.exec(`PRAGMA journal_size_limit = ${journalLimit};`);
+        if (runtimeWalResetSafe && !timer) {
+          timer = setInterval(sweep, checkpointIntervalMs);
+          timer.unref();
+        }
+        open.set(fips, db);
+      }
       return db;
     },
-    close() {
-      for (const db of open.values()) db.$client.close();
+    async close() {
+      closed = true;
+      clearInterval(timer);
+      worker?.ref();
+      await sweepPromise;
+      await Promise.all([...pending.values()].map((p) => p.promise));
+      if (worker) {
+        const w = worker;
+        worker = undefined;
+        await w.terminate();
+      }
+      for (const db of open.values()) if (db.$client.isOpen) db.$client.close();
       open.clear();
     },
   };
@@ -247,14 +436,19 @@ function create(path: string) {
   moveIntoPlace(fresh, path);
 }
 
-function moveIntoPlace(from: string, to: string) {
-  renameSync(from, to);
-  const dir = openSync(dirname(to), "r");
+function syncPathSync(path: string, flags: string) {
+  const fd = openSync(path, flags);
   try {
-    fsyncSync(dir);
+    fsyncSync(fd);
   } finally {
-    closeSync(dir);
+    closeSync(fd);
   }
+}
+
+function moveIntoPlace(from: string, to: string) {
+  syncPathSync(from, "r+");
+  renameSync(from, to);
+  syncPathSync(dirname(to), "r");
 }
 
 /**

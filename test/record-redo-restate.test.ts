@@ -142,7 +142,7 @@ async function pinalNode(t: TestContext, parcels: string[]) {
       transform: "tax",
     });
   const databases = countyDbs(root);
-  t.after(() => databases.get("04021").$client.close());
+  t.after(() => databases.close());
   return {
     root,
     db,
