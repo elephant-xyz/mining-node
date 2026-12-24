@@ -1,9 +1,8 @@
 import { stat } from "node:fs/promises";
 import { createTransformLimiter } from "./record-workflow.ts";
 
-// Ordinary CARs are far below 1 GB, mortgage CARs reach 75 GB. One upload gets
-// about 15 MB/s, two share about 12, so a small file holds the others back for
-// 15 minutes at most even beside a large one.
+// A 5 GB file uploads in 15 minutes at most, even at half of the 12 MB/s that
+// two uploads get, so no small file holds the others back for long.
 const LARGE_CAR_BYTES = 5e9;
 
 /** Runs `upload` when the lane for the size of `car` is free. */

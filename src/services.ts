@@ -116,7 +116,7 @@ import {
   sharedPublisherKey,
   type SharedPublishCompletion,
 } from "./shared-publisher.ts";
-import { createUploadLanes } from "./upload-lanes.ts";
+import { createUploadLanes, type LimitUpload } from "./upload-lanes.ts";
 import type { DiskProbe } from "./disk-pressure.ts";
 import {
   garbageCollector,
@@ -184,6 +184,10 @@ export function services(
     resolvePublishConcurrency(initial.publishConcurrency),
   );
   const uploadLanes = createUploadLanes();
+  // The single-group publishers build and upload in one step. Their upload
+  // gives the place among the builds to the next publisher.
+  const limitStepUpload: LimitUpload = (car, upload) =>
+    publishLimiter.outside(() => uploadLanes.run(car, upload));
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
@@ -560,7 +564,7 @@ export function services(
     root: join("data", "publish"),
     load: loadConfig,
     limitPublish: publishLimiter.run,
-    limitUpload: uploadLanes.run,
+    limitUpload: limitStepUpload,
     done: (ctx, name) =>
       ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
   });
@@ -709,7 +713,7 @@ export function services(
   const mining = miningWorker({
     publicationStorage: async () => ({
       ...publicationStorage((await loadConfig()).garbageCollection),
-      limitUpload: uploadLanes.run,
+      limitUpload: limitStepUpload,
     }),
     root,
     gate,
@@ -723,6 +727,7 @@ export function services(
       return continues(status, c, stage);
     },
     resolve: options?.resolve,
+    atlas: options?.atlas,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).miningDone(result),
   });

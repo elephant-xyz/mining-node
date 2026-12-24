@@ -87,6 +87,8 @@ type WorkflowInput = FeederInput & {
 
 export type TransformLimiter = {
   run: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Called within `run`: lets the next one start while `fn` runs. */
+  outside: <T>(fn: () => Promise<T>) => Promise<T>;
   setLimit: (next: number | null) => void;
 };
 
@@ -121,6 +123,17 @@ export function createTransformLimiter(
       } finally {
         active--;
         drain();
+      }
+    },
+    outside: async <T>(fn: () => Promise<T>): Promise<T> => {
+      active--;
+      drain();
+      try {
+        return await fn();
+      } finally {
+        // May exceed the limit until the caller ends, so only light work may
+        // follow. Waiting for a place would hold finished uploads back.
+        active++;
       }
     },
     setLimit(next: number | null) {

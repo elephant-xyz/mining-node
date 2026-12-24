@@ -756,6 +756,8 @@ The sweeper recognizes disposable group and hashed ZIPs, expired temporary files
 
 Publishers estimate the space needed for ZIPs, CAR generation and table export before hashing. Concurrent builds in the same process reserve their estimates on the same device. A build that lacks only the space the others have reserved waits until one of them ends. Any other build that would consume the critical reserve fails and is retried later. Actual disk use can exceed the estimate, especially for compressed inputs. Successful live proposals discard disposable hash and table outputs. A dry-run publication keeps its results for inspection.
 
+The node builds up to six publication groups at once. Uploads have their own limit: one CAR below 5 GB and one larger CAR at a time, so a large upload never delays builds or small uploads. A top-level `publishConcurrency: <number>` changes only the number of builds, and `publishConcurrency: false` lifts both limits. A change applies without a restart.
+
 ### Publishing from the previous CAR
 
 Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. In this example each parcel has one County record and one Tax record containing its tax history.
