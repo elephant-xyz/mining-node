@@ -469,6 +469,22 @@ test("passes that pile up shrink to one while work goes on being finished", asyn
   assert.equal(waiting.length, 1);
 });
 
+async function pendingRelease(
+  t: import("node:test").TestContext,
+  root: string,
+) {
+  const prev = process.env.MINING_RELEASES;
+  t.after(() => {
+    if (prev === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = prev;
+  });
+  const releases = join(root, "releases");
+  await mkdir(releases, { recursive: true });
+  await writeFile(join(releases, "pending"), "0.1.999");
+  process.env.MINING_RELEASES = releases;
+  return releases;
+}
+
 async function publishCapSetup(
   t: import("node:test").TestContext,
   prefix: string,
@@ -522,6 +538,9 @@ async function publishCapSetup(
   t.after(() => runtime.close());
   return {
     root,
+    cfg,
+    pPlan,
+    hPlan,
     fleet: handlersOf(
       runtime.definitions.find((d) => d.name === "HarvestFleet"),
     ),
@@ -642,15 +661,7 @@ test("HarvestFleet caps concurrent publish dispatches, honors overrides and fals
 
   // Uncommitted upgrade (`MINING_RELEASES/pending`) stays on the legacy replay path
   // so rollback never diverges; once `pending` clears, capped dispatch resumes.
-  const prevReleases = process.env.MINING_RELEASES;
-  t.after(() => {
-    if (prevReleases === undefined) delete process.env.MINING_RELEASES;
-    else process.env.MINING_RELEASES = prevReleases;
-  });
-  const releases = join(root, "releases");
-  await mkdir(releases, { recursive: true });
-  await writeFile(join(releases, "pending"), "0.1.999");
-  process.env.MINING_RELEASES = releases;
+  const releases = await pendingRelease(t, root);
   setCap(2);
   const pendingCtx = fakeFleet("studio", {});
   await fleet.reconcile(pendingCtx);
@@ -767,4 +778,209 @@ test("HarvestFleet rotates publish dispatch fairly so slow, failing, or multi-tu
   ctx.sent.length = 0;
   await fleet.reconcile(ctx);
   assert.equal(sentPublishTargets().length, 2);
+});
+
+test("HarvestFleet dispatches SharedPublisher.compact independently of publishConcurrency, avoids slot overlap and starvation, validates leases, and respects pending releases", async (t) => {
+  const { root, cfg, pPlan, hPlan, fleet } = await publishCapSetup(
+    t,
+    "fleet-compact-",
+    {},
+    2,
+  );
+  // 5 incremental groups total (3 on pinal, 2 on hillsborough); hillsborough's Tax has no identity.
+  pPlan.publicationIdentities = {
+    County: ["parcel_identifier"],
+    Tax: ["parcel_identifier"],
+    "Sales History": ["parcel_identifier"],
+  };
+  hPlan.publicationIdentities = {
+    County: ["parcel_identifier"],
+    "Sales History": ["parcel_identifier"],
+  };
+  for (const c of Object.values(cfg.counties)) c.publish!.dryRun = false;
+
+  const ctx = fakeFleet("studio", {});
+  const sent = (method: string) =>
+    ctx.sent.filter((s) => s.to === "SharedPublisher" && s.method === method);
+  const sentKeys = (method: string) => sent(method).map((s) => s.key);
+
+  // Wave 1: compact runs first up to COMPACT_CONCURRENCY=4 (skipping non-incremental 12057~tax).
+  // dispatchPublishes skips compacting keys so compact never occupies a publish slot behind an exclusive lock,
+  // dispatching the 2 non-compacting groups instead.
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentKeys("compact"), [
+    "04021~county",
+    "04021~tax",
+    "04021~sales_history",
+    "12057~county",
+  ]);
+  assert.deepEqual(sentKeys("nudge"), ["12057~tax", "12057~sales_history"]);
+  const leases = new Map(
+    sent("compact").map((s) => {
+      const input = s.input as { fromFleet?: boolean; lease?: number };
+      assert.equal(input.fromFleet, true);
+      assert.equal(typeof input.lease, "number");
+      return [s.key, input.lease!];
+    }),
+  );
+
+  // A stale or missing-lease completion must not clear an active compact lease or wake reconcile.
+  ctx.sent.length = 0;
+  await fleet.sharedCompactDone(ctx, {
+    pubKey: "04021~county",
+    lease: leases.get("04021~county")! - 1,
+  });
+  await fleet.sharedCompactDone(ctx, { pubKey: "04021~county" });
+  assert.equal(ctx.sent.length, 0);
+
+  // A matching completion frees the slot and wakes reconcile (for deferred publishes and compactions).
+  await fleet.sharedCompactDone(ctx, {
+    pubKey: "04021~county",
+    lease: leases.get("04021~county"),
+  });
+  leases.delete("04021~county");
+  assert.deepEqual(
+    ctx.sent.map((s) => s.method),
+    ["reconcile"],
+  );
+
+  // Freeing a publish slot lets 04021~county publish and lets deferred 12057~sales_history compact.
+  await fleet.sharedPublishDone(ctx, {
+    pubKey: "12057~sales_history",
+    again: false,
+  });
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentKeys("compact"), ["12057~sales_history"]);
+  assert.deepEqual(sentKeys("nudge"), ["04021~county"]);
+  leases.set(
+    "12057~sales_history",
+    (sent("compact")[0].input as { lease?: number }).lease!,
+  );
+
+  // Completing all work respects the 5m cooldown, then dryRun excludes pinal at 5m.
+  for (const [pubKey, lease] of leases) {
+    await fleet.sharedCompactDone(ctx, { pubKey, lease });
+  }
+  await fleet.sharedPublishDone(ctx, { pubKey: "12057~tax", again: false });
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~county", again: false });
+  ctx.tick(60_000);
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  assert.deepEqual(sentKeys("compact"), []);
+  for (const pubKey of sentKeys("nudge")) {
+    await fleet.sharedPublishDone(ctx, { pubKey, again: false });
+  }
+
+  cfg.counties.pinal.publish!.dryRun = true;
+  ctx.tick(240_000);
+  ctx.sent.length = 0;
+  await fleet.reconcile(ctx);
+  // Pinal is dryRun; 12057~sales_history compacts while deferred 12057~county takes its publish turn.
+  assert.deepEqual(sentKeys("compact"), ["12057~sales_history"]);
+  assert.ok(sentKeys("nudge").includes("12057~county"));
+  cfg.counties.pinal.publish!.dryRun = false;
+
+  // Uncommitted upgrade (MINING_RELEASES/pending) must never dispatch compact.
+  const releases = await pendingRelease(t, root);
+  const pendingCtx = fakeFleet("studio", {});
+  await fleet.reconcile(pendingCtx);
+  assert.deepEqual(
+    pendingCtx.sent.filter((s) => s.method === "compact"),
+    [],
+  );
+
+  // Replaying an earlier release (no _compact) preserves journal order and dispatches no compact.
+  await rm(join(releases, "pending"));
+  const replayCtx = fakeFleet("studio", {});
+  replayCtx.run = async (name: string, fn: () => Promise<unknown>) =>
+    name === "read-config"
+      ? { ...cfg, _cappedPublish: true, _publishLimit: 2 }
+      : fn();
+  await fleet.reconcile(replayCtx);
+  assert.deepEqual(
+    replayCtx.sent.filter((s) => s.method === "compact"),
+    [],
+  );
+});
+
+test("HarvestFleet never starves compact or publish across default/uncapped/cap-1 fleets or slow (>5m) compactions", async (t) => {
+  for (const cap of [undefined, false, 1] as const) {
+    const { cfg, pPlan, fleet } = await publishCapSetup(
+      t,
+      `fleet-compact-nostarve-${String(cap)}-`,
+      {},
+      cap,
+    );
+    delete cfg.counties.hillsborough;
+    pPlan.publicationIdentities = { County: ["parcel_identifier"] };
+    cfg.counties.pinal.publish!.dryRun = false;
+
+    const ctx = fakeFleet("studio", {});
+    for (let poll = 0; poll < 3; poll++) {
+      if (poll > 0) ctx.tick(300_000);
+      ctx.sent.length = 0;
+      await fleet.reconcile(ctx);
+      const compactCall = ctx.sent.find((s) => s.method === "compact");
+      assert.equal(compactCall?.key, "04021~county");
+      const otherKeys = ctx.sent
+        .filter((s) => s.method === "nudge")
+        .map((s) => s.key);
+      assert.ok(!otherKeys.includes("04021~county"));
+      // On poll 1, simulate a slow compaction (>5m): cooldown starts at completion so publish still runs next.
+      if (poll === 1) ctx.tick(360_000);
+      ctx.sent.length = 0;
+      await fleet.sharedCompactDone(ctx, {
+        pubKey: "04021~county",
+        lease: (compactCall!.input as { lease?: number }).lease,
+      });
+      assert.deepEqual(
+        ctx.sent.map((s) => s.method),
+        ["reconcile"],
+      );
+      if (cap === 1) {
+        // Compacting County must not occupy the sole publish slot: Tax publishes immediately.
+        assert.deepEqual(otherKeys, ["04021~tax"]);
+        // Simulate 151s publish turns across multiple cycles (>5m total wait for County):
+        // deferred County must get priority over its next compaction and receive publish turns.
+        let countyTurns = 0;
+        let activePub = "04021~tax";
+        for (let turn = 0; turn < 11; turn++) {
+          ctx.tick(151_000);
+          await fleet.sharedPublishDone(ctx, {
+            pubKey: activePub,
+            again: false,
+          });
+          ctx.sent.length = 0;
+          await fleet.reconcile(ctx);
+          const nextCompact = ctx.sent.find((s) => s.method === "compact");
+          if (nextCompact)
+            await fleet.sharedCompactDone(ctx, {
+              pubKey: nextCompact.key,
+              lease: (nextCompact.input as { lease?: number }).lease,
+            });
+          activePub = ctx.sent.find((s) => s.method === "nudge")!.key;
+          if (activePub === "04021~county") countyTurns++;
+        }
+        assert.ok(countyTurns >= 2);
+        break;
+      }
+      for (const pubKey of otherKeys) {
+        await fleet.sharedPublishDone(ctx, { pubKey, again: false });
+      }
+      ctx.sent.length = 0;
+      await fleet.reconcile(ctx);
+      assert.deepEqual(
+        ctx.sent.filter((s) => s.method === "compact"),
+        [],
+      );
+      const nudged = ctx.sent
+        .filter((s) => s.method === "nudge")
+        .map((s) => s.key);
+      assert.ok(nudged.includes("04021~county"));
+      for (const pubKey of nudged) {
+        await fleet.sharedPublishDone(ctx, { pubKey, again: false });
+      }
+    }
+  }
 });

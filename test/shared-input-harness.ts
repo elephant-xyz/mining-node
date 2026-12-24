@@ -32,6 +32,7 @@ import {
   sourceArchiveKey,
   sourceArtifactKey,
   sourceConsumersFromPlan,
+  transformArtifactKey,
   sourceRecordKey,
   transformConsumerId,
   type CanonicalCounty,
@@ -548,6 +549,7 @@ export function toCliPlanReport(plan: CountyPlan) {
     datasets: plan.datasets,
     transforms: plan.transforms,
     publications: plan.publications,
+    publication_identities: plan.publicationIdentities,
   };
 }
 
@@ -845,6 +847,31 @@ export function writePublications(
   db.$client.close();
   return ids;
 }
+
+/** Appends 4,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
+export const addUnplanned = (
+  root: string,
+  seeded: { output: RecordValidatedOutputInput },
+) =>
+  writePublications(
+    root,
+    Array.from({ length: 4000 }, (_, i) => {
+      const producer = { ...seeded.output.producer, transformId: "unplanned" };
+      const inputArchiveId = "s-" + sha256(String(i));
+      const location = transformArtifactKey({
+        ...seeded.output.county,
+        ...seeded.output,
+        ...producer,
+        inputArchiveId,
+      });
+      return {
+        ...seeded.output,
+        producer,
+        archive: { ...seeded.output.archive, location },
+        lineage: { ...seeded.output.lineage, inputArchiveId },
+      };
+    }),
+  );
 
 export async function seedValidatedOutput(params: {
   root: string;
@@ -1251,21 +1278,7 @@ export const pinalMeta = (tid: string, env?: NodeJS.ProcessEnv) => ({
   commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
 });
 
-export const planReport = (plan: CountyPlan) => ({
-  command: "prepare",
-  operation: "plan",
-  input: {
-    state: plan.state,
-    county: plan.scriptCounty,
-    data_groups: plan.dataGroups,
-  },
-  version: 1,
-  config_commit: plan.configCommit,
-  sources: plan.sources,
-  datasets: plan.datasets,
-  transforms: plan.transforms,
-  publications: plan.publications,
-});
+export const planReport = toCliPlanReport;
 
 export const listWork = (
   h: RuntimeHarness,

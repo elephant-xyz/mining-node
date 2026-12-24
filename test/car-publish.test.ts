@@ -16,9 +16,13 @@ import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
 import AdmZip from "adm-zip";
-import type { SharedPublisherStatus } from "../src/shared-publisher.ts";
+import type {
+  SharedCompactInput,
+  SharedPublisherStatus,
+} from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
+  addUnplanned,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -286,20 +290,16 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     await h.invoke("HarvestFleet", "studio", "reconcile");
   };
   await h.invoke("HarvestFleet", "studio", "reconcile");
+  const key = "04021~" + gKey;
   const run = () =>
-    h.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      "04021~" + gKey,
-      "run",
-      {},
-    );
-  const mined = async () =>
-    (await h.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      "04021~" + gKey,
-      "status",
-      {},
-    ))!.mined;
+    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", {});
+  const status = () =>
+    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "status");
+  const compact = async (input: SharedCompactInput = {}) => {
+    await h.invoke("SharedPublisher", key, "compact", input);
+    return status();
+  };
+  const mined = async () => (await status()).mined;
   const seed = async (
     recordKey: string,
     payload: string,
@@ -331,6 +331,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     atlas,
     seed,
     run,
+    compact,
     mined,
     inputs,
     network,
@@ -1284,12 +1285,14 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
 
   // The catalog names it. The node stops before each of the deletions.
   for (const kept of [3, 2, 1]) {
+    let checks = 0;
+    const allow = left() - kept;
     Object.defineProperty(cfg, "garbageCollection", {
       configurable: true,
       get: () => {
         if (
-          left() <= kept &&
-          db.prepare("SELECT schema_version AS v FROM meta").get()!.v === 2
+          db.prepare("SELECT schema_version AS v FROM meta").get()!.v === 2 &&
+          (left() <= kept || ++checks > allow + 2)
         )
           throw Error("crash");
         return undefined;
@@ -2535,4 +2538,381 @@ test("a crash right after the newest CAR is saved does not lose its record list"
   assert.equal(s.stage, "published", s.error);
   assert.equal(await readCar(p.dir, s.pending!.cid), "100=one");
   assert.equal(s.pending!.slotCount, 1);
+});
+
+test("compact confirms a merged PR and prunes superseded CARs without building or advancing lastAttempt", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const first = await p.run();
+  assert.equal(first.stage, "published", first.error);
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+
+  await p.seed("200", "200=two");
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  assert.deepEqual(
+    await carNames(p.dir),
+    [first.pending!.cid, second.pending!.cid].sort(),
+  );
+
+  // Merge PR #2, advance the clock, and seed a new record that a full publish would ingest and build.
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+  const pendingZip = await p.seed("300", "300=three");
+  const buildsBefore = p.inputs.length;
+  const uploadsBefore = p.uploads.length;
+  p.h.advanceClock(60_000);
+
+  const after = await p.compact();
+  assert.equal(after.pending, undefined);
+  assert.equal(after.last?.pr, second.pending!.pr);
+  assert.equal(after.last?.cid, second.pending!.cid);
+  assert.equal(after.counts.pendingSlots, 0);
+  assert.equal(after.pinCursor, second.pinCursor);
+  assert.equal(after.lastAttempt, second.lastAttempt);
+  assert.equal(after.updatedAt, second.lastAttempt! + 60_000);
+  assert.equal(p.inputs.length, buildsBefore);
+  assert.equal(p.uploads.length, uploadsBefore);
+  assert.deepEqual(await carNames(p.dir), [second.pending!.cid]);
+  assert.ok(existsSync(pendingZip));
+});
+
+test("compact reclaims superseded CARs and confirmed ZIPs while a group is paused in ingesting without disturbing in-flight ingest", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+
+  keepZips(p.cfg);
+  const zip2 = await p.seed("200", "200=two");
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+
+  // Seed >4000 outputs so the next publish run confirms PR #2 and pauses in stage="ingesting" before Step 3.
+  const seeded = await seedValidatedOutput({
+    root: p.root,
+    recordKey: "300",
+    payload: "300=three",
+    runId: "300=three",
+  });
+  addUnplanned(p.root, seeded);
+
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  const ingesting = await p.run();
+  assert.equal(ingesting.stage, "ingesting");
+  assert.equal(ingesting.pending, undefined);
+  assert.equal(ingesting.last?.cid, second.pending!.cid);
+  assert.equal((await carNames(p.dir)).length, 2);
+  assert.ok(existsSync(zip2));
+
+  const mid = await p.compact();
+  assert.equal(mid.stage, "ingesting");
+  assert.equal(mid.pinCursor, ingesting.pinCursor);
+  assert.deepEqual(await carNames(p.dir), [second.pending!.cid]);
+  assert.ok(!existsSync(zip2));
+
+  const finished = await p.run();
+  assert.equal(finished.stage, "published", finished.error);
+  assert.equal(
+    await readCar(p.dir, finished.pending!.cid),
+    "100=one,200=two,300=three",
+  );
+});
+
+test("compact promotes a merged v0.1.281 PR and prunes its old CAR without deleting unchecked ZIPs", async (t) => {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  const zip1 = await p.seed("100", "100=one");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+
+  const zip2 = await p.seed("200", "200=two");
+  const second = await p.run();
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+  db.close();
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+
+  const after = await p.compact();
+  assert.equal(after.pending, undefined);
+  assert.equal(after.last?.cid, second.pending!.cid);
+  assert.deepEqual(await carNames(p.dir), [second.pending!.cid]);
+  assert.ok(existsSync(zip1));
+  assert.ok(existsSync(zip2));
+});
+
+test("compact leaves publish status untouched on transient Atlas errors, respects dry-run/GC dry-run, and always delivers fromFleet completion", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+  await p.seed("200", "200=two");
+  const second = await p.run();
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+
+  p.h.sent.length = 0;
+
+  // Transient Atlas outage: status untouched, completion still sent with lease.
+  const origStatus = p.atlas.atlas.status;
+  p.atlas.atlas.status = async () => {
+    throw Error("GitHub 502");
+  };
+  const afterErr = await p.compact({ fromFleet: true, lease: 111 });
+  assert.equal(afterErr.stage, "published");
+  assert.equal(afterErr.pending?.pr, second.pending!.pr);
+  assert.equal(afterErr.error, undefined);
+  assert.equal(afterErr.retryAttempt, undefined);
+  assert.equal(afterErr.nextRetryAt, undefined);
+  p.atlas.atlas.status = origStatus;
+
+  // Early returns (fence mismatch, dryRun) still deliver fromFleet completion.
+  await p.compact({ fromFleet: true, lease: 222, expectedOwner: "other" });
+  p.cfg.counties.pinal.publish!.dryRun = true;
+  const afterDry = await p.compact({ fromFleet: true, lease: 333 });
+  assert.equal(afterDry.pending?.pr, second.pending!.pr);
+  p.cfg.counties.pinal.publish!.dryRun = false;
+
+  // GC dry-run confirms merge without pruning superseded CAR, then re-enabling GC prunes it.
+  keepZips(p.cfg);
+  const afterGcDry = await p.compact({ fromFleet: true, lease: 444 });
+  assert.equal(afterGcDry.pending, undefined);
+  assert.equal(afterGcDry.last?.cid, second.pending!.cid);
+  assert.equal((await carNames(p.dir)).length, 2);
+
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  await p.compact({ fromFleet: true, lease: 555 });
+  assert.deepEqual(await carNames(p.dir), [second.pending!.cid]);
+  assert.deepEqual(
+    p.h.sent
+      .filter(
+        (s) => s.to === "HarvestFleet" && s.method === "sharedCompactDone",
+      )
+      .map((s) => s.input),
+    [111, 222, 333, 444, 555].map((lease) => ({
+      pubKey: "04021~county",
+      lease,
+    })),
+  );
+});
+
+test("compact and execute keep Atlas client creation inside durable steps, protect stale/missing catalog state, and sync activeSlots on closed PR during ingest", async (t) => {
+  // 1a. Missing pending_json with an open PR in Restate must fail closed in compact-storage
+  // and leave the entire CAR inventory untouched (including bagustale.car).
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  await p.seed("100", "100=one");
+  const first = await p.run();
+  const db1 = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  db1.exec("UPDATE meta SET pending_json = NULL WHERE id = 1");
+  await writeFile(join(p.dir, "cars", "bagustale.car"), "100=one");
+  const beforeMissing = await carNames(p.dir);
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  await p.compact();
+  assert.deepEqual(await carNames(p.dir), beforeMissing);
+
+  // 1b. A stale catalog whose pending_json names an earlier CID than Restate must fail closed
+  // across open, closed, and merged PRs on both compact and run (even when lastBuild differs).
+  db1
+    .prepare("UPDATE meta SET pending_json = ? WHERE id = 1")
+    .run(JSON.stringify({ ...first.pending!, cid: "baguoldcar" }));
+  db1.close();
+  p.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...first,
+    lastBuild: { ...first.lastBuild!, cid: "baguotherbuild" },
+  });
+  for (const prStatus of ["open", "closed", "merged"] as const) {
+    p.atlas.setPrStatus(first.pending!.pr, prStatus);
+    const afterStale = await p.compact();
+    assert.equal(afterStale.pending?.cid, first.pending!.cid);
+    assert.deepEqual(await carNames(p.dir), beforeMissing);
+  }
+  p.atlas.setPrStatus(first.pending!.pr, "open");
+  const blockedRun = await p.run();
+  assert.equal(blockedRun.stage, "blocked");
+  assert.match(blockedRun.error!, /pending CAR disagrees/);
+  assert.deepEqual(await carNames(p.dir), beforeMissing);
+
+  // 1c. Recoverable proposal updates (open PR + repin/failed upload, merged PR, and concurrent merge+PR2),
+  // foreign-CID replay, restored-catalog unuploaded CAR protection, and recovered merged attempts.
+  const pRec = await makePublisher(t);
+  await pRec.seed("100", "100=one");
+  const recV1 = await pRec.run();
+  await pRec.seed("200", "200=two");
+  const recV2 = await pRec.run();
+  assert.equal(recV2.pending!.pr, recV1.pending!.pr);
+  const recStore = pRec.h.stores.get("SharedPublisher::04021~county")!;
+  // Open PR syncs SQLite-ahead pending into Restate before a repin + failed upload drops lastUpload.
+  recStore.set("status", { ...recV2, pending: recV1.pending });
+  const syncedOpen = await pRec.compact();
+  assert.equal(syncedOpen.pending?.cid, recV2.pending!.cid);
+  await pRec.repin(COMMIT_B, ["parcel_identifier"]);
+  pRec.network.offline = true;
+  await pRec.seed("300", "300=three");
+  const failedUp = await pRec.run();
+  assert.equal(failedUp.stage, "failed");
+  pRec.network.offline = false;
+  pRec.atlas.setPrStatus(recV1.pending!.pr, "merged");
+  const promotedAfterRepin = await pRec.compact();
+  assert.equal(promotedAfterRepin.pending, undefined);
+  assert.equal(promotedAfterRepin.last?.cid, recV2.pending!.cid);
+
+  // Merged PR with SQLite ahead (same PR + lastUpload) AND concurrent merge(PR1)+commit(PR2) both recover.
+  const pRec2 = await makePublisher(t);
+  await pRec2.seed("100", "100=one");
+  const m1 = await pRec2.run();
+  pRec2.atlas.setPrStatus(m1.pending!.pr, "merged");
+  await pRec2.seed("200", "200=two");
+  const m2 = await pRec2.run();
+  assert.notEqual(m2.pending!.pr, m1.pending!.pr);
+  // Crash before Restate saw PR1 merged and PR2 committed: SQLite has last=m1, pending=m2.
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m2,
+    last: undefined,
+    pending: m1.pending,
+  });
+  const recoveredPair = await pRec2.compact();
+  assert.equal(recoveredPair.last?.pr, m1.pending!.pr);
+  assert.equal(recoveredPair.pending?.pr, m2.pending!.pr);
+
+  // Recovered merged attempt ahead of Restate s.last (interrupted before saveBuild) never permanently blocks.
+  pRec2.atlas.setPrStatus(m2.pending!.pr, "merged");
+  const m2Merged = await pRec2.compact();
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m2Merged,
+    last: m2.last,
+  });
+  await pRec2.seed("300", "300=three");
+  const m3 = await pRec2.run();
+  assert.equal(m3.stage, "published", m3.error);
+  // A reused PR URL matching meta.last.pr must still promote the newer pending CID (not short-circuit).
+  const dbRec = new DatabaseSync(join(pRec2.dir, "catalog.sqlite"));
+  dbRec
+    .prepare("UPDATE meta SET last_json = ? WHERE id = 1")
+    .run(JSON.stringify({ ...m3.last!, pr: m3.pending!.pr }));
+  dbRec.close();
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m3,
+    last: { ...m3.last!, pr: m3.pending!.pr },
+  });
+  pRec2.atlas.setPrStatus(m3.pending!.pr, "merged");
+  const m3Merged = await pRec2.compact();
+  assert.equal(m3Merged.pending, undefined);
+  assert.equal(m3Merged.last?.cid, m3.pending!.cid);
+
+  // Stale catalog backup restored after ingesting B (before commitNewestCar) fails closed and keeps cars/B.car and out/.
+  const pBack = await makePublisher(t);
+  await pBack.seed("100", "100=one");
+  const b1 = await pBack.run();
+  pBack.atlas.setPrStatus(b1.pending!.pr, "merged");
+  await pBack.compact();
+  await pBack.seed("200", "200=two");
+  let backup!: Buffer;
+  pBack.hooks.beforeRun = async (_svc, _key, name) => {
+    if (name === "build-snapshot")
+      backup = await readFile(join(pBack.dir, "catalog.sqlite"));
+  };
+  pBack.network.offline = true;
+  const b2Failed = await pBack.run();
+  delete pBack.hooks.beforeRun;
+  assert.equal(b2Failed.stage, "failed");
+  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+  await writeFile(join(pBack.dir, "catalog.sqlite"), backup);
+  pBack.network.offline = false;
+  const b2Blocked = await pBack.run();
+  assert.equal(b2Blocked.stage, "blocked");
+  assert.match(b2Blocked.error!, /latest build CAR/);
+  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+  assert.ok(existsSync(join(pBack.dir, "out", "pinal-county.car")));
+
+  // Foreign-CID resolution clears pending and replays idempotently after pending_json is gone.
+  const pFor = await makePublisher(t);
+  await pFor.seed("100", "100=one");
+  const forV1 = await pFor.run();
+  pFor.atlas.setPrStatus(forV1.pending!.pr, "merged");
+  pFor.atlas.pages.get("counties/AZ/pinal.json")!.groups.county.cid =
+    "baguforeigncid";
+  const forId = "SharedPublisher::04021~county";
+  const savedFor = structuredClone(pFor.h.stores.get(forId)!);
+  const resolved = await pFor.compact();
+  assert.equal(resolved.pending, undefined);
+  pFor.h.stores.set(forId, savedFor);
+  const replayed = await pFor.compact();
+  assert.equal(replayed.pending, undefined);
+
+  // 2. Closed PR during a paused ingest after a pin switch clears pending and syncs counts.activeSlots.
+  const p2 = await makePublisher(t);
+  await p2.seed("100", "100=one");
+  const v1 = await p2.run();
+  assert.equal(v1.counts.activeSlots, 1);
+  const countyDb = new DatabaseSync(join(p2.root, "counties", "04021.sqlite"));
+  countyDb.exec("DELETE FROM publications");
+  countyDb.close();
+  await p2.repin(COMMIT_B, ["parcel_identifier"]);
+  const seeded = await seedValidatedOutput({
+    root: p2.root,
+    recordKey: "200",
+    payload: "200=two",
+    runId: "200=two",
+    configCommit: COMMIT_B,
+    generation: p2.cfg.counties.pinal.generation,
+  });
+  addUnplanned(p2.root, seeded);
+  const paused = await p2.run();
+  assert.equal(paused.stage, "ingesting");
+  assert.equal(paused.pending?.pr, v1.pending!.pr);
+  assert.equal(paused.counts.activeSlots, 2);
+  p2.atlas.setPrStatus(v1.pending!.pr, "closed");
+  const afterClose = await p2.compact();
+  assert.equal(afterClose.stage, "ingesting");
+  assert.equal(afterClose.pending, undefined);
+  assert.equal(afterClose.counts.activeSlots, 1);
+
+  // 3. Missing ATLAS_GITHUB_TOKEN stays inside durable step boundaries on compact, execute, and replay.
+  const prevToken = process.env.ATLAS_GITHUB_TOKEN;
+  t.after(() => {
+    if (prevToken === undefined) delete process.env.ATLAS_GITHUB_TOKEN;
+    else process.env.ATLAS_GITHUB_TOKEN = prevToken;
+  });
+  delete process.env.ATLAS_GITHUB_TOKEN;
+
+  const root = await tmpRoot(t, "no-token-compact-");
+  const list = join(root, "list.csv");
+  await writeFile(list, "parcel_id\n100\n");
+  const hooks: HarnessHooks = {};
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(list),
+    fakePublishCli(p.report).cli,
+    hooks,
+  );
+  t.after(() => runtime.close());
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+
+  const pub = ["SharedPublisher", "04021~county"] as const;
+  const id = pub.join("::");
+  h.stores.set(id, new Map([["status", first]]));
+
+  // Compact with pending PR and missing token must not throw out of the exclusive handler.
+  await h.invoke(...pub, "compact", {});
+  const cStatus = await h.invoke<SharedPublisherStatus>(...pub, "status");
+  assert.equal(cStatus.pending?.pr, first.pending!.pr);
+
+  // Execute with pending PR and missing token records Blocked via durable step instead of throwing.
+  const rStatus = await h.invoke<SharedPublisherStatus>(...pub, "run", {});
+  assert.equal(rStatus.stage, "blocked");
+  assert.match(rStatus.error!, /ATLAS_GITHUB_TOKEN/);
+
+  // Replaying an already-journaled check-pending-pr step does not construct atlasClient at all.
+  h.stores.get(id)!.set("status", first);
+  hooks.journal = new Map([
+    [`${id}::check-pending-pr`, { ok: true, outcome: "open" }],
+  ]);
+  await h.invoke(...pub, "compact", {});
+  delete hooks.journal;
+
+  // Idle compact (no pending PR, no catalog) never constructs atlasClient either.
+  h.stores.get(id)!.set("status", { ...first, pending: undefined });
+  await h.invoke(...pub, "compact", {});
 });

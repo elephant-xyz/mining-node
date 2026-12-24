@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
@@ -415,32 +416,33 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
   ]);
 });
 
+async function seedCatalog(catalog: SharedPublisherCatalog, count: number) {
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+  for (let i = 0; i < count; i++) {
+    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
+      sha256: "a".repeat(64),
+      bytes: 100 + i,
+    };
+  }
+  catalog.saveLegacyAdoption({ adoption: { checked: true }, legacyRecords });
+  await catalog.switchPin(COMMIT_A);
+  catalog.ingestPage({
+    pageOffset: 0,
+    pageLength: count,
+    items: Array.from({ length: count }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+}
+
 test("forEachSlot and forEachLegacyRecord support bounded concurrency with deterministic error handling and drained in-flight work", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "catalog-bounded-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const catalog = (await SharedPublisherCatalog.open(dir))!;
   t.after(() => catalog.close());
 
-  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
-  for (let i = 0; i < 12; i++) {
-    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
-      sha256: "a".repeat(64),
-      bytes: 100 + i,
-    };
-  }
-  catalog.saveLegacyAdoption({
-    adoption: { checked: true },
-    legacyRecords,
-  });
-  await catalog.switchPin(COMMIT_A);
-  catalog.ingestPage({
-    pageOffset: 0,
-    pageLength: 12,
-    items: Array.from({ length: 12 }, (_, i) => ({
-      idx: i,
-      slot: makeSyntheticWork(i, COMMIT_A, 1),
-    })),
-  });
+  await seedCatalog(catalog, 12);
 
   // 1. Bounded parallelism on forEachSlot: reaches limit 4, never exceeds 4, visits all 12.
   let active = 0;
@@ -522,4 +524,131 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
   );
   assert.equal(legacyPeak, 4);
   assert.equal(seenLegacy.size, 12);
+});
+
+test("retireTakenZips and retireReplaced support bounded concurrency without marking failed chunks done", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-retire-bounded-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+
+  await seedCatalog(catalog, 4);
+  const {
+    snapshotHash,
+    totalRecords: slotCount,
+    changedCount,
+  } = await catalog.computeSnapshotSummary();
+  catalog.carBuilds("scope");
+  await catalog.commitNewestCar(
+    { cid: "newest-1", records: 8, atlasCid: null },
+    { snapshotHash, configCommit: COMMIT_A, slotCount, changedCount },
+    1000,
+  );
+
+  // Failure during concurrent retirement leaves hasTakenZips() true.
+  await assert.rejects(
+    catalog.retireTakenZips(
+      async () => {
+        throw Error("boom");
+      },
+      async () => {},
+      4,
+    ),
+    /boom/,
+  );
+  assert.equal(catalog.hasTakenZips(), true);
+
+  // Bounded concurrency reaches 4 and marks all 8 entries retired once complete.
+  let active = 0;
+  let peak = 0;
+  let retired = 0;
+  const track = async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    retired++;
+    active--;
+  };
+  await catalog.retireTakenZips(track, track, 4);
+  assert.equal(peak, 4);
+  assert.equal(retired, 8);
+  assert.equal(catalog.hasTakenZips(), false);
+
+  // Also verify retireReplaced bounds concurrency, drains on failure, and keeps failed chunks queued.
+  const dir2 = await mkdtemp(join(tmpdir(), "catalog-retire-replaced-"));
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  const cat2 = (await SharedPublisherCatalog.open(dir2))!;
+  t.after(() => cat2.close());
+  cat2.saveLegacyAdoption({ adoption: { checked: true } });
+  for (const [commit, ver] of [
+    [COMMIT_A, 1],
+    [COMMIT_B, 2],
+  ] as const) {
+    await cat2.switchPin(commit);
+    cat2.ingestPage({
+      pageOffset: 0,
+      pageLength: 6,
+      items: Array.from({ length: 6 }, (_, i) => ({
+        idx: i,
+        slot: makeSyntheticWork(i, commit, ver),
+      })),
+    });
+    const s = await cat2.computeSnapshotSummary();
+    if (ver === 2)
+      cat2.carBuilds("scope").record("cid-v2", s.snapshotHash, true);
+    await cat2.recoverPublishedFromEffective({
+      cid: `cid-v${ver}`,
+      pr: `pr/${ver}`,
+      snapshotHash: s.snapshotHash,
+      configCommit: commit,
+      slotCount: 6,
+      publishedAt: ver * 1000,
+    });
+  }
+
+  // A malformed replacement row fails before starting deletions, leaving nothing in flight.
+  const corruptDb = cat2["db"];
+  const origJson = corruptDb
+    .prepare(
+      "SELECT work_id, record_json FROM replaced_works ORDER BY work_id LIMIT 1 OFFSET 1",
+    )
+    .get() as { work_id: string; record_json: string };
+  corruptDb
+    .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
+    .run("{not-json", origJson.work_id);
+  retired = 0;
+  await assert.rejects(cat2.retireReplaced("cid-v2", track, 3));
+  assert.equal(retired, 0);
+  corruptDb
+    .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
+    .run(origJson.record_json, origJson.work_id);
+
+  // Synchronous throw on a sibling drains already-started deletions before rejecting.
+  let inFlight = 0;
+  let callIndex = 0;
+  await assert.rejects(
+    cat2.retireReplaced(
+      "cid-v2",
+      () => {
+        if (++callIndex === 2) throw Error("boom-replaced");
+        inFlight++;
+        return yieldImmediate().then(() => {
+          inFlight--;
+        });
+      },
+      3,
+    ),
+    /boom-replaced/,
+  );
+  assert.equal(inFlight, 0);
+
+  peak = 0;
+  await cat2.retireReplaced("cid-v2", track, 3);
+  assert.equal(peak, 3);
+  assert.equal(retired, 6);
+  await cat2.retireReplaced(
+    "cid-v2",
+    async () => assert.fail("already retired"),
+    3,
+  );
 });
