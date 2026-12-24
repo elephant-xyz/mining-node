@@ -1697,7 +1697,7 @@ export function sharedPublisher(deps: {
     // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
     // After a restart the files in out/ may belong to another build.
     let filesReady = false;
-    const buildSnapshot = async (updateWaiting = false) => {
+    const buildSnapshot = async () => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
@@ -1849,6 +1849,7 @@ export function sharedPublisher(deps: {
               records: summary.totalRecords,
               snapshotHash: summary.snapshotHash,
               cid: same.cid,
+              carRecords: same.cid === newest?.cid ? newest.records : undefined,
               pending: undefined as SharedPublishPending | undefined,
               ...("pr" in same && same.pr ? { pr: same.pr } : {}),
             },
@@ -2051,7 +2052,7 @@ export function sharedPublisher(deps: {
               path: string,
               ref: { sha256: string; bytes: number },
             ) => {
-              if (mode === "effective" && !adopt) return;
+              if (!identity) return;
               const { sha256, bytes } = await inspectArtifactFile(path);
               if (sha256 !== ref.sha256 || bytes !== ref.bytes)
                 throw new ArtifactIntegrityError("Damaged ZIP " + path);
@@ -2194,7 +2195,7 @@ export function sharedPublisher(deps: {
           // that came later wait for the next version.
           const waiting =
             newest &&
-            (!changes || (newest.uploadStarted && !updateWaiting)) &&
+            (!changes || newest.uploadStarted) &&
             !effectiveDryRun &&
             newest.cid !== meta.pending?.cid &&
             newest.cid !== meta.last?.cid
@@ -2318,15 +2319,12 @@ export function sharedPublisher(deps: {
                   ? {
                       identity,
                       base,
-                      inputs:
-                        adopt && !base?.rebuilt
-                          ? {
-                              records: base
-                                ? Math.max(recordsIn(base.cid), published)
-                                : 0,
-                              changes,
-                            }
-                          : undefined,
+                      inputs: base?.rebuilt ?? {
+                        records: base
+                          ? Math.max(recordsIn(base.cid), published)
+                          : 0,
+                        changes,
+                      },
                       manifest: plan.rankedGroups?.includes(publicationGroup)
                         ? { county: plan.scriptCounty, group: publicationGroup }
                         : undefined,
@@ -2478,11 +2476,6 @@ export function sharedPublisher(deps: {
             car,
             newest: adopt,
             pinCursor,
-            ingested: {
-              pinCursor: meta.pinCursor,
-              ingestedWorks: meta.ingestedWorks,
-              activeSlots: meta.activeSlots,
-            },
             tablesDir,
             atlasPath,
             updatedContent: JSON.stringify(updated, null, 2) + "\n",
@@ -2530,31 +2523,29 @@ export function sharedPublisher(deps: {
       pinCursor: b.pinCursor ?? s.pinCursor,
     });
 
-    if (buildStep.action !== "ready-to-upload") {
-      if (buildStep.action !== "empty" && "cid" in buildStep && buildStep.cid)
-        s.lastBuild = buildProof(buildStep);
-      if (buildStep.action === "recovered-published") {
-        s.last = buildStep.last;
-        s.counts.publishedSlots = buildStep.publishedSlots;
+    type Build = Awaited<ReturnType<typeof buildSnapshot>>;
+    type ReadyBuild = Extract<Build, { action: "ready-to-upload" }>;
+    const finishWithoutUpload = (build: Exclude<Build, ReadyBuild>) => {
+      if (build.action !== "empty" && "cid" in build && build.cid)
+        s.lastBuild = buildProof(build);
+      if (build.action === "recovered-published") {
+        s.last = build.last;
+        s.counts.publishedSlots = build.publishedSlots;
         return succeed(ctx, s, "unchanged", at);
       }
-      if ("pending" in buildStep && buildStep.pending) {
-        s.pending = buildStep.pending;
-        s.counts.pendingSlots = buildStep.pending.slotCount;
+      if ("pending" in build && build.pending) {
+        s.pending = build.pending;
+        s.counts.pendingSlots = build.pending.slotCount;
       }
-      return succeed(ctx, s, buildStep.action, at);
-    }
+      return succeed(ctx, s, build.action, at);
+    };
+    if (buildStep.action !== "ready-to-upload")
+      return finishWithoutUpload(buildStep);
 
-    const saveBuild = (build: typeof buildStep) => {
+    const saveBuild = (build: ReadyBuild) => {
       if (build.reconciled?.last) {
         s.last = build.reconciled.last;
         s.counts.publishedSlots = build.reconciled.publishedSlots;
-      }
-      // A waiting CAR also takes outputs that came after the ingest above.
-      if (build.ingested) {
-        const { pinCursor, ...counts } = build.ingested;
-        s.pinCursor = pinCursor;
-        Object.assign(s.counts, counts);
       }
       s.lastBuild = buildProof(build);
       s.buildBase = build.expectedAtlasCid ?? null;
@@ -2591,14 +2582,21 @@ export function sharedPublisher(deps: {
       const queuedAt = Date.now();
       return runUploadLimited(buildStep.car, async () => {
         attemptSignal?.throwIfAborted();
-        let update: typeof buildStep | undefined;
+        // A waiting CAR also takes outputs that came after the ingest above.
+        let update:
+          | {
+              build: Build;
+              pinCursor: number;
+              counts: { ingestedWorks: number; activeSlots: number };
+            }
+          | undefined;
         if (buildStep.newest) {
           const waited = Date.now() - queuedAt >= UPDATE_WAITING_MS;
           const takeNew = await openCatalog(
             expectedProgress(s),
             async (catalog) => {
               // A file whose upload failed before goes out as it is.
-              if (!catalog.startUpload(buildStep.cid) || !waited) return false;
+              if (!waited || catalog.newestCar()?.uploadStarted) return false;
               const total = await countKeptOutputs(
                 listDb,
                 plan,
@@ -2615,13 +2613,21 @@ export function sharedPublisher(deps: {
           if (takeNew || !filesReady) {
             // ponytail: the lane stands still while this builds. Let the next
             // in line build during the upload before it if that costs too much.
-            const next = await buildSnapshot(takeNew);
-            if (next.action !== "ready-to-upload")
-              throw Error("Atlas changed while the CAR waited; retrying");
-            update = next;
+            const build = await buildSnapshot();
+            const { pinCursor, ingestedWorks, activeSlots } = await openCatalog(
+              expectedProgress(s),
+              async (catalog) => catalog.readMeta(),
+            );
+            update = {
+              build,
+              pinCursor,
+              counts: { ingestedWorks, activeSlots },
+            };
           }
         }
-        const ready = update ?? buildStep;
+        const ready = update?.build ?? buildStep;
+        if (ready.action !== "ready-to-upload")
+          return { ok: true as const, mined: undefined, update };
         attemptSignal?.throwIfAborted();
         return openCatalog(expectedProgress(s), async (catalog) => {
           const { cli } = await deps.resolve();
@@ -2651,7 +2657,12 @@ export function sharedPublisher(deps: {
       });
     });
     const update = "update" in uploadStep ? uploadStep.update : undefined;
-    if (update) saveBuild(update);
+    const ready = update?.build ?? buildStep;
+    if (update) {
+      s.pinCursor = update.pinCursor;
+      Object.assign(s.counts, update.counts);
+      if (ready.action === "ready-to-upload") saveBuild(ready);
+    }
 
     if (!uploadStep.ok)
       return recordFailure(
@@ -2663,7 +2674,7 @@ export function sharedPublisher(deps: {
         { updateAttempt: true, scheduleRetry: true },
       );
 
-    const ready = update ?? buildStep;
+    if (ready.action !== "ready-to-upload") return finishWithoutUpload(ready);
     s.counts.uploadedSlots = ready.records;
     s.lastUpload = {
       snapshotHash: ready.snapshotHash,

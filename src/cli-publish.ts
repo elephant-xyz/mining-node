@@ -113,24 +113,29 @@ type CarDelta = {
   protected?: number;
 };
 
-export async function buildGroupCar(o: {
+type CarTarget = {
   cli: Cli;
-  groupDir: string;
   outDir: string;
   state: string;
   county: string;
   fips: string;
   groupKey: string;
   page: CountyPage | null;
-  incremental?: {
-    identity: string[];
-    base?: CarBase;
-    // What a CAR that replaces its ZIPs must account for: the records in the
-    // base and the changed ZIPs. A rebuilt base brings its own.
-    inputs?: { records: number; changes: number };
-    manifest?: { county: string; group: string };
-  };
-}) {
+};
+
+export async function buildGroupCar(
+  o: CarTarget & {
+    groupDir: string;
+    incremental?: {
+      identity: string[];
+      base?: CarBase;
+      // What the CAR must account for, as it replaces its ZIPs: the records in
+      // the base and the changed ZIPs.
+      inputs?: { records: number; changes: number };
+      manifest?: { county: string; group: string };
+    };
+  },
+) {
   const run = async (step: string, args: string[]) => {
     const res = await o.cli(args);
     if (!res.ok) throw Error(`${step} failed: ` + short(res.report));
@@ -249,16 +254,7 @@ export async function buildGroupCar(o: {
 }
 
 /** Writes the tables of a finished CAR and its entry on the Atlas page. */
-export async function exportGroupCar(o: {
-  cli: Cli;
-  car: string;
-  outDir: string;
-  state: string;
-  county: string;
-  fips: string;
-  groupKey: string;
-  page: CountyPage | null;
-}) {
+export async function exportGroupCar(o: CarTarget & { car: string }) {
   const { car } = o;
   const tablesDir = join(o.outDir, "tables");
   const atlasPage = join(

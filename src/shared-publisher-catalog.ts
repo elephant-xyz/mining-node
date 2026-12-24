@@ -609,14 +609,11 @@ export class SharedPublisherCatalog {
     }
   }
 
-  /** Whether this is the first upload of the newest CAR. */
-  startUpload(cid: string): boolean {
-    const { changes } = this.db
-      .prepare(
-        "UPDATE newest_car SET upload_started = 1 WHERE cid = ? AND upload_started = 0",
-      )
+  /** From now until its proposal the newest CAR goes out as it is. */
+  startUpload(cid: string) {
+    this.db
+      .prepare("UPDATE newest_car SET upload_started = 1 WHERE cid = ?")
       .run(cid);
-    return changes === 1;
   }
 
   /** Whether ZIPs may be left of records that are in the newest CAR. */
@@ -1333,8 +1330,12 @@ export class SharedPublisherCatalog {
               .run(JSON.stringify(pending));
           }
         });
-        await this.clearAttempts();
+        // The newest CAR may be proposed again under another configuration.
+        const newest = this.newestCar()?.cid;
+        await this.clearAttempts({ exceptCid: newest });
         this.tx(() => {
+          if (newest === op.cid)
+            this.db.exec("UPDATE newest_car SET upload_started = 0");
           this.setOp(null);
           this.syncActiveSlotsCount();
         });

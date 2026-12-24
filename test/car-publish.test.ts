@@ -2123,3 +2123,117 @@ test("the status covers the records a waiting CAR took, also if its upload fails
   const s = await run();
   assert.equal(s.pending!.cid, failed.lastBuild!.cid, s.error);
 });
+
+test("a change left out of a CAR built before the first newest one is blocked too", async (t) => {
+  const { cfg, seed, run, atlas, faults, dir } = await makePublisher(t);
+  keepZips(cfg);
+  await seed("100", "100=one");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await seed("200", "200=two");
+  assert.equal((await run()).stage, "published");
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  // The open proposal still keeps the first newest CAR away.
+  const changed = await seed("100", "100=changed");
+  await seed("300", "300=three");
+  faults.protect = "100=changed";
+  const blocked = await run();
+  assert.equal(blocked.stage, "blocked", blocked.error);
+  assert.match(blocked.error!, /leaves out 1 changed records/);
+  assert.ok(existsSync(changed));
+  delete faults.protect;
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(
+    await readCar(dir, s.pending!.cid),
+    "100=changed,200=two,300=three",
+  );
+});
+
+test("a restart right after the proposal of an older file does not lose that proposal", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  await p.seed("200", "200=two");
+  p.network.offline = true;
+  const { cid } = (await p.run()).lastBuild!;
+  p.network.offline = false;
+  await p.seed("300", "300=three");
+  const resume = await crashedPass(p, "afterRun", "propose-pr");
+  const s = await resume();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.pending!.cid, cid);
+  assert.equal(s.pending!.slotCount, 2);
+  p.atlas.setPrStatus(s.pending!.pr, "merged");
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.last!.cid, cid);
+  assert.equal(next.pending!.slotCount, 3);
+});
+
+test("a file proposed again under a version that makes no records still counts its own", async (t) => {
+  const { seed, run, repin, report, atlas, mined } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "closed");
+  const { transforms, publications } = report;
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  const again = await run();
+  assert.equal(again.pending!.cid, first.cid, again.error);
+  assert.equal(again.pending!.slotCount, 1);
+  atlas.setPrStatus(again.pending!.pr, "merged");
+  await run();
+  Object.assign(report, { transforms, publications });
+  await repin(COMMIT_A, ["parcel_identifier"]);
+  const back = await run();
+  assert.equal(back.stage, "unchanged", back.error);
+  assert.equal(back.counts.publishedSlots, 1);
+  assert.equal((await mined())!.published, 1);
+});
+
+test("a waiting CAR whose update failed is still updated before its upload", async (t) => {
+  const { seed, run, hooks, faults, uploads, dir } = await makePublisher(t);
+  await seed("100", "100=one");
+  hooks.beforeRun = async (_service, _key, name) => {
+    if (name !== "upload-artifacts") return;
+    delete hooks.beforeRun;
+    await seed("200", "200=two");
+    faults.crashAt = "hash+";
+  };
+  slowUploads(t);
+  const failed = await run();
+  assert.match(failed.error!, /crash/);
+  assert.equal(uploads.length, 0);
+  delete faults.crashAt;
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(await readCar(dir, s.pending!.cid), "100=one,200=two");
+});
+
+for (const state of ["open", "merged"] as const)
+  test(`a waiting CAR whose update equals the ${state} proposal needs no upload`, async (t) => {
+    const { seed, run, hooks, uploads, atlas } = await makePublisher(t);
+    await seed("100", "100=one");
+    const { pr, cid } = (await run()).pending!;
+    atlas.setPrStatus(pr, state);
+    await seed("100", "100=two");
+    hooks.beforeRun = async (_service, _key, name) => {
+      if (name !== "upload-artifacts") return;
+      delete hooks.beforeRun;
+      await seed("100", "100=one", 1);
+    };
+    slowUploads(t);
+    const s = await run();
+    assert.equal(s.stage, "unchanged", s.error);
+    assert.equal(s.error, undefined);
+    assert.equal((state === "open" ? s.pending : s.last)!.cid, cid);
+    assert.equal(uploads.length, 2);
+    assert.deepEqual(
+      [s.pinCursor, s.lastBuild!.pinCursor, s.lastBuild!.records],
+      [3, 3, 1],
+    );
+    const idle = await run();
+    assert.equal(idle.stage, "unchanged", idle.error);
+    assert.equal(idle.lastBuild!.records, 1);
+  });
