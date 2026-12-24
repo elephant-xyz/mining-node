@@ -416,32 +416,33 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
   ]);
 });
 
+async function seedCatalog(catalog: SharedPublisherCatalog, count: number) {
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+  for (let i = 0; i < count; i++) {
+    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
+      sha256: "a".repeat(64),
+      bytes: 100 + i,
+    };
+  }
+  catalog.saveLegacyAdoption({ adoption: { checked: true }, legacyRecords });
+  await catalog.switchPin(COMMIT_A);
+  catalog.ingestPage({
+    pageOffset: 0,
+    pageLength: count,
+    items: Array.from({ length: count }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+}
+
 test("forEachSlot and forEachLegacyRecord support bounded concurrency with deterministic error handling and drained in-flight work", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "catalog-bounded-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const catalog = (await SharedPublisherCatalog.open(dir))!;
   t.after(() => catalog.close());
 
-  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
-  for (let i = 0; i < 12; i++) {
-    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
-      sha256: "a".repeat(64),
-      bytes: 100 + i,
-    };
-  }
-  catalog.saveLegacyAdoption({
-    adoption: { checked: true },
-    legacyRecords,
-  });
-  await catalog.switchPin(COMMIT_A);
-  catalog.ingestPage({
-    pageOffset: 0,
-    pageLength: 12,
-    items: Array.from({ length: 12 }, (_, i) => ({
-      idx: i,
-      slot: makeSyntheticWork(i, COMMIT_A, 1),
-    })),
-  });
+  await seedCatalog(catalog, 12);
 
   // 1. Bounded parallelism on forEachSlot: reaches limit 4, never exceeds 4, visits all 12.
   let active = 0;
@@ -531,23 +532,7 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   const catalog = (await SharedPublisherCatalog.open(dir))!;
   t.after(() => catalog.close());
 
-  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
-  for (let i = 0; i < 4; i++) {
-    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
-      sha256: "a".repeat(64),
-      bytes: 100 + i,
-    };
-  }
-  catalog.saveLegacyAdoption({ adoption: { checked: true }, legacyRecords });
-  await catalog.switchPin(COMMIT_A);
-  catalog.ingestPage({
-    pageOffset: 0,
-    pageLength: 4,
-    items: Array.from({ length: 4 }, (_, i) => ({
-      idx: i,
-      slot: makeSyntheticWork(i, COMMIT_A, 1),
-    })),
-  });
+  await seedCatalog(catalog, 4);
   const summary = await catalog.computeSnapshotSummary();
   catalog.carBuilds("scope");
   await catalog.commitNewestCar(
@@ -632,17 +617,9 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   corruptDb
     .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
     .run("{not-json", origJson.work_id);
-  let startedOnCorrupt = 0;
-  await assert.rejects(
-    cat2.retireReplaced(
-      "cid-v2",
-      async () => {
-        startedOnCorrupt++;
-      },
-      3,
-    ),
-  );
-  assert.equal(startedOnCorrupt, 0);
+  retired = 0;
+  await assert.rejects(cat2.retireReplaced("cid-v2", track, 3));
+  assert.equal(retired, 0);
   corruptDb
     .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
     .run(origJson.record_json, origJson.work_id);
@@ -667,7 +644,6 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   assert.equal(inFlight, 0);
 
   peak = 0;
-  retired = 0;
   await cat2.retireReplaced("cid-v2", track, 3);
   assert.equal(peak, 3);
   assert.equal(retired, 6);

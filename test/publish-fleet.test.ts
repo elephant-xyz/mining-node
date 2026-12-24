@@ -469,6 +469,22 @@ test("passes that pile up shrink to one while work goes on being finished", asyn
   assert.equal(waiting.length, 1);
 });
 
+async function pendingRelease(
+  t: import("node:test").TestContext,
+  root: string,
+) {
+  const prev = process.env.MINING_RELEASES;
+  t.after(() => {
+    if (prev === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = prev;
+  });
+  const releases = join(root, "releases");
+  await mkdir(releases, { recursive: true });
+  await writeFile(join(releases, "pending"), "0.1.999");
+  process.env.MINING_RELEASES = releases;
+  return releases;
+}
+
 async function publishCapSetup(
   t: import("node:test").TestContext,
   prefix: string,
@@ -645,15 +661,7 @@ test("HarvestFleet caps concurrent publish dispatches, honors overrides and fals
 
   // Uncommitted upgrade (`MINING_RELEASES/pending`) stays on the legacy replay path
   // so rollback never diverges; once `pending` clears, capped dispatch resumes.
-  const prevReleases = process.env.MINING_RELEASES;
-  t.after(() => {
-    if (prevReleases === undefined) delete process.env.MINING_RELEASES;
-    else process.env.MINING_RELEASES = prevReleases;
-  });
-  const releases = join(root, "releases");
-  await mkdir(releases, { recursive: true });
-  await writeFile(join(releases, "pending"), "0.1.999");
-  process.env.MINING_RELEASES = releases;
+  const releases = await pendingRelease(t, root);
   setCap(2);
   const pendingCtx = fakeFleet("studio", {});
   await fleet.reconcile(pendingCtx);
@@ -860,27 +868,21 @@ test("HarvestFleet dispatches SharedPublisher.compact independently of publishCo
   ctx.sent.length = 0;
   await fleet.reconcile(ctx);
   assert.deepEqual(sentKeys("compact"), []);
+  for (const pubKey of sentKeys("nudge")) {
+    await fleet.sharedPublishDone(ctx, { pubKey, again: false });
+  }
 
   cfg.counties.pinal.publish!.dryRun = true;
   ctx.tick(240_000);
   ctx.sent.length = 0;
   await fleet.reconcile(ctx);
-  assert.deepEqual(sentKeys("compact"), [
-    "12057~county",
-    "12057~sales_history",
-  ]);
+  // Pinal is dryRun; 12057~sales_history compacts while deferred 12057~county takes its publish turn.
+  assert.deepEqual(sentKeys("compact"), ["12057~sales_history"]);
+  assert.ok(sentKeys("nudge").includes("12057~county"));
   cfg.counties.pinal.publish!.dryRun = false;
 
   // Uncommitted upgrade (MINING_RELEASES/pending) must never dispatch compact.
-  const prevReleases = process.env.MINING_RELEASES;
-  t.after(() => {
-    if (prevReleases === undefined) delete process.env.MINING_RELEASES;
-    else process.env.MINING_RELEASES = prevReleases;
-  });
-  const releases = join(root, "releases");
-  await mkdir(releases, { recursive: true });
-  await writeFile(join(releases, "pending"), "0.1.999");
-  process.env.MINING_RELEASES = releases;
+  const releases = await pendingRelease(t, root);
   const pendingCtx = fakeFleet("studio", {});
   await fleet.reconcile(pendingCtx);
   assert.deepEqual(
@@ -933,6 +935,33 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
           otherNudges.map((s) => s.key),
           ["04021~tax"],
         );
+        // Simulate 151s publish turns across multiple cycles (>5m total wait for County):
+        // deferred County must get priority over its next compaction and receive publish turns.
+        await fleet.sharedCompactDone(ctx, {
+          pubKey: "04021~county",
+          lease: (compactCall!.input as { lease?: number }).lease,
+        });
+        const pubCounts = new Map<string, number>([["04021~tax", 1]]);
+        let activePub = "04021~tax";
+        for (let turn = 0; turn < 11; turn++) {
+          ctx.tick(151_000);
+          await fleet.sharedPublishDone(ctx, {
+            pubKey: activePub,
+            again: false,
+          });
+          ctx.sent.length = 0;
+          await fleet.reconcile(ctx);
+          const nextCompact = ctx.sent.find((s) => s.method === "compact");
+          if (nextCompact)
+            await fleet.sharedCompactDone(ctx, {
+              pubKey: nextCompact.key,
+              lease: (nextCompact.input as { lease?: number }).lease,
+            });
+          const nextPub = ctx.sent.find((s) => s.method === "nudge")!;
+          activePub = nextPub.key;
+          pubCounts.set(activePub, (pubCounts.get(activePub) ?? 0) + 1);
+        }
+        assert.ok((pubCounts.get("04021~county") ?? 0) >= 2);
         break;
       }
       // On poll 1, simulate a slow compaction (>5m): cooldown starts at completion so publish still runs next.

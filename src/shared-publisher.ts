@@ -1053,13 +1053,22 @@ export function sharedPublisher(deps: {
   }> {
     const { county, groupKey: gKey, publish } = assignment;
     const activeSlots = () => catalog.readMeta().activeSlots;
+    const meta = catalog.readMeta();
+    const alreadyPromoted = !meta.pending && meta.last?.pr === pendingRef.pr;
+    if (
+      meta.pending
+        ? meta.pending.cid !== pendingRef.cid
+        : prStatus === "merged" && !alreadyPromoted
+    )
+      throw new Blocked(
+        "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
+      );
     if (prStatus === "closed") {
       if (!options?.keepAttemptCid) await catalog.clearPending();
       return { outcome: "closed", activeSlots: activeSlots() };
     }
     const page = await atlas.page(publish.atlasRepo, atlasPath);
     const liveCid = page?.groups?.[gKey]?.cid;
-    const meta = catalog.readMeta();
     if (liveCid && meta.pending?.cid === liveCid) {
       const promoted = await catalog.promotePendingToPublished(
         now,
@@ -1361,7 +1370,7 @@ export function sharedPublisher(deps: {
     const compacted = await step("compact-storage", async () => {
       const gc = garbageCollectionConfig(await deps.load());
       if (!publicationStorage(gc).cleanBuildFiles) return { ok: true as const };
-      if (!(await lstat(catalogDbPath(work)).catch(() => null)))
+      if (!(await lstatOrNull(catalogDbPath(work))))
         return { ok: true as const };
       await verifyBeforeSideEffect(assignment, true);
       await withCatalog(
@@ -3024,14 +3033,8 @@ export function sharedPublisher(deps: {
       );
 
       if (preCheck.kind === "reconciled") {
-        return {
-          ok: true as const,
-          action: "reconciled" as const,
-          outcome: preCheck.outcome,
-          last: preCheck.last,
-          publishedSlots: preCheck.publishedSlots,
-          activeSlots: preCheck.activeSlots,
-        };
+        const { kind: action, ...result } = preCheck;
+        return { ok: true as const, action, ...result };
       }
 
       await verifyBeforeSideEffect(assignment, true, ready.foreign);

@@ -26,7 +26,6 @@ import {
   cliFlag,
   COMMIT_A,
   COMMIT_B,
-  PINAL,
   writeOwner,
   writePublications,
   fakeAtlas,
@@ -295,13 +294,8 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
   const key = "04021~" + gKey;
   const run = () =>
     h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", {});
-  const status = async () =>
-    (await h.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      key,
-      "status",
-      {},
-    ))!;
+  const status = () =>
+    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "status");
   const compact = async (input: SharedCompactInput = {}) => {
     await h.invoke("SharedPublisher", key, "compact", input);
     return status();
@@ -2586,15 +2580,14 @@ test("compact confirms a merged PR and prunes superseded CARs without building o
 const addUnplanned = (
   root: string,
   seeded: Awaited<ReturnType<typeof seedValidatedOutput>>,
-  prefix: string,
 ) =>
   writePublications(
     root,
     Array.from({ length: 4000 }, (_, i) => {
       const producer = { ...seeded.output.producer, transformId: "unplanned" };
-      const inputArchiveId = "s-" + sha256(`${prefix}-${i}`);
+      const inputArchiveId = "s-" + sha256(String(i));
       const location = transformArtifactKey({
-        ...PINAL,
+        ...seeded.output.county,
         ...seeded.output,
         ...producer,
         inputArchiveId,
@@ -2627,7 +2620,7 @@ test("compact reclaims superseded CARs and confirmed ZIPs while a group is pause
     payload: "300=three",
     runId: "300=three",
   });
-  addUnplanned(p.root, seeded, "ingest");
+  addUnplanned(p.root, seeded);
 
   Reflect.deleteProperty(p.cfg, "garbageCollection");
   const ingesting = await p.run();
@@ -2736,11 +2729,6 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   await p.seed("100", "100=one");
   const first = await p.run();
   const db1 = new DatabaseSync(join(p.dir, "catalog.sqlite"));
-  const origPending = (
-    db1.prepare("SELECT pending_json FROM meta WHERE id = 1").get() as {
-      pending_json: string;
-    }
-  ).pending_json;
   db1.exec("UPDATE meta SET pending_json = NULL WHERE id = 1");
   await writeFile(join(p.dir, "cars", "bagustale.car"), "100=one");
   const beforeMissing = await carNames(p.dir);
@@ -2748,14 +2736,22 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   await p.compact();
   assert.deepEqual(await carNames(p.dir), beforeMissing);
 
-  // 1b. A stale catalog whose pending_json names an earlier CID than Restate must also
-  // fail closed and never prune Restate's newer pending CAR.
+  // 1b. A stale catalog whose pending_json names an earlier CID than Restate must fail closed
+  // across open, closed, and merged PRs (even when lastBuild differs) without mutating stores or CARs.
   db1
     .prepare("UPDATE meta SET pending_json = ? WHERE id = 1")
-    .run(JSON.stringify({ ...JSON.parse(origPending), cid: "baguoldcar" }));
+    .run(JSON.stringify({ ...first.pending!, cid: "baguoldcar" }));
   db1.close();
-  await p.compact();
-  assert.deepEqual(await carNames(p.dir), beforeMissing);
+  p.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...first,
+    lastBuild: { ...first.lastBuild!, cid: "baguotherbuild" },
+  });
+  for (const prStatus of ["open", "closed", "merged"] as const) {
+    p.atlas.setPrStatus(first.pending!.pr, prStatus);
+    const afterStale = await p.compact();
+    assert.equal(afterStale.pending?.cid, first.pending!.cid);
+    assert.deepEqual(await carNames(p.dir), beforeMissing);
+  }
 
   // 2. Closed PR during a paused ingest after a pin switch clears pending and syncs counts.activeSlots.
   const p2 = await makePublisher(t);
@@ -2774,7 +2770,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
     configCommit: COMMIT_B,
     generation: p2.cfg.counties.pinal.generation,
   });
-  addUnplanned(p2.root, seeded, "pin-b");
+  addUnplanned(p2.root, seeded);
   const paused = await p2.run();
   assert.equal(paused.stage, "ingesting");
   assert.equal(paused.pending?.pr, v1.pending!.pr);
@@ -2796,11 +2792,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   const root = await tmpRoot(t, "no-token-compact-");
   const list = join(root, "list.csv");
   await writeFile(list, "parcel_id\n100\n");
-  const report = {
-    ...pinalPlanReport(COMMIT_A, ["County"]),
-    publication_identities: { County: ["parcel_identifier"] },
-  };
-  const { cli } = fakePublishCli(report);
+  const { cli } = fakePublishCli(p.report);
   const hooks: HarnessHooks = {};
   const { h, runtime } = await setupSharedNode(
     root,
@@ -2813,8 +2805,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   await h.invoke("HarvestFleet", "studio", "reconcile");
 
   const id = "SharedPublisher::04021~county";
-  const statusBase = first;
-  h.stores.set(id, new Map([["status", structuredClone(statusBase)]]));
+  h.stores.set(id, new Map([["status", first]]));
 
   // Compact with pending PR and missing token must not throw out of the exclusive handler.
   await h.invoke("SharedPublisher", "04021~county", "compact", {});
@@ -2824,7 +2815,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
     "status",
     {},
   ))!;
-  assert.equal(afterNoTokCompact.pending?.pr, statusBase.pending!.pr);
+  assert.equal(afterNoTokCompact.pending?.pr, first.pending!.pr);
 
   // Execute with pending PR and missing token records Blocked via durable step instead of throwing.
   const execBlocked = await h.invoke<SharedPublisherStatus>(
@@ -2837,7 +2828,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   assert.match(execBlocked.error!, /ATLAS_GITHUB_TOKEN/);
 
   // Replaying an already-journaled check-pending-pr step does not construct atlasClient at all.
-  h.stores.set(id, new Map([["status", structuredClone(statusBase)]]));
+  h.stores.get(id)!.set("status", first);
   hooks.journal = new Map([
     [`${id}::check-pending-pr`, { ok: true, outcome: "open" }],
   ]);
@@ -2845,11 +2836,6 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   delete hooks.journal;
 
   // Idle compact (no pending PR, no catalog) never constructs atlasClient either.
-  h.stores.set(
-    id,
-    new Map([
-      ["status", { ...structuredClone(statusBase), pending: undefined }],
-    ]),
-  );
+  h.stores.get(id)!.set("status", { ...first, pending: undefined });
   await h.invoke("SharedPublisher", "04021~county", "compact", {});
 });

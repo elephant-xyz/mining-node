@@ -726,7 +726,7 @@ export function services(
     candidates: PublishCandidate[],
     limit: number | null,
     activeCompacts?: ReadonlySet<string>,
-    compactWaiting?: boolean,
+    deferred = false,
   ) {
     const now = await ctx.date.now();
     const activeKeys = new Set<string>();
@@ -752,7 +752,6 @@ export function services(
       candidates.findIndex((candidate) => candidateId(candidate) === cursor) +
       1;
     const ordered = [...candidates.slice(next), ...candidates.slice(0, next)];
-    let deferred = false;
     let lastDispatched: string | undefined;
     for (const candidate of ordered) {
       const key =
@@ -770,19 +769,23 @@ export function services(
         ((await ctx.get<number>("after:" + key)) ?? 0) > now
       )
         continue;
-      if (
-        candidate.kind === "shared" &&
-        activeCompacts?.has(candidate.pubKey)
-      ) {
-        deferred = true;
-        continue;
-      }
       if (limit !== null && active >= limit) {
         deferred = true;
         break;
       }
-      if (candidate.kind === "shared") sendSharedPublish(ctx, candidate, now);
-      else if (candidate.kind === "cli") {
+      if (
+        candidate.kind === "shared" &&
+        activeCompacts?.has(candidate.pubKey)
+      ) {
+        ctx.set("after:compact:" + candidate.pubKey + ":yield", true);
+        deferred = true;
+        continue;
+      }
+      if (candidate.kind === "shared") {
+        if (activeCompacts)
+          ctx.clear("after:compact:" + candidate.pubKey + ":yield");
+        sendSharedPublish(ctx, candidate, now);
+      } else if (candidate.kind === "cli") {
         ctx.set("busy:cli:" + key, now + 86400000);
         ctx.set("after:" + key, now + 60000);
         ctx
@@ -793,7 +796,7 @@ export function services(
       lastDispatched = candidateId(candidate);
     }
     if (lastDispatched !== undefined) ctx.set("publishCursor", lastDispatched);
-    if (deferred || compactWaiting) ctx.set("publishDeferred", true);
+    if (deferred) ctx.set("publishDeferred", true);
     else ctx.clear("publishDeferred");
   }
   const COMPACT_CONCURRENCY = 4;
@@ -832,7 +835,10 @@ export function services(
         ((await ctx.get<number>("after:compact:" + pubKey)) ?? 0) > now
       )
         continue;
-      if (activePublishes.has(pubKey)) {
+      if (
+        activePublishes.has(pubKey) ||
+        (await ctx.get<boolean>("after:compact:" + pubKey + ":yield"))
+      ) {
         waitingOnPublish = true;
         continue;
       }
