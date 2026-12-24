@@ -424,7 +424,9 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
           actual.bytes !== expected.bytes ||
           actual.sha256 !== expected.sha256
         )
-          throw Error("Artifact integrity mismatch before delete for " + key);
+          throw new ArtifactIntegrityError(
+            "Artifact integrity mismatch before delete for " + key,
+          );
       } finally {
         await fh.close();
       }
@@ -510,7 +512,7 @@ export function createArtifactStore(
   ) {
     const actual = await hashStream(await backend.readStream(key), bytes);
     if (actual.bytes !== bytes || actual.sha256 !== sha256)
-      throw Error(mismatchMessage);
+      throw new ArtifactIntegrityError(mismatchMessage);
   }
 
   async function commitStorage(

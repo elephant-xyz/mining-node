@@ -95,12 +95,21 @@ export async function listDir(dir: string) {
   }
 }
 
+// `rebuilt` counts what went into a base made here, and the changed ZIPs.
+export type CarBase = {
+  path: string;
+  cid: string;
+  rebuilt?: { records: number; changes: number };
+};
+
 type CarDelta = {
   total: number;
   added: number;
   updated: number;
   unchanged: number;
   preserved: number;
+  duplicates?: number;
+  outranked?: number;
 };
 
 export async function buildGroupCar(o: {
@@ -114,7 +123,7 @@ export async function buildGroupCar(o: {
   page: CountyPage | null;
   incremental?: {
     identity: string[];
-    base?: { path: string; cid: string };
+    base?: CarBase;
     manifest?: { county: string; group: string };
   };
 }) {
@@ -126,6 +135,12 @@ export async function buildGroupCar(o: {
   const car = join(o.outDir, `${o.county}-${o.groupKey}.car`);
   const tablesDir = join(o.outDir, "tables");
   const { incremental } = o;
+  const rebuilt = incremental?.base?.rebuilt;
+  // A later pass may take the CAR above for the published one, so this one
+  // gets that name only after its records are accounted for.
+  const output = rebuilt
+    ? join(dirname(incremental.base!.path), "unchecked.car")
+    : car;
   const hash = (await run("hash", [
     "hash",
     o.groupDir,
@@ -153,16 +168,18 @@ export async function buildGroupCar(o: {
     "--output-csv",
     join(o.outDir, "hash.csv"),
     "--output-car",
-    car,
+    output,
   ])) as {
     identity_fields?: string[];
     base_cid?: string | null;
     car?: { root?: string };
     records?: CarDelta;
+    packed?: number;
+    properties?: number;
   };
   const report = (await run("validate", [
     "validate",
-    car,
+    output,
     "--output-csv",
     join(o.outDir, "car-validate.csv"),
   ])) as { valid?: boolean; root?: string; data_groups?: number };
@@ -190,7 +207,32 @@ export async function buildGroupCar(o: {
       throw Error(
         "Incremental CAR hash report does not match the requested baseline, identities or validated CAR",
       );
+    // The CLI counts by record key. Each input is in the CAR, was replaced by
+    // a new one with its key, or is a copy: one with the same facts, or from a
+    // source the manifest ranks lower. It refuses any other pair with one key,
+    // except a change to a record of unknown source: that one it leaves out as
+    // `protected`, which is a loss here.
+    if (rebuilt) {
+      const packed = hash.packed ?? 0;
+      const changes = Math.min(hash.properties ?? 0, packed);
+      if (changes < rebuilt.changes)
+        throw new Blocked(
+          `The rebuilt CAR took ${changes} of ${rebuilt.changes} changed records; nothing was published`,
+        );
+      const inputs = rebuilt.records + packed;
+      const accounted =
+        delta.total +
+        delta.updated +
+        delta.unchanged +
+        (delta.duplicates ?? 0) +
+        (delta.outranked ?? 0);
+      if (accounted !== inputs)
+        throw new Blocked(
+          `The rebuilt CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
+        );
+    }
   }
+  if (rebuilt) await rename(output, car);
 
   const atlasPage = join(
     o.outDir,

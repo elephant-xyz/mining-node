@@ -297,6 +297,24 @@ const SCHEMA_SQL = `
   ) WITHOUT ROWID;
 `;
 
+type WorkRow = {
+  work_id: string;
+  archive_sha256: string;
+  archive_bytes: number;
+  record_json: string;
+};
+
+function parseWork(row: WorkRow): CatalogWork {
+  const work = JSON.parse(row.record_json) as CatalogWork;
+  if (
+    work.workId !== row.work_id ||
+    work.archive.sha256 !== row.archive_sha256 ||
+    work.archive.bytes !== row.archive_bytes
+  )
+    throw new Blocked("Inconsistent catalog work " + row.work_id);
+  return work;
+}
+
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
 
@@ -420,6 +438,13 @@ export class SharedPublisherCatalog {
       cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
       compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
     ) WITHOUT ROWID`);
+    // The published outputs that were in the base of the CAR `cid` and have a
+    // newer version in it.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_works (
+      cid TEXT NOT NULL, work_id TEXT NOT NULL, archive_sha256 TEXT NOT NULL,
+      archive_bytes INTEGER NOT NULL, record_json TEXT NOT NULL,
+      PRIMARY KEY(cid,work_id)
+    ) WITHOUT ROWID`);
     const first = this.db.prepare("SELECT scope FROM car_builds LIMIT 1").get();
     if (first && first.scope !== scope)
       throw new Blocked(
@@ -428,12 +453,25 @@ export class SharedPublisherCatalog {
     return {
       record: (cid: string, snapshot: string) => {
         if (!scope) throw new Blocked("Missing CAR identity");
-        this.db
-          .prepare(
-            "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
-          )
-          .run(cid, snapshot, scope);
+        this.tx(() => {
+          this.db
+            .prepare(
+              "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
+            )
+            .run(cid, snapshot, scope);
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO replaced_works
+               SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
+               WHERE s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)`,
+            )
+            .run(cid);
+        });
       },
+      // A full build holds exactly its input snapshot. A build with record
+      // keys can also hold records of the CAR it started from.
+      isFull: (cid: string) =>
+        !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
       needsCompaction: (last: CatalogLastMeta) =>
         Boolean(
           this.db
@@ -667,6 +705,28 @@ export class SharedPublisherCatalog {
          AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
     );
     for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
+  }
+
+  /** The outputs that the confirmed CAR replaced, unless in use again. */
+  async retireReplaced(
+    cid: string,
+    retire: (work: CatalogWork) => Promise<void>,
+  ) {
+    await this.forEachKeysetChunk<WorkRow>(
+      `SELECT * FROM replaced_works r
+       WHERE cid = ? AND work_id > ?
+         AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_id = r.work_id)
+       ORDER BY work_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (r) => r.work_id,
+      async (rows) => {
+        for (const row of rows) await retire(parseWork(row));
+      },
+      [cid],
+    );
+    // No proposal is open here, so the other CARs were never merged.
+    this.db.exec("DELETE FROM replaced_works");
   }
 
   private async clearColumnWhere(
@@ -1405,18 +1465,18 @@ export class SharedPublisherCatalog {
     };
   }
 
-  buildInputBytes(deltaOnly: boolean) {
-    const filter = deltaOnly
-      ? " WHERE w.work_id IS NOT s.published_work_id"
-      : "";
+  buildInputBytes(mode: "effective" | "changes" | "published") {
     const inputs = this.db
       .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
-      ON w.work_id=COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)${filter}`)
+      ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
+      ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`)
       .get()!;
     const legacy = this.db
       .prepare(
         "SELECT SUM(bytes) AS bytes FROM legacy_records" +
-          (deltaOnly ? " WHERE is_published=0" : ""),
+          (mode === "effective"
+            ? ""
+            : " WHERE is_published=" + Number(mode === "published")),
       )
       .get()!;
     return Number(inputs.bytes) + Number(legacy.bytes);
@@ -1431,13 +1491,7 @@ export class SharedPublisherCatalog {
       mode === "published"
         ? "s.published_work_id"
         : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
-    await this.forEachKeysetChunk<{
-      slot_id: string;
-      work_id: string | null;
-      archive_bytes: number;
-      archive_sha256: string;
-      record_json: string | null;
-    }>(
+    await this.forEachKeysetChunk<WorkRow & { slot_id: string }>(
       `SELECT s.slot_id,
               ${id} AS work_id, w.archive_bytes,w.archive_sha256,w.record_json
        FROM slots s
@@ -1457,13 +1511,8 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               `Missing catalog work ${row.work_id} for ${row.slot_id}`,
             );
-          const work = JSON.parse(row.record_json) as CatalogWork;
-          if (
-            work.workId !== row.work_id ||
-            work.slotId !== row.slot_id ||
-            work.archive.sha256 !== row.archive_sha256 ||
-            work.archive.bytes !== row.archive_bytes
-          )
+          const work = parseWork(row);
+          if (work.slotId !== row.slot_id)
             throw new Blocked(
               "Inconsistent catalog work for slot " + row.slot_id,
             );

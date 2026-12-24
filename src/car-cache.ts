@@ -6,6 +6,7 @@ import {
   link,
   lstat,
   mkdir,
+  open,
   readdir,
   rename,
   statfs,
@@ -131,6 +132,13 @@ async function commitValidatedCar(
       );
   }
   await assertRegularOrMissing(destPath, "Cached CAR");
+  // The ZIPs in it are deleted later. The CLI does not flush its output.
+  const file = await open(stagedPath);
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
 }
@@ -279,20 +287,20 @@ async function downloadCarFromGateway(
         yield chunk;
       }
     },
-    createWriteStream(tempPath, { flags: "wx", flush: true }),
+    createWriteStream(tempPath, { flags: "wx" }),
     { signal },
   );
   if (written === 0)
     throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
 }
 
-export async function requireBaseline(
+/** The verified local copy of a CAR, or null. */
+export async function localBaseline(
   work: string,
   cid: string,
   cli: Cli,
-  gateway?: string,
-  options?: RequireBaselineOptions,
-): Promise<string> {
+  previousOutput?: string,
+): Promise<string | null> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
@@ -308,18 +316,43 @@ export async function requireBaseline(
 
   // Upgrade from a pre-cache node. The last output may be an unrelated
   // dry run, so only adopt it after checking the entire CAR against Atlas.
-  if (!existing && options?.previousOutput) {
-    const file = await lstatOrNull(options.previousOutput);
+  if (previousOutput) {
+    const file = await lstatOrNull(previousOutput);
     if (file?.isFile() && file.size > 0) {
       try {
-        await cacheCandidate(work, options.previousOutput, cid, cli);
+        await cacheCandidate(work, previousOutput, cid, cli);
         return destPath;
       } catch (error) {
         if (!(error instanceof InvalidCar)) throw error;
       }
     }
   }
+  return null;
+}
 
+export async function requireBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  return (
+    (await localBaseline(work, cid, cli, options?.previousOutput)) ??
+    (await downloadBaseline(work, cid, cli, gateway, options))
+  );
+}
+
+export async function downloadBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const destPath = join(carsDir, `${cid}.car`);
   // A configured gateway is used alone. Otherwise each default is tried in
   // turn. A failed download or a copy that fails validation moves on to the
   // next one; problems on this machine stop at once.
@@ -365,7 +398,7 @@ export async function pruneCars(
   keep: ReadonlySet<string>,
   retentionDays: number,
   now: number,
-  beforeDelete?: () => Promise<void>,
+  mayDelete?: () => Promise<boolean>,
 ): Promise<void> {
   for (const cid of keep) assertSafeCid(cid);
   if (!Number.isFinite(retentionDays) || retentionDays < 0)
@@ -405,8 +438,8 @@ export async function pruneCars(
 
     const retiredAt = Object.hasOwn(prev, cid) ? prev[cid] : now;
     if (now - retiredAt >= retentionMs) {
-      await beforeDelete?.();
-      beforeDelete = undefined;
+      if (mayDelete && !(await mayDelete())) return;
+      mayDelete = undefined;
       await unlink(filePath).catch(ignoreEnoent);
     } else next[cid] = retiredAt;
   }
