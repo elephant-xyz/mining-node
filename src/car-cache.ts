@@ -25,7 +25,12 @@ const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * 1024 * 1024;
 
-export const DEFAULT_IPFS_GATEWAY = "https://ipfs.io";
+// Atlas CARs are pinned on Filebase, whose public gateway serves them as CARs.
+// ipfs.io often answers scripts with 429 or 5xx, so it is only the fallback.
+export const DEFAULT_IPFS_GATEWAYS = [
+  "https://ipfs.filebase.io",
+  "https://ipfs.io",
+] as const;
 
 export type RequireBaselineOptions = {
   previousOutput?: string;
@@ -284,21 +289,51 @@ export async function downloadBaseline(
   work: string,
   cid: string,
   cli: Cli,
-  gateway = DEFAULT_IPFS_GATEWAY,
+  gateway?: string,
   options?: RequireBaselineOptions,
 ): Promise<string> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
-  const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
-  try {
-    await downloadCarFromGateway(carsDir, cid, gateway, tempPath, options);
-    await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
-    return destPath;
-  } finally {
-    await unlink(tempPath).catch(() => {});
+  // A configured gateway is used alone. Otherwise each default is tried in
+  // turn. A failed download or a copy that fails validation moves on to the
+  // next one; problems on this machine stop at once.
+  const gateways = gateway ? [gateway] : DEFAULT_IPFS_GATEWAYS;
+  const failures: string[] = [];
+  for (const base of gateways) {
+    const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
+    try {
+      try {
+        await downloadCarFromGateway(carsDir, cid, base, tempPath, options);
+      } catch (error) {
+        if (gateways.length === 1 || isLocalFailure(error)) throw error;
+        failures.push(new URL(base).host + ": " + errorMessage(error));
+        continue;
+      }
+      try {
+        await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
+      } catch (error) {
+        if (gateways.length === 1 || !(error instanceof InvalidCar))
+          throw error;
+        failures.push(new URL(base).host + ": " + errorMessage(error));
+        continue;
+      }
+      return destPath;
+    } finally {
+      await unlink(tempPath).catch(() => {});
+    }
   }
+  throw new Error(
+    `IPFS gateway GET /ipfs/${cid} failed on every gateway: ` +
+      failures.join("; "),
+  );
 }
+
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+// Another gateway cannot help when this machine is out of disk space.
+const isLocalFailure = (error: unknown) =>
+  /Insufficient disk space/.test(errorMessage(error));
 
 export async function pruneCars(
   work: string,
