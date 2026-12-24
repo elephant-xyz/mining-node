@@ -166,6 +166,12 @@ export const steps = sqliteTable(
       t.status,
       t.nextRetryAt,
     ),
+    // Without the status column SQLite would use steps_progress instead.
+    index("steps_new")
+      .on(t.configCommit, t.consumerId, t.status)
+      .where(
+        sql`${t.status} = 'ready' AND (${t.attempts} = 0 OR ${t.reprocessedAt} = ${t.updatedAt})`,
+      ),
   ],
 );
 

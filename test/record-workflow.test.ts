@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
   county,
   publications,
@@ -89,6 +89,16 @@ async function pinal(
     seed: (rows: string[], options?: Parameters<typeof seedRecords>[4]) =>
       seedRecords(root, db, plan, rows, options),
     ...rows,
+    setStep: (
+      id: string,
+      transform: string,
+      values: Partial<typeof steps.$inferInsert>,
+    ) =>
+      db
+        .update(steps)
+        .set(values)
+        .where(and(eq(steps.archiveId, id), eq(steps.transformId, transform)))
+        .run(),
     zip: (archiveId: string) => join(root, rows.record(archiveId).location),
     releaseState: (archiveId: string) => [
       rows.step(archiveId, "tax").status,
@@ -225,27 +235,97 @@ test("a blocked transform pauses for every record while the others continue", as
   assert.ok(calls.filter((c) => c.startsWith("tax:")).length <= 8);
 });
 
-test("new records go before retries that are due", async (t) => {
-  const order: string[] = [];
-  const { cli } = transformCli((transform, row) => {
-    if (transform === "county") order.push(row);
-  });
-  const n = await pinal(t, cli);
-  const old = await n.seed(Array.from({ length: 8 }, (_, i) => "old-" + i));
+test("due retries get one place while new records wait, and all places after them", async (t) => {
+  const n = await pinal(t, transformCli().cli);
+  const due = await n.seed(["due-1", "due-2", "due-3"]);
   n.db
     .update(steps)
-    .set({ status: "failed", nextRetryAt: 1, retryAttempt: 1 })
-    .where(inArray(steps.archiveId, old))
+    .set({ status: "failed", nextRetryAt: 1, retryAttempt: 1, attempts: 1 })
     .run();
-  await n.seed(
-    Array.from({ length: 8 }, (_, i) => "new-" + i),
-    { firstIndex: 9 },
+  const fresh = await n.seed(["new-1", "new-2", "new-3"], { firstIndex: 4 });
+  const pick = (limit: number, running: string[] = []) =>
+    nextRecords(n.db, n.plan, 1, limit, running).map((r) => r.archiveId);
+
+  assert.deepEqual(pick(1, [due[0]]), [fresh[0]]);
+  assert.deepEqual(pick(1, [fresh[0]]), [due[0]]);
+  assert.deepEqual(pick(9), [due[0], ...fresh, due[1], due[2]]);
+
+  // Retries of the first transform do not hold up those of the others.
+  n.setStep(due[2], "tax", { nextRetryAt: 0 });
+  assert.deepEqual(pick(1), [due[2]]);
+
+  // Nor does a retry that has to wait because its transform is paused.
+  n.setStep(fresh[0], "county", { status: "failed" });
+  n.setStep(fresh[1], "county", { status: "blocked" });
+  assert.deepEqual(pick(1, [fresh[0]]), [due[2]]);
+});
+
+test("after a config change, new records go before old rejects, whose output never replaces a newer one", async (t) => {
+  let works = false;
+  let moved = false;
+  const { cli } = transformCli(async (transform, row, args) => {
+    if (!works) return outcome(args, "rejected", "NO_HOUSE_NUMBER");
+    if (!moved || transform !== "county") return;
+    await writeFile(cliFlag(args, "--output-zip"), "moved:" + row);
+    return fakeTransformReport({
+      ...pinalMeta(transform),
+      dataGroup: "Sales History",
+      commit: COMMIT_B,
+    });
+  });
+  const n = await pinal(t, cli);
+  const [reject, outdated] = await n.seed(["old", "twice"]);
+  await n.drain();
+  works = true;
+  const [newer] = await n.seed(["twice"], { runId: "run-2" });
+  n.db
+    .update(records)
+    .set({ registeredAt: sql`${records.registeredAt} + 1` })
+    .where(eq(records.archiveId, newer))
+    .run();
+  await n.drain();
+  const [fresh] = await n.seed(["new"], { firstIndex: 3 });
+  const plan = pinalPlan(COMMIT_B);
+  // In its new group this transform has no output yet that could be replaced.
+  plan.dataGroups = ["Tax", "Sales History"];
+  delete plan.publications.County;
+  plan.publications["Sales History"] = ["county", "sales_history"];
+  moved = true;
+  await adoptConfig(n.db, plan, n.plan);
+
+  assert.equal(nextRecords(n.db, plan, 1, 1)[0].archiveId, fresh);
+  await n.h.invoke("RecordFeeder", plan.fips, "drain", { c: n.c, plan });
+
+  assert.deepEqual(
+    n
+      .outputs("Tax")
+      .map((o) => o.lineage.inputArchiveId)
+      .toSorted(),
+    [newer, fresh, reject].toSorted(),
   );
+  assert.equal(n.step(reject, "tax").attempts, 2);
+  assert.equal(n.step(outdated, "tax").reason, "SUPERSEDED");
+  assert.equal(n.step(outdated, "county").status, "completed");
+});
 
-  await n.feed();
+test("a tried record counts as new if one of its steps is, or while an operator's reprocess waits", async (t) => {
+  const n = await pinal(t, transformCli().cli);
+  const ids = await n.seed(["r", "g", "a", "p", "f"]);
+  const [reject, again, asked, partly, fresh] = ids;
+  n.db
+    .update(steps)
+    .set({ attempts: 1, updatedAt: 2 })
+    .where(ne(steps.archiveId, fresh))
+    .run();
+  // It was rejected again and reset by a config change since.
+  n.setStep(again, "tax", { reprocessedAt: 1 });
+  n.setStep(asked, "tax", { reprocessedAt: 2 });
+  n.setStep(partly, "tax", { attempts: 0 });
 
-  assert.equal(order.length, 16);
-  assert.ok(order.slice(0, 8).every((row) => row.startsWith("new-")));
+  assert.deepEqual(
+    nextRecords(n.db, n.plan, 1, 5).map((r) => r.archiveId),
+    [asked, partly, fresh, reject, again],
+  );
 });
 
 /** Gives a node a second dataset, last in the manifest: permits, read by tax. */
@@ -336,7 +416,14 @@ test("free places go to the dataset with the fewest running, and to the others o
   assert.equal(pick(1, [...parcels.slice(0, 3), ...permits.slice(0, 4)]), 0);
   assert.equal(pick(8), 4);
 
-  // Due retries of one dataset are not held up by another one's new records.
+  // Neither old rejects nor due retries of one dataset are held up by another
+  // one's new records.
+  n.db
+    .update(steps)
+    .set({ attempts: 1 })
+    .where(inArray(steps.archiveId, permits))
+    .run();
+  assert.equal(pick(8), 4);
   n.db
     .update(steps)
     .set({ status: "failed", nextRetryAt: now })
@@ -904,14 +991,24 @@ test("a record's steps are found by the record, not among all of its version", a
   const root = await tmpRoot(t, "record-steps-");
   const plan = pinalPlan(COMMIT_A);
   const db = openMigratedCounty(t, root, plan);
-  const { sql, params } = runnableSteps(db, plan, "s-1", 1).toSQL();
+  const lookup = runnableSteps(db, plan, "s-1", 1).toSQL();
   const lookups = db.$client
-    .prepare("EXPLAIN QUERY PLAN " + sql)
-    .all(...(params as string[]))
+    .prepare("EXPLAIN QUERY PLAN " + lookup.sql)
+    .all(...(lookup.params as string[]))
     .map((row) => String(row.detail));
   assert.deepEqual(lookups, [
     "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (archive_id=?)",
   ]);
+
+  // New records are found without reading the old rejects.
+  const prepare = t.mock.method(db.$client, "prepare");
+  nextRecords(db, plan, 1, 1);
+  const query = prepare.mock.calls
+    .map((call) => call.arguments[0])
+    .find((text) => text.includes("reprocessed_at"));
+  const plans = db.$client.prepare("EXPLAIN QUERY PLAN " + query).all();
+  assert.match(String(plans[0].detail), /^SEARCH steps USING INDEX steps_new /);
+  assert.ok(!plans.some((row) => String(row.detail).includes("TEMP B-TREE")));
 });
 
 test("createTransformLimiter caps concurrency in FIFO order, releases on failure, and wakes waiters when raised or uncapped", async () => {
