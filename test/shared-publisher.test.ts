@@ -2819,15 +2819,7 @@ test(
 
 /** A plan in which one dataset feeds a transform for each of `groups`. */
 const groupsPlanReport = (groups: string[]) => ({
-  command: "prepare",
-  operation: "plan",
-  input: { state: "AZ", county: "pinal", data_groups: groups },
-  version: 1,
-  config_commit: COMMIT_A,
-  sources: {
-    assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-  },
-  datasets: { parcels: { sources: ["assessor"] } },
+  ...pinalPlanReport(COMMIT_A, groups),
   transforms: Object.fromEntries(
     groups.map((g) => [groupKey(g), { dataset: "parcels" }]),
   ),
@@ -3020,11 +3012,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
 });
 
 test("uploads go one large and one small CAR at a time, and never keep builds waiting", async (t) => {
-  const { root, listPath } = await tmpRoot(
-    t,
-    "pub-upload-lanes",
-    "parcel_id\n100\n",
-  );
+  const { root, listPath } = await tmpRoot(t, "pub-upload-lanes");
   const large = ["Mortgage", "Permit"];
   const small = ["County", "Tax", "Sales History"];
   const groups = [...large, ...small];

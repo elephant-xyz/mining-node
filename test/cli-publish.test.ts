@@ -282,11 +282,7 @@ test("single-group publishers take turns to upload and build in the meantime", a
             site: name,
             hosts: ["records.example"],
             dataGroup: "Permit",
-            prepare: {
-              workflowZip: "/tmp/w.zip",
-              sha256: "a".repeat(64),
-              transform: { packagePath: "/tmp/t.zip", sha256: "b".repeat(64) },
-            },
+            prepare: { source: "records.example" },
             recent: { timeZone: "America/New_York" },
             publish: HOURLY_LIVE,
           },
