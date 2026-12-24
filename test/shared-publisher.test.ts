@@ -2817,7 +2817,7 @@ test(
   },
 );
 
-test("in-process publishConcurrency caps simultaneous SharedPublisher builds across direct runs (default 3, override, reload, false) without holding work locks or blocking unchanged runs", async (t) => {
+test("in-process publishConcurrency caps simultaneous SharedPublisher builds across direct runs (default 6, override, reload, false) without holding work locks or blocking unchanged runs", async (t) => {
   const { root, listPath } = await tmpRoot(
     t,
     "pub-limiter",
@@ -2829,6 +2829,9 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
     "Sales History",
     "Permit",
     "Property Improvement",
+    "Mortgage",
+    "Business",
+    "Hoa",
   ];
   const tidOf = (g: string) => g.toLowerCase().replace(/\s+/g, "_");
   const report = {
@@ -2936,21 +2939,21 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
       ),
     );
 
-  // 1. Omitted publishConcurrency defaults to 3 across 5 concurrent direct runs.
+  // 1. Omitted publishConcurrency defaults to 6 across 8 concurrent direct runs.
   await seedGroups("run-1");
   const defaultRuns = runAll();
-  await waitForBuilds(3);
+  await waitForBuilds(6);
   await wait(30);
-  assert.equal(maxActiveBuilds, 3);
+  assert.equal(maxActiveBuilds, 6);
   gates.shift()!();
-  await waitForBuilds(3);
+  await waitForBuilds(6);
   gates.shift()!();
-  await waitForBuilds(3);
-  assert.equal(maxActiveBuilds, 3);
+  await waitForBuilds(6);
+  assert.equal(maxActiveBuilds, 6);
   releaseAll();
   assert.deepEqual(
     (await defaultRuns).map((s) => s.stage),
-    Array(5).fill("dry-run"),
+    Array(8).fill("dry-run"),
   );
 
   // 2. Explicit publishConcurrency: 2 caps runs at 2, releases work locks while queued,
@@ -3000,18 +3003,18 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
     Array(4).fill("dry-run"),
   );
 
-  // 3. Opt-out (publishConcurrency: false) runs all 5 direct builds concurrently.
+  // 3. Opt-out (publishConcurrency: false) runs all 8 direct builds concurrently.
   cfg = makeCfg(false);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   maxActiveBuilds = 0;
   await seedGroups("run-3");
   const uncappedRuns = runAll();
-  await waitForBuilds(5);
-  assert.equal(maxActiveBuilds, 5);
+  await waitForBuilds(8);
+  assert.equal(maxActiveBuilds, 8);
   releaseAll();
   assert.deepEqual(
     (await uncappedRuns).map((s) => s.stage),
-    Array(5).fill("dry-run"),
+    Array(8).fill("dry-run"),
   );
 });
 
