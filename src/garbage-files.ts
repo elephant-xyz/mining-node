@@ -33,7 +33,10 @@ import {
   type Config,
   type GarbageCollectionConfig as NodeGcConfig,
 } from "./config.ts";
-import type { CatalogLegacyAdoption } from "./shared-publisher-catalog.ts";
+import {
+  NEWEST_CAR_VERSION,
+  type CatalogLegacyAdoption,
+} from "./shared-publisher-catalog.ts";
 
 export type GarbageCollectionConfig = Pick<
   NodeGcConfig,
@@ -589,6 +592,7 @@ type CatalogAdoptionSnapshot = {
   adopted: NonNullable<CatalogLegacyAdoption["adopted"]>;
   parsed: ParsedAdoptedSource;
   legacyRecords: Map<string, CatalogLegacyRecordRow>;
+  // Published records are in a CAR then, and their copies may be gone.
   hasCompactedBuild: boolean;
 };
 
@@ -712,7 +716,7 @@ async function readCatalogAdoption(
       | undefined;
     if (
       !meta ||
-      meta.schema_version !== 1 ||
+      ![1, NEWEST_CAR_VERSION].includes(meta.schema_version) ||
       meta.op_json !== null ||
       !meta.legacy_adoption_json
     ) {
@@ -772,14 +776,18 @@ async function readCatalogAdoption(
       });
     }
 
-    const hasCompactedBuild = Boolean(
-      db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
-        )
-        .get() &&
-      db.prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1").get(),
-    );
+    const hasCompactedBuild =
+      meta.schema_version === NEWEST_CAR_VERSION ||
+      Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
+          )
+          .get() &&
+        db
+          .prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1")
+          .get(),
+      );
 
     return { adopted: a, parsed, legacyRecords, hasCompactedBuild };
   } catch {

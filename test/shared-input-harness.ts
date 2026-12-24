@@ -79,6 +79,8 @@ export type HarnessHooks = {
   ) => Promise<void> | void;
   /** Runs a step twice, as after a crash that lost its journal entry. */
   repeatRun?: (service: string, name: string) => boolean;
+  /** Results of finished steps. A step found here does not run again. */
+  journal?: Map<string, unknown>;
   beforeInvoke?: (service: string, key: string, method: string) => void;
   onGet?: (service: string, key: string, stateKey: string) => void;
 };
@@ -193,7 +195,10 @@ export function createRuntimeHarness(
       },
       run: (name: string, fn: () => Promise<unknown>) => {
         guard("run");
+        const entry = `${id}::${name}`;
         const step = async () => {
+          if (hooks?.journal?.has(entry))
+            return structuredClone(hooks.journal.get(entry));
           await hooks?.beforeRun?.(service, key, name);
           inRun = true;
           runningSteps++;
@@ -206,6 +211,7 @@ export function createRuntimeHarness(
             runningSteps--;
           }
           await hooks?.afterRun?.(service, key, name);
+          hooks?.journal?.set(entry, structuredClone(out));
           return out;
         };
         return durable(step());
@@ -636,6 +642,8 @@ export function fakePublishCli(planReport: unknown) {
           report: {
             car: { root },
             base_cid: null,
+            properties: files.length,
+            packed: files.length,
             identity_fields: args.flatMap((a, i) =>
               a === "--identity-field" ? [args[i + 1]] : [],
             ),

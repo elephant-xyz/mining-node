@@ -12,7 +12,7 @@ import {
   statfs,
   unlink,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
@@ -51,7 +51,8 @@ const ignoreEnoent = (e: unknown) => {
   throw e;
 };
 
-const lstatOrNull = (filePath: string) => lstat(filePath).catch(ignoreEnoent);
+export const lstatOrNull = (filePath: string) =>
+  lstat(filePath).catch(ignoreEnoent);
 
 async function ensureCarsDir(work: string): Promise<string> {
   const carsDir = join(work, "cars");
@@ -93,7 +94,10 @@ async function validateCar(
       root?: string;
       errors?: { lexicon?: number };
       error_count?: number;
+      data_groups?: number;
     };
+    if (report?.root && typeof report.data_groups === "number")
+      recordCounts.set(report.root, report.data_groups);
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
@@ -114,6 +118,17 @@ async function validateCar(
 }
 
 class InvalidCar extends Error {}
+
+// A root always has the same records, so one check of any copy counts them.
+const recordCounts = new Map<string, number>();
+
+/** How many records a CAR has that was checked here before. */
+export function recordsIn(cid: string): number {
+  const records = recordCounts.get(cid);
+  if (records === undefined)
+    throw new Error(`CAR ${cid} has not been checked yet`);
+  return records;
+}
 
 async function commitValidatedCar(
   carsDir: string,
@@ -141,6 +156,7 @@ async function commitValidatedCar(
   }
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
+  await fsyncDir(dirname(carsDir));
 }
 
 // Older builds can have their only copy under out/. The last build in

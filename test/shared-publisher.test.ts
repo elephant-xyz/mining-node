@@ -2571,7 +2571,7 @@ test(
         `SharedPublisher/${k}/run`,
         {},
       ))!;
-      assert.equal(res.stage, "published");
+      assert.equal(res.stage, "published", res.error);
       // Only County declared a manifest identity. Tax still uses full ZIP builds.
       assert.equal(
         res.lastBuild?.records,

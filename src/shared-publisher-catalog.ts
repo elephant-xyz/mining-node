@@ -87,6 +87,29 @@ export type AttemptMeta = {
   changedCount: number;
 };
 
+const REPLACED =
+  "s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+
+/**
+ * Which inputs: all, those the next CAR takes, the others, the published, or
+ * the published that have a newer version.
+ */
+export type InputMode =
+  | "effective"
+  | "changes"
+  | "unchanged"
+  | "published"
+  | "replaced";
+
+/** The CAR that holds every record taken so far. The next one starts from it. */
+export type NewestCar = {
+  cid: string;
+  records: number;
+  /** The group on Atlas that the first of these CARs started from. */
+  atlasCid: string | null;
+  uploadStarted: number;
+};
+
 export type ExpectedCatalogProgress = {
   legacyChecked?: boolean;
   activePin?: string;
@@ -132,6 +155,8 @@ type CatalogOp =
       kind: "snapshot-attempt";
       meta: AttemptMeta;
       createdAt: number;
+      /** The attempt whose records are in this CAR too. */
+      inherit?: string;
       afterSlot?: string;
     }
   | {
@@ -164,6 +189,9 @@ type MetaRow = {
 };
 
 const SCHEMA_VERSION = 1;
+// The newest CAR has replaced its ZIPs. Versions that build from the ZIPs know
+// only version 1, so they refuse this catalog instead of publishing the rest.
+export const NEWEST_CAR_VERSION = 2;
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;
@@ -402,7 +430,10 @@ export class SharedPublisherCatalog {
           const metaRow = db
             .prepare("SELECT schema_version FROM meta WHERE id = 1")
             .get() as { schema_version: number } | undefined;
-          if (!metaRow || metaRow.schema_version !== SCHEMA_VERSION)
+          if (
+            metaRow?.schema_version !== SCHEMA_VERSION &&
+            metaRow?.schema_version !== NEWEST_CAR_VERSION
+          )
             throw new Blocked(
               `Publisher catalog has invalid schema metadata (${metaRow?.schema_version ?? "missing"}); restore work directory before continuing`,
             );
@@ -438,6 +469,16 @@ export class SharedPublisherCatalog {
       cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
       compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
     ) WITHOUT ROWID`);
+    // Whether the CAR has all inputs of its snapshot. Releases up to v0.1.281
+    // did not check that and did not set it.
+    if (
+      !this.hasRow(
+        "SELECT 1 FROM pragma_table_info('car_builds') WHERE name = 'accounted'",
+      )
+    )
+      this.db.exec(
+        "ALTER TABLE car_builds ADD COLUMN accounted INTEGER NOT NULL DEFAULT 0",
+      );
     // The published outputs that were in the base of the CAR `cid` and have a
     // newer version in it.
     this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_works (
@@ -451,19 +492,27 @@ export class SharedPublisherCatalog {
         "CAR identity or Atlas destination changed. Restore the original publication settings.",
       );
     return {
-      record: (cid: string, snapshot: string) => {
+      // Outputs replaced in a CAR may only go if the CAR before had them.
+      record: (
+        cid: string,
+        snapshot: string,
+        accounted: boolean,
+        baseChecked = true,
+      ) => {
         if (!scope) throw new Blocked("Missing CAR identity");
         this.tx(() => {
           this.db
             .prepare(
-              "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
+              `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
+               ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
             )
-            .run(cid, snapshot, scope);
+            .run(cid, snapshot, scope, Number(accounted));
+          if (!baseChecked) return;
           this.db
             .prepare(
               `INSERT OR IGNORE INTO replaced_works
                SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
-               WHERE s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)`,
+               WHERE ${REPLACED}`,
             )
             .run(cid);
         });
@@ -472,6 +521,17 @@ export class SharedPublisherCatalog {
       // keys can also hold records of the CAR it started from.
       isFull: (cid: string) =>
         !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
+      /** Whether ZIPs that are still there may be missing in this CAR. */
+      isUnchecked: (last: CatalogLastMeta) =>
+        Boolean(
+          this.db
+            .prepare(
+              `SELECT 1 FROM car_builds WHERE cid = ? AND NOT EXISTS (
+                 SELECT 1 FROM car_builds WHERE cid = ? AND snapshot_hash = ?
+                 AND (compacted = 1 OR accounted = 1))`,
+            )
+            .get(last.cid, last.cid, last.snapshotHash),
+        ),
       needsCompaction: (last: CatalogLastMeta) =>
         Boolean(
           this.db
@@ -492,6 +552,179 @@ export class SharedPublisherCatalog {
           .all()
           .map((r) => String(r.cid)),
     };
+  }
+
+  newestCar(): NewestCar | null {
+    if (
+      !this.hasRow(
+        `SELECT 1 FROM meta WHERE schema_version = ${NEWEST_CAR_VERSION}`,
+      )
+    )
+      return null;
+    return this.db
+      .prepare(
+        `SELECT cid, records, atlas_cid AS atlasCid,
+                upload_started AS uploadStarted FROM newest_car`,
+      )
+      .get() as NewestCar;
+  }
+
+  private inputsOf(mode: InputMode) {
+    const { slot, legacy } = this.changed();
+    return {
+      effective: { slot: "1", legacy: "1" },
+      changes: { slot, legacy },
+      unchanged: { slot: `NOT (${slot})`, legacy: `NOT (${legacy})` },
+      published: { slot: "1", legacy: "is_published = 1" },
+      replaced: { slot: REPLACED, legacy: "0" },
+    }[mode];
+  }
+
+  // The next CAR takes what the one it starts from lacks. That is the newest
+  // CAR, or before the first of those the published one.
+  private changed() {
+    const lacks = (id: string) =>
+      `NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = ${id})`;
+    return this.newestCar()
+      ? { slot: lacks("w.work_id"), legacy: lacks("'legacy/' || name") }
+      : {
+          slot: "w.work_id IS NOT s.published_work_id",
+          legacy: "is_published = 0",
+        };
+  }
+
+  /** How many ZIPs the next CAR takes. */
+  changedInputs(): number {
+    const { slot, legacy } = this.changed();
+    return (
+      this.count(
+        `SELECT COUNT(*) AS c FROM slots s LEFT JOIN works w
+         ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
+         WHERE ${slot}`,
+      ) + this.count(`SELECT COUNT(*) AS c FROM legacy_records WHERE ${legacy}`)
+    );
+  }
+
+  /**
+   * Makes a checked CAR on disk the original of all current records, except
+   * the `unproven` ones. From then on their ZIPs may go, and only this lists
+   * what the CAR contains. Returns the number of records in its attempt.
+   */
+  async commitNewestCar(
+    car: Omit<NewestCar, "uploadStarted">,
+    snapshot: Omit<AttemptMeta, "cid">,
+    createdAt: number,
+    unproven: ReadonlySet<string> = new Set(),
+  ): Promise<number> {
+    const inherit = this.newestCar()?.cid;
+    const attempt: CatalogOp = {
+      kind: "snapshot-attempt",
+      meta: { cid: car.cid, ...snapshot },
+      createdAt,
+      inherit,
+    };
+    if (inherit !== car.cid) await this.clearAttempts({ cid: car.cid });
+    // No other connection writes, and all of it must appear at once. Pages,
+    // as one statement for a million records stops the node for 13 seconds.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS car_inputs (
+          id TEXT PRIMARY KEY, has_zip INTEGER NOT NULL DEFAULT 1
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_car_inputs_zip
+          ON car_inputs(id) WHERE has_zip = 1;
+        CREATE TABLE IF NOT EXISTS newest_car (
+          id INTEGER PRIMARY KEY CHECK (id = 1), cid TEXT NOT NULL,
+          records INTEGER NOT NULL, atlas_cid TEXT,
+          upload_started INTEGER NOT NULL DEFAULT 0
+        );`);
+      const take = this.db.prepare(
+        "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
+      );
+      await this.forEachKeysetChunk<{
+        slot_id: string;
+        work_id: string | null;
+        published_work_id: string | null;
+      }>(
+        `SELECT slot_id, published_work_id,
+                COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
+         FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?`,
+        "",
+        MUTATE_CHUNK_SIZE,
+        (r) => r.slot_id,
+        (rows) => {
+          for (const row of rows)
+            for (const id of [row.work_id, row.published_work_id])
+              if (id && !unproven.has(id)) take.run(id);
+        },
+      );
+      this.db.exec(
+        "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
+      );
+      this.db
+        .prepare(
+          `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             cid = excluded.cid, records = excluded.records, upload_started = 0`,
+        )
+        .run(car.cid, car.records, car.atlasCid);
+      this.db.exec("DELETE FROM replaced_works");
+      this.db.exec(`UPDATE meta SET schema_version = ${NEWEST_CAR_VERSION}`);
+      this.setOp(attempt);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      wrapSqliteError(e);
+    }
+    await this.runOp(attempt);
+    return this.readAttempt(car.cid)!.slotCount;
+  }
+
+  /** From now until its proposal the newest CAR goes out as it is. */
+  startUpload(cid: string) {
+    this.db
+      .prepare("UPDATE newest_car SET upload_started = 1 WHERE cid = ?")
+      .run(cid);
+  }
+
+  /** Whether ZIPs may be left of records that are in the newest CAR. */
+  hasTakenZips(): boolean {
+    return this.hasRow("SELECT 1 FROM car_inputs WHERE has_zip = 1");
+  }
+
+  async retireTakenZips(
+    retireWork: (work: CatalogWork) => Promise<void>,
+    retireLegacy: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
+  ) {
+    const page = this.db.prepare(
+      `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
+       LEFT JOIN works w ON w.work_id = c.id
+       LEFT JOIN legacy_records l
+         ON l.name = CASE WHEN c.id LIKE 'legacy/%' THEN substr(c.id, 8) END
+       WHERE c.has_zip = 1 LIMIT ?`,
+    );
+    const done = this.db.prepare(
+      "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+    );
+    while (true) {
+      const rows = page.all(READ_CHUNK_SIZE) as (WorkRow & {
+        id: string;
+        name: string | null;
+        sha256: string;
+        bytes: number;
+      })[];
+      if (!rows.length) return;
+      for (const row of rows)
+        if (row.name) await retireLegacy(row.name, row);
+        else if (row.work_id) await retireWork(parseWork(row));
+      this.tx(() => {
+        for (const { id } of rows) done.run(id);
+        this.pruneWorkIds(rows.map((row) => row.id));
+      });
+    }
   }
 
   private tx<T>(fn: () => T): T {
@@ -607,6 +840,18 @@ export class SharedPublisherCatalog {
     }
   }
 
+  /** How many records mined under the active pin an attempt contains. */
+  minedInAttempt(cid: string): number {
+    return Number(
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM attempt_slots a JOIN slots s USING (slot_id)
+           WHERE a.cid = ? AND s.staged_work_id IS NOT NULL`,
+        )
+        .get(cid)!.c,
+    );
+  }
+
   /** The output taken last for a slot under the active pin. */
   stagedWorkId(slotId: string) {
     return this.db
@@ -702,7 +947,12 @@ export class SharedPublisherCatalog {
          AND NOT EXISTS (SELECT 1 FROM slots WHERE published_work_id = ?)
          AND NOT EXISTS (SELECT 1 FROM slots WHERE pending_work_id = ?)
          AND NOT EXISTS (SELECT 1 FROM slots WHERE staged_work_id = ?)
-         AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)`,
+         AND NOT EXISTS (SELECT 1 FROM attempt_slots WHERE work_id = ?)
+         ${
+           this.newestCar()
+             ? "AND NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = works.work_id AND c.has_zip = 1)"
+             : ""
+         }`,
     );
     for (const id of new Set(workIds)) delWork.run(id, id, id, id, id);
   }
@@ -899,7 +1149,7 @@ export class SharedPublisherCatalog {
 
       case "clear-pending": {
         await this.clearColumnWhere("pending_work_id");
-        await this.clearAttempts();
+        await this.clearAttempts({ exceptCid: this.newestCar()?.cid });
         this.tx(() => {
           this.db.exec("UPDATE legacy_records SET is_pending = 0;");
           this.db.exec(
@@ -951,7 +1201,9 @@ export class SharedPublisherCatalog {
           phase = 3;
           this.tx(() => this.setOp({ ...op, phase: 3 }));
         }
-        await this.clearAttempts({ exceptCid: op.keepAttemptCid });
+        await this.clearAttempts({
+          exceptCid: op.keepAttemptCid ?? this.newestCar()?.cid,
+        });
         this.tx(() => {
           const pending = this.readMeta().pending;
           this.db.exec(
@@ -1037,7 +1289,9 @@ export class SharedPublisherCatalog {
             this.db.exec("UPDATE meta SET pending_json = NULL WHERE id = 1;");
           }
         });
-        await this.clearAttempts({ exceptCid: op.keepAttemptCid });
+        await this.clearAttempts({
+          exceptCid: op.keepAttemptCid ?? this.newestCar()?.cid,
+        });
         this.tx(() => {
           this.setOp(null);
           this.syncActiveSlotsCount();
@@ -1071,6 +1325,24 @@ export class SharedPublisherCatalog {
             });
           },
         );
+        if (op.inherit && op.inherit !== op.meta.cid) {
+          const keep = this.db.prepare(
+            "INSERT OR IGNORE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+          );
+          await this.forEachKeysetChunk<{ slot_id: string; work_id: string }>(
+            `SELECT slot_id, work_id FROM attempt_slots
+             WHERE cid = ? AND slot_id > ? ORDER BY slot_id LIMIT ?`,
+            "",
+            MUTATE_CHUNK_SIZE,
+            (r) => r.slot_id,
+            (rows) =>
+              this.tx(() => {
+                for (const row of rows)
+                  keep.run(op.meta.cid, row.slot_id, row.work_id);
+              }),
+            [op.inherit],
+          );
+        }
         this.tx(() => {
           this.db
             .prepare("DELETE FROM attempt_legacy WHERE cid = ?")
@@ -1084,13 +1356,14 @@ export class SharedPublisherCatalog {
             .prepare(
               `INSERT OR REPLACE INTO attempts
                  (cid, snapshot_hash, config_commit, slot_count, changed_count, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
+               SELECT ?1, ?2, ?3,
+                 (SELECT COUNT(*) FROM attempt_slots WHERE cid = ?1) +
+                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1), ?4, ?5`,
             )
             .run(
               op.meta.cid,
               op.meta.snapshotHash,
               op.meta.configCommit ?? null,
-              op.meta.slotCount,
               op.meta.changedCount,
               op.createdAt,
             );
@@ -1150,8 +1423,12 @@ export class SharedPublisherCatalog {
               .run(JSON.stringify(pending));
           }
         });
-        await this.clearAttempts();
+        // The newest CAR may be proposed again under another configuration.
+        const newest = this.newestCar()?.cid;
+        await this.clearAttempts({ exceptCid: newest });
         this.tx(() => {
+          if (newest === op.cid)
+            this.db.exec("UPDATE newest_car SET upload_started = 0");
           this.setOp(null);
           this.syncActiveSlotsCount();
         });
@@ -1470,33 +1747,28 @@ export class SharedPublisherCatalog {
    * holds JSON uncompressed. A sample with parcel geometry grew by 24%. A few
    * single records grow by more than allowed here, but no checked group did.
    */
-  buildInputBytes(mode: "effective" | "changes" | "published") {
+  buildInputBytes(mode: InputMode) {
+    const { slot, legacy: record } = this.inputsOf(mode);
     const sum = (bytes: string) =>
       `SELECT SUM(${bytes} + MIN(${bytes} / 2, 65536)) AS bytes`;
     const inputs = this.db
       .prepare(`${sum("w.archive_bytes")} FROM slots s JOIN works w
       ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
-      ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`)
+      WHERE ${slot}`)
       .get()!;
     const legacy = this.db
-      .prepare(
-        sum("bytes") +
-          " FROM legacy_records" +
-          (mode === "effective"
-            ? ""
-            : " WHERE is_published=" + Number(mode === "published")),
-      )
+      .prepare(`${sum("bytes")} FROM legacy_records WHERE ${record}`)
       .get()!;
     return Number(inputs.bytes) + Number(legacy.bytes);
   }
 
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
-    mode: "effective" | "changes" | "published" = "effective",
+    mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
     const id =
-      mode === "published"
+      mode === "published" || mode === "replaced"
         ? "s.published_work_id"
         : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
     await this.forEachKeysetChunk<WorkRow & { slot_id: string }>(
@@ -1505,7 +1777,7 @@ export class SharedPublisherCatalog {
        FROM slots s
        LEFT JOIN works w
          ON w.work_id = ${id}
-       WHERE s.slot_id > ? ${mode === "changes" ? "AND w.work_id IS NOT s.published_work_id" : ""}
+       WHERE s.slot_id > ? AND ${this.inputsOf(mode).slot}
        ORDER BY s.slot_id ASC
        LIMIT ?`,
       "",
@@ -1535,7 +1807,7 @@ export class SharedPublisherCatalog {
 
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
-    mode: "effective" | "changes" | "published" = "effective",
+    mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
     await this.forEachKeysetChunk<{
@@ -1545,7 +1817,7 @@ export class SharedPublisherCatalog {
     }>(
       `SELECT name, sha256, bytes
        FROM legacy_records
-       WHERE name > ? ${mode === "effective" ? "" : mode === "changes" ? "AND is_published=0" : "AND is_published=1"}
+       WHERE name > ? AND ${this.inputsOf(mode).legacy}
        ORDER BY name ASC
        LIMIT ?`,
       "",

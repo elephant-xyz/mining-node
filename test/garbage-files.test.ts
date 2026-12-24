@@ -1175,7 +1175,7 @@ async function seedAdoptedPublishRuns(o: {
       const builds = catalog.carBuilds(
         JSON.stringify(["elephant-xyz/atlas", `${o.fips}~${o.group}`, ["id"]]),
       );
-      builds.record(last.cid, last.snapshotHash);
+      builds.record(last.cid, last.snapshotHash, true);
       builds.finish(last);
     }
   } finally {
@@ -1644,7 +1644,7 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
     const builds = catalog.carBuilds(
       JSON.stringify(["elephant-xyz/atlas", "12031~mortgage", ["id"]]),
     );
-    builds.record("bafyopen", "snap-open");
+    builds.record("bafyopen", "snap-open", true);
   } finally {
     catalog.close();
   }
@@ -1656,6 +1656,47 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
   });
   assert.equal(await exists(join(uncompactedWork, "state.json")), true);
   assert.equal(res2.errors.length, 0);
+});
+
+test("cleans adopted publish-runs once a merged CAR replaced their copies, not before", async (t) => {
+  const oldMtime = NOW - 30 * HOUR;
+  const collect = async (merged: boolean) => {
+    const root = await tempRoot(t);
+    const name = "2026-01-01-0001.zip";
+    const { legacyWork, sharedWork } = await seedAdoptedPublishRuns({
+      root,
+      fips: "12031",
+      entry: "duval",
+      group: "mortgage",
+      records: { [name]: "in-the-car" },
+      adoptedAt: oldMtime,
+      mtimeMs: oldMtime,
+      published: merged ? [name] : [],
+    });
+    const catalog = (await SharedPublisherCatalog.open(sharedWork))!;
+    try {
+      const car = { cid: "bafynewest", records: 1, atlasCid: null };
+      catalog.carBuilds(undefined);
+      await catalog.commitNewestCar(
+        car,
+        { snapshotHash: "snap", slotCount: 1, changedCount: 0 },
+        NOW,
+      );
+    } finally {
+      catalog.close();
+    }
+    await rm(join(sharedWork, "legacy-validated", name));
+    const res = await collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+    });
+    assert.deepEqual(res.errors, []);
+    return exists(legacyWork);
+  };
+  assert.equal(await collect(true), false);
+  assert.equal(await collect(false), true);
 });
 
 async function seedAdoptedMortgagePublish(o: {
