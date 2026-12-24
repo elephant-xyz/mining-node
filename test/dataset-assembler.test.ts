@@ -653,7 +653,14 @@ test("lost scratch files are rebuilt under the same run, waiting longer after a 
     cli: async (args) => {
       runDirs.push(join(cliFlag(args, "--output"), ".."));
       if (runDirs.length === 2)
-        return { ok: false, report: { command: "prepare", error: "crash" } };
+        return {
+          ok: false,
+          report: {
+            command: "prepare",
+            input: "x".repeat(300),
+            error: "crash",
+          },
+        };
       return joinByParcel(args);
     },
     hooks: beforeCommit(2, () => rm(runDirs[0], { recursive: true })),
@@ -666,6 +673,7 @@ test("lost scratch files are rebuilt under the same run, waiting longer after a 
   await s.retryAfter(1000); // still missing: rebuild
   await s.retryAfter(1000); // the rebuild fails
   assert.equal(runDirs.length, 2);
+  assert.match((await s.status())?.lastError ?? "", /crash/);
   assert.equal(s.dataset().status, "running");
   assert.deepEqual(s.deleted(), []);
   await s.retryAfter(2000);

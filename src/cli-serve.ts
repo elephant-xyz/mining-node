@@ -162,8 +162,15 @@ export const sanitizeReportJson = (value: unknown) =>
     key === "errors" || key === "current_value" ? undefined : val,
   ) ?? "";
 
-export const shortReport = (value: unknown) =>
-  sanitizeReportJson(value).slice(0, 300);
+/** The start of a CLI report, the reason first: the CLI puts it after the input and the script. */
+export const shortReport = (value: unknown) => {
+  const { error_kind, error } = (value ?? {}) as Record<string, unknown>;
+  return sanitizeReportJson(
+    typeof error === "string"
+      ? { error_kind, error, ...(value as object) }
+      : value,
+  ).slice(0, 300);
+};
 
 export function cliError(
   message: string,
