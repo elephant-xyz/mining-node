@@ -95,6 +95,7 @@ import {
   type CatalogPendingMeta,
   type CatalogRetainedPage,
   type CatalogRetainedWork,
+  type CatalogSnapshotSummary,
   type CatalogWork,
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
@@ -946,7 +947,7 @@ export function sharedPublisher(deps: {
         },
       );
     }
-    const keep = [newest.cid, pending?.cid, last?.cid ?? newest.foreignCid];
+    const keep = [newest.cid, pending?.cid, last?.cid ?? newest.atlasCid];
     const { retention } = garbageCollectionConfig(await deps.load());
     await pruneCars(
       work,
@@ -1697,6 +1698,52 @@ export function sharedPublisher(deps: {
     // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
     // After a restart the files in out/ may belong to another build.
     let filesReady = false;
+    // The proposed or published CAR `cid` has all current records.
+    const settle = async (
+      catalog: SharedPublisherCatalog,
+      cid: string,
+      summary: CatalogSnapshotSummary,
+      carRecords?: number,
+    ) => {
+      const { pending, last } = catalog.readMeta();
+      const { snapshotHash, totalRecords: slotCount, changedCount } = summary;
+      const build = {
+        ok: true as const,
+        carRecords,
+        records: slotCount,
+        snapshotHash,
+        cid,
+      };
+      if (pending?.cid === cid) {
+        const updated = await catalog.updatePendingFromEffective(
+          snapshotHash,
+          slotCount,
+          changedCount,
+        );
+        return {
+          ...build,
+          action: "unchanged" as const,
+          pr: updated?.pr ?? pending.pr,
+          pending: updated,
+        };
+      }
+      const pr = last?.cid === cid ? last.pr : undefined;
+      const recovered = await catalog.recoverPublishedFromEffective({
+        cid,
+        pr,
+        snapshotHash,
+        configCommit: plan.configCommit,
+        slotCount,
+        publishedAt: now,
+      });
+      return {
+        ...build,
+        action: "recovered-published" as const,
+        publishedSlots: recovered.publishedSlots,
+        pr,
+        last: recovered.last,
+      };
+    };
     const buildSnapshot = async () => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(effectiveDryRun);
@@ -1841,6 +1888,11 @@ export function sharedPublisher(deps: {
                     s.lastBuild?.snapshotHash === summary.snapshotHash
                   ? s.lastBuild
                   : null;
+        // The CAR has the records of this version through an earlier one.
+        if (same && same.snapshotHash !== summary.snapshotHash)
+          return {
+            done: await settle(catalog, same.cid, summary, newest?.records),
+          };
         if (same)
           return {
             done: {
@@ -1921,14 +1973,21 @@ export function sharedPublisher(deps: {
             throw new Blocked(foreignCidBlocked(county, gKey, foreign));
 
           const newest = catalog.newestCar();
+          // A CID that this node uploaded once can still be from before the
+          // newest CAR and its predecessors.
           if (
             newest &&
-            foreign &&
-            foreign !== newest.foreignCid &&
+            publishedCid &&
+            ![
+              newest.cid,
+              newest.atlasCid,
+              meta.pending?.cid,
+              meta.last?.cid,
+            ].includes(publishedCid) &&
             !live.publish.verificationId
           )
             throw new Blocked(
-              `Atlas now has a ${gKey} group (${foreign}) of another publisher, whose records are not in this node's newest CAR ${newest.cid}. Publishing it would drop them.`,
+              `Atlas now has a ${gKey} group (${publishedCid}) whose records are not in this node's newest CAR ${newest.cid}. Publishing it would drop them.`,
             );
 
           const { cli, version } = await deps.resolve();
@@ -2258,7 +2317,9 @@ export function sharedPublisher(deps: {
             };
           }
           const mode = base ? "changes" : "effective";
-          if (!base?.rebuilt && !newest) await freeFailedBuild(mode);
+          // With a newest CAR, out/ has nothing that is needed again.
+          if (newest) await rm(out, { recursive: true, force: true });
+          else if (!base?.rebuilt) await freeFailedBuild(mode);
           const inputBytes = catalog.buildInputBytes(mode);
           const carBytes =
             inputBytes + (base ? (await lstat(base.path)).size : 0);
@@ -2278,65 +2339,68 @@ export function sharedPublisher(deps: {
             groupKey: gKey,
             page,
           };
-          const exportNewest = async (path: string, records: number) =>
-            withBuildSpace(
+          const { car, tablesDir, updated, entry, records, delta } =
+            await withBuildSpace(
               work,
-              Math.ceil((await lstat(path)).size / 3),
+              resend
+                ? Math.ceil((await lstat(base!.path)).size / 3)
+                : estimatedBytes,
               space,
               async () => {
+                if (identity) {
+                  const protectedCids = new Set(builds.attempts());
+                  if (meta.pending) protectedCids.add(meta.pending.cid);
+                  if (publishedCid) protectedCids.add(publishedCid);
+                  if (previous) protectedCids.add(previous.cid);
+                  await protectOutput(
+                    work,
+                    recovery.previousOutput,
+                    protectedCids,
+                    pinned,
+                  );
+                }
                 await rm(out, { recursive: true, force: true });
                 await mkdir(out, { recursive: true });
-                await link(path, recovery.previousOutput);
-                const exported = await exportGroupCar({
+                if (resend) {
+                  await link(base!.path, recovery.previousOutput);
+                  const exported = await exportGroupCar({
+                    ...target,
+                    car: recovery.previousOutput,
+                  });
+                  if (exported.entry.cid !== newest.cid)
+                    throw Error("export-tables changed the newest CAR root");
+                  return {
+                    ...exported,
+                    records: newest.records,
+                    delta: undefined,
+                  };
+                }
+                await fillGroupDir(mode);
+
+                return buildGroupCar({
+                  incremental: identity
+                    ? {
+                        identity,
+                        base,
+                        inputs: base?.rebuilt ?? {
+                          records: base
+                            ? Math.max(recordsIn(base.cid), published)
+                            : 0,
+                          changes,
+                        },
+                        manifest: plan.rankedGroups?.includes(publicationGroup)
+                          ? {
+                              county: plan.scriptCounty,
+                              group: publicationGroup,
+                            }
+                          : undefined,
+                      }
+                    : undefined,
                   ...target,
-                  car: recovery.previousOutput,
+                  groupDir,
                 });
-                if (exported.entry.cid !== newest!.cid)
-                  throw Error("export-tables changed the newest CAR root");
-                return { ...exported, records, delta: undefined };
               },
             );
-          const buildNext = () =>
-            withBuildSpace(work, estimatedBytes, space, async () => {
-              if (identity) {
-                const protectedCids = new Set(builds.attempts());
-                if (meta.pending) protectedCids.add(meta.pending.cid);
-                if (publishedCid) protectedCids.add(publishedCid);
-                if (previous) protectedCids.add(previous.cid);
-                await protectOutput(
-                  work,
-                  recovery.previousOutput,
-                  protectedCids,
-                  pinned,
-                );
-              }
-              await rm(out, { recursive: true, force: true });
-              await mkdir(out, { recursive: true });
-              await fillGroupDir(mode);
-
-              return buildGroupCar({
-                incremental: identity
-                  ? {
-                      identity,
-                      base,
-                      inputs: base?.rebuilt ?? {
-                        records: base
-                          ? Math.max(recordsIn(base.cid), published)
-                          : 0,
-                        changes,
-                      },
-                      manifest: plan.rankedGroups?.includes(publicationGroup)
-                        ? { county: plan.scriptCounty, group: publicationGroup }
-                        : undefined,
-                    }
-                  : undefined,
-                ...target,
-                groupDir,
-              });
-            });
-          const { car, tablesDir, updated, entry, records, delta } = resend
-            ? await exportNewest(base!.path, newest.records)
-            : await buildNext();
           filesReady = true;
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
@@ -2354,7 +2418,7 @@ export function sharedPublisher(deps: {
               await catalog.commitNewestCar({
                 cid: entry.cid,
                 records: records!,
-                foreignCid: foreign,
+                atlasCid: publishedCid ?? null,
               });
             // What this file contains, for a proposal of it later on.
             if (!waiting)
@@ -2421,48 +2485,15 @@ export function sharedPublisher(deps: {
               cliVersion: version,
             };
 
-          if (meta.pending?.cid === entry.cid) {
-            const updatedPending = await catalog.updatePendingFromEffective(
-              summary.snapshotHash,
-              summary.totalRecords,
-              summary.changedCount,
-            );
+          if (
+            meta.pending
+              ? meta.pending.cid === entry.cid
+              : !foreign && publishedCid === entry.cid
+          )
             return {
-              ok: true as const,
-              action: "unchanged" as const,
-              carRecords: records,
-              records: summary.totalRecords,
-              snapshotHash: summary.snapshotHash,
-              cid: entry.cid,
-              pr: updatedPending?.pr ?? meta.pending.pr,
-              pending: updatedPending,
+              ...(await settle(catalog, entry.cid, summary, records)),
               cliVersion: version,
             };
-          }
-
-          if (!meta.pending && !foreign && publishedCid === entry.cid) {
-            const pr = meta.last?.cid === entry.cid ? meta.last.pr : undefined;
-            const recovered = await catalog.recoverPublishedFromEffective({
-              cid: entry.cid,
-              pr,
-              snapshotHash: summary.snapshotHash,
-              configCommit: plan.configCommit,
-              slotCount: summary.totalRecords,
-              publishedAt: now,
-            });
-            return {
-              ok: true as const,
-              action: "recovered-published" as const,
-              carRecords: records,
-              records: summary.totalRecords,
-              publishedSlots: recovered.publishedSlots,
-              snapshotHash: summary.snapshotHash,
-              cid: entry.cid,
-              pr,
-              last: recovered.last,
-              cliVersion: version,
-            };
-          }
 
           return {
             ok: true as const,

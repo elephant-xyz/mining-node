@@ -91,8 +91,8 @@ export type AttemptMeta = {
 export type NewestCar = {
   cid: string;
   records: number;
-  /** Another publisher's group on Atlas whose records are in it too. */
-  foreignCid: string | null;
+  /** The group on Atlas that the first of these CARs started from. */
+  atlasCid: string | null;
   uploadStarted: number;
 };
 
@@ -518,7 +518,7 @@ export class SharedPublisherCatalog {
       return null;
     return this.db
       .prepare(
-        `SELECT cid, records, foreign_cid AS foreignCid,
+        `SELECT cid, records, atlas_cid AS atlasCid,
                 upload_started AS uploadStarted FROM newest_car`,
       )
       .get() as NewestCar;
@@ -565,7 +565,7 @@ export class SharedPublisherCatalog {
           ON car_inputs(id) WHERE has_zip = 1;
         CREATE TABLE IF NOT EXISTS newest_car (
           id INTEGER PRIMARY KEY CHECK (id = 1), cid TEXT NOT NULL,
-          records INTEGER NOT NULL, foreign_cid TEXT,
+          records INTEGER NOT NULL, atlas_cid TEXT,
           upload_started INTEGER NOT NULL DEFAULT 0
         );`);
       const take = this.db.prepare(
@@ -593,11 +593,11 @@ export class SharedPublisherCatalog {
       );
       this.db
         .prepare(
-          `INSERT INTO newest_car (id, cid, records, foreign_cid) VALUES (1, ?, ?, ?)
+          `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              cid = excluded.cid, records = excluded.records, upload_started = 0`,
         )
-        .run(car.cid, car.records, car.foreignCid);
+        .run(car.cid, car.records, car.atlasCid);
       this.db.exec("DELETE FROM replaced_works");
       this.db.exec(`UPDATE meta SET schema_version = ${NEWEST_CAR_VERSION}`);
       this.db.exec("COMMIT");

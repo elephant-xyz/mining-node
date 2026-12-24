@@ -1675,7 +1675,7 @@ test("cleans adopted publish-runs once a merged CAR replaced their copies, not b
     });
     const catalog = (await SharedPublisherCatalog.open(sharedWork))!;
     try {
-      const car = { cid: "bafynewest", records: 1, foreignCid: null };
+      const car = { cid: "bafynewest", records: 1, atlasCid: null };
       catalog.carBuilds(undefined);
       await catalog.commitNewestCar(car);
     } finally {

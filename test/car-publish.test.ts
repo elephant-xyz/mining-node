@@ -296,13 +296,19 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       "status",
       {},
     ))!.mined;
-  const seed = async (recordKey: string, payload: string, redoRun?: number) => {
+  const seed = async (
+    recordKey: string,
+    payload: string,
+    redoRun?: number,
+    transformId?: string,
+  ) => {
     const { archive } = await seedValidatedOutput({
       root,
       recordKey,
       payload,
       runId: payload,
       redoRun,
+      ...(transformId ? { transformId } : {}),
       publicationGroup: group,
       configCommit: report.config_commit,
       generation: cfg.counties.pinal.generation,
@@ -2237,3 +2243,92 @@ for (const state of ["open", "merged"] as const)
     assert.equal(idle.stage, "unchanged", idle.error);
     assert.equal(idle.lastBuild!.records, 1);
   });
+
+/** A new configuration version whose records come from another transform. */
+async function rewriteTransform(p: Awaited<ReturnType<typeof makePublisher>>) {
+  p.report.transforms = { rewritten: { dataset: "parcels" } };
+  p.report.publications = { County: ["rewritten"] };
+  await p.repin(COMMIT_B, ["parcel_identifier"]);
+}
+
+test("an old version of this node on Atlas is not overwritten by a newest CAR without its records", async (t) => {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  await p.seed("100", "100=one");
+  const first = (await p.run()).pending!;
+  p.atlas.setPrStatus(first.pr, "merged");
+  const pages = structuredClone([...p.atlas.pages]);
+  p.atlas.pages.clear();
+  p.atlas.setPrStatus(first.pr, "closed");
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  await rewriteTransform(p);
+  await p.seed("200", "200=two", undefined, "rewritten");
+  const s = await p.run();
+  assert.equal(await readCar(p.dir, s.pending!.cid), "200=two", s.error);
+  // The closed proposal gets on Atlas after all.
+  for (const [path, page] of pages) p.atlas.pages.set(path, page);
+  const zip = await p.seed("300", "300=three", undefined, "rewritten");
+  const blocked = await p.run();
+  assert.equal(blocked.stage, "blocked", blocked.error);
+  assert.match(blocked.error!, /records are not in this node's newest CAR/);
+  assert.ok(existsSync(zip));
+  assert.equal(p.atlas.proposals.length, 2);
+});
+
+test("the first newest CAR may start from an old version of this node on Atlas", async (t) => {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  await p.seed("100", "100=one");
+  const first = (await p.run()).pending!;
+  p.atlas.setPrStatus(first.pr, "merged");
+  p.atlas.setPrStatus(first.pr, "closed");
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  await rewriteTransform(p);
+  for (const [key, payload] of [
+    ["200", "200=two"],
+    ["300", "300=three"],
+  ]) {
+    await p.seed(key, payload, undefined, "rewritten");
+    assert.equal((await p.run()).stage, "published");
+  }
+  const { cid } = (await p.run()).pending!;
+  assert.equal(await readCar(p.dir, cid), "100=one,200=two,300=three");
+});
+
+test("records of an earlier version count as published once a CAR with them is", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "closed");
+  const { transforms, publications } = p.report;
+  await rewriteTransform(p);
+  await p.seed("200", "200=two", undefined, "rewritten");
+  const both = (await p.run()).pending!;
+  assert.equal(await readCar(p.dir, both.cid), "100=one,200=two");
+  Object.assign(p.report, { transforms, publications });
+  await p.repin(COMMIT_A, ["parcel_identifier"]);
+  // First its proposal is open, then it is merged.
+  for (const status of ["open", "merged"] as const) {
+    p.atlas.setPrStatus(both.pr, status);
+    const s = await p.run();
+    assert.equal(s.stage, "unchanged", s.error);
+    assert.equal((status === "open" ? s.pending : s.last)!.cid, both.cid);
+    assert.deepEqual(await p.mined(), {
+      records: 1,
+      published: 1,
+      pinCursor: 2,
+    });
+  }
+});
+
+test("the output of a failed build does not take the space of the next one", async (t) => {
+  const { cfg, seed, run, faults, dir } = await makePublisher(t);
+  await seed("100", "100=one");
+  assert.equal((await run()).stage, "published");
+  await seed("200", "200=two");
+  faults.crashAt = "export-tables";
+  assert.match((await run()).error!, /crash/);
+  assert.ok(existsSync(join(dir, "out", "pinal-county.car")));
+  Object.assign(cfg, noSpace);
+  assert.match((await run()).error!, /Insufficient disk space/);
+  assert.ok(!existsSync(join(dir, "out", "pinal-county.car")));
+});
