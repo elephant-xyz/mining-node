@@ -577,8 +577,7 @@ async function scanPublisherWorkspaces(
 type CatalogLegacyRecordRow = {
   sha256: string;
   bytes: number;
-  // Its ZIP in legacy-validated/ may be gone.
-  inCar: boolean;
+  isPublished: boolean;
 };
 
 type ParsedAdoptedSource = {
@@ -593,6 +592,8 @@ type CatalogAdoptionSnapshot = {
   adopted: NonNullable<CatalogLegacyAdoption["adopted"]>;
   parsed: ParsedAdoptedSource;
   legacyRecords: Map<string, CatalogLegacyRecordRow>;
+  // Published records are in a CAR then, and their copies may be gone.
+  hasCompactedBuild: boolean;
 };
 
 function isProtectedByLegacyConfig(
@@ -758,22 +759,6 @@ async function readCatalogAdoption(
       bytes: number;
       is_published: number;
     }[];
-    const hasCompactedBuild = Boolean(
-      db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
-        )
-        .get() &&
-      db.prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1").get(),
-    );
-    const inNewestCar = new Set(
-      meta.schema_version === NEWEST_CAR_VERSION
-        ? db
-            .prepare("SELECT id FROM car_inputs WHERE id LIKE 'legacy/%'")
-            .all()
-            .map((row) => row.id)
-        : [],
-    );
     const legacyRecords = new Map<string, CatalogLegacyRecordRow>();
     for (const row of rows) {
       if (
@@ -787,13 +772,24 @@ async function readCatalogAdoption(
       legacyRecords.set(row.name, {
         sha256: row.sha256,
         bytes: row.bytes,
-        inCar:
-          (row.is_published === 1 && hasCompactedBuild) ||
-          inNewestCar.has("legacy/" + row.name),
+        isPublished: row.is_published === 1,
       });
     }
 
-    return { adopted: a, parsed, legacyRecords };
+    const hasCompactedBuild =
+      meta.schema_version === NEWEST_CAR_VERSION ||
+      Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
+          )
+          .get() &&
+        db
+          .prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1")
+          .get(),
+      );
+
+    return { adopted: a, parsed, legacyRecords, hasCompactedBuild };
   } catch {
     return null;
   } finally {
@@ -834,7 +830,7 @@ async function verifyCatalogLegacyRecords(
         ).catch(() => null);
         if (!actual || actual.sha256 !== rec.sha256) return false;
       }
-    } else if (!rec.inCar) {
+    } else if (!rec.isPublished || !snap.hasCompactedBuild) {
       return false;
     }
   }

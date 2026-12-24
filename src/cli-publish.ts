@@ -126,7 +126,7 @@ export async function buildGroupCar(o: {
     identity: string[];
     base?: CarBase;
     // What a CAR that replaces its ZIPs must account for: the records in the
-    // base, at least, and the changed ZIPs. A rebuilt base brings its own.
+    // base and the changed ZIPs. A rebuilt base brings its own.
     inputs?: { records: number; changes: number };
     manifest?: { county: string; group: string };
   };
@@ -234,7 +234,7 @@ export async function buildGroupCar(o: {
         delta.unchanged +
         (delta.duplicates ?? 0) +
         (delta.outranked ?? 0);
-      if (rebuilt ? accounted !== inputs : accounted < inputs)
+      if (accounted !== inputs)
         throw new Blocked(
           `The CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
         );

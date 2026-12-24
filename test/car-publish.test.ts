@@ -315,6 +315,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     cfg,
     h,
     hooks,
+    report,
     dir,
     car,
     atlas,
@@ -2046,4 +2047,79 @@ test("the first newest CAR may start from one where two outputs share a record",
   assert.equal(next.stage, "published", next.error);
   assert.equal(await readCar(dir, next.pending!.cid), "100=bulk,200=two");
   for (const zip of zips) assert.ok(!existsSync(zip));
+});
+
+test("the first newest CAR must hold every record of the published one", async (t) => {
+  const { cfg, seed, run, atlas, faults } = await makePublisher(t);
+  keepZips(cfg);
+  await seed("100", "100=one");
+  await seed("200", "200=two");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  assert.equal((await run()).last!.slotCount, 2);
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  const zip = await seed("300", "300=three");
+  faults.lose = "100";
+  const blocked = await run();
+  assert.equal(blocked.stage, "blocked");
+  assert.match(blocked.error!, /accounts for 2 of 3 records/);
+  assert.ok(existsSync(zip));
+});
+
+test("a damaged ZIP does not get into the first newest CAR", async (t) => {
+  const { seed, run, atlas } = await makePublisher(t);
+  const zip = await seed("100", "100=one");
+  await writeFile(zip, "100=bad");
+  const failed = await run();
+  assert.match(failed.error!, /Damaged ZIP/);
+  assert.equal(atlas.proposals.length, 0);
+  await writeFile(zip, "100=one");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.ok(!existsSync(zip));
+});
+
+for (const merged of [true, false])
+  test(`records in the newest CAR go out even if a new version makes none (${merged ? "after" : "before"} the first merge)`, async (t) => {
+    const { seed, run, repin, report, dir, atlas, network } =
+      await makePublisher(t);
+    await seed("100", "100=one");
+    if (merged) atlas.setPrStatus((await run()).pending!.pr, "merged");
+    await seed("200", "200=two");
+    network.offline = true;
+    const { cid } = (await run()).lastBuild!;
+    network.offline = false;
+    report.transforms = { rewritten: { dataset: "parcels" } };
+    report.publications = { County: ["rewritten"] };
+    await repin(COMMIT_B, ["parcel_identifier"]);
+    const s = await run();
+    assert.equal(s.stage, "published", s.error);
+    assert.equal(s.pending!.cid, cid);
+    assert.equal(await readCar(dir, cid), "100=one,200=two");
+    assert.equal(s.pending!.slotCount, 2);
+    atlas.setPrStatus(s.pending!.pr, "merged");
+    const done = await run();
+    assert.equal(done.last!.cid, cid);
+    assert.equal(done.error, undefined);
+  });
+
+test("the status covers the records a waiting CAR took, also if its upload fails", async (t) => {
+  const { seed, run, hooks, network, dir } = await makePublisher(t);
+  await seed("100", "100=one");
+  let late = "";
+  hooks.beforeRun = async (_service, _key, name) => {
+    if (name === "upload-artifacts") late ||= await seed("200", "200=two");
+  };
+  slowUploads(t);
+  network.offline = true;
+  const failed = await run();
+  assert.match(failed.error!, /offline/);
+  assert.deepEqual(await carNames(dir), [failed.lastBuild!.cid]);
+  assert.deepEqual(
+    [failed.pinCursor, failed.counts.activeSlots, failed.lastBuild!.pinCursor],
+    [2, 2, 2],
+  );
+  assert.equal(failed.counts.ingestedWorks, 2);
+  network.offline = false;
+  const s = await run();
+  assert.equal(s.pending!.cid, failed.lastBuild!.cid, s.error);
 });

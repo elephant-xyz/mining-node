@@ -93,7 +93,10 @@ async function validateCar(
       root?: string;
       errors?: { lexicon?: number };
       error_count?: number;
+      data_groups?: number;
     };
+    if (report?.root && typeof report.data_groups === "number")
+      recordCounts.set(report.root, report.data_groups);
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
@@ -114,6 +117,17 @@ async function validateCar(
 }
 
 class InvalidCar extends Error {}
+
+// A root always has the same records, so one check of any copy counts them.
+const recordCounts = new Map<string, number>();
+
+/** How many records a CAR has that was checked here before. */
+export function recordsIn(cid: string): number {
+  const records = recordCounts.get(cid);
+  if (records === undefined)
+    throw new Error(`CAR ${cid} has not been checked yet`);
+  return records;
+}
 
 async function commitValidatedCar(
   carsDir: string,

@@ -14,7 +14,6 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import {
   collectGarbage,
@@ -1659,9 +1658,9 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
   assert.equal(res2.errors.length, 0);
 });
 
-test("cleans adopted publish-runs once the newest CAR holds their records, before it is merged", async (t) => {
+test("cleans adopted publish-runs once a merged CAR replaced their copies, not before", async (t) => {
   const oldMtime = NOW - 30 * HOUR;
-  const collect = async (inCar: boolean) => {
+  const collect = async (merged: boolean) => {
     const root = await tempRoot(t);
     const name = "2026-01-01-0001.zip";
     const { legacyWork, sharedWork } = await seedAdoptedPublishRuns({
@@ -1672,6 +1671,7 @@ test("cleans adopted publish-runs once the newest CAR holds their records, befor
       records: { [name]: "in-the-car" },
       adoptedAt: oldMtime,
       mtimeMs: oldMtime,
+      published: merged ? [name] : [],
     });
     const catalog = (await SharedPublisherCatalog.open(sharedWork))!;
     try {
@@ -1680,11 +1680,6 @@ test("cleans adopted publish-runs once the newest CAR holds their records, befor
       await catalog.commitNewestCar(car);
     } finally {
       catalog.close();
-    }
-    if (!inCar) {
-      const db = new DatabaseSync(join(sharedWork, "catalog.sqlite"));
-      db.exec("DELETE FROM car_inputs");
-      db.close();
     }
     await rm(join(sharedWork, "legacy-validated", name));
     const res = await collectGarbage({

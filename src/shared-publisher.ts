@@ -7,6 +7,7 @@ import {
   cacheCandidate,
   requireBaseline,
   pruneCars,
+  recordsIn,
 } from "./car-cache.ts";
 import { createHash } from "node:crypto";
 import {
@@ -998,7 +999,10 @@ export function sharedPublisher(deps: {
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
-    const step = <T extends { ok: true }>(name: string, fn: () => Promise<T>) =>
+    const step = <T extends { ok: boolean }>(
+      name: string,
+      fn: () => Promise<T>,
+    ) =>
       ctx.run<T | StepFailure>(name, () =>
         fn().catch((e) => {
           if (attemptSignal?.aborted) throw e;
@@ -1707,7 +1711,8 @@ export function sharedPublisher(deps: {
           summary.totalRecords > live.subsetSize
         )
           throw new Blocked("Snapshot exceeds verification subset size");
-        if (!summary.totalRecords)
+        const newest = catalog.newestCar();
+        if (!summary.totalRecords && !newest)
           return {
             done: {
               ok: true as const,
@@ -1723,7 +1728,6 @@ export function sharedPublisher(deps: {
         const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
         const cleanup =
           !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
-        const newest = catalog.newestCar();
         let base: CarBase | undefined;
         const recovery = {
           previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
@@ -1822,23 +1826,21 @@ export function sharedPublisher(deps: {
             confirm(false),
           );
         }
-        const upToDate =
-          newest &&
-          !effectiveDryRun &&
-          !catalog.changedInputs() &&
-          [meta.pending, meta.last].find((p) => p?.cid === newest.cid);
-        const same = upToDate
-          ? upToDate
-          : !effectiveDryRun &&
-              meta.pending?.snapshotHash === summary.snapshotHash
-            ? meta.pending
-            : !summary.changedCount &&
-                meta.last?.snapshotHash === summary.snapshotHash
-              ? meta.last
-              : effectiveDryRun &&
-                  s.lastBuild?.snapshotHash === summary.snapshotHash
-                ? s.lastBuild
-                : null;
+        // Only the CAR tells what is left to publish once there is a newest one.
+        const same =
+          newest && !effectiveDryRun
+            ? !catalog.changedInputs() &&
+              [meta.pending, meta.last].find((p) => p?.cid === newest.cid)
+            : !effectiveDryRun &&
+                meta.pending?.snapshotHash === summary.snapshotHash
+              ? meta.pending
+              : !summary.changedCount &&
+                  meta.last?.snapshotHash === summary.snapshotHash
+                ? meta.last
+                : effectiveDryRun &&
+                    s.lastBuild?.snapshotHash === summary.snapshotHash
+                  ? s.lastBuild
+                  : null;
         if (same)
           return {
             done: {
@@ -2044,12 +2046,12 @@ export function sharedPublisher(deps: {
             await rm(groupDir, { recursive: true, force: true });
             await mkdir(groupDir, { recursive: true });
             // A link proves only the size of the ZIP. These are deleted once
-            // the CAR is merged.
+            // they are in a CAR.
             const verify = async (
               path: string,
               ref: { sha256: string; bytes: number },
             ) => {
-              if (mode === "effective") return;
+              if (mode === "effective" && !adopt) return;
               const { sha256, bytes } = await inspectArtifactFile(path);
               if (sha256 !== ref.sha256 || bytes !== ref.bytes)
                 throw new ArtifactIntegrityError("Damaged ZIP " + path);
@@ -2187,18 +2189,17 @@ export function sharedPublisher(deps: {
               },
             );
           };
+          const changes = catalog.changedInputs();
           // Its upload has started, so that file goes out as it is. Records
           // that came later wait for the next version.
           const waiting =
             newest &&
-            newest.uploadStarted &&
-            !updateWaiting &&
+            (!changes || (newest.uploadStarted && !updateWaiting)) &&
             !effectiveDryRun &&
             newest.cid !== meta.pending?.cid &&
             newest.cid !== meta.last?.cid
               ? catalog.readAttempt(newest.cid)
               : null;
-          const changes = catalog.changedInputs();
           const resend = newest && (waiting || !changes);
           if (waiting)
             summary = {
@@ -2226,50 +2227,34 @@ export function sharedPublisher(deps: {
             adopt =
               !meta.last || meta.last.snapshotHash === merged.snapshotHash;
           }
-          if (newest) {
-            if (base?.cid !== newest.cid) {
-              const path = await localBaseline(
-                work,
-                newest.cid,
-                pinned,
-                recovery.previousOutput,
-              );
-              if (!path && !catalog.hasCid(newest.cid))
-                throw new Blocked(
-                  `The newest CAR cars/${newest.cid}.car is missing or damaged and was never uploaded. Restore it from a backup; it has records that are nowhere else.`,
-                );
-              base = {
-                cid: newest.cid,
-                path:
-                  path ??
-                  (await downloadBaseline(
-                    work,
-                    newest.cid,
-                    pinned,
-                    publish.carBaseline?.gateway,
-                    recovery,
-                  )),
-              };
-            }
-          } else if (identity && baseCid && base?.cid !== baseCid) {
+          const startCid = newest?.cid ?? (identity ? baseCid : undefined);
+          if (startCid && base?.cid !== startCid) {
             const path = await localBaseline(
               work,
-              baseCid,
+              startCid,
               pinned,
               recovery.previousOutput,
             );
-            base = path
-              ? { cid: baseCid, path }
-              : ((meta.last && (await rebuildPublished(meta.last))) ?? {
-                  cid: baseCid,
-                  path: await downloadBaseline(
-                    work,
-                    baseCid,
-                    pinned,
-                    publish.carBaseline?.gateway,
-                    recovery,
-                  ),
-                });
+            if (!path && newest && !catalog.hasCid(startCid))
+              throw new Blocked(
+                `The newest CAR cars/${startCid}.car is missing or damaged and was never uploaded. Restore it from a backup; it has records that are nowhere else.`,
+              );
+            const rebuilt =
+              !path && !newest && meta.last
+                ? await rebuildPublished(meta.last)
+                : undefined;
+            base = rebuilt ?? {
+              cid: startCid,
+              path:
+                path ??
+                (await downloadBaseline(
+                  work,
+                  startCid,
+                  pinned,
+                  publish.carBaseline?.gateway,
+                  recovery,
+                )),
+            };
           }
           const mode = base ? "changes" : "effective";
           if (!base?.rebuilt && !newest) await freeFailedBuild(mode);
@@ -2333,9 +2318,15 @@ export function sharedPublisher(deps: {
                   ? {
                       identity,
                       base,
-                      inputs: adopt
-                        ? { records: newest?.records ?? published, changes }
-                        : undefined,
+                      inputs:
+                        adopt && !base?.rebuilt
+                          ? {
+                              records: base
+                                ? Math.max(recordsIn(base.cid), published)
+                                : 0,
+                              changes,
+                            }
+                          : undefined,
                       manifest: plan.rankedGroups?.includes(publicationGroup)
                         ? { county: plan.scriptCounty, group: publicationGroup }
                         : undefined,
@@ -2487,6 +2478,11 @@ export function sharedPublisher(deps: {
             car,
             newest: adopt,
             pinCursor,
+            ingested: {
+              pinCursor: meta.pinCursor,
+              ingestedWorks: meta.ingestedWorks,
+              activeSlots: meta.activeSlots,
+            },
             tablesDir,
             atlasPath,
             updatedContent: JSON.stringify(updated, null, 2) + "\n",
@@ -2553,6 +2549,12 @@ export function sharedPublisher(deps: {
       if (build.reconciled?.last) {
         s.last = build.reconciled.last;
         s.counts.publishedSlots = build.reconciled.publishedSlots;
+      }
+      // A waiting CAR also takes outputs that came after the ingest above.
+      if (build.ingested) {
+        const { pinCursor, ...counts } = build.ingested;
+        s.pinCursor = pinCursor;
+        Object.assign(s.counts, counts);
       }
       s.lastBuild = buildProof(build);
       s.buildBase = build.expectedAtlasCid ?? null;
@@ -2642,9 +2644,14 @@ export function sharedPublisher(deps: {
               : (await catalog.minedCounts()).records,
             update,
           };
+        }).catch((e) => {
+          if (!update || attemptSignal?.aborted) throw e;
+          return { ...classifyStepError(e), update };
         });
       });
     });
+    const update = "update" in uploadStep ? uploadStep.update : undefined;
+    if (update) saveBuild(update);
 
     if (!uploadStep.ok)
       return recordFailure(
@@ -2656,8 +2663,7 @@ export function sharedPublisher(deps: {
         { updateAttempt: true, scheduleRetry: true },
       );
 
-    const ready = uploadStep.update ?? buildStep;
-    if (uploadStep.update) saveBuild(ready);
+    const ready = update ?? buildStep;
     s.counts.uploadedSlots = ready.records;
     s.lastUpload = {
       snapshotHash: ready.snapshotHash,
