@@ -805,20 +805,34 @@ export function sharedPublisher(deps: {
     return { ok: true, assignment: { ...match, plan } };
   }
 
-  // A verification draft writes a fresh branch, leaving the existing group
-  // and any production proposal untouched.
-  function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
-    return (
-      live.publish.allowReplace || live.publish.verificationId !== undefined
-    );
-  }
+  const namedForReplacement = (a: Omit<FencedAssignment, "plan">) =>
+    a.publish.replaceGroups?.[a.publicationGroup];
 
-  function foreignCidBlocked(
-    county: CanonicalCounty,
-    gKey: string,
+  /** Whether `foreignCid` goes without its records. Throws if it must stay. */
+  function replacesForeignCid(
+    live: Omit<FencedAssignment, "plan">,
     foreignCid: string,
+    dryRun: boolean,
   ) {
-    return `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`;
+    const { county, groupKey: gKey, publish } = live;
+    const named = namedForReplacement(live);
+    if (named) {
+      if (named === foreignCid) return true;
+      throw new Blocked(
+        `${county.state}/${county.county} lists ${foreignCid} as its ${gKey} group, but publish.replaceGroups names ${named}; check the records of the listed group first`,
+      );
+    }
+    // A verification draft writes a fresh branch, leaving the existing group
+    // and any production proposal untouched.
+    if (
+      !dryRun &&
+      !publish.allowReplace &&
+      publish.verificationId === undefined
+    )
+      throw new Blocked(
+        `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
+      );
+    return false;
   }
 
   async function verifyBeforeSideEffect(
@@ -846,13 +860,11 @@ export function sharedPublisher(deps: {
       live.publish.carBaseline?.gateway !==
         assignment.publish.carBaseline?.gateway ||
       live.publish.verificationId !== assignment.publish.verificationId ||
+      namedForReplacement(live) !== namedForReplacement(assignment) ||
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
-    if (requireLive && foreignCid && !canStageOverExistingGroup(live))
-      throw new Blocked(
-        foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
-      );
+    if (requireLive && foreignCid) replacesForeignCid(live, foreignCid, false);
     return live;
   }
 
@@ -2328,8 +2340,9 @@ export function sharedPublisher(deps: {
 
           const foreign =
             publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-          if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
-            throw new Blocked(foreignCidBlocked(county, gKey, foreign));
+          const replaced =
+            foreign !== null &&
+            replacesForeignCid(live, foreign, effectiveDryRun);
 
           const newest = catalog.newestCar();
           // A CID that this node uploaded once can still be from before the
@@ -2337,6 +2350,7 @@ export function sharedPublisher(deps: {
           if (
             newest &&
             publishedCid &&
+            !replaced &&
             ![
               newest.cid,
               newest.atlasCid,
@@ -2359,7 +2373,8 @@ export function sharedPublisher(deps: {
           // On an authorized takeover the live Atlas root is the only baseline.
           // Subset verification has its own isolated record set.
           const baseCid =
-            meta.last?.cid ?? (!verificationSubset ? publishedCid : undefined);
+            meta.last?.cid ??
+            (!verificationSubset && !replaced ? publishedCid : undefined);
           const out = join(work, "out");
           const groupDir = join(work, "group");
           const previous = s.lastBuild;
@@ -2802,7 +2817,8 @@ export function sharedPublisher(deps: {
                 {
                   cid: entry.cid,
                   records: records!,
-                  atlasCid: publishedCid ?? null,
+                  // Without its records, only the named CID may be replaced.
+                  atlasCid: replaced ? null : (publishedCid ?? null),
                 },
                 {
                   snapshotHash: summary.snapshotHash,
@@ -3156,7 +3172,6 @@ export function sharedPublisher(deps: {
         return { ok: true as const, action, ...result };
       }
 
-      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       if (identity) {
         const current = await atlas.page(publish.atlasRepo, atlasPath);
         if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
@@ -3164,11 +3179,13 @@ export function sharedPublisher(deps: {
             "Atlas baseline changed during upload; rebuild before proposing",
           );
       }
+      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
         path: ready.atlasPath,
         group: gKey,
+        replaces: ready.foreign ?? undefined,
         content: ready.updatedContent,
         title: ready.title,
         body: ready.body,

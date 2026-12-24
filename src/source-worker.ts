@@ -75,6 +75,8 @@ export type SourceWorkerStatus = {
   lastRecent?: string;
   /** Runs with failed rows, or whose listing failed, and when each is due. */
   retries?: Retry[];
+  /** Backfill days that wait until `through` is lowered again. */
+  parked?: Retry[];
   listDone?: boolean;
   bulkDone?: boolean;
   blockedUntil?: number;
@@ -104,6 +106,20 @@ export type SourceProgress = SourceWorkerStatus & {
    */
   relisting?: boolean;
 };
+
+/** Puts the newest day first, and days before `through` aside. */
+function sortRetries(p: SourceProgress, through = ""): SourceProgress {
+  const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
+  // An older release that replays a turn saves the two apart.
+  const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort((a, b) =>
+    b.date.localeCompare(a.date),
+  );
+  const parked = all.filter(old);
+  const retries = all.filter((r) => !old(r));
+  // What went wrong with a day that is not wanted now does not matter.
+  const settled = parked.length && !retries.length && !p.blockedUntil;
+  return { ...p, retries, parked, error: settled ? undefined : p.error };
+}
 
 type Run = { sourceId: string; configCommit: string; runId: string };
 type Outcome = {
@@ -383,16 +399,25 @@ export function sourceWorker(
       configCommit,
     };
     let loaded = false;
+    let isRetry: boolean | undefined;
     const saveProgress = async () => {
       if (loaded)
         await ctx.run("save-progress", async () => {
+          const { parked = [], ...rest } = s;
+          const progress = {
+            ...rest,
+            retries: [...(s.retries ?? []), ...parked],
+            // Also after a stop or an error: a day that always ends so must
+            // not keep new days waiting.
+            retried: isRetry ?? s.retried,
+          };
           deps
             .db(plan.fips)
             .insert(sources)
-            .values({ sourceId, configCommit, progress: s })
+            .values({ sourceId, configCommit, progress })
             .onConflictDoUpdate({
               target: [sources.sourceId, sources.configCommit],
-              set: { progress: s },
+              set: { progress },
             })
             .run();
         });
@@ -418,21 +443,24 @@ export function sourceWorker(
         throw new r.TerminalError(
           "Invalid pinned config commit: " + configCommit,
         );
-      const prior = await ctx.run(
-        "load-progress",
-        async () =>
-          deps
-            .db(plan.fips)
-            .select({ progress: sources.progress })
-            .from(sources)
-            .where(
-              and(
-                eq(sources.sourceId, sourceId),
-                eq(sources.configCommit, configCommit),
-              ),
-            )
-            .get()?.progress ?? null,
-      );
+      const prior = await ctx.run("load-progress", async () => {
+        const saved = deps
+          .db(plan.fips)
+          .select({ progress: sources.progress })
+          .from(sources)
+          .where(
+            and(
+              eq(sources.sourceId, sourceId),
+              eq(sources.configCommit, configCommit),
+            ),
+          )
+          .get()?.progress;
+        if (!saved) return null;
+        // Decided here, so another release that replays the turn takes the
+        // same day.
+        const { backfill } = resolveSourceConfig(c, sourceId);
+        return sortRetries(saved, backfill?.through);
+      });
       Object.assign(s, { ...prior, ...s });
       loaded = true;
       const resolved = resolveSourceConfig(c, sourceId);
@@ -915,6 +943,7 @@ export function sourceWorker(
         !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
       const date = retry?.date ?? fresh;
       if (!date) return await endTurn(!retries.length);
+      isRetry = !!retry;
       const runId =
         retry?.run ??
         date + (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
@@ -945,7 +974,7 @@ export function sourceWorker(
         const open = !!(resolved.recent && nextRecent) || !!nextHistory;
         if (!run.more && !open && !retries.length) {
           await runComplete();
-          delete s.relisting;
+          if (!s.parked?.length) delete s.relisting;
         }
         s.retried = !!retry;
         if (advanceDate) {

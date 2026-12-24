@@ -279,3 +279,44 @@ test("verification publication needs a distinct safe ID, live uploads and no rep
   assert.throws(() => load({ ...settings, dryRun: true }));
   assert.throws(() => load({ ...settings, allowReplace: true }));
 });
+
+test("replaceGroups names a CID for one of the county's data groups", () => {
+  const shared = (publish: object) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        counties: {
+          volusia: {
+            state: "FL",
+            owner: "studio",
+            generation: 1,
+            hosts: ["vcpa.vcgov.org"],
+            dataGroups: ["County", "Property Improvement"],
+            publish,
+          },
+        },
+      }),
+    );
+  const replaceGroups = { "Property Improvement": "baguold" };
+  assert.deepEqual(
+    shared({ replaceGroups }).counties.volusia.publish?.replaceGroups,
+    replaceGroups,
+  );
+  assert.throws(
+    () => shared({ replaceGroups: { Tax: "baguold" } }),
+    /not in dataGroups/,
+  );
+  assert.throws(() => shared({ replaceGroups: { County: "" } }));
+  assert.throws(() => load({ replaceGroups }), /not in dataGroups/);
+  assert.throws(
+    () =>
+      shared({
+        enabled: true,
+        dryRun: false,
+        verificationId: "check-1",
+        replaceGroups,
+      }),
+    /verification needs/,
+  );
+});

@@ -593,7 +593,7 @@ publish:
 - **Canonical identity:** Shared-mode entries must resolve to a known five-digit canonical county FIPS from `state` plus the county entry name or explicit `fips` (conflicts are rejected). Only one running shared-mode entry may claim a canonical FIPS, and it cannot overlap a running legacy entry on the same `(FIPS, dataGroup)`.
 - **Per-source overrides (`sources.<source_id>`):** Every planned source inherits county-level defaults and may override `site` (default `<county.site>~<source_id>`, where `<county.site>` defaults to the county entry name), `hosts` (must be a subset of county `hosts`, and must include the manifest's planned host), `list`, `recent`, `backfill`, `params` (shallow-merged over county `params`), `batchSize` (1–100, default 100 records per turn), `timeoutMs` (1,000–3,600,000 ms, default 300,000), `retryMs`, `pacing` (`minGapMs`, `dailyCap`, `concurrency` (records fetched at the same time: 2 by default with no upper limit, always 1 for browser and login sessions), `clearChallenge`, `group`), `requiresDisclaimer`, `proxy` (shared-mode loopback SOCKS5 proxy name; see below), and Chrome browser settings (`browserPath`, `profileDir`, `operatorBrowser`, `interactiveBrowser`, `browserSearchUrl`, `browserPdfRedirect`). CLI prepare rejects `browser.engine: camoucat` on a source whose manifest does not [require it](#sources-that-require-camoucat), SSM `login`, legacy `backfill.importIndex`/`cachedIndex`, combining `proxy` with any browser setting but `browser.engine: camoucat` (explicit or inherited), and shared `profileDir` across planned sources.
 - **Assembly overrides (`assembly.<dataset_id>`):** Separate from `sources.<source_id>`, sets offline assembler `params` (forwarded via `--params`) and `timeoutMs` (1,000–7,200,000 ms, default 1,800,000 ms).
-- **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
+- **Schedules:** `direct` sources require `sources.<id>.list` (no `recent`/`backfill`); `list` sources require `recent` and/or `backfill` (no `list`); `bulk` sources forbid `recent`/`backfill` (and accept an optional `list`). Days that failed are retried newest first, in turn with new days. Raise `backfill.through` and keep `pass` to stop retrying older backfill days: they stay stored and continue when you lower it again. A dataset that joins several sources is joined once, when the range is done, so days that return after that are not joined. `startFrom` must not be before `through`. When `publish.enabled: true`, `publish.schedule` defaults to `{ cron: "0 * * * *", timeZone: "UTC" }`.
 
 ### Sources that require Camoucat
 
@@ -795,9 +795,20 @@ Once a live build has passed every check, its CAR is the original of all records
 - The node keeps at most three CARs per group: the published, the proposed and the newest one. A build or a download needs space for one more.
 - If the newest CAR is missing or damaged, the node uses its other link in `out/`, or downloads it if it was uploaded. Otherwise the group blocks until you restore `cars/<cid>.car` from a backup.
 - If a build would leave out a record, the group blocks, nothing is published and the ZIPs stay.
-- If another publisher's group appears on Atlas, the group blocks even with `allowReplace`, because the newest CAR lacks its records.
+- If another publisher's group appears on Atlas, the group blocks even with `allowReplace`, because the newest CAR lacks its records. Before the first merge, `replaceGroups` can allow it by CID.
 
 Dry runs, verification drafts and nodes with `garbageCollection` off or in `dryRun` delete no ZIPs. Groups without record keys also keep theirs.
+
+For groups with record keys, `allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. For groups without record keys, `allowReplace` drops those records: every build has only this node's records. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
+
+```yaml
+publish:
+  allowReplace: false
+  replaceGroups:
+    County: baguqeera... # the CID on the Atlas page now
+```
+
+The new group then has only this node's records, plus any that an earlier `allowReplace` build already took over. The node does not compare the two, so first check that every record of the old group is in yours. If Atlas lists another CID that this node did not publish, the group blocks, even with `allowReplace: true`. The setting does nothing once this node's group is on Atlas, so you can remove it then.
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The newest CAR can hold records that exist nowhere else, and the catalog says which ones. By default the publisher deletes superseded CARs as soon as a newer one is checked. Set `previousCarDays` above zero to keep them for that many days. The publisher does this under its group lock, separately from the scheduled sweep. Until a group has its first such CAR, an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its ZIPs. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
 
