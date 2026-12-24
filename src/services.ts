@@ -17,12 +17,14 @@ import {
   garbageCollectionConfig,
   settingsOf,
   isSharedInputCounty,
+  resolveOcrTransformConcurrency,
   resolvePublishConcurrency,
   resolveSourceConfig,
   resolveSourceProxy,
   resolveTransformConcurrency,
   type Config,
   type County,
+  type CountyConfig,
   type PacingPolicy,
   type RawConfig,
   type SharedInputCountyConfig,
@@ -180,6 +182,9 @@ export function services(
   const transformLimiter = createTransformLimiter(
     resolveTransformConcurrency(initial.transformConcurrency),
   );
+  const ocrTransformLimiter = createTransformLimiter(
+    resolveOcrTransformConcurrency(initial.ocrTransformConcurrency),
+  );
   const publishLimiter = createTransformLimiter(
     resolvePublishConcurrency(initial.publishConcurrency),
   );
@@ -192,6 +197,9 @@ export function services(
     const cfg = await load();
     transformLimiter.setLimit(
       resolveTransformConcurrency(cfg.transformConcurrency),
+    );
+    ocrTransformLimiter.setLimit(
+      resolveOcrTransformConcurrency(cfg.ocrTransformConcurrency),
     );
     publishLimiter.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
     uploadLanes.setLimit(cfg.publishConcurrency === false ? null : 1);
@@ -211,22 +219,92 @@ export function services(
     ownerCache.set(countyName, { version, bytes });
     return bytes;
   }
+  const initialStorage = JSON.stringify(initial.storage);
+  // Loaded Config snapshots from settings.load() are replaced on update rather
+  // than deeply mutated in place; top-level identity fields (`enabled`, `owner`,
+  // `generation`) are still checked live on every call.
+  type CountyVerifyCache = {
+    matches: WeakSet<County>;
+    shared?: { county: string; json: string };
+    owner?: { owner: string; generation: number; bytes: Buffer };
+  };
+  const countyVerifyCache = new WeakMap<CountyConfig, CountyVerifyCache>();
+  const verifyCacheFor = (current: CountyConfig): CountyVerifyCache => {
+    let entry = countyVerifyCache.get(current);
+    if (!entry) {
+      entry = { matches: new WeakSet() };
+      countyVerifyCache.set(current, entry);
+    }
+    return entry;
+  };
+  const countyMatches = (
+    current: CountyConfig,
+    c: County,
+    cache: CountyVerifyCache,
+  ): boolean => {
+    if (current.owner !== c.owner || current.generation !== c.generation)
+      return false;
+    if (cache.matches.has(c)) return true;
+    let same: boolean;
+    if (
+      isSharedInputCounty(current) &&
+      c.sha256 === undefined &&
+      c.packagePath === undefined
+    ) {
+      if (cache.shared?.county !== c.county) {
+        cache.shared = {
+          county: c.county,
+          json: JSON.stringify({ ...current, county: c.county }),
+        };
+      }
+      same = cache.shared.json === JSON.stringify(c);
+    } else {
+      same =
+        JSON.stringify({
+          ...current,
+          county: c.county,
+          sha256: c.sha256,
+          packagePath: c.packagePath,
+        }) === JSON.stringify(c);
+    }
+    if (same) cache.matches.add(c);
+    return same;
+  };
+  const expectedOwnerMarker = (
+    current: CountyConfig,
+    cache: CountyVerifyCache,
+  ): Buffer => {
+    if (
+      !cache.owner ||
+      cache.owner.owner !== current.owner ||
+      cache.owner.generation !== current.generation
+    ) {
+      cache.owner = {
+        owner: current.owner,
+        generation: current.generation,
+        bytes: ownerMarker(current),
+      };
+    }
+    return cache.owner.bytes;
+  };
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await loadConfig();
     const current = cfg.counties[c.county];
     if (
       !current?.enabled ||
       cfg.nodeId !== initial.nodeId ||
-      JSON.stringify(cfg.storage) !== JSON.stringify(initial.storage) ||
-      JSON.stringify({
-        ...current,
-        county: c.county,
-        sha256: c.sha256,
-        packagePath: c.packagePath,
-      }) !== JSON.stringify(c) ||
+      (cfg.storage !== initial.storage &&
+        JSON.stringify(cfg.storage) !== initialStorage)
+    )
+      throw Error("Assignment changed");
+    const cache = verifyCacheFor(current);
+    if (
+      !countyMatches(current, c, cache) ||
       // Only shared pipelines bind work to a durable generation and subset.
       (isSharedInputCounty(current) &&
-        !(await readOwner(c.county))?.equals(ownerMarker(current)))
+        !(await readOwner(c.county))?.equals(
+          expectedOwnerMarker(current, cache),
+        ))
     )
       throw Error("Assignment changed");
     if (sourceId !== undefined && isSharedInputCounty(current)) {
@@ -740,6 +818,7 @@ export function services(
     resolve: resolveSharedCli,
     db: databases.get,
     limitTransform: transformLimiter.run,
+    limitOcrTransform: ocrTransformLimiter.run,
   };
   const recordRuns = recordWorkflow(recordDeps);
   const feeder = recordFeeder({ ...recordDeps, workflow: recordRuns });

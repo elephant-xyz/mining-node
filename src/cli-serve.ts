@@ -73,7 +73,17 @@ function resolvedTuning(): ResolvedTuning {
 
 // ---- Command Routing -------------------------------------------------------
 
-const OCR_TRANSFORM_RE = /(?:^|[-_])(?:mortgage|ocr)(?:$|[-_])/i;
+const OCR_TRANSFORM_RE = /(?:^|[-_\s])(?:mortgage|ocr)(?:$|[-_\s])/i;
+
+export function isOcrTransform(
+  transformId: string,
+  publicationGroup?: string,
+): boolean {
+  return (
+    OCR_TRANSFORM_RE.test(transformId) ||
+    (publicationGroup !== undefined && OCR_TRANSFORM_RE.test(publicationGroup))
+  );
+}
 
 const hasFlag = (args: readonly string[], flag: string): boolean =>
   args.some((a) => a === flag || a.startsWith(flag + "="));
@@ -115,7 +125,7 @@ export function routeCliCommand(args: readonly string[]): ServeRoute | null {
     if (hasFlag(args, "--transform-zip") || hasFlag(args, "--data-group"))
       return null;
     const id = flagValue(args, "--transform");
-    if (!id || id.startsWith("-") || OCR_TRANSFORM_RE.test(id)) return null;
+    if (!id || id.startsWith("-") || isOcrTransform(id)) return null;
     return { role: "compute", capability: "transform" };
   }
   if (cmd === "validate") {

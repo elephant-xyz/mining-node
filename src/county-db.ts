@@ -59,6 +59,17 @@ export function countyMigrated(root: string, fips: string): boolean {
   }
 }
 
+export function countyDbClient(db: object): object {
+  if ("$client" in db && db.$client && typeof db.$client === "object")
+    return db.$client;
+  return (db as { session?: { client?: object } }).session?.client ?? db;
+}
+
+type CurrentVersionQuery = {
+  get: () => { now: string | null } | undefined;
+};
+const currentVersionQueries = new WeakMap<object, CurrentVersionQuery>();
+
 /**
  * False for work that still carries a configuration the county has left. Ask in
  * the transaction that writes, so nothing is stored under the old version.
@@ -67,7 +78,13 @@ export function isCurrentVersion(
   db: Pick<CountyDb, "select">,
   configCommit: string,
 ): boolean {
-  const row = db.select({ now: county.configCommit }).from(county).get();
+  const key = countyDbClient(db);
+  let stmt = currentVersionQueries.get(key);
+  if (!stmt) {
+    stmt = db.select({ now: county.configCommit }).from(county).prepare();
+    currentVersionQueries.set(key, stmt);
+  }
+  const row = stmt.get();
   return !row?.now || row.now === configCommit;
 }
 

@@ -5,7 +5,15 @@ import {
   createWriteStream,
   type BigIntStats,
 } from "node:fs";
-import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -225,28 +233,31 @@ async function inspectAndSyncStaged(
     throw e;
   }
   try {
-    const st = await fh.stat();
+    const st = await fh.stat({ bigint: true });
     if (!st.isFile())
       throw new StagedArtifactError(
         `${label} must be a regular file: ${localPath}`,
       );
-    if (st.size <= 0)
+    if (st.size <= 0n)
       throw new StagedArtifactError(`${label} is empty: ${localPath}`);
+    const expectedSize = Number(st.size);
     const { sha256, bytes } = await hashStream(
       createReadStream(localPath, {
         fd: fh,
         autoClose: false,
         highWaterMark: 256 * 1024,
       }),
-      st.size,
+      expectedSize,
     );
     if (
-      bytes !== st.size ||
+      bytes !== expectedSize ||
       (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
     )
-      throw Error("Staged artifact changed before commit: " + localPath);
+      throw new StagedArtifactError(
+        "Staged artifact changed before commit: " + localPath,
+      );
     await fh.sync();
-    return { sha256, bytes, nlink: st.nlink };
+    return { sha256, bytes, stat: st };
   } finally {
     await fh.close();
   }
@@ -266,7 +277,12 @@ type StorageBackend = {
     localPath: string,
     expected?: ArtifactIntegrity,
     options?: PutArtifactOptions,
-  ): Promise<{ sha256: string; bytes: number; created: boolean }>;
+  ): Promise<{
+    sha256: string;
+    bytes: number;
+    created: boolean;
+    consumed?: boolean;
+  }>;
   readStream(key: string): Promise<Readable>;
   linkTo(
     key: string,
@@ -288,6 +304,21 @@ function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
     a.size === b.size &&
     a.mtimeNs === b.mtimeNs &&
     a.ctimeNs === b.ctimeNs
+  );
+}
+
+function sameLinkedFile(
+  inspected: BigIntStats,
+  linked: BigIntStats,
+  expectedNlink: bigint,
+): boolean {
+  // POSIX link(2)/unlink(2) update ctime and nlink while preserving dev/ino/size/mtimeNs.
+  return (
+    inspected.dev === linked.dev &&
+    inspected.ino === linked.ino &&
+    inspected.size === linked.size &&
+    inspected.mtimeNs === linked.mtimeNs &&
+    linked.nlink === expectedNlink
   );
 }
 
@@ -340,12 +371,12 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
     async putFile(key, localPath, expected, options) {
       const label = options?.label ?? "staged artifact";
       if (options?.consume) {
-        const [{ sha256, bytes, nlink }, target] = await Promise.all([
+        const [{ sha256, bytes, stat: inspected }, target] = await Promise.all([
           inspectAndSyncStaged(localPath, label, expected),
           containedPath(key),
         ]);
         const dir = dirname(target);
-        if (nlink === 1) {
+        if (inspected.nlink === 1n) {
           await mkdir(dir, { recursive: true });
           let created = true;
           try {
@@ -357,7 +388,29 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
               return copyToTarget(target, dir, localPath, { sha256, bytes });
             else throw e;
           }
+          if (created) {
+            const targetStat = await lstat(target, { bigint: true });
+            if (!sameLinkedFile(inspected, targetStat, 2n)) {
+              await unlink(target).catch(() => {});
+              throw new StagedArtifactError(
+                "Staged artifact changed before commit: " + localPath,
+              );
+            }
+          }
           await fsyncDir(dir);
+          if (created) {
+            await unlink(localPath);
+            // Re-verify after detaching the scratch path so an in-place write
+            // during fsyncDir cannot enter permanent storage undetected.
+            const detachedStat = await lstat(target, { bigint: true });
+            if (!sameLinkedFile(inspected, detachedStat, 1n)) {
+              await unlink(target).catch(() => {});
+              throw new StagedArtifactError(
+                "Staged artifact changed before commit: " + localPath,
+              );
+            }
+            return { sha256, bytes, created, consumed: true };
+          }
           return { sha256, bytes, created };
         }
         return copyToTarget(target, dir, localPath, { sha256, bytes });
@@ -521,7 +574,7 @@ export function createArtifactStore(
     expected?: ArtifactIntegrity,
     options?: PutArtifactOptions,
   ) {
-    const { sha256, bytes, created } = await backend.putFile(
+    const { sha256, bytes, created, consumed } = await backend.putFile(
       key,
       localPath,
       expected,
@@ -530,7 +583,7 @@ export function createArtifactStore(
     if (!created) {
       await verifyStored(key, sha256, bytes, "Artifact conflict at " + key);
     }
-    if (options?.consume) await unlink(localPath);
+    if (options?.consume && !consumed) await unlink(localPath);
     const archive: StorageArchiveRef = {
       kind: "storage",
       location: key,
@@ -538,6 +591,18 @@ export function createArtifactStore(
       bytes,
     };
     return { archive, created };
+  }
+
+  async function storedArchive(
+    location: string,
+  ): Promise<StorageArchiveRef | null> {
+    const stream = await backend.readStream(location).catch((e) => {
+      if (e instanceof MissingArtifact) return null;
+      throw e;
+    });
+    return (
+      stream && { kind: "storage", location, ...(await hashStream(stream)) }
+    );
   }
 
   return {
@@ -549,24 +614,36 @@ export function createArtifactStore(
     ) => commitStorage(sourceArtifactKey(p), localPath, expected, options),
 
     /** The ZIP an interrupted fetch already stored, if any. */
-    async storedSourceArchive(
-      p: SourceArtifactParams,
-    ): Promise<StorageArchiveRef | null> {
-      const location = sourceArtifactKey(p);
-      const stream = await backend.readStream(location).catch((e) => {
-        if (e instanceof MissingArtifact) return null;
+    storedSourceArchive: (p: SourceArtifactParams) =>
+      storedArchive(sourceArtifactKey(p)),
+
+    /** The ZIP an interrupted assembly commit already stored, if any. */
+    storedAssembledArchive: (p: AssembledArtifactParams) =>
+      storedArchive(assembledArtifactKey(p)),
+
+    /** Whether permanent storage already holds any assembled ZIP for this dataset version. */
+    async hasAssembledArchives(
+      p: Pick<AssembledArtifactParams, "fips" | "configCommit" | "datasetId">,
+    ): Promise<boolean> {
+      const dir = dirname(
+        join(
+          config.root,
+          assembledArtifactKey({ ...p, runId: "probe", recordKey: "probe" }),
+        ),
+      );
+      const entries = await readdir(dir).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === "ENOENT") return [];
         throw e;
       });
-      return (
-        stream && { kind: "storage", location, ...(await hashStream(stream)) }
-      );
+      return entries.some((name) => name.endsWith(".zip"));
     },
 
     putAssembledArchive: async (
       p: AssembledArtifactParams,
       localPath: string,
       expected?: ArtifactIntegrity,
-    ) => commitStorage(assembledArtifactKey(p), localPath, expected),
+      options?: PutArtifactOptions,
+    ) => commitStorage(assembledArtifactKey(p), localPath, expected, options),
 
     putTransformOutput: async (
       p: TransformArtifactParams,

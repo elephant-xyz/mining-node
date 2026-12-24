@@ -19,6 +19,7 @@ import {
   CliTransportError,
   closeCliWorkers,
   configureCliServeForTest,
+  isOcrTransform,
   routeCliCommand,
 } from "../src/cli-serve.ts";
 import { prepareCommand } from "../src/cli-prepare.ts";
@@ -526,6 +527,28 @@ test("routeCliCommand routes HTTP prepare fetch to fetch, non-OCR shared transfo
       null,
       `Expected one-shot for: ${JSON.stringify(args)}`,
     );
+  }
+});
+
+test("isOcrTransform detects mortgage/ocr transform IDs and publication groups without false positives", () => {
+  for (const [tx, group] of [
+    ["mortgage", "Mortgage"],
+    ["mortgage_v2", "Mortgage"],
+    ["deed_ocr", "Deed"],
+    ["mac-ocr", "Deed"],
+    ["ocr", undefined],
+    ["loans", "Mortgage"],
+    ["deed", "Mortgage Record"],
+  ] as const) {
+    assert.equal(isOcrTransform(tx, group), true, `${tx} / ${group}`);
+  }
+  for (const [tx, group] of [
+    ["county", "County"],
+    ["tax", "Tax"],
+    ["sales_history", "Sales History"],
+    ["mediocrity", "County"],
+  ] as const) {
+    assert.equal(isOcrTransform(tx, group), false, `${tx} / ${group}`);
   }
 });
 

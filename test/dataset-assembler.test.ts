@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { existsSync, readdirSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   readFile,
   rename,
@@ -27,6 +28,7 @@ import {
 } from "../src/dataset-assembler.ts";
 import {
   ARTIFACT_STORAGE_PREFIX,
+  assembledArtifactKey,
   buildConsumer,
   datasetsForSource,
   datasetTrackerKey,
@@ -1288,3 +1290,228 @@ test(
     );
   },
 );
+
+test("DatasetAssembler commits assembled ZIPs via consuming hard link and recovers cleanly from mid-page corruption or replay", async (t) => {
+  const scratchInodes = new Map<string, bigint>();
+  let outDir = "";
+  const s = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      outDir = cliFlag(args, "--output");
+      for (const entry of await readIndex(args)) {
+        const st = await lstat(join(outDir, entry.archive), { bigint: true });
+        scratchInodes.set(String(entry.record_key), st.ino);
+      }
+      return report;
+    },
+  });
+  await s.start(4);
+  await s.drain();
+
+  assert.equal(s.node.joins, 1);
+  const joined = s.joined();
+  assert.equal(joined.length, 4);
+  for (const rec of joined) {
+    const storedStat = await lstat(join(s.root, rec.location), {
+      bigint: true,
+    });
+    assert.equal(
+      storedStat.ino,
+      scratchInodes.get(rec.recordKey),
+      `expected ${rec.recordKey} to reuse assembled scratch inode`,
+    );
+    assert.equal(storedStat.nlink, 1n);
+  }
+
+  // Tampering a scratch ZIP on disk (same size, flipped byte) after page 1
+  // was committed still triggers a rebuild instead of committing corrupt data.
+  let tamperedDir = "";
+  const s2 = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      tamperedDir = cliFlag(args, "--output");
+      return report;
+    },
+    hooks: beforeCommit(2, async () => {
+      const lines = (await readFile(join(tamperedDir, "index.jsonl"), "utf8"))
+        .trimEnd()
+        .split("\n")
+        .map((l) => JSON.parse(l) as IndexLine);
+      const target = join(tamperedDir, lines[25].archive);
+      const buf = Buffer.from(await readFile(target));
+      buf[0] ^= 0xff;
+      await writeFile(target, buf);
+    }),
+  });
+  await s2.start(27);
+  await s2.drain();
+  await s2.retryAfter(1000);
+  await s2.retryAfter(1000);
+  assert.equal((await s2.status())?.phase, "done");
+  assert.equal(s2.node.joins, 2);
+  assert.equal(s2.joined().length, 27);
+  for (const rec of s2.joined()) {
+    assert.equal(
+      sha256(await readFile(join(s2.root, rec.location))),
+      sha256(`joined:${rec.recordKey}:2`),
+    );
+  }
+});
+
+test("DatasetAssembler verifies and commits 100 and 101 record assemblies cleanly with per-page digest authentication", async (t) => {
+  for (const total of [100, 101]) {
+    const s = await setup(t);
+    await s.start(total);
+    await s.drain();
+    assert.equal((await s.status())?.phase, "done", `count=${total}`);
+    assert.equal(s.node.joins, 1, `count=${total}`);
+    assert.equal(s.joined().length, total, `count=${total}`);
+    assert.deepEqual(
+      s.joined().map((r) => r.recordKey),
+      parcels(total),
+    );
+  }
+});
+
+test("DatasetAssembler catches forward and backward equal-length index substitutions, fails closed on corrupt or truncated recovered storage, and preserves runId on first-page partial consumption failures", async (t) => {
+  // 1. Forward (page 1: P-0001 <- P-0026) and backward (page 2: P-0026 <- P-0001)
+  //    equal-length index substitutions are both caught before committing tampered records.
+  for (const { commitPage, dst, src, retries, assertBeforeRetry } of [
+    {
+      commitPage: 1,
+      dst: 0,
+      src: 25,
+      retries: 1,
+      assertBeforeRetry: (joinedCount: number) =>
+        assert.equal(
+          joinedCount,
+          0,
+          "tampered page 1 must never commit before index authentication",
+        ),
+    },
+    { commitPage: 2, dst: 25, src: 0, retries: 2 },
+  ]) {
+    let outDir = "";
+    const s = await setup(t, {
+      cli: async (args) => {
+        const report = await joinByParcel(args);
+        outDir = cliFlag(args, "--output");
+        return report;
+      },
+      hooks: beforeCommit(commitPage, async () => {
+        const idxPath = join(outDir, "index.jsonl");
+        const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
+        assert.equal(lines[dst].length, lines[src].length);
+        lines[dst] = lines[src];
+        await writeFile(idxPath, lines.join("\n") + "\n");
+      }),
+    });
+    await s.start(27);
+    await s.drain();
+    assertBeforeRetry?.(s.joined().length);
+    for (let i = 0; i < retries; i++) await s.retryAfter(1000);
+    assert.equal((await s.status())?.phase, "done");
+    assert.equal(s.node.joins, 2);
+    assert.deepEqual(
+      s.joined().map((r) => r.recordKey),
+      parcels(27),
+    );
+  }
+
+  // 2. Corrupt or 0-byte truncated consumed archive in permanent storage fails closed.
+  for (const badBytes of ["corrupted-permanent-bytes", ""]) {
+    const s2 = await setup(t, {
+      hooks: beforeCommit(1, async () => {
+        // Let entry check + record 0 pass, then abort before DB commit.
+        s2.node.ownedChecks = 2;
+      }),
+    });
+    await s2.start(2);
+    await s2.drain();
+    assert.equal(s2.joined().length, 0);
+    const storedZipPath = join(
+      s2.root,
+      assembledArtifactKey({
+        fips: s2.plan.fips,
+        configCommit: COMMIT_A,
+        datasetId: DATASET,
+        runId: "asm-1",
+        recordKey: parcels(2)[0],
+      }),
+    );
+    await writeFile(storedZipPath, badBytes);
+    s2.node.ownedChecks = Infinity;
+    await s2.run();
+    await s2.drain();
+    assert.equal((await s2.status())?.phase, "failed");
+    assert.equal(s2.dataset().status, "failed");
+    assert.match(s2.dataset().lastError ?? "", /mismatch|conflict|empty/i);
+  }
+
+  // 3a. First-page partial consumption followed by missing second scratch ZIP
+  //     OR missing index.jsonl recovers under asm-1 without orphaning artifacts.
+  for (const deleteIndex of [false, true]) {
+    let outDir3 = "";
+    const s3 = await setup(t, {
+      cli: async (args) => {
+        const report = await joinByParcel(args);
+        outDir3 = cliFlag(args, "--output");
+        return report;
+      },
+      hooks: beforeCommit(1, async () => {
+        // Consume record 0, then abort before record 1 commits.
+        s3.node.ownedChecks = 2;
+      }),
+    });
+    await s3.start(3);
+    await s3.drain();
+    assert.equal(s3.joined().length, 0);
+    const lines3 = (await readFile(join(outDir3, "index.jsonl"), "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((l) => JSON.parse(l) as IndexLine);
+    await rm(join(outDir3, deleteIndex ? "index.jsonl" : lines3[1].archive));
+    s3.node.ownedChecks = Infinity;
+    await s3.run();
+    await s3.drain();
+    await s3.retryAfter(1000);
+    await s3.retryAfter(1000);
+    assert.equal((await s3.status())?.phase, "done");
+    assert.equal(s3.dataset().attempts, 1);
+    assert.deepEqual([...new Set(s3.joined().map((r) => r.runId))], ["asm-1"]);
+    assert.equal(s3.joined().length, 3);
+    const storedFiles = readdirSync(
+      dirname(join(s3.root, s3.joined()[0].location)),
+    );
+    assert.equal(storedFiles.length, 3, "no orphaned asm-* files in storage");
+  }
+
+  // 3b. First-page SQLite transaction failure after consuming ZIPs preserves
+  //     asm-1 and commits cleanly on retry with zero orphaned files.
+  const s4 = await setup(t, {
+    hooks: beforeCommit(1, async () => {
+      const origTx = s4.db.transaction.bind(s4.db);
+      let failedOnce = false;
+      s4.db.transaction = ((...args: Parameters<typeof origTx>) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw Error("SQLITE_BUSY: database is locked");
+        }
+        return origTx(...args);
+      }) as typeof s4.db.transaction;
+    }),
+  });
+  await s4.start(3);
+  await s4.drain();
+  assert.equal(s4.joined().length, 0);
+  await s4.retryAfter(1000);
+  assert.equal((await s4.status())?.phase, "done");
+  assert.equal(s4.dataset().attempts, 1);
+  assert.equal(s4.node.joins, 1);
+  assert.deepEqual([...new Set(s4.joined().map((r) => r.runId))], ["asm-1"]);
+  assert.equal(s4.joined().length, 3);
+  assert.equal(
+    readdirSync(dirname(join(s4.root, s4.joined()[0].location))).length,
+    3,
+  );
+});
