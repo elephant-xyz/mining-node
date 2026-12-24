@@ -2984,6 +2984,7 @@ export function sharedPublisher(deps: {
                     publicationGroup,
                     catalog,
                   );
+                  verifiedPrefix = true;
                   for (let at = catalog.readMeta().pinCursor; at < total;) {
                     at = (await ingestPage(catalog, at, total)).nextCursor;
                     await breathe();
