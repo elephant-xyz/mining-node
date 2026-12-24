@@ -798,24 +798,31 @@ export function sharedPublisher(deps: {
   const namedForReplacement = (a: Omit<FencedAssignment, "plan">) =>
     a.publish.replaceGroups?.[a.publicationGroup];
 
-  function refuseForeignCid(
+  /** Whether `foreignCid` goes without its records. Throws if it must stay. */
+  function replacesForeignCid(
     live: Omit<FencedAssignment, "plan">,
     foreignCid: string,
+    dryRun: boolean,
   ) {
     const { county, groupKey: gKey, publish } = live;
     const named = namedForReplacement(live);
     if (named) {
-      if (named === foreignCid) return;
+      if (named === foreignCid) return true;
       throw new Blocked(
         `${county.state}/${county.county} lists ${foreignCid} as its ${gKey} group, but publish.replaceGroups names ${named}; check the records of the listed group first`,
       );
     }
     // A verification draft writes a fresh branch, leaving the existing group
     // and any production proposal untouched.
-    if (!publish.allowReplace && publish.verificationId === undefined)
+    if (
+      !dryRun &&
+      !publish.allowReplace &&
+      publish.verificationId === undefined
+    )
       throw new Blocked(
         `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
       );
+    return false;
   }
 
   async function verifyBeforeSideEffect(
@@ -847,7 +854,7 @@ export function sharedPublisher(deps: {
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
-    if (requireLive && foreignCid) refuseForeignCid(live, foreignCid);
+    if (requireLive && foreignCid) replacesForeignCid(live, foreignCid, false);
     return live;
   }
 
@@ -2279,11 +2286,9 @@ export function sharedPublisher(deps: {
 
           const foreign =
             publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-          const named = namedForReplacement(live);
-          if (foreign && (named || !effectiveDryRun))
-            refuseForeignCid(live, foreign);
-          // The operator has checked that this group can go without its records.
-          const replaced = foreign !== null && foreign === named;
+          const replaced =
+            foreign !== null &&
+            replacesForeignCid(live, foreign, effectiveDryRun);
 
           const newest = catalog.newestCar();
           // A CID that this node uploaded once can still be from before the
@@ -3113,7 +3118,6 @@ export function sharedPublisher(deps: {
         return { ok: true as const, action, ...result };
       }
 
-      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       if (identity) {
         const current = await atlas.page(publish.atlasRepo, atlasPath);
         if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
@@ -3121,11 +3125,13 @@ export function sharedPublisher(deps: {
             "Atlas baseline changed during upload; rebuild before proposing",
           );
       }
+      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
         path: ready.atlasPath,
         group: gKey,
+        replaces: ready.foreign ?? undefined,
         content: ready.updatedContent,
         title: ready.title,
         body: ready.body,

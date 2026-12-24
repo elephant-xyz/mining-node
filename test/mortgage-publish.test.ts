@@ -581,6 +581,18 @@ test("the GitHub client keeps one ready pull request per group on the current ma
       },
     },
   ]);
+
+  // A takeover may only replace the CID that the operator approved.
+  pages.main3 = { county: "duval", groups: { mortgage: { cid: "theirs-2" } } };
+  main = "main3";
+  await assert.rejects(
+    atlas.propose!({ ...proposal("m-3"), replaces: "theirs-1" }),
+    /mortgage group is now theirs-2, not theirs-1/,
+  );
+  assert.equal(trees.length, 2);
+  assert.equal(branch, "commit2");
+  await atlas.propose!({ ...proposal("m-3"), replaces: "theirs-2" });
+  assert.equal(branch, "commit3");
 });
 
 test("without push access, the GitHub client proposes from a synced fork in the token owner's account", async () => {

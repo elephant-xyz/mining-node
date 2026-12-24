@@ -195,6 +195,7 @@ export type AtlasClient = {
     branch: string;
     path: string;
     group: string; // the only group of the page this proposal changes
+    replaces?: string; // another publisher's CID that the group must still have
     content: string;
     title: string;
     body: string;
@@ -302,7 +303,16 @@ export function githubAtlas(
       if (!pr) throw Error("Pull request not found: " + url);
       return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
     },
-    async propose({ repo, branch, path, group, content, title, body }) {
+    async propose({
+      repo,
+      branch,
+      path,
+      group,
+      replaces,
+      content,
+      title,
+      body,
+    }) {
       const draft = verificationId !== undefined;
       if (draft) {
         branch = `mining-node-e2e/${verificationId}/${branch}`;
@@ -326,11 +336,15 @@ export function githubAtlas(
         );
       const page = JSON.parse(content) as CountyPage;
       const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
-      if (file) {
+      const current: CountyPage | undefined =
+        file && JSON.parse(Buffer.from(file.content, "base64").toString());
+      const listed = current?.groups?.[group]?.cid;
+      if (replaces && listed !== replaces)
+        throw new Blocked(
+          `Atlas changed: its ${group} group is now ${listed}, not ${replaces}`,
+        );
+      if (current) {
         // The content was built minutes ago. Keep what other groups merged since.
-        const current = JSON.parse(
-          Buffer.from(file.content, "base64").toString(),
-        ) as CountyPage;
         page.groups = Object.fromEntries(
           Object.entries({
             ...current.groups,

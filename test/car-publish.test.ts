@@ -1009,10 +1009,24 @@ test("a group named for replacement is replaced without its records, and only th
   assert.deepEqual(inputs, []);
 
   list("baguold");
+  // The operator withdraws the setting during the last look at Atlas.
+  const page = atlas.atlas.page;
+  let reads = 0;
+  atlas.atlas.page = async (...args) => {
+    if (++reads === 2) delete publish.replaceGroups;
+    return page(...args);
+  };
+  await run();
+  assert.equal(reads, 2);
+  assert.equal(atlas.proposals.length, 0);
+  atlas.atlas.page = page;
+  publish.replaceGroups = { County: "baguold" };
+
   const first = await run();
   assert.equal(first.stage, "published", first.error);
   assert.equal(await car(), "200=new");
   assert.match(atlas.proposals.at(-1)!.body, /replaces \| `baguold`/);
+  assert.equal(atlas.proposals.at(-1)!.replaces, "baguold");
 
   // The proposal is still open, so Atlas still lists the old group.
   await seed("300", "300=later");
