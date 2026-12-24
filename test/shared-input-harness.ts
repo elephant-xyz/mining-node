@@ -642,6 +642,8 @@ export function fakePublishCli(planReport: unknown) {
           report: {
             car: { root },
             base_cid: null,
+            properties: files.length,
+            packed: files.length,
             identity_fields: args.flatMap((a, i) =>
               a === "--identity-field" ? [args[i + 1]] : [],
             ),
