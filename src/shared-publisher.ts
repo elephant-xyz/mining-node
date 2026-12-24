@@ -2033,7 +2033,7 @@ export function sharedPublisher(deps: {
             await mkdir(rebuiltDir);
             return withBuildSpace(
               work,
-              // Without record keys, hash writes only the CAR.
+              // Without record keys, hash writes the CAR directly.
               catalog.buildInputBytes("published") * (1 + copies),
               reserveGB,
               async () => {

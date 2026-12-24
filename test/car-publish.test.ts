@@ -648,8 +648,7 @@ const neededBytes = (error?: string) =>
   RESERVE_GB * 1e9;
 
 test("a full build of small records needs the CAR and its spool, with room for unpacked JSON", async (t) => {
-  const { cfg, seed, run, repin } = await makePublisher(t);
-  await repin(COMMIT_B);
+  const { cfg, seed, run } = await makePublisher(t);
   Object.assign(cfg, noSpace);
   await seed("100", "x".repeat(100));
   assert.equal(neededBytes((await run()).error), 300);
@@ -1519,14 +1518,7 @@ test("a rebuild preserves the only copy of an open proposal across failures and 
   await rm(cached);
   await rm(join(dir, "cars", liveCid + ".car"));
   await seed("c", "102=three");
-  Object.assign(cfg, {
-    garbageCollection: {
-      enabled: true,
-      dryRun: false,
-      retention: { previousCarDays: 3 },
-      diskPressure: { enabled: true, criticalWatermarkGB: 100000 },
-    },
-  });
+  Object.assign(cfg, noSpace);
   assert.match((await run()).error!, /Insufficient disk space/);
   assert.equal(await car(), "100=one,101=two");
   Reflect.deleteProperty(cfg, "garbageCollection");
