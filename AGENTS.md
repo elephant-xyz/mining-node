@@ -14,74 +14,37 @@ If a format changes, migrate or retain the existing data and verify recovery
 before removing the old copy. Never require wiping the archive or downloading
 the same records again to upgrade.
 
-## Mandatory E2E before every merge
+## Testing before a merge
 
-**Nothing may be merged before full E2E passes**, except the low-risk changes
-below. This applies to every other PR, including standalone changes and each
-layer of a stack. Test the unmerged
-candidate on any Mac host and record the evidence before any merge.
-If the candidate changes, rerun E2E on the new revision. If a step is blocked
-or fails, stop before merging or releasing and report the gap.
+Most changes need green checks and a clean ponytail review loop. A full
+end-to-end run is not required for any PR.
 
-**A dry run is never E2E.** Local artifacts, CI, an empty-fleet startup and
-a draft PR alone are partial verification. Answer **no** if testing stopped
-at any of those points.
+Add one short test on the Mac mini when a PR does either of these:
 
-### Low-risk changes may skip E2E
+- deletes, moves, converts or recovers stored data
+- changes how a running node starts, updates or takes over unfinished work
 
-A PR may merge without E2E when its checks are green and it changes none of:
+Test only that risk, on a copy or on test data, before the merge. The agent
+that wrote the change runs it. Put the revision, the steps, the result and
+what was not tested in the PR.
 
-- the content or format of what gets published, or when it is published
-- how data is deleted, moved, migrated or recovered
-- Restate handlers, journaled steps, scheduling or concurrency
-- startup, updates, releases, credentials or network access
+When asking to merge, tell the user what the risk is and name any missing
+review or test. Never merge, publish or deploy without authorization.
 
-State in the PR that E2E is skipped and why the change is low risk. Tell the
-user so when asking to merge. When in doubt, the change is not low risk.
+After each release, watch the production node: the version it runs, failed
+work, CPU, free disk space and the first publications.
 
-## What counts as end-to-end (E2E) verification
+### Test safety
 
-Reserve **E2E passed** for one reproducible run of the actual mining node on
-any Mac host, from fresh live acquisition through scheduled publication
-and independent verification at the intended external destination.
-Separate successful component tests cannot be combined into an E2E pass.
-
-- Before starting an unreleased candidate under the supervisor, set
-  `platform: false` in its isolated test configuration so a published release
-  cannot replace it. Verify the running revision at the start and finish.
-  Report default-on updates separately as an isolated integration check.
-- Start the candidate node and CLI through the documented operator setup.
-  Use the intended county configuration and real Restate scheduler. The
-  service must have everything it needs after an unattended restart, including
-  credentials, network access and any proxy configuration.
-- Let the node schedule and execute every applicable step. Trace the same
-  records through listing and fetching, durable storage, assembly, transforms,
-  validation and scheduled publication. Verify the result independently at the
-  destination and reconcile it with node status, retries and cleanup.
-- For IPFS and Atlas, the scheduled node must upload the real CAR and tables
-  and create a **draft Atlas PR from the outset**. Never open a ready-for-review
-  PR, update a production proposal, mark the draft ready, or merge it for E2E.
-  If draft creation cannot be guaranteed, stop before submission.
-- Independently retrieve the uploaded content by CID and check its integrity
-  and records. Verify the intended county and group reference those CIDs on
-  the draft PR's head commit. This is the E2E endpoint. Atlas's own checks are
-  not required: they skip drafts.
-- Once the evidence is recorded, close every draft Atlas PR the test created,
-  unmerged. Close only those with this test's verification IDs. Production
-  rollout and post-merge cleanup are separate. Never merge, publish or deploy
-  without authorization.
-
-If the node gets HTTP 403 and a manually launched CLI succeeds with a temporary
-relay or an injected `HTTPS_PROXY`, **node E2E is blocked**. Identify the
-missing capability, then rerun from the start once the supported setup works.
-Label direct CLI or helper calls, manually supplied downloads, state edits,
-saved-input replays, mocks and synthetic fixtures as partial or integration
-tests. Disclose each bypass and the steps it leaves unverified.
-
-Report the host, node and CLI revisions, configuration pin, counties, sources,
-groups and tested endpoint. Include reproducible steps, record counts and
-traceable evidence such as run IDs, CIDs and draft PRs. Redact credentials
-and personal data. Report blocked or untested paths separately.
+- Never test on the production node. Use a separate configuration and data
+  folder with `platform: false`, so a published release cannot replace the
+  candidate.
+- Do not open Atlas pull requests for tests, and never update a production
+  proposal from one.
+- Never use a relay, a proxy or a change of address to get past a blocked
+  site. Report the site as blocked.
+- Say plainly what was replaced by a mock, saved input or a manual step.
+- Redact credentials and personal data in the evidence.
 
 ## Releasing
 
