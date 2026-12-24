@@ -3102,7 +3102,7 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   const pass = async () => {
     h.sent.length = 0;
     await h.invoke("HarvestFleet", "studio", "reconcile");
-    for (const { to, key, input } of [...h.sent])
+    for (const { to, key, input } of h.sent.splice(0))
       if (to === "SharedPublisher")
         runs.set(
           key,
