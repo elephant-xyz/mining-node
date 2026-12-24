@@ -1,7 +1,7 @@
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as equals, sql } from "drizzle-orm";
 import { z } from "zod";
-import { CliTransportError } from "./cli-serve.ts";
+import { CliTransportError, shortReport } from "./cli-serve.ts";
 import {
   FULL_COMMIT_SHA,
   type CountyPlan,
@@ -20,7 +20,7 @@ import {
   transformConsumerId,
   type ReprocessableTransformStatus,
 } from "./input-state.ts";
-import { groupKey, short } from "./mortgage-publish.ts";
+import { groupKey } from "./mortgage-publish.ts";
 import { publicationSlotKey } from "./publication-handoff.ts";
 import { countyMigrated, type CountyDb } from "./county-db.ts";
 import { publications, records, steps } from "./county-schema.ts";
@@ -141,6 +141,7 @@ function isTransientInfraError(err: unknown): boolean {
     if (cur instanceof CliTransportError) return true;
     const e = cur as Record<string, unknown>;
     if (
+      e.errorKind === "dependency_unavailable" ||
       TRANSIENT_INFRA_CODES.has(e.code as string) ||
       (e.$retryable && typeof e.$retryable === "object") ||
       TRANSIENT_HTTP_STATUSES.has(
@@ -193,7 +194,7 @@ export function checkNoReportError(
     report.error != null ||
     report.error_kind != null
   )
-    throw Error(`${label} reported failure: ${short(report)}`);
+    throw Error(`${label} reported failure: ${shortReport(report)}`);
 }
 
 export function assertCanonicalReportCounty(
@@ -317,19 +318,24 @@ export function validateTransformReport(
   datasetId: string,
   transformId: string,
   publicationGroup: string,
-  expected: { inputZip: string; outputZip: string },
+  expected: { inputZip: string; outputZip: string; validate?: boolean },
 ): { scriptPath: string; scriptSha256: string } {
   const report = asRecord(raw, "transform report");
   checkNoReportError(report, "transform");
   if (Object.hasOwn(report, "outcome") || Object.hasOwn(report, "reason"))
     throw Error("Successful transform report must not carry outcome or reason");
   eq("transform report command", report.command, "transform");
-  if (report.mode !== undefined)
+  if (expected.validate || report.mode !== undefined)
     eq("transform report mode", report.mode, "handler");
-  if (report.input_zip !== undefined)
+  if (expected.validate || report.input_zip !== undefined)
     eq("transform report input_zip", report.input_zip, expected.inputZip);
-  if (report.output_zip !== undefined)
+  if (expected.validate || report.output_zip !== undefined)
     eq("transform report output_zip", report.output_zip, expected.outputZip);
+  if (expected.validate) {
+    validateValidationFields(
+      asRecord(report.validation, "transform validation report"),
+    );
+  }
   return validateTransformProvenance(
     report.script,
     plan,
@@ -396,17 +402,12 @@ export function validateTransformOutcomeReport(
   return { outcome, reason: report.reason };
 }
 
-export function validateValidationReport(
-  raw: unknown,
-  expectedInput: string,
-): void {
-  const report = asRecord(raw, "validate report");
+function validateValidationFields(report: Record<string, unknown>): void {
   checkNoReportError(report, "validate");
-  eq("validate report command", report.command, "validate");
-  if (report.input !== undefined)
-    eq("validate report input", report.input, expectedInput);
   if (report.valid !== true || report.error_count !== 0)
-    throw Error("Validation failed: " + short(report));
+    throw Error(
+      `Validation failed: valid=${String(report.valid)} error_count=${String(report.error_count)}`,
+    );
   if (
     !Number.isInteger(report.data_groups) ||
     (report.data_groups as number) < 1
@@ -414,10 +415,20 @@ export function validateValidationReport(
     throw Error("Validation reported no valid data groups");
 }
 
-export function isGenuineValidationFailure(
+export function validateValidationReport(
   raw: unknown,
   expectedInput: string,
-): boolean {
+): void {
+  const report = asRecord(raw, "validate report");
+  validateValidationFields(report);
+  eq("validate report command", report.command, "validate");
+  if (report.input !== undefined)
+    eq("validate report input", report.input, expectedInput);
+}
+
+function isValidationFailureFields(
+  raw: unknown,
+): raw is { error_count: number; data_groups: number } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;
   return (
@@ -425,14 +436,59 @@ export function isGenuineValidationFailure(
     !Object.hasOwn(r, "error_kind") &&
     r.ok !== true &&
     r.passed !== true &&
-    r.command === "validate" &&
     r.valid === false &&
     Number.isInteger(r.error_count) &&
     (r.error_count as number) >= 1 &&
     Number.isInteger(r.data_groups) &&
-    (r.data_groups as number) >= 0 &&
+    (r.data_groups as number) >= 0
+  );
+}
+
+export function isGenuineValidationFailure(
+  raw: unknown,
+  expectedInput: string,
+): raw is { error_count: number; data_groups: number } {
+  if (!isValidationFailureFields(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    r.command === "validate" &&
     (r.input === undefined || r.input === expectedInput)
   );
+}
+
+export function parseTransformValidationFailure(
+  raw: unknown,
+  plan: CountyPlan,
+  datasetId: string,
+  transformId: string,
+  publicationGroup: string,
+  expectedInputZip: string,
+): { error_count: number; data_groups: number } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    Object.hasOwn(r, "error") ||
+    Object.hasOwn(r, "error_kind") ||
+    Object.hasOwn(r, "outcome") ||
+    Object.hasOwn(r, "reason") ||
+    Object.hasOwn(r, "output_zip") ||
+    Object.hasOwn(r, "files") ||
+    r.ok === true ||
+    r.passed === true ||
+    r.command !== "transform" ||
+    r.mode !== "handler" ||
+    r.input_zip !== expectedInputZip ||
+    !isValidationFailureFields(r.validation)
+  )
+    return null;
+  validateTransformProvenance(
+    r.script,
+    plan,
+    datasetId,
+    transformId,
+    publicationGroup,
+  );
+  return r.validation;
 }
 
 export const backoff = (retryMs: number, attempt: number) =>

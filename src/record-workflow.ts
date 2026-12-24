@@ -15,7 +15,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
-import { isOcrTransform } from "./cli-serve.ts";
+import { cliError, isOcrTransform, shortReport } from "./cli-serve.ts";
 import {
   countyDbClient,
   countyMigrated,
@@ -32,6 +32,7 @@ import {
   isGenuineValidationFailure,
   isOwner,
   MAX_UNKNOWN_TRANSFORM_ATTEMPTS,
+  parseTransformValidationFailure,
   runGuarded,
   validateTransformOutcomeReport,
   validateTransformReport,
@@ -53,7 +54,6 @@ import {
   VALIDATION_FAILED_REASON,
   type StorageArchiveRef,
 } from "./input-state.ts";
-import { short } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
   publicationSlotKey,
@@ -555,6 +555,28 @@ const activeTransformAttempts = new Set<string>();
 export const isTransformAttemptActive = (attemptName: string) =>
   activeTransformAttempts.has(attemptName);
 
+const validationFailureDiagnostics = (v: {
+  error_count: number;
+  data_groups: number;
+}) =>
+  `validate failed: valid=false error_count=${v.error_count} data_groups=${v.data_groups}`;
+
+async function assertNoOutputZip(outputZip: string, message: string) {
+  const written = await lstat(outputZip).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== "ENOENT") throw e;
+  });
+  if (written) throw Error(message);
+}
+
+/** Whether this elephant-cli version supports combined `transform --validate`. */
+function supportsTransformValidate(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version.replace(/-local$/, ""));
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 18);
+}
+
 /** Runs the pinned transform, validates its output and stores the ZIP. */
 async function transformRecord(
   deps: Deps,
@@ -579,13 +601,13 @@ async function transformRecord(
   try {
     const inputZip = join(workDir, "input.zip");
     const outputZip = join(workDir, "output.zip");
-    const validateCsv = join(workDir, "validate.csv");
 
     await deps.artifacts.materialize(archiveRef(record), inputZip, {
       link: true,
     });
 
     const { cli, version } = await deps.resolve();
+    const combined = supportsTransformValidate(version);
     const pinned = pinnedCli(cli, plan.configCommit);
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
     const ocr = isOcrTransform(transformId, publicationGroup);
@@ -610,6 +632,7 @@ async function transformRecord(
           "--output-zip",
           outputZip,
           "--embed-captures",
+          ...(combined ? ["--validate"] : []),
         ],
         timeoutMs,
         // Keep every classified OCR transform (including group-only matches)
@@ -626,17 +649,35 @@ async function transformRecord(
         publicationGroup,
         inputZip,
       );
-      if (!classified) throw Error("transform failed: " + short(t.report));
-      const written = await lstat(outputZip).catch(
-        (e: NodeJS.ErrnoException) => {
-          if (e.code !== "ENOENT") throw e;
-        },
-      );
-      if (written)
-        throw Error(
+      if (classified) {
+        await assertNoOutputZip(
+          outputZip,
           "transform wrote output zip alongside non-producing outcome",
         );
-      return { kind: classified.outcome, reason: classified.reason };
+        return { kind: classified.outcome, reason: classified.reason };
+      }
+      if (combined) {
+        const failed = parseTransformValidationFailure(
+          t.report,
+          plan,
+          datasetId,
+          transformId,
+          publicationGroup,
+          inputZip,
+        );
+        if (failed) {
+          await assertNoOutputZip(
+            outputZip,
+            "transform wrote output zip alongside validation failure",
+          );
+          return {
+            kind: "rejected",
+            reason: VALIDATION_FAILED_REASON,
+            diagnostics: validationFailureDiagnostics(failed),
+          };
+        }
+      }
+      throw cliError("transform failed: " + shortReport(t.report), t.report);
     }
     const { scriptPath, scriptSha256 } = validateTransformReport(
       t.report,
@@ -644,27 +685,29 @@ async function transformRecord(
       datasetId,
       transformId,
       publicationGroup,
-      { inputZip, outputZip },
+      { inputZip, outputZip, validate: combined },
     );
     const st = await lstat(outputZip).catch(() => null);
     if (!st?.isFile() || st.size <= 0)
       throw Error("transform produced missing or empty output zip");
 
-    const v = await callValidate(() =>
-      pinned(["validate", outputZip, "--output-csv", validateCsv], timeoutMs),
-    );
-    if (!v.ok) {
-      if (isGenuineValidationFailure(v.report, outputZip)) {
-        const vr = v.report as Record<string, unknown>;
-        return {
-          kind: "rejected",
-          reason: VALIDATION_FAILED_REASON,
-          diagnostics: `validate failed: valid=false error_count=${vr.error_count} data_groups=${vr.data_groups}`,
-        };
+    if (!combined) {
+      const validateCsv = join(workDir, "validate.csv");
+      const v = await callValidate(() =>
+        pinned(["validate", outputZip, "--output-csv", validateCsv], timeoutMs),
+      );
+      if (!v.ok) {
+        if (isGenuineValidationFailure(v.report, outputZip)) {
+          return {
+            kind: "rejected",
+            reason: VALIDATION_FAILED_REASON,
+            diagnostics: validationFailureDiagnostics(v.report),
+          };
+        }
+        throw cliError("validate failed: " + shortReport(v.report), v.report);
       }
-      throw Error("validate failed: " + short(v.report));
+      validateValidationReport(v.report, outputZip);
     }
-    validateValidationReport(v.report, outputZip);
 
     if (
       redoRun === undefined &&

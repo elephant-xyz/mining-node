@@ -35,9 +35,12 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
 import {
+  cliError,
   isClassifiedCliFailure,
   routeCliCommand,
   runViaServe,
+  sanitizeReportJson,
+  shortReport,
 } from "./cli-serve.ts";
 import { redact } from "./heartbeat-issue.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
@@ -84,37 +87,56 @@ export function elephantCli(binary: string): Cli {
       const served = await runViaServe(binary, args, timeoutMs, env, route);
       if (!served.fallback) return served.result;
     }
+    let stdout: string;
     try {
-      const { stdout } = await run(binary, ["--json", ...args], {
+      ({ stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
         timeout: timeoutMs,
         killSignal: args[0] === "upload" ? "SIGKILL" : "SIGTERM",
         ...(env ? { env: { ...process.env, ...env } } : {}),
-      });
-      return { ok: true, report: JSON.parse(stdout) };
+      }));
     } catch (e) {
       const error = e as {
         code?: number | string;
         stdout?: string;
         stderr?: string;
       };
+      let report: unknown;
       if (error.stdout && typeof error.code === "number") {
         try {
-          const report = JSON.parse(error.stdout);
+          report = JSON.parse(error.stdout);
           // Handler exceptions also exit 2. Keep document failures separate
           // from setup, schema and filesystem errors, which must be retried.
           // A failed prepare workflow (including an HTTP 429, reported as
           // error_kind "rate_limited") exits 2 with its report on stdout.
           if (isClassifiedCliFailure(args, error.code, report))
             return { ok: false, report };
+          error.stdout = sanitizeReportJson(report);
         } catch {}
       }
-      const wrapped = new Error(
-        `elephant-cli ${args[0]} could not run: ${String(error.stderr || e).slice(0, 300)}`,
+      if (
+        report === undefined &&
+        error.stdout &&
+        (args[0] === "transform" || args[0] === "validate")
+      )
+        error.stdout = "";
+      const detail =
+        error.stderr ||
+        (report !== null && report !== undefined ? shortReport(report) : e);
+      const wrapped = cliError(
+        `elephant-cli ${args[0]} could not run: ${String(detail).slice(0, 300)}`,
+        report,
         { cause: e },
-      ) as NodeJS.ErrnoException;
+      );
       if (typeof error.code === "string") wrapped.code = error.code;
       throw wrapped;
+    }
+    try {
+      return { ok: true, report: JSON.parse(stdout) };
+    } catch {
+      throw new Error(
+        `elephant-cli ${args[0]} could not run: malformed JSON output`,
+      );
     }
   };
 }
