@@ -139,6 +139,8 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     skip?: string;
     empty?: string;
     protect?: string;
+    /** Leaves `protected` out of the report. */
+    silent?: boolean;
     crashAt?: string;
   } = {};
   const client: Cli = async (args, _timeout, env) => {
@@ -236,8 +238,10 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
             updated,
             unchanged: 0,
             preserved: records.size - kept.length,
-            duplicates: 0,
-            protected: packed.length - kept.length,
+            // With `silent` the counts add up, although a change is missing.
+            ...(faults.silent
+              ? { duplicates: packed.length - kept.length }
+              : { duplicates: 0, protected: packed.length - kept.length }),
           },
         },
       };
@@ -2331,4 +2335,123 @@ test("the output of a failed build does not take the space of the next one", asy
   Object.assign(cfg, noSpace);
   assert.match((await run()).error!, /Insufficient disk space/);
   assert.ok(!existsSync(join(dir, "out", "pinal-county.car")));
+});
+
+/** A merged CAR of v0.1.281, which left a change out without a word. */
+async function mergedWithoutChange(t: TestContext) {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  await p.seed("100", "100=one");
+  await p.seed("200", "200=two");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  await p.run();
+  const left = await p.seed("100", "100=changed");
+  await p.seed("300", "300=three");
+  // What the CLI reports, without what v0.1.281 did not look at.
+  p.faults.protect = "100=changed";
+  p.faults.silent = true;
+  const s = await p.run();
+  assert.equal(
+    await readCar(p.dir, s.pending!.cid),
+    "100=one,200=two,300=three",
+  );
+  p.faults.silent = false;
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+  db.close();
+  p.atlas.setPrStatus(s.pending!.pr, "merged");
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  return { ...p, left };
+}
+
+for (const more of [true, false])
+  test(`a change that v0.1.281 left out is not deleted${more ? " with the next version" : ""}`, async (t) => {
+    const { seed, run, faults, left, dir, atlas } =
+      await mergedWithoutChange(t);
+    if (more) await seed("400", "400=four");
+    for (let pass = 0; pass < 2; pass++) {
+      const blocked = await run();
+      assert.equal(blocked.stage, "blocked", blocked.error);
+      assert.match(blocked.error!, /leaves out 1 changed records/);
+      assert.ok(existsSync(left));
+    }
+    delete faults.protect;
+    const s = await run();
+    assert.equal(s.stage, "published", s.error);
+    assert.equal(
+      await readCar(dir, s.pending!.cid),
+      "100=changed,200=two,300=three" + (more ? ",400=four" : ""),
+    );
+    assert.ok(!existsSync(left));
+    atlas.setPrStatus(s.pending!.pr, "merged");
+    assert.equal((await run()).stage, "unchanged");
+  });
+
+test("a merged CAR of v0.1.281 becomes the newest CAR once its ZIPs are checked", async (t) => {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  const zips = [await p.seed("100", "100=one"), await p.seed("200", "200=two")];
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  zips.push(await p.seed("100", "100=changed"));
+  const { cid, pr } = (await p.run()).pending!;
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+  db.close();
+  p.atlas.setPrStatus(pr, "merged");
+  // An earlier version lost its ZIP already.
+  await rm(zips[1]);
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  const s = await p.run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.equal(s.last!.cid, cid);
+  assert.deepEqual(p.inputs.at(-1), ["100=changed"]);
+  for (const zip of zips) assert.ok(!existsSync(zip), zip);
+  assert.equal(p.atlas.proposals.length, 2);
+  assert.equal((await p.run()).stage, "unchanged");
+  assert.equal(p.inputs.length, 3);
+});
+
+test("a record that returns to its published version replaces the open proposal", async (t) => {
+  const { seed, run, atlas, network } = await makePublisher(t);
+  await seed("100", "100=one");
+  const live = (await run()).pending!;
+  atlas.setPrStatus(live.pr, "merged");
+  await seed("100", "100=two");
+  const proposed = (await run()).pending!;
+  await seed("100", "100=one", 1);
+  network.offline = true;
+  assert.match((await run()).error!, /offline/);
+  network.offline = false;
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.pending!.pr, proposed.pr);
+  assert.equal(s.pending!.cid, live.cid);
+});
+
+test("a restart does not shorten the time a CAR has waited", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  await p.seed("200", "200=two");
+  const later = Date.now() + 2 * 3600_000;
+  t.mock.method(Date, "now", () => later);
+  const s = await resume();
+  assert.equal(await readCar(p.dir, s.pending!.cid), "100=one,200=two");
+});
+
+test("the status covers the records of a failed update of a waiting CAR", async (t) => {
+  const { seed, run, hooks, faults, mined } = await makePublisher(t);
+  await seed("100", "100=one");
+  hooks.beforeRun = async (_service, _key, name) => {
+    if (name !== "upload-artifacts") return;
+    delete hooks.beforeRun;
+    await seed("200", "200=two");
+    faults.crashAt = "hash+";
+  };
+  slowUploads(t);
+  const failed = await run();
+  assert.match(failed.error!, /crash/);
+  assert.deepEqual([failed.pinCursor, failed.counts.activeSlots], [2, 2]);
+  assert.equal(failed.lastBuild!.records, 1);
+  assert.equal((await mined())!.pinCursor, 2);
 });

@@ -51,7 +51,8 @@ const ignoreEnoent = (e: unknown) => {
   throw e;
 };
 
-const lstatOrNull = (filePath: string) => lstat(filePath).catch(ignoreEnoent);
+export const lstatOrNull = (filePath: string) =>
+  lstat(filePath).catch(ignoreEnoent);
 
 async function ensureCarsDir(work: string): Promise<string> {
   const carsDir = join(work, "cars");

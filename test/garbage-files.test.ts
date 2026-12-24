@@ -1175,7 +1175,7 @@ async function seedAdoptedPublishRuns(o: {
       const builds = catalog.carBuilds(
         JSON.stringify(["elephant-xyz/atlas", `${o.fips}~${o.group}`, ["id"]]),
       );
-      builds.record(last.cid, last.snapshotHash);
+      builds.record(last.cid, last.snapshotHash, true);
       builds.finish(last);
     }
   } finally {
@@ -1644,7 +1644,7 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
     const builds = catalog.carBuilds(
       JSON.stringify(["elephant-xyz/atlas", "12031~mortgage", ["id"]]),
     );
-    builds.record("bafyopen", "snap-open");
+    builds.record("bafyopen", "snap-open", true);
   } finally {
     catalog.close();
   }

@@ -87,6 +87,9 @@ export type AttemptMeta = {
   changedCount: number;
 };
 
+/** Which inputs: all, those the next CAR takes, the others, or the published. */
+export type InputMode = "effective" | "changes" | "unchanged" | "published";
+
 /** The CAR that holds every record taken so far. The next one starts from it. */
 export type NewestCar = {
   cid: string;
@@ -453,6 +456,16 @@ export class SharedPublisherCatalog {
       cid TEXT NOT NULL, snapshot_hash TEXT NOT NULL, scope TEXT NOT NULL,
       compacted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(cid,snapshot_hash)
     ) WITHOUT ROWID`);
+    // Whether the CAR has all inputs of its snapshot. Releases up to v0.1.281
+    // did not check that and did not set it.
+    if (
+      !this.hasRow(
+        "SELECT 1 FROM pragma_table_info('car_builds') WHERE name = 'accounted'",
+      )
+    )
+      this.db.exec(
+        "ALTER TABLE car_builds ADD COLUMN accounted INTEGER NOT NULL DEFAULT 0",
+      );
     // The published outputs that were in the base of the CAR `cid` and have a
     // newer version in it.
     this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_works (
@@ -466,14 +479,15 @@ export class SharedPublisherCatalog {
         "CAR identity or Atlas destination changed. Restore the original publication settings.",
       );
     return {
-      record: (cid: string, snapshot: string) => {
+      record: (cid: string, snapshot: string, accounted: boolean) => {
         if (!scope) throw new Blocked("Missing CAR identity");
         this.tx(() => {
           this.db
             .prepare(
-              "INSERT OR IGNORE INTO car_builds(cid,snapshot_hash,scope) VALUES(?,?,?)",
+              `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
+               ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
             )
-            .run(cid, snapshot, scope);
+            .run(cid, snapshot, scope, Number(accounted));
           this.db
             .prepare(
               `INSERT OR IGNORE INTO replaced_works
@@ -487,6 +501,17 @@ export class SharedPublisherCatalog {
       // keys can also hold records of the CAR it started from.
       isFull: (cid: string) =>
         !this.db.prepare("SELECT 1 FROM car_builds WHERE cid=?").get(cid),
+      /** Whether ZIPs that are still there may be missing in this CAR. */
+      isUnchecked: (last: CatalogLastMeta) =>
+        Boolean(
+          this.db
+            .prepare(
+              `SELECT 1 FROM car_builds WHERE cid = ? AND NOT EXISTS (
+                 SELECT 1 FROM car_builds WHERE cid = ? AND snapshot_hash = ?
+                 AND (compacted = 1 OR accounted = 1))`,
+            )
+            .get(last.cid, last.cid, last.snapshotHash),
+        ),
       needsCompaction: (last: CatalogLastMeta) =>
         Boolean(
           this.db
@@ -524,6 +549,16 @@ export class SharedPublisherCatalog {
       .get() as NewestCar;
   }
 
+  private inputsOf(mode: InputMode) {
+    const { slot, legacy } = this.changed();
+    return {
+      effective: { slot: "1", legacy: "1" },
+      changes: { slot, legacy },
+      unchanged: { slot: `NOT (${slot})`, legacy: `NOT (${legacy})` },
+      published: { slot: "1", legacy: "is_published = 1" },
+    }[mode];
+  }
+
   // The next CAR takes what the one it starts from lacks. That is the newest
   // CAR, or before the first of those the published one.
   private changed() {
@@ -554,7 +589,8 @@ export class SharedPublisherCatalog {
    * on their ZIPs may go, and only this lists what the CAR contains.
    */
   async commitNewestCar(car: Omit<NewestCar, "uploadStarted">) {
-    // No other connection writes, and all of it must appear at once.
+    // No other connection writes, and all of it must appear at once. Pages,
+    // as one statement for a million records stops the node for 13 seconds.
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.exec(`
@@ -1654,31 +1690,24 @@ export class SharedPublisherCatalog {
    * holds JSON uncompressed. A sample with parcel geometry grew by 24%. A few
    * single records grow by more than allowed here, but no checked group did.
    */
-  buildInputBytes(mode: "effective" | "changes" | "published") {
+  buildInputBytes(mode: InputMode) {
+    const { slot, legacy: record } = this.inputsOf(mode);
     const sum = (bytes: string) =>
       `SELECT SUM(${bytes} + MIN(${bytes} / 2, 65536)) AS bytes`;
     const inputs = this.db
       .prepare(`${sum("w.archive_bytes")} FROM slots s JOIN works w
       ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
-      ${mode === "changes" ? "WHERE " + this.changed().slot : ""}`)
+      WHERE ${slot}`)
       .get()!;
     const legacy = this.db
-      .prepare(
-        sum("bytes") +
-          " FROM legacy_records" +
-          (mode === "effective"
-            ? ""
-            : mode === "changes"
-              ? " WHERE " + this.changed().legacy
-              : " WHERE is_published=1"),
-      )
+      .prepare(`${sum("bytes")} FROM legacy_records WHERE ${record}`)
       .get()!;
     return Number(inputs.bytes) + Number(legacy.bytes);
   }
 
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
-    mode: "effective" | "changes" | "published" = "effective",
+    mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
     const id =
@@ -1691,7 +1720,7 @@ export class SharedPublisherCatalog {
        FROM slots s
        LEFT JOIN works w
          ON w.work_id = ${id}
-       WHERE s.slot_id > ? ${mode === "changes" ? "AND " + this.changed().slot : ""}
+       WHERE s.slot_id > ? AND ${this.inputsOf(mode).slot}
        ORDER BY s.slot_id ASC
        LIMIT ?`,
       "",
@@ -1721,7 +1750,7 @@ export class SharedPublisherCatalog {
 
   async forEachLegacyRecord(
     fn: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
-    mode: "effective" | "changes" | "published" = "effective",
+    mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
     await this.forEachKeysetChunk<{
@@ -1731,7 +1760,7 @@ export class SharedPublisherCatalog {
     }>(
       `SELECT name, sha256, bytes
        FROM legacy_records
-       WHERE name > ? ${mode === "effective" ? "" : mode === "changes" ? "AND " + this.changed().legacy : "AND is_published=1"}
+       WHERE name > ? AND ${this.inputsOf(mode).legacy}
        ORDER BY name ASC
        LIMIT ?`,
       "",
