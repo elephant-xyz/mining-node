@@ -17,10 +17,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { readConfig, type Config } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county, publications } from "../src/county-schema.ts";
-import {
-  transformArtifactKey,
-  type CanonicalCounty,
-} from "../src/input-state.ts";
+import { type CanonicalCounty } from "../src/input-state.ts";
 import { start } from "../src/main.ts";
 import { services } from "../src/services.ts";
 import {
@@ -36,6 +33,7 @@ import {
   type SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import {
+  addUnplanned,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -58,7 +56,6 @@ import {
   startRestate,
   watchSyncs,
   writeOwner,
-  writePublications,
   type HarnessHooks,
 } from "./shared-input-harness.ts";
 
@@ -672,26 +669,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   // More outputs than one turn takes. All but five belong to a transform that
   // is no longer planned, so they need no ZIP.
   for (const i of [1, 2, 3]) await seed(i);
-  const { output } = await seed(4);
-  writePublications(
-    root,
-    Array.from({ length: 4000 }, (_, i) => {
-      const producer = { ...output.producer, transformId: "unplanned" };
-      const inputArchiveId = "s-" + sha256(`other-${i}`);
-      const location = transformArtifactKey({
-        ...PINAL,
-        ...output,
-        ...producer,
-        inputArchiveId,
-      });
-      return {
-        ...output,
-        producer,
-        archive: { ...output.archive, location },
-        lineage: { ...output.lineage, inputArchiveId },
-      };
-    }),
-  );
+  addUnplanned(root, await seed(4));
   await seed(5);
 
   // Idle arm + idle nudge read no outputs.

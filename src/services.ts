@@ -116,6 +116,7 @@ import {
   ownerMarker,
   sharedPublisher,
   sharedPublisherKey,
+  type SharedCompactCompletion,
   type SharedPublishCompletion,
 } from "./shared-publisher.ts";
 import { createUploadLanes, type LimitUpload } from "./upload-lanes.ts";
@@ -646,31 +647,33 @@ export function services(
     done: (ctx, name) =>
       ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
   });
+  type SharedCandidate = {
+    kind: "shared";
+    pubKey: string;
+    c: SharedInputCountyConfig;
+    plan: CountyPlan;
+  };
   type PublishCandidate =
-    | {
-        kind: "shared";
-        pubKey: string;
-        c: SharedInputCountyConfig;
-        plan: CountyPlan;
-      }
+    | SharedCandidate
     | { kind: "cli" | "mortgage"; name: string; c: County };
   const candidateId = (candidate: PublishCandidate) =>
     candidate.kind === "shared"
       ? "shared:" + candidate.pubKey
       : candidate.kind + ":" + candidate.name;
+  const sharedInput = (c: SharedInputCountyConfig, plan: CountyPlan) => ({
+    expectedOwner: c.owner,
+    expectedGeneration: c.generation,
+    expectedConfigCommit: plan.configCommit,
+    fromFleet: true,
+  });
   const sendSharedPublish = (
     ctx: r.ObjectContext,
-    { pubKey, c, plan }: Extract<PublishCandidate, { kind: "shared" }>,
+    { pubKey, c, plan }: SharedCandidate,
     now: number,
   ) => {
     ctx.set("busy:cli:publish:" + pubKey, now + 86400000);
     ctx.set("after:publish:" + pubKey, now + 60000);
-    ctx.objectSendClient(sharedPub, pubKey).nudge({
-      expectedOwner: c.owner,
-      expectedGeneration: c.generation,
-      expectedConfigCommit: plan.configCommit,
-      fromFleet: true,
-    });
+    ctx.objectSendClient(sharedPub, pubKey).nudge(sharedInput(c, plan));
   };
   async function sendMortgagePublish(
     ctx: r.ObjectContext,
@@ -722,6 +725,8 @@ export function services(
     ctx: r.ObjectContext,
     candidates: PublishCandidate[],
     limit: number | null,
+    activeCompacts?: ReadonlySet<string>,
+    deferred = false,
   ) {
     const now = await ctx.date.now();
     const activeKeys = new Set<string>();
@@ -747,7 +752,6 @@ export function services(
       candidates.findIndex((candidate) => candidateId(candidate) === cursor) +
       1;
     const ordered = [...candidates.slice(next), ...candidates.slice(0, next)];
-    let deferred = false;
     let lastDispatched: string | undefined;
     for (const candidate of ordered) {
       const key =
@@ -769,8 +773,16 @@ export function services(
         deferred = true;
         break;
       }
-      if (candidate.kind === "shared") sendSharedPublish(ctx, candidate, now);
-      else if (candidate.kind === "cli") {
+      if (candidate.kind === "shared") {
+        if (activeCompacts?.has(candidate.pubKey)) {
+          ctx.set("after:compact:" + candidate.pubKey + ":yield", true);
+          deferred = true;
+          continue;
+        }
+        if (activeCompacts)
+          ctx.clear("after:compact:" + candidate.pubKey + ":yield");
+        sendSharedPublish(ctx, candidate, now);
+      } else if (candidate.kind === "cli") {
         ctx.set("busy:cli:" + key, now + 86400000);
         ctx.set("after:" + key, now + 60000);
         ctx
@@ -783,6 +795,66 @@ export function services(
     if (lastDispatched !== undefined) ctx.set("publishCursor", lastDispatched);
     if (deferred) ctx.set("publishDeferred", true);
     else ctx.clear("publishDeferred");
+  }
+  const COMPACT_CONCURRENCY = 4;
+  const COMPACT_INTERVAL_MS = 300_000;
+  // Dispatch lightweight per-group merge checks and storage compactions on
+  // their own concurrency budget so slow builds/uploads cannot delay cleanup.
+  async function dispatchCompactions(
+    ctx: r.ObjectContext,
+    candidates: SharedCandidate[],
+  ): Promise<{ activeCompacts: Set<string>; waitingOnPublish: boolean }> {
+    const now = await ctx.date.now();
+    const activeCompacts = new Set<string>();
+    const activePublishes = new Set<string>();
+    for (const key of await ctx.stateKeys()) {
+      if (key.startsWith("busy:cli:compact:")) {
+        if (((await ctx.get<number>(key)) ?? 0) > now)
+          activeCompacts.add(key.slice("busy:cli:compact:".length));
+        else ctx.clear(key);
+      } else if (
+        key.startsWith("busy:cli:publish:") &&
+        ((await ctx.get<number>(key)) ?? 0) > now
+      ) {
+        activePublishes.add(key.slice("busy:cli:publish:".length));
+      }
+    }
+    const cursor = await ctx.get<string>("compactCursor");
+    const next =
+      candidates.findIndex((candidate) => candidate.pubKey === cursor) + 1;
+    const ordered = [...candidates.slice(next), ...candidates.slice(0, next)];
+    let deferred = false;
+    let waitingOnPublish = false;
+    let lastDispatched: string | undefined;
+    for (const { pubKey, c, plan } of ordered) {
+      if (
+        activeCompacts.has(pubKey) ||
+        ((await ctx.get<number>("after:compact:" + pubKey)) ?? 0) > now
+      )
+        continue;
+      if (
+        activePublishes.has(pubKey) ||
+        (await ctx.get<boolean>("after:compact:" + pubKey + ":yield"))
+      ) {
+        waitingOnPublish = true;
+        continue;
+      }
+      if (activeCompacts.size >= COMPACT_CONCURRENCY) {
+        deferred = true;
+        break;
+      }
+      const lease = now + 86400000;
+      ctx.set("busy:cli:compact:" + pubKey, lease);
+      ctx
+        .objectSendClient(sharedPub, pubKey)
+        .compact({ ...sharedInput(c, plan), lease });
+      activeCompacts.add(pubKey);
+      lastDispatched = pubKey;
+    }
+    if (lastDispatched !== undefined) ctx.set("compactCursor", lastDispatched);
+    if (deferred) ctx.set("compactDeferred", true);
+    else ctx.clear("compactDeferred");
+    return { activeCompacts, waitingOnPublish };
   }
   const pendingRelease = () => {
     const dir = process.env.MINING_RELEASES;
@@ -915,6 +987,8 @@ export function services(
     limitUpload: uploadLanes.run,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
+    compactDone: (ctx, result) =>
+      ctx.objectSendClient(fleet, initial.nodeId).sharedCompactDone(result),
   });
   // Batch the legacy fleet and each validated plan's actual source sites.
   // A county default may never itself be a pacing target.
@@ -1032,6 +1106,26 @@ export function services(
             await queueReconcile(ctx);
         },
       ),
+      sharedCompactDone: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          { pubKey, lease }: SharedCompactCompletion,
+        ): Promise<void> => {
+          const key = "busy:cli:compact:" + pubKey;
+          if ((await ctx.get<number>(key)) !== lease) return;
+          ctx.clear(key);
+          ctx.set(
+            "after:compact:" + pubKey,
+            (await ctx.date.now()) + COMPACT_INTERVAL_MS,
+          );
+          if (
+            (await ctx.get("compactDeferred")) ||
+            (await ctx.get("publishDeferred"))
+          )
+            await queueReconcile(ctx);
+        },
+      ),
       miningDone: r.handlers.object.exclusive(
         { ingressPrivate: true },
         async (
@@ -1090,11 +1184,16 @@ export function services(
         const {
           _cappedPublish: cappedPublish,
           _publishLimit: publishLimit,
+          _compact: compactEnabled,
           ...cfg
         } = await ctx.run(
           "read-config",
           async (): Promise<
-            Config & { _cappedPublish?: true; _publishLimit?: number | null }
+            Config & {
+              _cappedPublish?: true;
+              _publishLimit?: number | null;
+              _compact?: true;
+            }
           > => {
             const loaded = await loadConfig();
             if (pendingRelease()) return loaded;
@@ -1106,6 +1205,7 @@ export function services(
               // nothing. Journaled, because a replay would count others.
               _publishLimit:
                 builds === null ? null : builds + uploadLanes.pending(),
+              _compact: true,
             };
           },
         );
@@ -1161,6 +1261,7 @@ export function services(
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         if (!cappedPublish) await nudgePublishers(ctx, cfg);
         const publishCandidates: PublishCandidate[] = [];
+        const compactCandidates: SharedCandidate[] = [];
         const diskPaused = await ctx
           .objectClient(gc.collector, cfg.nodeId)
           .check(garbageCollectionConfig(cfg));
@@ -1237,6 +1338,7 @@ export function services(
               const held = ["busy:cli:", "after:"].flatMap((prefix) => [
                 `${prefix}source:${name}~`,
                 `${prefix}publish:${fips}~`,
+                `${prefix}compact:${fips}~`,
               ]);
               for (const key of await ctx.stateKeys())
                 if (held.some((prefix) => key.startsWith(prefix)))
@@ -1458,8 +1560,16 @@ export function services(
             if (c.publish?.enabled) {
               for (const publicationGroup of Object.keys(plan.publications)) {
                 const pubKey = sharedPublisherKey(plan.fips, publicationGroup);
+                const candidate = { kind: "shared", pubKey, c, plan } as const;
+                if (
+                  compactEnabled &&
+                  !c.publish.dryRun &&
+                  !c.publish.verificationId &&
+                  plan.publicationIdentities?.[publicationGroup]
+                )
+                  compactCandidates.push(candidate);
                 if (cappedPublish) {
-                  publishCandidates.push({ kind: "shared", pubKey, c, plan });
+                  publishCandidates.push(candidate);
                   continue;
                 }
                 if (
@@ -1469,11 +1579,7 @@ export function services(
                     now
                 )
                   continue;
-                sendSharedPublish(
-                  ctx,
-                  { kind: "shared", pubKey, c, plan },
-                  now,
-                );
+                sendSharedPublish(ctx, candidate, now);
               }
             }
             counties[name] = [
@@ -1552,6 +1658,9 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
+        const compaction = compactEnabled
+          ? await dispatchCompactions(ctx, compactCandidates)
+          : undefined;
         if (cappedPublish)
           await dispatchPublishes(
             ctx,
@@ -1560,6 +1669,8 @@ export function services(
             publishLimit === undefined
               ? resolvePublishConcurrency(cfg.publishConcurrency ?? 3)
               : publishLimit,
+            compaction?.activeCompacts,
+            compaction?.waitingOnPublish,
           );
         // Trailing cli-configurations auto-refresh & unattended legacy migration.
         // Placed after the existing loop and gated on a settled version pass so
