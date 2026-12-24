@@ -985,6 +985,63 @@ test("an existing Atlas group supplies the first baseline when adoption is autho
   );
 });
 
+test("a group named for replacement is replaced without its records, and only that exact CID", async (t) => {
+  const { atlas, cfg, car, dir, inputs, seed, run } = await makePublisher(t);
+  const publish = cfg.counties.pinal.publish!;
+  publish.carBaseline = { gateway: "https://127.0.0.1:1" };
+  const list = (cid: string) =>
+    atlas.pages.set("counties/AZ/pinal.json", {
+      county: "pinal",
+      state: "AZ",
+      fips: "04021",
+      groups: { county: { cid, schema: "schema", tables: "tables" } },
+    });
+  list("bagunewer");
+  await seed("200", "200=new");
+  publish.replaceGroups = { County: "baguold" };
+  for (const allowReplace of [false, true]) {
+    publish.allowReplace = allowReplace;
+    const refused = await run();
+    assert.equal(refused.stage, "blocked");
+    assert.match(refused.error!, /lists bagunewer.*names baguold/);
+  }
+  publish.allowReplace = false;
+  assert.deepEqual(inputs, []);
+
+  list("baguold");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  assert.equal(await car(), "200=new");
+  assert.match(atlas.proposals.at(-1)!.body, /replaces \| `baguold`/);
+
+  // The proposal is still open, so Atlas still lists the old group.
+  await seed("300", "300=later");
+  const second = await run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await car(), "200=new,300=later");
+
+  // This CAR lacks the old records, so only the exact name lets it replace them.
+  delete publish.replaceGroups;
+  publish.allowReplace = true;
+  await seed("400", "400=last");
+  const unnamed = await run();
+  assert.equal(unnamed.stage, "blocked");
+  assert.match(unnamed.error!, /records are not in this node's newest CAR/);
+
+  publish.replaceGroups = { County: "baguold" };
+  publish.allowReplace = false;
+  const third = await run();
+  assert.equal(third.stage, "published", third.error);
+  atlas.setPrStatus(third.pending!.pr, "merged");
+  await seed("500", "500=after");
+  const after = await run();
+  assert.equal(after.stage, "published", after.error);
+  assert.equal(
+    await readCar(dir, after.pending!.cid),
+    "200=new,300=later,400=last,500=after",
+  );
+});
+
 test("retiring old CARs waits for verification of the current Atlas root even on idle passes", async (t) => {
   const { seed, run, atlas, dir, cfg } = await makePublisher(t);
   cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };

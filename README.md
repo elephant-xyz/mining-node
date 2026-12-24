@@ -794,9 +794,20 @@ Once a live build has passed every check, its CAR is the original of all records
 - The node keeps at most three CARs per group: the published, the proposed and the newest one. A build or a download needs space for one more.
 - If the newest CAR is missing or damaged, the node uses its other link in `out/`, or downloads it if it was uploaded. Otherwise the group blocks until you restore `cars/<cid>.car` from a backup.
 - If a build would leave out a record, the group blocks, nothing is published and the ZIPs stay.
-- If another publisher's group appears on Atlas, the group blocks even with `allowReplace`, because the newest CAR lacks its records.
+- If another publisher's group appears on Atlas, the group blocks even with `allowReplace`, because the newest CAR lacks its records. Before the first merge, `replaceGroups` can allow it by CID.
 
 Dry runs, verification drafts and nodes with `garbageCollection` off or in `dryRun` delete no ZIPs. Groups without record keys also keep theirs.
+
+`allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
+
+```yaml
+publish:
+  allowReplace: false
+  replaceGroups:
+    County: baguqeera... # the CID on the Atlas page now
+```
+
+The new group then has only this node's records. The node does not compare the two, so first check that every record of the old group is in yours. If Atlas lists another CID that this node did not publish, the group blocks, even with `allowReplace: true`. The setting does nothing once this node's group is on Atlas, so you can remove it then.
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The newest CAR can hold records that exist nowhere else, and the catalog says which ones. By default the publisher deletes superseded CARs as soon as a newer one is checked. Set `previousCarDays` above zero to keep them for that many days. The publisher does this under its group lock, separately from the scheduled sweep. Until a group has its first such CAR, an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its ZIPs. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
 

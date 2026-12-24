@@ -112,6 +112,9 @@ const publish = z.strictObject({
     .optional(),
   // Replace a mortgage group on the county's Atlas page this node did not publish.
   allowReplace: z.boolean().default(false),
+  // By data group: the CID of another publisher's group to replace without
+  // taking over its records. Any other CID on Atlas is refused.
+  replaceGroups: z.record(dataGroupName, z.string().min(1)).optional(),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
   // Record identities belong to the pinned county manifest.
   carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
@@ -259,6 +262,13 @@ const source = z
     const { dataGroups, prepare, publish } = county;
     if (publish?.enabled && (dataGroups || prepare))
       publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
+    for (const group of Object.keys(publish?.replaceGroups ?? {}))
+      if (!dataGroups?.includes(group))
+        ctx.addIssue({
+          code: "custom",
+          path: ["publish", "replaceGroups", group],
+          message: `${group} is not in dataGroups`,
+        });
     if (dataGroups) {
       if (
         new Set(dataGroups.map((g) => g.toLowerCase())).size !==
@@ -880,10 +890,11 @@ export function checkConfig(raw: RawConfig): Config {
   for (const [name, c] of Object.entries(cfg.counties)) {
     if (
       c.publish?.verificationId &&
-      (c.publish.dryRun || c.publish.allowReplace)
+      (c.publish.dryRun || c.publish.allowReplace || c.publish.replaceGroups)
     )
       throw Error(
-        name + " verification needs dryRun false and allowReplace false",
+        name +
+          " verification needs dryRun false, allowReplace false and no replaceGroups",
       );
     validateAccess(name, c, c.enabled);
     if (
