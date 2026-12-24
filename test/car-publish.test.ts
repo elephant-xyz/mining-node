@@ -11,8 +11,10 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
 import AdmZip from "adm-zip";
@@ -1896,6 +1898,44 @@ for (const at of ["beforeRun", "afterRun"] as const)
     assert.deepEqual(p.inputs, [["100=one"]]);
   });
 
+test("a restarted upload does not wait for a place among the builds", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  // Other groups' builds have every place.
+  p.cfg.publishConcurrency = 0;
+  const s = await resume();
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(p.inputs, [["100=one"]]);
+});
+
+test("a restarted upload that has to build after all waits for a place", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  // Atlas takes the proposal, but its reply is lost.
+  const { propose } = p.atlas.atlas;
+  let pr = "";
+  p.atlas.atlas.propose = async (proposal) => {
+    pr = await propose!(proposal);
+    throw Error("lost reply");
+  };
+  assert.match((await p.run()).error!, /lost reply/);
+  p.atlas.atlas.propose = propose;
+  await p.seed("200", "200=two");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  p.atlas.setPrStatus(pr, "merged");
+  p.cfg.publishConcurrency = 0;
+  const resumed = resume();
+  await setTimeout(300);
+  assert.deepEqual(p.inputs, [["100=one"]]);
+  p.cfg.publishConcurrency = 1;
+  await p.h.invoke("HarvestFleet", "studio", "reconcile");
+  const s = await resumed;
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(p.inputs, [["100=one"], ["200=two"]]);
+  assert.equal(await readCar(p.dir, s.pending!.cid), "100=one,200=two");
+});
+
 test("a restart after a waiting CAR was updated sends the updated one", async (t) => {
   const p = await makePublisher(t);
   await p.seed("100", "100=one");
@@ -1914,6 +1954,38 @@ test("a restart after a waiting CAR was updated sends the updated one", async (t
   assert.deepEqual(p.inputs, [["100=one"], ["200=two"]]);
   assert.equal(s.pending!.slotCount, 2);
   assert.deepEqual(await carNames(p.dir), [s.pending!.cid]);
+});
+
+test("a turn that goes on after a restart stops when other outputs took the places of lost ones", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  await p.seed("200", "200=two");
+  const resume = await crashedPass(p, "afterRun", "ingest-page:0");
+  const db = openCountyDb(p.root, "04021");
+  db.$client.exec("DELETE FROM publications WHERE position = 1");
+  db.$client.close();
+  await p.seed("300", "300=three");
+  const s = await resume();
+  assert.equal(s.stage, "blocked");
+  assert.match(s.error!, /lost outputs of County/);
+});
+
+test("a turn that took one page per step ends after the same steps when it is replayed", async (t) => {
+  const p = await makePublisher(t);
+  const entry = "SharedPublisher::04021~county::";
+  const pages = [0, 1000, 2000, 3000].map(
+    (at) =>
+      [
+        `${entry}ingest-page:${at}`,
+        { ok: true, nextCursor: at + 1000, ingestedWorks: 0, activeSlots: 0 },
+      ] as const,
+  );
+  p.hooks.journal = new Map<string, unknown>([
+    [entry + "count-outputs", { ok: true, total: 5000 }],
+    ...pages,
+  ]);
+  const s = await p.run();
+  assert.deepEqual([s.stage, s.pinCursor], ["ingesting", 4000], s.error);
 });
 
 test("a pass that v0.1.281 started finishes as it would have there", async (t) => {
@@ -2643,7 +2715,7 @@ test("compact reclaims superseded CARs and confirmed ZIPs while a group is pause
   assert.equal(second.stage, "published", second.error);
   p.atlas.setPrStatus(second.pending!.pr, "merged");
 
-  // Seed >4000 outputs so the next publish run confirms PR #2 and pauses in stage="ingesting" before Step 3.
+  // Seed >100,000 outputs so the next publish run confirms PR #2 and pauses in stage="ingesting" before Step 3.
   const seeded = await seedValidatedOutput({
     root: p.root,
     recordKey: "300",
