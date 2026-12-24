@@ -1790,6 +1790,7 @@ export function sharedPublisher(deps: {
           );
           let { base } = pre;
           const { cleanup, reserveGB, recovery } = pre;
+          const space = { reserveGB, signal: attemptSignal };
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
 
@@ -2039,7 +2040,7 @@ export function sharedPublisher(deps: {
             return withBuildSpace(
               work,
               catalog.buildInputBytes("published") * inputMultiplier,
-              reserveGB,
+              space,
               async () => {
                 try {
                   await fillGroupDir("published");
@@ -2119,7 +2120,7 @@ export function sharedPublisher(deps: {
               inputMultiplier +
             (base ? 2 * (await lstat(base.path)).size : 0);
           const { car, tablesDir, updated, entry, records, delta } =
-            await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
+            await withBuildSpace(work, estimatedBytes, space, async () => {
               if (identity) {
                 const protectedCids = new Set(builds.attempts());
                 if (meta.pending) protectedCids.add(meta.pending.cid);

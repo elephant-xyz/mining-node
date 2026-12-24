@@ -3097,10 +3097,8 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
       recordKey: "p-1",
       payload: `zip-${g}`,
     });
-  const until = async (done: () => boolean, what: string) => {
-    for (let i = 0; i < 300 && !done(); i++) await wait(10);
-    assert.ok(done(), what);
-  };
+  const until = (done: () => boolean, what: string) =>
+    t.waitFor(() => assert.ok(done(), what), { interval: 10, timeout: 3000 });
   for (const [i, g] of groups.entries()) {
     for (let n = 0; n < 300 && built.length <= i; n++) {
       await pass();

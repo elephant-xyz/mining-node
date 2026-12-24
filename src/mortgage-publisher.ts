@@ -8,6 +8,7 @@ import { publicationStorage } from "./build-space.ts";
 // publish stages.
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Config, County, LegacyCounty } from "./config.ts";
 import { ensureElephantCli, type CliRelease } from "./elephant-cli.ts";
 import { countyFips } from "./fips.ts";
@@ -266,10 +267,11 @@ export function mortgagePublisher(deps: {
           const done = await finish({
             ...publicationStorage(cfg.garbageCollection),
             limitUpload: deps.limitUpload,
+            signal: attemptSignal,
             beforeUpload: async () => {
               attemptSignal?.throwIfAborted();
-              if ((await load()).now.dryRun)
-                throw new Blocked("publishing was switched to a dry run");
+              if (!isDeepStrictEqual((await load()).now, now))
+                throw new Blocked("the publish settings changed");
             },
             ...o,
             ...clients,

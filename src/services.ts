@@ -186,8 +186,8 @@ export function services(
   const uploadLanes = createUploadLanes();
   // The single-group publishers build and upload in one step. Their upload
   // gives the place among the builds to the next publisher.
-  const limitStepUpload: LimitUpload = (car, upload) =>
-    publishLimiter.outside(() => uploadLanes.run(car, upload));
+  const limitStepUpload: LimitUpload = (...args) =>
+    publishLimiter.outside(() => uploadLanes.run(...args));
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(

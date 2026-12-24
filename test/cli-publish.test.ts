@@ -26,6 +26,7 @@ import {
   uploadedRecords,
 } from "../src/cli-publish.ts";
 import { services } from "../src/services.ts";
+import { createUploadLanes } from "../src/upload-lanes.ts";
 import {
   createRuntimeHarness,
   HOURLY_LIVE,
@@ -353,6 +354,36 @@ test("single-group publishers take turns to upload and build in the meantime", a
     assert.equal(status.error, undefined);
     assert.equal(status.published, 1);
   }
+});
+
+test("a publisher whose attempt ends leaves the upload queue at once", async (t) => {
+  const s = await setup();
+  t.after(() => rm(s.root, { recursive: true, force: true }));
+  await s.addRun("r1", 1);
+  const { run } = createUploadLanes();
+  const car = join(s.root, "other.car");
+  await writeFile(car, "");
+  const other = Promise.withResolvers<void>();
+  const uploading = run(car, () => other.promise);
+  const { cli, calls } = fakeCli();
+  const attempt = new AbortController();
+  const queued = publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+    signal: attempt.signal,
+    limitUpload: (...args) => {
+      setTimeout(() => attempt.abort(), 20);
+      return run(...args);
+    },
+  });
+  await assert.rejects(queued, { name: "AbortError" });
+  assert.ok(!calls.some(([command]) => command === "upload"));
+  // The place it left goes to the next one.
+  other.resolve();
+  await uploading;
+  assert.equal(await run(car, async () => "next"), "next");
 });
 
 test("a record that fails transform or validation is left out, the rest publish", async () => {

@@ -830,28 +830,31 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   assert.ok(status().failingSince);
 });
 
+const liveDuval = (source: unknown) =>
+  ({
+    county: "duval",
+    state: "FL",
+    owner: "studio",
+    dataGroup: "Mortgage",
+    publish: {
+      enabled: true,
+      onBackfillEnd: true,
+      atlasRepo: "elephant-xyz/atlas",
+      dryRun: false,
+      concurrency: 1,
+      allowReplace: false,
+      timeoutMs: 300000,
+      package: source,
+    },
+  }) as unknown as PublishCounty;
+
 test("a finished backfill is covered by a publish, not by an empty build", async (t) => {
   for (const fail of [["2020000001", "2021000002", "2022000003"], []]) {
     const { root, store, source } = await setup();
     t.after(() => rm(root, { recursive: true, force: true }));
     const { cli } = fakeCli(fail);
     const limited: string[] = [];
-    const c = {
-      county: "duval",
-      state: "FL",
-      owner: "studio",
-      dataGroup: "Mortgage",
-      publish: {
-        enabled: true,
-        onBackfillEnd: true,
-        atlasRepo: "elephant-xyz/atlas",
-        dryRun: false,
-        concurrency: 1,
-        allowReplace: false,
-        timeoutMs: 300000,
-        package: source,
-      },
-    } as unknown as PublishCounty;
+    const c = liveDuval(source);
     const publisher = mortgagePublisher({
       store,
       root,
@@ -876,28 +879,17 @@ test("a finished backfill is covered by a publish, not by an empty build", async
   }
 });
 
-test("a publish that waited for its upload does not upload once it was turned off or aborted", async (t) => {
-  for (const change of ["off", "dry-run", "aborted"]) {
+test("a publish that waited for its upload does not upload once its settings changed or its attempt ended", async (t) => {
+  for (const change of [
+    { enabled: false },
+    { dryRun: true },
+    { verificationId: "e2e-1" },
+    "aborted",
+  ]) {
     const { root, store, source } = await setup();
     t.after(() => rm(root, { recursive: true, force: true }));
     const { cli, calls } = fakeCli();
-    const publish = {
-      enabled: true,
-      onBackfillEnd: true,
-      atlasRepo: "elephant-xyz/atlas",
-      dryRun: false,
-      concurrency: 1,
-      allowReplace: false,
-      timeoutMs: 300000,
-      package: source,
-    };
-    const c = {
-      county: "duval",
-      state: "FL",
-      owner: "studio",
-      dataGroup: "Mortgage",
-      publish,
-    } as unknown as PublishCounty;
+    const c = liveDuval(source);
     let current = c;
     const attempt = new AbortController();
     const publisher = mortgagePublisher({
@@ -909,19 +901,12 @@ test("a publish that waited for its upload does not upload once it was turned of
         cli,
         atlas: {
           ...noPage,
-          propose: async () => assert.fail("proposed after " + change),
+          propose: async () => assert.fail("proposed"),
         },
       }),
       limitUpload: (_car, upload) => {
-        if (change === "aborted") attempt.abort();
-        else
-          current = {
-            ...c,
-            publish: {
-              ...c.publish,
-              ...(change === "off" ? { enabled: false } : { dryRun: true }),
-            },
-          };
+        if (typeof change === "string") attempt.abort();
+        else current = { ...c, publish: { ...c.publish, ...change } };
         return upload();
       },
     });

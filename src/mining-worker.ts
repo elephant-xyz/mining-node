@@ -339,7 +339,10 @@ export function miningWorker(deps: {
                       },
                       deps.atlas,
                       undefined,
-                      await deps.publicationStorage?.(),
+                      {
+                        ...(await deps.publicationStorage?.()),
+                        signal: attemptSignal,
+                      },
                     );
                   }),
                 );

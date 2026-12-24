@@ -9,6 +9,7 @@ const LARGE_CAR_BYTES = 5e9;
 export type LimitUpload = <T>(
   car: string,
   upload: () => Promise<T>,
+  signal?: AbortSignal,
 ) => Promise<T>;
 
 /** One large and one small upload at a time, each lane first come, first served. */
@@ -16,11 +17,11 @@ export function createUploadLanes() {
   const large = createTransformLimiter(1);
   const small = createTransformLimiter(1);
   let pending = 0;
-  const run: LimitUpload = async (car, upload) => {
+  const run: LimitUpload = async (car, upload, signal) => {
     const { size } = await stat(car);
     pending++;
     try {
-      return await (size < LARGE_CAR_BYTES ? small : large).run(upload);
+      return await (size < LARGE_CAR_BYTES ? small : large).run(upload, signal);
     } finally {
       pending--;
     }
