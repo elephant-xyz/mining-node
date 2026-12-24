@@ -12,7 +12,7 @@ import {
   statfs,
   unlink,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
@@ -141,6 +141,7 @@ async function commitValidatedCar(
   }
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
+  await fsyncDir(dirname(carsDir));
 }
 
 // Older builds can have their only copy under out/. The last build in

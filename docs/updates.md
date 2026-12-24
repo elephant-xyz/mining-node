@@ -87,6 +87,10 @@ If the start fails or is interrupted before step 3, nothing has changed: `config
 
 The supervised node also puts the `elephant-miner` command in place at each start, and logs one line about it. After a rollback to a release from before these commands, `elephant-miner` says so and changes nothing.
 
+## Publisher catalogs
+
+A CAR replaces the ZIPs of its records as soon as it is checked (see [Publishing from the previous CAR](../README.md#publishing-from-the-previous-car)). With the first such CAR of a group, its `catalog.sqlite` changes to version 2. Releases up to v0.1.281 build from the ZIPs, so they refuse that catalog: after a rollback they report `Publisher catalog has invalid schema metadata (2)` for the group, publish nothing for it and delete none of its data. Mining and all other groups go on. Do not edit the version by hand, because the older release would then publish an incomplete set. After the next upgrade the group goes on by itself, with the records mined in between.
+
 ## County databases
 
 Each county has one SQLite database, `data/counties/<fips>.sqlite` in the node's working directory. To change its tables:

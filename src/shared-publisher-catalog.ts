@@ -175,7 +175,7 @@ type MetaRow = {
 const SCHEMA_VERSION = 1;
 // The newest CAR has replaced its ZIPs. Versions that build from the ZIPs know
 // only version 1, so they refuse this catalog instead of publishing the rest.
-const NEWEST_CAR_VERSION = 2;
+export const NEWEST_CAR_VERSION = 2;
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;

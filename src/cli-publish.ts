@@ -223,6 +223,10 @@ export async function buildGroupCar(o: {
         throw new Blocked(
           `The CAR took ${changes} of ${expected.changes} changed records; nothing was published`,
         );
+      if (delta.protected)
+        throw new Blocked(
+          `The CAR leaves out ${delta.protected} changed records, because the source of the records they would replace is unknown; nothing was published`,
+        );
       const inputs = expected.records + packed;
       const accounted =
         delta.total +
@@ -233,10 +237,6 @@ export async function buildGroupCar(o: {
       if (rebuilt ? accounted !== inputs : accounted < inputs)
         throw new Blocked(
           `The CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
-        );
-      if (delta.protected)
-        throw new Blocked(
-          `The CAR leaves out ${delta.protected} changed records, because the source of the records they would replace is unknown; nothing was published`,
         );
     }
   }

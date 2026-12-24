@@ -2220,7 +2220,9 @@ export function sharedPublisher(deps: {
             !builds.attempts().length
           ) {
             const merged = await catalog.computeSnapshotSummary(true);
-            published = merged.totalRecords;
+            // With record keys, several outputs can share one record.
+            if (meta.last && builds.isFull(meta.last.cid))
+              published = merged.totalRecords;
             adopt =
               !meta.last || meta.last.snapshotHash === merged.snapshotHash;
           }
