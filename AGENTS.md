@@ -16,8 +16,9 @@ the same records again to upgrade.
 
 ## Mandatory E2E before every merge
 
-**Nothing may be merged before full E2E passes.** This applies to every PR,
-including standalone changes and each layer of a stack. Test the unmerged
+**Nothing may be merged before full E2E passes**, except the low-risk changes
+below. This applies to every other PR, including standalone changes and each
+layer of a stack. Test the unmerged
 candidate on any Mac host and record the evidence before any merge.
 If the candidate changes, rerun E2E on the new revision. If a step is blocked
 or fails, stop before merging or releasing and report the gap.
@@ -25,6 +26,18 @@ or fails, stop before merging or releasing and report the gap.
 **A dry run is never E2E.** Local artifacts, CI, an empty-fleet startup and
 a draft PR alone are partial verification. Answer **no** if testing stopped
 at any of those points.
+
+### Low-risk changes may skip E2E
+
+A PR may merge without E2E when its checks are green and it changes none of:
+
+- the content or format of what gets published, or when it is published
+- how data is deleted, moved, migrated or recovered
+- Restate handlers, journaled steps, scheduling or concurrency
+- startup, updates, releases, credentials or network access
+
+State in the PR that E2E is skipped and why the change is low risk. Tell the
+user so when asking to merge. When in doubt, the change is not low risk.
 
 ## What counts as end-to-end (E2E) verification
 
