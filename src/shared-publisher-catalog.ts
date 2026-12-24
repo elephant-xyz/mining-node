@@ -698,6 +698,7 @@ export class SharedPublisherCatalog {
   async retireTakenZips(
     retireWork: (work: CatalogWork) => Promise<void>,
     retireLegacy: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
+    concurrency = 1,
   ) {
     const page = this.db.prepare(
       `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
@@ -717,9 +718,10 @@ export class SharedPublisherCatalog {
         bytes: number;
       })[];
       if (!rows.length) return;
-      for (const row of rows)
+      await runBounded(rows, concurrency, async (row) => {
         if (row.name) await retireLegacy(row.name, row);
         else if (row.work_id) await retireWork(parseWork(row));
+      });
       this.tx(() => {
         for (const { id } of rows) done.run(id);
         this.pruneWorkIds(rows.map((row) => row.id));
@@ -961,6 +963,7 @@ export class SharedPublisherCatalog {
   async retireReplaced(
     cid: string,
     retire: (work: CatalogWork) => Promise<void>,
+    concurrency = 1,
   ) {
     await this.forEachKeysetChunk<WorkRow>(
       `SELECT * FROM replaced_works r
@@ -970,9 +973,7 @@ export class SharedPublisherCatalog {
       "",
       READ_CHUNK_SIZE,
       (r) => r.work_id,
-      async (rows) => {
-        for (const row of rows) await retire(parseWork(row));
-      },
+      (rows) => runBounded(rows, concurrency, (row) => retire(parseWork(row))),
       [cid],
     );
     // No proposal is open here, so the other CARs were never merged.

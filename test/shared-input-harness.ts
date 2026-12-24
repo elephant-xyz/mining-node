@@ -548,6 +548,9 @@ export function toCliPlanReport(plan: CountyPlan) {
     datasets: plan.datasets,
     transforms: plan.transforms,
     publications: plan.publications,
+    ...(plan.publicationIdentities
+      ? { publication_identities: plan.publicationIdentities }
+      : {}),
   };
 }
 

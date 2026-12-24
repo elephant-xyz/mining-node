@@ -523,3 +523,166 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
   assert.equal(legacyPeak, 4);
   assert.equal(seenLegacy.size, 12);
 });
+
+test("retireTakenZips and retireReplaced support bounded concurrency without marking failed chunks done", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-retire-bounded-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+
+  const legacyRecords: Record<string, { sha256: string; bytes: number }> = {};
+  for (let i = 0; i < 4; i++) {
+    legacyRecords[`run-${String(i).padStart(2, "0")}.zip`] = {
+      sha256: "a".repeat(64),
+      bytes: 100 + i,
+    };
+  }
+  catalog.saveLegacyAdoption({ adoption: { checked: true }, legacyRecords });
+  await catalog.switchPin(COMMIT_A);
+  catalog.ingestPage({
+    pageOffset: 0,
+    pageLength: 4,
+    items: Array.from({ length: 4 }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+  const summary = await catalog.computeSnapshotSummary();
+  catalog.carBuilds("scope");
+  await catalog.commitNewestCar(
+    { cid: "newest-1", records: 8, atlasCid: null },
+    {
+      snapshotHash: summary.snapshotHash,
+      configCommit: COMMIT_A,
+      slotCount: 8,
+      changedCount: 8,
+    },
+    1000,
+  );
+
+  // Failure during concurrent retirement leaves hasTakenZips() true.
+  await assert.rejects(
+    catalog.retireTakenZips(
+      async () => {
+        throw Error("boom");
+      },
+      async () => {},
+      4,
+    ),
+    /boom/,
+  );
+  assert.equal(catalog.hasTakenZips(), true);
+
+  // Bounded concurrency reaches 4 and marks all 8 entries retired once complete.
+  let active = 0;
+  let peak = 0;
+  const retired: string[] = [];
+  const wave = Promise.withResolvers<void>();
+  const track = async (id: string) => {
+    active++;
+    peak = Math.max(peak, active);
+    if (peak === 4) wave.resolve();
+    await wave.promise;
+    retired.push(id);
+    active--;
+  };
+  await catalog.retireTakenZips(
+    (w) => track(w.workId),
+    (name) => track("legacy/" + name),
+    4,
+  );
+  assert.equal(peak, 4);
+  assert.equal(retired.length, 8);
+  assert.equal(catalog.hasTakenZips(), false);
+
+  // Also verify retireReplaced bounds concurrency and keeps failed chunks queued.
+  const dir2 = await mkdtemp(join(tmpdir(), "catalog-retire-replaced-"));
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  const cat2 = (await SharedPublisherCatalog.open(dir2))!;
+  t.after(() => cat2.close());
+  cat2.saveLegacyAdoption({ adoption: { checked: true } });
+  await cat2.switchPin(COMMIT_A);
+  cat2.ingestPage({
+    pageOffset: 0,
+    pageLength: 6,
+    items: Array.from({ length: 6 }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_A, 1),
+    })),
+  });
+  const s1 = await cat2.computeSnapshotSummary();
+  await cat2.recordAttemptFromEffective(
+    {
+      cid: "cid-v1",
+      snapshotHash: s1.snapshotHash,
+      configCommit: COMMIT_A,
+      slotCount: 6,
+      changedCount: 6,
+    },
+    1000,
+  );
+  await cat2.commitAttemptToPending("cid-v1", "pr/1", 1000);
+  await cat2.promotePendingToPublished(1500, "pr/1");
+  await cat2.switchPin(COMMIT_B);
+  cat2.ingestPage({
+    pageOffset: 0,
+    pageLength: 6,
+    items: Array.from({ length: 6 }, (_, i) => ({
+      idx: i,
+      slot: makeSyntheticWork(i, COMMIT_B, 2),
+    })),
+  });
+  const s2 = await cat2.computeSnapshotSummary();
+  cat2.carBuilds("scope").record("cid-v2", s2.snapshotHash, true);
+  await cat2.recordAttemptFromEffective(
+    {
+      cid: "cid-v2",
+      snapshotHash: s2.snapshotHash,
+      configCommit: COMMIT_B,
+      slotCount: 6,
+      changedCount: 6,
+    },
+    2000,
+  );
+  await cat2.commitAttemptToPending("cid-v2", "pr/2", 2000);
+  await cat2.promotePendingToPublished(2500, "pr/2");
+
+  await assert.rejects(
+    cat2.retireReplaced(
+      "cid-v2",
+      async () => {
+        throw Error("boom-replaced");
+      },
+      3,
+    ),
+    /boom-replaced/,
+  );
+
+  let repActive = 0;
+  let repPeak = 0;
+  const repRetired: string[] = [];
+  const repWave = Promise.withResolvers<void>();
+  await cat2.retireReplaced(
+    "cid-v2",
+    async (w) => {
+      repActive++;
+      repPeak = Math.max(repPeak, repActive);
+      if (repPeak === 3) repWave.resolve();
+      await repWave.promise;
+      repRetired.push(w.workId);
+      repActive--;
+    },
+    3,
+  );
+  assert.equal(repPeak, 3);
+  assert.equal(repRetired.length, 6);
+  const again: string[] = [];
+  await cat2.retireReplaced(
+    "cid-v2",
+    async (w) => {
+      again.push(w.workId);
+    },
+    3,
+  );
+  assert.deepEqual(again, []);
+});

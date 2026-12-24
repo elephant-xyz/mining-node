@@ -196,6 +196,10 @@ export type SharedPublishCompletion = {
   again?: boolean;
 };
 
+export type SharedCompactCompletion = {
+  pubKey: string;
+};
+
 export type LegacyAdoptionHint = {
   version: 1;
   kind: "prepare" | "mortgage";
@@ -710,6 +714,7 @@ export function sharedPublisher(deps: {
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
+  compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
@@ -948,6 +953,7 @@ export function sharedPublisher(deps: {
             checkCleanup(assignment),
           ).catch(keepDamaged);
         },
+        MATERIALIZE_CONCURRENCY,
       );
     }
     const keep = [newest.cid, pending?.cid, last?.cid ?? newest.atlasCid];
@@ -975,13 +981,20 @@ export function sharedPublisher(deps: {
     await catalog.forEachSlot(
       (_, entry) => retireZip(assignment, key, entry),
       "published",
+      MATERIALIZE_CONCURRENCY,
     );
-    await catalog.retireReplaced(cid, (entry) =>
-      retireZip(assignment, key, entry).catch(keepDamaged),
+    await catalog.retireReplaced(
+      cid,
+      (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
+      MATERIALIZE_CONCURRENCY,
     );
-    await catalog.forEachLegacyRecord(async (name, rec) => {
-      await retireAdoptedZip(work, name, rec, () => checkCleanup(assignment));
-    }, "published");
+    await catalog.forEachLegacyRecord(
+      async (name, rec) => {
+        await retireAdoptedZip(work, name, rec, () => checkCleanup(assignment));
+      },
+      "published",
+      MATERIALIZE_CONCURRENCY,
+    );
   }
 
   /** Published ZIPs that no cleanup has deleted, sized like buildInputBytes. */
@@ -1006,6 +1019,357 @@ export function sharedPublisher(deps: {
     return kept;
   }
 
+  async function reconcilePendingOnCatalog(
+    catalog: SharedPublisherCatalog,
+    atlas: AtlasClient,
+    assignment: FencedAssignment,
+    atlasPath: string,
+    now: number,
+    prStatus: "closed" | "merged",
+    pendingRef: { pr: string; cid: string },
+    options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
+  ): Promise<{
+    outcome: "closed" | "merged";
+    last?: SharedPublishLast;
+    publishedSlots?: number;
+  }> {
+    const { county, groupKey: gKey, publish } = assignment;
+    if (prStatus === "closed") {
+      if (!options?.keepAttemptCid) await catalog.clearPending();
+      return { outcome: "closed" };
+    }
+    const page = await atlas.page(publish.atlasRepo, atlasPath);
+    const liveCid = page?.groups?.[gKey]?.cid;
+    const meta = catalog.readMeta();
+    if (liveCid && meta.pending?.cid === liveCid) {
+      const promoted = await catalog.promotePendingToPublished(
+        now,
+        pendingRef.pr,
+        options?.keepAttemptCid,
+      );
+      return { outcome: "merged", ...promoted };
+    }
+    if (
+      liveCid &&
+      liveCid !== options?.keepAttemptCid &&
+      catalog.readAttempt(liveCid)
+    ) {
+      const promoted = await catalog.promoteAttemptToPublished(
+        liveCid,
+        now,
+        pendingRef.pr,
+        options?.keepAttemptCid,
+      );
+      return { outcome: "merged", ...promoted };
+    }
+    if (!meta.pending && meta.last?.pr === pendingRef.pr) {
+      return {
+        outcome: "merged",
+        last: meta.last,
+        publishedSlots: catalog.publishedSlotsCount(),
+      };
+    }
+    if (liveCid && !catalog.hasCid(liveCid)) {
+      if (!options?.keepAttemptCid) await catalog.clearPending();
+      return { outcome: "closed" };
+    }
+    if (options?.strictMergeMatch !== false) {
+      throw Error(
+        `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
+      );
+    }
+    return { outcome: "closed" };
+  }
+
+  async function cleanupCatalog(input: {
+    catalog: SharedPublisherCatalog;
+    s: PublisherState;
+    assignment: FencedAssignment;
+    atlas: AtlasClient;
+    atlasPath: string;
+    work: string;
+    key: string;
+    now: number;
+    effectiveDryRun: boolean;
+    hasChanges: () => boolean;
+  }) {
+    const {
+      catalog,
+      s,
+      assignment,
+      atlas,
+      atlasPath,
+      work,
+      key,
+      now,
+      effectiveDryRun,
+      hasChanges,
+    } = input;
+    const {
+      plan,
+      county,
+      publicationGroup,
+      groupKey: gKey,
+      publish,
+    } = assignment;
+    const identity = plan.publicationIdentities?.[publicationGroup];
+    const meta = catalog.readMeta();
+    const newest = catalog.newestCar();
+    const builds = catalog.carBuilds(
+      identity && JSON.stringify([publish.atlasRepo, key, identity]),
+    );
+    const gc = garbageCollectionConfig(await deps.load());
+    const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
+    const cleanup =
+      !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
+    let base: CarBase | undefined;
+    let kept: Awaited<ReturnType<typeof keptZips>> | undefined;
+    const recovery = {
+      previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
+      minFreeBytes: Math.ceil(reserveGB * 1e9),
+    };
+    if (newest && cleanup) {
+      await reclaim(catalog, assignment, work, key, now, async () => {
+        if (!base) {
+          const { cli } = await deps.resolve();
+          const path = await localBaseline(
+            work,
+            newest.cid,
+            pinnedCli(cli, plan.configCommit),
+            recovery.previousOutput,
+          );
+          if (path) base = { cid: newest.cid, path };
+        }
+        return !!base;
+      });
+    } else if (identity && cleanup) {
+      const last = meta.last;
+      const attempts = builds.attempts();
+      const keep = new Set(attempts);
+      if (last) keep.add(last.cid);
+      if (meta.pending) keep.add(meta.pending.cid);
+      if (s.lastBuild) keep.add(s.lastBuild.cid);
+
+      if (
+        !last &&
+        (await listDir(join(work, "cars"))).some(
+          (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
+        )
+      ) {
+        const head = await atlas.page(publish.atlasRepo, atlasPath);
+        const cid = head?.groups?.[gKey]?.cid;
+        if (cid) keep.add(cid);
+      }
+
+      // An idle pass should only need to fetch Atlas and validate a potentially
+      // very large CAR when something is actually going to be deleted.
+      const confirm = async (download: boolean) => {
+        if (last && !base) {
+          const pinned = pinnedCli(
+            (await deps.resolve()).cli,
+            plan.configCommit,
+          );
+          const path = download
+            ? await requireBaseline(
+                work,
+                last.cid,
+                pinned,
+                publish.carBaseline?.gateway,
+                recovery,
+              )
+            : await localBaseline(
+                work,
+                last.cid,
+                pinned,
+                recovery.previousOutput,
+              );
+          // A missing live CAR is already protected by CID. A damaged
+          // cache still warrants suspending deletion until repaired.
+          if (
+            !path &&
+            (await listDir(join(work, "cars"))).includes(last.cid + ".car")
+          )
+            return false;
+          const head = await atlas.page(publish.atlasRepo, atlasPath);
+          if (head?.groups?.[gKey]?.cid !== last.cid)
+            throw new Blocked("Atlas no longer references the confirmed CAR");
+          if (path) base = { cid: last.cid, path };
+        }
+        await checkCleanup(assignment);
+        return true;
+      };
+      const settled = !meta.pending && !attempts.length && last;
+      if (settled && builds.isUnchecked(last)) {
+        kept = await keptZips(catalog, work);
+        if (!kept.count && !hasChanges()) builds.finish(last);
+      } else if (settled && builds.needsCompaction(last)) {
+        if (
+          (await catalog.computeSnapshotSummary(true)).snapshotHash !==
+          last.snapshotHash
+        )
+          throw new Blocked(
+            "Published snapshot does not match the confirmed CAR",
+          );
+        await confirm(true);
+        await retirePublished(catalog, assignment, work, key, last.cid);
+        builds.finish(last);
+      }
+      await pruneCars(work, keep, gc.retention.previousCarDays, now, () =>
+        confirm(false),
+      );
+    }
+    return { base, kept, cleanup, reserveGB, recovery };
+  }
+
+  function makeStep(ctx: r.ObjectContext) {
+    const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
+    return <T extends { ok: boolean }>(name: string, fn: () => Promise<T>) =>
+      ctx.run<T | StepFailure>(name, () =>
+        fn().catch((e) => {
+          if (attemptSignal?.aborted) throw e;
+          return classifyStepError(e);
+        }),
+      );
+  }
+
+  async function checkPendingPr(
+    step: ReturnType<typeof makeStep>,
+    s: PublisherState,
+    assignment: FencedAssignment,
+    atlas: AtlasClient,
+    atlasPath: string,
+    work: string,
+    now: number,
+  ): Promise<{ ok: true; changed: boolean } | StepFailure> {
+    const prCheck = await step("check-pending-pr", async () => {
+      if (!atlas.status)
+        throw new Blocked(
+          "Checking a pull request needs a GitHub Atlas client",
+        );
+      const prStatus = await atlas.status(
+        assignment.publish.atlasRepo,
+        s.pending!.pr,
+      );
+      if (prStatus === "open")
+        return { ok: true as const, outcome: "open" as const };
+      return withCatalog(
+        work,
+        expectedProgress(s, { allowClearedPending: true }),
+        assignment.verificationSubset,
+        async (catalog) => {
+          const res = await reconcilePendingOnCatalog(
+            catalog,
+            atlas,
+            assignment,
+            atlasPath,
+            now,
+            prStatus,
+            s.pending!,
+          );
+          return { ok: true as const, ...res };
+        },
+      );
+    });
+    if (!prCheck.ok) return prCheck;
+    const changed = prCheck.outcome !== "open";
+    if (changed) {
+      delete s.pending;
+      s.counts.pendingSlots = 0;
+      if (prCheck.outcome === "closed") delete s.lastUpload;
+      if (prCheck.outcome === "merged" && prCheck.last) {
+        s.last = prCheck.last;
+        s.counts.publishedSlots =
+          prCheck.publishedSlots ?? s.counts.publishedSlots;
+      }
+    }
+    return { ok: true, changed };
+  }
+
+  async function compactGroup(
+    ctx: r.ObjectContext,
+    input: SharedPublishNudgeInput,
+  ): Promise<void> {
+    const { fips, groupKey: gKey } = parseKey(ctx.key);
+    const s = await ctx.get<PublisherState>("status");
+    if (!s) return;
+    if (
+      !(await ctx.run("county-migrated", async () =>
+        deps.countyDbs.migrated(fips),
+      ))
+    )
+      return;
+    const now = await ctx.date.now();
+    const step = makeStep(ctx);
+
+    const fenced = await fence(ctx, fips, gKey, "compact", input);
+    if (!fenced.ok) return;
+    const assignment = fenced.assignment;
+    const { plan, county, publicationGroup, publish, verificationSubset } =
+      assignment;
+    if (publish.dryRun || publish.verificationId) return;
+    if (!plan.publicationIdentities?.[publicationGroup]) return;
+
+    const atlas = deps.atlas ?? atlasClient({ ...publish, dryRun: false });
+    const atlasPath = `counties/${county.state}/${county.county}.json`;
+    const work = workDirFor(deps.root, fips, gKey);
+
+    if (s.pending) {
+      const prCheck = await checkPendingPr(
+        step,
+        s,
+        assignment,
+        atlas,
+        atlasPath,
+        work,
+        now,
+      );
+      if (!prCheck.ok) {
+        if (prCheck.kind !== "aborted")
+          console.warn(
+            `Compact PR check skipped for ${ctx.key}: ${prCheck.error}`,
+          );
+        return;
+      }
+      if (prCheck.changed) {
+        s.updatedAt = now;
+        ctx.set("status", s);
+      }
+    }
+
+    const compacted = await step("compact-storage", async () => {
+      const gc = garbageCollectionConfig(await deps.load());
+      if (!publicationStorage(gc).cleanBuildFiles) return { ok: true as const };
+      if (!(await lstat(catalogDbPath(work)).catch(() => null)))
+        return { ok: true as const };
+      await verifyBeforeSideEffect(assignment, true);
+      await withCatalog(
+        work,
+        expectedProgress(s, { allowClearedPending: true }),
+        verificationSubset,
+        async (catalog) => {
+          await cleanupCatalog({
+            catalog,
+            s,
+            assignment,
+            atlas,
+            atlasPath,
+            work,
+            key: ctx.key,
+            now,
+            effectiveDryRun: false,
+            hasChanges: () => catalog.changedInputs() > 0,
+          });
+        },
+      );
+      return { ok: true as const };
+    });
+    if (!compacted.ok && compacted.kind !== "aborted") {
+      console.warn(
+        `Compact storage skipped for ${ctx.key}: ${compacted.error}`,
+      );
+    }
+  }
+
   async function execute(
     ctx: r.ObjectContext,
     input: SharedPublishNudgeInput,
@@ -1022,16 +1386,7 @@ export function sharedPublisher(deps: {
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
-    const step = <T extends { ok: boolean }>(
-      name: string,
-      fn: () => Promise<T>,
-    ) =>
-      ctx.run<T | StepFailure>(name, () =>
-        fn().catch((e) => {
-          if (attemptSignal?.aborted) throw e;
-          return classifyStepError(e);
-        }),
-      );
+    const step = makeStep(ctx);
 
     const fenced = await fence(ctx, fips, gKey, "start", input);
     if (!fenced.ok) {
@@ -1481,103 +1836,22 @@ export function sharedPublisher(deps: {
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
 
-    async function reconcilePendingOnCatalog(
-      catalog: SharedPublisherCatalog,
-      atlas: AtlasClient,
-      prStatus: "closed" | "merged",
-      pendingRef: { pr: string; cid: string },
-      options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
-    ): Promise<{
-      outcome: "closed" | "merged";
-      last?: SharedPublishLast;
-      publishedSlots?: number;
-    }> {
-      if (prStatus === "closed") {
-        if (!options?.keepAttemptCid) await catalog.clearPending();
-        return { outcome: "closed" };
-      }
-      const page = await atlas.page(publish.atlasRepo, atlasPath);
-      const liveCid = page?.groups?.[gKey]?.cid;
-      const meta = catalog.readMeta();
-      if (liveCid && meta.pending?.cid === liveCid) {
-        const promoted = await catalog.promotePendingToPublished(
-          now,
-          pendingRef.pr,
-          options?.keepAttemptCid,
-        );
-        return { outcome: "merged", ...promoted };
-      }
-      if (
-        liveCid &&
-        liveCid !== options?.keepAttemptCid &&
-        catalog.readAttempt(liveCid)
-      ) {
-        const promoted = await catalog.promoteAttemptToPublished(
-          liveCid,
-          now,
-          pendingRef.pr,
-          options?.keepAttemptCid,
-        );
-        return { outcome: "merged", ...promoted };
-      }
-      if (!meta.pending && meta.last?.pr === pendingRef.pr) {
-        return {
-          outcome: "merged",
-          last: meta.last,
-          publishedSlots: catalog.publishedSlotsCount(),
-        };
-      }
-      if (liveCid && !catalog.hasCid(liveCid)) {
-        if (!options?.keepAttemptCid) await catalog.clearPending();
-        return { outcome: "closed" };
-      }
-      if (options?.strictMergeMatch !== false) {
-        throw Error(
-          `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
-        );
-      }
-      return { outcome: "closed" };
-    }
-
     // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
     if (s.pending && !effectiveDryRun) {
-      const prCheck = await step("check-pending-pr", async () => {
-        const atlas = getAtlas(false);
-        if (!atlas.status)
-          throw new Blocked(
-            "Checking a pull request needs a GitHub Atlas client",
-          );
-        const prStatus = await atlas.status(publish.atlasRepo, s.pending!.pr);
-        if (prStatus === "open")
-          return { ok: true as const, outcome: "open" as const };
-        return openCatalog(
-          expectedProgress(s, { allowClearedPending: true }),
-          async (catalog) => {
-            const res = await reconcilePendingOnCatalog(
-              catalog,
-              atlas,
-              prStatus,
-              s.pending!,
-            );
-            return { ok: true as const, ...res };
-          },
-        );
-      });
+      const prCheck = await checkPendingPr(
+        step,
+        s,
+        assignment,
+        getAtlas(false),
+        atlasPath,
+        work,
+        now,
+      );
       if (!prCheck.ok)
         return recordFailure(ctx, s, assignment, prCheck, now, {
           updateAttempt: true,
           scheduleRetry: true,
         });
-      if (prCheck.outcome !== "open") {
-        delete s.pending;
-        s.counts.pendingSlots = 0;
-        if (prCheck.outcome === "closed") delete s.lastUpload;
-        if (prCheck.outcome === "merged" && prCheck.last) {
-          s.last = prCheck.last;
-          s.counts.publishedSlots =
-            prCheck.publishedSlots ?? s.counts.publishedSlots;
-        }
-      }
       ctx.set("status", s);
     }
 
@@ -1792,111 +2066,19 @@ export function sharedPublisher(deps: {
             },
           };
 
-        const builds = catalog.carBuilds(
-          identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
-        );
-        const gc = garbageCollectionConfig(await deps.load());
-        const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
-        const cleanup =
-          !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
-        let base: CarBase | undefined;
-        let kept: Awaited<ReturnType<typeof keptZips>> | undefined;
-        const recovery = {
-          previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
-          minFreeBytes: Math.ceil(reserveGB * 1e9),
-        };
-        if (newest && cleanup) {
-          await reclaim(catalog, assignment, work, ctx.key, now, async () => {
-            if (!base) {
-              const { cli } = await deps.resolve();
-              const path = await localBaseline(
-                work,
-                newest.cid,
-                pinnedCli(cli, plan.configCommit),
-                recovery.previousOutput,
-              );
-              if (path) base = { cid: newest.cid, path };
-            }
-            return !!base;
+        const { base, kept, cleanup, reserveGB, recovery } =
+          await cleanupCatalog({
+            catalog,
+            s,
+            assignment,
+            atlas,
+            atlasPath,
+            work,
+            key: ctx.key,
+            now,
+            effectiveDryRun,
+            hasChanges: () => Boolean(summary.changedCount),
           });
-        } else if (identity && cleanup) {
-          const last = meta.last;
-          const attempts = builds.attempts();
-          const keep = new Set(attempts);
-          if (last) keep.add(last.cid);
-          if (meta.pending) keep.add(meta.pending.cid);
-          if (s.lastBuild) keep.add(s.lastBuild.cid);
-
-          if (
-            !last &&
-            (await listDir(join(work, "cars"))).some(
-              (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
-            )
-          ) {
-            const head = await atlas.page(publish.atlasRepo, atlasPath);
-            const cid = head?.groups?.[gKey]?.cid;
-            if (cid) keep.add(cid);
-          }
-
-          // An idle pass should only need to fetch Atlas and validate a potentially
-          // very large CAR when something is actually going to be deleted.
-          const confirm = async (download: boolean) => {
-            if (last && !base) {
-              const pinned = pinnedCli(
-                (await deps.resolve()).cli,
-                plan.configCommit,
-              );
-              const path = download
-                ? await requireBaseline(
-                    work,
-                    last.cid,
-                    pinned,
-                    publish.carBaseline?.gateway,
-                    recovery,
-                  )
-                : await localBaseline(
-                    work,
-                    last.cid,
-                    pinned,
-                    recovery.previousOutput,
-                  );
-              // A missing live CAR is already protected by CID. A damaged
-              // cache still warrants suspending deletion until repaired.
-              if (
-                !path &&
-                (await listDir(join(work, "cars"))).includes(last.cid + ".car")
-              )
-                return false;
-              const head = await atlas.page(publish.atlasRepo, atlasPath);
-              if (head?.groups?.[gKey]?.cid !== last.cid)
-                throw new Blocked(
-                  "Atlas no longer references the confirmed CAR",
-                );
-              if (path) base = { cid: last.cid, path };
-            }
-            await checkCleanup(assignment);
-            return true;
-          };
-          const settled = !meta.pending && !attempts.length && last;
-          if (settled && builds.isUnchecked(last)) {
-            kept = await keptZips(catalog, work);
-            if (!kept.count && !summary.changedCount) builds.finish(last);
-          } else if (settled && builds.needsCompaction(last)) {
-            if (
-              (await catalog.computeSnapshotSummary(true)).snapshotHash !==
-              last.snapshotHash
-            )
-              throw new Blocked(
-                "Published snapshot does not match the confirmed CAR",
-              );
-            await confirm(true);
-            await retirePublished(catalog, assignment, work, ctx.key, last.cid);
-            builds.finish(last);
-          }
-          await pruneCars(work, keep, gc.retention.previousCarDays, now, () =>
-            confirm(false),
-          );
-        }
         const current = meta.pending ?? meta.last;
         // Only the CAR tells what is left to publish once there is a newest one.
         // ZIPs that were kept go through a build before the CAR replaces them.
@@ -2790,6 +2972,9 @@ export function sharedPublisher(deps: {
               const reconciled = await reconcilePendingOnCatalog(
                 catalog,
                 atlas,
+                assignment,
+                atlasPath,
+                now,
                 prevStatus,
                 prevPending,
               );
@@ -2860,6 +3045,9 @@ export function sharedPublisher(deps: {
               await reconcilePendingOnCatalog(
                 catalog,
                 atlas,
+                assignment,
+                atlasPath,
+                now,
                 "merged",
                 preCheck.prevPending,
                 { keepAttemptCid: ready.cid, strictMergeMatch: false },
@@ -3003,6 +3191,19 @@ export function sharedPublisher(deps: {
           } finally {
             if (input?.fromFleet || again)
               deps.done?.(ctx, { pubKey: ctx.key, again });
+          }
+        },
+      ),
+      compact: r.handlers.object.exclusive(
+        { ingressPrivate: true },
+        async (
+          ctx: r.ObjectContext,
+          input: SharedPublishNudgeInput,
+        ): Promise<void> => {
+          try {
+            await compactGroup(ctx, input ?? {});
+          } finally {
+            if (input?.fromFleet) deps.compactDone?.(ctx, { pubKey: ctx.key });
           }
         },
       ),
