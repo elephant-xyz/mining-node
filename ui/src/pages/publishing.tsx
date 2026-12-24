@@ -47,13 +47,16 @@ function Content({ publishing }: { publishing: Publishing }) {
     groups
       .filter((g) => phases.includes(g.phase))
       .toSorted((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const queued = queue("queued");
+  // It has left the line and is about to build.
+  const next = (g: PublishGroup) => g.position === null;
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Lane
         title="Build"
         aside={slots ? `${slots} at a time` : null}
-        active={queue("building", "reading")}
-        waiting={queue("queued")}
+        active={[...queue("building", "reading"), ...queued.filter(next)]}
+        waiting={queued.filter((g) => !next(g))}
         empty="Nothing is being built"
       />
       <Lane
@@ -108,10 +111,10 @@ function Lane({
       )}
       {waiting.length ? (
         <ol className="border-t py-2">
-          {waiting.slice(0, NEXT).map((g, i) => (
+          {waiting.slice(0, NEXT).map((g) => (
             <li key={g.id} className="flex items-baseline gap-2 px-4 py-1">
               <span className="w-5 shrink-0 text-muted-foreground">
-                {g.position ?? i + 1}
+                {g.position}
               </span>
               <Name group={g} />
               <span className="ml-auto shrink-0 text-muted-foreground">
