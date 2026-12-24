@@ -807,7 +807,7 @@ publish:
     County: baguqeera... # the CID on the Atlas page now
 ```
 
-The new group then has only this node's records. The node does not compare the two, so first check that every record of the old group is in yours. If Atlas lists another CID that this node did not publish, the group blocks, even with `allowReplace: true`. The setting does nothing once this node's group is on Atlas, so you can remove it then.
+The new group then has only this node's records, plus any that an earlier `allowReplace` build already took over. The node does not compare the two, so first check that every record of the old group is in yours. If Atlas lists another CID that this node did not publish, the group blocks, even with `allowReplace: true`. The setting does nothing once this node's group is on Atlas, so you can remove it then.
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The newest CAR can hold records that exist nowhere else, and the catalog says which ones. By default the publisher deletes superseded CARs as soon as a newer one is checked. Set `previousCarDays` above zero to keep them for that many days. The publisher does this under its group lock, separately from the scheduled sweep. Until a group has its first such CAR, an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its ZIPs. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
 
