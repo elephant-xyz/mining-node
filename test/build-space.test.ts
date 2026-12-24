@@ -72,3 +72,10 @@ test("any other failure of the CLI is not run again", async (t) => {
   await assert.rejects(cli(["hash", "group"]), /could not run: disk error/);
   assert.equal((await calls()).length, 1);
 });
+
+test("a cancelled attempt starts no build", async () => {
+  const cli = keepFree(() => assert.fail("started"), {
+    signal: AbortSignal.abort(),
+  });
+  await assert.rejects(cli(["hash", "group"]), { name: "AbortError" });
+});

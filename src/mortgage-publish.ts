@@ -122,11 +122,12 @@ export function elephantCli(binary: string): Cli {
 /** Lets the CLI refuse a build that would not leave the reserve free. */
 export function keepFree(
   cli: Cli,
-  { reserveGB = publicationStorage().reserveGB }: PublicationStorage,
+  { reserveGB = publicationStorage().reserveGB, signal }: PublicationStorage,
 ): Cli {
   return async (args, ...rest) => {
     if (args[0] !== "hash" && args[0] !== "export-tables")
       return cli(args, ...rest);
+    signal?.throwIfAborted();
     const bytes = String(Math.ceil(reserveGB * 1e9));
     const result = await cli([...args, "--keep-free", bytes], ...rest).catch(
       (e) => {

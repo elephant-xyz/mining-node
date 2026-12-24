@@ -2019,6 +2019,7 @@ export function sharedPublisher(deps: {
           const { cli, version } = await deps.resolve();
           const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
             reserveGB,
+            signal: attemptSignal,
           });
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
