@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { readConfig } from "../src/config.ts";
 import { builtIn } from "../src/prepare-cli.ts";
 import { paths, publishSnapshot } from "../src/publish-run.ts";
@@ -24,6 +25,13 @@ import {
   publishValidated,
   uploadedRecords,
 } from "../src/cli-publish.ts";
+import { services } from "../src/services.ts";
+import { createUploadLanes } from "../src/upload-lanes.ts";
+import {
+  createRuntimeHarness,
+  HOURLY_LIVE,
+  type ServiceDef,
+} from "./shared-input-harness.ts";
 import {
   Blocked,
   uploadGroupArtifacts,
@@ -252,6 +260,128 @@ test("every prepared ZIP is transformed, validated, hashed into one CAR, uploade
   const state = JSON.parse(await readFile(join(s.work, "state.json"), "utf8"));
   assert.equal(state.pending.pr, result.pr);
   assert.equal(state.pending.names.length, 3);
+});
+
+test("single-group publishers take turns to upload and build in the meantime", async (t) => {
+  const { root } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const names = ["duval", "orange", "polk"];
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      // One build at a time: an upload that keeps its place would show.
+      publishConcurrency: 1,
+      counties: Object.fromEntries(
+        names.map((name) => [
+          name,
+          {
+            enabled: true,
+            owner: "studio",
+            state: "FL",
+            site: name,
+            hosts: ["records.example"],
+            dataGroup: "Permit",
+            prepare: { source: "records.example" },
+            recent: { timeZone: "America/New_York" },
+            publish: HOURLY_LIVE,
+          },
+        ]),
+      ),
+    }),
+  );
+  const fake = fakeCli();
+  let building = 0;
+  let mostBuilding = 0;
+  let built = 0;
+  const uploads: (() => void)[] = [];
+  const cli: Cli = async (args) => {
+    if (args[0] === "hash") mostBuilding = Math.max(mostBuilding, ++building);
+    if (args[0] === "upload" && args[1].endsWith(".car"))
+      await new Promise<void>((resolve) => uploads.push(resolve));
+    await wait(5);
+    const result = await fake.cli(args);
+    if (args[0] === "export-tables") {
+      building--;
+      built++;
+    }
+    return result;
+  };
+  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+    root,
+    resolve: async () => ({ cli, version: "test" }),
+    atlas: fakeAtlas().atlas,
+  });
+  t.after(() => runtime.close());
+  const h = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+  );
+  const publish = (name: string) =>
+    h.invoke("MiningWorker", name + "-publish", "advance", {
+      c: { ...cfg.counties[name], county: name },
+      stage: "publish",
+    });
+  for (const name of names) {
+    const { work } = paths(root, { ...cfg.counties[name], county: name });
+    await mkdir(join(work, "validated"), { recursive: true });
+    await writeFile(join(work, "validated", "r1-0001.zip"), name);
+    // The first call only starts the schedule.
+    await publish(name);
+  }
+  h.advanceClock(2 * 3_600_000);
+  const runs = Promise.all(names.map(publish));
+  const soon = { interval: 10, timeout: 3000 };
+  await t.waitFor(
+    () => assert.equal(built, 3, "an upload kept a build waiting"),
+    soon,
+  );
+  assert.equal(mostBuilding, 1);
+  for (let done = 1; done <= 3; done++) {
+    await t.waitFor(() => assert.equal(uploads.length, done), soon);
+    await wait(30);
+    assert.equal(uploads.length, done);
+    uploads[done - 1]();
+  }
+  await runs;
+  for (const name of names) {
+    const status = await h.invoke<{ published?: number; error?: string }>(
+      "MiningWorker",
+      name + "-publish",
+      "status",
+    );
+    assert.equal(status.error, undefined);
+    assert.equal(status.published, 1);
+  }
+});
+
+test("a publisher whose attempt ends leaves the upload queue at once", async (t) => {
+  const s = await setup();
+  t.after(() => rm(s.root, { recursive: true, force: true }));
+  await s.addRun("r1", 1);
+  const { run } = createUploadLanes();
+  const car = join(s.root, "other.car");
+  await writeFile(car, "");
+  const other = Promise.withResolvers<void>();
+  const uploading = run(car, () => other.promise);
+  const { cli, calls } = fakeCli();
+  const attempt = new AbortController();
+  const queued = publishPrepared({
+    ...base,
+    ...s,
+    cli,
+    atlas: fakeAtlas().atlas,
+    signal: attempt.signal,
+    limitUpload: (...args) => {
+      setTimeout(() => attempt.abort(), 20);
+      return run(...args);
+    },
+  });
+  await assert.rejects(queued, { name: "AbortError" });
+  assert.ok(!calls.some(([command]) => command === "upload"));
+  // The place it left goes to the next one.
+  other.resolve();
+  await uploading;
+  assert.equal(await run(car, async () => "next"), "next");
 });
 
 test("a record that fails transform or validation is left out, the rest publish", async () => {

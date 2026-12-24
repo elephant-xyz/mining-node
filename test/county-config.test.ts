@@ -1077,7 +1077,7 @@ test("transformConcurrency defaults to CPU parallelism on macOS, uncapped on Lin
     assert.throws(() => parse({ transformConcurrency: bad }));
 });
 
-test("publishConcurrency defaults to 3 when omitted and supports explicit overrides and false opt-out", () => {
+test("publishConcurrency defaults to 6 when omitted and supports explicit overrides and false opt-out", () => {
   const parse = (extra: Record<string, unknown> = {}) =>
     readConfig(
       JSON.stringify({
@@ -1088,10 +1088,10 @@ test("publishConcurrency defaults to 3 when omitted and supports explicit overri
       }),
     );
 
-  // Omitted setting defaults to 3.
+  // Omitted setting defaults to 6.
   const omitted = parse();
   assert.equal(omitted.publishConcurrency, undefined);
-  assert.equal(resolvePublishConcurrency(omitted.publishConcurrency), 3);
+  assert.equal(resolvePublishConcurrency(omitted.publishConcurrency), 6);
 
   // Explicit numeric cap applies and round-trips.
   const capped = parse({ publishConcurrency: 2 });

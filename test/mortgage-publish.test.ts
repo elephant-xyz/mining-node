@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import AdmZip from "adm-zip";
 import {
@@ -830,27 +830,31 @@ test("the MortgagePublisher object arms, waits for the schedule, then dry-runs a
   assert.ok(status().failingSince);
 });
 
+const liveDuval = (source: unknown) =>
+  ({
+    county: "duval",
+    state: "FL",
+    owner: "studio",
+    dataGroup: "Mortgage",
+    publish: {
+      enabled: true,
+      onBackfillEnd: true,
+      atlasRepo: "elephant-xyz/atlas",
+      dryRun: false,
+      concurrency: 1,
+      allowReplace: false,
+      timeoutMs: 300000,
+      package: source,
+    },
+  }) as unknown as PublishCounty;
+
 test("a finished backfill is covered by a publish, not by an empty build", async (t) => {
   for (const fail of [["2020000001", "2021000002", "2022000003"], []]) {
     const { root, store, source } = await setup();
     t.after(() => rm(root, { recursive: true, force: true }));
     const { cli } = fakeCli(fail);
-    const c = {
-      county: "duval",
-      state: "FL",
-      owner: "studio",
-      dataGroup: "Mortgage",
-      publish: {
-        enabled: true,
-        onBackfillEnd: true,
-        atlasRepo: "elephant-xyz/atlas",
-        dryRun: false,
-        concurrency: 1,
-        allowReplace: false,
-        timeoutMs: 300000,
-        package: source,
-      },
-    } as unknown as PublishCounty;
+    const limited: string[] = [];
+    const c = liveDuval(source);
     const publisher = mortgagePublisher({
       store,
       root,
@@ -860,6 +864,10 @@ test("a finished backfill is covered by a publish, not by an empty build", async
         cli,
         atlas: { ...noPage, propose: async () => "https://pr/1" },
       }),
+      limitUpload: (car, upload) => {
+        limited.push(basename(car));
+        return upload();
+      },
     });
     const ctx = fakeContext("duval");
     await handlersOf(publisher).nudge(ctx, { c, backfill: "initial" });
@@ -867,6 +875,54 @@ test("a finished backfill is covered by a publish, not by an empty build", async
     const published = !fail.length;
     assert.equal(status.stage, published ? "published" : "empty");
     assert.equal(status.backfillPublished, published ? "initial" : undefined);
+    assert.deepEqual(limited, published ? ["duval-mortgage.car"] : []);
+  }
+});
+
+test("a publish that waited for its upload does not upload once its settings changed or its attempt ended", async (t) => {
+  for (const change of [
+    { enabled: false },
+    { dryRun: true },
+    { verificationId: "e2e-1" },
+    // The same change, seen first by a retry of the step.
+    "retried",
+    "aborted",
+  ]) {
+    const { root, store, source } = await setup();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { cli, calls } = fakeCli();
+    const c = liveDuval(source);
+    let current = c;
+    if (change === "retried")
+      current = { ...c, publish: { ...c.publish, verificationId: "e2e-1" } };
+    const attempt = new AbortController();
+    const publisher = mortgagePublisher({
+      store,
+      root,
+      load: async () => ({ counties: { duval: current } }) as never,
+      resolveCli: testCli,
+      clients: () => ({
+        cli,
+        atlas: {
+          ...noPage,
+          propose: async () => assert.fail("proposed"),
+        },
+      }),
+      limitUpload: (_car, upload) => {
+        if (change === "aborted") attempt.abort();
+        else if (typeof change === "object")
+          current = { ...c, publish: { ...c.publish, ...change } };
+        return upload();
+      },
+    });
+    const ctx = {
+      ...fakeContext("duval"),
+      request: () => ({ attemptCompletedSignal: attempt.signal }),
+    };
+    await handlersOf(publisher).nudge(ctx, { c, backfill: "initial" });
+    const status = ctx.state.get("status") as PublisherStatus;
+    assert.equal(status.stage, change === "aborted" ? "failed" : "blocked");
+    assert.ok(!calls.some((call) => call.args[0] === "upload"));
   }
 });
 

@@ -14,6 +14,7 @@ import { countyFips } from "./fips.ts";
 import { due } from "./publish-schedule.ts";
 import { resolvePackage } from "./updates.ts";
 import { loadHandler } from "./runner.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 import {
   buildLoans,
   elephantCli,
@@ -139,6 +140,7 @@ export function mortgagePublisher(deps: {
   clients?: typeof defaultClients;
   resolveCli?: typeof ensureElephantCli;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  limitUpload?: LimitUpload;
   done?: (ctx: r.ObjectContext, county: string) => void;
 }) {
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
@@ -249,16 +251,30 @@ export function mortgagePublisher(deps: {
         "finish",
         async ({ o, clients, work }) => {
           // The block as it is now: a run can outlast a switch to a dry run or off.
-          const cfg = await deps.load();
-          const current = cfg.counties[c.county];
-          const now = !current?.prepare ? current?.publish : undefined;
-          if (!now?.enabled) throw new Blocked("publishing was turned off");
+          const load = async () => {
+            const cfg = await deps.load();
+            const current = cfg.counties[c.county];
+            const now = !current?.prepare ? current?.publish : undefined;
+            if (!now?.enabled) throw new Blocked("publishing was turned off");
+            return { cfg, now };
+          };
+          const { cfg, now } = await load();
           const saved = await readLast(work);
           const last = s.last
             ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
             : undefined;
           const done = await finish({
             ...publicationStorage(cfg.garbageCollection),
+            limitUpload: deps.limitUpload,
+            signal: attemptSignal,
+            beforeUpload: async () => {
+              attemptSignal?.throwIfAborted();
+              // The clients and the repository are those of the assignment.
+              if (
+                JSON.stringify((await load()).now) !== JSON.stringify(c.publish)
+              )
+                throw new Blocked("the publish settings changed");
+            },
             ...o,
             ...clients,
             repo: c.publish.atlasRepo,
