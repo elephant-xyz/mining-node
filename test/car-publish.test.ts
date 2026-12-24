@@ -614,25 +614,6 @@ test("a successful publication discards the input copies and table workspace but
     await assert.rejects(stat(join(dir, path)), { code: "ENOENT" });
 });
 
-test("publication defers a build before materialization when the reserved free space would be exhausted", async (t) => {
-  const { cfg, seed, run, inputs, uploads } = await makePublisher(t);
-  Object.assign(cfg, {
-    garbageCollection: {
-      enabled: true,
-      dryRun: false,
-      retention: { previousCarDays: 0 },
-      diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
-    },
-  });
-  await seed("100", "100=one");
-  const s = await run();
-  assert.equal(s.stage, "failed");
-  assert.match(s.error!, /insufficient.*space/i);
-  assert.ok(s.nextRetryAt);
-  assert.equal(inputs.length, 0);
-  assert.equal(uploads.length, 0);
-});
-
 // Every build fails on space, and the error names what it asked for.
 const RESERVE_GB = 100000;
 const noSpace = {
@@ -646,6 +627,18 @@ const noSpace = {
 const neededBytes = (error?: string) =>
   Number(/need (\d+) bytes including reserve/.exec(error ?? "")?.[1]) -
   RESERVE_GB * 1e9;
+
+test("publication defers a build before materialization when the reserved free space would be exhausted", async (t) => {
+  const { cfg, seed, run, inputs, uploads } = await makePublisher(t);
+  Object.assign(cfg, noSpace);
+  await seed("100", "100=one");
+  const s = await run();
+  assert.equal(s.stage, "failed");
+  assert.match(s.error!, /insufficient.*space/i);
+  assert.ok(s.nextRetryAt);
+  assert.equal(inputs.length, 0);
+  assert.equal(uploads.length, 0);
+});
 
 test("a full build of small records needs the CAR and its spool, with room for unpacked JSON", async (t) => {
   const { cfg, seed, run } = await makePublisher(t);

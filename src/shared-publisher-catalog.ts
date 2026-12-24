@@ -1466,9 +1466,9 @@ export class SharedPublisherCatalog {
   }
 
   /**
-   * What the ZIPs add to a CAR, rounded up. Scans keep their size, but a CAR
-   * holds JSON uncompressed. That made a group with parcel geometry 24% larger
-   * than its ZIPs. A few single records grow by more than allowed here.
+   * Estimated bytes the ZIPs add to a CAR. Scans keep their size, but a CAR
+   * holds JSON uncompressed. A sample with parcel geometry grew by 24%. A few
+   * single records grow by more than allowed here, but no checked group did.
    */
   buildInputBytes(mode: "effective" | "changes" | "published") {
     const sum = (bytes: string) =>

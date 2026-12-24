@@ -2108,16 +2108,14 @@ export function sharedPublisher(deps: {
                   ),
                 });
           }
-          if (!base?.rebuilt)
-            await freeFailedBuild(base ? "changes" : "effective");
-          const inputBytes = catalog.buildInputBytes(
-            base ? "changes" : "effective",
-          );
+          const mode = base ? "changes" : "effective";
+          if (!base?.rebuilt) await freeFailedBuild(mode);
+          const inputBytes = catalog.buildInputBytes(mode);
           const carBytes =
             inputBytes + (base ? (await lstat(base.path)).size : 0);
-          // hash keeps every new block in an unlinked file until the CAR is
-          // complete. The tables come after that. They were at most 27% of the
-          // CAR in the published groups checked.
+          // With record keys, hash keeps every new block in an unlinked file
+          // until the CAR is complete. The tables come after that. They were at
+          // most 27% of the CAR in the published groups checked.
           const estimatedBytes =
             inputBytes * copies +
             carBytes +
@@ -2138,7 +2136,7 @@ export function sharedPublisher(deps: {
               }
               await rm(out, { recursive: true, force: true });
               await mkdir(out, { recursive: true });
-              await fillGroupDir(base ? "changes" : "effective");
+              await fillGroupDir(mode);
 
               return buildGroupCar({
                 incremental: identity
