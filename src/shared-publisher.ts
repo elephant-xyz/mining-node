@@ -1,5 +1,11 @@
 import { withBuildSpace, publicationStorage } from "./build-space.ts";
-import { cacheCandidate, requireBaseline, pruneCars } from "./car-cache.ts";
+import {
+  protectOutput,
+  discardFailedBuild,
+  cacheCandidate,
+  requireBaseline,
+  pruneCars,
+} from "./car-cache.ts";
 import { createHash } from "node:crypto";
 import {
   copyFile,
@@ -202,6 +208,7 @@ type InFlightIngest = {
 };
 
 type PublisherState = SharedPublisherStatus & {
+  buildBase?: string | null;
   inFlightIngest?: InFlightIngest;
   forceDryRun?: boolean;
 };
@@ -568,6 +575,7 @@ function readOutputs(
 }
 
 function publicStatus({
+  buildBase: _base,
   inFlightIngest: _ignored,
   forceDryRun: _dryRun,
   ...rest
@@ -1641,17 +1649,37 @@ export function sharedPublisher(deps: {
           previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
           minFreeBytes: Math.ceil(reserveGB * 1e9),
         };
-        if (identity && meta.last && cleanup) {
+        const cached = cleanup ? await listDir(join(work, "cars")) : [];
+        if (
+          cleanup &&
+          (identity ||
+            (cached.some((name) => name.endsWith(".car")) &&
+              (!meta.last ||
+                cached.includes(meta.last.cid + ".car") ||
+                meta.last.cid === s.lastBuild?.cid)))
+        ) {
           const last = meta.last;
           const attempts = builds.attempts();
-          const keep = new Set([last.cid, ...attempts]);
+          const keep = new Set(attempts);
+          if (last) keep.add(last.cid);
           if (meta.pending) keep.add(meta.pending.cid);
           if (s.lastBuild) keep.add(s.lastBuild.cid);
+
+          if (
+            !last &&
+            cached.some(
+              (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
+            )
+          ) {
+            const head = await atlas.page(publish.atlasRepo, atlasPath);
+            const cid = head?.groups?.[gKey]?.cid;
+            if (cid) keep.add(cid);
+          }
 
           // An idle pass should only need to fetch Atlas and validate a potentially
           // very large CAR when something is actually going to be deleted.
           const confirm = async () => {
-            if (!base) {
+            if (last && !base) {
               const pinned = pinnedCli(
                 (await deps.resolve()).cli,
                 plan.configCommit,
@@ -1675,6 +1703,7 @@ export function sharedPublisher(deps: {
           if (
             !meta.pending &&
             !attempts.length &&
+            last &&
             builds.needsCompaction(last)
           ) {
             if (
@@ -1719,7 +1748,13 @@ export function sharedPublisher(deps: {
               ...("pr" in same && same.pr ? { pr: same.pr } : {}),
             },
           };
-        return { done: null, base, cleanup, reserveGB, recovery };
+        return {
+          done: null,
+          base: identity ? base : undefined,
+          cleanup,
+          reserveGB,
+          recovery,
+        };
       });
       if (pre.done) return pre.done;
 
@@ -1797,6 +1832,51 @@ export function sharedPublisher(deps: {
             };
           const out = join(work, "out");
           const groupDir = join(work, "group");
+          const previous = s.lastBuild;
+          if (
+            identity &&
+            cleanup &&
+            previous &&
+            previous.snapshotHash === summary.snapshotHash &&
+            previous.configCommit === plan.configCommit &&
+            previous.cid !== publishedCid &&
+            previous.cid !== meta.pending?.cid &&
+            !catalog.readAttempt(previous.cid) &&
+            (s.buildBase === undefined
+              ? !!meta.last
+              : s.buildBase === (publishedCid ?? null))
+          ) {
+            await discardFailedBuild(
+              work,
+              recovery.previousOutput,
+              previous.cid,
+              async () => {
+                const mode = base ? "changes" : "effective";
+                await catalog.forEachSlot(
+                  async (_, entry) => {
+                    verifySlotBinding(ctx.key, entry, county);
+                    await deps.artifacts.verifyArchive(entry.archive);
+                  },
+                  mode,
+                  MATERIALIZE_CONCURRENCY,
+                );
+                await catalog.forEachLegacyRecord(
+                  async (name, rec) => {
+                    const zip = await inspectLegacyZip(
+                      join(work, "legacy-validated", name),
+                    );
+                    if (zip.sha256 !== rec.sha256 || zip.bytes !== rec.bytes)
+                      throw new Blocked(
+                        "Adopted legacy archive corrupted: " + name,
+                      );
+                  },
+                  mode,
+                  MATERIALIZE_CONCURRENCY,
+                );
+                await checkCleanup(assignment);
+              },
+            );
+          }
           // Budget for optional working copies (when cross-FS), CAR and
           // exported tables.
           const sameFs =
@@ -1808,6 +1888,16 @@ export function sharedPublisher(deps: {
             (base ? 2 * (await lstat(base.path)).size : 0);
           const { car, tablesDir, updated, entry, records, delta } =
             await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
+              const protectedCids = new Set(builds.attempts());
+              if (meta.pending) protectedCids.add(meta.pending.cid);
+              if (publishedCid) protectedCids.add(publishedCid);
+              if (identity && previous) protectedCids.add(previous.cid);
+              await protectOutput(
+                work,
+                recovery.previousOutput,
+                protectedCids,
+                pinned,
+              );
               await rm(out, { recursive: true, force: true });
               await rm(groupDir, { recursive: true, force: true });
               await mkdir(out, { recursive: true });
@@ -2035,6 +2125,7 @@ export function sharedPublisher(deps: {
       s.counts.publishedSlots = buildStep.reconciled.publishedSlots;
     }
     s.lastBuild = buildProof(buildStep);
+    s.buildBase = buildStep.expectedAtlasCid ?? null;
     delete s.lastUpload;
     ctx.set("status", s);
 

@@ -314,6 +314,103 @@ test("protect a failed upload through the next build, then retire superseded CAR
   assert.ok((await stat(path(next.cid))).isFile());
 });
 
+test("before the first merge, repeated proposals retire old CARs but protect the Atlas baseline", async (t) => {
+  const { atlas, cfg, dir, seed, run } = await makePublisher(t);
+  const prior = "100=existing",
+    cid = "bagu" + sha256(prior).slice(0, 16);
+  cfg.counties.pinal.publish!.allowReplace = true;
+  atlas.pages.set("counties/AZ/pinal.json", {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid, schema: "schema", tables: "tables" } },
+  });
+  const cars = join(dir, "cars");
+  await mkdir(cars, { recursive: true });
+  await writeFile(join(cars, cid + ".car"), prior);
+  for (let i = 1; i <= 5; i++) {
+    await seed(String(i), i + "=new");
+    const s = await run();
+    assert.equal(s.stage, "published", s.error);
+    assert.ok((await stat(join(cars, s.pending!.cid + ".car"))).isFile());
+  }
+  const head = (await run()).pending!;
+  assert.deepEqual(
+    (await readdir(cars)).filter((n) => n.endsWith(".car")).sort(),
+    [cid + ".car", head.cid + ".car"].sort(),
+  );
+});
+
+test("a retry frees both failed CAR links before checking space only with intact inputs and base", async (t) => {
+  const { seed, run, atlas, dir, cfg, network } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "merged");
+  const zip = await seed("200", "200=two");
+  network.offline = true;
+  const failed = await run();
+  const out = join(dir, "out", "pinal-county.car");
+  const car = join(dir, "cars", failed.lastBuild!.cid + ".car");
+  const live = join(dir, "cars", first.cid + ".car");
+  assert.equal((await stat(out)).ino, (await stat(car)).ino);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 0 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
+    },
+  });
+  cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };
+  await rm(live);
+  await run();
+  assert.ok((await stat(car)).isFile());
+  await writeFile(live, "100=one");
+  await writeFile(zip, "corrupt");
+  await run();
+  assert.ok((await stat(car)).isFile());
+  await writeFile(zip, "200=two");
+  assert.match((await run()).error!, /insufficient disk space/i);
+  for (const file of [out, car])
+    await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.ok((await stat(live)).isFile());
+});
+
+test("replacing out preserves the sole CAR for open and uncertain proposals", async (t) => {
+  for (const uncertain of [false, true]) {
+    const { seed, run, atlas, dir, network } = await makePublisher(t);
+    await seed("100", "100=one");
+    if (uncertain)
+      atlas.atlas.propose = async () => {
+        throw Error("lost reply");
+      };
+    const first = await run();
+    assert.equal(first.stage, uncertain ? "failed" : "published");
+    const cached = join(dir, "cars", first.lastBuild!.cid + ".car");
+    const ino = (await stat(cached)).ino;
+    await rm(cached);
+    await seed("200", "200=two");
+    network.offline = true;
+    assert.equal((await run()).stage, "failed");
+    assert.equal((await stat(cached)).ino, ino);
+  }
+});
+
+test("full builds also protect an out-only open proposal without accumulating old copies", async (t) => {
+  const { seed, run, atlas, dir, repin } = await makePublisher(t);
+  await repin(COMMIT_B);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  await seed("200", "200=two");
+  const second = (await run()).pending!;
+  const old = join(dir, "cars", first.cid + ".car");
+  assert.ok((await stat(old)).isFile());
+  atlas.setPrStatus(second.pr, "merged");
+  const merged = await run();
+  assert.equal(merged.stage, "unchanged", merged.error);
+  await assert.rejects(stat(old), { code: "ENOENT" });
+});
+
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
   const { seed, run, atlas } = await makePublisher(t);
   const one = await seed("100", "100=old", 2);
@@ -432,6 +529,7 @@ test("publication defers a build before materialization when the reserved free s
     garbageCollection: {
       enabled: true,
       dryRun: false,
+      retention: { previousCarDays: 0 },
       diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
     },
   });

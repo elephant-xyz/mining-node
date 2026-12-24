@@ -132,6 +132,59 @@ async function commitValidatedCar(
   await fsyncDir(carsDir);
 }
 
+// Older builds can have their only copy under out/. The last build in
+// status need not describe that file (dry runs and interrupted builds).
+export async function protectOutput(
+  work: string,
+  output: string,
+  keep: Set<string>,
+  cli: Cli,
+) {
+  if (!keep.size) return;
+  const file = await lstatOrNull(output);
+  if (!file?.isFile() || !file.size) return;
+  const cars = await ensureCarsDir(work);
+  for (const cid of keep) {
+    assertSafeCid(cid);
+    const cached = await lstatOrNull(join(cars, cid + ".car"));
+    if (cached?.dev === file.dev && cached.ino === file.ino) return;
+  }
+  const csv = join(cars, `.validate-${randomUUID()}.csv`);
+  try {
+    const res = await cli(["validate", output, "--output-csv", csv]);
+    const report = res.report as { valid?: boolean; root?: string };
+    if (!res.ok || !report?.valid || !report.root)
+      throw Error("Cannot verify previous CAR before replacing out");
+    if (keep.has(report.root))
+      await cacheCandidate(work, output, report.root, "validated-build");
+  } finally {
+    await unlink(csv).catch(ignoreEnoent);
+  }
+}
+
+// A dry run or an interrupted build can leave an unrelated CAR in out/.
+export async function discardFailedBuild(
+  work: string,
+  output: string,
+  cid: string,
+  verify: () => Promise<void>,
+) {
+  assertSafeCid(cid);
+  const cached = join(await ensureCarsDir(work), cid + ".car");
+  const car = await lstatOrNull(cached);
+  const out = await lstatOrNull(output);
+  if (
+    !car?.isFile() ||
+    !out?.isFile() ||
+    car.dev !== out.dev ||
+    car.ino !== out.ino
+  )
+    return;
+  await verify();
+  await unlink(output);
+  await unlink(cached);
+}
+
 export async function cacheCandidate(
   work: string,
   car: string,
