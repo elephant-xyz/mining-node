@@ -228,7 +228,8 @@ test("each change reaches the page at once, packed or not", async (t) => {
     assert.match(await next(), /second/);
     await reader.cancel();
     // Work that costs something stops soon after the visitor has gone.
-    for (let i = 0; i < 40 && Effect.runSync(live.watched); i++) await sleep(50);
+    for (let i = 0; i < 40 && Effect.runSync(live.watched); i++)
+      await sleep(50);
     assert.equal(Effect.runSync(live.watched), false, packing);
   }
 });
