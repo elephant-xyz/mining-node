@@ -324,6 +324,14 @@ export function githubAtlas(
       const base: string = meta.default_branch;
       const head = await api(`/repos/${repo}/git/ref/heads/${base}`);
       const parent: string = head.object.sha;
+      const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
+      const current: CountyPage | undefined =
+        file && JSON.parse(Buffer.from(file.content, "base64").toString());
+      const listed = current?.groups?.[group]?.cid;
+      if (replaces && listed !== replaces)
+        throw new Blocked(
+          `Atlas changed: its ${group} group is now ${listed}, not ${replaces}`,
+        );
       const { home, owner } = await branchHome(repo, meta, base, parent);
       const [open] =
         (await api(
@@ -335,14 +343,6 @@ export function githubAtlas(
           "Atlas verification branch already exists. Use a fresh verification ID.",
         );
       const page = JSON.parse(content) as CountyPage;
-      const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
-      const current: CountyPage | undefined =
-        file && JSON.parse(Buffer.from(file.content, "base64").toString());
-      const listed = current?.groups?.[group]?.cid;
-      if (replaces && listed !== replaces)
-        throw new Blocked(
-          `Atlas changed: its ${group} group is now ${listed}, not ${replaces}`,
-        );
       if (current) {
         // The content was built minutes ago. Keep what other groups merged since.
         page.groups = Object.fromEntries(

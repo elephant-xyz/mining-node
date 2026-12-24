@@ -479,10 +479,12 @@ test("the GitHub client keeps one ready pull request per group on the current ma
   const trees: { base: string; page: unknown }[] = [];
   const commits: { tree: string; parents: string[] }[] = [];
   const pulls: string[] = [];
+  const calls: string[] = [];
   const send = (async (url: string, init: RequestInit = {}) => {
     const { pathname, searchParams } = new URL(url);
     const path = pathname.slice("/repos/o/atlas".length);
     const call = (init.method ?? "GET") + " " + path;
+    calls.push(call);
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
     assert.equal(
       (init.headers as Record<string, string>).authorization,
@@ -585,12 +587,14 @@ test("the GitHub client keeps one ready pull request per group on the current ma
   // A takeover may only replace the CID that the operator approved.
   pages.main3 = { county: "duval", groups: { mortgage: { cid: "theirs-2" } } };
   main = "main3";
+  calls.length = 0;
   await assert.rejects(
     atlas.propose!({ ...proposal("m-3"), replaces: "theirs-1" }),
     /mortgage group is now theirs-2, not theirs-1/,
   );
-  assert.equal(trees.length, 2);
-  assert.equal(branch, "commit2");
+  // It refuses before it looks for a fork, a branch or a pull request.
+  assert.equal(calls.at(-1), "GET /contents/counties/FL/duval.json");
+  assert.equal(calls.length, 3);
   await atlas.propose!({ ...proposal("m-3"), replaces: "theirs-2" });
   assert.equal(branch, "commit3");
 });

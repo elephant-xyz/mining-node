@@ -798,7 +798,7 @@ Once a live build has passed every check, its CAR is the original of all records
 
 Dry runs, verification drafts and nodes with `garbageCollection` off or in `dryRun` delete no ZIPs. Groups without record keys also keep theirs.
 
-`allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
+For groups with record keys, `allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. For groups without record keys, `allowReplace` drops those records: every build has only this node's records. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
 
 ```yaml
 publish:
