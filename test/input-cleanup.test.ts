@@ -686,14 +686,6 @@ function pinalCli(
         commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF ?? COMMIT_A,
       });
     }
-    if (args[0] === "validate" && args[1].endsWith(".car"))
-      return {
-        ok: true,
-        report: {
-          ...validateOk().report,
-          root: "bagu" + sha256(await readFile(args[1])).slice(0, 16),
-        },
-      };
     if (args[0] === "validate") return validateOk();
     if (options?.extra) return options.extra(args, timeoutMs, env);
     throw Error("Unexpected CLI args: " + args.join(" "));

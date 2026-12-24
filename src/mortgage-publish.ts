@@ -1106,7 +1106,7 @@ export function cliFailureReport(e: unknown) {
 }
 
 // Keep the full diagnostic on one line so heartbeat log tails can omit it.
-export function localCliFailure(label: string, report: unknown) {
+export function localCliFailure(label: string, report: unknown, limit = 4096) {
   const detail =
     JSON.stringify(report, (key, value) => {
       if (
@@ -1115,6 +1115,15 @@ export function localCliFailure(label: string, report: unknown) {
         )
       )
         return "[redacted]";
+      if (
+        limit === 4096 &&
+        value &&
+        typeof value === "object" &&
+        ("error_kind" in value || "error" in value || "cause" in value)
+      ) {
+        const { error_kind, error, cause } = value;
+        return { error_kind, error, cause, ...value };
+      }
       return typeof value === "string"
         ? redact(
             value.replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[redacted]"),
@@ -1123,8 +1132,8 @@ export function localCliFailure(label: string, report: unknown) {
     }) ?? "";
   const line = Buffer.from(`[local-cli] ${label} failed: ${detail}`);
   console.warn(
-    line.length > 16384
-      ? line.toString("utf8", 0, 16360) + "...[truncated]"
+    line.length > limit
+      ? line.toString("utf8", 0, limit - 24) + "...[truncated]"
       : line.toString(),
   );
   return detail.slice(0, 300);
@@ -1164,12 +1173,13 @@ export async function uploadGroupArtifacts(o: {
         6 * 60 * 60 * 1000,
       )
       .catch((e) => {
-        const message = localCliFailure(label, cliFailureReport(e));
+        const message = localCliFailure(label, cliFailureReport(e), 16384);
         throw e instanceof Blocked ? new Blocked(message) : Error(message);
       });
     if (!res.ok)
       throw Error(
-        `upload of the ${kind} failed: ` + localCliFailure(label, res.report),
+        `upload of the ${kind} failed: ` +
+          localCliFailure(label, res.report, 16384),
       );
   }
 }

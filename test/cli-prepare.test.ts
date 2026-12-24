@@ -683,3 +683,20 @@ exit 3
   assert.doesNotMatch(line, /SECRET|\n/);
   assert.doesNotMatch(JSON.stringify(result), /late detail|SECRET/);
 });
+
+test("listing diagnostics keep the reason and first cause within 4 KiB", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  await run(async () => ({
+    ok: false,
+    report: {
+      metadata: "é".repeat(9000),
+      error_kind: "upstream",
+      error: "fetch failed",
+      cause: "connection reset",
+    },
+  }));
+  const line = String(warn.mock.calls[0].arguments[0]);
+  assert.ok(Buffer.byteLength(line) <= 4096);
+  for (const detail of ["upstream", "fetch failed", "connection reset"])
+    assert.ok(line.includes(detail));
+});

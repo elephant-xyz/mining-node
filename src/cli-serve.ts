@@ -139,6 +139,13 @@ export function routeCliCommand(args: readonly string[]): ServeRoute | null {
 
 // ---- Exit Code & Report Classification (Shared with One-Shot) --------------
 
+// The CAR reader exits 2 for malformed or truncated files as well as I/O errors.
+export const carFormatError = (error: unknown) =>
+  typeof error === "string" &&
+  /^car(?:v2)? (?:header (?:is cut short|is not |has no version|has bytes after its end)|ends inside |is shorter than )/.test(
+    error,
+  );
+
 export function isClassifiedCliFailure(
   args: readonly string[],
   exitCode: number,
@@ -146,11 +153,13 @@ export function isClassifiedCliFailure(
 ): boolean {
   if (report === null || report === undefined) return false;
   if (exitCode === 1) return true;
-  if (exitCode !== 2 || (args[0] !== "transform" && args[0] !== "prepare"))
-    return false;
+  if (exitCode !== 2) return false;
   const r =
     typeof report === "object" ? (report as Record<string, unknown>) : null;
   const errStr = typeof r?.error === "string" ? r.error : undefined;
+  if (args[0] === "validate" && args[1]?.endsWith(".car"))
+    return carFormatError(errStr);
+  if (args[0] !== "transform" && args[0] !== "prepare") return false;
   return (
     (args[0] === "prepare" && r?.command === "prepare") ||
     Boolean(errStr?.includes("--- stderr (tail) ---")) ||

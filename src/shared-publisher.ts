@@ -1649,15 +1649,7 @@ export function sharedPublisher(deps: {
           previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
           minFreeBytes: Math.ceil(reserveGB * 1e9),
         };
-        const cached = cleanup ? await listDir(join(work, "cars")) : [];
-        if (
-          cleanup &&
-          (identity ||
-            (cached.some((name) => name.endsWith(".car")) &&
-              (!meta.last ||
-                cached.includes(meta.last.cid + ".car") ||
-                meta.last.cid === s.lastBuild?.cid)))
-        ) {
+        if (identity && cleanup) {
           const last = meta.last;
           const attempts = builds.attempts();
           const keep = new Set(attempts);
@@ -1667,7 +1659,7 @@ export function sharedPublisher(deps: {
 
           if (
             !last &&
-            cached.some(
+            (await listDir(join(work, "cars"))).some(
               (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
             )
           ) {
@@ -1750,7 +1742,7 @@ export function sharedPublisher(deps: {
           };
         return {
           done: null,
-          base: identity ? base : undefined,
+          base,
           cleanup,
           reserveGB,
           recovery,
@@ -1929,16 +1921,18 @@ export function sharedPublisher(deps: {
             (base ? 2 * (await lstat(base.path)).size : 0);
           const { car, tablesDir, updated, entry, records, delta } =
             await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
-              const protectedCids = new Set(builds.attempts());
-              if (meta.pending) protectedCids.add(meta.pending.cid);
-              if (publishedCid) protectedCids.add(publishedCid);
-              if (identity && previous) protectedCids.add(previous.cid);
-              await protectOutput(
-                work,
-                recovery.previousOutput,
-                protectedCids,
-                pinned,
-              );
+              if (identity) {
+                const protectedCids = new Set(builds.attempts());
+                if (meta.pending) protectedCids.add(meta.pending.cid);
+                if (publishedCid) protectedCids.add(publishedCid);
+                if (previous) protectedCids.add(previous.cid);
+                await protectOutput(
+                  work,
+                  recovery.previousOutput,
+                  protectedCids,
+                  pinned,
+                );
+              }
               await rm(out, { recursive: true, force: true });
               await rm(groupDir, { recursive: true, force: true });
               await mkdir(out, { recursive: true });

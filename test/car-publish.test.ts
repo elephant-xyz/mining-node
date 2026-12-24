@@ -128,7 +128,7 @@ async function makePublisher(t: TestContext, ranked = false) {
     });
   }
   const { cli, uploads } = fakePublishCli(report);
-  const network = { offline: false };
+  const network: { offline: boolean; validate?: Cli } = { offline: false };
   const inputs: string[][] = [];
   const validations: string[] = [];
   const client: Cli = async (args, _timeout, env) => {
@@ -193,6 +193,8 @@ async function makePublisher(t: TestContext, ranked = false) {
     }
     if (args[0] === "validate") {
       validations.push(args[1]);
+      if (network.validate && args.some((x) => x.includes(".validate-")))
+        return network.validate(args);
       const car = await readFile(args[1], "utf8");
       const root = "bagu" + sha256(car).slice(0, 16);
       return {
@@ -401,19 +403,49 @@ test("replacing out preserves the sole CAR for open and uncertain proposals", as
   }
 });
 
-test("full builds also protect an out-only open proposal without accumulating old copies", async (t) => {
+test("an open proposal survives a validation outage and a damaged output can be rebuilt", async (t) => {
+  const { seed, run, dir, network } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  await rm(join(dir, "cars", first.cid + ".car"));
+  const output = join(dir, "out", "pinal-county.car");
+  await seed("200", "200=two");
+  const bin = join(dir, "validator");
+  network.validate = elephantCli(bin);
+  assert.match((await run()).error!, /could not run/);
+  assert.equal(await readFile(output, "utf8"), "100=one");
+  network.validate = async () => ({
+    ok: false,
+    report: { error: "schemas unavailable" },
+  });
+  assert.equal((await run()).stage, "failed");
+  assert.equal(await readFile(output, "utf8"), "100=one");
+  network.validate = elephantCli(bin);
+  await writeFile(output, "bad");
+  await writeFile(
+    bin,
+    `#!/bin/sh
+echo '{"error":"car header is not a map"}'
+exit 2
+`,
+    { mode: 0o755 },
+  );
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(await readFile(output, "utf8"), "100=one,200=two");
+});
+
+test("full ZIP builds never cache a second CAR across proposals or merges", async (t) => {
   const { seed, run, atlas, dir, repin } = await makePublisher(t);
   await repin(COMMIT_B);
   await seed("100", "100=one");
-  const first = (await run()).pending!;
+  assert.equal((await run()).stage, "published");
   await seed("200", "200=two");
   const second = (await run()).pending!;
-  const old = join(dir, "cars", first.cid + ".car");
-  assert.ok((await stat(old)).isFile());
   atlas.setPrStatus(second.pr, "merged");
-  const merged = await run();
-  assert.equal(merged.stage, "unchanged", merged.error);
-  await assert.rejects(stat(old), { code: "ENOENT" });
+  await seed("300", "300=three");
+  assert.equal((await run()).stage, "published");
+  await assert.rejects(stat(join(dir, "cars")), { code: "ENOENT" });
 });
 
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
@@ -682,7 +714,7 @@ counties:
       base,
     );
     assert.equal(changed.records, 3);
-    assert.deepEqual(changed.delta, {
+    assert.partialDeepStrictEqual(changed.delta, {
       total: 3,
       added: 1,
       updated: 1,

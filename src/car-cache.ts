@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
 
@@ -73,7 +74,7 @@ async function assertRegularOrMissing(
 async function validateCar(
   carsDir: string,
   path: string,
-  cid: string,
+  cid: string | undefined,
   cli: Cli,
 ) {
   const csv = join(carsDir, `.validate-${randomUUID()}.csv`);
@@ -81,12 +82,12 @@ async function validateCar(
     const res = await cli([
       "validate",
       path,
-      "--expected-root",
-      cid,
+      ...(cid ? ["--expected-root", cid] : []),
       "--output-csv",
       csv,
     ]);
     const report = res.report as {
+      error?: string;
       valid?: boolean;
       root?: string;
       errors?: { lexicon?: number };
@@ -95,13 +96,15 @@ async function validateCar(
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
-      report?.root === cid &&
-      report.error_count &&
+      (!cid || report?.root === cid) &&
+      report?.error_count &&
       report.error_count === report.errors?.lexicon
     )
-      throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
+      throw Error(
+        `CAR lexicon validation failed for ${cid ?? path}: ${short(report)}`,
+      );
     return {
-      ok: res.ok && report?.valid === true && report.root === cid,
+      ok: res.ok && report?.valid === true && (!cid || report.root === cid),
       report,
     };
   } finally {
@@ -137,7 +140,7 @@ async function commitValidatedCar(
 export async function protectOutput(
   work: string,
   output: string,
-  keep: Set<string>,
+  keep: ReadonlySet<string>,
   cli: Cli,
 ) {
   if (!keep.size) return;
@@ -149,17 +152,19 @@ export async function protectOutput(
     const cached = await lstatOrNull(join(cars, cid + ".car"));
     if (cached?.dev === file.dev && cached.ino === file.ino) return;
   }
-  const csv = join(cars, `.validate-${randomUUID()}.csv`);
-  try {
-    const res = await cli(["validate", output, "--output-csv", csv]);
-    const report = res.report as { valid?: boolean; root?: string };
-    if (!res.ok || !report?.valid || !report.root)
-      throw Error("Cannot verify previous CAR before replacing out");
-    if (keep.has(report.root))
-      await cacheCandidate(work, output, report.root, "validated-build");
-  } finally {
-    await unlink(csv).catch(ignoreEnoent);
-  }
+  const { ok, report } = await validateCar(cars, output, undefined, cli);
+  // A torn write is disposable. Ambiguous or schema-only failures must retry.
+  if (carFormatError(report?.error)) return;
+  if (
+    report?.valid === false &&
+    report.error_count &&
+    report.errors?.lexicon === 0
+  )
+    return;
+  if (!ok || !report.root)
+    throw Error("Cannot verify previous CAR before replacing out");
+  if (keep.has(report.root))
+    await cacheCandidate(work, output, report.root, "validated-build");
 }
 
 // A dry run or an interrupted build can leave an unrelated CAR in out/.
