@@ -1,7 +1,10 @@
 import { publicationStorage } from "./build-space.ts";
 import {
   downloadBaseline,
+  cachedCid,
   localBaseline,
+  packCar,
+  packedCarIntact,
   lstatOrNull,
   protectOutput,
   discardFailedBuild,
@@ -725,9 +728,12 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
+  /** Not while the node may still return to a release that cannot unpack. */
+  mayPackCars?: () => boolean;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
+  let packing = false;
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
   const runUploadLimited: LimitUpload = (car, fn) =>
@@ -1167,6 +1173,10 @@ export function sharedPublisher(deps: {
     const identity = plan.publicationIdentities?.[assignment.publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
+    const isCached = async (cid: string) =>
+      (await listDir(join(work, "cars"))).some(
+        (name) => cachedCid(name) === cid,
+      );
     const builds = catalog.carBuilds(
       identity && JSON.stringify([publish.atlasRepo, key, identity]),
     );
@@ -1203,7 +1213,7 @@ export function sharedPublisher(deps: {
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
         catalog.changedInputs() > 0 &&
-        (await lstatOrNull(join(work, "cars", s.lastBuild.cid + ".car")))
+        (await isCached(s.lastBuild.cid))
       )
         throw new Blocked(
           "Publisher catalog lost latest build CAR tracked by Restate; restore work directory before continuing",
@@ -1223,13 +1233,15 @@ export function sharedPublisher(deps: {
         key,
         now,
         async () => {
+          // A packed CAR is only read through. A build unpacks it.
+          if (!base && (await packedCarIntact(work, newest.cid))) return true;
           if (!base) {
             const { cli } = await deps.resolve();
             const path = await localBaseline(
               work,
               newest.cid,
               pinnedCli(cli, plan.configCommit),
-              recovery.previousOutput,
+              recovery,
             );
             if (path) base = { cid: newest.cid, path };
           }
@@ -1249,9 +1261,10 @@ export function sharedPublisher(deps: {
 
       if (
         !last &&
-        (await listDir(join(work, "cars"))).some(
-          (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
-        )
+        (await listDir(join(work, "cars"))).some((name) => {
+          const cid = cachedCid(name);
+          return cid && !keep.has(cid);
+        })
       ) {
         const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
         const cid = head?.groups?.[gKey]?.cid;
@@ -1266,27 +1279,21 @@ export function sharedPublisher(deps: {
             (await deps.resolve()).cli,
             plan.configCommit,
           );
-          const path = download
-            ? await requireBaseline(
-                work,
-                last.cid,
-                pinned,
-                publish.carBaseline?.gateway,
-                recovery,
-              )
-            : await localBaseline(
-                work,
-                last.cid,
-                pinned,
-                recovery.previousOutput,
-              );
+          const intact = await packedCarIntact(work, last.cid);
+          const path = intact
+            ? null
+            : download
+              ? await requireBaseline(
+                  work,
+                  last.cid,
+                  pinned,
+                  publish.carBaseline?.gateway,
+                  recovery,
+                )
+              : await localBaseline(work, last.cid, pinned, recovery);
           // A missing live CAR is already protected by CID. A damaged
           // cache still warrants suspending deletion until repaired.
-          if (
-            !path &&
-            (await listDir(join(work, "cars"))).includes(last.cid + ".car")
-          )
-            return false;
+          if (!path && !intact && (await isCached(last.cid))) return false;
           const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
           if (head?.groups?.[gKey]?.cid !== last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
@@ -1465,8 +1472,8 @@ export function sharedPublisher(deps: {
         work,
         expectedProgress(s),
         verificationSubset,
-        (catalog) =>
-          cleanupCatalog({
+        async (catalog) => {
+          const { recovery } = await cleanupCatalog({
             catalog,
             s,
             assignment,
@@ -1475,7 +1482,20 @@ export function sharedPublisher(deps: {
             key: ctx.key,
             now,
             effectiveDryRun: false,
-          }),
+          });
+          if (!gc.packCars || packing || !deps.mayPackCars?.()) return;
+          packing = true;
+          try {
+            for (const name of await listDir(join(work, "cars"))) {
+              const cid = cachedCid(name);
+              // Until its upload is confirmed, a CAR is needed as it is.
+              if (cid && name.endsWith(".car") && catalog.hasCid(cid))
+                await packCar(work, cid, recovery.previousOutput);
+            }
+          } finally {
+            packing = false;
+          }
+        },
       );
       return { ok: true as const };
     });
@@ -2630,12 +2650,7 @@ export function sharedPublisher(deps: {
           }
           const startCid = newest?.cid ?? (identity ? baseCid : undefined);
           if (startCid && base?.cid !== startCid) {
-            const path = await localBaseline(
-              work,
-              startCid,
-              pinned,
-              recovery.previousOutput,
-            );
+            const path = await localBaseline(work, startCid, pinned, recovery);
             if (!path && newest && !catalog.hasCid(startCid))
               throw new Blocked(
                 `The newest CAR cars/${startCid}.car is missing or damaged and was never uploaded. Restore it from a backup; it has records that are nowhere else.`,

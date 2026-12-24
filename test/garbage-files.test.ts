@@ -1046,6 +1046,7 @@ test("CAR recovery scratch expires under the publisher lock without touching con
   const expired = [
     `.download-${id}.car`,
     `.tmp-${id}.car`,
+    `.tmp-${id}.car.zst`,
     `.validate-${id}.csv`,
     `.retired-${id}.tmp`,
   ];

@@ -68,6 +68,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
   assert.deepEqual(resolved, {
     enabled: true,
     dryRun: false,
+    packCars: true,
     schedule: "0 * * * *",
     retention: {
       abandonedScratchHours: 24,
@@ -111,6 +112,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
   assert.deepEqual(garbageCollectionConfig(withPartial), {
     enabled: true,
     dryRun: true,
+    packCars: true,
     schedule: "15 */2 * * *",
     retention: {
       abandonedScratchHours: 24,

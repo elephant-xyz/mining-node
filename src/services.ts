@@ -985,6 +985,7 @@ export function services(
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
     limitUpload: uploadLanes.run,
+    mayPackCars: () => !pendingRelease() && process.uptime() >= 3600,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
     compactDone: (ctx, result) =>
