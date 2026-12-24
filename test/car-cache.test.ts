@@ -382,7 +382,7 @@ test("requireBaseline streams missing or corrupt CAR from IPFS gateway (includin
     /gateway/i,
   );
 
-  // Default gateway is https://ipfs.io.
+  // The default is Filebase, where Atlas CARs are pinned.
   const seenUrls: string[] = [];
   const defaultWork = await makeWork(t, "baseline-default-gw");
   const fakeFetch: typeof fetch = async (input) => {
@@ -390,7 +390,9 @@ test("requireBaseline streams missing or corrupt CAR from IPFS gateway (includin
     return new Response(validBytes, { status: 200 });
   };
   await requireBaseline(defaultWork, cid, cli, undefined, { fetch: fakeFetch });
-  assert.deepEqual(seenUrls, [`https://ipfs.io/ipfs/${cid}?format=car`]);
+  assert.deepEqual(seenUrls, [
+    `https://ipfs.filebase.io/ipfs/${cid}?format=car`,
+  ]);
 
   // CLI execution error on existing cache propagates without hitting gateway.
   const reqCountBefore = requests.length;
@@ -402,6 +404,83 @@ test("requireBaseline streams missing or corrupt CAR from IPFS gateway (includin
     /elephant-cli ENOENT/,
   );
   assert.equal(requests.length, reqCountBefore);
+});
+
+test("requireBaseline falls back from Filebase to ipfs.io, and reports both when neither works", async (t) => {
+  const cid = "bagufallback0001";
+  const validBytes = "fallback-valid-car-bytes-".repeat(50);
+  const { cli } = makeValidateCli(new Map([[validBytes, cid]]));
+  const filebase = `https://ipfs.filebase.io/ipfs/${cid}?format=car`;
+  const ipfsIo = `https://ipfs.io/ipfs/${cid}?format=car`;
+  const run = async (
+    name: string,
+    answer: (url: string) => Response,
+    gateway?: string,
+  ) => {
+    const work = await makeWork(t, name);
+    const urls: string[] = [];
+    const send: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return answer(String(input));
+    };
+    const result = await requireBaseline(work, cid, cli, gateway, {
+      fetch: send,
+    }).then(
+      (path) => ({ path }),
+      (error: Error) => ({ error }),
+    );
+    return { urls, ...result };
+  };
+
+  // Filebase answers 5xx: ipfs.io serves it.
+  const down = await run("fallback-5xx", (url) =>
+    url.startsWith("https://ipfs.filebase.io")
+      ? new Response("bad gateway", { status: 502 })
+      : new Response(validBytes, { status: 200 }),
+  );
+  assert.deepEqual(down.urls, [filebase, ipfsIo]);
+  assert.ok(
+    "path" in down && (await readFile(down.path, "utf8")) === validBytes,
+  );
+
+  // Filebase serves a copy that does not validate: ipfs.io serves it.
+  const wrong = await run(
+    "fallback-invalid",
+    (url) =>
+      new Response(
+        url.startsWith("https://ipfs.filebase.io") ? "other-root" : validBytes,
+        { status: 200 },
+      ),
+  );
+  assert.deepEqual(wrong.urls, [filebase, ipfsIo]);
+  assert.ok("path" in wrong);
+
+  // Both fail: one error names each gateway, and the issue stays an upload one.
+  const both = await run(
+    "fallback-none",
+    (url) =>
+      new Response("no", {
+        status: url.startsWith("https://ipfs.filebase.io") ? 504 : 429,
+      }),
+  );
+  assert.deepEqual(both.urls, [filebase, ipfsIo]);
+  assert.ok("error" in both);
+  assert.match(
+    both.error.message,
+    /^IPFS gateway GET \/ipfs\/bagufallback0001 failed on every gateway: ipfs\.filebase\.io: .*HTTP 504; ipfs\.io: .*HTTP 429$/,
+  );
+
+  // A configured gateway replaces the defaults, with no fallback.
+  const own = await run(
+    "fallback-configured",
+    () => new Response("no", { status: 503 }),
+    "https://gateway.example",
+  );
+  assert.deepEqual(own.urls, [
+    `https://gateway.example/ipfs/${cid}?format=car`,
+  ]);
+  assert.ok("error" in own);
+  assert.match(own.error.message, /HTTP 503/);
 });
 
 test("requireBaseline enforces timeout, size bounds, truncation checks, and disk bounds with temp cleanup", async (t) => {
