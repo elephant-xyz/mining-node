@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { existsSync, readdirSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   readFile,
   rename,
@@ -1288,3 +1289,73 @@ test(
     );
   },
 );
+
+test("DatasetAssembler commits assembled ZIPs via consuming hard link and recovers cleanly from mid-page corruption or replay", async (t) => {
+  const scratchInodes = new Map<string, bigint>();
+  let outDir = "";
+  const s = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      outDir = cliFlag(args, "--output");
+      for (const entry of await readIndex(args)) {
+        const st = await lstat(join(outDir, entry.archive), { bigint: true });
+        scratchInodes.set(String(entry.record_key), st.ino);
+      }
+      return report;
+    },
+  });
+  await s.start(4);
+  await s.drain();
+
+  assert.equal(s.node.joins, 1);
+  const joined = s.joined();
+  assert.equal(joined.length, 4);
+  for (const rec of joined) {
+    const storedStat = await lstat(join(s.root, rec.location), {
+      bigint: true,
+    });
+    assert.equal(
+      storedStat.ino,
+      scratchInodes.get(rec.recordKey),
+      `expected ${rec.recordKey} to reuse assembled scratch inode`,
+    );
+    assert.equal(storedStat.nlink, 1n);
+  }
+
+  // Tampering a scratch ZIP on disk (same size, flipped byte) after page 1
+  // was committed still triggers a rebuild instead of committing corrupt data.
+  let tamperedDir = "";
+  let tamperedOnce = false;
+  const s2 = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      tamperedDir = cliFlag(args, "--output");
+      return report;
+    },
+    hooks: beforeCommit(2, async () => {
+      if (tamperedOnce) return;
+      tamperedOnce = true;
+      const lines = (await readFile(join(tamperedDir, "index.jsonl"), "utf8"))
+        .trimEnd()
+        .split("\n")
+        .map((l) => JSON.parse(l) as IndexLine);
+      const target = join(tamperedDir, lines[25].archive);
+      const buf = Buffer.from(await readFile(target));
+      buf[0] ^= 0xff;
+      await writeFile(target, buf);
+    }),
+  });
+  await s2.start(27);
+  await s2.drain();
+  await s2.retryAfter(1000);
+  await s2.retryAfter(1000);
+  assert.equal((await s2.status())?.phase, "done");
+  assert.equal(s2.node.joins, 2);
+  assert.equal(s2.joined().length, 27);
+  for (const rec of s2.joined()) {
+    assert.equal(
+      sha256(await readFile(join(s2.root, rec.location))),
+      sha256(`joined:${rec.recordKey}:2`),
+    );
+  }
+});

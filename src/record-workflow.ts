@@ -1,22 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import {
   and,
   countDistinct,
   eq,
-  inArray,
   isNull,
   lte,
   max,
-  notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
+import { isOcrTransform } from "./cli-serve.ts";
 import {
+  countyDbClient,
   countyMigrated,
   isCurrentVersion,
   syncCountyDb,
@@ -52,7 +53,7 @@ import {
   VALIDATION_FAILED_REASON,
   type StorageArchiveRef,
 } from "./input-state.ts";
-import { lock, short } from "./mortgage-publish.ts";
+import { short } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
   publicationSlotKey,
@@ -164,6 +165,7 @@ type Deps = {
   resolve: ResolveCli;
   db: (fips: string) => CountyDb;
   limitTransform?: TransformLimiter["run"];
+  limitOcrTransform?: TransformLimiter["run"];
 };
 
 type RecordRow = typeof records.$inferSelect;
@@ -215,39 +217,221 @@ const plannedTransforms = (plan: CountyPlan): PlannedTransform[] =>
 /** Planned transforms that no blocked record is holding up. */
 function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
   const planned = plannedTransforms(plan);
-  const blocked = db
-    .selectDistinct({ consumerId: steps.consumerId })
-    .from(steps)
-    .where(
-      and(
-        eq(steps.configCommit, plan.configCommit),
-        inArray(
-          steps.consumerId,
-          planned.map((p) => p.consumerId),
-        ),
-        eq(steps.status, "blocked"),
-      ),
-    )
-    .all();
+  if (!planned.length) return planned;
+  const blocked = workflowStatements(db).blockedConsumers.all({
+    configCommit: plan.configCommit,
+    consumers: JSON.stringify(planned.map((p) => p.consumerId)),
+  });
   return planned.filter(
     (p) => !blocked.some((b) => b.consumerId === p.consumerId),
   );
 }
 
 const queued = [eq(steps.status, "ready"), eq(steps.status, "running")];
-const dueRetries = (now: number) => [
+const dueRetries = (now: number | ReturnType<typeof sql.placeholder>) => [
   and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
   and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
 ];
 
 /** Which steps can run at `now`. */
-const runnableAt = (now: number) => [...queued, ...dueRetries(now)];
+const runnableAt = (now: number | ReturnType<typeof sql.placeholder>) => [
+  ...queued,
+  ...dueRetries(now),
+];
 
 /**
  * Never tried, or just asked for by an operator. A config change makes old
  * rejects ready again too. The partial index needs this text.
  */
 const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} = ${steps.updatedAt})`;
+
+const notInTaken = sql`${steps.archiveId} NOT IN (SELECT value FROM json_each(${sql.placeholder("taken")}))`;
+
+function prepareWorkflowStatements(db: CountyDb | Tx) {
+  const firstStepQuery = (
+    runnable: SQL | undefined,
+    rank: SQL | typeof steps.nextRetryAt,
+  ) =>
+    db
+      .select({
+        archiveId: records.archiveId,
+        runs: records.runs,
+        rank: sql<number>`coalesce(${rank}, 0)`.mapWith(Number),
+      })
+      .from(steps)
+      .innerJoin(records, eq(records.archiveId, steps.archiveId))
+      .where(
+        and(
+          eq(steps.configCommit, sql.placeholder("configCommit")),
+          eq(steps.consumerId, sql.placeholder("consumerId")),
+          runnable,
+          notInTaken,
+        ),
+      )
+      .orderBy(rank)
+      .limit(1)
+      .prepare();
+
+  const publicationInput = sql`${publications.lineage} ->> 'inputArchiveId'`;
+  return {
+    blockedConsumers: db
+      .selectDistinct({ consumerId: steps.consumerId })
+      .from(steps)
+      .where(
+        and(
+          eq(steps.configCommit, sql.placeholder("configCommit")),
+          sql`${steps.consumerId} IN (SELECT value FROM json_each(${sql.placeholder("consumers")}))`,
+          eq(steps.status, "blocked"),
+        ),
+      )
+      .prepare(),
+    busyByDataset: db
+      .select({
+        datasetId: steps.datasetId,
+        records: countDistinct(steps.archiveId),
+        retrying: sql<number>`max(${steps.status} = 'failed')`,
+      })
+      .from(steps)
+      .where(
+        and(
+          sql`${steps.archiveId} IN (SELECT value FROM json_each(${sql.placeholder("active")}))`,
+          sql`${steps.consumerId} IN (SELECT value FROM json_each(${sql.placeholder("consumers")}))`,
+          // The + keeps SQLite off steps_progress, as in updateCatchUp().
+          sql`+${steps.configCommit} = ${sql.placeholder("configCommit")}`,
+          or(...runnableAt(sql.placeholder("now"))),
+        ),
+      )
+      .groupBy(steps.datasetId)
+      .prepare(),
+    firstNew: firstStepQuery(isNew, sql`${steps}.rowid`),
+    firstReady: firstStepQuery(eq(steps.status, "ready"), steps.nextRetryAt),
+    firstRunning: firstStepQuery(
+      eq(steps.status, "running"),
+      steps.nextRetryAt,
+    ),
+    firstRetryNull: firstStepQuery(
+      and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
+      steps.nextRetryAt,
+    ),
+    firstRetryDue: firstStepQuery(
+      and(
+        eq(steps.status, "failed"),
+        lte(steps.nextRetryAt, sql.placeholder("now")),
+      ),
+      steps.nextRetryAt,
+    ),
+    // Deletions that failed or were cut short. The partial index needs this text.
+    pendingDeletions: db
+      .select({ archiveId: records.archiveId, runs: records.runs })
+      .from(records)
+      .where(
+        and(
+          sql`${records.cleanupPhase} = 'deleting'`,
+          or(
+            isNull(records.cleanupRetryAt),
+            lte(records.cleanupRetryAt, sql.placeholder("now")),
+          ),
+          sql`${records.archiveId} NOT IN (SELECT value FROM json_each(${sql.placeholder("taken")}))`,
+        ),
+      )
+      .limit(sql.placeholder("limit"))
+      .prepare(),
+    recordByArchiveAndRun: db
+      .select()
+      .from(records)
+      .where(
+        and(
+          eq(records.archiveId, sql.placeholder("archiveId")),
+          eq(records.runs, sql.placeholder("runs")),
+        ),
+      )
+      .prepare(),
+    recordByArchiveId: db
+      .select()
+      .from(records)
+      .where(eq(records.archiveId, sql.placeholder("archiveId")))
+      .prepare(),
+    runnableStepsByRecord: db
+      .select({ consumerId: steps.consumerId })
+      .from(steps)
+      .where(
+        and(
+          eq(steps.archiveId, sql.placeholder("archiveId")),
+          // The + keeps SQLite off steps_progress, as in updateCatchUp().
+          sql`+${steps.configCommit} = ${sql.placeholder("configCommit")}`,
+          or(...runnableAt(sql.placeholder("now"))),
+        ),
+      )
+      .prepare(),
+    completedStepsByRecord: db
+      .select({ consumerId: steps.consumerId })
+      .from(steps)
+      .where(
+        and(
+          eq(steps.archiveId, sql.placeholder("archiveId")),
+          eq(steps.status, "completed"),
+        ),
+      )
+      .prepare(),
+    stepByKey: db
+      .select()
+      .from(steps)
+      .where(
+        and(
+          eq(steps.archiveId, sql.placeholder("archiveId")),
+          eq(steps.consumerId, sql.placeholder("consumerId")),
+        ),
+      )
+      .prepare(),
+    newerOutput: db
+      .select({ one: sql`1` })
+      .from(publications)
+      .innerJoin(records, eq(records.archiveId, publicationInput))
+      .where(
+        and(
+          eq(publications.slotId, sql.placeholder("slotId")),
+          sql`(${records.registeredAt}, ${records.archiveId}) > (${sql.placeholder("registeredAt")}, ${sql.placeholder("archiveId")})`,
+        ),
+      )
+      .prepare(),
+    publicationByWorkId: db
+      .select()
+      .from(publications)
+      .where(eq(publications.workId, sql.placeholder("workId")))
+      .prepare(),
+    maxPublicationPosition: db
+      .select({ position: max(publications.position) })
+      .from(publications)
+      .where(
+        and(
+          eq(
+            publications.publicationGroup,
+            sql.placeholder("publicationGroup"),
+          ),
+          eq(publications.listedUnder, sql.placeholder("listedUnder")),
+        ),
+      )
+      .prepare(),
+    setRecordRuns: db
+      .update(records)
+      .set({ runs: sql.placeholder("runs") })
+      .where(eq(records.archiveId, sql.placeholder("archiveId")))
+      .prepare(),
+  };
+}
+
+type WorkflowStatements = ReturnType<typeof prepareWorkflowStatements>;
+const workflowStmtCache = new WeakMap<object, WorkflowStatements>();
+
+function workflowStatements(db: CountyDb | Tx): WorkflowStatements {
+  const key = countyDbClient(db);
+  let stmts = workflowStmtCache.get(key);
+  if (!stmts) {
+    stmts = prepareWorkflowStatements(db);
+    workflowStmtCache.set(key, stmts);
+  }
+  return stmts;
+}
 
 /**
  * The next record for these transforms: new ones first, longest waiting first,
@@ -256,45 +440,30 @@ const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${step
  * keeps failing.
  */
 function firstRecord(
-  db: CountyDb,
+  stmts: WorkflowStatements,
   { configCommit }: CountyPlan,
   transforms: PlannedTransform[],
   now: number,
-  taken: string[],
+  takenJson: string,
   retrying: boolean,
 ) {
-  const queue = [isNew, ...queued];
-  const retries = dueRetries(now);
+  const queue = [stmts.firstNew, stmts.firstReady, stmts.firstRunning];
+  const retries = [stmts.firstRetryNull, stmts.firstRetryDue];
   // One small query per status and transform, so each is a plain index lookup.
-  for (const runnable of retrying
+  for (const query of retrying
     ? [...queue, ...retries]
     : [...retries, ...queue]) {
-    // Any other order would keep SQLite off the partial index.
-    const rank = runnable === isNew ? sql`${steps}.rowid` : steps.nextRetryAt;
-    const [next] = transforms
-      .flatMap(({ consumerId }) =>
-        db
-          .select({
-            archiveId: records.archiveId,
-            runs: records.runs,
-            rank: sql<number>`coalesce(${rank}, 0)`.mapWith(Number),
-          })
-          .from(steps)
-          .innerJoin(records, eq(records.archiveId, steps.archiveId))
-          .where(
-            and(
-              eq(steps.configCommit, configCommit),
-              eq(steps.consumerId, consumerId),
-              runnable,
-              notInArray(steps.archiveId, taken),
-            ),
-          )
-          .orderBy(rank)
-          .limit(1)
-          .all(),
-      )
-      .sort((a, b) => a.rank - b.rank);
-    if (next) return { archiveId: next.archiveId, runs: next.runs };
+    let best: { archiveId: string; runs: number; rank: number } | undefined;
+    for (const { consumerId } of transforms) {
+      const row = query.get({
+        configCommit,
+        consumerId,
+        taken: takenJson,
+        now,
+      });
+      if (row && (!best || row.rank < best.rank)) best = row;
+    }
+    if (best) return { archiveId: best.archiveId, runs: best.runs };
   }
 }
 
@@ -311,63 +480,54 @@ export function nextRecords(
   running: string[] = [],
   killed: string[] = [],
 ) {
+  const stmts = workflowStatements(db);
   const found = new Map<string, { archiveId: string; runs: number }>();
   const taken = () => [...running, ...killed, ...found.keys()];
   const active = activeTransforms(db, plan);
   const consumerIds = active.map((t) => t.consumerId);
+  const consumersJson = JSON.stringify(consumerIds);
   const waiting = Map.groupBy(active, (t) => t.datasetId);
   while (found.size < limit && waiting.size) {
-    const busy = new Map(
-      db
-        .select({
-          datasetId: steps.datasetId,
-          records: countDistinct(steps.archiveId),
-          retrying: sql<number>`max(${steps.status} = 'failed')`,
-        })
-        .from(steps)
-        .where(
-          and(
-            inArray(steps.archiveId, [...running, ...found.keys()]),
-            inArray(steps.consumerId, consumerIds),
-            // The + keeps SQLite off steps_progress, as in updateCatchUp().
-            sql`+${steps.configCommit} = ${plan.configCommit}`,
-            or(...runnableAt(now)),
-          ),
+    const activeIds = [...running, ...found.keys()];
+    const busy = activeIds.length
+      ? new Map(
+          stmts.busyByDataset
+            .all({
+              active: JSON.stringify(activeIds),
+              consumers: consumersJson,
+              configCommit: plan.configCommit,
+              now,
+            })
+            .map((row) => [row.datasetId, row]),
         )
-        .groupBy(steps.datasetId)
-        .all()
-        .map((row) => [row.datasetId, row]),
-    );
+      : new Map<
+          string,
+          { datasetId: string; records: number; retrying: number }
+        >();
     // ponytail: a tie goes to the first in the manifest. With more datasets
     // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
     const [datasetId] = [...waiting.keys()].sort(
       (a, b) => (busy.get(a)?.records ?? 0) - (busy.get(b)?.records ?? 0),
     );
     const next = firstRecord(
-      db,
+      stmts,
       plan,
       waiting.get(datasetId)!,
       now,
-      taken(),
+      JSON.stringify(taken()),
       !!busy.get(datasetId)?.retrying,
     );
     if (next) found.set(next.archiveId, next);
     else waiting.delete(datasetId);
   }
-  // Deletions that failed or were cut short. The partial index needs this text.
-  const deletions = db
-    .select({ archiveId: records.archiveId, runs: records.runs })
-    .from(records)
-    .where(
-      and(
-        sql`${records.cleanupPhase} = 'deleting'`,
-        or(isNull(records.cleanupRetryAt), lte(records.cleanupRetryAt, now)),
-        notInArray(records.archiveId, taken()),
-      ),
-    )
-    .limit(limit - found.size)
-    .all();
-  for (const row of deletions) found.set(row.archiveId, row);
+  if (found.size < limit) {
+    const deletions = stmts.pendingDeletions.all({
+      now,
+      taken: JSON.stringify(taken()),
+      limit: limit - found.size,
+    });
+    for (const row of deletions) found.set(row.archiveId, row);
+  }
   // Last, so that a redo never holds up a record that has no output yet.
   if (found.size < limit)
     for (const redo of dueRedos(db, plan, active, now, {
@@ -404,24 +564,18 @@ function readJob(
   run: number,
   now: number,
 ) {
-  const record = db
-    .select()
-    .from(records)
-    .where(and(eq(records.archiveId, archiveId), eq(records.runs, run)))
-    .get();
+  const stmts = workflowStatements(db);
+  const record = stmts.recordByArchiveAndRun.get({ archiveId, runs: run });
   if (!record) return null;
   const active = activeTransforms(db, plan);
   const runnable = new Set(
-    runnableSteps(db, plan, archiveId, now)
-      .all()
+    stmts.runnableStepsByRecord
+      .all({ archiveId, configCommit: plan.configCommit, now })
       .concat(dueRedos(db, plan, active, now, { archiveId }))
       .map((s) => s.consumerId),
   );
-  const completed = db
-    .select({ consumerId: steps.consumerId })
-    .from(steps)
-    .where(and(eq(steps.archiveId, archiveId), eq(steps.status, "completed")))
-    .all()
+  const completed = stmts.completedStepsByRecord
+    .all({ archiveId })
     .map((s) => s.consumerId);
   const todo = active
     .filter((p) => runnable.has(p.consumerId))
@@ -430,6 +584,12 @@ function readJob(
     );
   return { record, todo };
 }
+
+const activeTransformWorkDirs = new Set<string>();
+
+/** Whether this process currently owns an in-flight transform attempt directory. */
+export const isTransformWorkDirActive = (dir: string) =>
+  activeTransformWorkDirs.has(resolve(dir));
 
 /** Runs the pinned transform, validates its output and stores the ZIP. */
 async function transformRecord(
@@ -450,22 +610,29 @@ async function transformRecord(
     transformId,
     archiveId + "-" + randomUUID(),
   );
-  let releaseWorkLock: (() => Promise<void>) | undefined;
+  const resolvedWorkDir = resolve(workDir);
+  activeTransformWorkDirs.add(resolvedWorkDir);
   try {
-    releaseWorkLock = await lock(workDir);
     const inputZip = join(workDir, "input.zip");
     const outputZip = join(workDir, "output.zip");
     const validateCsv = join(workDir, "validate.csv");
 
-    await deps.artifacts.materialize(archiveRef(record), inputZip);
+    await deps.artifacts.materialize(archiveRef(record), inputZip, {
+      link: true,
+    });
 
     const { cli, version } = await deps.resolve();
     const pinned = pinnedCli(cli, plan.configCommit);
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
-    const callCli = <T>(fn: () => Promise<T>) =>
+    const transformLimit = isOcrTransform(transformId, publicationGroup)
+      ? deps.limitOcrTransform
+      : deps.limitTransform;
+    const callTransform = <T>(fn: () => Promise<T>) =>
+      transformLimit ? transformLimit(fn) : fn();
+    const callValidate = <T>(fn: () => Promise<T>) =>
       deps.limitTransform ? deps.limitTransform(fn) : fn();
 
-    const t = await callCli(() =>
+    const t = await callTransform(() =>
       pinned(
         [
           "transform",
@@ -517,7 +684,7 @@ async function transformRecord(
     if (!st?.isFile() || st.size <= 0)
       throw Error("transform produced missing or empty output zip");
 
-    const v = await callCli(() =>
+    const v = await callValidate(() =>
       pinned(["validate", outputZip, "--output-csv", validateCsv], timeoutMs),
     );
     if (!v.ok) {
@@ -563,7 +730,7 @@ async function transformRecord(
     };
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
-    await releaseWorkLock?.().catch(() => {});
+    activeTransformWorkDirs.delete(resolvedWorkDir);
   }
 }
 
@@ -581,18 +748,11 @@ function hasNewerOutput(
     transformId,
     recordKey,
   });
-  const input = sql`${publications.lineage} ->> 'inputArchiveId'`;
-  return !!tx
-    .select({ one: sql`1` })
-    .from(publications)
-    .innerJoin(records, eq(records.archiveId, input))
-    .where(
-      and(
-        eq(publications.slotId, slotId),
-        sql`(${records.registeredAt}, ${records.archiveId}) > (${registeredAt}, ${archiveId})`,
-      ),
-    )
-    .get();
+  return !!workflowStatements(tx).newerOutput.get({
+    slotId,
+    registeredAt,
+    archiveId,
+  });
 }
 
 /** Adds a validated output at the end of its group's list. */
@@ -645,11 +805,8 @@ function storeOutput(
     generation: c.generation,
     cliVersion,
   };
-  const existing = tx
-    .select()
-    .from(publications)
-    .where(eq(publications.workId, workId))
-    .get();
+  const stmts = workflowStatements(tx);
+  const existing = stmts.publicationByWorkId.get({ workId });
   if (existing) {
     const {
       position: _position,
@@ -661,16 +818,10 @@ function storeOutput(
       fail("Conflicting transform output for " + workId);
     return;
   }
-  const last = tx
-    .select({ position: max(publications.position) })
-    .from(publications)
-    .where(
-      and(
-        eq(publications.publicationGroup, publicationGroup),
-        eq(publications.listedUnder, configCommit),
-      ),
-    )
-    .get()?.position;
+  const last = stmts.maxPublicationPosition.get({
+    publicationGroup,
+    listedUnder: configCommit,
+  })?.position;
   tx.insert(publications)
     .values({
       ...output,
@@ -757,13 +908,10 @@ function storeResults(
   results: StepResult[],
   now: number,
 ): boolean {
+  const stmts = workflowStatements(db);
   return db.transaction(
     (tx) => {
-      const record = tx
-        .select()
-        .from(records)
-        .where(eq(records.archiveId, archiveId))
-        .get()!;
+      const record = stmts.recordByArchiveId.get({ archiveId })!;
       if (record.runs !== run) return record.cleanupPhase === "deleting";
       const active = activeTransforms(tx, input.plan);
       for (const { step: planned, result: attempt } of results) {
@@ -773,7 +921,10 @@ function storeResults(
           eq(steps.archiveId, archiveId),
           eq(steps.consumerId, planned.consumerId),
         );
-        const step = tx.select().from(steps).where(at).get()!;
+        const step = stmts.stepByKey.get({
+          archiveId,
+          consumerId: planned.consumerId,
+        })!;
         // The configuration changed during the run: the new one does this step.
         if (
           step.configCommit !== input.plan.configCommit ||
@@ -812,10 +963,7 @@ function storeResults(
         if (redo) storeRedo(tx, redo, after);
         else tx.update(steps).set(after).where(at).run();
       }
-      tx.update(records)
-        .set({ runs: run + 1 })
-        .where(eq(records.archiveId, archiveId))
-        .run();
+      stmts.setRecordRuns.run({ runs: run + 1, archiveId });
       return releaseInput(tx, archiveId, now);
     },
     { behavior: "immediate" },

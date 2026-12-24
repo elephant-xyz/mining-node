@@ -1194,6 +1194,61 @@ test("consuming putTransformOutput hard-links same-fs output, replays idempotent
   );
 });
 
+test("putAssembledArchive supports consume: true hard-linking, StagedArtifactError on expected mismatch, and storedAssembledArchive lookup", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "artifact-asm-consume-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+  const params = {
+    fips: "12103",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_enriched",
+    runId: "asm-1",
+    recordKey: "P-0001",
+  };
+  assert.equal(await store.storedAssembledArchive(params), null);
+
+  const payload = Buffer.from("PK\x03\x04assembled-parcel-zip");
+  const staged = join(staging, "p1.zip");
+  await writeFile(staged, payload);
+  const stagedIno = (await lstat(staged, { bigint: true })).ino;
+
+  // Mismatched expected sha256 fails with StagedArtifactError without storing.
+  await assert.rejects(
+    store.putAssembledArchive(
+      params,
+      staged,
+      { sha256: "0".repeat(64), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(params), null);
+
+  // Valid consume hard-links directly into storage and unlinks staged file.
+  const first = await store.putAssembledArchive(
+    params,
+    staged,
+    { sha256: sha256(payload), bytes: payload.length },
+    { consume: true, label: "assembled archive" },
+  );
+  assert.equal(first.created, true);
+  const storedPath = join(storageRoot, first.archive.location);
+  const storedStat = await lstat(storedPath, { bigint: true });
+  assert.equal(storedStat.ino, stagedIno);
+  assert.equal(storedStat.nlink, 1n);
+  await assert.rejects(access(staged));
+
+  // storedAssembledArchive recovers the already-committed archive.
+  assert.deepEqual(await store.storedAssembledArchive(params), first.archive);
+});
+
 test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "artifact-link-mat-"));
   const storageRoot = join(root, "storage");

@@ -465,10 +465,17 @@ const schema = z.strictObject({
     root: absolute,
   }),
   garbageCollection: garbageCollection.optional(),
-  // Node-wide limit on simultaneous record transforms. Omitted: defaults to
-  // CPU parallelism on macOS and uncapped elsewhere. Set a positive integer to
-  // cap explicitly, or false to disable the cap.
+  // Node-wide limit on simultaneous non-OCR record transforms (and validate).
+  // Omitted: defaults to CPU parallelism on macOS and uncapped elsewhere. Set a
+  // positive integer to cap explicitly, or false to disable the cap.
   transformConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
+  // Node-wide limit on simultaneous OCR/mortgage record transforms, separate
+  // from `transformConcurrency` so slow OCR never starves fast transforms.
+  // Omitted: defaults to 4 on macOS and uncapped elsewhere. Set a positive
+  // integer to cap explicitly, or false to disable the cap.
+  ocrTransformConcurrency: z
+    .union([z.literal(false), z.int().min(1)])
+    .optional(),
   // Node-wide limit on simultaneous publication builds across all counties and
   // groups. Defaults to 6. Uploads do not count: one large and one small file
   // go at a time. Set a positive integer to override, or false to limit
@@ -486,6 +493,15 @@ export function resolveTransformConcurrency(
   if (configured === false) return null;
   if (typeof configured === "number") return configured;
   return platform === "darwin" ? Math.max(1, parallelism) : null;
+}
+
+export function resolveOcrTransformConcurrency(
+  configured: Config["ocrTransformConcurrency"],
+  platform: NodeJS.Platform = process.platform,
+): number | null {
+  if (configured === false) return null;
+  if (typeof configured === "number") return configured;
+  return platform === "darwin" ? 4 : null;
 }
 
 export function resolvePublishConcurrency(

@@ -21,6 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { inspectArtifactFile } from "./artifact-store.ts";
 import { isCliInUse } from "./elephant-cli.ts";
+import { isTransformWorkDirActive } from "./record-workflow.ts";
 import { resolveCounty } from "./fips.ts";
 import {
   groupKey,
@@ -1201,7 +1202,10 @@ async function scanTransformScratch(ctx: SweepCtx): Promise<CandidateBucket[]> {
           )) {
             ctx.result.scanned++;
             const attemptDir = join(txDir, attempt);
-            if (await isLockedOrUnsafe(attemptDir)) {
+            if (
+              isTransformWorkDirActive(attemptDir) ||
+              (await isLockedOrUnsafe(attemptDir))
+            ) {
               ctx.result.skipped++;
               continue;
             }
@@ -1684,6 +1688,8 @@ async function deleteContainedDir(
 
   let releaseSelf: (() => Promise<void>) | undefined;
   if (unit.scratch) {
+    if (isTransformWorkDirActive(unit.path))
+      return { status: "unsafe", bytes: 0 };
     const acquired = await tryAcquireManagedLock(ctx.root, unit.path);
     if (acquired.status === "busy") return { status: "unsafe", bytes: 0 };
     if (acquired.status === "error") throw new Error(acquired.message);

@@ -244,7 +244,9 @@ async function inspectAndSyncStaged(
       bytes !== st.size ||
       (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
     )
-      throw Error("Staged artifact changed before commit: " + localPath);
+      throw new StagedArtifactError(
+        "Staged artifact changed before commit: " + localPath,
+      );
     await fh.sync();
     return { sha256, bytes, nlink: st.nlink };
   } finally {
@@ -540,6 +542,18 @@ export function createArtifactStore(
     return { archive, created };
   }
 
+  async function storedArchive(
+    location: string,
+  ): Promise<StorageArchiveRef | null> {
+    const stream = await backend.readStream(location).catch((e) => {
+      if (e instanceof MissingArtifact) return null;
+      throw e;
+    });
+    return (
+      stream && { kind: "storage", location, ...(await hashStream(stream)) }
+    );
+  }
+
   return {
     putSourceArchive: async (
       p: SourceArtifactParams,
@@ -549,24 +563,19 @@ export function createArtifactStore(
     ) => commitStorage(sourceArtifactKey(p), localPath, expected, options),
 
     /** The ZIP an interrupted fetch already stored, if any. */
-    async storedSourceArchive(
-      p: SourceArtifactParams,
-    ): Promise<StorageArchiveRef | null> {
-      const location = sourceArtifactKey(p);
-      const stream = await backend.readStream(location).catch((e) => {
-        if (e instanceof MissingArtifact) return null;
-        throw e;
-      });
-      return (
-        stream && { kind: "storage", location, ...(await hashStream(stream)) }
-      );
-    },
+    storedSourceArchive: (p: SourceArtifactParams) =>
+      storedArchive(sourceArtifactKey(p)),
+
+    /** The ZIP an interrupted assembly commit already stored, if any. */
+    storedAssembledArchive: (p: AssembledArtifactParams) =>
+      storedArchive(assembledArtifactKey(p)),
 
     putAssembledArchive: async (
       p: AssembledArtifactParams,
       localPath: string,
       expected?: ArtifactIntegrity,
-    ) => commitStorage(assembledArtifactKey(p), localPath, expected),
+      options?: PutArtifactOptions,
+    ) => commitStorage(assembledArtifactKey(p), localPath, expected, options),
 
     putTransformOutput: async (
       p: TransformArtifactParams,

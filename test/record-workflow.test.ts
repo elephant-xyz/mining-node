@@ -1453,3 +1453,359 @@ test("RecordFeeder/drain polls and picks up newly arriving records while earlier
   assert.equal(n.outputs("Tax").length, 2);
   assert.equal(n.outputs("Sales History").length, 2);
 });
+
+test("RecordFeeder/drain routes OCR transforms through ocrTransformConcurrency without starving fast transforms, and honors false opt-out", async (t) => {
+  const mixedPlan = {
+    ...pinalPlan(COMMIT_A),
+    dataGroups: ["County", "Tax", "Mortgage"],
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      tax: { dataset: "parcel_detail" },
+      mortgage: { dataset: "parcel_detail" },
+    },
+    publications: {
+      County: ["county"],
+      Tax: ["tax"],
+      Mortgage: ["mortgage"],
+    },
+  };
+  const mixedCfg = (root: string) => ({
+    ...pinalConfig(join(root, "unused.csv")),
+    dataGroups: ["County", "Tax", "Mortgage"],
+    retryMs: 1000,
+  });
+
+  // 1. Cap ocrTransformConcurrency=1 while transformConcurrency=2:
+  //    Hold the first mortgage OCR transform and verify fast transforms still
+  //    reach concurrency 2 and finish all records without waiting on OCR.
+  const ocrStarted = Promise.withResolvers<void>();
+  const releaseOcr = Promise.withResolvers<void>();
+  const fastDone = Promise.withResolvers<void>();
+  let activeOcr = 0;
+  let maxOcr = 0;
+  let activeFast = 0;
+  let maxFast = 0;
+  let fastCompleted = 0;
+  let heldFirstOcr = false;
+
+  const mixedCli: Cli = async (args) => {
+    if (args[0] === "validate")
+      return {
+        ok: true,
+        report: {
+          command: "validate",
+          valid: true,
+          error_count: 0,
+          data_groups: 1,
+        },
+      };
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    const isOcr = transform === "mortgage";
+    if (isOcr) {
+      activeOcr++;
+      maxOcr = Math.max(maxOcr, activeOcr);
+    } else {
+      activeFast++;
+      maxFast = Math.max(maxFast, activeFast);
+    }
+    try {
+      if (isOcr && !heldFirstOcr) {
+        heldFirstOcr = true;
+        ocrStarted.resolve();
+        await releaseOcr.promise;
+      } else {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await writeFile(cliFlag(args, "--output-zip"), `out:${transform}:${row}`);
+      const group =
+        transform === "county"
+          ? "County"
+          : transform === "tax"
+            ? "Tax"
+            : "Mortgage";
+      return fakeTransformReport({
+        transform,
+        dataset: "parcel_detail",
+        dataGroup: group,
+        state: mixedPlan.state,
+        county: mixedPlan.scriptCounty,
+        commit: COMMIT_A,
+      });
+    } finally {
+      if (isOcr) activeOcr--;
+      else {
+        activeFast--;
+        if (++fastCompleted === 6) fastDone.resolve();
+      }
+    }
+  };
+
+  const root = await tmpRoot(t, "ocr-split-");
+  const { c, h } = await setupSharedNode(
+    root,
+    "pinal",
+    mixedCfg(root),
+    mixedCli,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { transformConcurrency: 2, ocrTransformConcurrency: 1 },
+  );
+  const db = openMigratedCounty(t, root, mixedPlan);
+  const rows = countyRows(db);
+  await seedRecords(root, db, mixedPlan, ["P-1", "P-2", "P-3"]);
+
+  const draining = h.invoke("RecordFeeder", mixedPlan.fips, "drain", {
+    c,
+    plan: mixedPlan,
+  });
+  await ocrStarted.promise;
+  // All 6 fast transforms (3 records x {county, tax}) must complete while OCR is held.
+  await fastDone.promise;
+  assert.equal(maxOcr, 1);
+  assert.equal(maxFast, 2);
+  releaseOcr.resolve();
+  await draining;
+
+  assert.equal(maxOcr, 1);
+  assert.equal(maxFast, 2);
+  assert.equal(rows.outputs("County").length, 3);
+  assert.equal(rows.outputs("Tax").length, 3);
+  assert.equal(rows.outputs("Mortgage").length, 3);
+
+  // 2. Opt-out (`ocrTransformConcurrency: false`) runs OCR transforms uncapped.
+  let uncappedOcr = 0;
+  let maxUncappedOcr = 0;
+  const uncappedCli: Cli = async (args) => {
+    if (args[0] === "validate")
+      return {
+        ok: true,
+        report: {
+          command: "validate",
+          valid: true,
+          error_count: 0,
+          data_groups: 1,
+        },
+      };
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+    if (transform === "mortgage") {
+      uncappedOcr++;
+      maxUncappedOcr = Math.max(maxUncappedOcr, uncappedOcr);
+    }
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      await writeFile(cliFlag(args, "--output-zip"), `out:${transform}:${row}`);
+      const group =
+        transform === "county"
+          ? "County"
+          : transform === "tax"
+            ? "Tax"
+            : "Mortgage";
+      return fakeTransformReport({
+        transform,
+        dataset: "parcel_detail",
+        dataGroup: group,
+        state: mixedPlan.state,
+        county: mixedPlan.scriptCounty,
+        commit: COMMIT_A,
+      });
+    } finally {
+      if (transform === "mortgage") uncappedOcr--;
+    }
+  };
+
+  const root2 = await tmpRoot(t, "ocr-uncapped-");
+  const { c: c2, h: h2 } = await setupSharedNode(
+    root2,
+    "pinal",
+    mixedCfg(root2),
+    uncappedCli,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { transformConcurrency: 1, ocrTransformConcurrency: false },
+  );
+  const db2 = openMigratedCounty(t, root2, mixedPlan);
+  await seedRecords(root2, db2, mixedPlan, ["P-1", "P-2", "P-3"]);
+  await h2.invoke("RecordFeeder", mixedPlan.fips, "drain", {
+    c: c2,
+    plan: mixedPlan,
+  });
+  assert.ok(
+    maxUncappedOcr > 1,
+    `expected uncapped OCR concurrency > 1 even with transformConcurrency=1, got ${maxUncappedOcr}`,
+  );
+});
+
+test("transformRecord hard-links immutable input ZIPs without creating a workDir lock file and preserves stored inputs on sibling failure", async (t) => {
+  const seenInputs: {
+    transform: string;
+    inputIno: bigint;
+    hasLock: boolean;
+    workDir: string;
+  }[] = [];
+  const { cli: baseCli } = transformCli((transform, _row, args) =>
+    transform === "tax"
+      ? outcome(args, "rejected", "NO_HOUSE_NUMBER")
+      : undefined,
+  );
+  const inspectedCli: Cli = async (args, timeoutMs, env) => {
+    if (args[0] === "transform") {
+      const inputZip = cliFlag(args, "--input-zip");
+      const workDir = dirname(inputZip);
+      seenInputs.push({
+        transform: cliFlag(args, "--transform"),
+        inputIno: (await lstat(inputZip, { bigint: true })).ino,
+        hasLock: existsSync(join(workDir, ".lock")),
+        workDir,
+      });
+    }
+    return baseCli(args, timeoutMs, env);
+  };
+
+  const n = await pinal(t, inspectedCli);
+  const [id] = await n.seed(["P-1"]);
+  const storedZip = n.zip(id);
+  const storedIno = (await lstat(storedZip, { bigint: true })).ino;
+
+  await n.drain();
+
+  assert.equal(seenInputs.length, 3);
+  for (const seen of seenInputs) {
+    assert.equal(
+      seen.inputIno,
+      storedIno,
+      `expected ${seen.transform} input.zip to hard-link stored input inode`,
+    );
+    assert.equal(
+      seen.hasLock,
+      false,
+      `expected no .lock file in UUID-unique workDir for ${seen.transform}`,
+    );
+    assert.equal(existsSync(seen.workDir), false, "workDir cleaned up");
+  }
+  // Rejected tax transform retains the stored input ZIP intact with nlink === 1.
+  const afterStat = await lstat(storedZip, { bigint: true });
+  assert.equal(afterStat.ino, storedIno);
+  assert.equal(afterStat.nlink, 1n);
+  assert.equal(await readFile(storedZip, "utf8"), "P-1");
+});
+
+test("verify(c) avoids repeated full-config JSON.stringify across records while still detecting config and enabled changes immediately", async (t) => {
+  const { cli } = transformCli();
+  const root = await tmpRoot(t, "verify-cache-");
+  const plan = pinalPlan(COMMIT_A);
+  const largePad = "x".repeat(4096);
+  let liveCfg!: Awaited<ReturnType<typeof setupSharedNode>>["cfg"];
+  const setup = await setupSharedNode(
+    root,
+    "pinal",
+    {
+      ...pinalConfig(join(root, "unused.csv")),
+      params: { bulk: largePad },
+      retryMs: 1000,
+    },
+    cli,
+    undefined,
+    undefined,
+    async () => liveCfg,
+  );
+  liveCfg = setup.cfg;
+  const db = openMigratedCounty(t, root, plan);
+  const rows = countyRows(db);
+  await seedRecords(
+    root,
+    db,
+    plan,
+    Array.from({ length: 10 }, (_, i) => `P-${i}`),
+  );
+
+  // Count how many times JSON.stringify serializes an object carrying the large county params.
+  const origStringify = JSON.stringify;
+  let largeSerializations = 0;
+  t.mock.method(
+    JSON,
+    "stringify",
+    (...args: Parameters<typeof JSON.stringify>) => {
+      const out = origStringify(...args);
+      if (typeof out === "string" && out.length >= largePad.length)
+        largeSerializations++;
+      return out;
+    },
+  );
+
+  await setup.h.invoke("RecordFeeder", plan.fips, "drain", {
+    c: setup.c,
+    plan,
+  });
+  assert.equal(rows.outputs("County").length, 10);
+  // 10 records x 3 transforms calls verify() ~40+ times; cached verify should
+  // serialize the full county config at most twice (once for current, once for c).
+  assert.ok(
+    largeSerializations <= 2,
+    `expected <= 2 full-config serializations across 10 records, got ${largeSerializations}`,
+  );
+
+  // In-place enabled = false is still detected immediately after cache warm-up.
+  liveCfg.counties.pinal.enabled = false;
+  await seedRecords(root, db, plan, ["P-disabled"], { firstIndex: 20 });
+  await setup.h.invoke("RecordFeeder", plan.fips, "drain", {
+    c: setup.c,
+    plan,
+  });
+  assert.equal(rows.outputs("County").length, 10);
+
+  // Re-enabling works, and replacing liveCfg with a changed county param rejects.
+  liveCfg.counties.pinal.enabled = true;
+  liveCfg = {
+    ...liveCfg,
+    counties: {
+      ...liveCfg.counties,
+      pinal: {
+        ...liveCfg.counties.pinal,
+        params: { bulk: largePad + "changed" },
+      },
+    },
+  };
+  await setup.h.invoke("RecordFeeder", plan.fips, "drain", {
+    c: setup.c,
+    plan,
+  });
+  assert.equal(rows.outputs("County").length, 10);
+});
+
+test("nextRecords reuses cached prepared SQLite statements per DB instance across varying running sets", async (t) => {
+  const root = await tmpRoot(t, "prepared-next-");
+  const plan = pinalPlan(COMMIT_A);
+  const db = openMigratedCounty(t, root, plan);
+  const ids = await seedRecords(root, db, plan, ["P-1", "P-2", "P-3", "P-4"]);
+
+  // Warm up cached statements with a non-empty running set.
+  const first = nextRecords(db, plan, 1000, 1, [ids[0]], []);
+  assert.deepEqual(
+    first.map((r) => r.archiveId),
+    [ids[1]],
+  );
+
+  // Subsequent calls with varying running/killed sets reuse the prepared statements.
+  const prepare = t.mock.method(db.$client, "prepare");
+  const second = nextRecords(db, plan, 2000, 1, [ids[0], ids[1]], []);
+  assert.deepEqual(
+    second.map((r) => r.archiveId),
+    [ids[2]],
+  );
+  const third = nextRecords(db, plan, 3000, 1, [ids[0], ids[1]], [ids[2]]);
+  assert.deepEqual(
+    third.map((r) => r.archiveId),
+    [ids[3]],
+  );
+  assert.equal(
+    prepare.mock.callCount(),
+    0,
+    `expected 0 new prepare() calls after warm-up, got ${prepare.mock.callCount()}`,
+  );
+});

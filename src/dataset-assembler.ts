@@ -8,6 +8,7 @@ import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
   hashStream,
   inspectArtifactFile,
+  StagedArtifactError,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
@@ -38,6 +39,7 @@ import {
   datasetTrackerKey,
   SHA256_HEX_RE,
   type DatasetMeta,
+  type StorageArchiveRef,
 } from "./input-state.ts";
 import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
@@ -154,31 +156,42 @@ export function validateAssemblyReport(
   return { count: report.count };
 }
 
-async function resolveConfinedAssemblyFile(
-  outDir: string,
-  { record_key, archive }: AssemblyIndexRecord,
-): Promise<string> {
+function assertAssemblyArchivePath({
+  record_key,
+  archive,
+}: Pick<AssemblyIndexRecord, "record_key" | "archive">): string[] {
   const digest = createHash("sha256").update(record_key).digest("hex");
   const segments = ["records", digest.slice(0, 2), digest + ".zip"];
   if (archive !== segments.join("/"))
     throw Error("Assembly archive path does not match record key: " + archive);
+  return segments;
+}
+
+async function resolveConfinedAssemblyFile(
+  outDir: string,
+  rec: AssemblyIndexRecord,
+): Promise<{ path: string; bytes: number }> {
+  const segments = assertAssemblyArchivePath(rec);
   const baseStat = await lstat(outDir);
   if (baseStat.isSymbolicLink() || !baseStat.isDirectory())
     throw Error("Assembly output directory is not a regular directory");
   let cur = outDir;
+  let bytes = 0;
   for (let i = 0; i < segments.length; i++) {
     cur = join(cur, segments[i]);
     const st = await lstat(cur);
     if (st.isSymbolicLink())
-      throw Error("Symlink rejected inside assembly output: " + archive);
+      throw Error("Symlink rejected inside assembly output: " + rec.archive);
     if (i < segments.length - 1) {
       if (!st.isDirectory())
-        throw Error("Non-directory segment in assembly output: " + archive);
+        throw Error("Non-directory segment in assembly output: " + rec.archive);
     } else if (!st.isFile() || st.size <= 0) {
-      throw Error("Missing or empty assembly archive file: " + archive);
+      throw Error("Missing or empty assembly archive file: " + rec.archive);
+    } else {
+      bytes = st.size;
     }
   }
-  return cur;
+  return { path: cur, bytes };
 }
 
 function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
@@ -321,7 +334,7 @@ async function verifyAssembledIndex(
             `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
           );
       }
-      const abs = await resolveConfinedAssemblyFile(outDir, rec);
+      const { path: abs } = await resolveConfinedAssemblyFile(outDir, rec);
       const actual = await inspectArtifactFile(abs);
       if (actual.sha256 !== rec.archive_sha256)
         throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
@@ -885,12 +898,21 @@ export function datasetAssembler(deps: {
               "commit-page",
               verifyOwner,
               async (checkOwner) => {
+                type StagedCommitItem =
+                  | { rec: AssemblyIndexRecord; kind: "existing" }
+                  | {
+                      rec: AssemblyIndexRecord;
+                      kind: "stored";
+                      archive: StorageArchiveRef;
+                    }
+                  | {
+                      rec: AssemblyIndexRecord;
+                      kind: "file";
+                      abs: string;
+                      bytes: number;
+                    };
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
-                const staged: {
-                  rec: AssemblyIndexRecord;
-                  abs: string;
-                  expected: { sha256: string; bytes: number };
-                }[] = [];
+                const staged: StagedCommitItem[] = [];
                 try {
                   const indexPath = join(outDir, "index.jsonl");
                   const idxStat = await lstat(indexPath).catch(() => null);
@@ -926,49 +948,85 @@ export function datasetAssembler(deps: {
                       `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
                     );
                   for (const rec of page.records) {
-                    const abs = await resolveConfinedAssemblyFile(outDir, rec);
-                    const expected = await inspectArtifactFile(abs);
-                    if (expected.sha256 !== rec.archive_sha256)
-                      throw Error(
-                        "Assembly archive changed before commit: " +
-                          rec.archive,
-                      );
-                    staged.push({ rec, abs, expected });
+                    // Stored before a crash or by an older version. Its
+                    // transforms may have finished and deleted the ZIP since,
+                    // so do not require the consumed scratch file or bring the
+                    // ZIP back.
+                    if (
+                      db
+                        .$count(
+                          records,
+                          and(
+                            is(records.datasetId, datasetId),
+                            is(records.configCommit, plan.configCommit),
+                            is(records.recordKey, rec.record_key),
+                          ),
+                        )
+                        .sync()
+                    ) {
+                      assertAssemblyArchivePath(rec);
+                      staged.push({ rec, kind: "existing" });
+                      continue;
+                    }
+                    try {
+                      const { path: abs, bytes } =
+                        await resolveConfinedAssemblyFile(outDir, rec);
+                      staged.push({ rec, kind: "file", abs, bytes });
+                    } catch (e) {
+                      if ((e as NodeJS.ErrnoException).code !== "ENOENT")
+                        throw e;
+                      // An interrupted attempt of this page may already have
+                      // consumed the scratch ZIP into permanent storage before
+                      // the DB transaction committed.
+                      const stored =
+                        await deps.artifacts.storedAssembledArchive({
+                          fips: plan.fips,
+                          configCommit: joinedBy,
+                          datasetId,
+                          runId,
+                          recordKey: rec.record_key,
+                        });
+                      if (!stored) throw e;
+                      if (stored.sha256 !== rec.archive_sha256)
+                        throw Error(
+                          "Assembly archive changed before commit: " +
+                            rec.archive,
+                        );
+                      staged.push({ rec, kind: "stored", archive: stored });
+                    }
                   }
                 } catch (e) {
                   return { scratchError: errText(e) };
                 }
 
                 const joined: (typeof records.$inferInsert)[] = [];
-                for (const { rec, abs, expected } of staged) {
+                for (const item of staged) {
                   await checkOwner();
+                  if (item.kind === "existing") continue;
+                  const { rec } = item;
                   const identity = {
                     configCommit: joinedBy,
                     datasetId,
                     runId,
                     recordKey: rec.record_key,
                   };
-                  // Stored before a crash or by an older version. Its
-                  // transforms may have finished and deleted the ZIP since, so
-                  // do not bring it back.
-                  if (
-                    db
-                      .$count(
-                        records,
-                        and(
-                          is(records.datasetId, datasetId),
-                          is(records.configCommit, plan.configCommit),
-                          is(records.recordKey, rec.record_key),
-                        ),
-                      )
-                      .sync()
-                  )
-                    continue;
-                  const { archive } = await deps.artifacts.putAssembledArchive(
-                    { fips: plan.fips, ...identity },
-                    abs,
-                    expected,
-                  );
+                  let archive: StorageArchiveRef;
+                  if (item.kind === "stored") {
+                    archive = item.archive;
+                  } else {
+                    try {
+                      ({ archive } = await deps.artifacts.putAssembledArchive(
+                        { fips: plan.fips, ...identity },
+                        item.abs,
+                        { sha256: rec.archive_sha256, bytes: item.bytes },
+                        { consume: true, label: "assembled archive" },
+                      ));
+                    } catch (e) {
+                      if (e instanceof StagedArtifactError)
+                        return { scratchError: errText(e) };
+                      throw e;
+                    }
+                  }
                   joined.push({
                     archiveId: assembledArchiveKey({
                       fips: plan.fips,
