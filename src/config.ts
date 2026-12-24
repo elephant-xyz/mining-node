@@ -42,6 +42,8 @@ const clearChallenge = z.int().nonnegative();
 const policy = z.strictObject({
   group: pacingGroup.optional(),
   minGapMs: minGapMs.default(1000),
+  // Never learn a gap shorter than minGapMs, for a site that blocks by rate.
+  fixedGap: z.boolean().optional(),
   // No daily cap unless configured; adaptive gaps and 403/429 cooldowns still apply.
   dailyCap: dailyCap.optional(),
   concurrency,
@@ -51,6 +53,7 @@ const countyPolicy = policy.partial({ concurrency: true });
 const sourcePolicy = z.strictObject({
   group: pacingGroup.optional(),
   minGapMs: minGapMs.optional(),
+  fixedGap: z.boolean().optional(),
   dailyCap: dailyCap.optional(),
   concurrency: concurrency.optional(),
   clearChallenge: clearChallenge.optional(),

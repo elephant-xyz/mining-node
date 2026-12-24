@@ -4,7 +4,12 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import AdmZip from "adm-zip";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
-import { readConfig, type PacingPolicy } from "../src/config.ts";
+import {
+  isSharedInputCounty,
+  readConfig,
+  resolveSourceConfig,
+  type PacingPolicy,
+} from "../src/config.ts";
 import {
   createLocalPacer,
   permit,
@@ -287,6 +292,58 @@ test("a site without spacing gets a real gap back on every kind of push-back", (
     report(state, "c", 200, 7200000);
     assert.equal(state.gap, 980);
   }
+});
+
+test("a fixed gap never gets shorter than minGapMs, even when the site had learned a shorter one", () => {
+  const fixed = { ...policy, minGapMs: 750, dailyCap: 100000, fixedGap: true };
+  // What a node that ran without the setting has saved for the site.
+  let state = { ...permit(undefined, policy, 0, "old").state, gap: 0 };
+  report(state, "old", 200, 0);
+  let now = 60000;
+  for (let i = 0; i < 100; i++) {
+    const granted = permit(state, fixed, now, "s" + i);
+    assert.deepEqual([granted.id, granted.gap], ["s" + i, 750]);
+    state = granted.state as typeof state;
+    report(state, "s" + i, 200, now);
+    assert.equal(permit(state, fixed, now + 749, "early").wait, 1);
+    now += 750;
+  }
+  // A push-back still slows the site down, and it recovers to 750 ms.
+  state = permit(state, fixed, now, "l").state as typeof state;
+  report(state, "l", 429, now);
+  now += 900000;
+  assert.equal(permit(state, fixed, now, "a").gap, 1500);
+});
+
+test("one source of a county can have a fixed gap", () => {
+  const { riverside } = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root: "/tmp/data" },
+      counties: {
+        riverside: {
+          enabled: true,
+          owner: "studio",
+          state: "CA",
+          hosts: ["assessor.example.org"],
+          dataGroups: ["County"],
+          sources: {
+            assessor: { pacing: { minGapMs: 750, fixedGap: true } },
+            permits: {},
+          },
+        },
+      },
+    }),
+  ).counties;
+  assert.ok(isSharedInputCounty(riverside));
+  const gapAfterSuccess = (sourceId: string) => {
+    const { pacing } = resolveSourceConfig(riverside, sourceId);
+    const { state } = permit(undefined, pacing, 0, "a");
+    report(state, "a", 200, 0);
+    return permit(state, pacing, 60000, "b").gap;
+  };
+  assert.equal(gapAfterSuccess("assessor"), 750);
+  assert.equal(gapAfterSuccess("permits"), 980);
 });
 
 test("a request that got no answer does not count as a success", () => {
