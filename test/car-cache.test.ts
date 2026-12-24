@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -34,6 +34,8 @@ import {
   requireBaseline,
 } from "../src/car-cache.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
+
+const sha = (body: string) => createHash("sha256").update(body).digest("hex");
 
 async function makeWork(t: TestContext, tag: string) {
   const dir = await mkdtemp(join(tmpdir(), `car-cache-${tag}-`));
@@ -722,11 +724,14 @@ test("packCar keeps a CAR compressed under its CID and localBaseline brings the 
   const { cli } = makeValidateCli(new Map([[body, cid]]));
 
   await packCar(work, cid, output, cli);
-  assert.deepEqual(await readdir(cars), [`${cid}.car.zst`]);
+  assert.deepEqual(await readdir(cars), [`${cid}.${sha(body)}.car.zst`]);
   assert.deepEqual(await readdir(dirname(output)), []);
-  assert.ok((await stat(join(cars, `${cid}.car.zst`))).size < body.length / 10);
+  assert.ok(
+    (await stat(join(cars, `${cid}.${sha(body)}.car.zst`))).size <
+      body.length / 10,
+  );
   assert.equal(await packedCarIntact(work, cid), true);
-  assert.deepEqual(await readdir(cars), [`${cid}.car.zst`]);
+  assert.deepEqual(await readdir(cars), [`${cid}.${sha(body)}.car.zst`]);
 
   const path = await localBaseline(work, cid, cli);
   assert.equal(path, join(cars, `${cid}.car`));
@@ -742,7 +747,9 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
   await mkdir(join(seed, "cars"));
   await writeFile(join(seed, "cars", `${cid}.car`), body);
   await packCar(seed, cid, join(seed, "none"), cli);
-  const packed = await readFile(join(seed, "cars", `${cid}.car.zst`));
+  const packed = await readFile(
+    join(seed, "cars", `${cid}.${sha(body)}.car.zst`),
+  );
   const uuid = "3f1c1d2e-0000-4000-8000-000000000000";
 
   for (const [at, files] of Object.entries({
@@ -752,15 +759,15 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
     },
     "before the original is deleted": {
       [`${cid}.car`]: body,
-      [`${cid}.car.zst`]: packed,
+      [`${cid}.${sha(body)}.car.zst`]: packed,
     },
     "while the CAR is unpacked": {
-      [`${cid}.car.zst`]: packed,
+      [`${cid}.${sha(body)}.car.zst`]: packed,
       [`.tmp-${uuid}.car`]: body.slice(0, 100),
     },
     "before the unpacked original is complete": {
       [`${cid}.car`]: body.slice(0, 100),
-      [`${cid}.car.zst`]: packed,
+      [`${cid}.${sha(body)}.car.zst`]: packed,
     },
   })) {
     const work = await makeWork(t, "crash");
@@ -773,7 +780,7 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
     await packCar(work, cid, join(work, "none"), cli);
     assert.deepEqual(
       (await readdir(cars)).filter((name) => !name.startsWith(".")),
-      [`${cid}.car.zst`],
+      [`${cid}.${sha(body)}.car.zst`],
       at,
     );
     assert.equal(await packedCarIntact(work, cid), true, at);
@@ -789,18 +796,18 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   await mkdir(cars);
   await writeFile(join(cars, `${cid}.car`), body);
   await packCar(work, cid, join(work, "none"), cli);
-  const path = join(cars, `${cid}.car.zst`);
+  const path = join(cars, `${cid}.${sha(body)}.car.zst`);
   const packed = await readFile(path);
   const flipped = Buffer.from(packed);
   flipped[flipped.length >> 1] ^= 0xff;
-  // Without its checksum flag a frame would pass with any content.
-  const unchecked = Buffer.from(packed);
+  // Without its checksum a frame can pass with other content.
+  const unchecked = Buffer.from(flipped.subarray(0, -4));
   unchecked[4] &= ~4;
   for (const bytes of [packed.subarray(0, -10), flipped, unchecked]) {
     await writeFile(path, bytes);
     assert.equal(await packedCarIntact(work, cid), false);
     assert.equal(await localBaseline(work, cid, cli), null);
-    assert.deepEqual(await readdir(cars), [`${cid}.car.zst`]);
+    assert.deepEqual(await readdir(cars), [`${cid}.${sha(body)}.car.zst`]);
   }
 });
 
@@ -824,7 +831,7 @@ test("the unpack command brings every packed CAR back for an older release", asy
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "baguone.car"), body);
     await packCar(dirname(dir), "baguone", join(root, "none"), cli);
-    assert.deepEqual(await readdir(dir), ["baguone.car.zst"]);
+    assert.deepEqual(await readdir(dir), [`baguone.${sha(body)}.car.zst`]);
   }
   const unpack = () =>
     promisify(execFile)(process.execPath, ["src/pack-car.ts", "unpack", root]);
@@ -833,11 +840,20 @@ test("the unpack command brings every packed CAR back for an older release", asy
     assert.deepEqual(await readdir(dir), ["baguone.car"]);
     assert.equal(await readFile(join(dir, "baguone.car"), "utf8"), body);
   }
-  await writeFile(join(cars[0], "bagutorn.car.zst"), "torn");
-  await assert.rejects(unpack(), /Still packed/);
+  await writeFile(join(cars[0], `bagutorn.${sha(body)}.car.zst`), "torn");
+  // Neither a link nor what lies behind one is touched.
+  const outside = await makeWork(t, "outside");
+  await mkdir(join(outside, "tax", "cars"), { recursive: true });
+  await writeFile(
+    join(outside, "tax", "cars", `baguone.${sha(body)}.car.zst`),
+    "x",
+  );
+  await symlink(outside, join(root, "12105"));
+  await assert.rejects(unpack(), /Still packed.*bagutorn/);
+  assert.equal((await readdir(join(outside, "tax", "cars"))).length, 1);
   assert.deepEqual((await readdir(cars[0])).sort(), [
     "baguone.car",
-    "bagutorn.car.zst",
+    `bagutorn.${sha(body)}.car.zst`,
   ]);
 });
 
@@ -872,7 +888,9 @@ test("unpacking stops before it uses the space to keep free", async (t) => {
     localBaseline(work, cid, cli, { minFreeBytes: 1e18 }),
     NoSpace,
   );
-  assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car.zst`]);
+  assert.deepEqual(await readdir(join(work, "cars")), [
+    `${cid}.${sha(body)}.car.zst`,
+  ]);
 });
 
 test("packing ends with the attempt that asked for it", async (t) => {
@@ -885,5 +903,19 @@ test("packing ends with the attempt that asked for it", async (t) => {
   await assert.rejects(
     packCar(work, cid, join(work, "none"), cli, AbortSignal.abort()),
   );
+  assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car`]);
+});
+
+test("a CAR stays as it is if no process can be started to pack it", async (t) => {
+  const work = await makeWork(t, "no-process");
+  const cid = "bagunofork";
+  const body = "parcel,2026\n".repeat(100_000);
+  const { cli } = makeValidateCli(new Map([[body, cid]]));
+  await mkdir(join(work, "cars"));
+  await writeFile(join(work, "cars", `${cid}.car`), body);
+  const node = process.execPath;
+  process.execPath = join(work, "no-node");
+  t.after(() => (process.execPath = node));
+  await assert.rejects(packCar(work, cid, join(work, "none"), cli), /ENOENT/);
   assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car`]);
 });

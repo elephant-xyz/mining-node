@@ -3119,7 +3119,9 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   const p = await makePublisher(t);
   const big = (key: string) => key + "=" + "value".repeat(100_000);
   const cars = async () =>
-    (await readdir(join(p.dir, "cars"))).filter((n) => !n.startsWith("."));
+    (await readdir(join(p.dir, "cars")))
+      .filter((n) => !n.startsWith("."))
+      .map((n) => n.replace(/\.[0-9a-f]{64}\.car\.zst$/, ".packed"));
   await p.seed("100", big("100"));
   const first = (await p.run()).pending!;
 
@@ -3144,14 +3146,14 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   Reflect.deleteProperty(p.cfg, "garbageCollection");
 
   await p.compact();
-  assert.deepEqual(await cars(), [first.cid + ".car.zst"]);
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
   assert.ok(!existsSync(join(p.dir, "out", "pinal-county.car")));
 
   // The merge is taken over without unpacking anything.
   p.atlas.setPrStatus(first.pr, "merged");
   const merged = await p.compact();
   assert.equal(merged.last?.cid, first.cid);
-  assert.deepEqual(await cars(), [first.cid + ".car.zst"]);
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
 
   // A build that dies has unpacked its base. The next one goes on from there.
   await p.seed("200", big("200"));
@@ -3159,7 +3161,7 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   await p.run();
   assert.deepEqual(await cars(), [first.cid + ".car"]);
   await p.compact();
-  assert.deepEqual(await cars(), [first.cid + ".car.zst"]);
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
   delete p.faults.crashAt;
 
   const second = await p.run();
@@ -3167,7 +3169,7 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   assert.equal(await p.car(), big("100") + "," + big("200"));
   p.atlas.setPrStatus(second.pending!.pr, "merged");
   await p.compact();
-  assert.deepEqual(await cars(), [second.pending!.cid + ".car.zst"]);
+  assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
 });
 
 test("a CAR whose upload failed is not packed", async (t) => {

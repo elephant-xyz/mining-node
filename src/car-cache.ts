@@ -2,7 +2,6 @@
 // All exported operations must run under the caller's publisher lock.
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import {
   link,
@@ -21,11 +20,13 @@ import { zstdCompress } from "node:zlib";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
+  cachedCid,
+  DamagedCar,
   freeDiskBytes,
   NoRoom,
   PACK_MIN_FREE_BYTES,
+  packedCars,
   readPacked,
-  unpackTo,
 } from "./pack-car.ts";
 import {
   NoSpace,
@@ -62,10 +63,6 @@ function assertSafeCid(cid: string): void {
   if (typeof cid !== "string" || !SAFE_CID.test(cid))
     throw new Error(`Invalid CAR CID: ${JSON.stringify(cid)}`);
 }
-
-/** The CID of a cached CAR, packed or not. */
-export const cachedCid = (name: string) =>
-  /^(.+)\.car(?:\.zst)?$/.exec(name)?.[1];
 
 const ignoreEnoent = (e: unknown) => {
   if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -283,16 +280,27 @@ async function packedSize(path: string, size: number): Promise<number> {
   }
 }
 
+/** Returns the hash of the CAR that the copy was checked against. */
 async function runPack(car: string, to: string, signal?: AbortSignal) {
   const child = fork(
     fileURLToPath(new URL("./pack-car.ts", import.meta.url)),
     ["pack", car, to],
     { signal, stdio: ["ignore", "ignore", "pipe", "ipc"] },
   );
+  let sha256: string | undefined;
   let stderr = "";
-  child.stderr!.on("data", (chunk) => (stderr += chunk));
-  const [code] = await once(child, "close");
-  if (code !== 0) throw new Error(`Packing ${car} failed: ${stderr}`);
+  await new Promise<void>((resolve, reject) => {
+    // Once it runs, wait for its end: until then it can still write.
+    child.on("error", (error) => {
+      stderr += String(error);
+      if (!child.pid) reject(error);
+    });
+    child.on("close", () => resolve());
+    child.on("message", (message) => (sha256 = String(message)));
+    child.stderr?.on("data", (chunk) => (stderr += chunk));
+  });
+  if (!sha256) throw new Error(`Packing ${car} failed: ${stderr}`);
+  return sha256;
 }
 
 /**
@@ -322,9 +330,12 @@ export async function packCar(
     return;
   const stagePath = join(carsDir, `.tmp-${randomUUID()}.car.zst`);
   try {
-    await runPack(car, stagePath, signal);
-    await rename(stagePath, car + ".zst");
+    const sha256 = await runPack(car, stagePath, signal);
+    const older = await packedOf(carsDir, cid);
+    const packed = join(carsDir, `${cid}.${sha256}.car.zst`);
+    await rename(stagePath, packed);
     await fsyncDir(carsDir);
+    for (const { path } of older) if (path !== packed) await unlink(path);
   } finally {
     await unlink(stagePath).catch(() => {});
   }
@@ -333,30 +344,26 @@ export async function packCar(
   await unlink(car);
 }
 
-const isDamaged = (error: unknown) =>
-  error instanceof InvalidCar ||
-  /^(ZSTD_|Z_|ERR_TRAILING_JUNK)/.test(
-    String((error as NodeJS.ErrnoException).code),
-  );
+const packedOf = async (carsDir: string, cid: string) =>
+  (await packedCars(carsDir)).filter((packed) => packed.cid === cid);
 
 /**
- * Reads a packed CAR to its end, against its own checksum. That is enough to
- * delete CARs which this one replaces, but not ZIPs that only it still has.
+ * Reads a packed CAR to its end and compares it with the CAR it was made of.
+ * That is enough to delete CARs which this one replaces. ZIPs that only it still
+ * has are deleted after the CLI has checked the unpacked CAR.
  */
 export async function packedCarIntact(work: string, cid: string) {
   assertSafeCid(cid);
-  const path = join(work, "cars", cid + ".car");
-  if (await lstatOrNull(path)) return false;
-  if (!(await lstatOrNull(path + ".zst"))?.isFile()) return false;
-  try {
-    await readPacked(path + ".zst", async (body) => {
-      for await (const _ of body);
-    });
-    return true;
-  } catch (error) {
-    if (isDamaged(error)) return false;
-    throw error;
-  }
+  const carsDir = await ensureCarsDir(work);
+  if (await lstatOrNull(join(carsDir, cid + ".car"))) return false;
+  for (const packed of await packedOf(carsDir, cid))
+    try {
+      await readPacked(packed);
+      return true;
+    } catch (error) {
+      if (!(error instanceof DamagedCar)) throw error;
+    }
+  return false;
 }
 
 async function unpackCar(
@@ -366,22 +373,23 @@ async function unpackCar(
   minFreeBytes = DEFAULT_MIN_FREE_BYTES,
 ) {
   const car = join(carsDir, cid + ".car");
-  const packed = await lstatOrNull(car + ".zst");
-  if (!packed?.isFile()) return null;
-  const tempPath = join(carsDir, `.tmp-${randomUUID()}.car`);
-  try {
-    await unpackTo(car + ".zst", tempPath, minFreeBytes);
-    await commitValidatedCar(carsDir, tempPath, car, cid, cli);
-  } catch (error) {
-    if (isDamaged(error)) return null;
-    if (error instanceof NoRoom)
-      throw new NoSpace(error.free, undefined, `Cannot unpack CAR ${cid}`);
-    throw error;
-  } finally {
-    await unlink(tempPath).catch(() => {});
+  for (const packed of await packedOf(carsDir, cid)) {
+    const tempPath = join(carsDir, `.tmp-${randomUUID()}.car`);
+    try {
+      await readPacked(packed, { path: tempPath, minFreeBytes });
+      await commitValidatedCar(carsDir, tempPath, car, cid, cli);
+    } catch (error) {
+      if (error instanceof DamagedCar || error instanceof InvalidCar) continue;
+      if (error instanceof NoRoom)
+        throw new NoSpace(error.free, undefined, `Cannot unpack CAR ${cid}`);
+      throw error;
+    } finally {
+      await unlink(tempPath).catch(() => {});
+    }
+    await unlink(packed.path);
+    return car;
   }
-  await unlink(car + ".zst");
-  return car;
+  return null;
 }
 
 async function downloadCarFromGateway(

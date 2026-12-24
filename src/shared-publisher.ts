@@ -1,7 +1,6 @@
 import { publicationStorage } from "./build-space.ts";
 import {
   downloadBaseline,
-  cachedCid,
   localBaseline,
   packCar,
   packedCarIntact,
@@ -13,6 +12,7 @@ import {
   pruneCars,
   recordsIn,
 } from "./car-cache.ts";
+import { cachedCid } from "./pack-car.ts";
 import { createHash } from "node:crypto";
 import {
   copyFile,
@@ -1500,7 +1500,7 @@ export function sharedPublisher(deps: {
             now,
             effectiveDryRun: false,
           });
-          if (packing || !deps.mayPackCars?.()) return;
+          if (packing) return;
           packing = true;
           try {
             for (const name of await listDir(join(work, "cars"))) {
@@ -1509,9 +1509,8 @@ export function sharedPublisher(deps: {
               if (!cid || !name.endsWith(".car") || !catalog.hasCid(cid))
                 continue;
               await checkCleanup(assignment);
-              const { garbageCollection } = await deps.load();
-              if (!garbageCollectionConfig({ garbageCollection }).packCars)
-                return;
+              if (!garbageCollectionConfig(await deps.load()).packCars) return;
+              if (!deps.mayPackCars?.()) return;
               const { cli } = await deps.resolve();
               await packCar(
                 work,

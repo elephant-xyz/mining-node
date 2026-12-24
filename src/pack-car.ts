@@ -6,6 +6,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { lstat, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
 import { dirname, join } from "node:path";
+import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { fsyncDir } from "./artifact-store.ts";
@@ -47,28 +48,56 @@ async function* withFreeSpace(
   }
 }
 
-/** Reads a packed file to its end. A torn or damaged one ends in an error. */
-export const readPacked = (
-  path: string,
-  use: (body: AsyncIterable<Buffer>) => Promise<void>,
-) =>
-  pipeline(
-    createReadStream(path, { highWaterMark: CHUNK_BYTES }),
-    // A damaged header can hide the checksum, which is then left over.
-    createZstdDecompress({
-      chunkSize: CHUNK_BYTES,
-      rejectGarbageAfterEnd: true,
-    }),
-    use,
-  );
+// The name has the hash of the CAR, because damage can get past zstd's checksum.
+const PACKED_RE = /^([^.]+)\.([0-9a-f]{64})\.car\.zst$/;
 
-export const unpackTo = (packed: string, path: string, minFreeBytes: number) =>
-  readPacked(packed, (body) =>
-    pipeline(
-      withFreeSpace(body, dirname(path), minFreeBytes),
-      createWriteStream(path, { flags: "wx", flush: true }),
-    ),
-  );
+/** The CID of a cached CAR, packed or not. */
+export const cachedCid = (name: string) =>
+  (PACKED_RE.exec(name) ?? /^([^.]+)\.car$/.exec(name))?.[1];
+
+export class DamagedCar extends Error {}
+
+/** The packed copies in a folder. Links and anything else are left out. */
+export async function packedCars(carsDir: string) {
+  return (await readdir(carsDir, { withFileTypes: true })).flatMap((entry) => {
+    const [, cid, sha256] = PACKED_RE.exec(entry.name) ?? [];
+    return cid && entry.isFile()
+      ? [{ cid, sha256, path: join(carsDir, entry.name) }]
+      : [];
+  });
+}
+
+type PackedCar = { sha256: string; path: string };
+
+/** Reads a packed CAR to its end. It fails if that is not the original. */
+export async function readPacked(
+  { path, sha256 }: PackedCar,
+  to?: { path: string; minFreeBytes: number },
+) {
+  const hash = createHash("sha256");
+  await pipeline(
+    createReadStream(path, { highWaterMark: CHUNK_BYTES }),
+    createZstdDecompress({ chunkSize: CHUNK_BYTES }),
+    async function* (body: AsyncIterable<Buffer>) {
+      for await (const chunk of body) {
+        hash.update(chunk);
+        yield chunk;
+      }
+    },
+    async function* (body: AsyncIterable<Buffer>) {
+      yield* to ? withFreeSpace(body, dirname(to.path), to.minFreeBytes) : body;
+    },
+    to
+      ? createWriteStream(to.path, { flags: "wx", flush: true })
+      : new Writable({ write: (_chunk, _encoding, done) => done() }),
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (/^(ZSTD_|Z_)/.test(String(error.code)))
+      throw new DamagedCar(`${path}: ${error.message}`);
+    throw error;
+  });
+  if (hash.digest("hex") !== sha256)
+    throw new DamagedCar(`${path} does not hold the original CAR`);
+}
 
 /** Writes a compressed copy to the disk and proves that it gives the same bytes. */
 async function pack(car: string, path: string) {
@@ -91,35 +120,43 @@ async function pack(car: string, path: string) {
       withFreeSpace(body, dirname(path), PACK_MIN_FREE_BYTES),
     createWriteStream(path, { flags: "wx", flush: true }),
   );
-  const copy = createHash("sha256");
-  await readPacked(path, async (body) => {
-    for await (const chunk of body) copy.update(chunk);
-  });
-  if (copy.digest("hex") !== original.digest("hex"))
-    throw new Error(`The packed copy of ${car} differs from it`);
+  const sha256 = original.digest("hex");
+  await readPacked({ path, sha256 });
+  return sha256;
 }
+
+const folders = async (path: string) =>
+  (await readdir(path, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => join(path, entry.name));
 
 /** Unpacks the CARs of all groups under `publish-shared`. */
 async function unpackAll(root: string) {
   let left = 0;
-  for (const name of await readdir(root, { recursive: true })) {
-    if (!/(^|\/)cars\/[^./][^/]*\.car\.zst$/.test(name)) continue;
-    const packed = join(root, name);
-    const car = packed.slice(0, -4);
-    const temp = car + ".unpacking";
-    try {
-      await rm(temp, { force: true });
-      await unpackTo(packed, temp, PACK_MIN_FREE_BYTES);
-      await rename(temp, car);
-      await fsyncDir(dirname(car));
-      await unlink(packed);
-      console.log("Unpacked", car);
-    } catch (error) {
-      left++;
-      await rm(temp, { force: true });
-      console.error("Still packed:", packed, String(error));
+  for (const county of await folders(root))
+    for (const group of await folders(county)) {
+      const carsDir = join(group, "cars");
+      if (!(await folders(group)).includes(carsDir)) continue;
+      for (const packed of await packedCars(carsDir)) {
+        const car = join(carsDir, packed.cid + ".car");
+        const temp = car + ".unpacking";
+        try {
+          await rm(temp, { force: true });
+          await readPacked(packed, {
+            path: temp,
+            minFreeBytes: PACK_MIN_FREE_BYTES,
+          });
+          await rename(temp, car);
+          await fsyncDir(carsDir);
+          await unlink(packed.path);
+          console.log("Unpacked", car);
+        } catch (error) {
+          left++;
+          await rm(temp, { force: true });
+          console.error("Still packed:", packed.path, String(error));
+        }
+      }
     }
-  }
   console.log(left ? `${left} CARs are still packed` : "No CAR is packed");
   return left;
 }
@@ -130,8 +167,8 @@ if (import.meta.main) {
     // Nobody would use the copy if the node is gone.
     process.once("disconnect", () => process.exit(1));
     setPriority(os.priority.PRIORITY_LOW);
-    await pack(from, to);
-    process.exit();
+    const sha256 = await pack(from, to);
+    process.send!(sha256, () => process.exit());
   } else if (command === "unpack" && from) {
     if (await unpackAll(from)) process.exitCode = 1;
   } else {
