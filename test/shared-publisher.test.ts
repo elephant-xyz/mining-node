@@ -2817,6 +2817,23 @@ test(
   },
 );
 
+/** A plan in which one dataset feeds a transform for each of `groups`. */
+const groupsPlanReport = (groups: string[]) => ({
+  command: "prepare",
+  operation: "plan",
+  input: { state: "AZ", county: "pinal", data_groups: groups },
+  version: 1,
+  config_commit: COMMIT_A,
+  sources: {
+    assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+  },
+  datasets: { parcels: { sources: ["assessor"] } },
+  transforms: Object.fromEntries(
+    groups.map((g) => [groupKey(g), { dataset: "parcels" }]),
+  ),
+  publications: Object.fromEntries(groups.map((g) => [g, [groupKey(g)]])),
+});
+
 test("in-process publishConcurrency caps simultaneous SharedPublisher builds across direct runs (default 6, override, reload, false) without holding work locks or blocking unchanged runs", async (t) => {
   const { root, listPath } = await tmpRoot(
     t,
@@ -2833,23 +2850,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
     "Business",
     "Hoa",
   ];
-  const tidOf = (g: string) => g.toLowerCase().replace(/\s+/g, "_");
-  const report = {
-    command: "prepare",
-    operation: "plan",
-    input: { state: "AZ", county: "pinal", data_groups: groups },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcels: { sources: ["assessor"] } },
-    transforms: Object.fromEntries(
-      groups.map((g) => [tidOf(g), { dataset: "parcels" }]),
-    ),
-    publications: Object.fromEntries(groups.map((g) => [g, [tidOf(g)]])),
-  };
-  const baseFake = fakePublishCli(report);
+  const baseFake = fakePublishCli(groupsPlanReport(groups));
   const pinal: CanonicalCounty = {
     state: "AZ",
     county: "pinal",
@@ -2926,7 +2927,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
         root,
         county: pinal,
         publicationGroup: g,
-        transformId: tidOf(g),
+        transformId: groupKey(g),
         runId,
         recordKey: `p-${runId}`,
         payload: `zip-${g}-${runId}`,
@@ -2972,7 +2973,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   // only the 2 active builds should hold locks across the 4 running groups.
   let locked = 0;
   for (const g of groups.slice(0, 4)) {
-    const work = join(root, "publish-shared", "04021", tidOf(g));
+    const work = join(root, "publish-shared", "04021", groupKey(g));
     try {
       const unlock = await lock(work);
       await unlock();
@@ -3027,27 +3028,11 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   const large = ["Mortgage", "Permit"];
   const small = ["County", "Tax", "Sales History"];
   const groups = [...large, ...small];
-  const tidOf = (g: string) => g.toLowerCase().replace(/\s+/g, "_");
-  const report = {
-    command: "prepare",
-    operation: "plan",
-    input: { state: "AZ", county: "pinal", data_groups: groups },
-    version: 1,
-    config_commit: COMMIT_A,
-    sources: {
-      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
-    },
-    datasets: { parcels: { sources: ["assessor"] } },
-    transforms: Object.fromEntries(
-      groups.map((g) => [tidOf(g), { dataset: "parcels" }]),
-    ),
-    publications: Object.fromEntries(groups.map((g) => [g, [tidOf(g)]])),
-  };
-  const baseFake = fakePublishCli(report);
+  const baseFake = fakePublishCli(groupsPlanReport(groups));
   const built: string[] = [];
   const uploading = new Map<string, () => void>();
   const groupOf = (path: string) =>
-    groups.map(tidOf).find((g) => path.includes(`/${g}/`))!;
+    groups.map(groupKey).find((g) => path.includes(`/${g}/`))!;
   const cli: Cli = async (args, timeout, env) => {
     if (args[0] === "upload" && args[1].endsWith(".car")) {
       const g = groupOf(args[1]);
@@ -3057,46 +3042,27 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
     const result = await baseFake.cli(args, timeout, env);
     if (args[0] === "export-tables") {
       const g = groupOf(args[1]);
-      // A sparse file: 6 GB, as a mortgage CAR has at least.
-      if (large.map(tidOf).includes(g)) await truncate(args[1], 6e9);
+      // Sparse, but above the size boundary.
+      if (large.map(groupKey).includes(g)) await truncate(args[1], 6e9);
       built.push(g);
     }
     return result;
   };
-  const makeCfg = (publishConcurrency: number | false) =>
-    readConfig(
-      JSON.stringify({
-        nodeId: "studio",
-        storage: { provider: "filesystem", root },
-        garbageCollection: { enabled: false },
-        // One build at a time: any upload that took its place would show.
-        publishConcurrency,
-        counties: {
-          pinal: {
-            enabled: true,
-            owner: "studio",
-            state: "AZ",
-            fips: "04021",
-            hosts: ["assessor.pinal.example.org"],
-            dataGroups: groups,
-            sources: { assessor: { list: listPath } },
-            publish: HOURLY_LIVE,
-          },
-        },
-      }),
-    );
-  let cfg = makeCfg(1);
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  const node = await setupSharedNode(
     root,
-    gate: openGate,
-    resolve: async () => ({ cli, version: "2.11.0-test" }),
-    atlas: fakeAtlas().atlas,
-  });
-  t.after(() => runtime.close());
-  const h = createRuntimeHarness(
-    runtime.definitions as unknown as ServiceDef[],
+    "pinal",
+    pinalCountyCfg(listPath, HOURLY_LIVE, { dataGroups: groups }),
+    cli,
+    undefined,
+    fakeAtlas().atlas,
+    async () => cfg,
+    undefined,
+    // One build at a time: any upload that took its place would show.
+    { publishConcurrency: 1, garbageCollection: { enabled: false } },
   );
-  markMigrated(root, PINAL);
+  let { cfg } = node;
+  const { h, runtime } = node;
+  t.after(() => runtime.close());
   // One pass of the fleet, with the publishers it starts left running.
   const runs = new Map<string, Promise<void>>();
   const pass = async () => {
@@ -3126,7 +3092,7 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
       root,
       county: PINAL,
       publicationGroup: g,
-      transformId: tidOf(g),
+      transformId: groupKey(g),
       runId: "run-1",
       recordKey: "p-1",
       payload: `zip-${g}`,
@@ -3156,7 +3122,7 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   assert.deepEqual([...uploading.keys()], ["mortgage"]);
 
   // The opt-out frees the uploads as well.
-  cfg = makeCfg(false);
+  cfg = { ...cfg, publishConcurrency: false };
   await pass();
   await until(() => uploading.size === 2, "the second large file waited");
   uploading.get("mortgage")!();

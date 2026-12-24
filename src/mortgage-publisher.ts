@@ -251,10 +251,14 @@ export function mortgagePublisher(deps: {
         "finish",
         async ({ o, clients, work }) => {
           // The block as it is now: a run can outlast a switch to a dry run or off.
-          const cfg = await deps.load();
-          const current = cfg.counties[c.county];
-          const now = !current?.prepare ? current?.publish : undefined;
-          if (!now?.enabled) throw new Blocked("publishing was turned off");
+          const load = async () => {
+            const cfg = await deps.load();
+            const current = cfg.counties[c.county];
+            const now = !current?.prepare ? current?.publish : undefined;
+            if (!now?.enabled) throw new Blocked("publishing was turned off");
+            return { cfg, now };
+          };
+          const { cfg, now } = await load();
           const saved = await readLast(work);
           const last = s.last
             ? { ...s.last, keys: saved?.keys, cids: saved?.cids }
@@ -262,6 +266,11 @@ export function mortgagePublisher(deps: {
           const done = await finish({
             ...publicationStorage(cfg.garbageCollection),
             limitUpload: deps.limitUpload,
+            beforeUpload: async () => {
+              attemptSignal?.throwIfAborted();
+              if ((await load()).now.dryRun)
+                throw new Blocked("publishing was switched to a dry run");
+            },
             ...o,
             ...clients,
             repo: c.publish.atlasRepo,

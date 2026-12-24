@@ -18,7 +18,10 @@ export async function withBuildSpace<T>(
   const { dev } = await stat(work);
   const needed = estimatedBytes + reserveGB * 1e9;
   while (true) {
+    const before = released;
     const { bavail, bsize } = await statfs(work);
+    // Files and reservations changed in the meantime: measure again.
+    if (before !== released) continue;
     const free = bavail * bsize;
     const reserved = reservations.get(dev) ?? 0;
     if (

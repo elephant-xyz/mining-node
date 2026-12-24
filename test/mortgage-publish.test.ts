@@ -876,6 +876,66 @@ test("a finished backfill is covered by a publish, not by an empty build", async
   }
 });
 
+test("a publish that waited for its upload does not upload once it was turned off or aborted", async (t) => {
+  for (const change of ["off", "dry-run", "aborted"]) {
+    const { root, store, source } = await setup();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { cli, calls } = fakeCli();
+    const publish = {
+      enabled: true,
+      onBackfillEnd: true,
+      atlasRepo: "elephant-xyz/atlas",
+      dryRun: false,
+      concurrency: 1,
+      allowReplace: false,
+      timeoutMs: 300000,
+      package: source,
+    };
+    const c = {
+      county: "duval",
+      state: "FL",
+      owner: "studio",
+      dataGroup: "Mortgage",
+      publish,
+    } as unknown as PublishCounty;
+    let current = c;
+    const attempt = new AbortController();
+    const publisher = mortgagePublisher({
+      store,
+      root,
+      load: async () => ({ counties: { duval: current } }) as never,
+      resolveCli: testCli,
+      clients: () => ({
+        cli,
+        atlas: {
+          ...noPage,
+          propose: async () => assert.fail("proposed after " + change),
+        },
+      }),
+      limitUpload: (_car, upload) => {
+        if (change === "aborted") attempt.abort();
+        else
+          current = {
+            ...c,
+            publish: {
+              ...c.publish,
+              ...(change === "off" ? { enabled: false } : { dryRun: true }),
+            },
+          };
+        return upload();
+      },
+    });
+    const ctx = {
+      ...fakeContext("duval"),
+      request: () => ({ attemptCompletedSignal: attempt.signal }),
+    };
+    await handlersOf(publisher).nudge(ctx, { c, backfill: "initial" });
+    const status = ctx.state.get("status") as PublisherStatus;
+    assert.equal(status.stage, change === "aborted" ? "failed" : "blocked");
+    assert.ok(!calls.some((call) => call.args[0] === "upload"));
+  }
+});
+
 // The real chain on real Duval PDFs. Needs elephant-cli 2.2+ with OCR and Seedless
 // Mortgage hashing, the built county-scripts
 // mortgage package and a directory of archived Duval documents:

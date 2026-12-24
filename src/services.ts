@@ -1479,9 +1479,7 @@ export function services(
             publishCandidates,
             // Passes of earlier releases journaled no limit: it was 3.
             publishLimit === undefined
-              ? cfg.publishConcurrency === false
-                ? null
-                : (cfg.publishConcurrency ?? 3)
+              ? resolvePublishConcurrency(cfg.publishConcurrency ?? 3)
               : publishLimit,
           );
         // Trailing cli-configurations auto-refresh & unattended legacy migration.

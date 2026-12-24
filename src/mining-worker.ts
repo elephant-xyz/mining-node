@@ -333,7 +333,10 @@ export function miningWorker(deps: {
                       deps.root,
                       c,
                       resolve,
-                      () => deps.verify(c),
+                      async () => {
+                        attemptSignal?.throwIfAborted();
+                        await deps.verify(c);
+                      },
                       deps.atlas,
                       undefined,
                       await deps.publicationStorage?.(),

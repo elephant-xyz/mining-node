@@ -1028,6 +1028,7 @@ export async function finish(
     allowReplace?: boolean;
     last?: Last;
     atlas: AtlasClient;
+    beforeUpload?: () => Promise<void>;
   },
 ): Promise<Finished> {
   const path = `counties/${o.state}/${o.county}.json`;
@@ -1067,8 +1068,10 @@ export async function finish(
     car: a.car,
     tablesDir: a.tables!,
     outDir: out,
+    beforeUpload: o.beforeUpload,
     limitUpload: o.limitUpload,
   });
+  await o.beforeUpload?.();
   const url = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${groupKey(o.dataGroup)}-${o.state.toLowerCase()}-${o.county}`,
