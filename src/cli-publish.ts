@@ -110,6 +110,7 @@ type CarDelta = {
   preserved: number;
   duplicates?: number;
   outranked?: number;
+  protected?: number;
 };
 
 export async function buildGroupCar(o: {
@@ -124,6 +125,9 @@ export async function buildGroupCar(o: {
   incremental?: {
     identity: string[];
     base?: CarBase;
+    // What a CAR that replaces its ZIPs must account for: the records in the
+    // base, at least, and the changed ZIPs. A rebuilt base brings its own.
+    inputs?: { records: number; changes: number };
     manifest?: { county: string; group: string };
   };
 }) {
@@ -133,7 +137,6 @@ export async function buildGroupCar(o: {
     return res.report;
   };
   const car = join(o.outDir, `${o.county}-${o.groupKey}.car`);
-  const tablesDir = join(o.outDir, "tables");
   const { incremental } = o;
   const rebuilt = incremental?.base?.rebuilt;
   // A later pass may take the CAR above for the published one, so this one
@@ -212,28 +215,52 @@ export async function buildGroupCar(o: {
     // source the manifest ranks lower. It refuses any other pair with one key,
     // except a change to a record of unknown source: that one it leaves out as
     // `protected`, which is a loss here.
-    if (rebuilt) {
+    const expected = rebuilt ?? incremental.inputs;
+    if (expected) {
       const packed = hash.packed ?? 0;
       const changes = Math.min(hash.properties ?? 0, packed);
-      if (changes < rebuilt.changes)
+      if (changes < expected.changes)
         throw new Blocked(
-          `The rebuilt CAR took ${changes} of ${rebuilt.changes} changed records; nothing was published`,
+          `The CAR took ${changes} of ${expected.changes} changed records; nothing was published`,
         );
-      const inputs = rebuilt.records + packed;
+      const inputs = expected.records + packed;
       const accounted =
         delta.total +
         delta.updated +
         delta.unchanged +
         (delta.duplicates ?? 0) +
         (delta.outranked ?? 0);
-      if (accounted !== inputs)
+      if (rebuilt ? accounted !== inputs : accounted < inputs)
         throw new Blocked(
-          `The rebuilt CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
+          `The CAR accounts for ${accounted} of ${inputs} records; nothing was published`,
+        );
+      if (delta.protected)
+        throw new Blocked(
+          `The CAR leaves out ${delta.protected} changed records, because the source of the records they would replace is unknown; nothing was published`,
         );
     }
   }
   if (rebuilt) await rename(output, car);
 
+  const exported = await exportGroupCar({ ...o, car });
+  if (incremental && exported.entry.cid !== report.root)
+    throw Error("export-tables changed the validated CAR root");
+  return { ...exported, records: delta?.total, delta };
+}
+
+/** Writes the tables of a finished CAR and its entry on the Atlas page. */
+export async function exportGroupCar(o: {
+  cli: Cli;
+  car: string;
+  outDir: string;
+  state: string;
+  county: string;
+  fips: string;
+  groupKey: string;
+  page: CountyPage | null;
+}) {
+  const { car } = o;
+  const tablesDir = join(o.outDir, "tables");
   const atlasPage = join(
     o.outDir,
     "atlas",
@@ -246,7 +273,7 @@ export async function buildGroupCar(o: {
   });
   if (o.page)
     await writeFile(atlasPage, JSON.stringify(o.page, null, 2) + "\n");
-  await run("export-tables", [
+  const res = await o.cli([
     "export-tables",
     car,
     "--output",
@@ -262,6 +289,7 @@ export async function buildGroupCar(o: {
     "--fips",
     o.fips,
   ]);
+  if (!res.ok) throw Error("export-tables failed: " + short(res.report));
   const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
   if (o.page?.groups) {
     for (const [otherKey, otherEntry] of Object.entries(o.page.groups)) {
@@ -272,9 +300,7 @@ export async function buildGroupCar(o: {
   }
   const entry = updated.groups?.[o.groupKey];
   if (!entry?.cid) throw Error(`export-tables wrote no ${o.groupKey} group`);
-  if (incremental && entry.cid !== report.root)
-    throw Error("export-tables changed the validated CAR root");
-  return { car, tablesDir, updated, entry, records: delta?.total, delta };
+  return { car, tablesDir, updated, entry };
 }
 
 export function formatGroupPr(o: {
