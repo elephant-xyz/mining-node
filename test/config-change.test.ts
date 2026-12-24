@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { and, asc, eq, getTableName, max } from "drizzle-orm";
+import { and, asc, eq, getTableName, inArray, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
@@ -432,14 +432,15 @@ test("a changed script repeats nothing that is finished and gives failed work an
   await adoptConfig(db, under(B), sacramento);
 
   assert.deepEqual(statuses(db, B), {
-    county: { 1: "completed", 2: "completed", 6: "ready", 7: "ready" },
+    // A failed step stays a due retry, which waits less than an old reject.
+    county: { 1: "completed", 2: "completed", 6: "ready", 7: "failed" },
     tax: { 1: "completed", 2: "ready", 6: "ready", 7: "skipped" },
     permits: { 3: "completed" },
   });
   const retried = db
     .select()
     .from(steps)
-    .where(eq(steps.status, "ready"))
+    .where(inArray(steps.status, ["ready", "failed"]))
     .all()
     .filter((s) => s.attempts);
   assert.equal(retried.length, 3);

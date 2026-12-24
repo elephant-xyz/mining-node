@@ -55,6 +55,7 @@ import {
 import { lock, short } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
+  publicationSlotKey,
   validateHandoffInput,
 } from "./publication-handoff.ts";
 import type { ResolveCli } from "./publish-run.ts";
@@ -163,6 +164,9 @@ type TransformResult =
       diagnostics?: string;
     };
 
+/** An old reject can work now, but must not replace a newer answer's output. */
+const SUPERSEDED: TransformResult = { kind: "skipped", reason: "SUPERSEDED" };
+
 type StepResult = {
   step: PlannedTransform;
   result: GuardedOutcome<TransformResult>;
@@ -203,41 +207,68 @@ function activeTransforms(db: CountyDb | Tx, plan: CountyPlan) {
   );
 }
 
-/** Which steps can run at `now`: new ones first, then retries that are due. */
-const runnableAt = (now: number) => [
-  eq(steps.status, "ready"),
-  eq(steps.status, "running"),
+const queued = [eq(steps.status, "ready"), eq(steps.status, "running")];
+const dueRetries = (now: number) => [
   and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
   and(eq(steps.status, "failed"), lte(steps.nextRetryAt, now)),
 ];
 
-/** The next record for these transforms: new ones first, then due retries. */
+/** Which steps can run at `now`. */
+const runnableAt = (now: number) => [...queued, ...dueRetries(now)];
+
+/**
+ * Never tried, or just asked for by an operator. A config change makes old
+ * rejects ready again too. The partial index needs this text.
+ */
+const isNew = sql`${steps.status} = 'ready' AND (${steps.attempts} = 0 OR ${steps.reprocessedAt} = ${steps.updatedAt})`;
+
+/**
+ * The next record for these transforms: new ones first, longest waiting first,
+ * then old rejects. Due retries go last, except that one goes first while none
+ * is running: it must not wait for a long queue, nor hold up the queue if it
+ * keeps failing.
+ */
 function firstRecord(
   db: CountyDb,
   { configCommit }: CountyPlan,
   transforms: PlannedTransform[],
   now: number,
   taken: string[],
+  retrying: boolean,
 ) {
+  const queue = [isNew, ...queued];
+  const retries = dueRetries(now);
   // One small query per status and transform, so each is a plain index lookup.
-  for (const runnable of runnableAt(now))
-    for (const { consumerId } of transforms) {
-      const record = db
-        .select({ archiveId: records.archiveId, runs: records.runs })
-        .from(steps)
-        .innerJoin(records, eq(records.archiveId, steps.archiveId))
-        .where(
-          and(
-            eq(steps.configCommit, configCommit),
-            eq(steps.consumerId, consumerId),
-            runnable,
-            notInArray(steps.archiveId, taken),
-          ),
-        )
-        .limit(1)
-        .get();
-      if (record) return record;
-    }
+  for (const runnable of retrying
+    ? [...queue, ...retries]
+    : [...retries, ...queue]) {
+    // Any other order would keep SQLite off the partial index.
+    const rank = runnable === isNew ? sql`${steps}.rowid` : steps.nextRetryAt;
+    const [next] = transforms
+      .flatMap(({ consumerId }) =>
+        db
+          .select({
+            archiveId: records.archiveId,
+            runs: records.runs,
+            rank: sql<number>`coalesce(${rank}, 0)`.mapWith(Number),
+          })
+          .from(steps)
+          .innerJoin(records, eq(records.archiveId, steps.archiveId))
+          .where(
+            and(
+              eq(steps.configCommit, configCommit),
+              eq(steps.consumerId, consumerId),
+              runnable,
+              notInArray(steps.archiveId, taken),
+            ),
+          )
+          .orderBy(rank)
+          .limit(1)
+          .all(),
+      )
+      .sort((a, b) => a.rank - b.rank);
+    if (next) return { archiveId: next.archiveId, runs: next.runs };
+  }
 }
 
 /**
@@ -256,6 +287,7 @@ export function nextRecords(
   const found = new Map<string, { archiveId: string; runs: number }>();
   const taken = () => [...running, ...killed, ...found.keys()];
   const active = activeTransforms(db, plan);
+  const consumerIds = active.map((t) => t.consumerId);
   const waiting = Map.groupBy(active, (t) => t.datasetId);
   while (found.size < limit && waiting.size) {
     const busy = new Map(
@@ -263,11 +295,13 @@ export function nextRecords(
         .select({
           datasetId: steps.datasetId,
           records: countDistinct(steps.archiveId),
+          retrying: sql<number>`max(${steps.status} = 'failed')`,
         })
         .from(steps)
         .where(
           and(
             inArray(steps.archiveId, [...running, ...found.keys()]),
+            inArray(steps.consumerId, consumerIds),
             // The + keeps SQLite off steps_progress, as in updateCatchUp().
             sql`+${steps.configCommit} = ${plan.configCommit}`,
             or(...runnableAt(now)),
@@ -275,14 +309,21 @@ export function nextRecords(
         )
         .groupBy(steps.datasetId)
         .all()
-        .map((row) => [row.datasetId, row.records]),
+        .map((row) => [row.datasetId, row]),
     );
     // ponytail: a tie goes to the first in the manifest. With more datasets
     // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
     const [datasetId] = [...waiting.keys()].sort(
-      (a, b) => (busy.get(a) ?? 0) - (busy.get(b) ?? 0),
+      (a, b) => (busy.get(a)?.records ?? 0) - (busy.get(b)?.records ?? 0),
     );
-    const next = firstRecord(db, plan, waiting.get(datasetId)!, now, taken());
+    const next = firstRecord(
+      db,
+      plan,
+      waiting.get(datasetId)!,
+      now,
+      taken(),
+      !!busy.get(datasetId)?.retrying,
+    );
     if (next) found.set(next.archiveId, next);
     else waiting.delete(datasetId);
   }
@@ -368,10 +409,11 @@ async function transformRecord(
   deps: Deps,
   { c, plan }: FeederInput,
   record: RecordRow,
-  { datasetId, transformId, publicationGroup, redoRun }: PlannedTransform,
+  step: PlannedTransform,
   checkOwner: () => Promise<void>,
 ): Promise<TransformResult> {
   const { archiveId } = record;
+  const { datasetId, transformId, publicationGroup, redoRun } = step;
   const workDir = join(
     deps.root,
     "transform-work",
@@ -464,6 +506,11 @@ async function transformRecord(
     }
     validateValidationReport(v.report, outputZip);
 
+    if (
+      redoRun === undefined &&
+      hasNewerOutput(deps.db(plan.fips), plan.fips, record, step)
+    )
+      return SUPERSEDED;
     await checkOwner();
     // ponytail: transformArtifactKey is deterministic without runId,
     // relying on deterministic CLI ZIP output across crash-replay retries.
@@ -491,6 +538,34 @@ async function transformRecord(
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
     await releaseWorkLock?.().catch(() => {});
   }
+}
+
+/** Whether a later download of the same row already gave this output. */
+function hasNewerOutput(
+  tx: CountyDb | Tx,
+  fips: string,
+  { recordKey, registeredAt, archiveId }: RecordRow,
+  { publicationGroup, datasetId, transformId }: PlannedTransform,
+) {
+  const slotId = publicationSlotKey({
+    fips,
+    publicationGroup,
+    datasetId,
+    transformId,
+    recordKey,
+  });
+  const input = sql`${publications.lineage} ->> 'inputArchiveId'`;
+  return !!tx
+    .select({ one: sql`1` })
+    .from(publications)
+    .innerJoin(records, eq(records.archiveId, input))
+    .where(
+      and(
+        eq(publications.slotId, slotId),
+        sql`(${records.registeredAt}, ${records.archiveId}) > (${registeredAt}, ${archiveId})`,
+      ),
+    )
+    .get();
 }
 
 /** Adds a validated output at the end of its group's list. */
@@ -690,6 +765,13 @@ function storeResults(
             !active.some((a) => a.consumerId === planned.consumerId)
           )
             continue;
+          // Again, as the newer one can have finished meanwhile.
+          if (
+            !redo &&
+            result.value.kind === "completed" &&
+            hasNewerOutput(tx, input.plan.fips, record, planned)
+          )
+            result = { outcome: "ok", value: SUPERSEDED };
           if (result.value.kind === "completed")
             try {
               storeOutput(tx, input, record, planned, result.value, now);
