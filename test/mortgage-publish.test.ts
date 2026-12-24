@@ -884,6 +884,8 @@ test("a publish that waited for its upload does not upload once its settings cha
     { enabled: false },
     { dryRun: true },
     { verificationId: "e2e-1" },
+    // The same change, seen first by a retry of the step.
+    "retried",
     "aborted",
   ]) {
     const { root, store, source } = await setup();
@@ -891,6 +893,8 @@ test("a publish that waited for its upload does not upload once its settings cha
     const { cli, calls } = fakeCli();
     const c = liveDuval(source);
     let current = c;
+    if (change === "retried")
+      current = { ...c, publish: { ...c.publish, verificationId: "e2e-1" } };
     const attempt = new AbortController();
     const publisher = mortgagePublisher({
       store,
@@ -905,8 +909,9 @@ test("a publish that waited for its upload does not upload once its settings cha
         },
       }),
       limitUpload: (_car, upload) => {
-        if (typeof change === "string") attempt.abort();
-        else current = { ...c, publish: { ...c.publish, ...change } };
+        if (change === "aborted") attempt.abort();
+        else if (typeof change === "object")
+          current = { ...c, publish: { ...c.publish, ...change } };
         return upload();
       },
     });
