@@ -292,29 +292,21 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     await h.invoke("HarvestFleet", "studio", "reconcile");
   };
   await h.invoke("HarvestFleet", "studio", "reconcile");
+  const key = "04021~" + gKey;
   const run = () =>
-    h.invoke<SharedPublisherStatus>(
+    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", {});
+  const status = async () =>
+    (await h.invoke<SharedPublisherStatus>(
       "SharedPublisher",
-      "04021~" + gKey,
-      "run",
-      {},
-    );
-  const compact = async (input: SharedCompactInput = {}) => {
-    await h.invoke("SharedPublisher", "04021~" + gKey, "compact", input);
-    return (await h.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      "04021~" + gKey,
+      key,
       "status",
       {},
     ))!;
+  const compact = async (input: SharedCompactInput = {}) => {
+    await h.invoke("SharedPublisher", key, "compact", input);
+    return status();
   };
-  const mined = async () =>
-    (await h.invoke<SharedPublisherStatus>(
-      "SharedPublisher",
-      "04021~" + gKey,
-      "status",
-      {},
-    ))!.mined;
+  const mined = async () => (await status()).mined;
   const seed = async (
     recordKey: string,
     payload: string,
@@ -2591,6 +2583,31 @@ test("compact confirms a merged PR and prunes superseded CARs without building o
   assert.ok(existsSync(pendingZip));
 });
 
+const addUnplanned = (
+  root: string,
+  seeded: Awaited<ReturnType<typeof seedValidatedOutput>>,
+  prefix: string,
+) =>
+  writePublications(
+    root,
+    Array.from({ length: 4000 }, (_, i) => {
+      const producer = { ...seeded.output.producer, transformId: "unplanned" };
+      const inputArchiveId = "s-" + sha256(`${prefix}-${i}`);
+      const location = transformArtifactKey({
+        ...PINAL,
+        ...seeded.output,
+        ...producer,
+        inputArchiveId,
+      });
+      return {
+        ...seeded.output,
+        producer,
+        archive: { ...seeded.output.archive, location },
+        lineage: { ...seeded.output.lineage, inputArchiveId },
+      };
+    }),
+  );
+
 test("compact reclaims superseded CARs and confirmed ZIPs while a group is paused in ingesting without disturbing in-flight ingest", async (t) => {
   const p = await makePublisher(t);
   await p.seed("100", "100=one");
@@ -2610,25 +2627,7 @@ test("compact reclaims superseded CARs and confirmed ZIPs while a group is pause
     payload: "300=three",
     runId: "300=three",
   });
-  writePublications(
-    p.root,
-    Array.from({ length: 4000 }, (_, i) => {
-      const producer = { ...seeded.output.producer, transformId: "unplanned" };
-      const inputArchiveId = "s-" + sha256(`ingest-${i}`);
-      const location = transformArtifactKey({
-        ...PINAL,
-        ...seeded.output,
-        ...producer,
-        inputArchiveId,
-      });
-      return {
-        ...seeded.output,
-        producer,
-        archive: { ...seeded.output.archive, location },
-        lineage: { ...seeded.output.lineage, inputArchiveId },
-      };
-    }),
-  );
+  addUnplanned(p.root, seeded, "ingest");
 
   Reflect.deleteProperty(p.cfg, "garbageCollection");
   const ingesting = await p.run();
@@ -2722,43 +2721,51 @@ test("compact leaves publish status untouched on transient Atlas errors, respect
         (s) => s.to === "HarvestFleet" && s.method === "sharedCompactDone",
       )
       .map((s) => s.input),
-    [
-      { pubKey: "04021~county", lease: 111 },
-      { pubKey: "04021~county", lease: 222 },
-      { pubKey: "04021~county", lease: 333 },
-      { pubKey: "04021~county", lease: 444 },
-      { pubKey: "04021~county", lease: 555 },
-    ],
+    [111, 222, 333, 444, 555].map((lease) => ({
+      pubKey: "04021~county",
+      lease,
+    })),
   );
 });
 
-test("compact and execute keep Atlas client creation inside durable steps, protect missing catalog pending state, and sync activeSlots on closed PR during ingest", async (t) => {
-  // 1. Missing pending_json with an open PR in Restate must fail closed in compact-storage
-  // and never prune the pending CAR.
+test("compact and execute keep Atlas client creation inside durable steps, protect stale/missing catalog state, and sync activeSlots on closed PR during ingest", async (t) => {
+  // 1a. Missing pending_json with an open PR in Restate must fail closed in compact-storage
+  // and leave the entire CAR inventory untouched (including bagustale.car).
   const p = await makePublisher(t);
   keepZips(p.cfg);
   await p.seed("100", "100=one");
   const first = await p.run();
   const db1 = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  const origPending = (
+    db1.prepare("SELECT pending_json FROM meta WHERE id = 1").get() as {
+      pending_json: string;
+    }
+  ).pending_json;
   db1.exec("UPDATE meta SET pending_json = NULL WHERE id = 1");
-  db1.close();
-  // Create a newer unrelated CAR in cars/ so pruneCars would run if expectedProgress allowed missing pending.
   await writeFile(join(p.dir, "cars", "bagustale.car"), "100=one");
+  const beforeMissing = await carNames(p.dir);
   Reflect.deleteProperty(p.cfg, "garbageCollection");
   await p.compact();
-  assert.ok((await carNames(p.dir)).includes(first.pending!.cid));
+  assert.deepEqual(await carNames(p.dir), beforeMissing);
+
+  // 1b. A stale catalog whose pending_json names an earlier CID than Restate must also
+  // fail closed and never prune Restate's newer pending CAR.
+  db1
+    .prepare("UPDATE meta SET pending_json = ? WHERE id = 1")
+    .run(JSON.stringify({ ...JSON.parse(origPending), cid: "baguoldcar" }));
+  db1.close();
+  await p.compact();
+  assert.deepEqual(await carNames(p.dir), beforeMissing);
 
   // 2. Closed PR during a paused ingest after a pin switch clears pending and syncs counts.activeSlots.
   const p2 = await makePublisher(t);
   await p2.seed("100", "100=one");
   const v1 = await p2.run();
   assert.equal(v1.counts.activeSlots, 1);
-  // Remove "100" from the county DB before repinning so "100" is pending-only on COMMIT_B.
   const countyDb = new DatabaseSync(join(p2.root, "counties", "04021.sqlite"));
   countyDb.exec("DELETE FROM publications");
   countyDb.close();
   await p2.repin(COMMIT_B, ["parcel_identifier"]);
-  // Seed 4000 unplanned rows on COMMIT_B so run() switches pin and pauses in stage="ingesting".
   const seeded = await seedValidatedOutput({
     root: p2.root,
     recordKey: "200",
@@ -2767,30 +2774,11 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
     configCommit: COMMIT_B,
     generation: p2.cfg.counties.pinal.generation,
   });
-  writePublications(
-    p2.root,
-    Array.from({ length: 4000 }, (_, i) => {
-      const producer = { ...seeded.output.producer, transformId: "unplanned" };
-      const inputArchiveId = "s-" + sha256(`pin-b-${i}`);
-      const location = transformArtifactKey({
-        ...PINAL,
-        ...seeded.output,
-        ...producer,
-        inputArchiveId,
-      });
-      return {
-        ...seeded.output,
-        producer,
-        archive: { ...seeded.output.archive, location },
-        lineage: { ...seeded.output.lineage, inputArchiveId },
-      };
-    }),
-  );
+  addUnplanned(p2.root, seeded, "pin-b");
   const paused = await p2.run();
   assert.equal(paused.stage, "ingesting");
   assert.equal(paused.pending?.pr, v1.pending!.pr);
   assert.equal(paused.counts.activeSlots, 2);
-  // Closing the pending PR removes the pending-only slot from catalog active_slots while keeping staged "200".
   p2.atlas.setPrStatus(v1.pending!.pr, "closed");
   const afterClose = await p2.compact();
   assert.equal(afterClose.stage, "ingesting");
@@ -2824,30 +2812,8 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   t.after(() => runtime.close());
   await h.invoke("HarvestFleet", "studio", "reconcile");
 
-  // Seed Restate state with a pending PR so check-pending-pr runs without deps.atlas.
   const id = "SharedPublisher::04021~county";
-  const statusBase: SharedPublisherStatus = {
-    groupKey: "county",
-    stage: "published",
-    pinCursor: 1,
-    legacyAdoption: { checked: true },
-    counts: {
-      ingestedWorks: 1,
-      activeSlots: 1,
-      publishedSlots: 0,
-      pendingSlots: 1,
-      uploadedSlots: 1,
-      legacyRecords: 0,
-    },
-    pending: {
-      cid: "bagucid1",
-      pr: "https://github.com/elephant-xyz/atlas/pull/9",
-      snapshotHash: "h1",
-      slotCount: 1,
-      changedCount: 1,
-      proposedAt: 1000,
-    },
-  };
+  const statusBase = first;
   h.stores.set(id, new Map([["status", structuredClone(statusBase)]]));
 
   // Compact with pending PR and missing token must not throw out of the exclusive handler.

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
@@ -576,21 +577,17 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   // Bounded concurrency reaches 4 and marks all 8 entries retired once complete.
   let active = 0;
   let peak = 0;
-  const retired: string[] = [];
-  const track = async (id: string) => {
+  let retired = 0;
+  const track = async () => {
     active++;
     peak = Math.max(peak, active);
     await Promise.resolve();
-    retired.push(id);
+    retired++;
     active--;
   };
-  await catalog.retireTakenZips(
-    (w) => track(w.workId),
-    (name) => track("legacy/" + name),
-    4,
-  );
+  await catalog.retireTakenZips(track, track, 4);
   assert.equal(peak, 4);
-  assert.equal(retired.length, 8);
+  assert.equal(retired, 8);
   assert.equal(catalog.hasTakenZips(), false);
 
   // Also verify retireReplaced bounds concurrency, drains on failure, and keeps failed chunks queued.
@@ -615,22 +612,18 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
     const s = await cat2.computeSnapshotSummary();
     if (ver === 2)
       cat2.carBuilds("scope").record("cid-v2", s.snapshotHash, true);
-    await cat2.recordAttemptFromEffective(
-      {
-        cid: `cid-v${ver}`,
-        snapshotHash: s.snapshotHash,
-        configCommit: commit,
-        slotCount: 6,
-        changedCount: 6,
-      },
-      ver * 1000,
-    );
-    await cat2.commitAttemptToPending(`cid-v${ver}`, `pr/${ver}`, ver * 1000);
-    await cat2.promotePendingToPublished(ver * 1000 + 500, `pr/${ver}`);
+    await cat2.recoverPublishedFromEffective({
+      cid: `cid-v${ver}`,
+      pr: `pr/${ver}`,
+      snapshotHash: s.snapshotHash,
+      configCommit: commit,
+      slotCount: 6,
+      publishedAt: ver * 1000,
+    });
   }
 
   // A malformed replacement row fails before starting deletions, leaving nothing in flight.
-  const corruptDb = new DatabaseSync(catalogDbPath(dir2));
+  const corruptDb = cat2["db"];
   const origJson = corruptDb
     .prepare(
       "SELECT work_id, record_json FROM replaced_works ORDER BY work_id LIMIT 1 OFFSET 1",
@@ -653,7 +646,6 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   corruptDb
     .prepare("UPDATE replaced_works SET record_json = ? WHERE work_id = ?")
     .run(origJson.record_json, origJson.work_id);
-  corruptDb.close();
 
   // Synchronous throw on a sibling drains already-started deletions before rejecting.
   let inFlight = 0;
@@ -664,12 +656,9 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
       () => {
         if (++callIndex === 2) throw Error("boom-replaced");
         inFlight++;
-        return new Promise<void>((resolve) =>
-          setTimeout(() => {
-            inFlight--;
-            resolve();
-          }, 10),
-        );
+        return yieldImmediate().then(() => {
+          inFlight--;
+        });
       },
       3,
     ),
@@ -678,10 +667,10 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   assert.equal(inFlight, 0);
 
   peak = 0;
-  retired.length = 0;
-  await cat2.retireReplaced("cid-v2", (w) => track(w.workId), 3);
+  retired = 0;
+  await cat2.retireReplaced("cid-v2", track, 3);
   assert.equal(peak, 3);
-  assert.equal(retired.length, 6);
+  assert.equal(retired, 6);
   await cat2.retireReplaced(
     "cid-v2",
     async () => assert.fail("already retired"),

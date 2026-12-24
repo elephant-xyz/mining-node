@@ -726,6 +726,7 @@ export function services(
     candidates: PublishCandidate[],
     limit: number | null,
     activeCompacts?: ReadonlySet<string>,
+    compactWaiting?: boolean,
   ) {
     const now = await ctx.date.now();
     const activeKeys = new Set<string>();
@@ -792,7 +793,7 @@ export function services(
       lastDispatched = candidateId(candidate);
     }
     if (lastDispatched !== undefined) ctx.set("publishCursor", lastDispatched);
-    if (deferred) ctx.set("publishDeferred", true);
+    if (deferred || compactWaiting) ctx.set("publishDeferred", true);
     else ctx.clear("publishDeferred");
   }
   const COMPACT_CONCURRENCY = 4;
@@ -802,7 +803,7 @@ export function services(
   async function dispatchCompactions(
     ctx: r.ObjectContext,
     candidates: SharedCandidate[],
-  ): Promise<Set<string>> {
+  ): Promise<{ activeCompacts: Set<string>; waitingOnPublish: boolean }> {
     const now = await ctx.date.now();
     const activeCompacts = new Set<string>();
     const activePublishes = new Set<string>();
@@ -818,42 +819,39 @@ export function services(
         activePublishes.add(key.slice("busy:cli:publish:".length));
       }
     }
-    let active = activeCompacts.size;
     const cursor = await ctx.get<string>("compactCursor");
     const next =
       candidates.findIndex((candidate) => candidate.pubKey === cursor) + 1;
     const ordered = [...candidates.slice(next), ...candidates.slice(0, next)];
     let deferred = false;
+    let waitingOnPublish = false;
     let lastDispatched: string | undefined;
-    for (const candidate of ordered) {
-      const { pubKey, c, plan } = candidate;
+    for (const { pubKey, c, plan } of ordered) {
       if (
         activeCompacts.has(pubKey) ||
         ((await ctx.get<number>("after:compact:" + pubKey)) ?? 0) > now
       )
         continue;
       if (activePublishes.has(pubKey)) {
-        deferred = true;
+        waitingOnPublish = true;
         continue;
       }
-      if (active >= COMPACT_CONCURRENCY) {
+      if (activeCompacts.size >= COMPACT_CONCURRENCY) {
         deferred = true;
         break;
       }
       const lease = now + 86400000;
       ctx.set("busy:cli:compact:" + pubKey, lease);
-      ctx.set("after:compact:" + pubKey, now + COMPACT_INTERVAL_MS);
       ctx
         .objectSendClient(sharedPub, pubKey)
         .compact({ ...sharedInput(c, plan), lease });
       activeCompacts.add(pubKey);
-      active++;
       lastDispatched = pubKey;
     }
     if (lastDispatched !== undefined) ctx.set("compactCursor", lastDispatched);
     if (deferred) ctx.set("compactDeferred", true);
     else ctx.clear("compactDeferred");
-    return activeCompacts;
+    return { activeCompacts, waitingOnPublish };
   }
   const pendingRelease = () => {
     const dir = process.env.MINING_RELEASES;
@@ -1101,11 +1099,7 @@ export function services(
         ): Promise<void> => {
           ctx.clear("busy:cli:publish:" + pubKey);
           if (again) ctx.clear("after:publish:" + pubKey);
-          if (
-            again ||
-            (await ctx.get("publishDeferred")) ||
-            (await ctx.get("compactDeferred"))
-          )
+          if (again || (await ctx.get("publishDeferred")))
             await queueReconcile(ctx);
         },
       ),
@@ -1116,9 +1110,12 @@ export function services(
           { pubKey, lease }: SharedCompactCompletion,
         ): Promise<void> => {
           const key = "busy:cli:compact:" + pubKey;
-          const current = await ctx.get<number>(key);
-          if (lease !== undefined && current !== lease) return;
+          if ((await ctx.get<number>(key)) !== lease) return;
           ctx.clear(key);
+          ctx.set(
+            "after:compact:" + pubKey,
+            (await ctx.date.now()) + COMPACT_INTERVAL_MS,
+          );
           if (
             (await ctx.get("compactDeferred")) ||
             (await ctx.get("publishDeferred"))
@@ -1560,15 +1557,16 @@ export function services(
             if (c.publish?.enabled) {
               for (const publicationGroup of Object.keys(plan.publications)) {
                 const pubKey = sharedPublisherKey(plan.fips, publicationGroup);
+                const candidate = { kind: "shared", pubKey, c, plan } as const;
                 if (
                   compactEnabled &&
                   !c.publish.dryRun &&
                   !c.publish.verificationId &&
                   plan.publicationIdentities?.[publicationGroup]
                 )
-                  compactCandidates.push({ kind: "shared", pubKey, c, plan });
+                  compactCandidates.push(candidate);
                 if (cappedPublish) {
-                  publishCandidates.push({ kind: "shared", pubKey, c, plan });
+                  publishCandidates.push(candidate);
                   continue;
                 }
                 if (
@@ -1578,11 +1576,7 @@ export function services(
                     now
                 )
                   continue;
-                sendSharedPublish(
-                  ctx,
-                  { kind: "shared", pubKey, c, plan },
-                  now,
-                );
+                sendSharedPublish(ctx, candidate, now);
               }
             }
             counties[name] = [
@@ -1661,7 +1655,7 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
-        const activeCompacts = compactEnabled
+        const compaction = compactEnabled
           ? await dispatchCompactions(ctx, compactCandidates)
           : undefined;
         if (cappedPublish)
@@ -1672,7 +1666,8 @@ export function services(
             publishLimit === undefined
               ? resolvePublishConcurrency(cfg.publishConcurrency ?? 3)
               : publishLimit,
-            activeCompacts,
+            compaction?.activeCompacts,
+            compaction?.waitingOnPublish,
           );
         // Trailing cli-configurations auto-refresh & unattended legacy migration.
         // Placed after the existing loop and gated on a settled version pass so

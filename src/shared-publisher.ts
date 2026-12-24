@@ -943,6 +943,7 @@ export function sharedPublisher(deps: {
     key: string,
     now: number,
     intact: () => Promise<boolean>,
+    extraKeep: readonly (string | undefined)[] = [],
   ) {
     const newest = catalog.newestCar()!;
     const { last, pending } = catalog.readMeta();
@@ -961,7 +962,12 @@ export function sharedPublisher(deps: {
         MATERIALIZE_CONCURRENCY,
       );
     }
-    const keep = [newest.cid, pending?.cid, last?.cid ?? newest.atlasCid];
+    const keep = [
+      newest.cid,
+      pending?.cid,
+      last?.cid ?? newest.atlasCid,
+      ...extraKeep,
+    ];
     const { retention } = garbageCollectionConfig(await deps.load());
     await pruneCars(
       work,
@@ -1085,9 +1091,7 @@ export function sharedPublisher(deps: {
     }
     if (liveCid && !catalog.hasCid(liveCid)) {
       if (!options?.keepAttemptCid) await catalog.clearPending();
-      return { outcome: "closed", activeSlots: activeSlots() };
-    }
-    if (options?.strictMergeMatch !== false) {
+    } else if (options?.strictMergeMatch !== false) {
       throw Error(
         `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
       );
@@ -1106,6 +1110,7 @@ export function sharedPublisher(deps: {
     now: number;
     effectiveDryRun: boolean;
     changedCount?: number;
+    extraKeep?: readonly (string | undefined)[];
   }) {
     const {
       catalog,
@@ -1117,6 +1122,7 @@ export function sharedPublisher(deps: {
       now,
       effectiveDryRun,
       changedCount,
+      extraKeep,
     } = input;
     const {
       plan,
@@ -1125,8 +1131,7 @@ export function sharedPublisher(deps: {
       groupKey: gKey,
       publish,
     } = assignment;
-    let atlas = input.atlas;
-    const liveAtlas = () => (atlas ??= getAtlas(publish, effectiveDryRun));
+    const liveAtlas = () => input.atlas ?? getAtlas(publish, false);
     const identity = plan.publicationIdentities?.[publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
@@ -1144,19 +1149,27 @@ export function sharedPublisher(deps: {
       minFreeBytes: Math.ceil(reserveGB * 1e9),
     };
     if (newest && cleanup) {
-      await reclaim(catalog, assignment, work, key, now, async () => {
-        if (!base) {
-          const { cli } = await deps.resolve();
-          const path = await localBaseline(
-            work,
-            newest.cid,
-            pinnedCli(cli, plan.configCommit),
-            recovery.previousOutput,
-          );
-          if (path) base = { cid: newest.cid, path };
-        }
-        return !!base;
-      });
+      await reclaim(
+        catalog,
+        assignment,
+        work,
+        key,
+        now,
+        async () => {
+          if (!base) {
+            const { cli } = await deps.resolve();
+            const path = await localBaseline(
+              work,
+              newest.cid,
+              pinnedCli(cli, plan.configCommit),
+              recovery.previousOutput,
+            );
+            if (path) base = { cid: newest.cid, path };
+          }
+          return !!base;
+        },
+        extraKeep,
+      );
     } else if (identity && cleanup) {
       const last = meta.last;
       const attempts = builds.attempts();
@@ -1291,8 +1304,7 @@ export function sharedPublisher(deps: {
     if (changed) {
       delete s.pending;
       s.counts.pendingSlots = 0;
-      if (prCheck.activeSlots !== undefined)
-        s.counts.activeSlots = prCheck.activeSlots;
+      s.counts.activeSlots = prCheck.activeSlots ?? s.counts.activeSlots;
       if (prCheck.outcome === "closed") delete s.lastUpload;
       if (prCheck.outcome === "merged" && prCheck.last) {
         s.last = prCheck.last;
@@ -1356,8 +1368,17 @@ export function sharedPublisher(deps: {
         work,
         expectedProgress(s),
         verificationSubset,
-        (catalog) =>
-          cleanupCatalog({
+        (catalog) => {
+          const meta = catalog.readMeta();
+          if (s.pending && meta.pending?.cid !== s.pending.cid)
+            throw new Blocked(
+              "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
+            );
+          if (s.last && meta.last?.cid !== s.last.cid)
+            throw new Blocked(
+              "Publisher catalog published CAR disagrees with Restate; restore work directory before continuing",
+            );
+          return cleanupCatalog({
             catalog,
             s,
             assignment,
@@ -1366,7 +1387,9 @@ export function sharedPublisher(deps: {
             key: ctx.key,
             now,
             effectiveDryRun: false,
-          }),
+            extraKeep: [s.lastBuild?.cid],
+          });
+        },
       );
       return { ok: true as const };
     });
@@ -1837,7 +1860,6 @@ export function sharedPublisher(deps: {
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
 
-    // Step 1: Check pending PR status only when a publish pass is due (avoid idle GitHub polling).
     if (s.pending && !effectiveDryRun) {
       const prCheck = await checkPendingPr(
         step,
@@ -3008,6 +3030,7 @@ export function sharedPublisher(deps: {
           outcome: preCheck.outcome,
           last: preCheck.last,
           publishedSlots: preCheck.publishedSlots,
+          activeSlots: preCheck.activeSlots,
         };
       }
 
@@ -3092,6 +3115,7 @@ export function sharedPublisher(deps: {
       delete s.pending;
       delete s.lastUpload;
       s.counts.pendingSlots = 0;
+      s.counts.activeSlots = proposeStep.activeSlots ?? s.counts.activeSlots;
       if (proposeStep.outcome === "merged" && proposeStep.last) {
         s.last = proposeStep.last;
         s.counts.publishedSlots =
