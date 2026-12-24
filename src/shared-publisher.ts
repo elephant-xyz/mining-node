@@ -1076,7 +1076,9 @@ export function sharedPublisher(deps: {
     if (
       prStatus === "merged" &&
       meta.last?.pr === pendingRef.pr &&
-      (!meta.pending || options?.lastUploadCid === meta.pending.cid)
+      (!meta.pending ||
+        (meta.pending.pr !== pendingRef.pr &&
+          options?.lastUploadCid === meta.pending.cid))
     ) {
       return {
         outcome: "merged",

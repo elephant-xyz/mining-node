@@ -2785,6 +2785,20 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   await pRec2.seed("300", "300=three");
   const m3 = await pRec2.run();
   assert.equal(m3.stage, "published", m3.error);
+  // A reused PR URL matching meta.last.pr must still promote the newer pending CID (not short-circuit).
+  const dbRec = new DatabaseSync(join(pRec2.dir, "catalog.sqlite"));
+  dbRec
+    .prepare("UPDATE meta SET last_json = ? WHERE id = 1")
+    .run(JSON.stringify({ ...m3.last!, pr: m3.pending!.pr }));
+  dbRec.close();
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m3,
+    last: { ...m3.last!, pr: m3.pending!.pr },
+  });
+  pRec2.atlas.setPrStatus(m3.pending!.pr, "merged");
+  const m3Merged = await pRec2.compact();
+  assert.equal(m3Merged.pending, undefined);
+  assert.equal(m3Merged.last?.cid, m3.pending!.cid);
 
   // Stale catalog backup restored after ingesting B (before commitNewestCar) fails closed and keeps cars/B.car and out/.
   const pBack = await makePublisher(t);
