@@ -190,6 +190,7 @@ export function services(
       resolveTransformConcurrency(cfg.transformConcurrency),
     );
     publishLimiter.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
+    uploadLanes.setLimit(cfg.publishConcurrency === false ? null : 1);
     return cfg;
   };
   const ownerCache = new Map<string, { version: string; bytes: Buffer }>();

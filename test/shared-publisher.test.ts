@@ -3063,27 +3063,29 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
     }
     return result;
   };
-  const cfg = readConfig(
-    JSON.stringify({
-      nodeId: "studio",
-      storage: { provider: "filesystem", root },
-      garbageCollection: { enabled: false },
-      // One build at a time: any upload that took its place would show.
-      publishConcurrency: 1,
-      counties: {
-        pinal: {
-          enabled: true,
-          owner: "studio",
-          state: "AZ",
-          fips: "04021",
-          hosts: ["assessor.pinal.example.org"],
-          dataGroups: groups,
-          sources: { assessor: { list: listPath } },
-          publish: HOURLY_LIVE,
+  const makeCfg = (publishConcurrency: number | false) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root },
+        garbageCollection: { enabled: false },
+        // One build at a time: any upload that took its place would show.
+        publishConcurrency,
+        counties: {
+          pinal: {
+            enabled: true,
+            owner: "studio",
+            state: "AZ",
+            fips: "04021",
+            hosts: ["assessor.pinal.example.org"],
+            dataGroups: groups,
+            sources: { assessor: { list: listPath } },
+            publish: HOURLY_LIVE,
+          },
         },
-      },
-    }),
-  );
+      }),
+    );
+  let cfg = makeCfg(1);
   const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
     root,
     gate: openGate,
@@ -3153,8 +3155,11 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   await wait(30);
   assert.deepEqual([...uploading.keys()], ["mortgage"]);
 
+  // The opt-out frees the uploads as well.
+  cfg = makeCfg(false);
+  await pass();
+  await until(() => uploading.size === 2, "the second large file waited");
   uploading.get("mortgage")!();
-  await until(() => uploading.has("permit"), "the second large file waited");
   uploading.get("permit")!();
   await Promise.all(runs.values());
   for (const key of runs.keys()) {
