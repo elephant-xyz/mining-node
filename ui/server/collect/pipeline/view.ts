@@ -79,7 +79,12 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
   const { progress, failedDates, retrying, lastTen, lastHour, walk } =
     sources.get(id) ?? UNKNOWN;
   const kind = kindOf(county, plan, id);
-  const { backfill } = settings ?? {};
+  // The node's own defaults, see `resolveSourceConfig`.
+  const { login, interactiveBrowser, ...own } = {
+    ...county.settings,
+    ...settings,
+  };
+  const backfill = settings?.list ? undefined : own.backfill;
   // Another pass starts from the beginning.
   const cursor =
     backfill && progress.pass !== (backfill.pass ?? "initial")
@@ -160,7 +165,7 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
         ? null
         : progress.error!.slice(0, 300),
     pace: {
-      concurrency: pacing.concurrency ?? 2,
+      concurrency: pacing.concurrency ?? (login || interactiveBrowser ? 1 : 2),
       gapMs: pacer?.gap ?? null,
       dailyCap,
       today: today ?? null,

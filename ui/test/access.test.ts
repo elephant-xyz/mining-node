@@ -59,9 +59,10 @@ test("a tagged machine belongs to nobody", () => {
   assert.equal(
     parsePeer(
       '{"Node":{"Name":"ci.tail1.ts.net.","Tags":["tag:ci"]},"UserProfile":{"LoginName":"tagged-devices"}}',
-    ).login,
+    )?.login,
     null,
   );
+  assert.equal(parsePeer("peer not found\n"), null);
 });
 
 test("a foreign site cannot reach the dashboard through a browser", () => {
@@ -142,6 +143,11 @@ test("only this computer, its owner and listed logins are trusted", () => {
   assert.equal(who("127.0.0.1", { host: "studio.tail1.ts.net" }), null);
   // Without a network device a peer looks local, but Tailscale knows better.
   assert.equal(who("127.0.0.1", {}, { peer: bob })?.trusted, false);
+
+  // Such a peer can write any header, and may come while Tailscale is slow.
+  const forged = { "tailscale-user-login": "ann@example.com" };
+  assert.equal(who("127.0.0.1", forged, { peer: bob })?.who, bob.login);
+  assert.equal(who("127.0.0.1", {}, { peer: "unsure" }), null);
 
   assert.equal(who("100.64.0.9"), null);
   assert.equal(who("192.168.1.5", {}, { peer: bob }), null);

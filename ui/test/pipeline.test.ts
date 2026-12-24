@@ -336,6 +336,28 @@ test("tells when the work ends, what is paused and what needs a person", () => {
   assert.equal(sales!.etaAt, now + 5 * HOUR);
   assert.equal(seen.etaAt, now + 5 * HOUR);
 
+  // What a source does not say itself comes from its county, then the node.
+  const { sources, ...rest } = county.settings!;
+  const paced = (settings: object, permits: object) =>
+    countyOf(
+      {
+        ...facts,
+        county: {
+          ...county,
+          settings: { ...rest, ...settings, sources: { ...sources, permits } },
+        },
+      },
+      now,
+    ).sources[1]!;
+  const shared = { startFrom: "2025-02-01", through: "2025-01-01" };
+  assert.equal(paced({}, {}).pace.concurrency, 2);
+  assert.equal(paced({}, { login: {} }).pace.concurrency, 1);
+  const inherited = paced({ backfill: shared, interactiveBrowser: true }, {});
+  assert.equal(inherited.pace.concurrency, 1);
+  assert.equal(inherited.dates?.from, "2025-02-01");
+  const own = paced({ backfill: shared }, sources!.permits!);
+  assert.equal(own.dates?.from, "2024-01-11");
+
   const day = Math.floor(now / 864e5);
   const capped = countyOf(
     {

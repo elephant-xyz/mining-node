@@ -14,7 +14,7 @@ From another device in the same Tailscale network, open the Mac's Tailscale name
 - The Tailscale user the Mac belongs to. A Mac with a Tailscale tag belongs to nobody.
 - Everyone in the `allow` list.
 
-Everybody else in the tailnet can only look. To allow someone, put their Tailscale login into `~/.local/share/elephant-miner/dashboard/access.json`. It works from the next request on:
+Everybody else in the tailnet can only look. They see no settings files and no single records. To allow someone, put their Tailscale login into `~/.local/share/elephant-miner/dashboard/access.json`. It works from the next request on:
 
 ```json
 { "allow": ["ann@example.com"] }
@@ -33,7 +33,7 @@ This builds the dashboard, copies it to a folder in `/tmp` there, runs it at low
 
 ## How it is installed
 
-A supervised node on macOS installs the newest signed dashboard a minute after it starts, and tries again every day until it succeeds. Its log then says `The dashboard runs at …`. A node with [another install root](../README.md#isolated-side-by-side-run) installs none.
+A supervised node on macOS installs the newest signed dashboard a minute after it starts, and tries again every day until a dashboard has run once. Its log then says `The dashboard runs at …`. A node with [another install root](../README.md#isolated-side-by-side-run) installs none.
 
 | What                    | Where                                                          |
 | ----------------------- | -------------------------------------------------------------- |

@@ -16,6 +16,7 @@ import AdmZip from "adm-zip";
 import {
   dashboardAgent,
   dashboardFeed,
+  installDashboard,
   stageDashboard,
 } from "../src/dashboard.ts";
 import info from "../ui/package.json" with { type: "json" };
@@ -101,6 +102,30 @@ test("the newest signed dashboard is put beside the running one, and older ones 
     stageDashboard(releases, "0.0.8", feed),
     /ui-v0.0.10\/ui.json answered 404/,
   );
+});
+
+test("a dashboard that has never run is replaced, one that has is left alone", async (t) => {
+  const { folder } = await released(t, good);
+  const root = join(folder, "node");
+  const ui = join(root, "ui-releases");
+  const agents = join(folder, "Library/LaunchAgents");
+  await mkdir(ui, { recursive: true });
+  await mkdir(agents, { recursive: true });
+  await writeFile(join(agents, "xyz.elephant.miner.ui.plist"), "");
+  await writeFile(join(ui, "current"), "0.0.8");
+  const { HOME } = process.env;
+  process.env.HOME = folder;
+  t.after(() => (process.env.HOME = HOME));
+  const current = () => readFile(join(ui, "current"), "utf8");
+
+  await writeFile(join(ui, "checked"), "");
+  await installDashboard(root, async () => true, feed);
+  assert.equal(await current(), "0.0.8");
+  await rm(join(ui, "checked"));
+  await installDashboard(root, async () => false, feed);
+  assert.equal(await current(), "0.0.8");
+  await installDashboard(root, async () => true, feed);
+  assert.equal(await current(), version);
 });
 
 test("a dashboard that is not exactly what was signed is never put in place", async (t) => {

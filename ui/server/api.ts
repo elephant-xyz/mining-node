@@ -18,7 +18,12 @@ import {
   type Sample,
   type Session,
 } from "../shared/contract.ts";
-import { ChangeKnobs, CountyCommand, SaveFile } from "../shared/requests.ts";
+import {
+  ChangeKnobs,
+  CountyCommand,
+  SaveFile,
+  type Imported,
+} from "../shared/requests.ts";
 
 /** Answered as {message, pending} with this status. */
 export class Refused extends Schema.TaggedError<Refused>()("Refused", {
@@ -26,14 +31,6 @@ export class Refused extends Schema.TaggedError<Refused>()("Refused", {
   message: Schema.String,
   pending: Schema.optional(Schema.Boolean),
 }) {}
-
-/** One file of an import, before and after it is written. */
-export type Imported = {
-  /** "" is config.yaml. */
-  name: string;
-  state: "new" | "changed" | "same" | "invalid";
-  message: string | null;
-};
 
 /** Who asks. `reason` says how to get access when it is not trusted. */
 export type Asker = { who: string; trusted: boolean; reason: string | null };
@@ -87,6 +84,11 @@ export const api = HttpApi.make("dashboard")
         },
         success: answer<History>(),
       }),
+    ),
+  )
+  .add(
+    HttpApiGroup.make("operate").add(
+      // Errors can quote the record, so not everybody may see them.
       HttpApiEndpoint.get("samples", "/samples", {
         query: {
           county: Name,
@@ -97,10 +99,6 @@ export const api = HttpApi.make("dashboard")
         },
         success: answer<Sample[]>(),
       }),
-    ),
-  )
-  .add(
-    HttpApiGroup.make("operate").add(
       HttpApiEndpoint.post("command", "/counties/command", {
         payload: CountyCommand,
         success: answer<{ counties: Record<string, string> }>(),
@@ -138,6 +136,8 @@ export const api = HttpApi.make("dashboard")
           preview: Schema.optional(Schema.Literal("true")),
           /** The files to write. */
           names: Schema.optional(list(FileName)),
+          /** From the preview: refused when a file has changed since. */
+          etag: Schema.optional(Name),
         },
         payload: [
           Schema.Uint8Array.pipe(
@@ -147,7 +147,7 @@ export const api = HttpApi.make("dashboard")
             HttpApiSchema.asText({ contentType: "application/yaml" }),
           ),
         ],
-        success: answer<{ files: Imported[] }>(),
+        success: answer<Imported>(),
       }),
     ),
   )

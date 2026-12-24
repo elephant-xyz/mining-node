@@ -10,7 +10,14 @@ import {
   PubSub,
   Stream,
 } from "effect";
+import { redact } from "../../src/redact.ts";
 import type { Live as Sections, Section } from "../shared/contract.ts";
+
+/** Error texts can quote addresses with keys in them, and everybody looks. */
+const safe = (key: string, value: unknown) =>
+  typeof value === "string" && /^(error|detail|note)$/.test(key)
+    ? redact(value)
+    : value;
 
 export class Live extends Context.Service<
   Live,
@@ -66,7 +73,7 @@ export class Live extends Context.Service<
         set: (section, value) =>
           Effect.suspend(() => {
             values[section] = value;
-            const text = `event: ${section}\ndata: ${JSON.stringify(value)}\n\n`;
+            const text = `event: ${section}\ndata: ${JSON.stringify(value, safe)}\n\n`;
             if (texts.get(section) === text) return Effect.void;
             texts.set(section, text);
             return PubSub.publish(changed, section);

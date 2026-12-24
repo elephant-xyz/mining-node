@@ -42,7 +42,7 @@ import {
   sanitizeReportJson,
   shortReport,
 } from "./cli-serve.ts";
-import { redact } from "./heartbeat-issue.ts";
+import { redact } from "./redact.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
 import type { LimitUpload } from "./upload-lanes.ts";

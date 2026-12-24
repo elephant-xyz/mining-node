@@ -38,6 +38,8 @@ export type Self = {
 };
 /** `login` is null for a tagged device. */
 export type Peer = { name: string; login: string | null };
+/** Tailscale should know the socket but did not answer. */
+const UNSURE = "unsure" as const;
 
 const hostOf = (text: string) => {
   try {
@@ -98,8 +100,8 @@ export function identify(
     file,
   }: {
     self: Self | null;
-    /** What Tailscale says about the socket, if it was asked. */
-    peer: Peer | null;
+    /** Whose socket it is, or null when it belongs to no tailnet peer. */
+    peer: Peer | typeof UNSURE | null;
     allow: string[];
     /** Where `allow` comes from. */
     file: string;
@@ -121,15 +123,16 @@ export function identify(
           : `To make changes, add "${login}" to the "allow" list in ${file} on the mining computer.`,
     };
   };
-  if (within(tailnet, address))
-    return peer && tailscale(peer.login ?? peer.name, peer.login);
+  if (peer === UNSURE) return null;
+  // Before any header: a peer that seems local can write its own.
+  if (peer && (within(tailnet, address) || within(loopback, address)))
+    return tailscale(peer.login ?? peer.name, peer.login);
   if (!within(loopback, address)) return null;
   // Tailscale Serve and other proxies also come from this computer.
   if (Object.keys(headers).some((name) => PROXY.test(name))) {
     const login = headers["tailscale-user-login"];
     return login ? tailscale(login, login) : null;
   }
-  if (peer) return tailscale(peer.login ?? peer.name, peer.login);
   return isLocalName(hostOf(headers.host ?? ""))
     ? { who: "This computer", trusted: true, reason: null }
     : null;
@@ -176,8 +179,13 @@ export const parseSelf = (json: string): Self => {
     tun: TUN !== false,
   };
 };
-export const parsePeer = (json: string): Peer => {
-  const { Node: node, UserProfile } = Schema.decodeUnknownSync(Whois)(json);
+/** Null for a socket that no peer has. */
+export const parsePeer = (text: string): Peer | null => {
+  if (/^peer not found$/m.test(text)) return null;
+  // Tailscale may warn about its version around the answer.
+  const { Node: node, UserProfile } = Schema.decodeUnknownSync(Whois)(
+    text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1),
+  );
   return {
     name: node.Name.replace(/\.$/, ""),
     login: node.Tags?.length ? null : UserProfile.LoginName,
@@ -218,14 +226,15 @@ export class Access extends Context.Service<
               // The app's own binary opens a window without it.
               env: { TAILSCALE_BE_CLI: "1" },
               extendEnv: true,
-              stderr: "ignore",
             }),
+            { includeStderr: args[0] === "whois" },
           )
           .pipe(
             Effect.timeout("3 seconds"),
             Effect.flatMap((json) => Effect.try(() => parse(json))),
           );
 
+      let last: { command: string; self: Self } | null = null;
       // Asked again every minute, and only when somebody opens a page.
       const known = yield* Effect.cachedWithTTL(
         Effect.gen(function* () {
@@ -234,10 +243,16 @@ export class Access extends Context.Service<
               command,
               ["status", "--json", "--peers=false"],
               parseSelf,
-            ).pipe(Effect.orElseSucceed(() => null));
-            if (self) return { command, self };
+            ).pipe(
+              // Slow is not gone: peers may still come in.
+              Effect.catchTag("TimeoutError", () =>
+                Effect.succeed(last?.self ?? null),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+            if (self) return (last = { command, self });
           }
-          return null;
+          return (last = null);
         }),
         "1 minute",
       );
@@ -293,7 +308,7 @@ export class Access extends Context.Service<
               : undefined;
           const peer = socket
             ? yield* Cache.get(peers, socket).pipe(
-                Effect.orElseSucceed(() => null),
+                Effect.orElseSucceed(() => UNSURE),
               )
             : null;
           const asker = identify(

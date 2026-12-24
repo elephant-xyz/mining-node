@@ -30,6 +30,16 @@ export const ChangeKnobs = Schema.Struct({
 });
 export type ChangeKnobs = typeof ChangeKnobs.Type;
 
+/** One file of an import. */
+export type ImportFile = {
+  /** "" is config.yaml. */
+  name: string;
+  state: "new" | "changed" | "same" | "invalid";
+  message: string | null;
+};
+/** What an import would change. The etag belongs into the one that writes. */
+export type Imported = { etag: string; files: ImportFile[] };
+
 /** What the server answers when it refuses or fails. */
 export type Refusal = {
   message: string;

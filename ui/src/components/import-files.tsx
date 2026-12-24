@@ -12,7 +12,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
-import { api, refresh, type ImportFile, type Refused } from "@/lib/api";
+import type { Imported, ImportFile } from "../../shared/requests.ts";
+import { api, refresh, type Refused } from "@/lib/api";
 
 const STATE: Record<ImportFile["state"], string> = {
   new: "New",
@@ -27,7 +28,7 @@ const pathOf = (name: string) =>
 export function ImportFiles() {
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [found, setFound] = useState<ImportFile[]>([]);
+  const [found, setFound] = useState<Imported>({ etag: "", files: [] });
   const [chosen, setChosen] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const failed = (e: unknown) =>
@@ -39,10 +40,10 @@ export function ImportFiles() {
   const preview = async (picked: File) => {
     setBusy(true);
     try {
-      const { files } = await api.import(picked);
-      setFound(files);
+      const answer = await api.import(picked);
+      setFound(answer);
       setChosen(
-        files
+        answer.files
           .filter((f) => f.state === "new" || f.state === "changed")
           .map((f) => f.name),
       );
@@ -55,7 +56,7 @@ export function ImportFiles() {
   const write = async () => {
     setBusy(true);
     try {
-      await api.import(file!, chosen);
+      await api.import(file!, { names: chosen, etag: found.etag });
       toast.success(
         `${chosen.length} ${chosen.length === 1 ? "file" : "files"} imported`,
         { description: "Apply each one when you are ready." },
@@ -105,7 +106,7 @@ export function ImportFiles() {
             </DialogDescription>
           </DialogHeader>
           <ul className="-mx-4 max-h-80 overflow-y-auto overscroll-contain border-y">
-            {found.map(({ name, state, message }) => {
+            {found.files.map(({ name, state, message }) => {
               const usable = state === "new" || state === "changed";
               return (
                 <li key={name} className="border-b px-4 last:border-b-0">

@@ -1,5 +1,5 @@
 // What the node does not remember: how fast every part of it was. One small
-// SQLite file with a row per minute (two days) and per hour (kept).
+// SQLite file with a row per minute (two days) and per hour (400 days).
 import { Context, Effect, Layer, Schema } from "effect";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -15,6 +15,8 @@ import { Env } from "./env.ts";
 export const MINUTE = 60_000;
 export const HOUR = 3_600_000;
 const KEEP_MINUTES = 48 * HOUR;
+/** The page shows a year. */
+const KEEP_HOURS = 400 * 24 * HOUR;
 
 export class HistoryError extends Schema.TaggedError<HistoryError>()(
   "HistoryError",
@@ -60,6 +62,7 @@ export function openHistory(path: string) {
     CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS publishes (kind TEXT, id TEXT, cid TEXT, at INTEGER, records INTEGER, bytes INTEGER, ms INTEGER, url TEXT,
       PRIMARY KEY (kind, id, cid)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS publishes_at ON publishes (at);
   `);
   const put = (table: string) =>
     db.prepare(
@@ -68,8 +71,25 @@ export function openHistory(path: string) {
     );
   const minute = put("minutes");
   const hour = put("hours");
-  const forget = db.prepare("DELETE FROM minutes WHERE metric = ? AND t < ?");
-  let forgotten = 0;
+  // One metric at a time, so it need not read the whole table.
+  const forget = (table: string) => {
+    const old = db.prepare(`DELETE FROM ${table} WHERE metric = ? AND t < ?`);
+    return (before: number) => {
+      for (const metric of Object.keys(METRICS)) old.run(metric, before);
+    };
+  };
+  const forgetMinutes = forget("minutes");
+  const forgetHours = forget("hours");
+  let forgotten = { minutes: 0, hours: 0 };
+  // Looked up once: finding it reads the whole table.
+  const first = new Map(
+    (
+      db
+        .prepare("SELECT metric, min(t) AS t FROM hours GROUP BY metric")
+        .all() as { metric: Metric; t: number }[]
+    ).map(({ metric, t }) => [metric, t]),
+  );
+  const setNote = db.prepare("INSERT OR REPLACE INTO notes VALUES (?, ?)");
   // The same step is seen from several sides: the earliest time is the true
   // one, and each side may know something the others do not.
   const publish = db.prepare(
@@ -86,34 +106,47 @@ export function openHistory(path: string) {
      ORDER BY at DESC LIMIT 1`,
   );
 
+  /** All of it is stored, or nothing. */
+  const together = <A>(work: () => A) => {
+    db.exec("BEGIN");
+    try {
+      const result = work();
+      db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  };
+  const store = (points: readonly Point[]) => {
+    const now = Date.now();
+    for (const { metric, county = "", part = "", value, at = now } of points) {
+      // Silence is stored as nothing, so quiet counties cost no rows.
+      if (value === 0 && METRICS[metric] === "flow") continue;
+      if (at > now - KEEP_MINUTES)
+        minute.run(metric, county, part, at - (at % MINUTE), value);
+      const t = at - (at % HOUR);
+      hour.run(metric, county, part, t, value);
+      if (t < (first.get(metric) ?? Infinity)) first.set(metric, t);
+    }
+  };
+
   return {
     close: () => db.close(),
-    add(points: readonly Point[]) {
+    /** The note says how far the points go, so a crash cannot repeat them. */
+    add(points: readonly Point[], note?: { key: string; value: string }) {
       const now = Date.now();
-      db.exec("BEGIN");
-      try {
-        for (const {
-          metric,
-          county = "",
-          part = "",
-          value,
-          at = now,
-        } of points) {
-          // Silence is stored as nothing, so quiet counties cost no rows.
-          if (value === 0 && METRICS[metric] === "flow") continue;
-          if (at > now - KEEP_MINUTES)
-            minute.run(metric, county, part, at - (at % MINUTE), value);
-          hour.run(metric, county, part, at - (at % HOUR), value);
-        }
-        if (now - forgotten > HOUR) {
-          forgotten = now;
-          for (const metric of Object.keys(METRICS))
-            forget.run(metric, now - KEEP_MINUTES);
-        }
-        db.exec("COMMIT");
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
+      together(() => {
+        store(points);
+        if (note) setNote.run(note.key, note.value);
+      });
+      if (now - forgotten.minutes > HOUR) {
+        forgetMinutes(now - KEEP_MINUTES);
+        forgotten.minutes = now;
+      }
+      if (now - forgotten.hours > 24 * HOUR) {
+        forgetHours(now - KEEP_HOURS);
+        forgotten.hours = now;
       }
     },
     ask({ metrics, by, county, part, from, to }: Question): Answer {
@@ -166,7 +199,7 @@ export function openHistory(path: string) {
         line.n[row.i]! += 1;
       }
       const flow = metrics.every((m) => METRICS[m] === "flow");
-      const first = this.since(metrics);
+      const known = this.since(metrics);
       return {
         from: start,
         step,
@@ -175,7 +208,7 @@ export function openHistory(path: string) {
             key,
             // A flow without a row means nothing happened, once we were watching.
             values: v.map((value, i) =>
-              n[i] || (flow && first !== null && start + (i + 1) * step > first)
+              n[i] || (flow && known !== null && start + (i + 1) * step > known)
                 ? value
                 : null,
             ),
@@ -184,23 +217,21 @@ export function openHistory(path: string) {
       };
     },
     /** The oldest hour anything is known about, of these metrics or of all. */
-    since(metrics = Object.keys(METRICS)): number | null {
-      return (
-        db
-          .prepare(
-            `SELECT min(t) AS t FROM hours WHERE metric IN (${metrics.map(() => "?").join()})`,
-          )
-          .get(...metrics) as { t: number | null }
-      ).t;
+    since(metrics = Object.keys(METRICS) as Metric[]): number | null {
+      const t = Math.min(...metrics.map((m) => first.get(m) ?? Infinity));
+      return t === Infinity ? null : t;
     },
     /**
-     * Stores finished steps, each once however often it is told. Answers with
-     * the new ones and how many records the group's previous file had.
+     * Stores finished steps, each once however often it is told, together
+     * with what the new ones add. `before` is how many records the group's
+     * previous file had. Answers with the new ones.
      */
-    finish<E extends Finished>(events: readonly E[]) {
-      const fresh: (E & { before: number | null })[] = [];
-      db.exec("BEGIN");
-      try {
+    finish<E extends Finished>(
+      events: readonly E[],
+      pointsOf: (event: E & { before: number | null }) => Point[] = () => [],
+    ) {
+      return together(() => {
+        const fresh: (E & { before: number | null })[] = [];
         for (const event of events) {
           const { kind, id, cid, at, records, bytes, ms, url } = event;
           if (!published.get(kind, id, cid))
@@ -212,12 +243,9 @@ export function openHistory(path: string) {
             });
           publish.run(kind, id, cid, at, records, bytes, ms, url);
         }
-        db.exec("COMMIT");
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
-      }
-      return fresh;
+        store(fresh.flatMap(pointsOf));
+        return fresh;
+      });
     },
     /** Finished steps since then, newest first. */
     finished(since: number) {
@@ -230,7 +258,7 @@ export function openHistory(path: string) {
       return (row?.value as string | undefined) ?? null;
     },
     setNote(key: string, value: string) {
-      db.prepare("INSERT OR REPLACE INTO notes VALUES (?, ?)").run(key, value);
+      setNote.run(key, value);
     },
   };
 }
@@ -239,13 +267,18 @@ type Store = ReturnType<typeof openHistory>;
 export class History extends Context.Service<
   History,
   {
-    add(points: readonly Point[]): Effect.Effect<void, HistoryError>;
+    /** Points, and a note that is stored only together with them. */
+    add(
+      points: readonly Point[],
+      note?: { key: string; value: string },
+    ): Effect.Effect<void, HistoryError>;
     ask(question: Question): Effect.Effect<Answer, HistoryError>;
     /** The oldest hour anything is known about. */
     readonly since: Effect.Effect<number | null, HistoryError>;
     finish<E extends Finished>(
       events: readonly E[],
-    ): Effect.Effect<(E & { before: number | null })[], HistoryError>;
+      pointsOf: (event: E & { before: number | null }) => Point[],
+    ): Effect.Effect<unknown, HistoryError>;
     finished(since: number): Effect.Effect<Finished[], HistoryError>;
     /** Small facts that must survive a restart, such as a finished backfill. */
     note(key: string): Effect.Effect<string | null, HistoryError>;
@@ -269,10 +302,10 @@ export class History extends Context.Service<
           catch: (cause) => new HistoryError({ cause }),
         });
       return History.of({
-        add: (points) => run((s) => s.add(points)),
+        add: (points, note) => run((s) => s.add(points, note)),
         ask: (question) => run((s) => s.ask(question)),
         since: run((s) => s.since()),
-        finish: (events) => run((s) => s.finish(events)),
+        finish: (events, pointsOf) => run((s) => s.finish(events, pointsOf)),
         finished: (since) => run((s) => s.finished(since)),
         note: (key) => run((s) => s.note(key)),
         setNote: (key, value) => run((s) => s.setNote(key, value)),

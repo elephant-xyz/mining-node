@@ -1,6 +1,6 @@
 // config.yaml and counties/<name>.yaml: what the operator writes, next to what
 // the node runs on. Saving a file changes nothing until the node applies it.
-import { Context, Effect, Layer, Semaphore, Stream } from "effect";
+import { Context, Effect, Layer, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -14,8 +14,13 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ConfigFile, Knobs, RawFile } from "../shared/contract.ts";
-import type { ChangeKnobs, SaveFile } from "../shared/requests.ts";
-import { Refused, type Imported } from "./api.ts";
+import type {
+  ChangeKnobs,
+  Imported,
+  ImportFile,
+  SaveFile,
+} from "../shared/requests.ts";
+import { Refused } from "./api.ts";
 import { Control } from "./control.ts";
 import { Env } from "./env.ts";
 import { Fleet, titleOf, type CountySettings } from "./fleet.ts";
@@ -111,11 +116,14 @@ export class ConfigFiles extends Context.Service<
     knobs(name: string): Effect.Effect<Knobs, Refused>;
     change(name: string, change: ChangeKnobs): Effect.Effect<Knobs, Refused>;
     readonly all: Effect.Effect<Map<string, string>, Refused>;
-    /** Without `names` it only says what would change. */
+    /**
+     * Without a choice it only says what would change. The choice names that
+     * answer by its etag, so it cannot replace a file nobody has looked at.
+     */
     import(
       files: ReadonlyMap<string, string>,
-      names?: readonly string[],
-    ): Effect.Effect<Imported[], Refused>;
+      choice?: { names: readonly string[]; etag: string | undefined },
+    ): Effect.Effect<Imported, Refused>;
   }
 >()("dashboard/ConfigFiles") {
   static readonly layer = Layer.effect(
@@ -124,8 +132,7 @@ export class ConfigFiles extends Context.Service<
       const env = yield* Env;
       const fleet = yield* Fleet;
       const control = yield* Control;
-      // One change at a time: it reads, writes, applies and may restore.
-      const { withPermit: alone } = yield* Semaphore.make(1);
+      const { alone } = control;
 
       const pathOf = (name: string) =>
         name ? join(env.root, pathIn(name)) : env.config;
@@ -153,28 +160,36 @@ export class ConfigFiles extends Context.Service<
               )
             : Effect.succeed(text),
         );
-      // Survives a power cut, and nobody ever sees half a file.
-      const write = (name: string, text: string | null) =>
+      // Survives a power cut, and nobody ever sees half a file. All are on the
+      // disk before the first takes its place, so a full disk changes nothing.
+      const write = (files: { name: string; text: string | null }[]) =>
         io(async () => {
-          const path = pathOf(name);
-          const folder = dirname(path);
-          await mkdir(folder, { recursive: true, mode: 0o700 });
-          if (text === null) await rm(path, { force: true });
-          else {
-            const temporary = `${path}.${randomUUID()}`;
-            try {
-              await writeFile(temporary, text, {
-                flag: "wx",
-                mode: 0o600,
-                flush: true,
-              });
-              await rename(temporary, path);
-            } finally {
+          const staged = files.map(({ name, text }) => {
+            const path = pathOf(name);
+            return { path, text, temporary: `${path}.${randomUUID()}` };
+          });
+          const folders = new Set(staged.map(({ path }) => dirname(path)));
+          try {
+            for (const folder of folders)
+              await mkdir(folder, { recursive: true, mode: 0o700 });
+            for (const { temporary, text } of staged)
+              if (text !== null)
+                await writeFile(temporary, text, {
+                  flag: "wx",
+                  mode: 0o600,
+                  flush: true,
+                });
+            for (const { path, temporary, text } of staged)
+              if (text === null) await rm(path, { force: true });
+              else await rename(temporary, path);
+          } finally {
+            for (const { temporary } of staged)
               await rm(temporary, { force: true });
-            }
           }
-          await using handle = await open(folder);
-          await handle.sync();
+          for (const folder of folders) {
+            await using handle = await open(folder);
+            await handle.sync();
+          }
         });
 
       const applied = fleet.settings.pipe(
@@ -217,7 +232,15 @@ export class ConfigFiles extends Context.Service<
         apply: boolean,
       ) {
         if (apply) yield* control.awake;
-        for (const { name, text } of files) yield* write(name, text);
+        const restore = Effect.gen(function* () {
+          const written = [];
+          for (const { name, before, text } of files)
+            // Unless somebody has edited it in the meantime.
+            if ((yield* read(name)) === text)
+              written.push({ name, text: before });
+          yield* write(written);
+        });
+        yield* write(files).pipe(Effect.tapError(() => restore));
         if (!apply) return;
         yield* control
           .command(
@@ -226,12 +249,7 @@ export class ConfigFiles extends Context.Service<
           )
           .pipe(
             Effect.tapError(({ status }) =>
-              Effect.gen(function* () {
-                if (status >= 500) return;
-                for (const { name, before, text } of files)
-                  // Unless somebody has edited it in the meantime.
-                  if ((yield* read(name)) === text) yield* write(name, before);
-              }),
+              status < 500 ? restore : Effect.void,
             ),
             Effect.mapError((e) =>
               e.status < 500
@@ -243,8 +261,8 @@ export class ConfigFiles extends Context.Service<
             ),
           );
       });
-      const checkEtag = (before: string | null, etag: string | null) =>
-        (before === null ? null : etagOf(before)) === etag
+      const checkEtag = (now: string | null, etag: string | null | undefined) =>
+        now === etag
           ? Effect.void
           : Effect.fail(
               new Refused({
@@ -306,6 +324,7 @@ export class ConfigFiles extends Context.Service<
           const { counties } = yield* applied;
           // The node reads every file for this, once per opened page.
           const status = yield* control.status.pipe(
+            Effect.timeout("5 seconds"),
             Effect.orElseSucceed(() => null),
           );
           const known = new Map(counties.map((c) => [c.name, c]));
@@ -348,7 +367,7 @@ export class ConfigFiles extends Context.Service<
           alone(
             Effect.gen(function* () {
               const before = yield* read(name);
-              yield* checkEtag(before, etag);
+              yield* checkEtag(before === null ? null : etagOf(before), etag);
               yield* refuseInvalid(name, text);
               yield* put([{ name, before, text }], apply);
               return { name, text, etag: etagOf(text) };
@@ -359,7 +378,7 @@ export class ConfigFiles extends Context.Service<
           alone(
             Effect.gen(function* () {
               const before = yield* existing(name);
-              yield* checkEtag(before, etag);
+              yield* checkEtag(etagOf(before), etag);
               const now = yield* knobs(name);
               const { counties } = yield* applied;
               const settings = {
@@ -424,15 +443,14 @@ export class ConfigFiles extends Context.Service<
             }),
           ),
         all,
-        import: (files, chosen) =>
+        import: (files, choice) =>
           alone(
             Effect.gen(function* () {
               const found = [];
               for (const [name, text] of files) {
-                if (chosen && !chosen.includes(name)) continue;
                 const before = yield* read(name);
                 const message = yield* valid(name, text);
-                const state: Imported["state"] = message
+                const state: ImportFile["state"] = message
                   ? "invalid"
                   : before === null
                     ? "new"
@@ -441,25 +459,35 @@ export class ConfigFiles extends Context.Service<
                       : "changed";
                 found.push({ name, before, text, state, message });
               }
-              if (chosen) {
+              const etag = etagOf(
+                JSON.stringify(found.map((f) => [f.name, f.before])),
+              );
+              if (choice) {
+                yield* checkEtag(etag, choice.etag);
+                const chosen = found.filter((f) =>
+                  choice.names.includes(f.name),
+                );
                 const wrong =
-                  chosen.find((name) => !files.has(name)) ??
-                  found.find((f) => f.message)?.name;
+                  choice.names.find((name) => !files.has(name)) ??
+                  chosen.find((f) => f.message)?.name;
                 if (wrong !== undefined)
                   return yield* new Refused({
                     status: 400,
                     message: `${pathIn(wrong)} is not in the upload or cannot be used. Nothing was written.`,
                   });
                 yield* put(
-                  found.filter((f) => f.state !== "same"),
+                  chosen.filter((f) => f.state !== "same"),
                   false,
                 );
               }
-              return found.map(({ name, state, message }) => ({
-                name,
-                state,
-                message,
-              }));
+              return {
+                etag,
+                files: found.map(({ name, state, message }) => ({
+                  name,
+                  state,
+                  message,
+                })),
+              };
             }),
           ),
       });

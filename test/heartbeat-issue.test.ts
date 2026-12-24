@@ -9,9 +9,9 @@ import {
   issueLogs,
   needsLog,
   pickIssue,
-  redact,
   logTail,
 } from "../src/heartbeat-issue.ts";
+import { redact } from "../src/redact.ts";
 import { readIssueLog } from "../src/issue-log-cli.ts";
 import { HEARTBEAT_URL, heartbeats } from "../src/heartbeat.ts";
 import { countyDbs } from "../src/county-db.ts";

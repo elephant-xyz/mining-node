@@ -4,6 +4,8 @@ on:
     paths:
       - ui/**
       - src/dashboard.ts
+      - src/fips.ts
+      - src/redact.ts
       - deploy/sign.js
       - .github/workflows/ui.yml
   push:
@@ -11,6 +13,8 @@ on:
     paths:
       - ui/**
       - src/dashboard.ts
+      - src/fips.ts
+      - src/redact.ts
       - deploy/sign.js
       - .github/workflows/ui.yml
   # Cut a release: `npm run release:ui`, or Run workflow on main in the Actions tab.

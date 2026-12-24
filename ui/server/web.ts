@@ -68,7 +68,6 @@ const view = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const env = yield* Env;
     const history = yield* History;
-    const fleet = yield* Fleet;
     return handlers.handleAll({
       session: Effect.fnUntraced(function* () {
         const { who, trusted, reason } = yield* Viewer;
@@ -95,7 +94,21 @@ const view = HttpApiBuilder.group(
                 message: "`from` must be before `to`.",
               }),
             ),
-      samples: ({ query: { county, transform, kind, code } }) =>
+    });
+  }),
+);
+
+const operate = HttpApiBuilder.group(
+  api,
+  "operate",
+  Effect.fnUntraced(function* (handlers) {
+    const control = yield* Control;
+    const files = yield* ConfigFiles;
+    const fleet = yield* Fleet;
+    // A change runs to its end even when the page goes away.
+    const uninterruptible = { uninterruptible: true };
+    return handlers
+      .handle("samples", ({ query: { county, transform, kind, code } }) =>
         samples(county, transform, kind, code).pipe(
           Effect.provideService(Fleet, fleet),
           Effect.catchCause((cause) =>
@@ -108,33 +121,24 @@ const view = HttpApiBuilder.group(
             ),
           ),
         ),
-    });
-  }),
-);
-
-const operate = HttpApiBuilder.group(
-  api,
-  "operate",
-  Effect.fnUntraced(function* (handlers) {
-    const control = yield* Control;
-    const files = yield* ConfigFiles;
-    // A change runs to its end even when the page goes away.
-    const uninterruptible = { uninterruptible: true };
-    return handlers
+      )
       .handle("files", () => files.list)
       .handle("raw", ({ query }) => files.raw(query.name))
       .handle("knobs", ({ query }) => files.knobs(query.name))
       .handle(
         "command",
         ({ payload: { action, counties } }) =>
-          Effect.map(control.command(action, counties), (status) => ({
-            counties: Object.fromEntries(
-              counties.map((name) => [
-                name,
-                status.counties[name]?.state ?? "removed",
-              ]),
-            ),
-          })),
+          Effect.map(
+            control.alone(control.command(action, counties)),
+            (status) => ({
+              counties: Object.fromEntries(
+                counties.map((name) => [
+                  name,
+                  status.counties[name]?.state ?? "removed",
+                ]),
+              ),
+            }),
+          ),
         uninterruptible,
       )
       .handle(
@@ -193,9 +197,14 @@ const operate = HttpApiBuilder.group(
                   strange: [],
                 }
               : yield* unzip(payload);
+          const { etag, files: known } = yield* files.import(
+            found,
+            query.names && { names: query.names, etag: query.etag },
+          );
           return {
+            etag,
             files: [
-              ...(yield* files.import(found, query.names)),
+              ...known,
               ...strange.map((name) => ({
                 name,
                 state: "invalid" as const,

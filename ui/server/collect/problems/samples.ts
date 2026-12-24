@@ -1,6 +1,7 @@
 // The records behind one reason, for the page to show on request.
 import { Effect } from "effect";
 import type { DatabaseSync } from "node:sqlite";
+import { redact } from "../../../../src/redact.ts";
 import type { Reason, Sample } from "../../../shared/contract.ts";
 import { Fleet } from "../../fleet.ts";
 import { consumers, NO_CODE } from "./facts.ts";
@@ -77,7 +78,7 @@ export function* readSamples(
           record: recordName(row.key, row.row),
           source: row.source,
           at,
-          error: cause(row.error),
+          error: cause(row.error && redact(row.error)),
         }
       : [];
   });

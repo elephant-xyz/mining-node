@@ -22,7 +22,7 @@ import { Zip } from "effect/encoding";
 import { TestClock } from "effect/testing";
 import type { Knobs, RawFile, Session } from "../shared/contract.ts";
 import type { Refusal } from "../shared/requests.ts";
-import type { Imported } from "../server/api.ts";
+import type { ImportFile } from "../shared/requests.ts";
 import { Control } from "../server/control.ts";
 import { Env } from "../server/env.ts";
 import { Fleet } from "../server/fleet.ts";
@@ -45,7 +45,11 @@ const VOLUSIA = county(
 type Reply = Refusal &
   Session &
   RawFile &
-  Knobs & { counties: Record<string, string>; files: Imported[] };
+  Knobs & {
+    counties: Record<string, string>;
+    files: ImportFile[];
+    etag: string;
+  };
 
 const freePort = async () => {
   const probe = createServer().listen(0, "127.0.0.1");
@@ -451,9 +455,15 @@ test("an export comes back in, file by file", async (t) => {
     ],
   );
   assert.equal(text("pinellas"), PINELLAS);
-  assert.equal((await files(mixed, "names=lake,polk")).status, 400);
+  // Nobody writes what they have not looked at, or have looked at too early.
+  const seen = `&etag=${preview.json.etag}`;
+  assert.equal((await files(mixed, "names=lake")).status, 409);
+  writeFileSync(path("pinellas"), PINELLAS + "retryMs: 1\n");
+  assert.equal((await files(mixed, "names=lake" + seen)).status, 409);
+  writeFileSync(path("pinellas"), PINELLAS);
+  assert.equal((await files(mixed, "names=lake,polk" + seen)).status, 400);
   assert.equal(existsSync(path("lake")), false);
-  assert.equal((await files(mixed, "names=lake")).status, 200);
+  assert.equal((await files(mixed, "names=lake" + seen)).status, 200);
   assert.equal(text("lake"), "state: FL\n");
   assert.equal(text("pinellas"), PINELLAS);
   assert.equal(
@@ -461,14 +471,10 @@ test("an export comes back in, file by file", async (t) => {
     400,
   );
   const shared = Buffer.from(CONFIG + "publishConcurrency: 2\n");
-  const one = await ask(
-    "POST",
-    "/api/config/import?name=config&names=",
-    shared,
-    {
-      "content-type": "application/yaml",
-    },
-  );
+  const yaml = { "content-type": "application/yaml" };
+  const url = "/api/config/import?name=config&";
+  const { etag } = (await ask("POST", url + "preview=true", shared, yaml)).json;
+  const one = await ask("POST", `${url}names=&etag=${etag}`, shared, yaml);
   assert.deepEqual(one.json.files, [
     { name: "", state: "changed", message: null },
   ]);

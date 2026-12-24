@@ -159,7 +159,7 @@ export const publishing = Layer.effectDiscard(
             ? { ...e, bytes: yield* carBytes(byId.get(e.id)!.key, e.cid) }
             : e,
         );
-      const points = (yield* history.finish(complete)).flatMap((e): Point[] => {
+      yield* history.finish(complete, (e): Point[] => {
         if (e.kind !== "uploaded" && e.kind !== "proposed") return [];
         const { info, group } = byId.get(e.id)!;
         const where = { county: info.name, part: groupKey(group), at: e.at };
@@ -180,7 +180,6 @@ export const publishing = Layer.effectDiscard(
               },
             ];
       });
-      if (points.length) yield* history.add(points);
     });
 
     /**
@@ -431,7 +430,10 @@ export const publishing = Layer.effectDiscard(
           county: g.info.name,
           countyTitle: g.info.title,
           group: g.group,
-          schedule: g.info.settings.publish!.schedule,
+          schedule: g.info.settings.publish!.schedule ?? {
+            cron: "0 * * * *",
+            timeZone: "UTC",
+          },
           status,
           outputs: outputs.get(g.key) ?? null,
           doing: active.get(g.key) ?? null,

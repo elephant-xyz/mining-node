@@ -3,9 +3,11 @@ import { Context, Effect, Layer, Schema } from "effect";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { countyFips } from "../../src/fips.ts";
 import { Env } from "./env.ts";
 import { Restate } from "./restate.ts";
 
+type Backfill = { startFrom: string; through: string; pass?: string };
 /** The part of a county's applied settings that the dashboard reads. */
 export type CountySettings = {
   enabled?: boolean;
@@ -24,10 +26,15 @@ export type CountySettings = {
         dailyCap?: number;
       };
       batchSize?: number;
-      backfill?: { startFrom: string; through: string; pass?: string };
+      backfill?: Backfill;
       list?: string;
+      login?: object;
+      interactiveBrowser?: boolean;
     }
   >;
+  backfill?: Backfill;
+  login?: object;
+  interactiveBrowser?: boolean;
   publish?: {
     enabled?: boolean;
     dryRun?: boolean;
@@ -69,7 +76,7 @@ export type Plan = {
 export type CountyInfo = {
   name: string;
   title: string;
-  /** "" for an old county without data groups. */
+  /** "" when the node does not know the county either. */
   fips: string;
   running: boolean;
   settings: CountySettings;
@@ -144,7 +151,7 @@ export class Fleet extends Context.Service<
                 counties: Object.entries(counties).map(([name, county]) => ({
                   name,
                   title: titleOf(name, county.state),
-                  fips: county.fips ?? "",
+                  fips: countyFips(name, county) ?? "",
                   running: county.enabled ?? false,
                   settings: county,
                 })),

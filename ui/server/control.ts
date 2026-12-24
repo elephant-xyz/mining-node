@@ -1,5 +1,5 @@
 // Commands to the mining node: start, stop and apply.
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Layer, Semaphore } from "effect";
 import { Refused } from "./api.ts";
 import type { CountyCommand } from "../shared/requests.ts";
 import { Fleet } from "./fleet.ts";
@@ -17,6 +17,11 @@ export type SettingsStatus = {
 export class Control extends Context.Service<
   Control,
   {
+    /**
+     * One change at a time, in the files and in the node: a command reads the
+     * files, so it must not see half of a change to them.
+     */
+    alone<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R>;
     /** Fails when the node does not listen. */
     readonly awake: Effect.Effect<void, Refused>;
     readonly status: Effect.Effect<SettingsStatus, Refused>;
@@ -82,7 +87,8 @@ export class Control extends Context.Service<
           ),
         ),
       );
-      return Control.of({ awake, status: ask("status"), command: ask });
+      const { withPermit: alone } = yield* Semaphore.make(1);
+      return Control.of({ alone, awake, status: ask("status"), command: ask });
     }),
   );
 }

@@ -164,17 +164,26 @@ export function dashboardAgent(root: string, env: NodeJS.ProcessEnv) {
 export async function installDashboard(
   root: string,
   wanted: () => Promise<boolean>,
+  feed = dashboardFeed,
 ) {
   const plist = join(homedir(), "Library/LaunchAgents", LABEL + ".plist");
-  if (existsSync(plist) || !(await wanted())) return;
+  const installed = existsSync(plist);
   const releases = join(root, "ui-releases");
+  // A dashboard writes this once it runs, and looks for its updates itself.
+  if (installed && existsSync(join(releases, "checked"))) return;
+  if (!(await wanted())) return;
   const current = join(releases, "current");
-  if (!existsSync(current)) {
-    const version = await stageDashboard(releases, "0.0.0");
-    if (!version) return; // Nothing is released yet.
+  const version = await stageDashboard(
+    releases,
+    await readFile(current, "utf8").catch(() => "0.0.0"),
+    feed,
+  );
+  if (version) {
     await writeFile(current + ".new", version);
     await rename(current + ".new", current);
-  }
+  } else if (!existsSync(current)) return; // Nothing is released yet.
+  // The one there never started; launchd takes the new one at its next try.
+  if (installed) return version && `The dashboard is replaced by ${version}`;
   const plutil = run("plutil", ["-convert", "xml1", "-o", plist, "-"]);
   plutil.child.stdin!.end(JSON.stringify(dashboardAgent(root, process.env)));
   await plutil;

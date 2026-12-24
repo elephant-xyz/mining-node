@@ -96,7 +96,8 @@ export const problems = Layer.effectDiscard(
     let readTo = 0;
     const readLog = Effect.tryPromise(async () => {
       const path = join(env.root, "logs/xyz.elephant.miner.node.log");
-      const { size } = await stat(path);
+      // A node that runs by hand has no log file.
+      const size = (await stat(path).catch(() => null))?.size ?? 0;
       const start = Math.max(readTo <= size ? readTo : 0, size - LOG_TAIL);
       if (start === size) return;
       const now = Date.now();

@@ -13,6 +13,7 @@ import type {
 import type {
   ChangeKnobs,
   CountyCommand,
+  Imported,
   Refusal,
   SaveFile,
 } from "../../shared/requests.ts";
@@ -62,12 +63,6 @@ export type HistoryQuestion = {
   from: number;
   to: number;
 };
-export type ImportFile = {
-  /** "" is config.yaml. */
-  name: string;
-  state: "new" | "changed" | "same" | "invalid";
-  message: string | null;
-};
 
 export const api = {
   session: () => ask<Session>("/session"),
@@ -88,14 +83,16 @@ export const api = {
   knobs: (name: string) => ask<Knobs>("/config/knobs" + query({ name })),
   change: (name: string, changes: ChangeKnobs) =>
     send<Knobs>("PATCH", "/config/knobs" + query({ name }), changes),
-  import: (file: File, names?: string[]) =>
-    ask<{ files: ImportFile[] }>(
+  import: (file: File, choice?: { names: string[]; etag: string }) =>
+    ask<Imported>(
       "/config/import" +
         query({
           name: /\.ya?ml$/i.test(file.name)
             ? file.name.replace(/\.ya?ml$/i, "")
             : undefined,
-          ...(names ? { names: names.join() } : { preview: "true" }),
+          ...(choice
+            ? { names: choice.names.join(), etag: choice.etag }
+            : { preview: "true" }),
         }),
       {
         method: "POST",

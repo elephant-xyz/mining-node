@@ -333,7 +333,7 @@ const collect = Effect.gen(function* () {
     for (const t of tracks.values()) {
       const groups = groupsOf(t.plan);
       const waiting = Map.groupBy(t.counts, ([id]) => groups.get(id));
-      yield* history.add([
+      const points = [
         ...t.points,
         ...[...waiting].flatMap(([part, counts]): Point[] =>
           part === undefined
@@ -355,16 +355,16 @@ const collect = Effect.gen(function* () {
                 },
               ],
         ),
-      ]);
-      yield* history.setNote(
-        `pipeline:${t.county.fips}`,
-        JSON.stringify({
+      ];
+      yield* history.add(points, {
+        key: `pipeline:${t.county.fips}`,
+        value: JSON.stringify({
           commit: t.plan.configCommit,
           at: t.endedAt,
           rows: t.rows,
           counts: Object.fromEntries(t.counts),
         } satisfies Mark),
-      );
+      });
       keep(t.points);
       t.points = [];
     }
@@ -393,8 +393,10 @@ const collect = Effect.gen(function* () {
         const todo = saved && (JSON.parse(saved) as Backfill | null);
         if (!todo) break;
         const step = backfill(t.db, t.county.name, todo);
-        if (step) yield* history.add(step.points);
-        yield* history.setNote(key, JSON.stringify(step?.rest ?? null));
+        yield* history.add(step?.points ?? [], {
+          key,
+          value: JSON.stringify(step?.rest ?? null),
+        });
         if (step) yield* Effect.sleep("100 millis");
         else {
           yield* seed(t);

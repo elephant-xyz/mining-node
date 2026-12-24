@@ -29,6 +29,8 @@ export type Facts = {
 
 const PAGE = 2000;
 const PATIENCE = 5;
+const CODES = 200;
+const REST = "Other reasons";
 export const NO_CODE = "UNKNOWN";
 
 export function* consumers(db: DatabaseSync, commit: string) {
@@ -81,7 +83,9 @@ function* readReasons(
         }[];
         yield;
         let read = 0;
-        for (const { code, transform, group, n, last: id } of rows) {
+        for (const { code: own, transform, group, n, last: id } of rows) {
+          // A script that puts record numbers into its codes has millions.
+          const code = counts.has(own) || counts.size < CODES ? own : REST;
           read += n;
           last = Math.max(last, id);
           const known = counts.get(code);
@@ -97,7 +101,7 @@ function* readReasons(
         }
         full = read === PAGE;
       }
-      reasons.push(...counts.values());
+      for (const reason of counts.values()) reasons.push(reason);
     }
   return reasons.toSorted((a, b) => b.count - a.count);
 }
