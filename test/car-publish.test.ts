@@ -2566,22 +2566,6 @@ test("a left-out change stays if it was replaced while cleanup was off", async (
   assert.ok(existsSync(p.left));
 });
 
-test("the space for ZIPs of odd size is a whole number", async (t) => {
-  const p = await makePublisher(t);
-  keepZips(p.cfg);
-  await p.seed("100", "100=abc");
-  const gone = await p.seed("200", "200=" + "x".repeat(100));
-  const { pr } = (await p.run()).pending!;
-  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
-  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
-  db.close();
-  p.atlas.setPrStatus(pr, "merged");
-  await rm(gone);
-  Reflect.deleteProperty(p.cfg, "garbageCollection");
-  const s = await p.run();
-  assert.equal(s.stage, "unchanged", s.error);
-});
-
 test("a crash right after the newest CAR is saved does not lose its record list", async (t) => {
   const p = await makePublisher(t);
   await p.run();

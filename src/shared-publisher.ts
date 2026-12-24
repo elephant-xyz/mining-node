@@ -2239,7 +2239,9 @@ export function sharedPublisher(deps: {
             try {
               await fillGroupDir("published");
             } catch (error) {
-              await rm(groupDir, { recursive: true, force: true });
+              await rm(groupDir, { recursive: true, force: true }).catch(
+                () => {},
+              );
               // Without every published record there is nothing to rebuild.
               if (
                 !(error instanceof NoSpace) &&
@@ -2572,7 +2574,7 @@ export function sharedPublisher(deps: {
         };
         return openCatalog(expectedProgress(s), (catalog) =>
           build(catalog).finally(() =>
-            rm(rebuiltDir, { recursive: true, force: true }),
+            rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
           ),
         );
       });
