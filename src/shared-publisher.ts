@@ -2971,7 +2971,7 @@ export function sharedPublisher(deps: {
         try {
           if (buildStep.newest) {
             const waited = Date.now() - buildStep.builtAt >= UPDATE_WAITING_MS;
-            const takeNew = await openCatalog(
+            const mayBuild = await openCatalog(
               expectedProgress(s),
               async (catalog) => {
                 // A file whose upload failed before goes out as it is.
@@ -2991,14 +2991,15 @@ export function sharedPublisher(deps: {
                 const { pinCursor, ingestedWorks, activeSlots } =
                   catalog.readMeta();
                 progress = { pinCursor, ingestedWorks, activeSlots };
-                return update && catalog.changedInputs() > 0;
+                return (update || !filesReady) && catalog.changedInputs() > 0;
               },
             );
             // ponytail: the lane stands still while this builds. Let the next
             // in line build during the upload before it if that costs too much.
-            if (takeNew) update = await buildSnapshot();
-            // Only exports the tables of the finished CAR again, so it needs no
-            // place among the builds. One can be taken for an hour.
+            if (mayBuild) update = await buildSnapshot();
+            // With nothing new it only exports the tables of the finished CAR
+            // again. That needs no place among the builds, which can be taken
+            // for an hour.
             else if (!filesReady) update = await buildSnapshot((fn) => fn());
           }
           const ready = update ?? buildStep;

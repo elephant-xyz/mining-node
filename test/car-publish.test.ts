@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { planCounty } from "../src/county-plan.ts";
@@ -1905,6 +1906,33 @@ test("a restarted upload does not wait for a place among the builds", async (t) 
   const s = await resume();
   assert.equal(s.stage, "published", s.error);
   assert.deepEqual(p.inputs, [["100=one"]]);
+});
+
+test("a restarted upload that has to build after all waits for a place", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  // Atlas takes the proposal, but its reply is lost.
+  const { propose } = p.atlas.atlas;
+  let pr = "";
+  p.atlas.atlas.propose = async (proposal) => {
+    pr = await propose!(proposal);
+    throw Error("lost reply");
+  };
+  assert.match((await p.run()).error!, /lost reply/);
+  p.atlas.atlas.propose = propose;
+  await p.seed("200", "200=two");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  p.atlas.setPrStatus(pr, "merged");
+  p.cfg.publishConcurrency = 0;
+  const resumed = resume();
+  await setTimeout(300);
+  assert.deepEqual(p.inputs, [["100=one"]]);
+  p.cfg.publishConcurrency = 1;
+  await p.h.invoke("HarvestFleet", "studio", "reconcile");
+  const s = await resumed;
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(p.inputs, [["100=one"], ["200=two"]]);
+  assert.equal(await readCar(p.dir, s.pending!.cid), "100=one,200=two");
 });
 
 test("a restart after a waiting CAR was updated sends the updated one", async (t) => {
