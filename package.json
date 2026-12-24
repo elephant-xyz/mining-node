@@ -10,6 +10,7 @@
     "publish-dry-run": "node src/publish-cli.ts",
     "prepare-run": "node src/prepare-cli.ts",
     "publish-run": "node src/publish-run.ts",
+    "issue-log": "node src/issue-log-cli.ts",
     "release": "gh workflow run test.yml --ref main",
     "check": "npm run lint && npm run format:check && npm run typecheck",
     "test": "MINING_HEARTBEAT=off node --test test/*.test.ts",

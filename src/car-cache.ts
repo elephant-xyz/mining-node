@@ -6,6 +6,7 @@ import {
   link,
   lstat,
   mkdir,
+  open,
   readdir,
   rename,
   statfs,
@@ -13,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
 
@@ -24,7 +26,12 @@ const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * 1024 * 1024;
 
-export const DEFAULT_IPFS_GATEWAY = "https://ipfs.io";
+// Atlas CARs are pinned on Filebase, whose public gateway serves them as CARs.
+// ipfs.io often answers scripts with 429 or 5xx, so it is only the fallback.
+export const DEFAULT_IPFS_GATEWAYS = [
+  "https://ipfs.filebase.io",
+  "https://ipfs.io",
+] as const;
 
 export type RequireBaselineOptions = {
   previousOutput?: string;
@@ -68,7 +75,7 @@ async function assertRegularOrMissing(
 async function validateCar(
   carsDir: string,
   path: string,
-  cid: string,
+  cid: string | undefined,
   cli: Cli,
 ) {
   const csv = join(carsDir, `.validate-${randomUUID()}.csv`);
@@ -76,12 +83,12 @@ async function validateCar(
     const res = await cli([
       "validate",
       path,
-      "--expected-root",
-      cid,
+      ...(cid ? ["--expected-root", cid] : []),
       "--output-csv",
       csv,
     ]);
     const report = res.report as {
+      error?: string;
       valid?: boolean;
       root?: string;
       errors?: { lexicon?: number };
@@ -90,13 +97,15 @@ async function validateCar(
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
-      report?.root === cid &&
-      report.error_count &&
+      (!cid || report?.root === cid) &&
+      report?.error_count &&
       report.error_count === report.errors?.lexicon
     )
-      throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
+      throw Error(
+        `CAR lexicon validation failed for ${cid ?? path}: ${short(report)}`,
+      );
     return {
-      ok: res.ok && report?.valid === true && report.root === cid,
+      ok: res.ok && report?.valid === true && (!cid || report.root === cid),
       report,
     };
   } finally {
@@ -123,8 +132,70 @@ async function commitValidatedCar(
       );
   }
   await assertRegularOrMissing(destPath, "Cached CAR");
+  // The ZIPs in it are deleted later. The CLI does not flush its output.
+  const file = await open(stagedPath);
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
   await rename(stagedPath, destPath);
   await fsyncDir(carsDir);
+}
+
+// Older builds can have their only copy under out/. The last build in
+// status need not describe that file (dry runs and interrupted builds).
+export async function protectOutput(
+  work: string,
+  output: string,
+  keep: ReadonlySet<string>,
+  cli: Cli,
+) {
+  if (!keep.size) return;
+  const file = await lstatOrNull(output);
+  if (!file?.isFile() || !file.size) return;
+  const cars = await ensureCarsDir(work);
+  for (const cid of keep) {
+    assertSafeCid(cid);
+    const cached = await lstatOrNull(join(cars, cid + ".car"));
+    if (cached?.dev === file.dev && cached.ino === file.ino) return;
+  }
+  const { ok, report } = await validateCar(cars, output, undefined, cli);
+  // A torn write is disposable. Ambiguous or schema-only failures must retry.
+  if (carFormatError(report?.error)) return;
+  if (
+    report?.valid === false &&
+    report.error_count &&
+    report.errors?.lexicon === 0
+  )
+    return;
+  if (!ok || !report.root)
+    throw Error("Cannot verify previous CAR before replacing out");
+  if (keep.has(report.root))
+    await cacheCandidate(work, output, report.root, "validated-build");
+}
+
+// A dry run or an interrupted build can leave an unrelated CAR in out/.
+export async function discardFailedBuild(
+  work: string,
+  output: string,
+  cid: string,
+  verify: () => Promise<void>,
+) {
+  assertSafeCid(cid);
+  const cached = join(await ensureCarsDir(work), cid + ".car");
+  const car = await lstatOrNull(cached);
+  const out = await lstatOrNull(output);
+  if (
+    !car?.isFile() ||
+    !out?.isFile() ||
+    car.dev !== out.dev ||
+    car.ino !== out.ino
+  )
+    return;
+  await verify();
+  await unlink(output);
+  await unlink(cached);
 }
 
 export async function cacheCandidate(
@@ -216,20 +287,20 @@ async function downloadCarFromGateway(
         yield chunk;
       }
     },
-    createWriteStream(tempPath, { flags: "wx", flush: true }),
+    createWriteStream(tempPath, { flags: "wx" }),
     { signal },
   );
   if (written === 0)
     throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
 }
 
-export async function requireBaseline(
+/** The verified local copy of a CAR, or null. */
+export async function localBaseline(
   work: string,
   cid: string,
   cli: Cli,
-  gateway = DEFAULT_IPFS_GATEWAY,
-  options?: RequireBaselineOptions,
-): Promise<string> {
+  previousOutput?: string,
+): Promise<string | null> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
@@ -245,34 +316,89 @@ export async function requireBaseline(
 
   // Upgrade from a pre-cache node. The last output may be an unrelated
   // dry run, so only adopt it after checking the entire CAR against Atlas.
-  if (!existing && options?.previousOutput) {
-    const file = await lstatOrNull(options.previousOutput);
+  if (previousOutput) {
+    const file = await lstatOrNull(previousOutput);
     if (file?.isFile() && file.size > 0) {
       try {
-        await cacheCandidate(work, options.previousOutput, cid, cli);
+        await cacheCandidate(work, previousOutput, cid, cli);
         return destPath;
       } catch (error) {
         if (!(error instanceof InvalidCar)) throw error;
       }
     }
   }
-
-  const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
-  try {
-    await downloadCarFromGateway(carsDir, cid, gateway, tempPath, options);
-    await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
-    return destPath;
-  } finally {
-    await unlink(tempPath).catch(() => {});
-  }
+  return null;
 }
+
+export async function requireBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  return (
+    (await localBaseline(work, cid, cli, options?.previousOutput)) ??
+    (await downloadBaseline(work, cid, cli, gateway, options))
+  );
+}
+
+export async function downloadBaseline(
+  work: string,
+  cid: string,
+  cli: Cli,
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<string> {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const destPath = join(carsDir, `${cid}.car`);
+  // A configured gateway is used alone. Otherwise each default is tried in
+  // turn. A failed download or a copy that fails validation moves on to the
+  // next one; problems on this machine stop at once.
+  const gateways = gateway ? [gateway] : DEFAULT_IPFS_GATEWAYS;
+  const failures: string[] = [];
+  for (const base of gateways) {
+    const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
+    try {
+      try {
+        await downloadCarFromGateway(carsDir, cid, base, tempPath, options);
+      } catch (error) {
+        if (gateways.length === 1 || isLocalFailure(error)) throw error;
+        failures.push(new URL(base).host + ": " + errorMessage(error));
+        continue;
+      }
+      try {
+        await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
+      } catch (error) {
+        if (gateways.length === 1 || !(error instanceof InvalidCar))
+          throw error;
+        failures.push(new URL(base).host + ": " + errorMessage(error));
+        continue;
+      }
+      return destPath;
+    } finally {
+      await unlink(tempPath).catch(() => {});
+    }
+  }
+  throw new Error(
+    `IPFS gateway GET /ipfs/${cid} failed on every gateway: ` +
+      failures.join("; "),
+  );
+}
+
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+// Another gateway cannot help when this machine is out of disk space.
+const isLocalFailure = (error: unknown) =>
+  /Insufficient disk space/.test(errorMessage(error));
 
 export async function pruneCars(
   work: string,
   keep: ReadonlySet<string>,
   retentionDays: number,
   now: number,
-  beforeDelete?: () => Promise<void>,
+  mayDelete?: () => Promise<boolean>,
 ): Promise<void> {
   for (const cid of keep) assertSafeCid(cid);
   if (!Number.isFinite(retentionDays) || retentionDays < 0)
@@ -312,8 +438,8 @@ export async function pruneCars(
 
     const retiredAt = Object.hasOwn(prev, cid) ? prev[cid] : now;
     if (now - retiredAt >= retentionMs) {
-      await beforeDelete?.();
-      beforeDelete = undefined;
+      if (mayDelete && !(await mayDelete())) return;
+      mayDelete = undefined;
       await unlink(filePath).catch(ignoreEnoent);
     } else next[cid] = retiredAt;
   }

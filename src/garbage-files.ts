@@ -484,7 +484,12 @@ async function scanWorkspaceDir(
     ctx.result.scanned++;
     const unit = await fileUnit(join(dir, entry.name), ctx);
     if (!unit) continue;
-    if (isTemp && !isOldEnough(unit.mtimeMs, ctx.now, tempCutoffMs)) continue;
+    if (
+      isTemp &&
+      !options.carCache &&
+      !isOldEnough(unit.mtimeMs, ctx.now, tempCutoffMs)
+    )
+      continue;
     candidates.push(
       options.requiresTransformLock
         ? { ...unit, requiresTransformLock: true }

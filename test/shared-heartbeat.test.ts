@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runningVersion } from "../src/updates.ts";
 import { mkdtempSync } from "node:fs";
 import {
   mkdir,
@@ -437,6 +438,7 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
     source: "https://assessor.pinal.example.org/",
     county: "04021",
     status: "COMPLETED",
+    node_version: runningVersion,
     stages: {
       prepare: {
         status: "COMPLETED",
@@ -469,6 +471,9 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
     source: "https://assessor.pinal.example.org/",
     county: "04021",
     status: "BLOCKED",
+    node_version: runningVersion,
+    issue: "TRANSFORM_FAILED",
+    issue_detail: "Failed transform records are waiting to retry",
     stages: {
       prepare: {
         status: "COMPLETED",
@@ -665,6 +670,7 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
     source: "https://services1.arcgis.com/",
     county: "06067",
     status: "RUNNING",
+    node_version: runningVersion,
     stages: {
       prepare: {
         status: "RUNNING",
@@ -2420,6 +2426,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
     source: "https://assessor.pinal.example.org/",
     county: "04021",
     status: "COMPLETED",
+    node_version: runningVersion,
     stages: {
       prepare: count("COMPLETED", 10, 10),
       transform: count("COMPLETED", 10, 7),
@@ -2433,6 +2440,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
     source: "https://assessor.pinal.example.org/",
     county: "04021",
     status: "RUNNING",
+    node_version: runningVersion,
     stages: {
       prepare: count("COMPLETED", 10, 10),
       transform: count("COMPLETED", 10, 0),

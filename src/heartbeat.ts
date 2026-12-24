@@ -43,6 +43,15 @@ import {
   type Stage,
   type WorkerStatus,
 } from "./mining-worker.ts";
+import { runningVersion } from "./updates.ts";
+import {
+  issueLogs,
+  needsLog,
+  pickIssue,
+  type Issue,
+  type Reason,
+  type Reasons,
+} from "./heartbeat-issue.ts";
 
 // Heartbeats run on their own timer, outside Restate, so a failed heartbeat
 // never affects mining. The endpoint is public and needs no key.
@@ -73,7 +82,55 @@ export type Heartbeat = {
     upload?: CountStage | DateStage;
     publish?: CountStage | DateStage;
   };
+  // Why the status is BLOCKED, for the earliest BLOCKED stage (model#156).
+  issue?: Issue;
+  issue_detail?: string;
+  // ipfs://<cid> of the redacted log on this node's own IPFS node.
+  issue_log_uri?: string;
+  node_version?: string;
+  cli_version?: string;
 };
+// Fields heartbeat-ingest accepts only since it took model#156.
+const NEW_FIELDS = [
+  "issue",
+  "issue_detail",
+  "issue_log_uri",
+  "node_version",
+  "cli_version",
+] as const;
+
+// What each beat builder learned about why a stage is held, kept beside the
+// beat so it is never sent as a field of its own.
+const reasonsOf = new WeakMap<Heartbeat, Reasons>();
+const cliOf = new WeakMap<Heartbeat, string>();
+function note(beat: Heartbeat, stage: keyof Reasons, reason: Reason) {
+  const r = reasonsOf.get(beat) ?? {};
+  r[stage] ??= reason;
+  reasonsOf.set(beat, r);
+}
+// A fleet error can quote config or plan text, so send a fixed line, never it.
+function fleetReason(state: string | undefined): Reason {
+  if (state === "disk-pressure") return { issue: "DISK_FULL" };
+  if (state?.startsWith("plan error:") || state?.startsWith("config error:"))
+    return {
+      issue: "CONFIG_MISSING",
+      text: "The county's plan or configuration has an error",
+    };
+  if (state === "owner mismatch")
+    return {
+      issue: "CONFIG_MISSING",
+      text: "The county is assigned to another node",
+    };
+  if (state === "assignment error")
+    return {
+      issue: "CONFIG_MISSING",
+      text: "The county's assignment could not be read",
+    };
+  return { issue: "UNKNOWN", text: "The node holds this county" };
+}
+export function reasonsFor(beat: Heartbeat): Reasons {
+  return reasonsOf.get(beat) ?? {};
+}
 const DAY = 86400000;
 type Merge = { pages: number; merged: number } | null;
 type County = Config["counties"][string];
@@ -171,6 +228,27 @@ export function heartbeatFor(
     county: c.fips,
     status,
   };
+  if (c.enabled) {
+    if (fleetState === "disk-pressure")
+      note(beat, "node", { issue: "DISK_FULL" });
+    if (fleetState === "challenge")
+      note(beat, "prepare", { issue: "SOURCE_CHALLENGE" });
+    if (fleetState === "cooldown" || (progress?.blockedUntil ?? 0) > now)
+      note(beat, "prepare", { issue: "SOURCE_RATE_LIMITED" });
+    if (publishing?.cliVersion) cliOf.set(beat, publishing.cliVersion);
+    if (
+      publishing &&
+      (publishing.stage === "failed" || publishing.stage === "blocked")
+    ) {
+      const reason: Reason = {
+        text: publishing.error ?? "publish " + publishing.stage,
+        as: "publish",
+      };
+      note(beat, "transform", reason);
+      note(beat, "upload", reason);
+      note(beat, "publish", reason);
+    }
+  }
   if (merge) {
     beat.stages = {
       prepare: {
@@ -367,7 +445,11 @@ export function heartbeats(
   merges = mergeLog("data/merge"),
   uploads = uploadedRecords,
   coverage = recordDays,
+  logs: ReturnType<typeof issueLogs> = issueLogs({ send }),
 ) {
+  // Until heartbeat-ingest takes the model#156 fields it refuses a beat that
+  // carries them with a 400. Then send the old format for an hour.
+  let oldFormatUntil = 0;
   // A county (or shared publication group) disabled since the last beat gets
   // one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -602,6 +684,21 @@ export function heartbeats(
         };
       }
     }
+    for (const [stage, w] of [
+      ["prepare", prepare],
+      ["transform", transform],
+      ["publish", publish],
+    ] as const) {
+      if (!w || !blocked(w)) continue;
+      const reason: Reason =
+        w.error && w.error !== recordFailures
+          ? { text: w.error }
+          : stage === "prepare"
+            ? { issue: "SOURCE_RATE_LIMITED" }
+            : { text: stage + " is waiting to retry" };
+      note(beat, stage, reason);
+      if (stage === "publish") note(beat, "upload", reason);
+    }
     if ([prepare, transform, publish].some(blocked)) beat.status = "BLOCKED";
     else if (
       beat.status === "COMPLETED" &&
@@ -660,10 +757,16 @@ export function heartbeats(
         ? pinned.plan
         : null;
 
-    const withoutStages = (blocked = fleetErr) =>
-      c.dataGroups.map((group) =>
-        makeBeat(group, blocked ? "BLOCKED" : "RUNNING"),
-      );
+    const fleetText = fleet?.counties?.[name];
+    const withoutStages = (
+      blocked = fleetErr,
+      reason: Reason = fleetReason(fleetText),
+    ) =>
+      c.dataGroups.map((group) => {
+        const beat = makeBeat(group, blocked ? "BLOCKED" : "RUNNING");
+        if (blocked) note(beat.body, "node", reason);
+        return beat;
+      });
     if (!plan) return withoutStages();
 
     let db: CountyDb | undefined;
@@ -673,7 +776,10 @@ export function heartbeats(
       progress = db ? recordProgress(db, plan) : await oldRecordProgress(plan);
     } catch (e) {
       console.warn("Cannot read the database of", name, String(e));
-      return withoutStages(true);
+      return withoutStages(true, {
+        issue: "UNKNOWN",
+        text: "Cannot read the county database: " + String(e),
+      });
     }
     // Zeros would look like lost work.
     if (!progress) return withoutStages();
@@ -732,6 +838,8 @@ export function heartbeats(
         ...new Set(groupDatasets.flatMap((did) => plan.datasets[did].sources)),
       ];
 
+      const reasons: Reasons = {};
+      if (fleetErr) reasons.node = fleetReason(fleetText);
       let prepareExpected = 0;
       let prepareDone = 0;
       let prepareBlocked = false;
@@ -758,7 +866,14 @@ export function heartbeats(
           cooldown ||
           !!sw?.error ||
           (sw?.blockedUntil ?? 0) > now;
-        if (swBlocked) prepareBlocked = true;
+        if (swBlocked) {
+          prepareBlocked = true;
+          reasons.prepare ??= challenged
+            ? { issue: "SOURCE_CHALLENGE" }
+            : sw?.error
+              ? { text: sw.error }
+              : { issue: "SOURCE_RATE_LIMITED" };
+        }
 
         const isDateSource = planned.mode === "list" && !resolved.list;
         if (!isDateSource) allDateSources = false;
@@ -841,7 +956,12 @@ export function heartbeats(
           assembly?.status === "failed" ||
           assembly?.job?.phase === "failed" ||
           (assembly?.job?.blockedUntil ?? 0) > now;
-        if (blocked) assemblyBlocked = true;
+        if (blocked) {
+          assemblyBlocked = true;
+          reasons.prepare ??= {
+            text: "Assembling dataset " + datasetId + " failed",
+          };
+        }
         const asmDone =
           depsDone &&
           !blocked &&
@@ -912,7 +1032,13 @@ export function heartbeats(
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
 
-        if (counts.blocked) transformBlocked = true;
+        if (counts.blocked) {
+          transformBlocked = true;
+          reasons.transform ??= {
+            issue: "TRANSFORM_FAILED",
+            text: "Transform " + transformId + " is paused on failed records",
+          };
+        }
         const held =
           !counts.pending &&
           !counts.ready &&
@@ -935,6 +1061,11 @@ export function heartbeats(
         : transformBlocked || (upstreamDone && !canAdvance)
           ? "BLOCKED"
           : "RUNNING";
+      if (transformStatus === "BLOCKED")
+        reasons.transform ??= {
+          issue: "TRANSFORM_FAILED",
+          text: "Failed transform records are waiting to retry",
+        };
 
       const stages: NonNullable<Heartbeat["stages"]> = {
         prepare: prepareStage,
@@ -947,8 +1078,10 @@ export function heartbeats(
 
       let pubBlocked = false;
       let pubDone = true;
+      let cliVersion: string | undefined;
       if (c.publish?.enabled) {
         const pub = publisherMap.get(group);
+        if (pub?.cliVersion) cliVersion = pub.cliVersion;
         const pubMatchesPin = pub?.activePin === plan.configCommit;
         pubBlocked =
           (pub?.stage === "failed" || pub?.stage === "blocked") &&
@@ -985,6 +1118,7 @@ export function heartbeats(
         } else if (!mined) {
           // The publisher cannot read its catalog, so there is nothing to count.
           pubBlocked = true;
+          reasons.publish ??= { text: "The publisher cannot read its catalog" };
         } else if (c.publish.dryRun) {
           stages.upload = countStage(publishExpected, 0, "STOPPED");
           stages.publish = countStage(publishExpected, 0, "STOPPED");
@@ -1061,7 +1195,18 @@ export function heartbeats(
 
       const sourceUrl = "https://" + plan.sources[groupSources[0]].host + "/";
       lastSource.set(stopKeyFor(group), sourceUrl);
-      out.push(makeBeat(group, overallStatus, sourceUrl, stages));
+      if (pubBlocked) {
+        const pub = publisherMap.get(group);
+        const reason = reasons.publish ?? {
+          text: pub?.error ?? "publish " + (pub?.stage ?? "blocked"),
+        };
+        reasons.upload ??= reason;
+        reasons.publish ??= reason;
+      }
+      const made = makeBeat(group, overallStatus, sourceUrl, stages);
+      reasonsOf.set(made.body, reasons);
+      if (cliVersion) cliOf.set(made.body, cliVersion);
+      out.push(made);
     }
     // Nothing is final until the old progress has been moved and checked.
     if (!db)
@@ -1081,6 +1226,44 @@ export function heartbeats(
       "/HarvestFleet/" + cfg.nodeId + "/status",
     );
     const results: BeatResult[] = [];
+    await logs.prune().catch(() => {});
+
+    // Versions on every beat; for a BLOCKED beat, why, and for an issue one
+    // line cannot explain, the log on this node's IPFS node.
+    const finish = async (name: string, body: Heartbeat) => {
+      body.node_version = runningVersion;
+      const cli = cliOf.get(body);
+      if (cli) body.cli_version = cli;
+      if (body.status !== "BLOCKED") return;
+      const picked = pickIssue(body.stages, reasonsFor(body), ip);
+      body.issue = picked.issue;
+      if (picked.detail) body.issue_detail = picked.detail;
+      if (!needsLog(picked.issue)) return;
+      const key = [
+        name,
+        body.data_group,
+        picked.issue,
+        picked.detail ?? "",
+      ].join("\0");
+      const header = [
+        "county: " + name + " (" + body.county + ")",
+        "data group: " + body.data_group,
+        "source: " + body.source,
+        "stage: " + picked.stage,
+        "issue: " + picked.issue,
+        "node: " + runningVersion + (cli ? ", elephant-cli " + cli : ""),
+        "at: " + new Date().toISOString(),
+        "",
+        picked.text ?? "(no error message)",
+      ].join("\n");
+      const uri = await logs.uri(key, header, ip);
+      if (uri) body.issue_log_uri = uri;
+    };
+    const oldFormat = (body: Heartbeat) => {
+      const copy = { ...body };
+      for (const f of NEW_FIELDS) delete copy[f];
+      return copy;
+    };
 
     const postBeat = async (
       name: string,
@@ -1090,13 +1273,28 @@ export function heartbeats(
       dataGroup?: string,
     ) => {
       const label = dataGroup ? `${name} (${dataGroup})` : name;
-      try {
-        const res = await send(HEARTBEAT_URL, {
+      const post = (input: Heartbeat) =>
+        send(HEARTBEAT_URL, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ input: body }),
+          body: JSON.stringify({ input }),
           signal: AbortSignal.timeout(30000),
         });
+      try {
+        await finish(name, body).catch((e) =>
+          console.warn("Cannot add the issue to the heartbeat:", String(e)),
+        );
+        let res = await post(
+          Date.now() < oldFormatUntil ? oldFormat(body) : body,
+        );
+        if (
+          res.status === 400 &&
+          Date.now() >= oldFormatUntil &&
+          NEW_FIELDS.some((f) => body[f] !== undefined)
+        ) {
+          oldFormatUntil = Date.now() + 3600000;
+          res = await post(oldFormat(body));
+        }
         results.push({
           county: name,
           ...(dataGroup && { dataGroup }),

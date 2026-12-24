@@ -1006,7 +1006,7 @@ test("CAR recovery scratch expires under the publisher lock without touching con
     ".unrecognized.tmp",
   ];
   for (const name of [...expired, ...keep])
-    await putFile(join(cars, name), "content", NOW - 48 * HOUR);
+    await putFile(join(cars, name), "content", NOW - HOUR);
   const args = { root, config: baseConfig(), now: NOW };
   const release = await lock(work);
   try {
