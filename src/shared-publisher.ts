@@ -2008,6 +2008,7 @@ export function sharedPublisher(deps: {
     };
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
+    // Set inside the steps: a replayed one has not looked at the database.
     let verifiedPrefix = false;
     const ingestPage = async (
       catalog: SharedPublisherCatalog,
@@ -2045,6 +2046,7 @@ export function sharedPublisher(deps: {
           );
           await syncCountyDb(listDb());
           listDb();
+          verifiedPrefix = true;
           return { ok: true as const, total };
         }),
       );
@@ -2053,7 +2055,6 @@ export function sharedPublisher(deps: {
           updateAttempt: true,
           scheduleRetry: true,
         });
-      verifiedPrefix = true;
       s.inFlightIngest = {
         configCommit: plan.configCommit,
         targetOffset: counted.total,
@@ -2073,6 +2074,7 @@ export function sharedPublisher(deps: {
         openCatalog(expectedProgress(s), async (catalog) => {
           if (!verifiedPrefix)
             await countKeptOutputs(listDb, plan, publicationGroup, catalog);
+          verifiedPrefix = true;
           let page = await ingestPage(catalog, pageOffset, targetOffset);
           for (
             let pages = 1;
@@ -2089,7 +2091,6 @@ export function sharedPublisher(deps: {
         return recordFailure(ctx, s, assignment, ingested, now, {
           updateAttempt: true,
         });
-      verifiedPrefix = true;
       s.pinCursor = ingested.nextCursor;
       s.counts.ingestedWorks = ingested.ingestedWorks;
       s.counts.activeSlots = ingested.activeSlots;

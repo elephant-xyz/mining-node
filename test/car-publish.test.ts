@@ -14,6 +14,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
+import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
 import AdmZip from "adm-zip";
@@ -1953,6 +1954,20 @@ test("a restart after a waiting CAR was updated sends the updated one", async (t
   assert.deepEqual(p.inputs, [["100=one"], ["200=two"]]);
   assert.equal(s.pending!.slotCount, 2);
   assert.deepEqual(await carNames(p.dir), [s.pending!.cid]);
+});
+
+test("a turn that goes on after a restart stops when other outputs took the places of lost ones", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  await p.seed("200", "200=two");
+  const resume = await crashedPass(p, "afterRun", "ingest-page:0");
+  const db = openCountyDb(p.root, "04021");
+  db.$client.exec("DELETE FROM publications WHERE position = 1");
+  db.$client.close();
+  await p.seed("300", "300=three");
+  const s = await resume();
+  assert.equal(s.stage, "blocked");
+  assert.match(s.error!, /lost outputs of County/);
 });
 
 test("a turn that took one page per step ends after the same steps when it is replayed", async (t) => {
