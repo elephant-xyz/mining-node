@@ -14,7 +14,7 @@ import {
   stopReason,
   type SiteStop,
 } from "./cli-prepare.ts";
-import { CliTransportError, shortReport } from "./cli-serve.ts";
+import { CliTransportError, failureReason } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
@@ -210,9 +210,11 @@ export function createRecordFetcher(deps: FetchDeps) {
         if (!result.ok) {
           const stopped = await stopReason(result.report, input.sourceProxy);
           if (stopped) return { outcome: "stopped", stopped };
-          // A script's error can quote the record, and heartbeats publish the log.
-          const kind = (result.report as { error_kind?: string })?.error_kind;
-          return failed(shortReport(result.report), kind ?? "CLI error");
+          // Heartbeats publish the log, so the reason stays in the database.
+          return failed(
+            failureReason(result.report),
+            "see requests.last_error",
+          );
         }
         try {
           const { archive } = await deps.artifacts.putSourceArchive(

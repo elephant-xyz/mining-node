@@ -295,7 +295,7 @@ test("a failed row keeps the reason the CLI gives after its command and script, 
   const { lastError } = n.db.select().from(requests).get()!;
   assert.match(lastError ?? "", /workflow_failed.*Pinal Assessor HTTP 503/);
   const log = warn.mock.calls.map((c) => c.arguments.join(" ")).join("\n");
-  assert.match(log, /pinal\.assessor: .* record \d+ failed: workflow_failed/);
+  assert.match(log, /pinal\.assessor: .* record \d+ failed: see requests/);
   assert.doesNotMatch(log, /John Doe/);
 });
 

@@ -19,7 +19,7 @@ import {
   StagedArtifactError,
   type ArtifactStore,
 } from "./artifact-store.ts";
-import { shortReport } from "./cli-serve.ts";
+import { failureReason } from "./cli-serve.ts";
 import { resolveAssemblyConfig } from "./config.ts";
 import {
   countyMigrated,
@@ -1040,7 +1040,7 @@ export function datasetAssembler(deps: {
                 const res = await pinned(args, timeoutMs + 60000);
                 if (!res.ok)
                   throw Error(
-                    "prepare assemble failed: " + shortReport(res.report),
+                    "prepare assemble failed: " + failureReason(res.report),
                   );
                 const { count } = validateAssemblyReport(
                   res.report,
