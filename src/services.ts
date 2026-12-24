@@ -559,6 +559,7 @@ export function services(
     root: join("data", "publish"),
     load: loadConfig,
     limitPublish: publishLimiter.run,
+    limitUpload: uploadLanes.run,
     done: (ctx, name) =>
       ctx.objectSendClient(fleet, initial.nodeId).publishDone({ name }),
   });
@@ -705,8 +706,10 @@ export function services(
     return Boolean(dir && existsSync(join(dir, "pending")));
   };
   const mining = miningWorker({
-    publicationStorage: async () =>
-      publicationStorage((await loadConfig()).garbageCollection),
+    publicationStorage: async () => ({
+      ...publicationStorage((await loadConfig()).garbageCollection),
+      limitUpload: uploadLanes.run,
+    }),
     root,
     gate,
     verify,

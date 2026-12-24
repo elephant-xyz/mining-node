@@ -42,6 +42,7 @@ import {
 import { redact } from "./heartbeat-issue.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 
 // ---- Clients ---------------------------------------------------------------
 
@@ -1066,6 +1067,7 @@ export async function finish(
     car: a.car,
     tablesDir: a.tables!,
     outDir: out,
+    limitUpload: o.limitUpload,
   });
   const url = await o.atlas.propose({
     repo: o.repo,
@@ -1145,14 +1147,19 @@ export const publishTimeouts = {
   abortTimeout: { hours: 2 },
 };
 
-export async function uploadGroupArtifacts(o: {
+export async function uploadGroupArtifacts({
+  limitUpload,
+  ...o
+}: {
   context: string;
   cli: Cli;
   car: string;
   tablesDir: string;
   outDir: string;
   beforeUpload?: () => Promise<void>;
-}) {
+  limitUpload?: LimitUpload;
+}): Promise<void> {
+  if (limitUpload) return limitUpload(o.car, () => uploadGroupArtifacts(o));
   // The target comes from the node's environment: the node's own Kubo at
   // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
   // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.

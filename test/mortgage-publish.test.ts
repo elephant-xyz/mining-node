@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import AdmZip from "adm-zip";
 import {
@@ -835,6 +835,7 @@ test("a finished backfill is covered by a publish, not by an empty build", async
     const { root, store, source } = await setup();
     t.after(() => rm(root, { recursive: true, force: true }));
     const { cli } = fakeCli(fail);
+    const limited: string[] = [];
     const c = {
       county: "duval",
       state: "FL",
@@ -860,6 +861,10 @@ test("a finished backfill is covered by a publish, not by an empty build", async
         cli,
         atlas: { ...noPage, propose: async () => "https://pr/1" },
       }),
+      limitUpload: (car, upload) => {
+        limited.push(basename(car));
+        return upload();
+      },
     });
     const ctx = fakeContext("duval");
     await handlersOf(publisher).nudge(ctx, { c, backfill: "initial" });
@@ -867,6 +872,7 @@ test("a finished backfill is covered by a publish, not by an empty build", async
     const published = !fail.length;
     assert.equal(status.stage, published ? "published" : "empty");
     assert.equal(status.backfillPublished, published ? "initial" : undefined);
+    assert.deepEqual(limited, published ? ["duval-mortgage.car"] : []);
   }
 });
 

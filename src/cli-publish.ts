@@ -606,6 +606,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     tablesDir,
     outDir: out,
     beforeUpload: o.beforeUpload,
+    limitUpload: o.limitUpload,
   });
   // GitHub can merge our commit even if its response never reaches us.
   if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);

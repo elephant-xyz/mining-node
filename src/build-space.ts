@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { garbageCollectionConfig } from "./config.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 import { rm, stat, statfs } from "node:fs/promises";
 
 // A second group may start materializing on this volume before the first
@@ -40,6 +41,7 @@ export async function withBuildSpace<T>(
 export type PublicationStorage = {
   reserveGB?: number;
   cleanBuildFiles?: boolean;
+  limitUpload?: LimitUpload;
 };
 
 export function publicationStorage(gc = garbageCollectionConfig({})) {

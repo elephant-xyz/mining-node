@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { readConfig } from "../src/config.ts";
 import { builtIn } from "../src/prepare-cli.ts";
 import { paths, publishSnapshot } from "../src/publish-run.ts";
@@ -24,6 +25,7 @@ import {
   publishValidated,
   uploadedRecords,
 } from "../src/cli-publish.ts";
+import { createUploadLanes } from "../src/upload-lanes.ts";
 import {
   Blocked,
   uploadGroupArtifacts,
@@ -252,6 +254,32 @@ test("every prepared ZIP is transformed, validated, hashed into one CAR, uploade
   const state = JSON.parse(await readFile(join(s.work, "state.json"), "utf8"));
   assert.equal(state.pending.pr, result.pr);
   assert.equal(state.pending.names.length, 3);
+});
+
+test("single-group publishers on one node take turns to upload", async () => {
+  const { run } = createUploadLanes();
+  let active = 0;
+  let most = 0;
+  const publish = async () => {
+    const s = await setup();
+    await s.addRun("r1", 1);
+    const fake = fakeCli();
+    const cli: Cli = async (args) => {
+      if (args[0] !== "upload") return fake.cli(args);
+      most = Math.max(most, ++active);
+      await wait(20);
+      active--;
+      return fake.cli(args);
+    };
+    const { atlas } = fakeAtlas();
+    return publishPrepared({ ...base, ...s, cli, atlas, limitUpload: run });
+  };
+  const results = await Promise.all([publish(), publish(), publish()]);
+  assert.deepEqual(
+    results.map((r) => r.outcome),
+    ["published", "published", "published"],
+  );
+  assert.equal(most, 1);
 });
 
 test("a record that fails transform or validation is left out, the rest publish", async () => {

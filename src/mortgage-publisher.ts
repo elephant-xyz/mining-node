@@ -14,6 +14,7 @@ import { countyFips } from "./fips.ts";
 import { due } from "./publish-schedule.ts";
 import { resolvePackage } from "./updates.ts";
 import { loadHandler } from "./runner.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 import {
   buildLoans,
   elephantCli,
@@ -139,6 +140,7 @@ export function mortgagePublisher(deps: {
   clients?: typeof defaultClients;
   resolveCli?: typeof ensureElephantCli;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  limitUpload?: LimitUpload;
   done?: (ctx: r.ObjectContext, county: string) => void;
 }) {
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
@@ -259,6 +261,7 @@ export function mortgagePublisher(deps: {
             : undefined;
           const done = await finish({
             ...publicationStorage(cfg.garbageCollection),
+            limitUpload: deps.limitUpload,
             ...o,
             ...clients,
             repo: c.publish.atlasRepo,
