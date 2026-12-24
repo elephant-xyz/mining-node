@@ -1326,7 +1326,6 @@ test("DatasetAssembler commits assembled ZIPs via consuming hard link and recove
   // Tampering a scratch ZIP on disk (same size, flipped byte) after page 1
   // was committed still triggers a rebuild instead of committing corrupt data.
   let tamperedDir = "";
-  let tamperedOnce = false;
   const s2 = await setup(t, {
     cli: async (args) => {
       const report = await joinByParcel(args);
@@ -1334,8 +1333,6 @@ test("DatasetAssembler commits assembled ZIPs via consuming hard link and recove
       return report;
     },
     hooks: beforeCommit(2, async () => {
-      if (tamperedOnce) return;
-      tamperedOnce = true;
       const lines = (await readFile(join(tamperedDir, "index.jsonl"), "utf8"))
         .trimEnd()
         .split("\n")
@@ -1361,10 +1358,40 @@ test("DatasetAssembler commits assembled ZIPs via consuming hard link and recove
   }
 });
 
-test("DatasetAssembler catches same-length page-2 index substitution of an already-committed key, fails closed on corrupt recovered storage, and preserves runId on first-page late scratch corruption", async (t) => {
-  // 1. Same-length substitution on page 2 replacing P-0026 with already-committed P-0001.
+test("DatasetAssembler catches forward and backward equal-length index substitutions, fails closed on corrupt or truncated recovered storage, and preserves runId on first-page partial consumption failures", async (t) => {
+  // 1a. Forward equal-length substitution on page 1 replacing P-0001 with P-0026.
+  let outDir0 = "";
+  const s0 = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      outDir0 = cliFlag(args, "--output");
+      return report;
+    },
+    hooks: beforeCommit(1, async () => {
+      const idxPath = join(outDir0, "index.jsonl");
+      const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
+      assert.equal(lines[0].length, lines[25].length);
+      lines[0] = lines[25];
+      await writeFile(idxPath, lines.join("\n") + "\n");
+    }),
+  });
+  await s0.start(27);
+  await s0.drain();
+  assert.equal(
+    s0.joined().length,
+    0,
+    "tampered page 1 must never commit before index authentication",
+  );
+  await s0.retryAfter(1000);
+  assert.equal((await s0.status())?.phase, "done");
+  assert.equal(s0.node.joins, 2);
+  assert.deepEqual(
+    s0.joined().map((r) => r.recordKey),
+    parcels(27),
+  );
+
+  // 1b. Backward equal-length substitution on page 2 replacing P-0026 with already-committed P-0001.
   let outDir1 = "";
-  let substituted = false;
   const s1 = await setup(t, {
     cli: async (args) => {
       const report = await joinByParcel(args);
@@ -1372,8 +1399,6 @@ test("DatasetAssembler catches same-length page-2 index substitution of an alrea
       return report;
     },
     hooks: beforeCommit(2, async () => {
-      if (substituted) return;
-      substituted = true;
       const idxPath = join(outDir1, "index.jsonl");
       const lines = (await readFile(idxPath, "utf8")).trimEnd().split("\n");
       assert.equal(lines[0].length, lines[25].length);
@@ -1392,65 +1417,72 @@ test("DatasetAssembler catches same-length page-2 index substitution of an alrea
     parcels(27),
   );
 
-  // 2. Corrupt consumed archive in permanent storage before DB commit fails closed.
-  let corruptOnce = true;
-  const s2 = await setup(t, {
-    hooks: {
-      beforeRun: async (_service, _key, name) => {
-        if (name !== "commit-page") return;
-        if (corruptOnce) {
+  // 2. Corrupt or 0-byte truncated consumed archive in permanent storage fails closed.
+  for (const badBytes of ["corrupted-permanent-bytes", ""]) {
+    let corruptOnce = true;
+    const s2 = await setup(t, {
+      hooks: {
+        beforeRun: async (_service, _key, name) => {
+          if (name !== "commit-page" || !corruptOnce) return;
           corruptOnce = false;
           // Let entry check + record 0 pass, then abort before DB commit.
           s2.node.ownedChecks = 2;
-        }
+        },
       },
-    },
-  });
-  await s2.start(2);
-  await s2.drain();
-  assert.equal(s2.joined().length, 0);
-  const storedZipPath = join(
-    s2.root,
-    assembledArtifactKey({
-      fips: s2.plan.fips,
-      configCommit: COMMIT_A,
-      datasetId: DATASET,
-      runId: "asm-1",
-      recordKey: parcels(2)[0],
-    }),
-  );
-  await writeFile(storedZipPath, "corrupted-permanent-bytes");
-  s2.node.ownedChecks = Infinity;
-  await s2.run();
-  await s2.drain();
-  assert.equal((await s2.status())?.phase, "failed");
-  assert.equal(s2.dataset().status, "failed");
-  assert.match(s2.dataset().lastError ?? "", /mismatch|conflict/i);
+    });
+    await s2.start(2);
+    await s2.drain();
+    assert.equal(s2.joined().length, 0);
+    const storedZipPath = join(
+      s2.root,
+      assembledArtifactKey({
+        fips: s2.plan.fips,
+        configCommit: COMMIT_A,
+        datasetId: DATASET,
+        runId: "asm-1",
+        recordKey: parcels(2)[0],
+      }),
+    );
+    await writeFile(storedZipPath, badBytes);
+    s2.node.ownedChecks = Infinity;
+    await s2.run();
+    await s2.drain();
+    assert.equal((await s2.status())?.phase, "failed");
+    assert.equal(s2.dataset().status, "failed");
+    assert.match(s2.dataset().lastError ?? "", /mismatch|conflict|empty/i);
+  }
 
-  // 3. First-page late scratch corruption after record 0 was consumed recovers
-  //    under the same runId (asm-1) without orphaning asm-1 artifacts.
+  // 3. First-page partial consumption followed by missing second scratch ZIP
+  //    recovers under the same runId (asm-1) without orphaning asm-1 artifacts.
   let outDir3 = "";
-  let corruptedFirstPage = false;
+  let firstAttempt = true;
   const s3 = await setup(t, {
     cli: async (args) => {
       const report = await joinByParcel(args);
       outDir3 = cliFlag(args, "--output");
       return report;
     },
-    hooks: beforeCommit(1, async () => {
-      if (corruptedFirstPage) return;
-      corruptedFirstPage = true;
-      const lines = (await readFile(join(outDir3, "index.jsonl"), "utf8"))
-        .trimEnd()
-        .split("\n")
-        .map((l) => JSON.parse(l) as IndexLine);
-      const second = join(outDir3, lines[1].archive);
-      const buf = Buffer.from(await readFile(second));
-      buf[0] ^= 0xff;
-      await writeFile(second, buf);
-    }),
+    hooks: {
+      beforeRun: async (_service, _key, name) => {
+        if (name !== "commit-page" || !firstAttempt) return;
+        firstAttempt = false;
+        // Consume record 0, then abort before record 1 commits.
+        s3.node.ownedChecks = 2;
+      },
+    },
   });
   await s3.start(3);
+  await s3.drain();
+  assert.equal(s3.joined().length, 0);
+  // Delete record 1's scratch ZIP so recovery hits ENOENT in loop 1 after
+  // staging record 0 from permanent storage.
+  const lines3 = (await readFile(join(outDir3, "index.jsonl"), "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map((l) => JSON.parse(l) as IndexLine);
+  await rm(join(outDir3, lines3[1].archive));
+  s3.node.ownedChecks = Infinity;
+  await s3.run();
   await s3.drain();
   await s3.retryAfter(1000);
   await s3.retryAfter(1000);

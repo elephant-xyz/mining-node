@@ -913,7 +913,6 @@ export function datasetAssembler(deps: {
                     };
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
                 const staged: StagedCommitItem[] = [];
-                let indexVerified = false;
                 try {
                   const indexPath = join(outDir, "index.jsonl");
                   const idxStat = await lstat(indexPath).catch(() => null);
@@ -926,8 +925,7 @@ export function datasetAssembler(deps: {
                     throw Error(
                       `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
                     );
-                  const verifyIndex = async () => {
-                    if (indexVerified || !job!.indexSha256) return;
+                  if (job!.indexSha256) {
                     const actualIdx = await hashStream(
                       createReadStream(indexPath),
                     );
@@ -935,9 +933,7 @@ export function datasetAssembler(deps: {
                       throw Error(
                         "Assembly index.jsonl digest mismatch before commit",
                       );
-                    indexVerified = true;
-                  };
-                  if (job!.scratchFailed) await verifyIndex();
+                  }
                   page = await readIndexLinesPage(
                     indexPath,
                     job!.commitOffset,
@@ -954,8 +950,7 @@ export function datasetAssembler(deps: {
                   for (const rec of page.records) {
                     // Stored before a crash or by an older version. Its
                     // transforms may have finished and deleted the ZIP since,
-                    // so authenticate index.jsonl and skip without bringing
-                    // the ZIP back.
+                    // so skip without bringing the ZIP back.
                     if (
                       db
                         .$count(
@@ -968,7 +963,6 @@ export function datasetAssembler(deps: {
                         )
                         .sync()
                     ) {
-                      await verifyIndex();
                       assertAssemblyArchivePath(rec);
                       continue;
                     }
@@ -979,7 +973,6 @@ export function datasetAssembler(deps: {
                     } catch (e) {
                       if ((e as NodeJS.ErrnoException).code !== "ENOENT")
                         throw e;
-                      await verifyIndex();
                       // An interrupted attempt of this page may already have
                       // consumed the scratch ZIP into permanent storage before
                       // the DB transaction committed.
@@ -1002,7 +995,12 @@ export function datasetAssembler(deps: {
                     }
                   }
                 } catch (e) {
-                  return { scratchError: errText(e) };
+                  if (e instanceof ArtifactIntegrityError)
+                    return { permanentError: errText(e) };
+                  return {
+                    scratchError: errText(e),
+                    consumed: staged.some((item) => item.kind === "stored"),
+                  };
                 }
 
                 const joined: (typeof records.$inferInsert)[] = [];
@@ -1033,7 +1031,7 @@ export function datasetAssembler(deps: {
                         return { scratchError: errText(e), consumed };
                       if (e instanceof ArtifactIntegrityError)
                         return { permanentError: errText(e) };
-                      throw e;
+                      return { storageError: errText(e), consumed };
                     }
                   }
                   joined.push({
@@ -1114,10 +1112,15 @@ export function datasetAssembler(deps: {
               commitRes.value.permanentError !== undefined
             )
               return void (await failClosed(commitRes.value.permanentError));
-            const err =
+            const storageErr =
               commitRes.outcome === "failed"
                 ? commitRes.error
-                : commitRes.value.scratchError;
+                : commitRes.value.storageError;
+            const err =
+              storageErr ??
+              (commitRes.outcome === "ok"
+                ? commitRes.value.scratchError
+                : undefined);
             if (err !== undefined) {
               const consumed =
                 commitRes.outcome === "ok" && Boolean(commitRes.value.consumed);
@@ -1138,8 +1141,7 @@ export function datasetAssembler(deps: {
                       .sync(),
               );
               if (!anyStored) return void (await failAttempt(err));
-              if (commitRes.outcome === "failed")
-                return void (await retryPage(err));
+              if (storageErr !== undefined) return void (await retryPage(err));
               if (!job.scratchFailed) {
                 job.scratchFailed = true;
                 return void (await retryPage(err));

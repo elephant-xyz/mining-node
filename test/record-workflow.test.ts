@@ -42,6 +42,7 @@ import {
   seedRecords,
   setupSharedNode,
   tmpRoot,
+  validateOk,
   watchSyncs,
   writeOwner,
   type HarnessHooks,
@@ -1460,7 +1461,7 @@ test("RecordFeeder/drain polls and picks up newly arriving records while earlier
   assert.equal(n.outputs("Sales History").length, 2);
 });
 
-test("RecordFeeder/drain routes OCR transforms (including group-only matches) through ocrTransformConcurrency with serve disabled, keeps >DRAIN_CONCURRENCY fast transforms moving while OCR is held, and honors false opt-out", async (t) => {
+test("RecordFeeder/drain routes OCR transforms (including group-only matches) through ocrTransformConcurrency with serve disabled, keeps >2*DRAIN_CONCURRENCY fast transforms moving while OCR is held, and honors false opt-out", async (t) => {
   const mixedPlan = {
     ...pinalPlan(COMMIT_A),
     dataGroups: ["County", "Tax", "Mortgage"],
@@ -1495,15 +1496,7 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     return async (args, _timeoutMs, env) => {
       if (args[0] === "validate") {
         opts.onValidate?.(env);
-        return {
-          ok: true,
-          report: {
-            command: "validate",
-            valid: true,
-            error_count: 0,
-            data_groups: 1,
-          },
-        };
+        return validateOk();
       }
       const transform = cliFlag(args, "--transform");
       const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
@@ -1527,12 +1520,12 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     };
   }
 
-  // 1. > DRAIN_CONCURRENCY (20) mixed records with ocrTransformConcurrency=1
+  // 1. > 2 * DRAIN_CONCURRENCY (36) mixed records with ocrTransformConcurrency=1
   //    and transformConcurrency=2: hold the first group-only Mortgage OCR
-  //    transform and verify ALL 40 fast transforms (including records 17..20)
+  //    transform and verify ALL 72 fast transforms across all 36 records
   //    finish while OCR is held, and OCR sets ELEPHANT_CLI_SERVE=0 while
   //    validate and fast transforms do not.
-  const totalRecords = DRAIN_CONCURRENCY + 4;
+  const totalRecords = DRAIN_CONCURRENCY * 2 + 4;
   const ocrStarted = Promise.withResolvers<void>();
   const releaseOcr = Promise.withResolvers<void>();
   const fastDone = Promise.withResolvers<void>();

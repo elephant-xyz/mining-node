@@ -328,16 +328,6 @@ function prepareWorkflowStatements(db: CountyDb | Tx) {
       )
       .limit(sql.placeholder("limit"))
       .prepare(),
-    recordByArchiveAndRun: db
-      .select()
-      .from(records)
-      .where(
-        and(
-          eq(records.archiveId, sql.placeholder("archiveId")),
-          eq(records.runs, sql.placeholder("runs")),
-        ),
-      )
-      .prepare(),
     recordByArchiveId: db
       .select()
       .from(records)
@@ -457,6 +447,15 @@ function firstRecord(
   }
 }
 
+type DrainLane = "all" | "fast" | "ocr";
+
+const stepInLane = (
+  step: Pick<PlannedTransform, "transformId" | "publicationGroup">,
+  lane: DrainLane,
+) =>
+  lane === "all" ||
+  isOcrTransform(step.transformId, step.publicationGroup) === (lane === "ocr");
+
 /**
  * Records of this version with something to do, leaving out `running` and
  * `killed`. Each free place goes to the dataset with the fewest records running,
@@ -469,11 +468,12 @@ export function nextRecords(
   limit: number,
   running: string[] = [],
   killed: string[] = [],
+  lane: DrainLane = "all",
 ) {
   const stmts = workflowStatements(db);
   const found = new Map<string, { archiveId: string; runs: number }>();
   const taken = () => [...running, ...killed, ...found.keys()];
-  const active = activeTransforms(db, plan);
+  const active = activeTransforms(db, plan).filter((t) => stepInLane(t, lane));
   const consumerIds = active.map((t) => t.consumerId);
   const consumersJson = JSON.stringify(consumerIds);
   const waiting = Map.groupBy(active, (t) => t.datasetId);
@@ -504,7 +504,7 @@ export function nextRecords(
     if (next) found.set(next.archiveId, next);
     else waiting.delete(datasetId);
   }
-  if (found.size < limit) {
+  if (lane !== "ocr" && found.size < limit) {
     const deletions = stmts.pendingDeletions.all({
       now,
       taken: JSON.stringify(taken()),
@@ -531,8 +531,8 @@ function readJob(
   now: number,
 ) {
   const stmts = workflowStatements(db);
-  const record = stmts.recordByArchiveAndRun.get({ archiveId, runs: run });
-  if (!record) return null;
+  const record = stmts.recordByArchiveId.get({ archiveId });
+  if (!record || record.runs !== run) return null;
   const active = activeTransforms(db, plan);
   const runnable = new Set(
     stmts.runnableStepsByRecord
@@ -1027,66 +1027,43 @@ async function drainWave(
   const hasMixedTransforms =
     planned.some((t) => isOcrTransform(t.transformId, t.publicationGroup)) &&
     planned.some((t) => !isOcrTransform(t.transformId, t.publicationGroup));
-  const maxInFlight = hasMixedTransforms
-    ? DRAIN_CONCURRENCY * 2
-    : DRAIN_CONCURRENCY;
-  let fastInFlight = 0;
-  let fastSlotFreed = Promise.withResolvers<void>();
-  const releaseFastSlot = () => {
-    fastInFlight--;
-    fastSlotFreed.resolve();
-    fastSlotFreed = Promise.withResolvers<void>();
-  };
+  const laneCount: Record<DrainLane, number> = { all: 0, fast: 0, ocr: 0 };
   const released: string[] = [];
   let started = 0;
   let stop = false;
 
-  const processRecord = async (archiveId: string, run: number) => {
-    let holdsFastSlot = true;
-    const freeFastSlot = () => {
-      if (!holdsFastSlot) return;
-      holdsFastSlot = false;
-      releaseFastSlot();
-    };
-    try {
-      const job = readJob(db, plan, archiveId, run, stamp());
-      if (!job) return;
-      const { record, todo } = job;
-      let fastRemaining = todo.filter(
-        (step) => !isOcrTransform(step.transformId, step.publicationGroup),
-      ).length;
-      if (hasMixedTransforms && fastRemaining === 0) freeFastSlot();
-      const outcomes = await Promise.all(
-        todo.map(async (step) => {
-          const fast = !isOcrTransform(step.transformId, step.publicationGroup);
-          try {
-            return await runGuarded(verify, (check) =>
-              transformRecord(deps, input, record, step, check),
-            );
-          } finally {
-            if (hasMixedTransforms && fast && --fastRemaining === 0)
-              freeFastSlot();
-          }
-        }),
-      );
-      const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
-      const stillOwned = await verify().then(
-        () => true,
-        () => false,
-      );
-      const canDelete = storeResults(
-        db,
-        input,
-        archiveId,
-        run,
-        stillOwned ? results : [],
-        stamp(),
-      );
-      if (stillOwned && canDelete) released.push(archiveId);
-      if (!stillOwned) stop = true;
-    } finally {
-      freeFastSlot();
-    }
+  const processRecord = async (
+    archiveId: string,
+    run: number,
+    lane: DrainLane,
+    preloaded?: NonNullable<ReturnType<typeof readJob>>,
+  ) => {
+    const job = preloaded ?? readJob(db, plan, archiveId, run, stamp());
+    if (!job) return;
+    const { record } = job;
+    const todo = job.todo.filter((step) => stepInLane(step, lane));
+    const outcomes = await Promise.all(
+      todo.map((step) =>
+        runGuarded(verify, (check) =>
+          transformRecord(deps, input, record, step, check),
+        ),
+      ),
+    );
+    const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
+    const stillOwned = await verify().then(
+      () => true,
+      () => false,
+    );
+    const canDelete = storeResults(
+      db,
+      input,
+      archiveId,
+      run,
+      stillOwned ? results : [],
+      stamp(),
+    );
+    if (stillOwned && canDelete) released.push(archiveId);
+    if (!stillOwned) stop = true;
   };
 
   const deleteReleased = async () => {
@@ -1106,55 +1083,73 @@ async function drainWave(
     if (failed) throw failed.reason;
   };
 
-  const capacity = () =>
-    Math.min(
-      DRAIN_CONCURRENCY - fastInFlight,
-      maxInFlight - inFlight.size,
+  const lanes: readonly DrainLane[] = hasMixedTransforms
+    ? ["fast", "ocr"]
+    : ["all"];
+
+  const fillLane = (lane: DrainLane) => {
+    const want = Math.min(
+      DRAIN_CONCURRENCY - laneCount[lane],
       maxRecords - started,
     );
-
-  const fill = () => {
-    const want = capacity();
     if (stop || signal?.aborted || want <= 0) return;
-    if (!isCurrentVersion(db, plan.configCommit)) {
-      stop = true;
-      return;
-    }
+    const nowAt = stamp();
     for (const { archiveId, runs } of nextRecords(
       db,
       plan,
-      stamp(),
+      nowAt,
       want,
       [...inFlight.keys()],
       released,
+      lane,
     )) {
+      let preloaded: NonNullable<ReturnType<typeof readJob>> | undefined;
+      if (lane === "ocr") {
+        // Let the fast lane commit non-OCR steps first so slow OCR never holds
+        // up fast outputs on the same record.
+        const job = readJob(db, plan, archiveId, runs, nowAt);
+        if (!job || job.todo.some((s) => stepInLane(s, "fast"))) continue;
+        preloaded = job;
+      }
       started++;
-      fastInFlight++;
-      const task = processRecord(archiveId, runs).finally(() => {
-        inFlight.delete(archiveId);
-      });
+      laneCount[lane]++;
+      const task = processRecord(archiveId, runs, lane, preloaded).finally(
+        () => {
+          laneCount[lane]--;
+          inFlight.delete(archiveId);
+        },
+      );
       inFlight.set(archiveId, task);
     }
   };
 
+  const fill = () => {
+    if (stop || signal?.aborted || started >= maxRecords) return;
+    if (!isCurrentVersion(db, plan.configCommit)) {
+      stop = true;
+      return;
+    }
+    for (const lane of lanes) fillLane(lane);
+  };
+
+  const hasCapacity = () =>
+    started < maxRecords && lanes.some((l) => laneCount[l] < DRAIN_CONCURRENCY);
+
   try {
     fill();
     while (inFlight.size) {
-      const waits: Promise<void>[] = [...inFlight.values()];
-      if (hasMixedTransforms && !stop && !signal?.aborted)
-        waits.push(fastSlotFreed.promise);
-      if (!stop && !signal?.aborted && capacity() > 0) {
+      if (!stop && !signal?.aborted && hasCapacity()) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const poll = new Promise<void>((resolve) => {
           timer = setTimeout(resolve, POLL_MS);
         });
         try {
-          await Promise.race([...waits, poll]);
+          await Promise.race([...inFlight.values(), poll]);
         } finally {
           clearTimeout(timer);
         }
       } else {
-        await Promise.race(waits);
+        await Promise.race(inFlight.values());
       }
       fill();
     }
