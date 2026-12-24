@@ -165,6 +165,15 @@ export const sanitizeReportJson = (value: unknown) =>
 export const shortReport = (value: unknown) =>
   sanitizeReportJson(value).slice(0, 300);
 
+/**
+ * Why a CLI command failed, without the input and script its report starts with.
+ * For the county database only: a script's error can quote the record.
+ */
+export const failureReason = (report: unknown) => {
+  const { error_kind, error } = (report ?? {}) as Record<string, unknown>;
+  return shortReport(error ? { error_kind, error } : report);
+};
+
 export function cliError(
   message: string,
   report: unknown,

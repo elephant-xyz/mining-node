@@ -275,6 +275,30 @@ test("a failed row keeps its error, waits out its own back-off, and goes after n
   assert.deepEqual(done.retries, []);
 });
 
+test("a failed row keeps the reason the CLI gives after its command and script, and the log leaves it out", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const n = await pinal(t, {
+    ids: ["1"],
+    fetch: async () => ({
+      ok: false,
+      report: {
+        command: "prepare",
+        operation: "fetch",
+        input: `data/transform-work/${"x".repeat(150)}/record.json`,
+        script: { source: "assessor", mode: "direct", path: "p".repeat(150) },
+        error: "Error: Pinal Assessor HTTP 503 for John Doe",
+        error_kind: "workflow_failed",
+      },
+    }),
+  });
+  await n.advance();
+  const { lastError } = n.db.select().from(requests).get()!;
+  assert.match(lastError ?? "", /workflow_failed.*Pinal Assessor HTTP 503/);
+  const log = warn.mock.calls.map((c) => c.arguments.join(" ")).join("\n");
+  assert.match(log, /pinal\.assessor: .* record \d+ failed: see requests/);
+  assert.doesNotMatch(log, /John Doe/);
+});
+
 test("a fetch that reports success without a ZIP is a failed row", async (t) => {
   const n = await pinal(t, {
     ids: ["1"],
