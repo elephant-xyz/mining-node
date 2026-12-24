@@ -297,7 +297,10 @@ test("a site without spacing gets a real gap back on every kind of push-back", (
 test("a fixed gap never gets shorter than minGapMs, even when the site had learned a shorter one", () => {
   const fixed = { ...policy, minGapMs: 750, dailyCap: 100000, fixedGap: true };
   // What a node that ran without the setting has saved for the site.
-  let state: SiteState = { ...permit(undefined, policy, 0, "old").state, gap: 0 };
+  let state: SiteState = {
+    ...permit(undefined, policy, 0, "old").state,
+    gap: 0,
+  };
   report(state, "old", 200, 0);
   let now = 60000;
   for (let i = 0; i < 100; i++) {
