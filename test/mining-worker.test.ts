@@ -61,6 +61,7 @@ async function setup(t: TestContext, continuous = false) {
     offline: false,
     releaseOffline: false,
     corrupt: false,
+    aborted: false,
     wait: Promise.resolve(),
   };
   const hashes: string[][] = [];
@@ -119,6 +120,7 @@ async function setup(t: TestContext, continuous = false) {
     return { ok: true, report: {} };
   };
   const completed: Completion[] = [];
+  const attempt = new AbortController();
   const sends: { key?: string; parameter: { turn?: number } }[] = [];
   const live = {
     fleet: null as FleetStatus | null,
@@ -163,6 +165,12 @@ async function setup(t: TestContext, continuous = false) {
       },
     },
     verify: async () => {},
+    publicationStorage: async () => ({
+      limitUpload: (_car, upload) => {
+        if (portal.aborted) attempt.abort();
+        return upload();
+      },
+    }),
     done: (_, result) => completed.push(result),
   });
   const handlers = (
@@ -184,6 +192,7 @@ async function setup(t: TestContext, continuous = false) {
         state.set(stage + key, structuredClone(value)),
       date: { now: async () => now },
       run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+      request: () => ({ attemptCompletedSignal: attempt.signal }),
       genericSend: (call: (typeof sends)[number]) => void sends.push(call),
     };
     await handlers.advance(ctx, { c, stage, turn });
@@ -377,6 +386,17 @@ test("a failed hourly build releases the worker, backs off, then retries the sam
   const retried = await s.advance("publish");
   assert.equal(retried.error, undefined);
   assert.equal(retried.published, 1);
+});
+
+test("an attempt that ended while it waited for its upload does not upload", async (t) => {
+  const s = await setup(t);
+  await s.advance("publish");
+  await s.advance("prepare");
+  await s.advance("transform");
+  s.tick(50 * 60000);
+  s.portal.aborted = true;
+  await assert.rejects(s.advance("publish"), { name: "AbortError" });
+  assert.deepEqual(s.uploads, []);
 });
 
 test("a bad record is retried without holding up later days or repeating good records", async (t) => {

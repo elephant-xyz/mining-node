@@ -575,7 +575,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   const { car, tablesDir, updated, entry } = await withBuildSpace(
     o.work,
     inputBytes * 2,
-    o.reserveGB,
+    o,
     () =>
       buildGroupCar({
         cli: o.cli,
@@ -632,6 +632,8 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     tablesDir,
     outDir: out,
     beforeUpload: o.beforeUpload,
+    limitUpload: o.limitUpload,
+    signal: o.signal,
   });
   // GitHub can merge our commit even if its response never reaches us.
   if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);

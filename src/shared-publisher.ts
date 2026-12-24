@@ -1873,6 +1873,7 @@ export function sharedPublisher(deps: {
           );
           let { base } = pre;
           const { cleanup, reserveGB, recovery } = pre;
+          const space = { reserveGB, signal: attemptSignal };
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
 
@@ -2031,12 +2032,11 @@ export function sharedPublisher(deps: {
                 );
             }
           };
-          // Budget for optional working copies (when cross-FS), CAR and
-          // exported tables.
+          // On one filesystem the working copies are links.
           const sameFs =
             (await stat(work)).dev ===
             (await stat(deps.storage.root).catch(() => null))?.dev;
-          const inputMultiplier = sameFs ? 2 : 3;
+          const copies = sameFs ? 0 : 1;
 
           const fillGroupDir = async (
             mode: "effective" | "changes" | "published",
@@ -2132,8 +2132,9 @@ export function sharedPublisher(deps: {
             await mkdir(rebuiltDir);
             return withBuildSpace(
               work,
-              catalog.buildInputBytes("published") * inputMultiplier,
-              reserveGB,
+              // Without record keys, hash writes the CAR directly.
+              catalog.buildInputBytes("published") * (1 + copies),
+              space,
               async () => {
                 try {
                   await fillGroupDir("published");
@@ -2268,12 +2269,18 @@ export function sharedPublisher(deps: {
                   ),
                 });
           }
-          if (!base?.rebuilt && !newest)
-            await freeFailedBuild(base ? "changes" : "effective");
+          const mode = base ? "changes" : "effective";
+          if (!base?.rebuilt && !newest) await freeFailedBuild(mode);
+          const inputBytes = catalog.buildInputBytes(mode);
+          const carBytes =
+            inputBytes + (base ? (await lstat(base.path)).size : 0);
+          // With record keys, hash keeps every new block in an unlinked file
+          // until the CAR is complete. The tables come after that. They were at
+          // most 27% of the CAR in the published groups checked.
           const estimatedBytes =
-            catalog.buildInputBytes(base ? "changes" : "effective") *
-              inputMultiplier +
-            (base ? 2 * (await lstat(base.path)).size : 0);
+            inputBytes * copies +
+            carBytes +
+            Math.max(inputBytes, Math.ceil(carBytes / 3));
           const target = {
             cli: pinned,
             outDir: out,
@@ -2284,11 +2291,10 @@ export function sharedPublisher(deps: {
             page,
           };
           const exportNewest = async (path: string, records: number) =>
-            // The tables were at most 27% of the CAR in the groups checked.
             withBuildSpace(
               work,
               Math.ceil((await lstat(path)).size / 3),
-              reserveGB,
+              space,
               async () => {
                 await rm(out, { recursive: true, force: true });
                 await mkdir(out, { recursive: true });
@@ -2303,7 +2309,7 @@ export function sharedPublisher(deps: {
               },
             );
           const buildNext = () =>
-            withBuildSpace(work, estimatedBytes, reserveGB, async () => {
+            withBuildSpace(work, estimatedBytes, space, async () => {
               if (identity) {
                 const protectedCids = new Set(builds.attempts());
                 if (meta.pending) protectedCids.add(meta.pending.cid);
@@ -2318,7 +2324,7 @@ export function sharedPublisher(deps: {
               }
               await rm(out, { recursive: true, force: true });
               await mkdir(out, { recursive: true });
-              await fillGroupDir(base ? "changes" : "effective");
+              await fillGroupDir(mode);
 
               return buildGroupCar({
                 incremental: identity

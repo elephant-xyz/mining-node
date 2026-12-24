@@ -42,6 +42,7 @@ import {
 import { redact } from "./heartbeat-issue.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 
 // ---- Clients ---------------------------------------------------------------
 
@@ -867,7 +868,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   if (!keys.length) return { summary, keys, car: null };
 
   // county/ is hardlinked from loans/; budget for the CAR and exported tables.
-  return withBuildSpace(o.work, inputBytes * 2, o.reserveGB, async () => {
+  return withBuildSpace(o.work, inputBytes * 2, o, async () => {
     const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
     const run = async (step: string, args: string[]) => {
       const r = await o.cli(args);
@@ -1027,6 +1028,7 @@ export async function finish(
     allowReplace?: boolean;
     last?: Last;
     atlas: AtlasClient;
+    beforeUpload?: () => Promise<void>;
   },
 ): Promise<Finished> {
   const path = `counties/${o.state}/${o.county}.json`;
@@ -1066,7 +1068,11 @@ export async function finish(
     car: a.car,
     tablesDir: a.tables!,
     outDir: out,
+    beforeUpload: o.beforeUpload,
+    limitUpload: o.limitUpload,
+    signal: o.signal,
   });
+  await o.beforeUpload?.();
   const url = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${groupKey(o.dataGroup)}-${o.state.toLowerCase()}-${o.county}`,
@@ -1145,14 +1151,22 @@ export const publishTimeouts = {
   abortTimeout: { hours: 2 },
 };
 
-export async function uploadGroupArtifacts(o: {
+export async function uploadGroupArtifacts({
+  limitUpload,
+  signal,
+  ...o
+}: {
   context: string;
   cli: Cli;
   car: string;
   tablesDir: string;
   outDir: string;
   beforeUpload?: () => Promise<void>;
-}) {
+  limitUpload?: LimitUpload;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (limitUpload)
+    return limitUpload(o.car, () => uploadGroupArtifacts(o), signal);
   // The target comes from the node's environment: the node's own Kubo at
   // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
   // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.

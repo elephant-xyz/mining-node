@@ -86,7 +86,10 @@ type WorkflowInput = FeederInput & {
 };
 
 export type TransformLimiter = {
-  run: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Ending `signal` gives up a place in the queue, not a running `fn`. */
+  run: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
+  /** Called within `run`: lets the next one start while `fn` runs. */
+  outside: <T>(fn: () => Promise<T>) => Promise<T>;
   setLimit: (next: number | null) => void;
 };
 
@@ -108,12 +111,22 @@ export function createTransformLimiter(
     }
   };
   return {
-    run: async <T>(fn: () => Promise<T>): Promise<T> => {
+    run: async <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+      signal?.throwIfAborted();
       if (waiters.length === 0 && (limit === null || active < limit)) {
         active++;
       } else {
-        await new Promise<void>((resolve) => {
-          waiters.push(resolve);
+        await new Promise<void>((resolve, reject) => {
+          const start = () => {
+            signal?.removeEventListener("abort", leave);
+            resolve();
+          };
+          const leave = () => {
+            waiters.splice(waiters.indexOf(start), 1);
+            reject(signal!.reason);
+          };
+          waiters.push(start);
+          signal?.addEventListener("abort", leave);
         });
       }
       try {
@@ -121,6 +134,17 @@ export function createTransformLimiter(
       } finally {
         active--;
         drain();
+      }
+    },
+    outside: async <T>(fn: () => Promise<T>): Promise<T> => {
+      active--;
+      drain();
+      try {
+        return await fn();
+      } finally {
+        // May exceed the limit until the caller ends, so only light work may
+        // follow. Waiting for a place would hold finished uploads back.
+        active++;
       }
     },
     setLimit(next: number | null) {

@@ -469,9 +469,10 @@ const schema = z.strictObject({
   // CPU parallelism on macOS and uncapped elsewhere. Set a positive integer to
   // cap explicitly, or false to disable the cap.
   transformConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
-  // Node-wide limit on simultaneous publication runs across all counties and
-  // groups. Defaults to 3. Set a positive integer to override, or false to
-  // disable the cap.
+  // Node-wide limit on simultaneous publication builds across all counties and
+  // groups. Defaults to 6. Uploads do not count: one large and one small file
+  // go at a time. Set a positive integer to override, or false to limit
+  // neither builds nor uploads.
   publishConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
   proxies: z.record(slug, proxy).optional(),
   counties: z.record(slug, source),
@@ -490,7 +491,7 @@ export function resolveTransformConcurrency(
 export function resolvePublishConcurrency(
   configured: Config["publishConcurrency"],
 ): number | null {
-  return configured === false ? null : (configured ?? 3);
+  return configured === false ? null : (configured ?? 6);
 }
 
 export function garbageCollectionConfig(

@@ -531,15 +531,63 @@ async function publishCapSetup(
   };
 }
 
-test("HarvestFleet caps concurrent publish dispatches by default (3), honors overrides and false opt-out, and wakes waiting groups on completion", async (t) => {
-  const { root, fleet, setCap } = await publishCapSetup(t, "fleet-pub-cap-");
+const DUVAL_CLI = {
+  enabled: true,
+  owner: "studio",
+  state: "FL",
+  site: "clerk",
+  hosts: ["clerk.example"],
+  backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
+  prepare: {
+    workflowZip: "/tmp/w.zip",
+    sha256: "a".repeat(64),
+    transform: { packagePath: "/tmp/t.zip", sha256: "a".repeat(64) },
+  },
+  publish: { enabled: true },
+};
+
+test("HarvestFleet starts 6 of 7 publishers by default, but replays a pass of the release before with its limit of 3", async (t) => {
+  const { fleet } = await publishCapSetup(t, "fleet-pub-default-", {
+    "duval-cli": DUVAL_CLI,
+  });
+  const started = (ctx: ReturnType<typeof fakeFleet>) =>
+    ctx.sent.filter(
+      (s) =>
+        s.to === "SharedPublisher" ||
+        (s.to === "MiningWorker" && s.key.endsWith("-publish")),
+    ).length;
+  const ctx = fakeFleet("studio", {});
+  let journaled: Record<string, unknown> = {};
+  ctx.run = async (name, fn) => {
+    const result = await fn();
+    if (name === "read-config") journaled = result as typeof journaled;
+    return result;
+  };
+  await fleet.reconcile(ctx);
+  assert.equal(started(ctx), 6);
+
+  const replayed = fakeFleet("studio", {});
+  const { _publishLimit, ...before } = journaled;
+  assert.equal(_publishLimit, 6);
+  replayed.run = async (name, fn) => (name === "read-config" ? before : fn());
+  await fleet.reconcile(replayed);
+  assert.equal(started(replayed), 3);
+});
+
+test("HarvestFleet caps concurrent publish dispatches, honors overrides and false opt-out, and wakes waiting groups on completion", async (t) => {
+  const { root, fleet, setCap } = await publishCapSetup(
+    t,
+    "fleet-pub-cap-",
+    {},
+    3,
+  );
   const ctx = fakeFleet("studio", {});
   const sentPubs = () =>
     ctx.sent
       .filter((s) => s.to === "SharedPublisher" && s.method === "nudge")
       .map((s) => s.key);
 
-  // 1. Omitted publishConcurrency defaults to 3 across all 6 publication groups.
+  // 1. publishConcurrency: 3 applies across all 6 publication groups.
   await fleet.reconcile(ctx);
   assert.deepEqual(sentPubs(), [
     "04021~county",
@@ -578,7 +626,7 @@ test("HarvestFleet caps concurrent publish dispatches by default (3), honors ove
   await fleet.sharedPublishDone(ctx, { pubKey: "12057~county", again: false });
   assert.deepEqual(ctx.sent, []);
 
-  // Finish remaining and test explicit override (publishConcurrency: 2).
+  // Finish remaining and test another override (publishConcurrency: 2).
   await fleet.sharedPublishDone(ctx, { pubKey: "12057~tax", again: false });
   await fleet.sharedPublishDone(ctx, {
     pubKey: "12057~sales_history",
@@ -634,20 +682,7 @@ test("HarvestFleet rotates publish dispatch fairly so slow, failing, or multi-tu
     t,
     "fleet-pub-fair-",
     {
-      "duval-cli": {
-        enabled: true,
-        owner: "studio",
-        state: "FL",
-        site: "clerk",
-        hosts: ["clerk.example"],
-        backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
-        prepare: {
-          workflowZip: "/tmp/w.zip",
-          sha256,
-          transform: { packagePath: "/tmp/t.zip", sha256 },
-        },
-        publish: { enabled: true },
-      },
+      "duval-cli": DUVAL_CLI,
       "duval-legacy": {
         owner: "studio",
         state: "FL",
