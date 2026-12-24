@@ -633,27 +633,47 @@ test("publication defers a build before materialization when the reserved free s
   assert.equal(uploads.length, 0);
 });
 
-test("non-incremental shared publication budgets 2x input bytes on same-FS without hashed ZIPs", async (t) => {
+// Every build fails on space, and the error names what it asked for.
+const RESERVE_GB = 100000;
+const noSpace = {
+  garbageCollection: {
+    enabled: true,
+    dryRun: false,
+    retention: { previousCarDays: 3 },
+    diskPressure: { enabled: true, criticalWatermarkGB: RESERVE_GB },
+  },
+};
+const neededBytes = (error?: string) =>
+  Number(/need (\d+) bytes including reserve/.exec(error ?? "")?.[1]) -
+  RESERVE_GB * 1e9;
+
+test("a full build of small records needs the CAR and its spool, with room for unpacked JSON", async (t) => {
   const { cfg, seed, run, repin } = await makePublisher(t);
   await repin(COMMIT_B);
-  const reserveGB = 100000;
-  Object.assign(cfg, {
-    garbageCollection: {
-      enabled: true,
-      dryRun: false,
-      diskPressure: { enabled: true, criticalWatermarkGB: reserveGB },
-    },
-  });
-  const payload = "x".repeat(100);
-  await seed("100", payload);
-  const s = await run();
-  assert.equal(s.stage, "failed");
-  const expectedNeeded = reserveGB * 1e9 + Buffer.byteLength(payload) * 2;
-  assert.match(
-    s.error!,
-    new RegExp(`need ${expectedNeeded} bytes including reserve`),
-  );
+  Object.assign(cfg, noSpace);
+  await seed("100", "x".repeat(100));
+  assert.equal(neededBytes((await run()).error), 300);
+  // Archived ZIPs on another disk are copied, not linked.
+  cfg.storage.root = "/dev";
+  assert.equal(neededBytes((await run()).error), 450);
 });
+
+for (const [what, bytes, needed] of [
+  // Base 1,000,000 + two times 3,000,000 of documents and 65,536 of JSON.
+  ["scanned documents", 3_000_000, 7_131_072],
+  // CAR of 1,000,150, then its tables: the spool is smaller.
+  ["one small record", 100, 1_333_534],
+] as const)
+  test(`an incremental build of ${what} needs the new CAR and the larger of spool and tables`, async (t) => {
+    const { cfg, seed, run, atlas } = await makePublisher(t);
+    await seed("100", "100=".padEnd(1_000_000, "x"));
+    const first = await run();
+    atlas.setPrStatus(first.pending!.pr, "merged");
+    await run();
+    await seed("200", "200=".padEnd(bytes, "y"));
+    Object.assign(cfg, noSpace);
+    assert.equal(neededBytes((await run()).error), needed);
+  });
 
 const fixtures = process.env.ELEPHANT_CLI_FIXTURES;
 const binary = process.env.ELEPHANT_CLI_INCREMENTAL;
@@ -1309,20 +1329,12 @@ test("a rebuild needs the space of the published ZIPs", async (t) => {
     a: "100=one",
     b: "101=two",
   });
-  const reserveGB = 100000;
-  Object.assign(cfg, {
-    garbageCollection: {
-      enabled: true,
-      dryRun: false,
-      diskPressure: { enabled: true, criticalWatermarkGB: reserveGB },
-      retention: { previousCarDays: 3 },
-    },
-  });
+  Object.assign(cfg, noSpace);
   await seed("d", "200=new");
   const next = await run();
   assert.equal(next.stage, "failed");
-  const bytes = "100=one101=two".length * 2;
-  assert.match(next.error!, new RegExp(`need ${reserveGB * 1e9 + bytes} `));
+  // Two ZIPs of 7 bytes, each with 3 for unpacked JSON. No spool, no tables.
+  assert.equal(neededBytes(next.error), 20);
   assert.deepEqual(inputs, []);
 });
 

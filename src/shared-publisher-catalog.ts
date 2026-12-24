@@ -1465,15 +1465,22 @@ export class SharedPublisherCatalog {
     };
   }
 
+  /**
+   * What the ZIPs add to a CAR. Scans keep their size, but a CAR holds JSON
+   * uncompressed: up to 24% more in small records, 14 KB in one record.
+   */
   buildInputBytes(mode: "effective" | "changes" | "published") {
+    const sum = (bytes: string) =>
+      `SELECT SUM(${bytes} + MIN(${bytes} / 2, 65536)) AS bytes`;
     const inputs = this.db
-      .prepare(`SELECT SUM(w.archive_bytes) AS bytes FROM slots s JOIN works w
+      .prepare(`${sum("w.archive_bytes")} FROM slots s JOIN works w
       ON w.work_id=${mode === "published" ? "s.published_work_id" : "COALESCE(s.staged_work_id,s.pending_work_id,s.published_work_id)"}
       ${mode === "changes" ? "WHERE w.work_id IS NOT s.published_work_id" : ""}`)
       .get()!;
     const legacy = this.db
       .prepare(
-        "SELECT SUM(bytes) AS bytes FROM legacy_records" +
+        sum("bytes") +
+          " FROM legacy_records" +
           (mode === "effective"
             ? ""
             : " WHERE is_published=" + Number(mode === "published")),

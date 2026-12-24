@@ -1933,12 +1933,11 @@ export function sharedPublisher(deps: {
                 );
             }
           };
-          // Budget for optional working copies (when cross-FS), CAR and
-          // exported tables.
+          // On one filesystem the working copies are links.
           const sameFs =
             (await stat(work)).dev ===
             (await stat(deps.storage.root).catch(() => null))?.dev;
-          const inputMultiplier = sameFs ? 2 : 3;
+          const copies = sameFs ? 0 : 1;
 
           const fillGroupDir = async (
             mode: "effective" | "changes" | "published",
@@ -2034,7 +2033,8 @@ export function sharedPublisher(deps: {
             await mkdir(rebuiltDir);
             return withBuildSpace(
               work,
-              catalog.buildInputBytes("published") * inputMultiplier,
+              // Without record keys, hash writes only the CAR.
+              catalog.buildInputBytes("published") * (1 + copies),
               reserveGB,
               async () => {
                 try {
@@ -2110,10 +2110,18 @@ export function sharedPublisher(deps: {
           }
           if (!base?.rebuilt)
             await freeFailedBuild(base ? "changes" : "effective");
+          const inputBytes = catalog.buildInputBytes(
+            base ? "changes" : "effective",
+          );
+          const carBytes =
+            inputBytes + (base ? (await lstat(base.path)).size : 0);
+          // hash keeps every new block in an unlinked file until the CAR is
+          // complete. The tables come after that. They were at most 27% of the
+          // CAR in the published groups checked.
           const estimatedBytes =
-            catalog.buildInputBytes(base ? "changes" : "effective") *
-              inputMultiplier +
-            (base ? 2 * (await lstat(base.path)).size : 0);
+            inputBytes * copies +
+            carBytes +
+            Math.max(inputBytes, Math.ceil(carBytes / 3));
           const { car, tablesDir, updated, entry, records, delta } =
             await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
               if (identity) {
