@@ -291,7 +291,7 @@ test("shared publisher builds from the merged CAR and only passes new ZIPs to ha
   );
 });
 
-test("protect a failed upload through the next build, then retire superseded CARs", async (t) => {
+test("a larger retry frees the failed CAR and covers old and new records", async (t) => {
   const { seed, run, atlas, dir, network } = await makePublisher(t);
   const path = (cid: string) => join(dir, "cars", cid + ".car");
   await seed("100", "100=one");
@@ -305,7 +305,11 @@ test("protect a failed upload through the next build, then retire superseded CAR
   network.offline = false;
   await seed("300", "300=three");
   const next = (await run()).pending!;
-  assert.ok((await stat(built)).isFile());
+  await assert.rejects(stat(built), { code: "ENOENT" });
+  assert.equal(
+    await readFile(path(next.cid), "utf8"),
+    "100=one,200=two,300=three",
+  );
   assert.ok((await stat(path(first.cid))).isFile());
   atlas.setPrStatus(next.pr, "merged");
   assert.equal((await run()).stage, "unchanged");
@@ -370,6 +374,7 @@ test("a retry frees both failed CAR links before checking space only with intact
   await run();
   assert.ok((await stat(car)).isFile());
   await writeFile(zip, "200=two");
+  await seed("300", "300=three");
   assert.match((await run()).error!, /insufficient disk space/i);
   for (const file of [out, car])
     await assert.rejects(stat(file), { code: "ENOENT" });

@@ -1837,7 +1837,7 @@ export function sharedPublisher(deps: {
             identity &&
             cleanup &&
             previous &&
-            previous.snapshotHash === summary.snapshotHash &&
+            previous.pinCursor <= s.pinCursor &&
             previous.configCommit === plan.configCommit &&
             previous.cid !== publishedCid &&
             previous.cid !== meta.pending?.cid &&
@@ -1846,36 +1846,77 @@ export function sharedPublisher(deps: {
               ? !!meta.last
               : s.buildBase === (publishedCid ?? null))
           ) {
-            await discardFailedBuild(
-              work,
-              recovery.previousOutput,
-              previous.cid,
-              async () => {
-                const mode = base ? "changes" : "effective";
-                await catalog.forEachSlot(
-                  async (_, entry) => {
-                    verifySlotBinding(ctx.key, entry, county);
-                    await deps.artifacts.verifyArchive(entry.archive);
-                  },
-                  mode,
-                  MATERIALIZE_CONCURRENCY,
+            // A retry may have ingested new slots or replacements. Check that
+            // projecting today's slots back to the old cursor gives the exact
+            // build, including any inherited records. No old ZIPs are needed.
+            type Prior = { workId: string; sha256: string; bytes: number };
+            const prior = new Map<string, Prior | undefined>();
+            const listed = outputsOf(publicationGroup, plan.configCommit);
+            for (
+              let from = previous.pinCursor;
+              from < s.pinCursor;
+              from += INGEST_PAGE_SIZE
+            ) {
+              const db = listDb();
+              for (const entry of readOutputs(
+                db,
+                county,
+                publicationGroup,
+                plan.configCommit,
+                from,
+                Math.min(from + INGEST_PAGE_SIZE, s.pinCursor),
+              )) {
+                if (
+                  prior.has(entry.slotId) ||
+                  !isPlannedProducer(plan, publicationGroup, entry.producer)
+                )
+                  continue;
+                prior.set(
+                  entry.slotId,
+                  db.get<Prior>(sql`
+                    SELECT work_id AS workId, sha256, bytes
+                    FROM ${publications} INDEXED BY publications_slot
+                    WHERE ${listed} AND ${eq(publications.slotId, entry.slotId)}
+                      AND ${lt(publications.position, previous.pinCursor)}
+                    ORDER BY position DESC LIMIT 1`),
                 );
-                await catalog.forEachLegacyRecord(
-                  async (name, rec) => {
-                    const zip = await inspectLegacyZip(
-                      join(work, "legacy-validated", name),
-                    );
-                    if (zip.sha256 !== rec.sha256 || zip.bytes !== rec.bytes)
-                      throw new Blocked(
-                        "Adopted legacy archive corrupted: " + name,
+              }
+              await breathe();
+            }
+            const covered = prior.size
+              ? await catalog.computeSnapshotSummary(false, prior)
+              : summary;
+            if (covered.snapshotHash === previous.snapshotHash)
+              await discardFailedBuild(
+                work,
+                recovery.previousOutput,
+                previous.cid,
+                async () => {
+                  const mode = base ? "changes" : "effective";
+                  await catalog.forEachSlot(
+                    async (_, entry) => {
+                      verifySlotBinding(ctx.key, entry, county);
+                      await deps.artifacts.verifyArchive(entry.archive);
+                    },
+                    mode,
+                    MATERIALIZE_CONCURRENCY,
+                  );
+                  await catalog.forEachLegacyRecord(
+                    async (name, rec) => {
+                      const zip = await inspectLegacyZip(
+                        join(work, "legacy-validated", name),
                       );
-                  },
-                  mode,
-                  MATERIALIZE_CONCURRENCY,
-                );
-                await checkCleanup(assignment);
-              },
-            );
+                      if (zip.sha256 !== rec.sha256 || zip.bytes !== rec.bytes)
+                        throw new Blocked(
+                          "Adopted legacy archive corrupted: " + name,
+                        );
+                    },
+                    mode,
+                    MATERIALIZE_CONCURRENCY,
+                  );
+                  await checkCleanup(assignment);
+                },
+              );
           }
           // Budget for optional working copies (when cross-FS), CAR and
           // exported tables.
