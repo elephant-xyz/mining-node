@@ -10,6 +10,7 @@ import {
   isSharedInputCounty,
   readConfig,
   resolveAssemblyConfig,
+  resolveOcrTransformConcurrency,
   resolvePublishConcurrency,
   resolveSourceConfig,
   resolveTransformConcurrency,
@@ -1075,6 +1076,60 @@ test("transformConcurrency defaults to CPU parallelism on macOS, uncapped on Lin
   // Reject invalid values.
   for (const bad of [0, -1, 1.5, true, "8", null])
     assert.throws(() => parse({ transformConcurrency: bad }));
+});
+
+test("ocrTransformConcurrency defaults to 4 on macOS, uncapped on Linux, and supports explicit overrides and opt-out", () => {
+  const parse = (extra: Record<string, unknown> = {}) =>
+    readConfig(
+      JSON.stringify({
+        nodeId: "studio",
+        storage: { provider: "filesystem", root: "/tmp/test" },
+        ...extra,
+        counties: {},
+      }),
+    );
+
+  // Omitted setting: macOS defaults to 4, Linux stays uncapped.
+  const omitted = parse();
+  assert.equal(omitted.ocrTransformConcurrency, undefined);
+  assert.equal(
+    resolveOcrTransformConcurrency(omitted.ocrTransformConcurrency, "darwin"),
+    4,
+  );
+  assert.equal(
+    resolveOcrTransformConcurrency(omitted.ocrTransformConcurrency, "linux"),
+    null,
+  );
+
+  // Explicit numeric cap applies on every platform and round-trips.
+  const capped = parse({ ocrTransformConcurrency: 2 });
+  assert.equal(capped.ocrTransformConcurrency, 2);
+  assert.deepEqual(readConfig(JSON.stringify(capped)), capped);
+  assert.equal(
+    resolveOcrTransformConcurrency(capped.ocrTransformConcurrency, "darwin"),
+    2,
+  );
+  assert.equal(
+    resolveOcrTransformConcurrency(capped.ocrTransformConcurrency, "linux"),
+    2,
+  );
+
+  // Explicit false opts out of the macOS cap and round-trips.
+  const uncapped = parse({ ocrTransformConcurrency: false });
+  assert.equal(uncapped.ocrTransformConcurrency, false);
+  assert.deepEqual(readConfig(JSON.stringify(uncapped)), uncapped);
+  assert.equal(
+    resolveOcrTransformConcurrency(uncapped.ocrTransformConcurrency, "darwin"),
+    null,
+  );
+  assert.equal(
+    resolveOcrTransformConcurrency(uncapped.ocrTransformConcurrency, "linux"),
+    null,
+  );
+
+  // Reject invalid values.
+  for (const bad of [0, -1, 1.5, true, "4", null])
+    assert.throws(() => parse({ ocrTransformConcurrency: bad }));
 });
 
 test("publishConcurrency defaults to 6 when omitted and supports explicit overrides and false opt-out", () => {

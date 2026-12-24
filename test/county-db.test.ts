@@ -17,6 +17,7 @@ import { test, type TestContext } from "node:test";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import {
   countyMigrated,
+  isCurrentVersion,
   openCountyDb,
   syncCountyDb,
   upgradeCountyDbs,
@@ -434,4 +435,36 @@ test("the check for additive migrations rejects what breaks the previous release
 test("every migration only adds tables, columns and indexes", () => {
   for (const [name, sql] of Object.entries(migrations))
     assert.deepEqual(notAdditive(sql), [], name);
+});
+
+test("isCurrentVersion reuses its prepared statement per database connection and reflects live updates", async (t) => {
+  const root = await tempRoot(t);
+  const db = openCountyDb(root, "06067");
+  t.after(() => db.$client.close());
+  const commitA = "a".repeat(40);
+  const commitB = "b".repeat(40);
+  db.insert(county)
+    .values({ ...sacramento, configCommit: commitA })
+    .run();
+
+  const prepare = t.mock.method(db.$client, "prepare");
+  assert.equal(isCurrentVersion(db, commitA), true);
+  assert.equal(isCurrentVersion(db, commitB), false);
+  db.transaction((tx) => {
+    assert.equal(isCurrentVersion(tx, commitA), true);
+    assert.equal(isCurrentVersion(tx, commitB), false);
+  });
+  const countyPrepares = prepare.mock.calls.filter((call) =>
+    String(call.arguments[0]).includes("county"),
+  ).length;
+  assert.equal(
+    countyPrepares,
+    1,
+    `expected 1 prepared county query across repeated db/tx calls, got ${countyPrepares}`,
+  );
+
+  // Updating configCommit is immediately observed through the cached statement.
+  db.update(county).set({ configCommit: commitB }).run();
+  assert.equal(isCurrentVersion(db, commitA), false);
+  assert.equal(isCurrentVersion(db, commitB), true);
 });

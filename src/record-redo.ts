@@ -447,6 +447,9 @@ export function dueRedos(
     eq(redos.status, "ready"),
     and(eq(redos.status, "failed"), lte(redos.nextRetryAt, now)),
   ];
+  const excludeRunning = running.length
+    ? sql`${redos.archiveId} NOT IN (SELECT value FROM json_each(${JSON.stringify(running)}))`
+    : undefined;
   // One small query per status and transform, so each is a plain index lookup.
   return consumerIds
     .filter((id) => !blocked.includes(id))
@@ -465,7 +468,7 @@ export function dueRedos(
               eq(redos.consumerId, id),
               isDue,
               archiveId ? eq(redos.archiveId, archiveId) : undefined,
-              notInArray(redos.archiveId, running),
+              excludeRunning,
               eq(records.configCommit, configCommit),
             ),
           )

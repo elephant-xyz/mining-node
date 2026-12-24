@@ -956,6 +956,56 @@ test("garbage collection leaves the files of a running transform alone", async (
   assert.equal(await exists(activeInputZip), false);
 });
 
+test("garbage collection protects an active lock-free transform even when swept through a symlinked root alias", async (t) => {
+  const outer = await tempRoot(t);
+  const physicalRoot = join(outer, "real-root");
+  const aliasedRoot = join(outer, "alias-root");
+  await mkdir(physicalRoot, { recursive: true });
+  await symlink(physicalRoot, aliasedRoot);
+  const plan = pinalPlan(COMMIT_A);
+  const gcResults: GarbageCollectionResult[] = [];
+  let activeInputZip = "";
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") return validateOk();
+    const transform = cliFlag(args, "--transform");
+    if (transform === "tax") {
+      activeInputZip = cliFlag(args, "--input-zip");
+      assert.equal(await exists(join(dirname(activeInputZip), ".lock")), false);
+      for (const sweepRoot of [physicalRoot, aliasedRoot]) {
+        gcResults.push(
+          await collectGarbage({
+            root: sweepRoot,
+            config: baseConfig({ retention: { abandonedScratchHours: 1 } }),
+            now: Date.now() + 100 * HOUR,
+          }),
+        );
+      }
+      assert.equal(await exists(activeInputZip), true);
+    }
+    await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}`);
+    return fakeTransformReport(pinalMeta(transform, env));
+  };
+  const { c, h, runtime } = await setupSharedNode(
+    aliasedRoot,
+    "pinal",
+    pinalConfig(join(aliasedRoot, "unused.csv")),
+    cli,
+  );
+  t.after(() => runtime.close());
+  const db = openMigratedCounty(t, aliasedRoot, plan);
+  await seedRecords(aliasedRoot, db, plan, ["P-1"]);
+
+  await h.invoke("RecordFeeder", plan.fips, "drain", { c, plan });
+
+  assert.equal(gcResults.length, 2);
+  for (const res of gcResults) {
+    assert.equal(res.deleted, 0);
+    assert.ok(res.skipped >= 1);
+    assert.deepEqual(res.errors, []);
+  }
+  assert.equal(await exists(activeInputZip), false);
+});
+
 test("only the supervised installation can reclaim sibling logs and retired releases next to data", async (t) => {
   const install = await tempRoot(t);
   const root = join(install, "data");

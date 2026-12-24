@@ -1,13 +1,22 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { constants as fsConstants, createReadStream } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
-  hashStream,
+  ArtifactIntegrityError,
   inspectArtifactFile,
+  StagedArtifactError,
   type ArtifactStore,
 } from "./artifact-store.ts";
 import { resolveAssemblyConfig } from "./config.ts";
@@ -38,6 +47,7 @@ import {
   datasetTrackerKey,
   SHA256_HEX_RE,
   type DatasetMeta,
+  type StorageArchiveRef,
 } from "./input-state.ts";
 import { readJson, short, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
@@ -73,6 +83,8 @@ export type AssemblyJobState = {
   declaredCount?: number;
   indexSha256?: string;
   indexBytes?: number;
+  /** Immutable SHA-256 Merkle root over per-page index digests. */
+  pageRoot?: string;
   rebuildAttempts?: number;
   scratchFailed?: boolean;
   commitOffset: number;
@@ -154,31 +166,42 @@ export function validateAssemblyReport(
   return { count: report.count };
 }
 
-async function resolveConfinedAssemblyFile(
-  outDir: string,
-  { record_key, archive }: AssemblyIndexRecord,
-): Promise<string> {
+function assertAssemblyArchivePath({
+  record_key,
+  archive,
+}: Pick<AssemblyIndexRecord, "record_key" | "archive">): string[] {
   const digest = createHash("sha256").update(record_key).digest("hex");
   const segments = ["records", digest.slice(0, 2), digest + ".zip"];
   if (archive !== segments.join("/"))
     throw Error("Assembly archive path does not match record key: " + archive);
+  return segments;
+}
+
+async function resolveConfinedAssemblyFile(
+  outDir: string,
+  rec: AssemblyIndexRecord,
+): Promise<{ path: string; bytes: number }> {
+  const segments = assertAssemblyArchivePath(rec);
   const baseStat = await lstat(outDir);
   if (baseStat.isSymbolicLink() || !baseStat.isDirectory())
     throw Error("Assembly output directory is not a regular directory");
   let cur = outDir;
+  let bytes = 0;
   for (let i = 0; i < segments.length; i++) {
     cur = join(cur, segments[i]);
     const st = await lstat(cur);
     if (st.isSymbolicLink())
-      throw Error("Symlink rejected inside assembly output: " + archive);
+      throw Error("Symlink rejected inside assembly output: " + rec.archive);
     if (i < segments.length - 1) {
       if (!st.isDirectory())
-        throw Error("Non-directory segment in assembly output: " + archive);
+        throw Error("Non-directory segment in assembly output: " + rec.archive);
     } else if (!st.isFile() || st.size <= 0) {
-      throw Error("Missing or empty assembly archive file: " + archive);
+      throw Error("Missing or empty assembly archive file: " + rec.archive);
+    } else {
+      bytes = st.size;
     }
   }
-  return cur;
+  return { path: cur, bytes };
 }
 
 function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
@@ -244,97 +267,271 @@ function parseAssemblyIndexLine(rawLine: string): AssemblyIndexRecord {
   };
 }
 
+async function openIndexFile(indexPath: string) {
+  let fh;
+  try {
+    fh = await open(
+      indexPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP")
+      throw Error("Missing or unsafe assembly index.jsonl");
+    throw e;
+  }
+  const st = await fh.stat().catch(async (e) => {
+    await fh.close().catch(() => {});
+    throw e;
+  });
+  if (!st.isFile()) {
+    await fh.close().catch(() => {});
+    throw Error("Missing or unsafe assembly index.jsonl");
+  }
+  return { fh, size: st.size };
+}
+
+async function verifyPageMerkle(
+  treePath: string,
+  pageIdx: number,
+  pageDigest: Buffer,
+  expectedRoot: string,
+): Promise<void> {
+  let fh;
+  try {
+    fh = await open(
+      treePath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP")
+      throw Error("Missing or unsafe assembly page-tree.bin");
+    throw e;
+  }
+  try {
+    const { size } = await fh.stat();
+    const width = size / 64;
+    if (
+      size <= 0 ||
+      size % 64 !== 0 ||
+      (width & (width - 1)) !== 0 ||
+      pageIdx >= width
+    )
+      throw Error("Assembly index.jsonl digest mismatch before commit");
+    let cur = pageDigest;
+    const sibling = Buffer.alloc(32);
+    for (let idx = width + pageIdx; idx > 1; idx >>= 1) {
+      const { bytesRead } = await fh.read(sibling, 0, 32, (idx ^ 1) * 32);
+      if (bytesRead !== 32)
+        throw Error("Assembly index.jsonl digest mismatch before commit");
+      const hash = createHash("sha256");
+      if ((idx & 1) === 0) hash.update(cur).update(sibling);
+      else hash.update(sibling).update(cur);
+      cur = hash.digest();
+    }
+    if (cur.toString("hex") !== expectedRoot)
+      throw Error("Assembly index.jsonl digest mismatch before commit");
+  } finally {
+    await fh.close();
+  }
+}
+
 async function readIndexLinesPage(
   indexPath: string,
   start: number,
   limit: number,
+  verify?: {
+    bytes?: number;
+    pageMerkle?: { treePath: string; pageIdx: number; root: string };
+    indexSha256?: string;
+  },
 ): Promise<{
   records: AssemblyIndexRecord[];
   nextByteOffset: number;
   eof: boolean;
 }> {
-  const { size } = await stat(indexPath);
-  if (start >= size) return { records: [], nextByteOffset: size, eof: true };
-  const records: AssemblyIndexRecord[] = [];
-  let consumed = start;
-  let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-  const stream = createReadStream(indexPath, { start });
+  const { fh, size } = await openIndexFile(indexPath);
+  if (verify?.bytes !== undefined && size !== verify.bytes) {
+    await fh.close();
+    throw Error(
+      `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${size}`,
+    );
+  }
+  const fullHash =
+    !verify?.pageMerkle && verify?.indexSha256 ? createHash("sha256") : null;
+  const pageHash = verify?.pageMerkle ? createHash("sha256") : null;
+  const stream = createReadStream(indexPath, {
+    fd: fh,
+    autoClose: false,
+    start: fullHash ? 0 : start,
+  });
   try {
+    const rawLines: string[] = [];
+    let pos = fullHash ? 0 : start;
+    let consumed = start;
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     for await (const raw of stream) {
       const chunk = raw as Buffer;
-      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-      let off = 0;
-      for (
-        let nl: number;
-        records.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
-        off = nl + 1
-      ) {
-        records.push(
-          parseAssemblyIndexLine(buf.subarray(off, nl).toString("utf8")),
-        );
-        consumed += nl - off + 1;
+      if (fullHash) fullHash.update(chunk);
+      const chunkEnd = pos + chunk.length;
+      if (rawLines.length < limit && chunkEnd > start) {
+        const slice = pos < start ? chunk.subarray(start - pos) : chunk;
+        const buf = carry.length ? Buffer.concat([carry, slice]) : slice;
+        let off = 0;
+        for (
+          let nl: number;
+          rawLines.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
+          off = nl + 1
+        ) {
+          if (pageHash) pageHash.update(buf.subarray(off, nl + 1));
+          rawLines.push(buf.subarray(off, nl).toString("utf8"));
+          consumed += nl - off + 1;
+        }
+        if (rawLines.length >= limit) {
+          carry = Buffer.alloc(0);
+          pos = chunkEnd;
+          if (!fullHash) break;
+          continue;
+        }
+        carry = Buffer.from(buf.subarray(off));
+        if (carry.length > MAX_INDEX_LINE_BYTES)
+          throw Error("Assembly index.jsonl line exceeds maximum length");
       }
-      if (records.length >= limit)
-        return { records, nextByteOffset: consumed, eof: consumed >= size };
-      carry = Buffer.from(buf.subarray(off));
-      if (carry.length > MAX_INDEX_LINE_BYTES)
-        throw Error("Assembly index.jsonl line exceeds maximum length");
+      pos = chunkEnd;
     }
-    if (carry.length)
-      records.push(parseAssemblyIndexLine(carry.toString("utf8")));
-    return { records, nextByteOffset: size, eof: true };
+    const totalSize = fullHash ? pos : size;
+    if (fullHash) {
+      if (verify?.bytes !== undefined && pos !== verify.bytes)
+        throw Error(
+          `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${pos}`,
+        );
+      if (fullHash.digest("hex") !== verify!.indexSha256)
+        throw Error("Assembly index.jsonl digest mismatch before commit");
+    }
+    if (rawLines.length < limit && carry.length) {
+      if (pageHash) pageHash.update(carry);
+      rawLines.push(carry.toString("utf8"));
+      consumed = totalSize;
+    }
+    const nextByteOffset =
+      start >= totalSize
+        ? totalSize
+        : rawLines.length >= limit
+          ? consumed
+          : totalSize;
+    const eof = nextByteOffset >= totalSize;
+    if (pageHash)
+      await verifyPageMerkle(
+        verify!.pageMerkle!.treePath,
+        verify!.pageMerkle!.pageIdx,
+        pageHash.digest(),
+        verify!.pageMerkle!.root,
+      );
+    return {
+      records: rawLines.map(parseAssemblyIndexLine),
+      nextByteOffset,
+      eof,
+    };
   } finally {
     stream.destroy();
+    await fh.close();
   }
 }
 
 async function verifyAssembledIndex(
   outDir: string,
+  treePath: string,
   declaredCount: number,
   stagedBySourceKey: Map<string, { ref: string | null; sha256: string }>,
-): Promise<{ sha256: string; bytes: number }> {
+): Promise<{ sha256: string; bytes: number; pageRoot: string }> {
   const indexPath = join(outDir, "index.jsonl");
-  const idxStat = await lstat(indexPath).catch(() => null);
-  if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
-    throw Error("Missing or unsafe assembly index.jsonl");
-  const indexIntegrity = await hashStream(createReadStream(indexPath));
-
+  const { fh } = await openIndexFile(indexPath);
+  const fullHash = createHash("sha256");
+  let pageHash = createHash("sha256");
+  const pageDigests: Buffer[] = [];
+  let bytes = 0;
   const seenKeys = new Set<string>();
-  let offset = 0;
   let total = 0;
-  while (true) {
-    const page = await readIndexLinesPage(indexPath, offset, 100);
-    for (const rec of page.records) {
-      if (seenKeys.has(rec.record_key))
+
+  const verifyRecord = async (lineWithNl: Buffer, lineText: string) => {
+    pageHash.update(lineWithNl);
+    const rec = parseAssemblyIndexLine(lineText);
+    if (seenKeys.has(rec.record_key))
+      throw Error("Duplicate record_key in assembly index: " + rec.record_key);
+    seenKeys.add(rec.record_key);
+    for (const src of rec.sources) {
+      const expected = stagedBySourceKey.get(`${src.source_id}\0${src.key}`);
+      if (
+        !expected ||
+        expected.sha256 !== src.sha256 ||
+        expected.ref !== src.ref
+      )
         throw Error(
-          "Duplicate record_key in assembly index: " + rec.record_key,
+          `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
         );
-      seenKeys.add(rec.record_key);
-      for (const src of rec.sources) {
-        const expected = stagedBySourceKey.get(`${src.source_id}\0${src.key}`);
-        if (
-          !expected ||
-          expected.sha256 !== src.sha256 ||
-          expected.ref !== src.ref
-        )
-          throw Error(
-            `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
-          );
-      }
-      const abs = await resolveConfinedAssemblyFile(outDir, rec);
-      const actual = await inspectArtifactFile(abs);
-      if (actual.sha256 !== rec.archive_sha256)
-        throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
-      total++;
     }
-    offset = page.nextByteOffset;
-    if (page.eof) break;
+    const { path: abs } = await resolveConfinedAssemblyFile(outDir, rec);
+    const actual = await inspectArtifactFile(abs);
+    if (actual.sha256 !== rec.archive_sha256)
+      throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
+    total++;
+    if (total % PAGE_SIZE === 0) {
+      pageDigests.push(pageHash.digest());
+      pageHash = createHash("sha256");
+    }
+  };
+
+  const stream = createReadStream(indexPath, { fd: fh, autoClose: false });
+  try {
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    for await (const raw of stream) {
+      const chunk = raw as Buffer;
+      bytes += chunk.length;
+      fullHash.update(chunk);
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      let off = 0;
+      for (let nl: number; (nl = buf.indexOf(0x0a, off)) !== -1; off = nl + 1) {
+        await verifyRecord(
+          buf.subarray(off, nl + 1),
+          buf.subarray(off, nl).toString("utf8"),
+        );
+      }
+      carry = Buffer.from(buf.subarray(off));
+      if (carry.length > MAX_INDEX_LINE_BYTES)
+        throw Error("Assembly index.jsonl line exceeds maximum length");
+    }
+    if (carry.length) await verifyRecord(carry, carry.toString("utf8"));
+    if (total % PAGE_SIZE !== 0) pageDigests.push(pageHash.digest());
+  } finally {
+    stream.destroy();
+    await fh.close();
   }
   if (total !== declaredCount)
     throw Error(
       `Assembly index count mismatch: declared ${declaredCount}, found ${total}`,
     );
-  return indexIntegrity;
+  // Build a binary SHA-256 Merkle tree over per-page digests so datasets.job
+  // holds only an immutable 64-byte root while each commit page verifies in
+  // O(page size + log pages) from page-tree.bin.
+  let pageRoot = "";
+  if (pageDigests.length) {
+    let width = 1;
+    while (width < pageDigests.length) width *= 2;
+    const tree = Buffer.alloc(width * 2 * 32);
+    for (let i = 0; i < pageDigests.length; i++)
+      pageDigests[i].copy(tree, (width + i) * 32);
+    for (let i = width - 1; i >= 1; i--) {
+      createHash("sha256")
+        .update(tree.subarray(i * 2 * 32, (i * 2 + 1) * 32))
+        .update(tree.subarray((i * 2 + 1) * 32, (i * 2 + 2) * 32))
+        .digest()
+        .copy(tree, i * 32);
+    }
+    await writeFile(treePath, tree);
+    pageRoot = tree.subarray(32, 64).toString("hex");
+  }
+  return { sha256: fullHash.digest("hex"), bytes, pageRoot };
 }
 
 async function writeAssemblyManifestFromPages(
@@ -634,6 +831,7 @@ export function datasetAssembler(deps: {
           const pagesDir = join(runDir, "manifest-pages");
           const manifestPath = join(runDir, "inputs.json");
           const outDir = join(runDir, "output");
+          const treePath = join(runDir, "page-tree.bin");
 
           const cleanup = () =>
             ctx.run("cleanup-assembly-scratch", () =>
@@ -849,6 +1047,7 @@ export function datasetAssembler(deps: {
                 );
                 const indexIntegrity = await verifyAssembledIndex(
                   outDir,
+                  treePath,
                   count,
                   await loadStagedManifestMap(manifestPath),
                 );
@@ -856,6 +1055,7 @@ export function datasetAssembler(deps: {
                   count,
                   indexSha256: indexIntegrity.sha256,
                   indexBytes: indexIntegrity.bytes,
+                  pageRoot: indexIntegrity.pageRoot,
                 };
               },
             );
@@ -874,6 +1074,7 @@ export function datasetAssembler(deps: {
             job.declaredCount = asmRes.value.count;
             job.indexSha256 = asmRes.value.indexSha256;
             job.indexBytes = asmRes.value.indexBytes;
+            job.pageRoot = asmRes.value.pageRoot;
             job.phase = "commit";
             return void (await next());
           }
@@ -885,37 +1086,41 @@ export function datasetAssembler(deps: {
               "commit-page",
               verifyOwner,
               async (checkOwner) => {
+                type StagedCommitItem =
+                  | {
+                      rec: AssemblyIndexRecord;
+                      kind: "stored";
+                      archive: StorageArchiveRef;
+                    }
+                  | {
+                      rec: AssemblyIndexRecord;
+                      kind: "file";
+                      abs: string;
+                      bytes: number;
+                    };
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
-                const staged: {
-                  rec: AssemblyIndexRecord;
-                  abs: string;
-                  expected: { sha256: string; bytes: number };
-                }[] = [];
+                const staged: StagedCommitItem[] = [];
+                let consumed = false;
                 try {
-                  const indexPath = join(outDir, "index.jsonl");
-                  const idxStat = await lstat(indexPath).catch(() => null);
-                  if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
-                    throw Error("Missing or unsafe assembly index.jsonl");
-                  if (
-                    job!.indexBytes !== undefined &&
-                    idxStat.size !== job!.indexBytes
-                  )
-                    throw Error(
-                      `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
-                    );
-                  if (job!.scratchFailed && job!.indexSha256) {
-                    const actualIdx = await hashStream(
-                      createReadStream(indexPath),
-                    );
-                    if (actualIdx.sha256 !== job!.indexSha256)
-                      throw Error(
-                        "Assembly index.jsonl digest mismatch before commit",
-                      );
-                  }
+                  const pageMerkle =
+                    job!.pageRoot &&
+                    job!.committedRecords % PAGE_SIZE === 0 &&
+                    (job!.declaredCount ?? 0) > 0
+                      ? {
+                          treePath,
+                          pageIdx: job!.committedRecords / PAGE_SIZE,
+                          root: job!.pageRoot,
+                        }
+                      : undefined;
                   page = await readIndexLinesPage(
-                    indexPath,
+                    join(outDir, "index.jsonl"),
                     job!.commitOffset,
                     PAGE_SIZE,
+                    {
+                      bytes: job!.indexBytes,
+                      pageMerkle,
+                      indexSha256: job!.indexSha256,
+                    },
                   );
                   if (
                     page.eof &&
@@ -926,49 +1131,89 @@ export function datasetAssembler(deps: {
                       `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
                     );
                   for (const rec of page.records) {
-                    const abs = await resolveConfinedAssemblyFile(outDir, rec);
-                    const expected = await inspectArtifactFile(abs);
-                    if (expected.sha256 !== rec.archive_sha256)
-                      throw Error(
-                        "Assembly archive changed before commit: " +
-                          rec.archive,
-                      );
-                    staged.push({ rec, abs, expected });
+                    // Stored before a crash or by an older version. Its
+                    // transforms may have finished and deleted the ZIP since,
+                    // so skip without bringing the ZIP back.
+                    if (
+                      db
+                        .$count(
+                          records,
+                          and(
+                            is(records.datasetId, datasetId),
+                            is(records.configCommit, plan.configCommit),
+                            is(records.recordKey, rec.record_key),
+                          ),
+                        )
+                        .sync()
+                    ) {
+                      assertAssemblyArchivePath(rec);
+                      continue;
+                    }
+                    try {
+                      const { path: abs, bytes } =
+                        await resolveConfinedAssemblyFile(outDir, rec);
+                      staged.push({ rec, kind: "file", abs, bytes });
+                    } catch (e) {
+                      if ((e as NodeJS.ErrnoException).code !== "ENOENT")
+                        throw e;
+                      // An interrupted attempt of this page may already have
+                      // consumed the scratch ZIP into permanent storage before
+                      // the DB transaction committed.
+                      const stored =
+                        await deps.artifacts.storedAssembledArchive({
+                          fips: plan.fips,
+                          configCommit: joinedBy,
+                          datasetId,
+                          runId,
+                          recordKey: rec.record_key,
+                        });
+                      if (!stored) throw e;
+                      if (stored.sha256 !== rec.archive_sha256)
+                        return {
+                          permanentError:
+                            "Stored assembly archive SHA-256 mismatch for " +
+                            rec.archive,
+                        };
+                      consumed = true;
+                      staged.push({ rec, kind: "stored", archive: stored });
+                    }
                   }
                 } catch (e) {
-                  return { scratchError: errText(e) };
+                  if (e instanceof ArtifactIntegrityError)
+                    return { permanentError: errText(e) };
+                  return { scratchError: errText(e), consumed };
                 }
 
                 const joined: (typeof records.$inferInsert)[] = [];
-                for (const { rec, abs, expected } of staged) {
+                for (const item of staged) {
                   await checkOwner();
+                  const { rec } = item;
                   const identity = {
                     configCommit: joinedBy,
                     datasetId,
                     runId,
                     recordKey: rec.record_key,
                   };
-                  // Stored before a crash or by an older version. Its
-                  // transforms may have finished and deleted the ZIP since, so
-                  // do not bring it back.
-                  if (
-                    db
-                      .$count(
-                        records,
-                        and(
-                          is(records.datasetId, datasetId),
-                          is(records.configCommit, plan.configCommit),
-                          is(records.recordKey, rec.record_key),
-                        ),
-                      )
-                      .sync()
-                  )
-                    continue;
-                  const { archive } = await deps.artifacts.putAssembledArchive(
-                    { fips: plan.fips, ...identity },
-                    abs,
-                    expected,
-                  );
+                  let archive: StorageArchiveRef;
+                  if (item.kind === "stored") {
+                    archive = item.archive;
+                  } else {
+                    try {
+                      ({ archive } = await deps.artifacts.putAssembledArchive(
+                        { fips: plan.fips, ...identity },
+                        item.abs,
+                        { sha256: rec.archive_sha256, bytes: item.bytes },
+                        { consume: true, label: "assembled archive" },
+                      ));
+                      consumed = true;
+                    } catch (e) {
+                      if (e instanceof StagedArtifactError)
+                        return { scratchError: errText(e), consumed };
+                      if (e instanceof ArtifactIntegrityError)
+                        return { permanentError: errText(e) };
+                      return { storageError: errText(e), consumed };
+                    }
+                  }
                   joined.push({
                     archiveId: assembledArchiveKey({
                       fips: plan.fips,
@@ -992,77 +1237,105 @@ export function datasetAssembler(deps: {
                   lastError: _error,
                   ...rest
                 } = job!;
-                db.transaction((tx) => {
-                  if (!isCurrentVersion(tx, plan.configCommit))
-                    throw new AssignmentAborted("Configuration changed");
-                  // Read again: the county may have got more of them.
-                  const { transforms } = tx
-                    .select({ transforms: datasets.transforms })
-                    .from(datasets)
-                    .where(thisDataset)
-                    .get()!;
-                  for (const record of joined) {
-                    tx.insert(records).values(record).run();
-                    for (const target of transforms)
-                      tx.insert(steps)
-                        .values({
-                          archiveId: record.archiveId,
-                          configCommit: plan.configCommit,
-                          ...buildConsumer(
-                            { kind: "transform", datasetId, ...target },
-                            storedAt,
-                          ),
-                        })
-                        .run();
-                  }
-                  tx.update(datasets)
-                    .set({
-                      job: {
-                        ...rest,
-                        phase: page.eof ? "ack" : "commit",
-                        commitOffset: page.nextByteOffset,
-                        committedRecords: rest.committedRecords + staged.length,
+                try {
+                  db.transaction((tx) => {
+                    if (!isCurrentVersion(tx, plan.configCommit))
+                      throw new AssignmentAborted("Configuration changed");
+                    // Read again: the county may have got more of them.
+                    const { transforms } = tx
+                      .select({ transforms: datasets.transforms })
+                      .from(datasets)
+                      .where(thisDataset)
+                      .get()!;
+                    for (const record of joined) {
+                      tx.insert(records).values(record).run();
+                      for (const target of transforms)
+                        tx.insert(steps)
+                          .values({
+                            archiveId: record.archiveId,
+                            configCommit: plan.configCommit,
+                            ...buildConsumer(
+                              { kind: "transform", datasetId, ...target },
+                              storedAt,
+                            ),
+                          })
+                          .run();
+                    }
+                    tx.update(datasets)
+                      .set({
+                        job: {
+                          ...rest,
+                          phase: page.eof ? "ack" : "commit",
+                          commitOffset: page.nextByteOffset,
+                          committedRecords:
+                            rest.committedRecords + page.records.length,
+                          updatedAt: storedAt,
+                        },
                         updatedAt: storedAt,
-                      },
-                      updatedAt: storedAt,
-                      ...(page.eof && {
-                        status: "completed" as const,
-                        lastError: null,
-                        completedAt: storedAt,
-                      }),
-                    })
-                    .where(thisDataset)
-                    .run();
-                });
-                // Restate goes on from this page even if a power cut undoes it
-                // here. Its records would be lost once the inputs are deleted.
-                syncCountyDb(db);
-                return { stored: staged.length };
+                        ...(page.eof && {
+                          status: "completed" as const,
+                          lastError: null,
+                          completedAt: storedAt,
+                        }),
+                      })
+                      .where(thisDataset)
+                      .run();
+                  });
+                  // Restate goes on from this page even if a power cut undoes it
+                  // here. Its records would be lost once the inputs are deleted.
+                  syncCountyDb(db);
+                } catch (e) {
+                  if (e instanceof AssignmentAborted) throw e;
+                  return { storageError: errText(e), consumed };
+                }
+                return { stored: page.records.length };
               },
             );
             if (commitRes.outcome === "aborted") return;
-            const err =
+            if (
+              commitRes.outcome === "ok" &&
+              commitRes.value.permanentError !== undefined
+            )
+              return void (await failClosed(commitRes.value.permanentError));
+            const storageErr =
               commitRes.outcome === "failed"
                 ? commitRes.error
-                : commitRes.value.scratchError;
+                : commitRes.value.storageError;
+            const err =
+              storageErr ??
+              (commitRes.outcome === "ok"
+                ? commitRes.value.scratchError
+                : undefined);
             if (err !== undefined) {
-              // Ask the table: a crash can leave stored records that the job
-              // does not count yet, and a new run would join them again.
-              const anyStored = await ctx.run("any-stored", () =>
-                db
-                  .$count(
-                    records,
-                    and(
-                      is(records.datasetId, datasetId),
-                      is(records.configCommit, plan.configCommit),
-                      is(records.runId, runId),
-                    ),
-                  )
-                  .sync(),
-              );
+              const consumed =
+                commitRes.outcome === "ok" && Boolean(commitRes.value.consumed);
+              // Ask the table and permanent storage: a crash or rollback after
+              // consuming ZIPs can leave stored files with zero DB rows yet.
+              const anyStored = await ctx.run("any-stored", async () => {
+                if (consumed) return 1;
+                if (
+                  db
+                    .$count(
+                      records,
+                      and(
+                        is(records.datasetId, datasetId),
+                        is(records.configCommit, plan.configCommit),
+                        is(records.runId, runId),
+                      ),
+                    )
+                    .sync() > 0
+                )
+                  return 1;
+                return (await deps.artifacts.hasAssembledArchives({
+                  fips: plan.fips,
+                  configCommit: joinedBy,
+                  datasetId,
+                }))
+                  ? 1
+                  : 0;
+              });
               if (!anyStored) return void (await failAttempt(err));
-              if (commitRes.outcome === "failed")
-                return void (await retryPage(err));
+              if (storageErr !== undefined) return void (await retryPage(err));
               if (!job.scratchFailed) {
                 job.scratchFailed = true;
                 return void (await retryPage(err));

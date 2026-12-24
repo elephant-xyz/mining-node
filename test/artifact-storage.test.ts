@@ -9,6 +9,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -1192,6 +1193,112 @@ test("consuming putTransformOutput hard-links same-fs output, replays idempotent
       e instanceof StagedArtifactError &&
       /transform output ZIP is empty/.test(String(e)),
   );
+});
+
+test("putAssembledArchive supports consume: true hard-linking, StagedArtifactError on expected mismatch, and storedAssembledArchive lookup", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "artifact-asm-consume-"));
+  const storageRoot = join(root, "storage");
+  const staging = join(root, "staging");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(staging, { recursive: true });
+
+  const store = createArtifactStore({
+    provider: "filesystem",
+    root: storageRoot,
+  });
+  const params = {
+    fips: "12103",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_enriched",
+    runId: "asm-1",
+    recordKey: "P-0001",
+  };
+  assert.equal(await store.storedAssembledArchive(params), null);
+
+  const payload = Buffer.from("PK\x03\x04assembled-parcel-zip");
+  const staged = join(staging, "p1.zip");
+  await writeFile(staged, payload);
+  const stagedIno = (await lstat(staged, { bigint: true })).ino;
+
+  // Mismatched expected sha256 fails with StagedArtifactError without storing.
+  await assert.rejects(
+    store.putAssembledArchive(
+      params,
+      staged,
+      { sha256: "0".repeat(64), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(params), null);
+
+  // Valid consume hard-links directly into storage and unlinks staged file.
+  const first = await store.putAssembledArchive(
+    params,
+    staged,
+    { sha256: sha256(payload), bytes: payload.length },
+    { consume: true, label: "assembled archive" },
+  );
+  assert.equal(first.created, true);
+  const storedPath = join(storageRoot, first.archive.location);
+  const storedStat = await lstat(storedPath, { bigint: true });
+  assert.equal(storedStat.ino, stagedIno);
+  assert.equal(storedStat.nlink, 1n);
+  await assert.rejects(access(staged));
+
+  // storedAssembledArchive recovers the already-committed archive.
+  assert.deepEqual(await store.storedAssembledArchive(params), first.archive);
+
+  // Replacing staged file between inspection and linkFile fails closed and
+  // leaves nothing stored at the target.
+  const raceParams = { ...params, recordKey: "P-0002" };
+  const raceStaged = join(staging, "p2.zip");
+  const swapped = join(staging, "p2-swapped.zip");
+  await writeFile(raceStaged, payload);
+  await writeFile(swapped, Buffer.from("PK\x03\x04tampered-after-inspect"));
+  const raceStore = createArtifactStore(
+    { provider: "filesystem", root: storageRoot },
+    async (src, dst) => {
+      await rename(swapped, String(src));
+      return link(src, dst);
+    },
+  );
+  await assert.rejects(
+    raceStore.putAssembledArchive(
+      raceParams,
+      raceStaged,
+      { sha256: sha256(payload), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(raceParams), null);
+
+  // In-place scratch mutation after link identity check (before unlink detaches
+  // scratch) is caught after detach and removes the mutated permanent target.
+  const mutateParams = { ...params, recordKey: "P-0003" };
+  const mutateStaged = join(staging, "p3.zip");
+  await writeFile(mutateStaged, payload);
+  const mutateStore = createArtifactStore(
+    { provider: "filesystem", root: storageRoot },
+    async (src, dst) => {
+      await link(src, dst);
+      // Schedule an in-place scratch write while fsyncDir awaits.
+      queueMicrotask(() => {
+        void writeFile(String(src), Buffer.from("mutated-in-place-bytes!!"));
+      });
+    },
+  );
+  await assert.rejects(
+    mutateStore.putAssembledArchive(
+      mutateParams,
+      mutateStaged,
+      { sha256: sha256(payload), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(mutateParams), null);
 });
 
 test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {
