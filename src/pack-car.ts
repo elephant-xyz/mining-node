@@ -3,19 +3,12 @@
 // every CAR back before a release that cannot read packed ones is started.
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import {
-  lstat,
-  open,
-  readdir,
-  rename,
-  rm,
-  statfs,
-  unlink,
-} from "node:fs/promises";
+import { lstat, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
+import { fsyncDir } from "./artifact-store.ts";
 
 const CHUNK_BYTES = 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * CHUNK_BYTES;
@@ -27,6 +20,14 @@ export async function freeDiskBytes(dir: string): Promise<number> {
   return st.bavail * st.bsize;
 }
 
+export class NoRoom extends Error {
+  readonly free: number;
+  constructor(free: number) {
+    super(`Insufficient disk space: ${free} bytes available`);
+    this.free = free;
+  }
+}
+
 async function* withFreeSpace(
   body: AsyncIterable<Uint8Array>,
   dir: string,
@@ -36,8 +37,10 @@ async function* withFreeSpace(
   for await (const chunk of body) {
     unchecked += chunk.byteLength;
     if (unchecked >= DISK_RECHECK_BYTES) {
-      if ((await freeDiskBytes(dir)) - chunk.byteLength < minFreeBytes)
-        throw new Error(`Insufficient disk space to pack or unpack in ${dir}`);
+      const free = await freeDiskBytes(dir);
+      // What comes before the next look at the disk has to fit as well.
+      if (free - chunk.byteLength - DISK_RECHECK_BYTES < minFreeBytes)
+        throw new NoRoom(free);
       unchecked = 0;
     }
     yield chunk;
@@ -51,7 +54,11 @@ export const readPacked = (
 ) =>
   pipeline(
     createReadStream(path, { highWaterMark: CHUNK_BYTES }),
-    createZstdDecompress({ chunkSize: CHUNK_BYTES }),
+    // A damaged header can hide the checksum, which is then left over.
+    createZstdDecompress({
+      chunkSize: CHUNK_BYTES,
+      rejectGarbageAfterEnd: true,
+    }),
     use,
   );
 
@@ -92,15 +99,6 @@ async function pack(car: string, path: string) {
     throw new Error(`The packed copy of ${car} differs from it`);
 }
 
-async function syncDir(path: string) {
-  const dir = await open(path);
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
-}
-
 /** Unpacks the CARs of all groups under `publish-shared`. */
 async function unpackAll(root: string) {
   let left = 0;
@@ -113,7 +111,7 @@ async function unpackAll(root: string) {
       await rm(temp, { force: true });
       await unpackTo(packed, temp, PACK_MIN_FREE_BYTES);
       await rename(temp, car);
-      await syncDir(dirname(car));
+      await fsyncDir(dirname(car));
       await unlink(packed);
       console.log("Unpacked", car);
     } catch (error) {
@@ -129,8 +127,11 @@ async function unpackAll(root: string) {
 if (import.meta.main) {
   const [command, from, to] = process.argv.slice(2);
   if (command === "pack" && from && to) {
+    // Nobody would use the copy if the node is gone.
+    process.once("disconnect", () => process.exit(1));
     setPriority(os.priority.PRIORITY_LOW);
     await pack(from, to);
+    process.exit();
   } else if (command === "unpack" && from) {
     if (await unpackAll(from)) process.exitCode = 1;
   } else {

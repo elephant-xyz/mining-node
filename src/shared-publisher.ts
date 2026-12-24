@@ -1233,8 +1233,13 @@ export function sharedPublisher(deps: {
         key,
         now,
         async () => {
-          // A packed CAR is only read through. A build unpacks it.
-          if (!base && (await packedCarIntact(work, newest.cid))) return true;
+          // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
+          if (
+            !base &&
+            !catalog.hasTakenZips() &&
+            (await packedCarIntact(work, newest.cid))
+          )
+            return true;
           if (!base) {
             const { cli } = await deps.resolve();
             const path = await localBaseline(
@@ -1279,7 +1284,7 @@ export function sharedPublisher(deps: {
             (await deps.resolve()).cli,
             plan.configCommit,
           );
-          const intact = await packedCarIntact(work, last.cid);
+          const intact = !download && (await packedCarIntact(work, last.cid));
           const path = intact
             ? null
             : download
@@ -1483,14 +1488,26 @@ export function sharedPublisher(deps: {
             now,
             effectiveDryRun: false,
           });
-          if (!gc.packCars || packing || !deps.mayPackCars?.()) return;
+          if (packing || !deps.mayPackCars?.()) return;
           packing = true;
           try {
             for (const name of await listDir(join(work, "cars"))) {
               const cid = cachedCid(name);
               // Until its upload is confirmed, a CAR is needed as it is.
-              if (cid && name.endsWith(".car") && catalog.hasCid(cid))
-                await packCar(work, cid, recovery.previousOutput);
+              if (!cid || !name.endsWith(".car") || !catalog.hasCid(cid))
+                continue;
+              await checkCleanup(assignment);
+              const { garbageCollection } = await deps.load();
+              if (!garbageCollectionConfig({ garbageCollection }).packCars)
+                return;
+              const { cli } = await deps.resolve();
+              await packCar(
+                work,
+                cid,
+                recovery.previousOutput,
+                pinnedCli(cli, plan.configCommit),
+                ctx.request?.()?.attemptCompletedSignal,
+              );
             }
           } finally {
             packing = false;

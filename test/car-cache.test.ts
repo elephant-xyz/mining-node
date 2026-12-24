@@ -33,7 +33,7 @@ import {
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
-import type { Cli } from "../src/mortgage-publish.ts";
+import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
 
 async function makeWork(t: TestContext, tag: string) {
   const dir = await mkdtemp(join(tmpdir(), `car-cache-${tag}-`));
@@ -721,7 +721,7 @@ test("packCar keeps a CAR compressed under its CID and localBaseline brings the 
   await link(join(cars, `${cid}.car`), output);
   const { cli } = makeValidateCli(new Map([[body, cid]]));
 
-  await packCar(work, cid, output);
+  await packCar(work, cid, output, cli);
   assert.deepEqual(await readdir(cars), [`${cid}.car.zst`]);
   assert.deepEqual(await readdir(dirname(output)), []);
   assert.ok((await stat(join(cars, `${cid}.car.zst`))).size < body.length / 10);
@@ -741,7 +741,7 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
   const seed = await makeWork(t, "crash-seed");
   await mkdir(join(seed, "cars"));
   await writeFile(join(seed, "cars", `${cid}.car`), body);
-  await packCar(seed, cid, join(seed, "none"));
+  await packCar(seed, cid, join(seed, "none"), cli);
   const packed = await readFile(join(seed, "cars", `${cid}.car.zst`));
   const uuid = "3f1c1d2e-0000-4000-8000-000000000000";
 
@@ -770,7 +770,7 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
       await writeFile(join(cars, name), bytes);
     const path = await localBaseline(work, cid, cli);
     assert.equal(await readFile(path!, "utf8"), body, at);
-    await packCar(work, cid, join(work, "none"));
+    await packCar(work, cid, join(work, "none"), cli);
     assert.deepEqual(
       (await readdir(cars)).filter((name) => !name.startsWith(".")),
       [`${cid}.car.zst`],
@@ -788,12 +788,15 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   const { cli } = makeValidateCli(new Map([[body, cid]]));
   await mkdir(cars);
   await writeFile(join(cars, `${cid}.car`), body);
-  await packCar(work, cid, join(work, "none"));
+  await packCar(work, cid, join(work, "none"), cli);
   const path = join(cars, `${cid}.car.zst`);
   const packed = await readFile(path);
   const flipped = Buffer.from(packed);
   flipped[flipped.length >> 1] ^= 0xff;
-  for (const bytes of [packed.subarray(0, -10), flipped]) {
+  // Without its checksum flag a frame would pass with any content.
+  const unchecked = Buffer.from(packed);
+  unchecked[4] &= ~4;
+  for (const bytes of [packed.subarray(0, -10), flipped, unchecked]) {
     await writeFile(path, bytes);
     assert.equal(await packedCarIntact(work, cid), false);
     assert.equal(await localBaseline(work, cid, cli), null);
@@ -806,18 +809,21 @@ test("packCar leaves a CAR alone that does not get smaller", async (t) => {
   await mkdir(join(work, "cars"));
   const path = join(work, "cars", "bagurandom.car");
   await writeFile(path, randomBytes(3_000_000));
-  await packCar(work, "bagurandom", join(work, "none"));
+  await packCar(work, "bagurandom", join(work, "none"), async () => {
+    throw Error("no need to check it");
+  });
   assert.deepEqual(await readdir(dirname(path)), ["bagurandom.car"]);
 });
 
 test("the unpack command brings every packed CAR back for an older release", async (t) => {
   const root = await makeWork(t, "unpack-all");
   const body = "parcel,2026\n".repeat(100_000);
+  const { cli } = makeValidateCli(new Map([[body, "baguone"]]));
   const cars = ["04021/tax", "06037/county"].map((g) => join(root, g, "cars"));
   for (const dir of cars) {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "baguone.car"), body);
-    await packCar(dirname(dir), "baguone", join(root, "none"));
+    await packCar(dirname(dir), "baguone", join(root, "none"), cli);
     assert.deepEqual(await readdir(dir), ["baguone.car.zst"]);
   }
   const unpack = () =>
@@ -833,4 +839,51 @@ test("the unpack command brings every packed CAR back for an older release", asy
     "baguone.car",
     "bagutorn.car.zst",
   ]);
+});
+
+test("packCar never packs a damaged CAR over the good packed copy", async (t) => {
+  const work = await makeWork(t, "damaged-raw");
+  const cars = join(work, "cars");
+  const cid = "bagugood";
+  const body = '{"parcel_identifier":"100","tax_year":2026}\n'.repeat(50_000);
+  const { cli } = makeValidateCli(new Map([[body, cid]]));
+  await mkdir(cars);
+  const car = join(cars, `${cid}.car`);
+  await writeFile(car, body);
+  await packCar(work, cid, join(work, "none"), cli);
+  await writeFile(car, body.replace("2026", "1999"));
+  await packCar(work, cid, join(work, "none"), cli);
+  await rm(car);
+  assert.equal(
+    await readFile((await localBaseline(work, cid, cli))!, "utf8"),
+    body,
+  );
+});
+
+test("unpacking stops before it uses the space to keep free", async (t) => {
+  const work = await makeWork(t, "full");
+  const cid = "bagufull";
+  const body = "parcel,2026\n".repeat(100_000);
+  const { cli } = makeValidateCli(new Map([[body, cid]]));
+  await mkdir(join(work, "cars"));
+  await writeFile(join(work, "cars", `${cid}.car`), body);
+  await packCar(work, cid, join(work, "none"), cli);
+  await assert.rejects(
+    localBaseline(work, cid, cli, { minFreeBytes: 1e18 }),
+    NoSpace,
+  );
+  assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car.zst`]);
+});
+
+test("packing ends with the attempt that asked for it", async (t) => {
+  const work = await makeWork(t, "aborted");
+  const cid = "baguaborted";
+  const body = "parcel,2026\n".repeat(100_000);
+  const { cli } = makeValidateCli(new Map([[body, cid]]));
+  await mkdir(join(work, "cars"));
+  await writeFile(join(work, "cars", `${cid}.car`), body);
+  await assert.rejects(
+    packCar(work, cid, join(work, "none"), cli, AbortSignal.abort()),
+  );
+  assert.deepEqual(await readdir(join(work, "cars")), [`${cid}.car`]);
 });

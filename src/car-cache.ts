@@ -1,7 +1,8 @@
 // Durable content-addressed CAR cache under <work>/cars/<cid>.car.
 // All exported operations must run under the caller's publisher lock.
-import { execFile } from "node:child_process";
+import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import {
   link,
@@ -21,11 +22,18 @@ import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
   freeDiskBytes,
+  NoRoom,
   PACK_MIN_FREE_BYTES,
   readPacked,
   unpackTo,
 } from "./pack-car.ts";
-import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
+import {
+  NoSpace,
+  readJson,
+  short,
+  writeJson,
+  type Cli,
+} from "./mortgage-publish.ts";
 
 const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MS_PER_DAY = 86_400_000;
@@ -275,13 +283,31 @@ async function packedSize(path: string, size: number): Promise<number> {
   }
 }
 
+async function runPack(car: string, to: string, signal?: AbortSignal) {
+  const child = fork(
+    fileURLToPath(new URL("./pack-car.ts", import.meta.url)),
+    ["pack", car, to],
+    { signal, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+  );
+  let stderr = "";
+  child.stderr!.on("data", (chunk) => (stderr += chunk));
+  const [code] = await once(child, "close");
+  if (code !== 0) throw new Error(`Packing ${car} failed: ${stderr}`);
+}
+
 /**
  * Replaces a cached CAR by a compressed copy, once that copy is on the disk and
  * has given the same bytes back. `localBaseline` unpacks it when a build needs
  * it. A CAR that would stay almost as large, like the PDFs of mortgages, or
- * whose copy has no room is left as it is.
+ * whose copy has no room is left as it is, and so is a damaged one.
  */
-export async function packCar(work: string, cid: string, output: string) {
+export async function packCar(
+  work: string,
+  cid: string,
+  output: string,
+  cli: Cli,
+  signal?: AbortSignal,
+) {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   const car = join(carsDir, cid + ".car");
@@ -290,17 +316,13 @@ export async function packCar(work: string, cid: string, output: string) {
   const needed = await packedSize(car, file.size);
   if (
     needed > file.size * 0.8 ||
-    (await freeDiskBytes(carsDir)) < needed * 1.2 + PACK_MIN_FREE_BYTES
+    (await freeDiskBytes(carsDir)) < needed * 1.2 + PACK_MIN_FREE_BYTES ||
+    !(await validateCar(carsDir, car, cid, cli)).ok
   )
     return;
   const stagePath = join(carsDir, `.tmp-${randomUUID()}.car.zst`);
   try {
-    await promisify(execFile)(process.execPath, [
-      fileURLToPath(new URL("./pack-car.ts", import.meta.url)),
-      "pack",
-      car,
-      stagePath,
-    ]);
+    await runPack(car, stagePath, signal);
     await rename(stagePath, car + ".zst");
     await fsyncDir(carsDir);
   } finally {
@@ -313,14 +335,17 @@ export async function packCar(work: string, cid: string, output: string) {
 
 const isDamaged = (error: unknown) =>
   error instanceof InvalidCar ||
-  /^(ZSTD_|Z_)/.test(String((error as NodeJS.ErrnoException).code));
+  /^(ZSTD_|Z_|ERR_TRAILING_JUNK)/.test(String((error as NodeJS.ErrnoException).code));
 
-/** Reads a packed CAR to its end, against its own checksum. */
+/**
+ * Reads a packed CAR to its end, against its own checksum. That is enough to
+ * delete CARs which this one replaces, but not ZIPs that only it still has.
+ */
 export async function packedCarIntact(work: string, cid: string) {
   assertSafeCid(cid);
   const path = join(work, "cars", cid + ".car");
-  if ((await lstatOrNull(path)) || !(await lstatOrNull(path + ".zst")))
-    return false;
+  if (await lstatOrNull(path)) return false;
+  if (!(await lstatOrNull(path + ".zst"))?.isFile()) return false;
   try {
     await readPacked(path + ".zst", async (body) => {
       for await (const _ of body);
@@ -347,6 +372,8 @@ async function unpackCar(
     await commitValidatedCar(carsDir, tempPath, car, cid, cli);
   } catch (error) {
     if (isDamaged(error)) return null;
+    if (error instanceof NoRoom)
+      throw new NoSpace(error.free, undefined, `Cannot unpack CAR ${cid}`);
     throw error;
   } finally {
     await unlink(tempPath).catch(() => {});

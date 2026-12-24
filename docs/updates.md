@@ -123,10 +123,10 @@ To restore a backup by hand:
 
 Releases that do not know `cars/<cid>.car.zst` files miss the CAR in them. They try to download it and publish nothing for the group until that works. An automatic rollback cannot lead there from the first release that packs: it only happens before a release is accepted, and packing starts an hour after a start.
 
-Before you go back by hand, set `garbageCollection.packCars: false`, wait until no `pack-car.ts` process runs (`pgrep -f pack-car.ts`), and unpack everything with the release that packed it:
+To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/`:
 
 ```sh
 node releases/<version>/src/pack-car.ts unpack data/publish-shared
 ```
 
-It needs the space of the unpacked CARs and always leaves 2 GB free. It ends with `No CAR is packed`, or names each file that is still packed and keeps it. You can run it again.
+It needs the space of the unpacked CARs and always leaves 2 GB free. It ends with `No CAR is packed`, or names each file that is still packed and keeps it. You can run it again. If you have set `garbageCollection.packCars`, remove it from `config.yaml` and `config.applied.json` as well, because older releases refuse a setting they do not know. Then start the older release.
