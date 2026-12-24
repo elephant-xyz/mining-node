@@ -127,12 +127,12 @@ export function redact(text: string, ownIp?: string) {
       "[token]",
     )
     .replace(
-      /\b(authorization|proxy-authorization|cookie|set-cookie)\b(\s*[:=]\s*)[^\n]*/gi,
+      /\b(authorization|proxy-authorization|cookie|set-cookie)\b(["']?\s*[:=]\s*)[^\n]*/gi,
       "$1$2[redacted]",
     )
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/g, "Bearer [redacted]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
     .replace(
-      /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api_?key|access_?key|private_?key|credential)[A-Za-z0-9_-]*)(\s*[=:]\s*)[^\s&"',;]+/gi,
+      /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api_?key|access_?key|private_?key|credential)[A-Za-z0-9_-]*)(["']?\s*[=:]\s*|\s+)(?:"[^"\n]*"|'[^'\n]*'|[^\s&,;]+)/gi,
       "$1$2[redacted]",
     )
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, "$1[redacted]@")
@@ -227,7 +227,7 @@ export async function logTail(path = "logs/xyz.elephant.miner.node.log") {
     // Restate logs every invocation's start and end at INFO, which buries
     // the node's own messages. Keep its warnings and errors.
     return lines
-      .filter((l) => !RESTATE_INFO.test(l))
+      .filter((l) => !RESTATE_INFO.test(l) && !l.includes("[local-cli]"))
       .slice(-LOG_TAIL_LINES)
       .join("\n");
   } catch {

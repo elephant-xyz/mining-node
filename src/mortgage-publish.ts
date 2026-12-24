@@ -39,6 +39,7 @@ import {
   routeCliCommand,
   runViaServe,
 } from "./cli-serve.ts";
+import { redact } from "./heartbeat-issue.ts";
 import { checkLocalIpfs } from "./ipfs.ts";
 import { verifiedPackage } from "./runner.ts";
 
@@ -75,6 +76,7 @@ export function elephantCli(binary: string): Cli {
       const { stdout } = await run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
         timeout: timeoutMs,
+        killSignal: args[0] === "upload" ? "SIGKILL" : "SIGTERM",
         ...(env ? { env: { ...process.env, ...env } } : {}),
       });
       return { ok: true, report: JSON.parse(stdout) };
@@ -1058,25 +1060,13 @@ export async function finish(
   if (o.dryRun)
     return { outcome: "dry-run" as const, summary: a.summary, ...build };
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
-  // The target comes from the node's environment: the node's own Kubo at
-  // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
-  // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
-  for (const [kind, file] of [
-    ["car", a.car],
-    ["tables", a.tables!],
-  ]) {
-    const r = await o.cli([
-      "upload",
-      file,
-      "--output-json",
-      join(out, `upload-${kind}.json`),
-    ]);
-    if (!r.ok)
-      throw Error(
-        `upload of the ${kind} failed: ` +
-          JSON.stringify(r.report).slice(0, 300),
-      );
-  }
+  await uploadGroupArtifacts({
+    context: o.county + "." + groupKey(o.dataGroup),
+    cli: o.cli,
+    car: a.car,
+    tablesDir: a.tables!,
+    outDir: out,
+  });
   const url = await o.atlas.propose({
     repo: o.repo,
     branch: `mining-node/${groupKey(o.dataGroup)}-${o.state.toLowerCase()}-${o.county}`,
@@ -1093,4 +1083,93 @@ export async function finish(
     ...build,
     pr: url,
   };
+}
+
+// execFile retains both streams on the cause, even when the summary was clipped.
+export function cliFailureReport(e: unknown) {
+  const cause = (e as Error)?.cause as
+    | { stdout?: string; stderr?: string; code?: unknown }
+    | undefined;
+  if (!cause?.stdout && !cause?.stderr) return { error: String(e) };
+  let stdout: unknown = cause.stdout;
+  if (cause.stdout) {
+    try {
+      stdout = JSON.parse(cause.stdout);
+    } catch {}
+  }
+  return {
+    error: (e as Error).message,
+    stdout,
+    stderr: cause.stderr,
+    code: cause.code,
+  };
+}
+
+// Keep the full diagnostic on one line so heartbeat log tails can omit it.
+export function localCliFailure(label: string, report: unknown) {
+  const detail =
+    JSON.stringify(report, (key, value) => {
+      if (
+        /authorization|cookie|token|password|passwd|secret|credential|(?:api|access|private)[_-]?key/i.test(
+          key,
+        )
+      )
+        return "[redacted]";
+      return typeof value === "string"
+        ? redact(
+            value.replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[redacted]"),
+          )
+        : value;
+    }) ?? "";
+  const line = Buffer.from(`[local-cli] ${label} failed: ${detail}`);
+  console.warn(
+    line.length > 16384
+      ? line.toString("utf8", 0, 16360) + "...[truncated]"
+      : line.toString(),
+  );
+  return detail.slice(0, 300);
+}
+
+// A single durable step can upload both files in sequence, plus queue and build time.
+export const publishTimeouts = {
+  inactivityTimeout: { hours: 14 },
+  abortTimeout: { hours: 2 },
+};
+
+export async function uploadGroupArtifacts(o: {
+  context: string;
+  cli: Cli;
+  car: string;
+  tablesDir: string;
+  outDir: string;
+  beforeUpload?: () => Promise<void>;
+}) {
+  // The target comes from the node's environment: the node's own Kubo at
+  // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
+  // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
+  for (const [kind, file] of [
+    ["car", o.car],
+    ["tables", o.tablesDir],
+  ]) {
+    await o.beforeUpload?.();
+    const label = `${o.context}: upload ${kind}`;
+    const res = await o
+      .cli(
+        [
+          "upload",
+          file,
+          "--output-json",
+          join(o.outDir, `upload-${kind}.json`),
+        ],
+        6 * 60 * 60 * 1000,
+      )
+      .catch((e) => {
+        const message = localCliFailure(label, cliFailureReport(e));
+        throw e instanceof Blocked ? new Blocked(message) : Error(message);
+      });
+    if (!res.ok)
+      throw Error(
+        `upload of the ${kind} failed: ` + localCliFailure(label, res.report),
+      );
+  }
 }

@@ -11,6 +11,7 @@ import {
 } from "./publish-run.ts";
 import {
   Blocked,
+  publishTimeouts,
   lock,
   type AtlasClient,
   type Cli,
@@ -279,7 +280,7 @@ export function miningWorker(deps: {
 
   return r.object({
     name: "MiningWorker",
-    options: { inactivityTimeout: { minutes: 30 }, abortTimeout: { hours: 2 } },
+    options: publishTimeouts,
     handlers: {
       status: r.handlers.object.shared(async (ctx: r.ObjectSharedContext) =>
         ctx.get<WorkerStatus>("status"),

@@ -128,6 +128,7 @@ async function makePublisher(t: TestContext, ranked = false) {
     });
   }
   const { cli, uploads } = fakePublishCli(report);
+  const network = { offline: false };
   const inputs: string[][] = [];
   const validations: string[] = [];
   const client: Cli = async (args, _timeout, env) => {
@@ -201,6 +202,7 @@ async function makePublisher(t: TestContext, ranked = false) {
         report: { data_groups: car.split(",").length, valid: true, root },
       };
     }
+    if (args[0] === "upload" && network.offline) throw Error("offline");
     return cli(args);
   };
   const atlas = fakeAtlas();
@@ -253,6 +255,7 @@ async function makePublisher(t: TestContext, ranked = false) {
     seed,
     run,
     inputs,
+    network,
     uploads,
     repin,
     validations,
@@ -286,6 +289,29 @@ test("shared publisher builds from the merged CAR and only passes new ZIPs to ha
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=before,101=after",
   );
+});
+
+test("protect a failed upload through the next build, then retire superseded CARs", async (t) => {
+  const { seed, run, atlas, dir, network } = await makePublisher(t);
+  const path = (cid: string) => join(dir, "cars", cid + ".car");
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "merged");
+  await seed("200", "200=two");
+  network.offline = true;
+  const failed = await run();
+  assert.equal(failed.stage, "failed");
+  const built = path(failed.lastBuild!.cid);
+  network.offline = false;
+  await seed("300", "300=three");
+  const next = (await run()).pending!;
+  assert.ok((await stat(built)).isFile());
+  assert.ok((await stat(path(first.cid))).isFile());
+  atlas.setPrStatus(next.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  await assert.rejects(stat(built), { code: "ENOENT" });
+  await assert.rejects(stat(path(first.cid)), { code: "ENOENT" });
+  assert.ok((await stat(path(next.cid))).isFile());
 });
 
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {

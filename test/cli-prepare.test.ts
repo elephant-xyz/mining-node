@@ -660,3 +660,26 @@ test("list progress counts distinct inputs and deliveries across edits", async (
   assert.equal(result.fetched, 1);
   assert.equal((await listRows(list, runDir)).fetched.size, 3);
 });
+
+test("failed list logs stdout and stderr once without returning them to Restate", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const dir = await mkdtemp(join(tmpdir(), "list-error-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, "elephant-cli");
+  await writeFile(
+    bin,
+    `#!/bin/sh
+echo '{"error_kind":"upstream","token":"SECRET"}'
+echo 'Authorization: Basic SECRET' >&2
+echo '${"x".repeat(400)}late detail' >&2
+exit 3
+`,
+    { mode: 0o755 },
+  );
+  const { result } = await run(elephantCli(bin), { runDir: dir });
+  assert.equal(warn.mock.callCount(), 1);
+  const line = String(warn.mock.calls[0].arguments[0]);
+  assert.match(line, /duval.*list.*upstream.*late detail/);
+  assert.doesNotMatch(line, /SECRET|\n/);
+  assert.doesNotMatch(JSON.stringify(result), /late detail|SECRET/);
+});

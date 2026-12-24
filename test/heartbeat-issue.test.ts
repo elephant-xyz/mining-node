@@ -123,6 +123,7 @@ test("logTail drops Restate's INFO lines and keeps the node's messages", async (
     path,
     [
       "[restate][2026-12-23T22:02:15.308Z][HarvestFleet/n/status][inv_1] INFO: Starting invocation.",
+      "[restate] WARN: [local-cli] private diagnostic",
       "york-sc: 0003.zip failed: transform: Missing York property address",
       "[restate][2026-12-23T22:02:15.308Z][HarvestFleet/n/status][inv_1] INFO: Invocation completed successfully.",
       "[restate][2026-12-23T22:02:16.000Z][SharedPublisher/45091~county/run][inv_2] WARN: Error, retrying in 2s",

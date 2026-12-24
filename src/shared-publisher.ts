@@ -26,7 +26,6 @@ import {
   buildGroupCar,
   formatGroupPr,
   listDir,
-  uploadGroupArtifacts,
   type PublishState,
 } from "./cli-publish.ts";
 import {
@@ -55,6 +54,8 @@ import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
   Blocked,
+  publishTimeouts,
+  uploadGroupArtifacts,
   groupKey,
   lock,
   readJson,
@@ -1645,6 +1646,7 @@ export function sharedPublisher(deps: {
           const attempts = builds.attempts();
           const keep = new Set([last.cid, ...attempts]);
           if (meta.pending) keep.add(meta.pending.cid);
+          if (s.lastBuild) keep.add(s.lastBuild.cid);
 
           // An idle pass should only need to fetch Atlas and validate a potentially
           // very large CAR when something is actually going to be deleted.
@@ -2066,6 +2068,7 @@ export function sharedPublisher(deps: {
         return openCatalog(expectedProgress(s), async (catalog) => {
           const { cli } = await deps.resolve();
           await uploadGroupArtifacts({
+            context: county.county + "." + gKey,
             cli: pinnedCli(cli, plan.configCommit),
             car: buildStep.car,
             tablesDir: buildStep.tablesDir,
@@ -2285,10 +2288,7 @@ export function sharedPublisher(deps: {
 
   const self = r.object({
     name: "SharedPublisher",
-    options: {
-      inactivityTimeout: { minutes: 30 },
-      abortTimeout: { hours: 2 },
-    },
+    options: publishTimeouts,
     handlers: {
       status: r.handlers.object.shared(
         async (

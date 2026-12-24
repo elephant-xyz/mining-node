@@ -59,7 +59,7 @@ import {
   sourceRecordKey,
   type DatasetMeta,
 } from "./input-state.ts";
-import { short } from "./mortgage-publish.ts";
+import { localCliFailure, short } from "./mortgage-publish.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type { SharedCounty } from "./fetch-record.ts";
@@ -504,7 +504,7 @@ export function sourceWorker(
               path,
             );
             if (!ok) {
-              console.warn(`${label} failed: ${short(report)}`);
+              localCliFailure(label, report);
               const stopped = await stopReason(report, sourceProxy);
               return { listed: false, stopped };
             }
