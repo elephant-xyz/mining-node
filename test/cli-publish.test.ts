@@ -330,15 +330,17 @@ test("single-group publishers take turns to upload and build in the meantime", a
   }
   h.advanceClock(2 * 3_600_000);
   const runs = Promise.all(names.map(publish));
-  for (let i = 0; i < 300 && built < 3; i++) await wait(10);
-  assert.equal(built, 3, "an upload kept a build waiting");
+  const soon = { interval: 10, timeout: 3000 };
+  await t.waitFor(
+    () => assert.equal(built, 3, "an upload kept a build waiting"),
+    soon,
+  );
   assert.equal(mostBuilding, 1);
   for (let done = 1; done <= 3; done++) {
+    await t.waitFor(() => assert.equal(uploads.length, done), soon);
     await wait(30);
     assert.equal(uploads.length, done);
     uploads[done - 1]();
-    for (let i = 0; done < 3 && i < 300 && uploads.length === done; i++)
-      await wait(10);
   }
   await runs;
   for (const name of names) {
