@@ -493,6 +493,7 @@ export async function setupSharedNode(
   loadOverride?: () => Promise<Config>,
   proxies?: Record<string, unknown>,
   nodeConfig?: Record<string, unknown>,
+  cliVersion = "2.11.0-test",
 ) {
   const cfg = readConfig(
     JSON.stringify({
@@ -520,7 +521,7 @@ export async function setupSharedNode(
     {
       root,
       gate: openGate,
-      resolve: async () => ({ cli, version: "2.11.0-test" }),
+      resolve: async () => ({ cli, version: cliVersion }),
       atlas,
       diskProbe: async () => 500 * DECIMAL_GB,
     },
