@@ -15,6 +15,7 @@ import {
 } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { publishSnapshot } from "../src/publish-run.ts";
+import { NO_ROOM, noRoom } from "./shared-input-harness.ts";
 
 async function setup(t: TestContext, continuous = false) {
   const root = await mkdtemp(join(tmpdir(), "pipeline-"));
@@ -108,16 +109,7 @@ async function setup(t: TestContext, continuous = false) {
     if (args[0] === "validate") return { ok: true, report: {} };
     if (args[0] === "hash") {
       if (portal.offline) throw Error("disk offline");
-      if (portal.full)
-        return {
-          ok: false,
-          report: {
-            error: "no room",
-            error_kind: "insufficient_disk_space",
-            available_bytes: 8e9,
-            needed_bytes: 9e9,
-          },
-        };
+      if (portal.full) return noRoom;
       hashes.push(await readdir(args[1]));
     } else if (args[0] === "export-tables") {
       await writeFile(
@@ -407,10 +399,7 @@ test("a build refused for lack of space frees the worker and waits for the next 
   s.tick(3600000);
   s.portal.full = true;
   const refused = await s.advance("publish");
-  assert.equal(
-    refused.error,
-    "blocked: Insufficient disk space: 8.0 GB available, 9.0 GB needed. no room",
-  );
+  assert.equal(refused.error, "blocked: " + NO_ROOM);
   assert.equal(s.completed.at(-1)?.stage, "publish");
   s.portal.full = false;
   s.tick(s.c.retryMs);

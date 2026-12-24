@@ -3,7 +3,7 @@ import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Blocked, elephantCli, keepFree } from "../src/mortgage-publish.ts";
-import { tmpRoot } from "./shared-input-harness.ts";
+import { NO_ROOM, noRoom, tmpRoot } from "./shared-input-harness.ts";
 
 /** An executable that answers like elephant-cli and logs each call. */
 async function binary(t: TestContext, body: string) {
@@ -34,27 +34,19 @@ test("only the commands that write a build get the reserve", async (t) => {
 });
 
 test("a build the CLI refuses for lack of space waits for the next schedule and names both numbers", async (t) => {
-  const refuse = async (report: object) => {
-    const { cli, calls } = await binary(
-      t,
-      `echo '${JSON.stringify({ error: "the CAR does not fit", error_kind: "insufficient_disk_space", ...report })}'; exit 2`,
+  for (const [needed_bytes, message] of [
+    [90e9, NO_ROOM],
+    // It can run short while it writes, against no estimate.
+    [undefined, NO_ROOM.replace(", 90.0 GB needed", "")],
+  ] as const) {
+    const report = JSON.stringify({ ...noRoom.report, needed_bytes });
+    const { cli, calls } = await binary(t, `echo '${report}'; exit 2`);
+    await assert.rejects(
+      cli(["hash", "group"]),
+      (e) => e instanceof Blocked && e.message === message,
     );
-    const error = await cli(["hash", "group"]).then(
-      () => assert.fail("built"),
-      (e: unknown) => e,
-    );
-    assert.ok(error instanceof Blocked);
     assert.equal((await calls()).length, 1);
-    return error.message;
-  };
-  assert.equal(
-    await refuse({ available_bytes: 45_600_000_000, needed_bytes: 9e10 }),
-    "Insufficient disk space: 45.6 GB available, 90.0 GB needed. the CAR does not fit",
-  );
-  assert.equal(
-    await refuse({ available_bytes: 45_600_000_000 }),
-    "Insufficient disk space: 45.6 GB available. the CAR does not fit",
-  );
+  }
 });
 
 test("a CLI from before --keep-free still finishes the build it is pinned to", async (t) => {

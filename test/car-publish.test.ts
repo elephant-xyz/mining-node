@@ -29,6 +29,8 @@ import {
   seedValidatedOutput,
   sha256,
   fakePublishCli,
+  noRoom,
+  NO_ROOM,
   pinalPlanReport,
   tmpRoot,
   type HarnessHooks,
@@ -150,16 +152,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     if (at.startsWith("hash") || at === "export-tables") {
       const keep = Number(cliFlag(args, "--keep-free"));
       assert.ok(Number.isSafeInteger(keep));
-      if (keep >= RESERVE_GB * 1e9 || faults.fullAt === at)
-        return {
-          ok: false,
-          report: {
-            error: "not enough space for " + args[0],
-            error_kind: "insufficient_disk_space",
-            available_bytes: 45e9,
-            needed_bytes: 90e9,
-          },
-        };
+      if (keep >= RESERVE_GB * 1e9 || faults.fullAt === at) return noRoom;
     }
     if (faults.crashAt === at) {
       // The real CLI writes the CAR beside its destination first.
@@ -661,17 +654,19 @@ for (const step of ["hash", "hash+", "export-tables"])
     await mkdir(join(dir, "cars"), { recursive: true });
     const before = await files();
     const uploaded = uploads.length;
-    // Arms the schedule of a new group.
+    // Arms the schedule of a new group. Then a retry is due, and finds no space.
     await nudge();
+    faults.crashAt = step;
+    h.advanceClock(3600_000);
+    assert.ok((await nudge()).nextRetryAt);
+    delete faults.crashAt;
     faults.fullAt = step;
     h.advanceClock(3600_000);
     h.sent.length = 0;
     const refused = await nudge();
     assert.equal(refused.stage, "blocked");
-    assert.equal(
-      refused.error,
-      `Insufficient disk space: 45.0 GB available, 90.0 GB needed. not enough space for ${step.replace("+", "")}`,
-    );
+    assert.equal(refused.error, NO_ROOM);
+    assert.equal(refused.nextRetryAt, undefined);
     assert.deepEqual(await files(), before);
     assert.ok(existsSync(zip));
     assert.equal((await mined())!.records, step === "hash" ? 1 : 2);
@@ -1400,7 +1395,7 @@ test("a rebuild refused for lack of space keeps the published ZIPs for the next 
     inputs.length = 0;
     const refused = await run();
     assert.equal(refused.stage, "blocked");
-    assert.match(refused.error!, /^Insufficient disk space: 45\.0 GB/);
+    assert.equal(refused.error, NO_ROOM);
     assert.equal(inputs.length, built);
     for (const zip of Object.values(zips)) assert.ok(existsSync(zip));
     for (const name of ["rebuilt", "group"])

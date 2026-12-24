@@ -34,6 +34,7 @@ import {
   type PublishCounty,
   type PublisherStatus,
 } from "../src/mortgage-publisher.ts";
+import { NO_ROOM, noRoom } from "./shared-input-harness.ts";
 import { fakeArchive, fakeCli, fakePackage, pdf } from "./fake-publish.ts";
 
 async function setup(fail: string[] = []) {
@@ -896,15 +897,7 @@ test("a mortgage build refused for lack of space keeps the loans and waits for t
       cli: async (args, ...rest) => {
         if (full && args[0] === "export-tables") {
           assert.deepEqual(args.slice(-2), ["--keep-free", "10000000000"]);
-          return {
-            ok: false,
-            report: {
-              error: "no room",
-              error_kind: "insufficient_disk_space",
-              available_bytes: 11e9,
-              needed_bytes: 12e9,
-            },
-          };
+          return noRoom;
         }
         return cli(args, ...rest);
       },
@@ -920,10 +913,7 @@ test("a mortgage build refused for lack of space keeps the loans and waits for t
   await nudge(0);
   const refused = await nudge(3600000);
   assert.equal(refused.stage, "blocked");
-  assert.equal(
-    refused.error,
-    "blocked: Insufficient disk space: 11.0 GB available, 12.0 GB needed. no room",
-  );
+  assert.equal(refused.error, "blocked: " + NO_ROOM);
   full = false;
   const before = calls.length;
   assert.equal((await nudge(60000)).stage, "blocked");

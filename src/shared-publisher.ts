@@ -856,7 +856,10 @@ export function sharedPublisher(deps: {
     s.failingSince ??= at;
     if (options?.updateAttempt) s.lastAttempt = at;
     s.updatedAt = at;
-    if (failure.kind === "failed" && options?.scheduleRetry) {
+    if (failure.kind === "blocked") {
+      delete s.retryAttempt;
+      delete s.nextRetryAt;
+    } else if (options?.scheduleRetry) {
       s.retryAttempt = (s.retryAttempt ?? 0) + 1;
       const delayMs = Math.min(
         MAX_BACKOFF_MS,
@@ -2148,8 +2151,6 @@ export function sharedPublisher(deps: {
                 const zip = join(groupDir, `${slotId}.zip`);
                 try {
                   if (!sameFs) {
-                    // ponytail: parallel copies can each pass this and take a
-                    // few ZIPs of the reserve. Copy one by one if that matters.
                     const free = await availableBytesAt(work);
                     const needed = recovery.minFreeBytes + entry.archive.bytes;
                     if (free < needed)
@@ -2175,7 +2176,8 @@ export function sharedPublisher(deps: {
                 }
               },
               mode,
-              MATERIALIZE_CONCURRENCY,
+              // One by one, each copy sees the space that the others took.
+              sameFs ? MATERIALIZE_CONCURRENCY : 1,
             );
             await catalog.forEachLegacyRecord(
               async (name, rec) => {
@@ -2257,7 +2259,9 @@ export function sharedPublisher(deps: {
               "--output-car",
               rebuiltCar,
               // Copies on another disk would take the space of the next build.
-            ]).finally(() => rm(groupDir, { recursive: true, force: true }));
+            ]).finally(() =>
+              rm(groupDir, { recursive: true, force: true }).catch(() => {}),
+            );
             const built = report as {
               car?: { root?: string };
               properties?: number;
@@ -2428,7 +2432,9 @@ export function sharedPublisher(deps: {
               // CARs that count are in cars/ by now.
               if (error instanceof NoSpace)
                 for (const dir of [out, groupDir])
-                  await rm(dir, { recursive: true, force: true });
+                  await rm(dir, { recursive: true, force: true }).catch(
+                    () => {},
+                  );
               throw error;
             });
           filesReady = true;

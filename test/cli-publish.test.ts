@@ -28,6 +28,8 @@ import {
 import { services } from "../src/services.ts";
 import { createUploadLanes } from "../src/upload-lanes.ts";
 import {
+  NO_ROOM,
+  noRoom,
   createRuntimeHarness,
   HOURLY_LIVE,
   type ServiceDef,
@@ -883,26 +885,14 @@ test("a single-group build refused for lack of space keeps its inputs and succee
       cli: async (args, ...rest) => {
         if (args[0] === "hash") {
           assert.deepEqual(args.slice(-2), ["--keep-free", "7000000000"]);
-          if (full)
-            return {
-              ok: false,
-              report: {
-                error: "no room",
-                error_kind: "insufficient_disk_space",
-                available_bytes: 8e9,
-                needed_bytes: 9e9,
-              },
-            };
+          if (full) return noRoom;
         }
         return cli(args, ...rest);
       },
       atlas: fakeAtlas().atlas,
       reserveGB: 7,
     });
-  await assert.rejects(publish(), {
-    message:
-      "Insufficient disk space: 8.0 GB available, 9.0 GB needed. no room",
-  });
+  await assert.rejects(publish(), { message: NO_ROOM });
   assert.equal((await readdir(join(s.work, "validated"))).length, 1);
   assert.ok(!calls.some(([name]) => name === "upload"));
   full = false;
