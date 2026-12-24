@@ -297,19 +297,19 @@ test("a site without spacing gets a real gap back on every kind of push-back", (
 test("a fixed gap never gets shorter than minGapMs, even when the site had learned a shorter one", () => {
   const fixed = { ...policy, minGapMs: 750, dailyCap: 100000, fixedGap: true };
   // What a node that ran without the setting has saved for the site.
-  let state = { ...permit(undefined, policy, 0, "old").state, gap: 0 };
+  let state: SiteState = { ...permit(undefined, policy, 0, "old").state, gap: 0 };
   report(state, "old", 200, 0);
   let now = 60000;
   for (let i = 0; i < 100; i++) {
     const granted = permit(state, fixed, now, "s" + i);
     assert.deepEqual([granted.id, granted.gap], ["s" + i, 750]);
-    state = granted.state as typeof state;
+    state = granted.state;
     report(state, "s" + i, 200, now);
     assert.equal(permit(state, fixed, now + 749, "early").wait, 1);
     now += 750;
   }
   // A push-back still slows the site down, and it recovers to 750 ms.
-  state = permit(state, fixed, now, "l").state as typeof state;
+  state = permit(state, fixed, now, "l").state;
   report(state, "l", 429, now);
   now += 900000;
   assert.equal(permit(state, fixed, now, "a").gap, 1500);
@@ -329,7 +329,8 @@ test("one source of a county can have a fixed gap", () => {
           dataGroups: ["County"],
           sources: {
             assessor: { pacing: { minGapMs: 750, fixedGap: true } },
-            permits: {},
+            permits: { site: "shared" },
+            sales: { site: "shared", pacing: { fixedGap: false } },
           },
         },
       },

@@ -830,7 +830,11 @@ export function policyTracker() {
   const recordSite = (site: string, p: PacingPolicy) => {
     recordGroup(p.group);
     // Each may run its own number at once: the site counts them together.
-    const settings = JSON.stringify({ ...p, concurrency: undefined });
+    const settings = JSON.stringify({
+      ...p,
+      concurrency: undefined,
+      fixedGap: p.fixedGap || undefined,
+    });
     if (sites.has(site) && sites.get(site) !== settings)
       throw Error(
         `Inconsistent site policy for ${site}: running counties on one site need the same pacing`,
