@@ -2200,7 +2200,7 @@ export function sharedPublisher(deps: {
         const same = kept
           ? null
           : newest && !effectiveDryRun
-            ? !catalog.changedInputs() && current?.cid === newest.cid && current
+            ? current?.cid === newest.cid && !catalog.changedInputs() && current
             : !effectiveDryRun &&
                 meta.pending?.snapshotHash === summary.snapshotHash
               ? meta.pending
