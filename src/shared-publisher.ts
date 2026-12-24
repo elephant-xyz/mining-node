@@ -107,9 +107,13 @@ import {
 import type { LimitUpload } from "./upload-lanes.ts";
 
 const INGEST_PAGE_SIZE = 1000;
-const MAX_INGEST_PAGES_PER_TURN = 4;
+const INGEST_PAGES_PER_STEP = 25;
+// Turns in Restate's journal have this many steps, so another number would
+// break those that are under way during an update.
+const MAX_INGEST_STEPS_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
-const MATERIALIZE_CONCURRENCY = 16;
+// The busy main thread answers each file operation late, so many wait at once.
+const MATERIALIZE_CONCURRENCY = 128;
 // A CAR that waited this long for its upload takes the new records first.
 const UPDATE_WAITING_MS = 3600_000;
 
@@ -1014,23 +1018,29 @@ export function sharedPublisher(deps: {
     );
   }
 
-  /** Counts the published ZIPs that no cleanup has deleted. */
-  async function keptZips(catalog: SharedPublisherCatalog, work: string) {
-    let kept = 0;
-    const add = async (path: string) => {
-      if (await lstatOrNull(path)) kept++;
+  /** Whether there is a published ZIP that no cleanup has deleted. */
+  async function hasKeptZips(catalog: SharedPublisherCatalog, work: string) {
+    // Thrown to end the walk: a group can have millions of ZIPs.
+    const found = Symbol();
+    const check = async (path: string) => {
+      if (await lstatOrNull(path)) throw found;
     };
-    await catalog.forEachSlot(
-      (_, { archive }) => add(join(deps.storage.root, archive.location)),
-      "unchanged",
-      MATERIALIZE_CONCURRENCY,
-    );
-    await catalog.forEachLegacyRecord(
-      (name) => add(join(work, "legacy-validated", name)),
-      "unchanged",
-      MATERIALIZE_CONCURRENCY,
-    );
-    return kept;
+    try {
+      await catalog.forEachSlot(
+        (_, { archive }) => check(join(deps.storage.root, archive.location)),
+        "unchanged",
+        MATERIALIZE_CONCURRENCY,
+      );
+      await catalog.forEachLegacyRecord(
+        (name) => check(join(work, "legacy-validated", name)),
+        "unchanged",
+        MATERIALIZE_CONCURRENCY,
+      );
+    } catch (e) {
+      if (e !== found) throw e;
+      return true;
+    }
+    return false;
   }
 
   const getAtlas = (publish: FencedAssignment["publish"], dryRun: boolean) =>
@@ -1200,7 +1210,7 @@ export function sharedPublisher(deps: {
         );
     }
     let base: CarBase | undefined;
-    let kept = 0;
+    let kept = false;
     const recovery = {
       previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
       minFreeBytes: Math.ceil(reserveGB * 1e9),
@@ -1287,7 +1297,7 @@ export function sharedPublisher(deps: {
       };
       const settled = !meta.pending && !attempts.length && last;
       if (settled && builds.isUnchecked(last)) {
-        kept = await keptZips(catalog, work);
+        kept = await hasKeptZips(catalog, work);
         if (!kept && !(input.changedCount ?? catalog.changedInputs()))
           builds.finish(last);
       } else if (settled && builds.needsCompaction(last)) {
@@ -2052,9 +2062,9 @@ export function sharedPublisher(deps: {
     }
     const { targetOffset } = s.inFlightIngest;
     for (
-      let pages = 0;
-      pages < MAX_INGEST_PAGES_PER_TURN && s.pinCursor < targetOffset;
-      pages++
+      let steps = 0;
+      steps < MAX_INGEST_STEPS_PER_TURN && s.pinCursor < targetOffset;
+      steps++
     ) {
       const pageOffset = s.pinCursor;
       // Reading and saving share one step: after a crash both run again, and
@@ -2063,10 +2073,16 @@ export function sharedPublisher(deps: {
         openCatalog(expectedProgress(s), async (catalog) => {
           if (!verifiedPrefix)
             await countKeptOutputs(listDb, plan, publicationGroup, catalog);
-          return {
-            ok: true as const,
-            ...(await ingestPage(catalog, pageOffset, targetOffset)),
-          };
+          let page = await ingestPage(catalog, pageOffset, targetOffset);
+          for (
+            let pages = 1;
+            pages < INGEST_PAGES_PER_STEP && page.nextCursor < targetOffset;
+            pages++
+          ) {
+            await breathe();
+            page = await ingestPage(catalog, page.nextCursor, targetOffset);
+          }
+          return { ok: true as const, ...page };
         }),
       );
       if (!ingested.ok)
@@ -2140,7 +2156,7 @@ export function sharedPublisher(deps: {
         last: recovered.last,
       };
     };
-    const buildSnapshot = async () => {
+    const buildSnapshot = async (limit = runPublishLimited) => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(publish, effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
@@ -2224,7 +2240,7 @@ export function sharedPublisher(deps: {
 
       const rebuiltDir = join(work, "rebuilt");
       const rebuiltCar = join(rebuiltDir, "base.car");
-      return runPublishLimited(() => {
+      return limit(() => {
         attemptSignal?.throwIfAborted();
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
@@ -2980,7 +2996,10 @@ export function sharedPublisher(deps: {
             );
             // ponytail: the lane stands still while this builds. Let the next
             // in line build during the upload before it if that costs too much.
-            if (takeNew || !filesReady) update = await buildSnapshot();
+            if (takeNew) update = await buildSnapshot();
+            // Only exports the tables of the finished CAR again, so it needs no
+            // place among the builds. One can be taken for an hour.
+            else if (!filesReady) update = await buildSnapshot((fn) => fn());
           }
           const ready = update ?? buildStep;
           if (ready.action !== "ready-to-upload")

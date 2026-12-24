@@ -862,14 +862,14 @@ export function writePublications(
   return ids;
 }
 
-/** Appends 4,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
+/** Appends 100,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
 export const addUnplanned = (
   root: string,
   seeded: { output: RecordValidatedOutputInput },
 ) =>
   writePublications(
     root,
-    Array.from({ length: 4000 }, (_, i) => {
+    Array.from({ length: 100_000 }, (_, i) => {
       const producer = { ...seeded.output.producer, transformId: "unplanned" };
       const inputArchiveId = "s-" + sha256(String(i));
       const location = transformArtifactKey({
