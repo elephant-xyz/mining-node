@@ -131,9 +131,9 @@ test(
     });
     const db = openCountyDb(root, PINAL.fips);
     const dbs = countyDbs(root);
-    t.after(() => {
+    t.after(async () => {
       db.$client.close();
-      dbs.close();
+      await dbs.close();
     });
 
     // What the dashboard gets, all the time.

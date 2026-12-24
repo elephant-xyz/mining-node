@@ -2185,7 +2185,7 @@ export function services(
         closeCliWorkers(),
         ...runners.map((runner) => runner.close()),
       ]);
-      databases.close();
+      await databases.close();
     },
   };
 }

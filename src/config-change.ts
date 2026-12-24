@@ -166,7 +166,7 @@ export async function adoptConfig(
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
   // Now it must stay: the caller goes on with the new version.
-  syncCountyDb(db);
+  await syncCountyDb(db);
 }
 
 /** Runs `work` in transactions of its own until it says that it is done. */
