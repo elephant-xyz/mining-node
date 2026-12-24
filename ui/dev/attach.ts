@@ -21,15 +21,27 @@ if (!host || !/^\d+$/.test(values.port) || !/^[a-z0-9-]+$/.test(values.name))
   throw Error("Usage: node dev/attach.ts <ssh host> [--port N] [--name slug]");
 
 const cwd = new URL("..", import.meta.url).pathname;
-execFileSync("npm", ["run", "build"], { cwd, stdio: "inherit" });
+const out = `dist/${values.name}`; // Its own, so several can be built at once.
+for (const [part, config] of [
+  ["page", "vite.config.ts"],
+  ["server", "vite.server.config.ts"],
+])
+  execFileSync(
+    "npx",
+    ["vite", "build", "--config", config!, "--outDir", `${out}/${part}`],
+    { cwd, stdio: ["ignore", "ignore", "inherit"] },
+  );
 const folder = `/tmp/mining-dashboard-${values.name}`;
-const bundle = execFileSync("tar", ["-czf", "-", "dist"], {
+const bundle = execFileSync("tar", ["-czf", "-", "-C", out, "."], {
   cwd,
   maxBuffer: 1e9,
 });
 execFileSync(
   "ssh",
-  [host, `mkdir -p -m 700 ${folder} && tar -xzf - -C ${folder}`],
+  [
+    host,
+    `mkdir -p -m 700 ${folder} ${folder}/dist && tar -xzf - -C ${folder}/dist`,
+  ],
   { input: bundle },
 );
 // The remote server dies with its input, so a lost connection leaves nothing.
