@@ -87,8 +87,19 @@ export type AttemptMeta = {
   changedCount: number;
 };
 
-/** Which inputs: all, those the next CAR takes, the others, or the published. */
-export type InputMode = "effective" | "changes" | "unchanged" | "published";
+const REPLACED =
+  "s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+
+/**
+ * Which inputs: all, those the next CAR takes, the others, the published, or
+ * the published that have a newer version.
+ */
+export type InputMode =
+  | "effective"
+  | "changes"
+  | "unchanged"
+  | "published"
+  | "replaced";
 
 /** The CAR that holds every record taken so far. The next one starts from it. */
 export type NewestCar = {
@@ -144,6 +155,8 @@ type CatalogOp =
       kind: "snapshot-attempt";
       meta: AttemptMeta;
       createdAt: number;
+      /** The attempt whose records are in this CAR too. */
+      inherit?: string;
       afterSlot?: string;
     }
   | {
@@ -479,7 +492,13 @@ export class SharedPublisherCatalog {
         "CAR identity or Atlas destination changed. Restore the original publication settings.",
       );
     return {
-      record: (cid: string, snapshot: string, accounted: boolean) => {
+      // Outputs replaced in a CAR may only go if the CAR before had them.
+      record: (
+        cid: string,
+        snapshot: string,
+        accounted: boolean,
+        baseChecked = true,
+      ) => {
         if (!scope) throw new Blocked("Missing CAR identity");
         this.tx(() => {
           this.db
@@ -488,11 +507,12 @@ export class SharedPublisherCatalog {
                ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
             )
             .run(cid, snapshot, scope, Number(accounted));
+          if (!baseChecked) return;
           this.db
             .prepare(
               `INSERT OR IGNORE INTO replaced_works
                SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
-               WHERE s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)`,
+               WHERE ${REPLACED}`,
             )
             .run(cid);
         });
@@ -556,6 +576,7 @@ export class SharedPublisherCatalog {
       changes: { slot, legacy },
       unchanged: { slot: `NOT (${slot})`, legacy: `NOT (${legacy})` },
       published: { slot: "1", legacy: "is_published = 1" },
+      replaced: { slot: REPLACED, legacy: "0" },
     }[mode];
   }
 
@@ -585,10 +606,24 @@ export class SharedPublisherCatalog {
   }
 
   /**
-   * Makes a checked CAR on disk the original of all current records. From then
-   * on their ZIPs may go, and only this lists what the CAR contains.
+   * Makes a checked CAR on disk the original of all current records, except
+   * the `unproven` ones. From then on their ZIPs may go, and only this lists
+   * what the CAR contains. Returns the number of records in its attempt.
    */
-  async commitNewestCar(car: Omit<NewestCar, "uploadStarted">) {
+  async commitNewestCar(
+    car: Omit<NewestCar, "uploadStarted">,
+    snapshot: Omit<AttemptMeta, "cid">,
+    createdAt: number,
+    unproven: ReadonlySet<string> = new Set(),
+  ): Promise<number> {
+    const inherit = this.newestCar()?.cid;
+    const attempt: CatalogOp = {
+      kind: "snapshot-attempt",
+      meta: { cid: car.cid, ...snapshot },
+      createdAt,
+      inherit,
+    };
+    if (inherit !== car.cid) await this.clearAttempts({ cid: car.cid });
     // No other connection writes, and all of it must appear at once. Pages,
     // as one statement for a million records stops the node for 13 seconds.
     this.db.exec("BEGIN IMMEDIATE");
@@ -621,7 +656,7 @@ export class SharedPublisherCatalog {
         (rows) => {
           for (const row of rows)
             for (const id of [row.work_id, row.published_work_id])
-              if (id) take.run(id);
+              if (id && !unproven.has(id)) take.run(id);
         },
       );
       this.db.exec(
@@ -636,6 +671,7 @@ export class SharedPublisherCatalog {
         .run(car.cid, car.records, car.atlasCid);
       this.db.exec("DELETE FROM replaced_works");
       this.db.exec(`UPDATE meta SET schema_version = ${NEWEST_CAR_VERSION}`);
+      this.setOp(attempt);
       this.db.exec("COMMIT");
     } catch (e) {
       try {
@@ -643,6 +679,8 @@ export class SharedPublisherCatalog {
       } catch {}
       wrapSqliteError(e);
     }
+    await this.runOp(attempt);
+    return this.readAttempt(car.cid)!.slotCount;
   }
 
   /** From now until its proposal the newest CAR goes out as it is. */
@@ -1287,6 +1325,24 @@ export class SharedPublisherCatalog {
             });
           },
         );
+        if (op.inherit && op.inherit !== op.meta.cid) {
+          const keep = this.db.prepare(
+            "INSERT OR IGNORE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+          );
+          await this.forEachKeysetChunk<{ slot_id: string; work_id: string }>(
+            `SELECT slot_id, work_id FROM attempt_slots
+             WHERE cid = ? AND slot_id > ? ORDER BY slot_id LIMIT ?`,
+            "",
+            MUTATE_CHUNK_SIZE,
+            (r) => r.slot_id,
+            (rows) =>
+              this.tx(() => {
+                for (const row of rows)
+                  keep.run(op.meta.cid, row.slot_id, row.work_id);
+              }),
+            [op.inherit],
+          );
+        }
         this.tx(() => {
           this.db
             .prepare("DELETE FROM attempt_legacy WHERE cid = ?")
@@ -1300,13 +1356,14 @@ export class SharedPublisherCatalog {
             .prepare(
               `INSERT OR REPLACE INTO attempts
                  (cid, snapshot_hash, config_commit, slot_count, changed_count, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
+               SELECT ?1, ?2, ?3,
+                 (SELECT COUNT(*) FROM attempt_slots WHERE cid = ?1) +
+                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1), ?4, ?5`,
             )
             .run(
               op.meta.cid,
               op.meta.snapshotHash,
               op.meta.configCommit ?? null,
-              op.meta.slotCount,
               op.meta.changedCount,
               op.createdAt,
             );
@@ -1711,7 +1768,7 @@ export class SharedPublisherCatalog {
     concurrency = 1,
   ): Promise<void> {
     const id =
-      mode === "published"
+      mode === "published" || mode === "replaced"
         ? "s.published_work_id"
         : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
     await this.forEachKeysetChunk<WorkRow & { slot_id: string }>(

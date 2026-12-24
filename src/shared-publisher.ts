@@ -919,6 +919,12 @@ export function sharedPublisher(deps: {
     );
   }
 
+  // A ZIP that changed since is not the one in the CAR, so it stays.
+  const keepDamaged = (e: unknown) => {
+    if (!(e instanceof ArtifactIntegrityError)) throw e;
+    console.error("Kept a damaged ZIP:", e.message);
+  };
+
   /** Deletes what the newest CAR replaced, if that one is `intact`. */
   async function reclaim(
     catalog: SharedPublisherCatalog,
@@ -935,11 +941,6 @@ export function sharedPublisher(deps: {
       await checkCleanup(assignment);
       // Its links would keep the space of the ZIPs in use.
       await rm(join(work, "group"), { recursive: true, force: true });
-      // A ZIP that changed since is not the one in the CAR, so it stays.
-      const keepDamaged = (e: unknown) => {
-        if (!(e instanceof ArtifactIntegrityError)) throw e;
-        console.error("Kept a damaged ZIP:", e.message);
-      };
       await catalog.retireTakenZips(
         (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
         async (name, rec) => {
@@ -975,25 +976,13 @@ export function sharedPublisher(deps: {
       (_, entry) => retireZip(assignment, key, entry),
       "published",
     );
-    await retireReplaced(catalog, assignment, key, cid);
+    await catalog.retireReplaced(cid, (entry) =>
+      retireZip(assignment, key, entry).catch(keepDamaged),
+    );
     await catalog.forEachLegacyRecord(async (name, rec) => {
       await retireAdoptedZip(work, name, rec, () => checkCleanup(assignment));
     }, "published");
   }
-
-  const retireReplaced = (
-    catalog: SharedPublisherCatalog,
-    assignment: FencedAssignment,
-    key: string,
-    cid: string,
-  ) =>
-    catalog.retireReplaced(cid, (entry) =>
-      retireZip(assignment, key, entry).catch((e) => {
-        // Nothing uses this ZIP any more, so it must not stop the publisher.
-        if (!(e instanceof ArtifactIntegrityError)) throw e;
-        console.error("Kept a replaced ZIP:", e.message);
-      }),
-    );
 
   /** Published ZIPs that no cleanup has deleted, sized like buildInputBytes. */
   async function keptZips(catalog: SharedPublisherCatalog, work: string) {
@@ -1002,7 +991,7 @@ export function sharedPublisher(deps: {
       const size = (await lstatOrNull(path))?.size;
       if (size === undefined) return;
       kept.count++;
-      kept.bytes += size + Math.min(size / 2, 65536);
+      kept.bytes += size + Math.min(Math.floor(size / 2), 65536);
     };
     await catalog.forEachSlot(
       (_, { archive }) => add(join(deps.storage.root, archive.location)),
@@ -1887,9 +1876,10 @@ export function sharedPublisher(deps: {
             return true;
           };
           const settled = !meta.pending && !attempts.length && last;
-          if (settled && builds.isUnchecked(last))
+          if (settled && builds.isUnchecked(last)) {
             kept = await keptZips(catalog, work);
-          if (settled && !kept?.count && builds.needsCompaction(last)) {
+            if (!kept.count && !summary.changedCount) builds.finish(last);
+          } else if (settled && builds.needsCompaction(last)) {
             if (
               (await catalog.computeSnapshotSummary(true)).snapshotHash !==
               last.snapshotHash
@@ -2460,37 +2450,42 @@ export function sharedPublisher(deps: {
               entry.cid,
               summary.snapshotHash,
               !unchecked || !!recheck,
+              !unchecked,
             );
           }
           if (cleanup) await rm(groupDir, { recursive: true, force: true });
           if (adopt) {
             // The order matters: the CAR is on disk, then the catalog names it
             // as the original, and only then its ZIPs and older CARs go.
-            if (recheck)
-              await retireReplaced(
-                catalog,
-                assignment,
-                ctx.key,
-                meta.last!.cid,
-              );
-            if (!resend)
-              await catalog.commitNewestCar({
-                cid: entry.cid,
-                records: records!,
-                atlasCid: publishedCid ?? null,
-              });
-            // What this file contains, for a proposal of it later on.
-            if (!waiting)
-              await catalog.recordAttemptFromEffective(
+            if (!resend) {
+              // The new version of a slot does not prove that the CAR has the
+              // old one, so a ZIP of that stays.
+              const unproven = new Set<string>();
+              if (recheck)
+                await catalog.forEachSlot(async (_, { workId, archive }) => {
+                  if (
+                    await lstatOrNull(join(deps.storage.root, archive.location))
+                  )
+                    unproven.add(workId);
+                }, "replaced");
+              // Its attempt can have records of an earlier configuration too.
+              const totalRecords = await catalog.commitNewestCar(
                 {
                   cid: entry.cid,
+                  records: records!,
+                  atlasCid: publishedCid ?? null,
+                },
+                {
                   snapshotHash: summary.snapshotHash,
                   configCommit: plan.configCommit,
                   slotCount: summary.totalRecords,
                   changedCount: summary.changedCount,
                 },
                 now,
+                unproven,
               );
+              summary = { ...summary, totalRecords };
+            }
             if (cleanup)
               await reclaim(
                 catalog,

@@ -2308,6 +2308,7 @@ test("records of an earlier version count as published once a CAR with them is",
   await p.seed("200", "200=two", undefined, "rewritten");
   const both = (await p.run()).pending!;
   assert.equal(await readCar(p.dir, both.cid), "100=one,200=two");
+  assert.equal(both.slotCount, 2);
   Object.assign(p.report, { transforms, publications });
   await p.repin(COMMIT_A, ["parcel_identifier"]);
   // First its proposal is open, then it is merged.
@@ -2405,7 +2406,11 @@ test("a merged CAR of v0.1.281 becomes the newest CAR once its ZIPs are checked"
   assert.equal(s.stage, "unchanged", s.error);
   assert.equal(s.last!.cid, cid);
   assert.deepEqual(p.inputs.at(-1), ["100=changed"]);
-  for (const zip of zips) assert.ok(!existsSync(zip), zip);
+  // Nothing proves that the CAR before had the replaced one.
+  assert.deepEqual(
+    zips.map((zip) => existsSync(zip)),
+    [true, false, false],
+  );
   assert.equal(p.atlas.proposals.length, 2);
   assert.equal((await p.run()).stage, "unchanged");
   assert.equal(p.inputs.length, 3);
@@ -2454,4 +2459,80 @@ test("the status covers the records of a failed update of a waiting CAR", async 
   assert.deepEqual([failed.pinCursor, failed.counts.activeSlots], [2, 2]);
   assert.equal(failed.lastBuild!.records, 1);
   assert.equal((await mined())!.pinCursor, 2);
+});
+
+for (const others of ["kept", "gone"] as const)
+  test(`a left-out change stays even if its output now has another key (other ZIPs ${others})`, async (t) => {
+    const p = await mergedWithoutChange(t);
+    const other = await p.seed("100", "101=other");
+    if (others === "gone")
+      for (const [key, value] of [
+        ["200", "200=two"],
+        ["300", "300=three"],
+      ])
+        await rm(await p.seed(key, value));
+    const s = await p.run();
+    assert.equal(s.stage, "published", s.error);
+    assert.equal(
+      await readCar(p.dir, s.pending!.cid),
+      "100=one,101=other,200=two,300=three",
+    );
+    assert.ok(!existsSync(other));
+    assert.equal(await readFile(p.left, "utf8"), "100=changed");
+    p.atlas.setPrStatus(s.pending!.pr, "merged");
+    assert.equal((await p.run()).stage, "unchanged");
+    assert.ok(existsSync(p.left));
+  });
+
+test("a left-out change stays if it was replaced while cleanup was off", async (t) => {
+  const p = await mergedWithoutChange(t);
+  keepZips(p.cfg);
+  await p.seed("100", "101=other");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  const s = await p.run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.ok(existsSync(p.left));
+});
+
+test("the space for ZIPs of odd size is a whole number", async (t) => {
+  const p = await makePublisher(t);
+  keepZips(p.cfg);
+  await p.seed("100", "100=abc");
+  const gone = await p.seed("200", "200=" + "x".repeat(100));
+  const { pr } = (await p.run()).pending!;
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+  db.close();
+  p.atlas.setPrStatus(pr, "merged");
+  await rm(gone);
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+  const s = await p.run();
+  assert.equal(s.stage, "unchanged", s.error);
+});
+
+test("a crash right after the newest CAR is saved does not lose its record list", async (t) => {
+  const p = await makePublisher(t);
+  await p.run();
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  const zip = await p.seed("100", "100=one");
+  // The CAR and the start of its list are saved together or not at all.
+  db.exec(`CREATE TRIGGER crash BEFORE UPDATE OF op_json ON meta
+           WHEN NEW.op_json LIKE '%snapshot-attempt%'
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await p.run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  const version = db.prepare("SELECT schema_version AS v FROM meta").get()!.v;
+  assert.equal(version, 1);
+  assert.ok(existsSync(zip));
+  db.exec(`CREATE TRIGGER crash BEFORE INSERT ON attempts
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await p.run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  await rewriteTransform(p);
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(await readCar(p.dir, s.pending!.cid), "100=one");
+  assert.equal(s.pending!.slotCount, 1);
 });

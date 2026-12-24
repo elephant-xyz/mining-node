@@ -1677,7 +1677,11 @@ test("cleans adopted publish-runs once a merged CAR replaced their copies, not b
     try {
       const car = { cid: "bafynewest", records: 1, atlasCid: null };
       catalog.carBuilds(undefined);
-      await catalog.commitNewestCar(car);
+      await catalog.commitNewestCar(
+        car,
+        { snapshotHash: "snap", slotCount: 1, changedCount: 0 },
+        NOW,
+      );
     } finally {
       catalog.close();
     }
