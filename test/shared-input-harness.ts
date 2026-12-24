@@ -32,6 +32,7 @@ import {
   sourceArchiveKey,
   sourceArtifactKey,
   sourceConsumersFromPlan,
+  transformArtifactKey,
   sourceRecordKey,
   transformConsumerId,
   type CanonicalCounty,
@@ -846,6 +847,31 @@ export function writePublications(
   db.$client.close();
   return ids;
 }
+
+/** Appends 4,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
+export const addUnplanned = (
+  root: string,
+  seeded: { output: RecordValidatedOutputInput },
+) =>
+  writePublications(
+    root,
+    Array.from({ length: 4000 }, (_, i) => {
+      const producer = { ...seeded.output.producer, transformId: "unplanned" };
+      const inputArchiveId = "s-" + sha256(String(i));
+      const location = transformArtifactKey({
+        ...seeded.output.county,
+        ...seeded.output,
+        ...producer,
+        inputArchiveId,
+      });
+      return {
+        ...seeded.output,
+        producer,
+        archive: { ...seeded.output.archive, location },
+        lineage: { ...seeded.output.lineage, inputArchiveId },
+      };
+    }),
+  );
 
 export async function seedValidatedOutput(params: {
   root: string;

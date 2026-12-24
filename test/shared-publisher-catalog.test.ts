@@ -533,16 +533,15 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   t.after(() => catalog.close());
 
   await seedCatalog(catalog, 4);
-  const summary = await catalog.computeSnapshotSummary();
+  const {
+    snapshotHash,
+    totalRecords: slotCount,
+    changedCount,
+  } = await catalog.computeSnapshotSummary();
   catalog.carBuilds("scope");
   await catalog.commitNewestCar(
     { cid: "newest-1", records: 8, atlasCid: null },
-    {
-      snapshotHash: summary.snapshotHash,
-      configCommit: COMMIT_A,
-      slotCount: 8,
-      changedCount: 8,
-    },
+    { snapshotHash, configCommit: COMMIT_A, slotCount, changedCount },
     1000,
   );
 

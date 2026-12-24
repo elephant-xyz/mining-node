@@ -1036,6 +1036,19 @@ export function sharedPublisher(deps: {
   const migrated = (ctx: r.ObjectContext, fips: string) =>
     ctx.run("county-migrated", async () => deps.countyDbs.migrated(fips));
 
+  const isPendingAhead = (
+    catalogPending: { pr: string; cid: string } | undefined,
+    expected: { pr: string; cid: string },
+    lastUploadCid?: string,
+    liveCid?: string,
+  ) =>
+    Boolean(
+      catalogPending &&
+      catalogPending.pr === expected.pr &&
+      lastUploadCid === catalogPending.cid &&
+      (!liveCid || liveCid === catalogPending.cid),
+    );
+
   async function reconcilePendingOnCatalog(
     catalog: SharedPublisherCatalog,
     atlas: AtlasClient,
@@ -1044,7 +1057,11 @@ export function sharedPublisher(deps: {
     now: number,
     prStatus: "closed" | "merged",
     pendingRef: { pr: string; cid: string },
-    options?: { keepAttemptCid?: string; strictMergeMatch?: boolean },
+    options?: {
+      keepAttemptCid?: string;
+      strictMergeMatch?: boolean;
+      lastUploadCid?: string;
+    },
   ): Promise<{
     outcome: "closed" | "merged";
     last?: SharedPublishLast;
@@ -1054,21 +1071,36 @@ export function sharedPublisher(deps: {
     const { county, groupKey: gKey, publish } = assignment;
     const activeSlots = () => catalog.readMeta().activeSlots;
     const meta = catalog.readMeta();
-    const alreadyPromoted = !meta.pending && meta.last?.pr === pendingRef.pr;
-    if (
-      meta.pending
-        ? meta.pending.cid !== pendingRef.cid
-        : prStatus === "merged" && !alreadyPromoted
-    )
-      throw new Blocked(
-        "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
-      );
     if (prStatus === "closed") {
+      if (
+        meta.pending &&
+        meta.pending.cid !== pendingRef.cid &&
+        !isPendingAhead(meta.pending, pendingRef, options?.lastUploadCid)
+      )
+        throw new Blocked(
+          "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
+        );
       if (!options?.keepAttemptCid) await catalog.clearPending();
       return { outcome: "closed", activeSlots: activeSlots() };
     }
     const page = await atlas.page(publish.atlasRepo, atlasPath);
     const liveCid = page?.groups?.[gKey]?.cid;
+    if (!meta.pending && meta.last?.pr === pendingRef.pr) {
+      return {
+        outcome: "merged",
+        last: meta.last,
+        publishedSlots: catalog.publishedSlotsCount(),
+        activeSlots: activeSlots(),
+      };
+    }
+    if (
+      meta.pending &&
+      meta.pending.cid !== pendingRef.cid &&
+      !isPendingAhead(meta.pending, pendingRef, options?.lastUploadCid, liveCid)
+    )
+      throw new Blocked(
+        "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
+      );
     if (liveCid && meta.pending?.cid === liveCid) {
       const promoted = await catalog.promotePendingToPublished(
         now,
@@ -1079,6 +1111,7 @@ export function sharedPublisher(deps: {
     }
     if (
       liveCid &&
+      meta.pending &&
       liveCid !== options?.keepAttemptCid &&
       catalog.readAttempt(liveCid)
     ) {
@@ -1090,16 +1123,12 @@ export function sharedPublisher(deps: {
       );
       return { outcome: "merged", ...promoted, activeSlots: activeSlots() };
     }
-    if (!meta.pending && meta.last?.pr === pendingRef.pr) {
-      return {
-        outcome: "merged",
-        last: meta.last,
-        publishedSlots: catalog.publishedSlotsCount(),
-        activeSlots: activeSlots(),
-      };
-    }
-    if (liveCid && !catalog.hasCid(liveCid)) {
+    if (liveCid && liveCid !== pendingRef.cid && !catalog.hasCid(liveCid)) {
       if (!options?.keepAttemptCid) await catalog.clearPending();
+    } else if (!meta.pending) {
+      throw new Blocked(
+        "Publisher catalog lost pending PR state tracked by Restate; restore work directory before continuing",
+      );
     } else if (options?.strictMergeMatch !== false) {
       throw Error(
         `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
@@ -1121,27 +1150,10 @@ export function sharedPublisher(deps: {
     changedCount?: number;
     extraKeep?: readonly (string | undefined)[];
   }) {
-    const {
-      catalog,
-      s,
-      assignment,
-      atlasPath,
-      work,
-      key,
-      now,
-      effectiveDryRun,
-      changedCount,
-      extraKeep,
-    } = input;
-    const {
-      plan,
-      county,
-      publicationGroup,
-      groupKey: gKey,
-      publish,
-    } = assignment;
+    const { catalog, s, assignment, atlasPath, work, key, now } = input;
+    const { plan, county, groupKey: gKey, publish } = assignment;
     const liveAtlas = () => input.atlas ?? getAtlas(publish, false);
-    const identity = plan.publicationIdentities?.[publicationGroup];
+    const identity = plan.publicationIdentities?.[assignment.publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
     const builds = catalog.carBuilds(
@@ -1150,7 +1162,21 @@ export function sharedPublisher(deps: {
     const gc = garbageCollectionConfig(await deps.load());
     const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
     const cleanup =
-      !effectiveDryRun && !publish.verificationId && cleanBuildFiles;
+      !input.effectiveDryRun && !publish.verificationId && cleanBuildFiles;
+    if (cleanup) {
+      if (
+        s.pending &&
+        meta.pending?.cid !== s.pending.cid &&
+        !isPendingAhead(meta.pending, s.pending, s.lastUpload?.cid)
+      )
+        throw new Blocked(
+          "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
+        );
+      if (s.last && meta.last?.cid !== s.last.cid)
+        throw new Blocked(
+          "Publisher catalog published CAR disagrees with Restate; restore work directory before continuing",
+        );
+    }
     let base: CarBase | undefined;
     let kept: Awaited<ReturnType<typeof keptZips>> | undefined;
     const recovery = {
@@ -1177,7 +1203,7 @@ export function sharedPublisher(deps: {
           }
           return !!base;
         },
-        extraKeep,
+        [...(input.extraKeep ?? []), s.pending?.cid],
       );
     } else if (identity && cleanup) {
       const last = meta.last;
@@ -1185,6 +1211,7 @@ export function sharedPublisher(deps: {
       const keep = new Set(attempts);
       if (last) keep.add(last.cid);
       if (meta.pending) keep.add(meta.pending.cid);
+      if (s.pending) keep.add(s.pending.cid);
       if (s.lastBuild) keep.add(s.lastBuild.cid);
 
       if (
@@ -1238,7 +1265,7 @@ export function sharedPublisher(deps: {
       const settled = !meta.pending && !attempts.length && last;
       if (settled && builds.isUnchecked(last)) {
         kept = await keptZips(catalog, work);
-        if (!kept.count && !(changedCount ?? catalog.changedInputs()))
+        if (!kept.count && !(input.changedCount ?? catalog.changedInputs()))
           builds.finish(last);
       } else if (settled && builds.needsCompaction(last)) {
         if (
@@ -1303,6 +1330,7 @@ export function sharedPublisher(deps: {
             now,
             prStatus,
             s.pending!,
+            { lastUploadCid: s.lastUpload?.cid },
           );
           return { ok: true as const, ...res };
         },
@@ -1377,17 +1405,8 @@ export function sharedPublisher(deps: {
         work,
         expectedProgress(s),
         verificationSubset,
-        (catalog) => {
-          const meta = catalog.readMeta();
-          if (s.pending && meta.pending?.cid !== s.pending.cid)
-            throw new Blocked(
-              "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
-            );
-          if (s.last && meta.last?.cid !== s.last.cid)
-            throw new Blocked(
-              "Publisher catalog published CAR disagrees with Restate; restore work directory before continuing",
-            );
-          return cleanupCatalog({
+        (catalog) =>
+          cleanupCatalog({
             catalog,
             s,
             assignment,
@@ -1397,8 +1416,7 @@ export function sharedPublisher(deps: {
             now,
             effectiveDryRun: false,
             extraKeep: [s.lastBuild?.cid],
-          });
-        },
+          }),
       );
       return { ok: true as const };
     });

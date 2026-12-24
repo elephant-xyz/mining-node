@@ -773,15 +773,12 @@ export function services(
         deferred = true;
         break;
       }
-      if (
-        candidate.kind === "shared" &&
-        activeCompacts?.has(candidate.pubKey)
-      ) {
-        ctx.set("after:compact:" + candidate.pubKey + ":yield", true);
-        deferred = true;
-        continue;
-      }
       if (candidate.kind === "shared") {
+        if (activeCompacts?.has(candidate.pubKey)) {
+          ctx.set("after:compact:" + candidate.pubKey + ":yield", true);
+          deferred = true;
+          continue;
+        }
         if (activeCompacts)
           ctx.clear("after:compact:" + candidate.pubKey + ":yield");
         sendSharedPublish(ctx, candidate, now);

@@ -21,13 +21,12 @@ import type {
   SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
-import { transformArtifactKey } from "../src/input-state.ts";
 import {
+  addUnplanned,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
   writeOwner,
-  writePublications,
   fakeAtlas,
   setupSharedNode,
   pinalCountyCfg,
@@ -2577,30 +2576,6 @@ test("compact confirms a merged PR and prunes superseded CARs without building o
   assert.ok(existsSync(pendingZip));
 });
 
-const addUnplanned = (
-  root: string,
-  seeded: Awaited<ReturnType<typeof seedValidatedOutput>>,
-) =>
-  writePublications(
-    root,
-    Array.from({ length: 4000 }, (_, i) => {
-      const producer = { ...seeded.output.producer, transformId: "unplanned" };
-      const inputArchiveId = "s-" + sha256(String(i));
-      const location = transformArtifactKey({
-        ...seeded.output.county,
-        ...seeded.output,
-        ...producer,
-        inputArchiveId,
-      });
-      return {
-        ...seeded.output,
-        producer,
-        archive: { ...seeded.output.archive, location },
-        lineage: { ...seeded.output.lineage, inputArchiveId },
-      };
-    }),
-  );
-
 test("compact reclaims superseded CARs and confirmed ZIPs while a group is paused in ingesting without disturbing in-flight ingest", async (t) => {
   const p = await makePublisher(t);
   await p.seed("100", "100=one");
@@ -2737,7 +2712,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   assert.deepEqual(await carNames(p.dir), beforeMissing);
 
   // 1b. A stale catalog whose pending_json names an earlier CID than Restate must fail closed
-  // across open, closed, and merged PRs (even when lastBuild differs) without mutating stores or CARs.
+  // across open, closed, and merged PRs on both compact and run (even when lastBuild differs).
   db1
     .prepare("UPDATE meta SET pending_json = ? WHERE id = 1")
     .run(JSON.stringify({ ...first.pending!, cid: "baguoldcar" }));
@@ -2752,6 +2727,56 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
     assert.equal(afterStale.pending?.cid, first.pending!.cid);
     assert.deepEqual(await carNames(p.dir), beforeMissing);
   }
+  p.atlas.setPrStatus(first.pending!.pr, "open");
+  const blockedRun = await p.run();
+  assert.equal(blockedRun.stage, "blocked");
+  assert.match(blockedRun.error!, /pending CAR disagrees/);
+  assert.deepEqual(await carNames(p.dir), beforeMissing);
+
+  // 1c. A recoverable proposal update (SQLite ahead with same PR + matching lastUpload + live Atlas CID)
+  // promotes cleanly when merged, and replaying a foreign-CID resolution is idempotent.
+  const pRec = await makePublisher(t);
+  await pRec.seed("100", "100=one");
+  const recV1 = await pRec.run();
+  await pRec.seed("200", "200=two");
+  const recV2 = await pRec.run();
+  assert.equal(recV2.pending!.pr, recV1.pending!.pr);
+  // Simulate crash after SQLite committed recV2 pending_json but before Restate updated s.pending.
+  pRec.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...recV2,
+    pending: recV1.pending,
+    lastUpload: {
+      cid: recV2.pending!.cid,
+      snapshotHash: recV2.pending!.snapshotHash,
+      slots: recV2.pending!.slotCount,
+    },
+  });
+  pRec.atlas.setPrStatus(recV1.pending!.pr, "merged");
+  const promotedAhead = await pRec.compact();
+  assert.equal(promotedAhead.pending, undefined);
+  assert.equal(promotedAhead.last?.cid, recV2.pending!.cid);
+
+  // Foreign-CID resolution clears pending and replays idempotently after pending_json is gone.
+  const pFor = await makePublisher(t);
+  await pFor.seed("100", "100=one");
+  const forV1 = await pFor.run();
+  const origPage = pFor.atlas.atlas.page;
+  pFor.atlas.atlas.page = async () => ({
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid: "baguforeigncid", schema: "", tables: "" } },
+  });
+  pFor.atlas.setPrStatus(forV1.pending!.pr, "merged");
+  const forId = "SharedPublisher::04021~county";
+  const savedFor = structuredClone(pFor.h.stores.get(forId)!);
+  const resolved = await pFor.compact();
+  assert.equal(resolved.pending, undefined);
+  // Restore pre-commit Restate state (SQLite already cleared pending_json) and replay compact.
+  pFor.h.stores.set(forId, savedFor);
+  const replayed = await pFor.compact();
+  assert.equal(replayed.pending, undefined);
+  pFor.atlas.atlas.page = origPage;
 
   // 2. Closed PR during a paused ingest after a pin switch clears pending and syncs counts.activeSlots.
   const p2 = await makePublisher(t);
@@ -2804,38 +2829,29 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   t.after(() => runtime.close());
   await h.invoke("HarvestFleet", "studio", "reconcile");
 
-  const id = "SharedPublisher::04021~county";
+  const pub = ["SharedPublisher", "04021~county"] as const;
+  const id = pub.join("::");
   h.stores.set(id, new Map([["status", first]]));
 
   // Compact with pending PR and missing token must not throw out of the exclusive handler.
-  await h.invoke("SharedPublisher", "04021~county", "compact", {});
-  const afterNoTokCompact = (await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~county",
-    "status",
-    {},
-  ))!;
-  assert.equal(afterNoTokCompact.pending?.pr, first.pending!.pr);
+  await h.invoke(...pub, "compact", {});
+  const cStatus = await h.invoke<SharedPublisherStatus>(...pub, "status");
+  assert.equal(cStatus.pending?.pr, first.pending!.pr);
 
   // Execute with pending PR and missing token records Blocked via durable step instead of throwing.
-  const execBlocked = await h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~county",
-    "run",
-    {},
-  );
-  assert.equal(execBlocked.stage, "blocked");
-  assert.match(execBlocked.error!, /ATLAS_GITHUB_TOKEN/);
+  const rStatus = await h.invoke<SharedPublisherStatus>(...pub, "run", {});
+  assert.equal(rStatus.stage, "blocked");
+  assert.match(rStatus.error!, /ATLAS_GITHUB_TOKEN/);
 
   // Replaying an already-journaled check-pending-pr step does not construct atlasClient at all.
   h.stores.get(id)!.set("status", first);
   hooks.journal = new Map([
     [`${id}::check-pending-pr`, { ok: true, outcome: "open" }],
   ]);
-  await h.invoke("SharedPublisher", "04021~county", "compact", {});
+  await h.invoke(...pub, "compact", {});
   delete hooks.journal;
 
   // Idle compact (no pending PR, no catalog) never constructs atlasClient either.
   h.stores.get(id)!.set("status", { ...first, pending: undefined });
-  await h.invoke("SharedPublisher", "04021~county", "compact", {});
+  await h.invoke(...pub, "compact", {});
 });
