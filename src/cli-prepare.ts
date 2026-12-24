@@ -17,7 +17,14 @@ import { dirname, join } from "node:path";
 import { createConnection } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CliTransportError } from "./cli-serve.ts";
-import { readJson, writeJson, short, type Cli } from "./mortgage-publish.ts";
+import {
+  cliFailureReport,
+  localCliFailure,
+  readJson,
+  writeJson,
+  short,
+  type Cli,
+} from "./mortgage-publish.ts";
 
 export type PrepareOptions = {
   county: string;
@@ -177,7 +184,11 @@ export async function prepareCommand(o: {
       )
       .catch((e) => {
         if (e instanceof CliTransportError) throw e;
-        return { ok: false, report: { error: String(e) } };
+        return {
+          ok: false,
+          report:
+            operation === "list" ? cliFailureReport(e) : { error: String(e) },
+        };
       });
 }
 
@@ -341,9 +352,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     );
     if (!listed.ok) {
       run.stopped = await stopReason(listed.report);
-      log(
-        `${o.county}: list ${o.from}..${o.to} failed: ${short(listed.report)}`,
-      );
+      localCliFailure(`${o.county}: list ${o.from}..${o.to}`, listed.report);
       return run;
     }
     run.list = listReport(listed.report);

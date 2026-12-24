@@ -26,7 +26,9 @@ import {
 } from "../src/cli-publish.ts";
 import {
   Blocked,
+  uploadGroupArtifacts,
   githubAtlas,
+  elephantCli,
   type AtlasClient,
   type Cli,
   type CountyPage,
@@ -795,4 +797,99 @@ test("successful legacy proposals reclaim the table and hash workspaces and keep
       assert.equal((await readdir(out)).includes(dir), !cleanBuildFiles);
     assert.deepEqual(await readdir(join(s.work, "validated")), ["r1-0001.zip"]);
   }
+});
+
+test("both uploads allow 100 GB at 8 MB/s with a finite deadline", async () => {
+  const deadlines: number[] = [];
+  await uploadGroupArtifacts({
+    context: "pinal.county",
+    cli: async (_, timeout) => {
+      deadlines.push(timeout ?? 3600000);
+      return { ok: true, report: {} };
+    },
+    car: "county.car",
+    tablesDir: "tables",
+    outDir: "out",
+  });
+  assert.equal(deadlines.length, 2);
+  for (const ms of deadlines) assert.ok(ms > 12500000 && ms < Infinity);
+});
+
+test("upload errors are detailed once locally and short in status", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  await assert.rejects(
+    uploadGroupArtifacts({
+      context: "pinal.county",
+      car: "county.car",
+      tablesDir: "tables",
+      outDir: "out",
+      cli: async () => ({
+        ok: false,
+        report: {
+          token: "SECRET",
+          Authorization: "Basic SECRET",
+          proxy: "http://u:SECRET@proxy",
+          stderr:
+            '{"Authorization":"Basic SECRET", "access_token":"SECRET"}\n--token SECRET',
+          error:
+            "https://host/file?X-Amz-Signature=SECRET&other=SECRET\n" +
+            "x".repeat(400) +
+            " broken pipe",
+          error_kind: "late_failure",
+          extra: "é".repeat(20000),
+        },
+      }),
+    }),
+    (error: Error) =>
+      !/SECRET|late_failure/.test(error.message) && error.message.length < 350,
+  );
+  assert.equal(warn.mock.callCount(), 1);
+  const line = String(warn.mock.calls[0].arguments[0]);
+  assert.match(
+    line,
+    /\[local-cli\].*pinal.county.*upload.*broken pipe.*late_failure/,
+  );
+  assert.doesNotMatch(line, /SECRET|\n/);
+  assert.ok(Buffer.byteLength(line) <= 16384);
+});
+
+test("a crashed upload logs its CLI report but throws only the summary", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  await assert.rejects(
+    uploadGroupArtifacts({
+      context: "pinal.county",
+      car: "a",
+      tablesDir: "b",
+      outDir: "c",
+      cli: async () => {
+        throw new Error("could not run", {
+          cause: {
+            stdout: '{"error_kind":"upload_failed"}',
+            stderr: "x".repeat(400) + "lost connection",
+          },
+        });
+      },
+    }),
+    /could not run/,
+  );
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(
+    String(warn.mock.calls[0].arguments[0]),
+    /upload_failed.*lost connection/,
+  );
+});
+
+test("the upload deadline stops a CLI that ignores termination", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hung-upload-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, "elephant-cli");
+  await writeFile(bin, "#!/bin/sh\ntrap '' TERM\nexec sleep 1\n", {
+    mode: 0o755,
+  });
+  await assert.rejects(
+    elephantCli(bin)(["upload", "a.car"], 100, {
+      IPFS_API: "https://ipfs.example",
+    }),
+    (e: Error) => (e.cause as { signal: string }).signal === "SIGKILL",
+  );
 });

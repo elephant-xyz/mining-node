@@ -1373,6 +1373,10 @@ export class SharedPublisherCatalog {
 
   async computeSnapshotSummary(
     publishedOnly = false,
+    previous?: ReadonlyMap<
+      string,
+      { workId: string; sha256: string; bytes: number } | undefined
+    >,
   ): Promise<CatalogSnapshotSummary> {
     const id = publishedOnly
       ? "s.published_work_id"
@@ -1410,13 +1414,16 @@ export class SharedPublisherCatalog {
             throw new Blocked(
               `Missing catalog work ${row.work_id} for ${row.slot_id}`,
             );
+          // Project only slots still covered by this build back to an earlier cursor.
+          const old = previous?.get(row.slot_id);
+          if (!old && previous?.has(row.slot_id)) continue;
           hash.update(
             JSON.stringify([
               "slot",
               row.slot_id,
-              row.work_id,
-              row.archive_sha256,
-              row.archive_bytes,
+              old?.workId ?? row.work_id,
+              old?.sha256 ?? row.archive_sha256,
+              old?.bytes ?? row.archive_bytes,
             ]) + "\n",
           );
           slotCount++;

@@ -512,7 +512,7 @@ export function createArtifactStore(
   ) {
     const actual = await hashStream(await backend.readStream(key), bytes);
     if (actual.bytes !== bytes || actual.sha256 !== sha256)
-      throw Error(mismatchMessage);
+      throw new ArtifactIntegrityError(mismatchMessage);
   }
 
   async function commitStorage(

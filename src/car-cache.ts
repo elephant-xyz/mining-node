@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
 
@@ -87,6 +88,7 @@ async function validateCar(
       csv,
     ]);
     const report = res.report as {
+      error?: string;
       valid?: boolean;
       root?: string;
       errors?: { lexicon?: number };
@@ -95,12 +97,13 @@ async function validateCar(
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
-      report?.root &&
-      report.root === cid &&
-      report.error_count &&
+      (!cid || report?.root === cid) &&
+      report?.error_count &&
       report.error_count === report.errors?.lexicon
     )
-      throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
+      throw Error(
+        `CAR lexicon validation failed for ${cid ?? path}: ${short(report)}`,
+      );
     return {
       ok: res.ok && report?.valid === true && (!cid || report.root === cid),
       report,
@@ -140,6 +143,61 @@ async function commitValidatedCar(
   await fsyncDir(carsDir);
 }
 
+// Older builds can have their only copy under out/. The last build in
+// status need not describe that file (dry runs and interrupted builds).
+export async function protectOutput(
+  work: string,
+  output: string,
+  keep: ReadonlySet<string>,
+  cli: Cli,
+) {
+  if (!keep.size) return;
+  const file = await lstatOrNull(output);
+  if (!file?.isFile() || !file.size) return;
+  const cars = await ensureCarsDir(work);
+  for (const cid of keep) {
+    assertSafeCid(cid);
+    const cached = await lstatOrNull(join(cars, cid + ".car"));
+    if (cached?.dev === file.dev && cached.ino === file.ino) return;
+  }
+  const { ok, report } = await validateCar(cars, output, undefined, cli);
+  // A torn write is disposable. Ambiguous or schema-only failures must retry.
+  if (carFormatError(report?.error)) return;
+  if (
+    report?.valid === false &&
+    report.error_count &&
+    report.errors?.lexicon === 0
+  )
+    return;
+  if (!ok || !report.root)
+    throw Error("Cannot verify previous CAR before replacing out");
+  if (keep.has(report.root))
+    await cacheCandidate(work, output, report.root, "validated-build");
+}
+
+// A dry run or an interrupted build can leave an unrelated CAR in out/.
+export async function discardFailedBuild(
+  work: string,
+  output: string,
+  cid: string,
+  verify: () => Promise<void>,
+) {
+  assertSafeCid(cid);
+  const cached = join(await ensureCarsDir(work), cid + ".car");
+  const car = await lstatOrNull(cached);
+  const out = await lstatOrNull(output);
+  if (
+    !car?.isFile() ||
+    !out?.isFile() ||
+    car.dev !== out.dev ||
+    car.ino !== out.ino
+  )
+    return;
+  await verify();
+  await unlink(output);
+  await unlink(cached);
+}
+
 export async function cacheCandidate(
   work: string,
   car: string,
@@ -159,30 +217,6 @@ export async function cacheCandidate(
   } finally {
     await unlink(stagePath).catch(() => {});
   }
-}
-
-// Pre-cache nodes may have left the only copy of an open proposal in out/.
-// A normal build already linked it, so avoid revalidating a large CAR.
-export async function preserveOutput(
-  work: string,
-  path: string,
-  protectedCids: ReadonlySet<string>,
-  cli: Cli,
-) {
-  if (!protectedCids.size) return;
-  const output = await lstatOrNull(path);
-  if (!output?.isFile() || !output.size) return;
-  const cars = await ensureCarsDir(work);
-  for (const cid of protectedCids) {
-    assertSafeCid(cid);
-    const cached = await lstatOrNull(join(cars, cid + ".car"));
-    if (cached?.dev === output.dev && cached.ino === output.ino) return;
-  }
-  const { ok, report } = await validateCar(cars, path, undefined, cli);
-  if (!ok || !report?.root)
-    throw new InvalidCar("Cannot verify previous output before replacement");
-  if (protectedCids.has(report.root))
-    await cacheCandidate(work, path, report.root, "validated-build");
 }
 
 function gatewayUrl(gateway: string, cid: string): URL {
