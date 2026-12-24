@@ -1,0 +1,506 @@
+import { NodeServices } from "@effect/platform-node";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, request, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
+import { Zip } from "effect/encoding";
+import { TestClock } from "effect/testing";
+import type { Knobs, RawFile, Session } from "../shared/contract.ts";
+import type { Refusal } from "../shared/requests.ts";
+import type { Imported } from "../server/api.ts";
+import { Control } from "../server/control.ts";
+import { Env } from "../server/env.ts";
+import { Fleet } from "../server/fleet.ts";
+import { History } from "../server/history.ts";
+import { Live } from "../server/live.ts";
+import { Restate } from "../server/restate.ts";
+import { web } from "../server/web.ts";
+
+const CONFIG = "nodeId: n1\nstorage: {provider: filesystem, root: /data}\n";
+const county = (more: string) =>
+  `state: FL\ndataGroups: [Permit]\n# Ask before raising.\nsources:\n${more}`;
+const PINELLAS = county(
+  "  permits: {site: dep, pacing: {concurrency: 1, minGapMs: 900}}\n",
+);
+const VOLUSIA = county(
+  "  coastal: {site: dep, pacing: {concurrency: 2, minGapMs: 900}}\n",
+);
+
+/** Whatever an endpoint may answer, for reading in an assertion. */
+type Reply = Refusal &
+  Session &
+  RawFile &
+  Knobs & { counties: Record<string, string>; files: Imported[] };
+
+const freePort = async () => {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as AddressInfo;
+  probe.close();
+  await once(probe, "close");
+  return port;
+};
+
+/** A dashboard on a real port, beside a node that answers as it is told. */
+async function start(t: TestContext, { readOnly = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "dashboard-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  mkdirSync(join(root, "counties"));
+  mkdirSync(join(root, "page/assets"), { recursive: true });
+  writeFileSync(join(root, "page/index.html"), "<title>Miner</title>");
+  writeFileSync(join(root, "page/assets/app-1.js"), "let a = 1;".repeat(500));
+  const path = (name: string) =>
+    join(root, name ? `counties/${name}.yaml` : "config.yaml");
+  writeFileSync(path(""), CONFIG);
+  writeFileSync(path("pinellas"), PINELLAS);
+  writeFileSync(path("volusia"), VOLUSIA);
+  const applied = {
+    nodeId: "n1",
+    storage: { provider: "filesystem", root: "/data" },
+    counties: {
+      pinellas: {
+        state: "FL",
+        dataGroups: ["Permit"],
+        sources: {
+          permits: { site: "dep", pacing: { concurrency: 1, minGapMs: 900 } },
+        },
+        enabled: true,
+      },
+      volusia: {
+        state: "FL",
+        dataGroups: ["Permit"],
+        sources: {
+          coastal: { site: "dep", pacing: { concurrency: 2, minGapMs: 900 } },
+        },
+        enabled: true,
+      },
+    },
+  };
+  writeFileSync(join(root, "config.applied.json"), JSON.stringify(applied));
+
+  const node = {
+    calls: [] as { path: string; body: string; seen: string }[],
+    status: 200,
+    answer: {} as object,
+  };
+  const ingress = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    node.calls.push({
+      path: req.url!,
+      body,
+      seen: readFileSync(path("pinellas"), "utf8"),
+    });
+    res.writeHead(node.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(node.answer));
+  }).listen(0, "127.0.0.1");
+  await once(ingress, "listening");
+  t.after(() => ingress.close());
+  const nodePort = (ingress.address() as AddressInfo).port;
+
+  const env = {
+    root,
+    config: path(""),
+    data: join(root, "data"),
+    own: join(root, "own"),
+    admin: "http://127.0.0.1:1",
+    ingress: `http://127.0.0.1:${nodePort}`,
+    workerPort: nodePort,
+    port: await freePort(),
+    publicPort: 0,
+    readOnly,
+    version: "test",
+  };
+  const runtime = ManagedRuntime.make(
+    web(join(root, "page")).pipe(
+      Layer.provide(Layer.mergeAll(History.layer, Fleet.layer)),
+      Layer.provideMerge(Live.layer),
+      Layer.provide(Restate.layer),
+      Layer.provide(Layer.succeed(Env, env)),
+      Layer.provide(NodeServices.layer),
+    ),
+  );
+  await runtime.runPromise(Effect.void);
+  t.after(() => runtime.dispose());
+
+  const ask = (
+    method: string,
+    url: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    new Promise<{
+      status: number;
+      headers: IncomingHttpHeaders;
+      bytes: Buffer;
+      json: Reply;
+    }>((resolve, reject) => {
+      const req = request(
+        {
+          host: "127.0.0.1",
+          port: env.port,
+          method,
+          path: url,
+          agent: false,
+          headers: {
+            host: "miner.localhost",
+            origin: "http://miner.localhost",
+            ...(body === undefined
+              ? {}
+              : { "content-type": "application/json" }),
+            ...headers,
+          },
+        },
+        async (res) => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          const bytes = Buffer.concat(chunks);
+          const type = res.headers["content-type"] ?? "";
+          resolve({
+            status: res.statusCode!,
+            headers: res.headers,
+            bytes,
+            json: type.includes("json") ? JSON.parse(bytes.toString()) : {},
+          });
+        },
+      );
+      req.once("error", reject);
+      req.end(
+        body === undefined || body instanceof Uint8Array
+          ? body
+          : JSON.stringify(body),
+      );
+    });
+  const text = (name: string) => readFileSync(path(name), "utf8");
+  const etag = async (name: string): Promise<string> =>
+    (await ask("GET", `/api/config/raw?name=${name}`)).json.etag;
+  const live = await runtime.runPromise(Live);
+  return { ask, node, text, path, etag, root, live, port: env.port };
+}
+
+const zip = (entries: Zip.ContentEntry[]) =>
+  Effect.runPromise(
+    Stream.fromIterable(entries).pipe(
+      Stream.pipeThroughChannel(Zip.encode()),
+      Stream.runCollect,
+      Effect.map((chunks) => Buffer.concat([...chunks])),
+    ),
+  );
+
+test("each change reaches the page at once, packed or not", async (t) => {
+  const { live, port } = await start(t);
+  const set = (id: string) =>
+    Effect.runPromise(
+      live.set("node", { id } as Parameters<typeof live.set<"node">>[1]),
+    );
+  for (const packing of ["identity", "gzip", "gzip, deflate, br, zstd"]) {
+    await set("first");
+    const { body, headers } = await fetch(`http://127.0.0.1:${port}/api/live`, {
+      headers: { "accept-encoding": packing },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(
+      headers.get("content-encoding"),
+      packing === "identity" ? null : packing === "gzip" ? "gzip" : "br",
+    );
+    const reader = body!.pipeThrough(new TextDecoderStream()).getReader();
+    const next = async (): Promise<string> => {
+      const { value } = await reader.read();
+      return value === ":\n\n" ? next() : value!;
+    };
+    assert.match(await next(), /event: node\ndata: .*first/);
+    await set("second");
+    assert.match(await next(), /second/);
+    await reader.cancel();
+  }
+});
+
+test("serves the page to this computer and nothing to a foreign site", async (t) => {
+  const { ask } = await start(t);
+  const page = await ask("GET", "/counties/pinellas", undefined, {
+    accept: "text/html",
+  });
+  assert.equal(page.bytes.toString(), "<title>Miner</title>");
+  assert.equal(page.headers["cache-control"], "no-store");
+  assert.match(
+    String(page.headers["content-security-policy"]),
+    /default-src 'self'.*frame-ancestors 'none'/,
+  );
+  const asset = await ask("GET", "/assets/app-1.js", undefined, {
+    "accept-encoding": "gzip",
+  });
+  assert.match(asset.headers["cache-control"]!, /immutable/);
+  assert.equal(asset.headers["content-encoding"], "gzip");
+  assert.equal((await ask("GET", "/api/nope")).status, 404);
+
+  for (const url of ["/", "/api/session", "/api/live", "/nothing"])
+    assert.equal(
+      (await ask("GET", url, undefined, { host: "evil.com" })).status,
+      403,
+      url,
+    );
+  const command = { action: "stop", counties: ["pinellas"] };
+  const foreign = await ask("POST", "/api/counties/command", command, {
+    origin: "http://evil.com",
+  });
+  assert.equal(foreign.status, 403);
+  const session = async (headers: Record<string, string>) =>
+    (await ask("GET", "/api/session", undefined, headers)).json;
+  assert.deepEqual(await session({}), {
+    who: "This computer",
+    canChange: true,
+    reason: null,
+  });
+});
+
+test("a visitor through Tailscale Serve looks until the list names them", async (t) => {
+  const { ask, node, root } = await start(t);
+  const bob = {
+    "x-forwarded-for": "100.64.0.9",
+    "tailscale-user-login": "bob@example.com",
+  };
+  const command = { action: "stop", counties: ["pinellas"] };
+  const session = await ask("GET", "/api/session", undefined, bob);
+  assert.equal(session.json.canChange, false);
+  assert.match(session.json.reason!, /access\.json/);
+  for (const [method, url, body] of [
+    ["POST", "/api/counties/command", command],
+    ["GET", "/api/config/raw?name=pinellas"],
+    ["GET", "/api/config/knobs?name=pinellas"],
+    ["GET", "/api/config/export"],
+  ] as const)
+    assert.equal((await ask(method, url, body, bob)).status, 403, url);
+  assert.equal(node.calls.length, 0);
+
+  writeFileSync(join(root, "own/access.json"), '{"allow":["bob@example.com"]}');
+  node.answer = { counties: { pinellas: { state: "stopped" } } };
+  const done = await ask("POST", "/api/counties/command", command, bob);
+  assert.deepEqual(done.json, { counties: { pinellas: "stopped" } });
+  assert.equal(node.calls[0]!.path, "/NodeSettings/n1/stop");
+  assert.equal(node.calls[0]!.body, '["pinellas"]');
+});
+
+test("bad input is refused before it reaches a file or the node", async (t) => {
+  const { ask, node } = await start(t);
+  for (const [method, url, body] of [
+    ["GET", "/api/config/raw?name=../config"],
+    ["GET", "/api/config/raw?name=..%2Fconfig"],
+    ["GET", "/api/history?metrics=nope&by=metric&from=1&to=2"],
+    ["GET", "/api/history?metrics=done&by=metric&from=2&to=1"],
+    ["POST", "/api/counties/command", { action: "wipe", counties: [] }],
+    ["POST", "/api/counties/command", { action: "stop", counties: ["a/b"] }],
+  ] as const) {
+    const { status, json } = await ask(method, url, body);
+    assert.equal(status, 400, url);
+    assert.equal(typeof json.message, "string");
+  }
+  const huge = { text: "x".repeat(17_000_000), etag: null, apply: false };
+  assert.equal(
+    (await ask("PUT", "/api/config/raw?name=huge", huge)).status,
+    413,
+  );
+  assert.equal(node.calls.length, 0);
+});
+
+test("a refused file is put back, and the node's words reach the page", async (t) => {
+  const { ask, node, text, path, etag } = await start(t);
+  node.status = 409;
+  node.answer = { message: "Inconsistent site policy for dep" };
+  const next = PINELLAS + "retryMs: 5000\n";
+  const url = "/api/config/raw?name=pinellas";
+  const save = { text: next, etag: await etag("pinellas"), apply: true };
+  const refused = await ask("PUT", url, save);
+  assert.equal(refused.status, 409);
+  assert.deepEqual(refused.json, {
+    message: "Inconsistent site policy for dep",
+  });
+  assert.equal(node.calls[0]!.seen, next);
+  assert.equal(text("pinellas"), PINELLAS);
+
+  // A new file that is refused does not stay behind.
+  const fresh = { text: "state: FL\n", etag: null, apply: true };
+  await ask("PUT", "/api/config/raw?name=lake", fresh);
+  assert.equal(existsSync(path("lake")), false);
+
+  node.status = 200;
+  assert.equal((await ask("PUT", url, save)).status, 200);
+  assert.equal(text("pinellas"), next);
+  assert.equal(statSync(path("pinellas")).mode & 0o777, 0o600);
+  // Somebody else's edit is not overwritten.
+  assert.equal((await ask("PUT", url, save)).status, 409);
+  for (const wrong of ["a: [", "enabled: true\n", "- list\n"]) {
+    const bad = { text: wrong, etag: await etag("pinellas"), apply: false };
+    assert.equal((await ask("PUT", url, bad)).status, 400, wrong);
+  }
+  const moved = {
+    text: CONFIG.replace("n1", "n2"),
+    etag: await etag(""),
+    apply: false,
+  };
+  assert.match(
+    (await ask("PUT", "/api/config/raw?name=", moved)).json.message,
+    /nodeId/,
+  );
+  assert.deepEqual(readdirSync(join(path(""), "../counties")).toSorted(), [
+    "pinellas.yaml",
+    "volusia.yaml",
+  ]);
+});
+
+test("sources on one site change together, in both counties", async (t) => {
+  const { ask, node, text, etag } = await start(t);
+  const url = "/api/config/knobs?name=pinellas";
+  const change = async (key: string, value: number) =>
+    ask("PATCH", url, {
+      etag: await etag("pinellas"),
+      changes: [{ path: ["sources", "permits", "pacing", key], value }],
+    });
+  assert.equal((await change("minGapMs", 1500)).status, 200);
+  assert.equal(node.calls.at(-1)!.path, "/NodeSettings/n1/apply");
+  assert.equal(node.calls.at(-1)!.body, '["pinellas","volusia"]');
+  assert.equal(text("pinellas"), PINELLAS.replace("900", "1500"));
+  assert.equal(text("volusia"), VOLUSIA.replace("900", "1500"));
+
+  // The node here never takes anything over, so both files are ahead of it.
+  const both = await change("minGapMs", 1600);
+  assert.equal(both.status, 409);
+  assert.match(both.json.message, /not applied/);
+  // Alone it is saved, and applied only together with the other edits.
+  const calls = node.calls.length;
+  const saved = await change("concurrency", 5);
+  assert.equal(saved.json.file, "not applied");
+  assert.equal(
+    node.calls.slice(calls).some((c) => c.path.includes("apply")),
+    false,
+  );
+  assert.match(text("pinellas"), /concurrency: 5, minGapMs: 1500/);
+
+  const forbidden = await ask("PATCH", url, {
+    etag: await etag("pinellas"),
+    changes: [{ path: ["state"], value: "GA" }],
+  });
+  assert.equal(forbidden.status, 400);
+});
+
+test("nothing changes while attached for reading", async (t) => {
+  const { ask, node, text, etag } = await start(t, { readOnly: true });
+  const save = {
+    text: "state: GA\n",
+    etag: await etag("pinellas"),
+    apply: false,
+  };
+  const refused = await ask("PUT", "/api/config/raw?name=pinellas", save);
+  assert.equal(refused.status, 403);
+  assert.match(refused.json.message, /reading only/);
+  assert.equal(text("pinellas"), PINELLAS);
+  const command = { action: "stop", counties: ["pinellas"] };
+  assert.equal(
+    (await ask("POST", "/api/counties/command", command)).status,
+    403,
+  );
+  assert.equal(node.calls.length, 0);
+});
+
+test("an export comes back in, file by file", async (t) => {
+  const { ask, text, path, node } = await start(t);
+  const archive = await ask("GET", "/api/config/export");
+  assert.match(archive.headers["content-disposition"]!, /\.zip"$/);
+  const type = { "content-type": "application/zip" };
+  const files = async (bytes: Buffer, query: string) =>
+    ask("POST", `/api/config/import?${query}`, bytes, type);
+  assert.deepEqual(
+    (await files(archive.bytes, "preview=true")).json.files.map(
+      (f) => f.name + ":" + f.state,
+    ),
+    [":same", "pinellas:same", "volusia:same"],
+  );
+
+  const mixed = await zip([
+    Zip.file("counties/pinellas.yaml", PINELLAS + "retryMs: 9000\n"),
+    Zip.file("counties/lake.yaml", "state: FL\n"),
+    Zip.file("counties/polk.yaml", "enabled: true\nstate: FL\n"),
+    Zip.file("../../escape.yaml", "state: FL\n"),
+  ]);
+  const preview = await files(mixed, "preview=true");
+  assert.deepEqual(
+    preview.json.files.map((f) => f.name + ":" + f.state),
+    [
+      "pinellas:changed",
+      "lake:new",
+      "polk:invalid",
+      "../../escape.yaml:invalid",
+    ],
+  );
+  assert.equal(text("pinellas"), PINELLAS);
+  assert.equal((await files(mixed, "names=lake,polk")).status, 400);
+  assert.equal(existsSync(path("lake")), false);
+  assert.equal((await files(mixed, "names=lake")).status, 200);
+  assert.equal(text("lake"), "state: FL\n");
+  assert.equal(text("pinellas"), PINELLAS);
+  assert.equal(
+    (await files(Buffer.from("no zip"), "preview=true")).status,
+    400,
+  );
+  const shared = Buffer.from(CONFIG + "publishConcurrency: 2\n");
+  const one = await ask(
+    "POST",
+    "/api/config/import?name=config&names=",
+    shared,
+    {
+      "content-type": "application/yaml",
+    },
+  );
+  assert.deepEqual(one.json.files, [
+    { name: "", state: "changed", message: null },
+  ]);
+  assert.equal(text(""), shared.toString());
+  // It never tells the node anything.
+  assert.equal(node.calls.length, 0);
+});
+
+test("a command the node is slow to answer is pending, not failed", async () => {
+  const slow = Layer.succeed(
+    Restate,
+    Restate.of({
+      nodeUp: Effect.succeed(true),
+      call: () => Effect.never,
+      query: () => Effect.never,
+    }),
+  );
+  const fleet = Layer.mock(Fleet, {
+    settings: Effect.succeed({ shared: { nodeId: "n1" }, counties: [] }),
+  });
+  const refused = await Effect.gen(function* () {
+    const control = yield* Control;
+    // As in a request that must not be cut short.
+    const sent = yield* Effect.uninterruptible(
+      Effect.flip(control.command("stop", ["a"])),
+    ).pipe(Effect.forkChild);
+    yield* TestClock.adjust("61 seconds");
+    return yield* Fiber.join(sent);
+  }).pipe(
+    Effect.provide(
+      Control.layer.pipe(
+        Layer.provide([slow, fleet]),
+        Layer.merge(TestClock.layer()),
+      ),
+    ),
+    Effect.runPromise,
+  );
+  assert.equal(refused.pending, true);
+  assert.equal(refused.status, 504);
+});

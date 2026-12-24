@@ -1,0 +1,145 @@
+// What one line of the pipeline table says about a county.
+import type {
+  County,
+  Group,
+  PublishGroup,
+  PublishPhase,
+  Source,
+} from "../../shared/contract.ts";
+
+const add = <T>(items: T[], of: (item: T) => number | null) =>
+  items.reduce((sum, item) => sum + (of(item) ?? 0), 0);
+/** Null when no part has been measured, which is not the same as zero. */
+const addKnown = <T>(items: T[], of: (item: T) => number | null) =>
+  items.some((item) => of(item) !== null) ? add(items, of) : null;
+
+const DAY = 86_400_000;
+/** How much of its work a source has done, 0 to 1, or null when unknowable. */
+export function sourceShare(s: Source): number | null {
+  if (s.dates) {
+    const { from, to, reached } = s.dates;
+    const [start, end, at] = [from, to, reached].map((d) => Date.parse(d));
+    const all = Math.abs(end! - start!) + DAY;
+    // The day it has reached is not walked yet.
+    return Math.min(1, Math.max(0, Math.abs(at! - start!) / all));
+  }
+  if (s.complete) return 1;
+  return s.total ? Math.min(1, s.done / s.total) : null;
+}
+
+/** Everything that left the transform, with or without a result. */
+export const finished = (t: Group["transform"]) =>
+  t.done + t.skipped + t.rejected + t.invalid + t.errored;
+/** Refused or failed. Skipped records are fine: they had nothing to publish. */
+export const refused = (t: Group["transform"]) =>
+  t.rejected + t.invalid + t.errored;
+
+export function sumTransforms(groups: Group[]): Group["transform"] {
+  const of = (key: Exclude<keyof Group["transform"], "etaAt">) =>
+    add(groups, (g) => g.transform[key]);
+  return {
+    done: of("done"),
+    skipped: of("skipped"),
+    rejected: of("rejected"),
+    invalid: of("invalid"),
+    errored: of("errored"),
+    waiting: of("waiting"),
+    retrying: of("retrying"),
+    active: of("active"),
+    upstream: addKnown(groups, (g) => g.transform.upstream),
+    perMinute: addKnown(groups, (g) => g.transform.perMinute),
+    etaAt: groups.reduce<number | null>(
+      (last, { transform: { etaAt } }) =>
+        etaAt === null ? last : Math.max(last ?? 0, etaAt),
+      null,
+    ),
+  };
+}
+
+export function summarize(county: County, publishing: PublishGroup[]) {
+  const { sources, groups } = county;
+  const lists = sources.filter((s) => s.total !== null);
+  const shares = sources.map(sourceShare).filter((s) => s !== null);
+  const transform = sumTransforms(groups);
+  const newRecords = add(publishing, (p) => p.newRecords);
+  return {
+    prepared: add(sources, (s) => s.done),
+    /** Null when a source walks through dates and nobody knows the end. */
+    total:
+      sources.length && lists.length === sources.length
+        ? add(lists, (s) => s.total)
+        : null,
+    prepareShare: shares.length ? add(shares, (s) => s) / shares.length : null,
+    preparePerMinute: addKnown(sources, (s) => s.perMinute),
+    prepareEtaAt: sources.reduce<number | null>(
+      (last, { etaAt }) => (etaAt === null ? last : Math.max(last ?? 0, etaAt)),
+      null,
+    ),
+    retrying: add(sources, (s) => s.retrying),
+    active: add(sources, (s) => s.active),
+    /** Set when every unfinished source is paused: nothing can move. */
+    pausedUntil: pausedUntil(sources),
+    transform,
+    /** Records in a built file, of those the transform has made. */
+    packed: Math.max(0, transform.done - newRecords),
+    newRecords,
+    published: add(publishing, (p) => p.published),
+    lead: publishing.toSorted((a, b) => order(a) - order(b))[0],
+  };
+}
+export type Summary = ReturnType<typeof summarize>;
+
+/** A county that runs well but cannot publish needs attention too. */
+export function standing(
+  { health, note }: County,
+  publishing: PublishGroup[],
+): Pick<County, "health" | "note"> {
+  const stuck = publishing.find(
+    (p) => p.phase === "blocked" || p.phase === "failed",
+  );
+  return health === "ok" && stuck
+    ? {
+        health: "attention",
+        note: `Publishing ${stuck.phase}: ${stuck.group}`,
+      }
+    : { health, note };
+}
+
+function pausedUntil(sources: Source[]) {
+  const open = sources.filter((s) => !s.complete);
+  if (!open.length || open.some((s) => s.pausedUntil === null)) return null;
+  return Math.min(...open.map((s) => s.pausedUntil!));
+}
+
+/** The phases by how much they deserve to be seen first. */
+export const PHASES: PublishPhase[] = [
+  "blocked",
+  "failed",
+  "uploading",
+  "building",
+  "proposing",
+  "reading",
+  "upload-queued",
+  "queued",
+  "waiting",
+  "review",
+  "idle",
+];
+const order = (p: PublishGroup) => PHASES.indexOf(p.phase);
+
+export const PHASE_NAMES: Record<PublishPhase, string> = {
+  uploading: "Uploading",
+  building: "Building",
+  proposing: "Proposing",
+  reading: "Reading",
+  "upload-queued": "Waiting to upload",
+  blocked: "Blocked",
+  failed: "Failed",
+  queued: "Waiting to build",
+  waiting: "New records",
+  review: "In review",
+  idle: "Up to date",
+};
+/** Work is going on right now. */
+export const isWorking = (phase: PublishPhase) =>
+  ["uploading", "building", "proposing", "reading"].includes(phase);

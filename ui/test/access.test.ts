@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  identify,
+  mayConnect,
+  parsePeer,
+  parseSelf,
+  refuse,
+} from "../server/access.ts";
+
+const status = (over: object) =>
+  JSON.stringify({
+    TUN: true,
+    BackendState: "Running",
+    Self: {
+      DNSName: "studio.tail1.ts.net.",
+      UserID: 7,
+      TailscaleIPs: ["100.127.42.52", "fd7a:115c:a1e0::552b:2a35"],
+      ...over,
+    },
+    User: { 7: { LoginName: "ann@example.com" } },
+  });
+const self = parseSelf(status({}));
+
+test("only this computer and tailnet addresses get a connection", () => {
+  for (const address of [
+    "127.0.0.1",
+    "::1",
+    "::ffff:127.0.0.1",
+    "100.64.0.1",
+    "::ffff:100.127.42.52",
+    "fd7a:115c:a1e0::1",
+  ])
+    assert.equal(mayConnect(address), true, address);
+  for (const address of [
+    "192.168.1.5",
+    "::ffff:192.168.1.5",
+    "100.128.0.1",
+    "8.8.8.8",
+    "fe80::1%en0",
+    "fd7a:115c:a1e1::1",
+    undefined,
+  ])
+    assert.equal(mayConnect(address), false, address);
+});
+
+test("a tagged machine belongs to nobody", () => {
+  assert.deepEqual(self, {
+    hosts: [
+      "studio.tail1.ts.net",
+      "studio",
+      "100.127.42.52",
+      "[fd7a:115c:a1e0::552b:2a35]",
+    ],
+    owner: "ann@example.com",
+    tun: true,
+  });
+  assert.equal(parseSelf(status({ Tags: ["tag:shared"] })).owner, null);
+  assert.equal(
+    parsePeer(
+      '{"Node":{"Name":"ci.tail1.ts.net.","Tags":["tag:ci"]},"UserProfile":{"LoginName":"tagged-devices"}}',
+    ).login,
+    null,
+  );
+});
+
+test("a foreign site cannot reach the dashboard through a browser", () => {
+  const get = (host: string) =>
+    refuse({ method: "GET", headers: { host } }, self);
+  for (const host of [
+    "localhost:18888",
+    "miner.localhost",
+    "127.0.0.1:18888",
+    "[::1]:80",
+    "Studio.tail1.ts.net",
+    "studio",
+    "100.127.42.52",
+    "[fd7a:115c:a1e0::552b:2a35]:80",
+  ])
+    assert.equal(get(host), null, host);
+  for (const host of [
+    "evil.com",
+    "localhost.evil.com",
+    "evil@localhost",
+    "192.168.1.5",
+    "other.tail1.ts.net",
+    "",
+  ])
+    assert.match(get(host)!, /does not belong/, host);
+
+  const post = (headers: Record<string, string>) =>
+    refuse(
+      {
+        method: "POST",
+        headers: {
+          host: "miner.localhost",
+          origin: "http://miner.localhost",
+          "content-type": "application/json; charset=utf-8",
+          ...headers,
+        },
+      },
+      self,
+    );
+  assert.equal(post({}), null);
+  assert.match(post({ origin: "http://evil.com" })!, /own page/);
+  assert.match(post({ origin: "http://miner.localhost:81" })!, /own page/);
+  assert.match(post({ origin: "null" })!, /own page/);
+  assert.match(post({ origin: "" })!, /own page/);
+  assert.match(post({ "content-type": "text/plain" })!, /Send JSON/);
+  assert.match(post({ "content-type": "" })!, /Send JSON/);
+});
+
+test("only this computer, its owner and listed logins are trusted", () => {
+  const who = (
+    address: string,
+    headers: Record<string, string> = {},
+    known: Partial<Parameters<typeof identify>[1]> = {},
+  ) =>
+    identify(
+      { address, headers: { host: "localhost", ...headers } },
+      { self, peer: null, allow: [], file: "/own/access.json", ...known },
+    );
+  const bob = { name: "phone", login: "bob@example.com" };
+  const tagged = { ...self, owner: null };
+
+  assert.equal(who("127.0.0.1")?.who, "This computer");
+  assert.equal(who("127.0.0.1")?.trusted, true);
+  // Tailscale Serve comes from this computer too, and is not it.
+  const served = who("127.0.0.1", {
+    "x-forwarded-for": "100.64.0.9",
+    "tailscale-user-login": "bob@example.com",
+  });
+  assert.deepEqual(served, {
+    who: "bob@example.com",
+    trusted: false,
+    reason:
+      'To make changes, add "bob@example.com" to the "allow" list in /own/access.json on the mining computer.',
+  });
+  // Funnel visitors and tagged devices have no login.
+  assert.equal(who("127.0.0.1", { "x-forwarded-for": "8.8.8.8" }), null);
+  assert.equal(who("127.0.0.1", { "tailscale-funnel-request": "?1" }), null);
+  assert.equal(who("127.0.0.1", { host: "studio.tail1.ts.net" }), null);
+  // Without a network device a peer looks local, but Tailscale knows better.
+  assert.equal(who("127.0.0.1", {}, { peer: bob })?.trusted, false);
+
+  assert.equal(who("100.64.0.9"), null);
+  assert.equal(who("192.168.1.5", {}, { peer: bob }), null);
+  assert.equal(who("100.64.0.9", {}, { peer: bob })?.trusted, false);
+  // A peer cannot borrow a login.
+  assert.equal(
+    who(
+      "100.64.0.9",
+      { "tailscale-user-login": "ann@example.com" },
+      { peer: bob },
+    )?.who,
+    "bob@example.com",
+  );
+  const listed = { peer: bob, self: tagged, allow: ["Bob@example.com"] };
+  assert.equal(who("100.64.0.9", {}, listed)?.trusted, true);
+  const ann = { name: "laptop", login: "ann@example.com" };
+  assert.equal(who("100.64.0.9", {}, { peer: ann })?.trusted, true);
+  assert.equal(
+    who("100.64.0.9", {}, { peer: ann, self: tagged })?.trusted,
+    false,
+  );
+  const ci = who("100.64.0.9", {}, { peer: { name: "ci", login: null } });
+  assert.equal(ci?.trusted, false);
+  assert.match(ci!.reason!, /tag instead of a user/);
+});

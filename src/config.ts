@@ -444,6 +444,8 @@ const schema = z.strictObject({
   // commits for running dataGroups counties, and unattended migration from
   // legacy configs when a Manifest v1 lands). On by default; set false to opt out.
   cliConfigurations: z.boolean().optional(),
+  // Install the dashboard beside the node on macOS. On unless set to false.
+  dashboard: z.boolean().optional(),
   updates: updatesSchema.optional(),
   nodeId: slug,
   // Send a status heartbeat per county to HEARTBEAT_URL. On unless set to

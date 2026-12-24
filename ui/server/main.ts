@@ -11,6 +11,7 @@ import { Fleet } from "./fleet.ts";
 import { History } from "./history.ts";
 import { Live } from "./live.ts";
 import { Restate } from "./restate.ts";
+import { update } from "./update.ts";
 import { web } from "./web.ts";
 
 const base = Layer.mergeAll(Live.layer, History.layer, Fleet.layer).pipe(
@@ -19,7 +20,7 @@ const base = Layer.mergeAll(Live.layer, History.layer, Fleet.layer).pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-Layer.mergeAll(
+const server = Layer.mergeAll(
   // The built page sits beside the built server.
   web(join(import.meta.dirname, "../page")),
   machine,
@@ -27,4 +28,11 @@ Layer.mergeAll(
   problems,
   publishing,
   storage,
-).pipe(Layer.provide(base), Layer.launch, NodeRuntime.runMain);
+);
+
+update.pipe(
+  Layer.provide(server),
+  Layer.provide(base),
+  Layer.launch,
+  NodeRuntime.runMain,
+);

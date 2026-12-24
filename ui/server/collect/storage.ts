@@ -1,3 +1,314 @@
-import { Layer } from "effect";
+// What takes the space on the disk, by stage, county, source and kind of file.
+// No names or sizes of millions of files are read to keep this current: long
+// folders are counted and sampled, and the old deep ones are read once a day.
+import { Effect, Layer, Schema } from "effect";
+import { statfs } from "node:fs/promises";
+import { homedir } from "node:os";
+import type { Storage, StoragePart } from "../../shared/contract.ts";
+import { Env } from "../env.ts";
+import { Fleet, type SharedSettings } from "../fleet.ts";
+import { History, HOUR, type Point } from "../history.ts";
+import { Live } from "../live.ts";
+import {
+  contentOf,
+  entries,
+  sample,
+  weigh,
+  type Kind,
+} from "./storage/measure.ts";
+import { placesOf, type Place } from "./storage/places.ts";
 
-export const storage: Layer.Layer<never> = Layer.empty;
+const DAY = 24 * HOUR;
+/** Free space changes all the time; this much is worth telling the page. */
+const VISIBLE = 50e6;
+/** Files a second at most: the 2.5 million old ones take about an hour. */
+const SLOWLY = 1000;
+
+/** What survives a restart, by path. */
+const Remembered = Schema.fromJsonString(
+  Schema.Struct({
+    samples: Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        count: Schema.Number,
+        average: Schema.Number,
+        kind: Schema.String,
+      }),
+    ),
+    folders: Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        bytes: Schema.Number,
+        files: Schema.Number,
+        kind: Schema.String,
+        at: Schema.Number,
+      }),
+    ),
+  }),
+);
+type Sample = { count: number; average: number; kind: Kind };
+type Folder = { bytes: number; files: number; kind: Kind; at: number };
+
+const partOf = (
+  { stage, what, county, part }: Place,
+  measured: Pick<StoragePart, "kind" | "bytes" | "files" | "estimated" | "at">,
+): StoragePart => ({ stage, what, county, part, ...measured });
+
+/** One line per thing, however many folders hold it, and the rest of the disk. */
+export function addUp(
+  measured: readonly StoragePart[],
+  used: number,
+  at: number,
+): StoragePart[] {
+  const parts = new Map<string, StoragePart>();
+  for (const one of measured) {
+    if (one.bytes === 0) continue;
+    const key = [one.stage, one.what, one.county, one.part, one.kind].join("|");
+    const known = parts.get(key);
+    parts.set(
+      key,
+      known
+        ? {
+            ...known,
+            bytes: known.bytes + one.bytes,
+            files: (known.files ?? 0) + (one.files ?? 0),
+            estimated: known.estimated || one.estimated,
+            at: Math.min(known.at, one.at),
+          }
+        : one,
+    );
+  }
+  const list = [...parts.values()].map((part): StoragePart => ({
+    ...part,
+    bytes: Math.round(part.bytes),
+    files: Math.round(part.files ?? 0),
+  }));
+  const rest = used - list.reduce((sum, { bytes }) => sum + bytes, 0);
+  if (rest > 0)
+    list.push({
+      stage: "system",
+      what: "Not measured",
+      county: null,
+      part: null,
+      kind: "Other",
+      bytes: rest,
+      files: null,
+      estimated: true,
+      at,
+    });
+  return list;
+}
+
+/** Below which free space the node cleans up, and below which it stops. */
+export function limitsOf(shared: SharedSettings | undefined) {
+  const set = shared?.garbageCollection?.diskPressure;
+  return {
+    lowAt: (set?.lowWatermarkGB ?? 100) * 1e9,
+    stopAt: (set?.criticalWatermarkGB ?? 10) * 1e9,
+  };
+}
+
+export const storage = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const env = yield* Env;
+    const fleet = yield* Fleet;
+    const history = yield* History;
+    const live = yield* Live;
+
+    const remembered = yield* history.note("storage").pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Remembered)),
+      Effect.orElseSucceed(() => ({ samples: {}, folders: {} })),
+    );
+    const samples = new Map(
+      Object.entries(remembered.samples as Record<string, Sample>),
+    );
+    const folders = new Map(
+      Object.entries(remembered.folders as Record<string, Folder>),
+    );
+    const remember = Effect.suspend(() =>
+      history.setNote(
+        "storage",
+        JSON.stringify({
+          samples: Object.fromEntries(samples),
+          folders: Object.fromEntries(folders),
+        }),
+      ),
+    );
+
+    const settings = fleet.settings.pipe(Effect.orElseSucceed(() => undefined));
+    const places = Effect.gen(function* () {
+      const now = yield* settings;
+      const store = now?.shared.storage;
+      return yield* Effect.promise(() =>
+        placesOf(
+          {
+            root: env.root,
+            data: env.data,
+            store: store?.provider === "filesystem" ? store.root : null,
+            home: homedir(),
+          },
+          now?.counties ?? [],
+        ),
+      );
+    });
+
+    let small: StoragePart[] = [];
+    let flat: { place: Place; count: number; at: number }[] = [];
+    let deep: Place[] = [];
+    let changed = true;
+    let recorded = 0;
+
+    const show = Effect.gen(function* () {
+      const disk = yield* Effect.promise(() => statfs(env.data));
+      const total = disk.blocks * disk.bsize;
+      const free = disk.bavail * disk.bsize;
+      const before = live.get("storage");
+      if (before && !changed && Math.abs(before.disk.free - free) < VISIBLE)
+        return before;
+      changed = false;
+      const at = Date.now();
+      const measured = [
+        ...small,
+        ...flat.flatMap(({ place, count, at }) => {
+          const known = samples.get(place.path);
+          return known
+            ? partOf(place, {
+                kind: place.kind ?? known.kind,
+                bytes: count * known.average,
+                files: count,
+                estimated: true,
+                at,
+              })
+            : [];
+        }),
+        ...deep.flatMap((place) => {
+          const known = folders.get(place.path);
+          return known ? partOf(place, { ...known, estimated: false }) : [];
+        }),
+      ];
+      const value: Storage = {
+        at,
+        disk: { total, free, ...limitsOf((yield* settings)?.shared) },
+        parts: addUp(measured, total - free, at),
+      };
+      yield* live.set("storage", value);
+      return value;
+    });
+
+    const measure = Effect.gen(function* () {
+      const found = yield* places;
+      const at = Date.now();
+      const weighed = yield* Effect.forEach(found.small, (place) =>
+        Effect.map(
+          Effect.promise((signal) =>
+            weigh(place.path, { signal }).catch(() => null),
+          ),
+          (sizes) =>
+            sizes
+              ? partOf(place, {
+                  kind: place.kind ?? "Other",
+                  bytes: sizes.bytes,
+                  files: sizes.files,
+                  estimated: false,
+                  at,
+                })
+              : null,
+        ),
+      );
+      small = weighed.filter((part) => part !== null);
+      flat = (yield* Effect.promise(() =>
+        Promise.all(
+          found.flat.map(async (place) => ({
+            place,
+            count: await entries(place.path).catch(() => 0),
+            at,
+          })),
+        ),
+      )).filter(({ count }) => count > 0);
+      deep = found.deep;
+      changed = true;
+      yield* show;
+
+      // The average moves slowly: look again when a tenth came or went.
+      const stale = flat.filter(({ place, count }) => {
+        const known = samples.get(place.path);
+        return !known || Math.abs(count - known.count) > known.count / 10;
+      });
+      for (const { place, count } of stale) {
+        const looked = yield* Effect.promise(() =>
+          sample(place.path).catch(() => null),
+        );
+        if (looked) samples.set(place.path, { count, ...looked });
+        changed = true;
+      }
+      const present = new Set(found.flat.map(({ path }) => path));
+      for (const path of samples.keys())
+        if (!present.has(path)) samples.delete(path);
+      if (stale.length) yield* remember;
+
+      const { parts } = yield* show;
+      if (at - recorded < HOUR) return;
+      recorded = at;
+      const totals = new Map<string, Point>();
+      for (const { county, what, bytes } of parts) {
+        const key = `${county}|${what}`;
+        const value = (totals.get(key)?.value ?? 0) + bytes;
+        totals.set(key, {
+          metric: "storage",
+          county: county ?? "",
+          part: what,
+          value,
+        });
+      }
+      yield* history.add([...totals.values()]);
+    });
+
+    const readDeep = Effect.gen(function* () {
+      if (yield* live.watched)
+        yield* history.setNote("storage/seen", String(Date.now()));
+      else if (
+        Date.now() - Number(yield* history.note("storage/seen")) >
+        3 * DAY
+      )
+        return;
+      const { deep } = yield* places;
+      for (const { path, kind } of deep) {
+        if (Date.now() - (folders.get(path)?.at ?? 0) < DAY) continue;
+        const sizes = yield* Effect.promise((signal) =>
+          weigh(path, { signal, perSecond: SLOWLY }).catch(() => null),
+        );
+        folders.set(path, {
+          bytes: sizes?.bytes ?? 0,
+          files: sizes?.files ?? 0,
+          kind:
+            kind ??
+            (yield* Effect.promise(() => contentOf(sizes?.examples ?? []))),
+          at: Date.now(),
+        });
+        changed = true;
+        yield* remember;
+      }
+      const present = new Set(deep.map(({ path }) => path));
+      for (const path of folders.keys())
+        if (!present.has(path)) folders.delete(path);
+    });
+
+    yield* Effect.forkScoped(
+      live.poll("Storage", measure, { active: "1 minute", idle: "1 hour" }),
+    );
+    yield* Effect.forkScoped(
+      live.poll(
+        "Free space",
+        // Not before the first measurement: it would all be "Not measured".
+        Effect.suspend(() => (live.get("storage") ? show : Effect.void)),
+        { active: "10 seconds" },
+      ),
+    );
+    yield* Effect.forkScoped(
+      live.poll("Old folders", readDeep, {
+        active: "10 minutes",
+        idle: "1 hour",
+      }),
+    );
+  }),
+);

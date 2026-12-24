@@ -1,0 +1,433 @@
+// Turns the facts about a county into what the page draws. No I/O here.
+import type { County, Group, Join, Source } from "../../../shared/contract.ts";
+import { groupKey, type CountyInfo, type Plan } from "../../fleet.ts";
+import { MINUTE } from "../../history.ts";
+import type { Counts } from "./counts.ts";
+import {
+  kindOf,
+  siteOf,
+  type JoinFacts,
+  type Pacer,
+  type SourceFacts,
+} from "./facts.ts";
+
+const DAY = 86_400_000;
+const dayNumber = (date: string) => Date.parse(date) / DAY;
+const nextDay = (date: string) =>
+  new Date(Date.parse(date) + DAY).toISOString().slice(0, 10);
+
+export type Facts = {
+  county: CountyInfo;
+  plan: Plan;
+  sources: ReadonlyMap<string, SourceFacts>;
+  /** Records stored, by source. Newer than `sources`. */
+  stored: ReadonlyMap<string, number>;
+  joins: readonly JoinFacts[];
+  counts: ReadonlyMap<string, Counts>;
+  pacers: ReadonlyMap<string, Pacer>;
+  /** Attempts under way by "<source>/fetch" or "<dataset>/<transform>". */
+  active: ReadonlyMap<string, number>;
+  /** Records a data group finished in the last ten minutes and the last hour. */
+  finished: ReadonlyMap<string, { ten: number; hour: number }>;
+  /** Whether `finished` covers the last hour. */
+  measured: boolean;
+  /** What the node says about the county. */
+  verdict: string | undefined;
+};
+
+/** What the node writes down while all is well: a retry, or new settings. */
+const ordinary = (error: string | undefined) =>
+  !error || error.startsWith("Waiting to retry") || resettled(error);
+const resettled = (error: string | undefined) =>
+  !!error?.endsWith("Assignment changed");
+
+/** A source that joined the plan a moment ago. */
+const UNKNOWN: SourceFacts = {
+  progress: {},
+  failedDates: 0,
+  retrying: 0,
+  lastTen: 0,
+  lastHour: 0,
+  walk: null,
+};
+
+/** A source takes what it does not set itself from its county. */
+const pacingOf = (
+  { settings }: CountyInfo,
+  id: string,
+): NonNullable<CountyInfo["settings"]["pacing"]> & {
+  clearChallenge?: number;
+} => ({ ...settings.pacing, ...settings.sources?.[id]?.pacing });
+
+const isChallenged = ({ county, pacers }: Facts, id: string) => {
+  const site = siteOf(county, id);
+  const at = pacers.get(site)?.challengedAt;
+  return at !== undefined && at >= (pacingOf(county, id).clearChallenge ?? 0);
+};
+
+/** Records that can be downloaded now, not only tried again later. */
+const left = (source: Source) =>
+  Math.max(0, (source.total ?? 0) - source.done - source.retrying);
+/** Whether the walk or the list itself still has to go on. */
+const isOpen = (source: Source) =>
+  !source.complete &&
+  (source.dates ? source.dates.reached > source.dates.to : left(source) > 0);
+
+function sourceOf(facts: Facts, id: string, now: number): Source {
+  const { county, plan, sources, stored, pacers, active } = facts;
+  const settings = county.settings.sources?.[id];
+  const { progress, failedDates, retrying, lastTen, lastHour, walk } =
+    sources.get(id) ?? UNKNOWN;
+  const kind = kindOf(county, plan, id);
+  const { backfill } = settings ?? {};
+  // Another pass starts from the beginning.
+  const cursor =
+    backfill && progress.pass !== (backfill.pass ?? "initial")
+      ? undefined
+      : progress.cursor;
+  const pacing = pacingOf(county, id);
+  const pacer = pacers.get(siteOf(county, id));
+  const today =
+    pacer && (pacer.day === Math.floor(now / DAY) ? pacer.count : 0);
+  // The largest safe number is how a settings file says "no limit".
+  const cap = pacing.dailyCap ?? Infinity;
+  const dailyCap = cap < Number.MAX_SAFE_INTEGER ? cap : null;
+
+  let dates: Source["dates"] = null;
+  if (kind === "dates" && backfill) {
+    const { startFrom, through } = backfill;
+    const walked = cursor && cursor < startFrom ? nextDay(cursor) : startFrom;
+    dates = {
+      from: startFrom,
+      to: through,
+      reached: walked < through ? through : walked,
+      failed: failedDates,
+    };
+  }
+  const walkedAll = !dates || (cursor ?? "9") < dates.to;
+  const total = kind === "dates" ? null : (progress.expected ?? null);
+  const complete =
+    kind === "dates"
+      ? walkedAll &&
+        !failedDates &&
+        !progress.recent &&
+        !!(cursor ?? progress.lastRecent)
+      : kind === "bulk"
+        ? !!progress.bulkDone
+        : !!progress.listDone;
+  const done = Math.min(stored.get(id) ?? 0, total ?? Infinity);
+
+  const pauses = complete
+    ? []
+    : [
+        progress.blockedUntil ?? 0,
+        // Shorter waits are the ordinary gap between two requests.
+        (pacer?.next ?? 0) > now + 15_000 ? pacer!.next : 0,
+        dailyCap !== null && today! >= dailyCap
+          ? (Math.floor(now / DAY) + 1) * DAY
+          : 0,
+      ];
+  const until = Math.max(0, ...pauses);
+  const pausedUntil = until > now ? until : null;
+
+  let etaAt: number | null = null;
+  if (!complete && !pausedUntil) {
+    const rest = Math.max(0, (total ?? 0) - done - retrying);
+    if (kind === "list" && rest && lastHour)
+      etaAt = now + (rest / lastHour) * 60 * MINUTE;
+    else if (dates && !walkedAll && walk && cursor) {
+      const walked = dayNumber(walk.date) - dayNumber(cursor);
+      const days = dayNumber(cursor) - dayNumber(dates.to) + 1;
+      if (walked > 0) etaAt = now + (days / walked) * (now - walk.at);
+    }
+  }
+  return {
+    id,
+    host: plan.sources[id]!.host ?? settings?.hosts?.[0] ?? null,
+    kind,
+    total,
+    done,
+    retrying,
+    active: active.get(`${id}/fetch`) ?? 0,
+    perMinute: lastTen / 10,
+    etaAt: etaAt && Math.round(etaAt),
+    complete,
+    dates,
+    pausedUntil,
+    error: isChallenged(facts, id)
+      ? "The site wants proof that a person is there"
+      : ordinary(progress.error)
+        ? null
+        : progress.error!.slice(0, 300),
+    pace: {
+      concurrency: pacing.concurrency ?? 2,
+      gapMs: pacer?.gap ?? null,
+      dailyCap,
+      today: today ?? null,
+    },
+  };
+}
+
+function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
+  const row = facts.joins.find((join) => join.id === id);
+  const status = row?.phase === "failed" ? "failed" : row?.status;
+  const ids = facts.plan.datasets[id]!.sources;
+  const lists = sources.filter((s) => ids.includes(s.id));
+  return {
+    id,
+    sources: ids,
+    state:
+      status === "ready" ||
+      status === "running" ||
+      status === "completed" ||
+      status === "failed"
+        ? status
+        : "waiting",
+    done: row?.stored ?? 0,
+    total:
+      row?.declared ??
+      // Lists are joined by record, so the longest tells how many there will be.
+      (lists.every((s) => s.kind === "list" && s.total !== null)
+        ? Math.max(...lists.map((s) => s.total!))
+        : null),
+    error: row?.error ?? null,
+  };
+}
+
+function groupOf(
+  { plan, counts, active, finished, measured }: Facts,
+  name: string,
+  sources: readonly Source[],
+  joins: readonly Join[],
+  now: number,
+): Group {
+  const key = groupKey(name);
+  const own = (plan.publications[name] ?? []).map((id) => {
+    const dataset = plan.transforms[id]!.dataset;
+    const { sources: ids, assemble } = plan.datasets[dataset]!;
+    const feeds = sources.filter((s) => ids.includes(s.id));
+    const count = counts.get(`transform:${dataset}:${id}`);
+    const total = count?.total ?? 0;
+    const join = assemble ? joins.find((j) => j.id === dataset) : undefined;
+    const missing = join
+      ? join.total === null
+        ? null
+        : Math.max(0, join.total - total)
+      : feeds.reduce<number | null>(
+          (sum, s) =>
+            sum === null || (s.total === null && !s.complete)
+              ? null
+              : sum + (s.complete ? 0 : Math.max(0, s.total! - s.done)),
+          0,
+        );
+    return { id: `${dataset}/${id}`, feeds, count, join, missing };
+  });
+  const sum = (pick: (count: Counts) => number) =>
+    own.reduce((n, { count }) => n + (count ? pick(count) : 0), 0);
+  const [done, skipped, rejected, invalid, errored, retrying] = (
+    ["done", "skipped", "rejected", "invalid", "errored", "retrying"] as const
+  ).map((status) => sum((count) => count[status])) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const waiting = Math.max(
+    0,
+    sum((c) => c.total) -
+      (done + skipped + rejected + invalid + errored + retrying),
+  );
+  const upstream = own.reduce<number | null>(
+    (n, { missing }) => (n === null || missing === null ? null : n + missing),
+    0,
+  );
+  const feeds = [...new Set(own.flatMap((t) => t.feeds))];
+
+  // What still comes from the sources: known for a list, and for dates as much
+  // as now, for as long as the walk takes.
+  const coming = own.reduce((n, { feeds, join, missing }) => {
+    if (join) return n + (missing ?? 0);
+    return feeds.reduce(
+      (n, s) =>
+        n +
+        (s.dates && s.etaAt
+          ? (s.perMinute ?? 0) * ((s.etaAt - now) / MINUTE)
+          : s.complete
+            ? 0
+            : left(s)),
+      n,
+    );
+  }, 0);
+  const rate = finished.get(key);
+  const rest = waiting + retrying + coming;
+  const open = feeds.filter(isOpen);
+  const unknown =
+    !rate?.hour ||
+    open.some((s) => s.etaAt === null) ||
+    own.some(({ join }) => join?.state === "failed" || join?.total === null);
+  return {
+    name,
+    key,
+    sources: feeds.map((s) => s.id),
+    transform: {
+      done,
+      skipped,
+      rejected,
+      invalid,
+      errored,
+      waiting,
+      retrying,
+      active: own.reduce((n, { id }) => n + (active.get(id) ?? 0), 0),
+      upstream,
+      perMinute: measured ? (rate?.ten ?? 0) / 10 : null,
+      etaAt:
+        rest < 1 || unknown
+          ? null
+          : Math.round(
+              Math.max(
+                now + (rest / rate.hour) * 60 * MINUTE,
+                ...open.map((s) => s.etaAt!),
+              ),
+            ),
+    },
+  };
+}
+
+const VERDICTS: Record<string, [County["health"], string]> = {
+  "disk-pressure": ["waiting", "Paused until there is enough free disk space"],
+  cooldown: ["waiting", "The site asked us to slow down"],
+  draining: ["waiting", "Finishing its work before an update"],
+  migrating: ["waiting", "Moving its records to a new format"],
+  "switching to the new configuration": [
+    "waiting",
+    "Switching to a new configuration",
+  ],
+  challenge: ["attention", "A site wants proof that a person is there"],
+  "owner mismatch": ["attention", "This county belongs to another node"],
+  "assignment error": ["attention", "The node cannot claim this county"],
+  "package error": ["attention", "The scripts of this county cannot be loaded"],
+};
+
+/** The most important thing an operator should know about the county. */
+export function healthOf(
+  verdict: string | undefined,
+  sources: readonly Source[] = [],
+  joins: readonly Join[] = [],
+  groups: readonly Group[] = [],
+  facts?: Facts,
+): Pick<County, "health" | "note"> {
+  const attention = (note: string) => ({ health: "attention", note }) as const;
+  const [state, rest] = verdict?.split(/: (.*)/s) ?? [];
+  if (state === "plan error")
+    return attention(`The plan for this county does not work: ${rest}`);
+  if (state === "config error")
+    return attention(`The settings do not work: ${rest}`);
+  const known = VERDICTS[verdict ?? ""];
+  if (known?.[0] === "attention") return { health: known[0], note: known[1] };
+
+  const nameOf = (s: Source) => s.host ?? s.id;
+  for (const s of sources) {
+    if (facts && isChallenged(facts, s.id))
+      return attention(`${nameOf(s)} wants proof that a person is there`);
+    if (s.error) return attention(`Downloads from ${nameOf(s)} keep failing`);
+    // Some dates always fail for a while. A tenth of all walked is no accident.
+    if (
+      s.dates &&
+      s.pausedUntil === null &&
+      s.dates.failed * 10 >
+        dayNumber(s.dates.from) - dayNumber(s.dates.reached) + 10
+    )
+      return attention(
+        `${s.dates.failed.toLocaleString("en-US")} dates of ${nameOf(s)} keep failing`,
+      );
+  }
+  const failed = joins.find((j) => j.state === "failed");
+  if (failed)
+    return attention(`Joining ${failed.sources.join(" and ")} failed`);
+  if (facts && [...facts.counts.values()].some((c) => c.blocked))
+    return attention("One bad record holds up a transform");
+  if (known) return { health: known[0], note: known[1] };
+
+  const silent = sources.find(
+    (s) =>
+      s.kind === "list" &&
+      isOpen(s) &&
+      s.pausedUntil === null &&
+      // The first downloads after a start take a while.
+      (!s.active || s.retrying > 0) &&
+      !facts?.sources.get(s.id)?.lastHour,
+  );
+  if (silent)
+    return attention(`Nothing arrived from ${nameOf(silent)} in the last hour`);
+  const stuck = groups.find(
+    ({ key, transform: t }) =>
+      t.waiting &&
+      !t.active &&
+      facts?.measured &&
+      !facts.finished.get(key)?.hour,
+  );
+  if (stuck)
+    return attention(
+      `Nothing in ${stuck.name} was transformed in the last hour`,
+    );
+  const paused = sources.find((s) => s.pausedUntil !== null);
+  if (paused) {
+    const { dailyCap, today } = paused.pace;
+    return {
+      health: "waiting",
+      note:
+        dailyCap !== null && today !== null && today >= dailyCap
+          ? `Today's request limit for ${nameOf(paused)} is used up`
+          : resettled(facts?.sources.get(paused.id)?.progress.error)
+            ? "Starting again with new settings"
+            : `${nameOf(paused)} asked us to slow down`,
+    };
+  }
+  return { health: "ok", note: null };
+}
+
+/** A county that has no live numbers: stopped, or not readable now. */
+export const quiet = (
+  { name, title, fips, running }: CountyInfo,
+  state: Pick<County, "health" | "note">,
+): County => ({
+  name,
+  title,
+  fips,
+  running,
+  ...state,
+  etaAt: null,
+  sources: [],
+  joins: [],
+  groups: [],
+});
+
+export function countyOf(facts: Facts, now: number): County {
+  const { county, plan } = facts;
+  const sources = Object.keys(plan.sources).map((id) =>
+    sourceOf(facts, id, now),
+  );
+  const joins = Object.entries(plan.datasets)
+    .filter(([, { assemble }]) => assemble)
+    .map(([id]) => joinOf(facts, id, sources));
+  const groups = Object.keys(plan.publications).map((name) =>
+    groupOf(facts, name, sources, joins, now),
+  );
+  const unfinished = groups.filter(
+    ({ sources: ids, transform: t }) =>
+      t.waiting ||
+      t.retrying ||
+      sources.some((s) => ids.includes(s.id) && isOpen(s)),
+  );
+  const etas = unfinished.map(({ transform }) => transform.etaAt);
+  return {
+    ...quiet(county, healthOf(facts.verdict, sources, joins, groups, facts)),
+    etaAt:
+      etas.length && etas.every((at) => at !== null) ? Math.max(...etas) : null,
+    sources,
+    joins,
+    groups,
+  };
+}

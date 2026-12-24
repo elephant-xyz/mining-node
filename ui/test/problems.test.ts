@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import type { County, PublishGroup, Source } from "../shared/contract.ts";
+import { readFacts } from "../server/collect/problems/facts.ts";
+import {
+  problemsOf,
+  snapshot,
+  surgesBetween,
+  type Known,
+} from "../server/collect/problems/items.ts";
+import { readSamples } from "../server/collect/problems/samples.ts";
+import { cause, readLogLine } from "../server/collect/problems/texts.ts";
+
+const finish = <A>(work: Generator<void, A>): A => {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
+};
+
+/** A county database made by the node's own migrations. */
+function county() {
+  const db = new DatabaseSync(":memory:");
+  const folder = new URL("../../migrations/", import.meta.url);
+  for (const name of readdirSync(folder).toSorted())
+    db.exec(readFileSync(new URL(`${name}/migration.sql`, folder), "utf8"));
+  let id = 0;
+  return {
+    db,
+    step(o: Record<string, string | number | null>) {
+      const step = {
+        archive_id: `s-${++id}`,
+        config_commit: "new",
+        consumer_id: "transform:parcels:property",
+        kind: "transform",
+        dataset_id: "parcels",
+        transform_id: "property",
+        publication_group: "County",
+        status: "completed",
+        attempts: 1,
+        updated_at: id,
+        ...o,
+      };
+      db.prepare(
+        `INSERT INTO steps (${Object.keys(step).join()}) VALUES (${Object.keys(step).map(() => "?")})`,
+      ).run(...Object.values(step));
+      db.prepare(
+        `INSERT INTO records (archive_id, kind, config_commit, source_id, run_id, record_key, row, location, sha256, bytes, registered_at)
+         VALUES (?, 'source', 'new', 'assessor', 'list-1', ?, ?, '', '', 0, 0)`,
+      ).run(step.archive_id, `r-${id}`, `{"parcel_id":"P${id}"}`);
+    },
+    request(o: { run: string; attempts: number; error: string | null }) {
+      db.prepare(
+        `INSERT INTO requests (source_id, config_commit, run_id, record_index, record_key, row, attempts, next_retry_at, last_error)
+         VALUES ('clerk', 'new', ?, ?, '', '{}', ?, ?, ?)`,
+      ).run(o.run, ++id, o.attempts, o.attempts ? 9 : null, o.error);
+    },
+  };
+}
+
+test("counts why records did not come out, for the current version only", () => {
+  const { db, step } = county();
+  for (let i = 0; i < 4100; i++)
+    step({
+      status: "rejected",
+      reason: i % 41 ? "INVALID_SITUS" : "NO_NUMBER",
+    });
+  step({ status: "rejected", reason: "VALIDATION_FAILED" });
+  step({ status: "rejected", reason: "RETRY_EXHAUSTED" });
+  step({ status: "skipped", reason: "NO_SALE" });
+  step({ status: "rejected", reason: "OLD", config_commit: "old" });
+  step({ consumer_id: "assemble:parcels", kind: "assemble" });
+  step({});
+  const { reasons, steps } = finish(readFacts(db, "new"));
+  assert.deepEqual(
+    reasons.map((r) => [r.group, r.transform, r.kind, r.code, r.count]),
+    [
+      ["County", "property", "rejected", "INVALID_SITUS", 4000],
+      ["County", "property", "rejected", "NO_NUMBER", 100],
+      ["County", "property", "errored", "RETRY_EXHAUSTED", 1],
+      ["County", "property", "invalid", "VALIDATION_FAILED", 1],
+      ["County", "property", "skipped", "NO_SALE", 1],
+    ],
+  );
+  assert.deepEqual(steps, []);
+});
+
+test("shows the newest records behind a reason by the name people use", () => {
+  const { db, step } = county();
+  for (let i = 1; i <= 60; i++)
+    step({ status: "rejected", reason: "BAD", updated_at: 1000 - i });
+  step({ status: "rejected", reason: "OTHER", updated_at: 5000 });
+  const found = finish(readSamples(db, "new", "property", "rejected", "BAD"));
+  assert.equal(found.length, 50);
+  assert.deepEqual(found[0], {
+    record: "P1",
+    source: "assessor",
+    at: 999,
+    error: null,
+  });
+});
+
+test("finds the cause in a report, also in one that was cut off", () => {
+  // What the node stores since it puts the cause first.
+  assert.equal(
+    cause(
+      String.raw`{"error_kind":"workflow_failed","error":"Error: Form \"A\" is gone\n    at list (handler.js:62:47)","command":"pre`,
+    ),
+    'Error: Form "A" is gone',
+  );
+  assert.equal(cause('{"error_kind":"rate_limited"}'), "rate_limited");
+  // What older nodes stored: only the path of the input.
+  assert.equal(
+    cause('{"command":"prepare","operation":"fetch","input":"data/x'),
+    null,
+  );
+  assert.equal(
+    cause("validate failed: valid=false error_count=3"),
+    "validate failed: valid=false error_count=3",
+  );
+  assert.deepEqual(
+    readLogLine(
+      '[local-cli] lake.clerk: list 2025-08-24 failed: {"error_kind":"rate_limited"}',
+    ),
+    { kind: "list", source: "lake.clerk", error: "rate_limited" },
+  );
+});
+
+test("reads failing downloads per source and what most of them say", () => {
+  const { db, request } = county();
+  db.exec(`INSERT INTO sources VALUES ('clerk', 'new', '{}')`);
+  request({ run: "2025-01-01", attempts: 0, error: null });
+  request({ run: "2025-01-02", attempts: 7, error: "HTTP 500 for 1" });
+  request({ run: "2025-01-03", attempts: 6, error: "HTTP 500 for 2" });
+  request({ run: "2025-01-03", attempts: 1, error: "Timeout" });
+  request({ run: "catch-up", attempts: 9, error: "Timeout" });
+  assert.deepEqual(finish(readFacts(db, "new")).downloads, [
+    { source: "clerk", runs: 2, stubborn: 2, error: "HTTP 500 for 1" },
+  ]);
+});
+
+const source = (o: Partial<Source>): Source => ({
+  id: "clerk",
+  host: null,
+  kind: "dates",
+  total: null,
+  done: 0,
+  retrying: 0,
+  active: 0,
+  perMinute: null,
+  etaAt: null,
+  complete: false,
+  dates: null,
+  pausedUntil: null,
+  error: null,
+  pace: { concurrency: 1, gapMs: null, dailyCap: null, today: null },
+  ...o,
+});
+const group = (o: Partial<PublishGroup>): PublishGroup => ({
+  id: "lake/mortgage",
+  county: "lake",
+  countyTitle: "Lake, FL",
+  group: "Mortgage",
+  phase: "failed",
+  detail: null,
+  since: null,
+  progress: null,
+  position: null,
+  newRecords: 0,
+  published: 0,
+  nextAt: null,
+  error: null,
+  retryAt: null,
+  attempt: 0,
+  pr: null,
+  last: null,
+  car: null,
+  ...o,
+});
+const lake = (sources: Source[]): County => ({
+  name: "lake",
+  title: "Lake, FL",
+  fips: "12069",
+  running: true,
+  health: "ok",
+  note: null,
+  etaAt: null,
+  sources,
+  joins: [],
+  groups: [],
+});
+const known = (o: Partial<Known>): Known => ({
+  live: {},
+  titles: new Map([
+    ["lake", "Lake, FL"],
+    ["polk", "Polk, FL"],
+  ]),
+  verdicts: {},
+  facts: new Map(),
+  listing: new Map(),
+  outdated: new Map(),
+  surges: [],
+  ...o,
+});
+
+test("joins equal causes and leaves ordinary retries out", () => {
+  const space = (need: number) =>
+    `Insufficient disk space for publication: need ${need} bytes including reserve, 9 available`;
+  const items = problemsOf(
+    known({
+      verdicts: { lake: "assigned", polk: "plan error: no list for clerk" },
+      live: {
+        publishing: {
+          at: 0,
+          slots: 1,
+          recent: [],
+          groups: [
+            group({ error: space(100), attempt: 21, since: 7, retryAt: 50 }),
+            group({
+              id: "polk/mortgage",
+              county: "polk",
+              countyTitle: "Polk, FL",
+              error: space(222),
+              attempt: 22,
+              since: 5,
+              retryAt: 60,
+            }),
+            group({ id: "lake/tax", error: "HTTP 502", attempt: 1 }),
+            group({
+              id: "lake/county",
+              group: "County",
+              phase: "blocked",
+              error: "set publish.allowReplace after deciding",
+            }),
+          ],
+        },
+        pipeline: {
+          at: 0,
+          totals: {} as never,
+          counties: [
+            lake([
+              source({
+                error: "Waiting to retry failed preparation",
+                dates: { from: "", to: "", reached: "", failed: 20_345 },
+                pace: { concurrency: 1, gapMs: 0, dailyCap: 1, today: 1 },
+              }),
+              source({ id: "gis", error: "gis list failed: no such file" }),
+            ]),
+          ],
+        },
+      },
+      facts: new Map([
+        [
+          "lake",
+          {
+            reasons: [],
+            steps: [],
+            joins: [],
+            downloads: [{ source: "clerk", runs: 7, stubborn: 99, error: "" }],
+          },
+        ],
+      ]),
+      listing: new Map([["lake.clerk", "rate_limited"]]),
+    }),
+  );
+  assert.deepEqual(
+    items.map((i) => [i.severity, i.title, i.count]),
+    [
+      ["stop", "Polk: The county's plan cannot be made", null],
+      [
+        "stop",
+        "Atlas already has records this node did not publish: Lake County",
+        1,
+      ],
+      ["stop", "Lake gis cannot download", null],
+      [
+        "slow",
+        "Not enough disk space to build Lake Mortgage and Polk Mortgage",
+        2,
+      ],
+      ["slow", "Lake clerk cannot list the records of 20,338 dates", 20_338],
+    ],
+  );
+  const { detail, since, retryAt, counties } = items[3]!;
+  assert.deepEqual(
+    [detail, since, retryAt, counties],
+    [`${space(100)}\n${space(222)}`, 5, 50, ["lake", "polk"]],
+  );
+  assert.equal(
+    items[4]!.hint,
+    "Its settings allow only 1 request a day (dailyCap).",
+  );
+});
+
+test("a node that is down is the first problem", () => {
+  const items = problemsOf(
+    known({
+      live: {
+        node: {
+          id: "n",
+          version: null,
+          up: false,
+          restateUp: true,
+          draining: false,
+          diskLevel: "critical",
+          dashboard: "",
+          readOnly: true,
+        },
+      },
+    }),
+  );
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ["node", "disk"],
+  );
+});
+
+test("notices rejections far above the county's own, but not redone ones", () => {
+  const at = (done: number, rejected: number, time: number) =>
+    snapshot(
+      {
+        at: time,
+        totals: {} as never,
+        counties: [
+          {
+            ...lake([]),
+            groups: [
+              {
+                name: "County",
+                key: "county",
+                sources: [],
+                transform: {
+                  done,
+                  rejected,
+                  skipped: 0,
+                  invalid: 0,
+                  errored: 0,
+                  waiting: 0,
+                  retrying: 0,
+                  active: 0,
+                  upstream: null,
+                  perMinute: null,
+                  etaAt: null,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      [
+        {
+          county: "lake",
+          group: "County",
+          transform: "property",
+          kind: "rejected",
+          code: "INVALID_SITUS",
+          count: rejected,
+        },
+      ],
+    );
+  const then = at(9000, 1000, 1);
+  assert.deepEqual(surgesBetween(then, at(9200, 1800, 2)), [
+    {
+      county: "lake",
+      group: "County",
+      now: 0.8,
+      before: 0.1,
+      code: "INVALID_SITUS",
+      since: 1,
+      count: 800,
+    },
+  ]);
+  assert.deepEqual(surgesBetween(then, at(9900, 1100, 2)), []);
+  assert.deepEqual(surgesBetween(then, at(9200, 300, 2)), []);
+});

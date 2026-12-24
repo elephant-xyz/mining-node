@@ -304,8 +304,8 @@ export type Problem = {
   /** stop: nothing moves there until somebody acts. */
   severity: "stop" | "slow";
   stage: Stage | "node";
-  county: string | null;
-  countyTitle: string | null;
+  /** Every county it holds back; empty when it is the whole node. */
+  counties: string[];
   /** The source or data group. */
   where: string | null;
   title: string;

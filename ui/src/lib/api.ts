@@ -1,0 +1,191 @@
+// Questions and commands. Live numbers never come from here.
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import type {
+  ConfigFile,
+  History,
+  Knobs,
+  Metric,
+  RawFile,
+  Reason,
+  Sample,
+  Session,
+} from "../../shared/contract.ts";
+import type {
+  ChangeKnobs,
+  CountyCommand,
+  Refusal,
+  SaveFile,
+} from "../../shared/requests.ts";
+
+export class Refused extends Error {
+  readonly pending: boolean;
+  constructor({ message, pending = false }: Refusal) {
+    super(message);
+    this.pending = pending;
+  }
+}
+
+async function ask<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch("/api" + path, init);
+  } catch {
+    throw new Refused({ message: "The dashboard does not answer" });
+  }
+  if (response.ok) return (await response.json()) as T;
+  const refusal = (await response.json().catch(() => null)) as Refusal | null;
+  throw new Refused(
+    refusal?.message
+      ? refusal
+      : { message: `The dashboard answered ${response.status}` },
+  );
+}
+const send = <T>(method: string, path: string, body: unknown) =>
+  ask<T>(path, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+const query = (values: Record<string, string | number | undefined>) =>
+  "?" +
+  new URLSearchParams(
+    Object.entries(values).flatMap(([k, v]) =>
+      v === undefined ? [] : [[k, String(v)]],
+    ),
+  );
+
+export type HistoryQuestion = {
+  metrics: Metric[];
+  by: "metric" | "county" | "part";
+  county?: string;
+  part?: string;
+  from: number;
+  to: number;
+};
+export type ImportFile = {
+  /** "" is config.yaml. */
+  name: string;
+  state: "new" | "changed" | "same" | "invalid";
+  message: string | null;
+};
+
+export const api = {
+  session: () => ask<Session>("/session"),
+  history: ({ metrics, ...rest }: HistoryQuestion) =>
+    ask<History>("/history" + query({ metrics: metrics.join(), ...rest })),
+  samples: ({ county, transform, kind, code }: Reason) =>
+    ask<Sample[]>("/samples" + query({ county, transform, kind, code })),
+  command: (command: CountyCommand) =>
+    send<{ counties: Record<string, string> }>(
+      "POST",
+      "/counties/command",
+      command,
+    ),
+  files: () => ask<ConfigFile[]>("/config"),
+  raw: (name: string) => ask<RawFile>("/config/raw" + query({ name })),
+  save: (name: string, file: SaveFile) =>
+    send<RawFile>("PUT", "/config/raw" + query({ name }), file),
+  knobs: (name: string) => ask<Knobs>("/config/knobs" + query({ name })),
+  change: (name: string, changes: ChangeKnobs) =>
+    send<Knobs>("PATCH", "/config/knobs" + query({ name }), changes),
+  import: (file: File, names?: string[]) =>
+    ask<{ files: ImportFile[] }>(
+      "/config/import" +
+        query({
+          name: /\.ya?ml$/i.test(file.name)
+            ? file.name.replace(/\.ya?ml$/i, "")
+            : undefined,
+          ...(names ? { names: names.join() } : { preview: "true" }),
+        }),
+      {
+        method: "POST",
+        headers: {
+          "content-type": /\.zip$/i.test(file.name)
+            ? "application/zip"
+            : "application/yaml",
+        },
+        body: file,
+      },
+    ),
+};
+
+type Entry = {
+  data?: unknown;
+  error?: Refused;
+  at: number;
+  loading?: Promise<void>;
+  reload?: () => Promise<void>;
+  listeners: Set<() => void>;
+  snapshot: { data?: unknown; error?: Refused };
+};
+const cache = new Map<string, Entry>();
+
+/** Asks everything again, after a change that may touch any answer. */
+export async function refresh() {
+  await Promise.all(
+    [...cache.values()].map((e) => {
+      e.at = 0;
+      // An answer that is on its way may be from before the change.
+      return e.listeners.size
+        ? Promise.resolve(e.loading).then(() => e.reload?.())
+        : undefined;
+    }),
+  );
+}
+
+/**
+ * The answer to a question, asked again every `every` milliseconds while a
+ * component shows it. The last answer stays on screen while a new one loads.
+ */
+export function useAsk<T>(
+  key: string,
+  load: () => Promise<T>,
+  every = Infinity,
+) {
+  let entry = cache.get(key);
+  if (!entry)
+    cache.set(key, (entry = { at: 0, listeners: new Set(), snapshot: {} }));
+  const e = entry;
+  const latest = useRef(load);
+  useEffect(() => {
+    latest.current = load;
+  });
+  const reload = useCallback(
+    () =>
+      (e.loading ??= latest
+        .current()
+        .then(
+          (data) => ({ data }),
+          (error: Refused) => ({ data: e.snapshot.data, error }),
+        )
+        .then((snapshot) => {
+          e.snapshot = snapshot;
+          e.at = Date.now();
+          e.loading = undefined;
+          for (const listener of e.listeners) listener();
+        })),
+    [e],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      e.listeners.add(listener);
+      return () => e.listeners.delete(listener);
+    },
+    [e],
+  );
+  useEffect(() => {
+    e.reload = reload;
+    // Fresh enough: another component has just asked the same.
+    if (Date.now() - e.at > Math.min(every, 5_000)) void reload();
+    if (!Number.isFinite(every)) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void reload();
+    }, every);
+    return () => clearInterval(timer);
+  }, [e, every, reload]);
+  const { data, error } = useSyncExternalStore(subscribe, () => e.snapshot);
+  return { data: data as T | undefined, error };
+}
+
+const NOBODY: Session = { canChange: false, who: "", reason: null };
+export const useSession = () => useAsk("session", api.session).data ?? NOBODY;

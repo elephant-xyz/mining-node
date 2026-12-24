@@ -79,9 +79,12 @@ To release the current `main`:
 2. Run `npm run release`. It needs `gh` signed in with write access to this repository. The same thing is available as Run workflow on `main` for the "Mining node" workflow in the Actions tab.
 3. Wait for that run to finish. Its `release` job publishes `platform.json` and `mining-node.zip` as release `vX.Y.Z` and creates the tag on the released commit.
 
+The dashboard in `ui/` has releases of its own, `ui-vX.Y.Z`, and never needs a node release. Run `npm run release:ui`, or Run workflow on `main` for the "Dashboard" workflow. Installed dashboards take it within 15 minutes and restart only themselves.
+
 Rules:
 
-- Never push a `v*` tag or bump the patch version by hand. The release job sets the patch to the workflow run number, so patch numbers skip.
+- A dashboard release must never be the repository's latest release: every node and the installer take that one for the node's own. The job checks this. If it fails, mark the newest `v*` release as latest at once.
+- Never push a `v*` or `ui-v*` tag or bump the patch version by hand. The release job sets the patch to the workflow run number, so patch numbers skip.
 - Change the version in `package.json` only to start a new minor or major line.
 - A release can only come from `main`. The `releases` environment, which holds the signing key, refuses every other ref.
 - Do not release a change that removes or renames a Restate handler or changes a handler signature. Nodes refuse it at startup and roll back. That kind of change needs planned maintenance, described in [docs/updates.md](docs/updates.md).

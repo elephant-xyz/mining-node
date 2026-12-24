@@ -2,14 +2,22 @@
 // their supervisor outside versioned releases).
 process.env.UV_THREADPOOL_SIZE ||= "32";
 
-const [{ dirname }, { installLauncher }, { runtimePorts, start }] =
-  await Promise.all([
-    import("node:path"),
-    import("./launcher.ts"),
-    import("./main.ts"),
-  ]);
+const [
+  { dirname },
+  { bringDashboard },
+  { installLauncher },
+  { runtimePorts, start },
+  { openSettings },
+] = await Promise.all([
+  import("node:path"),
+  import("./dashboard.ts"),
+  import("./launcher.ts"),
+  import("./main.ts"),
+  import("./settings.ts"),
+]);
+const config = process.env.MINING_CONFIG ?? "config.yaml";
 const app = await start({
-  config: process.env.MINING_CONFIG ?? "config.yaml",
+  config,
   ...runtimePorts(process.env),
 });
 for (const sig of ["SIGTERM", "SIGINT"])
@@ -18,5 +26,11 @@ for (const sig of ["SIGTERM", "SIGINT"])
     process.exit(0);
   });
 // Under the supervisor, the folder of the releases is in the install root.
-if (process.env.MINING_RELEASES)
-  console.log(await installLauncher(dirname(process.env.MINING_RELEASES)));
+if (process.env.MINING_RELEASES) {
+  const root = dirname(process.env.MINING_RELEASES);
+  bringDashboard(root, async () => {
+    const settings = await (await openSettings(config)).load();
+    return settings.dashboard !== false;
+  });
+  console.log(await installLauncher(root));
+}

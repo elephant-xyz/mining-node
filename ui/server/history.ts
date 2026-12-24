@@ -8,6 +8,7 @@ import {
   METRICS,
   type History as Answer,
   type Metric,
+  type PublishEvent,
 } from "../shared/contract.ts";
 import { Env } from "./env.ts";
 
@@ -39,6 +40,15 @@ export type Question = {
   to: number;
 };
 
+/** A finished publish step. Its kind, group and file tell it from any other. */
+export type Finished = Pick<
+  PublishEvent,
+  "at" | "id" | "kind" | "records" | "bytes" | "ms" | "url"
+> & {
+  /** The file's CID; for a failure, when it happened. */
+  cid: string;
+};
+
 export function openHistory(path: string) {
   const db = new DatabaseSync(path);
   db.exec(`
@@ -48,6 +58,8 @@ export function openHistory(path: string) {
     CREATE TABLE IF NOT EXISTS hours (metric TEXT, county TEXT, part TEXT, t INTEGER, v REAL, n INTEGER,
       PRIMARY KEY (metric, county, part, t)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS publishes (kind TEXT, id TEXT, cid TEXT, at INTEGER, records INTEGER, bytes INTEGER, ms INTEGER, url TEXT,
+      PRIMARY KEY (kind, id, cid)) WITHOUT ROWID;
   `);
   const put = (table: string) =>
     db.prepare(
@@ -58,6 +70,21 @@ export function openHistory(path: string) {
   const hour = put("hours");
   const forget = db.prepare("DELETE FROM minutes WHERE metric = ? AND t < ?");
   let forgotten = 0;
+  // The same step is seen from several sides: the earliest time is the true
+  // one, and each side may know something the others do not.
+  const publish = db.prepare(
+    `INSERT INTO publishes VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT DO UPDATE SET at = min(at, excluded.at), records = coalesce(records, excluded.records),
+       bytes = coalesce(bytes, excluded.bytes), ms = coalesce(ms, excluded.ms), url = coalesce(url, excluded.url)
+     WHERE excluded.at < at OR records IS NULL OR bytes IS NULL OR ms IS NULL OR url IS NULL`,
+  );
+  const published = db.prepare(
+    "SELECT 1 FROM publishes WHERE kind = ? AND id = ? AND cid = ?",
+  );
+  const before = db.prepare(
+    `SELECT records FROM publishes WHERE kind = ? AND id = ? AND at < ? AND records IS NOT NULL
+     ORDER BY at DESC LIMIT 1`,
+  );
 
   return {
     close: () => db.close(),
@@ -139,7 +166,7 @@ export function openHistory(path: string) {
         line.n[row.i]! += 1;
       }
       const flow = metrics.every((m) => METRICS[m] === "flow");
-      const first = this.since();
+      const first = this.since(metrics);
       return {
         from: start,
         step,
@@ -156,13 +183,47 @@ export function openHistory(path: string) {
           .toSorted((a, b) => a.key.localeCompare(b.key)),
       };
     },
-    /** The oldest hour anything is known about. */
-    since(): number | null {
+    /** The oldest hour anything is known about, of these metrics or of all. */
+    since(metrics = Object.keys(METRICS)): number | null {
       return (
-        db.prepare("SELECT min(t) AS t FROM hours").get() as {
-          t: number | null;
-        }
+        db
+          .prepare(
+            `SELECT min(t) AS t FROM hours WHERE metric IN (${metrics.map(() => "?").join()})`,
+          )
+          .get(...metrics) as { t: number | null }
       ).t;
+    },
+    /**
+     * Stores finished steps, each once however often it is told. Answers with
+     * the new ones and how many records the group's previous file had.
+     */
+    finish<E extends Finished>(events: readonly E[]) {
+      const fresh: (E & { before: number | null })[] = [];
+      db.exec("BEGIN");
+      try {
+        for (const event of events) {
+          const { kind, id, cid, at, records, bytes, ms, url } = event;
+          if (!published.get(kind, id, cid))
+            fresh.push({
+              ...event,
+              before:
+                (before.get(kind, id, at)?.records as number | undefined) ??
+                null,
+            });
+          publish.run(kind, id, cid, at, records, bytes, ms, url);
+        }
+        db.exec("COMMIT");
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+      return fresh;
+    },
+    /** Finished steps since then, newest first. */
+    finished(since: number) {
+      return db
+        .prepare("SELECT * FROM publishes WHERE at >= ? ORDER BY at DESC, kind")
+        .all(since) as Finished[];
     },
     note(key: string): string | null {
       const row = db.prepare("SELECT value FROM notes WHERE key = ?").get(key);
@@ -180,6 +241,12 @@ export class History extends Context.Service<
   {
     add(points: readonly Point[]): Effect.Effect<void, HistoryError>;
     ask(question: Question): Effect.Effect<Answer, HistoryError>;
+    /** The oldest hour anything is known about. */
+    readonly since: Effect.Effect<number | null, HistoryError>;
+    finish<E extends Finished>(
+      events: readonly E[],
+    ): Effect.Effect<(E & { before: number | null })[], HistoryError>;
+    finished(since: number): Effect.Effect<Finished[], HistoryError>;
     /** Small facts that must survive a restart, such as a finished backfill. */
     note(key: string): Effect.Effect<string | null, HistoryError>;
     setNote(key: string, value: string): Effect.Effect<void, HistoryError>;
@@ -204,6 +271,9 @@ export class History extends Context.Service<
       return History.of({
         add: (points) => run((s) => s.add(points)),
         ask: (question) => run((s) => s.ask(question)),
+        since: run((s) => s.since()),
+        finish: (events) => run((s) => s.finish(events)),
+        finished: (since) => run((s) => s.finished(since)),
         note: (key) => run((s) => s.note(key)),
         setNote: (key, value) => run((s) => s.setNote(key, value)),
       });

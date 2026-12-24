@@ -1,21 +1,68 @@
-import { Button } from "@/components/ui/button";
+import { lazy, Suspense } from "react";
+import { Failure } from "@/components/failure";
+import { Page, Shell } from "@/components/shell";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Toaster } from "@/components/ui/sonner";
+import { Link, RouterProvider, useRouter } from "@/lib/router";
+import { PipelinePage } from "@/pages/pipeline";
 
-export function App() {
+// The first page comes with the app, the others when the browser is idle.
+const load = {
+  "/publishing": () =>
+    import("@/pages/publishing").then((m) => ({ default: m.PublishingPage })),
+  "/problems": () =>
+    import("@/pages/problems").then((m) => ({ default: m.ProblemsPage })),
+  "/storage": () =>
+    import("@/pages/storage").then((m) => ({ default: m.StoragePage })),
+  "/machine": () =>
+    import("@/pages/machine").then((m) => ({ default: m.MachinePage })),
+  "/history": () =>
+    import("@/pages/history").then((m) => ({ default: m.HistoryPage })),
+  "/settings": () =>
+    import("@/pages/settings").then((m) => ({ default: m.SettingsPage })),
+};
+const loadCounty = () =>
+  import("@/pages/county").then((m) => ({ default: m.CountyPage }));
+const PAGES = Object.fromEntries(
+  Object.entries(load).map(([path, page]) => [path, lazy(page)]),
+);
+const CountyPage = lazy(loadCounty);
+// Safari has no requestIdleCallback.
+setTimeout(() => {
+  for (const page of [...Object.values(load), loadCounty])
+    page().catch(() => {});
+}, 2_000);
+
+export default function App() {
   return (
-    <div className="flex min-h-svh p-6">
-      <div className="flex max-w-md min-w-0 flex-col gap-4 text-sm leading-loose">
-        <div>
-          <h1 className="font-medium">Project ready!</h1>
-          <p>You may now add components and start building.</p>
-          <p>We&apos;ve already added the button component for you.</p>
-          <Button className="mt-2">Button</Button>
-        </div>
-        <div className="font-mono text-xs text-muted-foreground">
-          (Press <kbd>d</kbd> to toggle dark mode)
-        </div>
-      </div>
-    </div>
+    <RouterProvider>
+      <Shell>
+        <Suspense fallback={<Skeleton className="m-4 h-96" />}>
+          <Route />
+        </Suspense>
+      </Shell>
+      <Toaster position="bottom-right" />
+    </RouterProvider>
   );
 }
 
-export default App;
+function Route() {
+  const { pathname } = useRouter().url;
+  return <Failure key={pathname}>{pageOf(pathname)}</Failure>;
+}
+
+function pageOf(pathname: string) {
+  if (pathname === "/") return <PipelinePage />;
+  const county = /^\/county\/([^/]+)$/.exec(pathname)?.[1];
+  if (county) return <CountyPage key={county} name={county} />;
+  const Found = PAGES[pathname];
+  return Found ? (
+    <Found />
+  ) : (
+    <Page title="Page Not Found">
+      <Link to="/" className="underline underline-offset-3">
+        Go to the pipeline
+      </Link>
+    </Page>
+  );
+}

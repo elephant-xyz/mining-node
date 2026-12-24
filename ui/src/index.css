@@ -7,6 +7,8 @@
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 
 @theme inline {
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
   --font-sans: "Inter Variable", system-ui, sans-serif;
   --font-heading: var(--font-sans);
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -170,5 +172,96 @@
   }
   body {
     @apply bg-background text-foreground;
+  }
+}
+
+@layer base {
+  html {
+    scrollbar-color: var(--input) transparent;
+    -webkit-tap-highlight-color: transparent;
+  }
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+  body {
+    /* Numbers change in place without pushing their neighbours. */
+    font-variant-numeric: tabular-nums;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    min-height: 100dvh;
+  }
+  ::selection {
+    background: var(--primary);
+    color: var(--primary-foreground);
+  }
+  button,
+  a,
+  label,
+  summary {
+    touch-action: manipulation;
+  }
+  input,
+  textarea {
+    caret-color: var(--primary-ink);
+  }
+}
+
+/* Going into a county slides forward, coming back slides back. Everything
+   else changes at once: numbers move all day and must not flicker. */
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes slide {
+  from {
+    translate: var(--from);
+  }
+}
+::view-transition-group(root) {
+  animation-duration: 0s;
+}
+::view-transition-old(.forward),
+::view-transition-old(.back) {
+  animation: 120ms ease-in both fade reverse;
+}
+::view-transition-new(.forward) {
+  --from: 24px;
+  animation:
+    180ms ease-out 60ms both fade,
+    260ms cubic-bezier(0.16, 1, 0.3, 1) both slide;
+}
+::view-transition-new(.back) {
+  --from: -24px;
+  animation:
+    180ms ease-out 60ms both fade,
+    260ms cubic-bezier(0.16, 1, 0.3, 1) both slide;
+}
+::view-transition-old(.fade) {
+  animation: 100ms ease-in both fade reverse;
+}
+::view-transition-new(.fade) {
+  animation: 160ms ease-out both fade;
+}
+::view-transition-group(.move) {
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* The county's name travels as text, never as a stretched picture. */
+::view-transition-old(.name) {
+  display: none;
+}
+::view-transition-new(.name) {
+  animation: none;
+  object-fit: none;
+  object-position: left center;
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 }
