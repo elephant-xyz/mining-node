@@ -613,6 +613,19 @@ export async function handleFakeFetch(
   };
 }
 
+/** What elephant-cli reports if a build would not leave the reserve free. */
+export const noRoom = {
+  ok: false,
+  report: {
+    error: "no room",
+    error_kind: "insufficient_disk_space",
+    available_bytes: 45_600_000_000,
+    needed_bytes: 90e9,
+  },
+};
+export const NO_ROOM =
+  "Insufficient disk space: 45.6 GB available, 90.0 GB needed. no room";
+
 export function fakePublishCli(planReport: unknown) {
   const uploads: string[] = [];
   const cli: Cli = async (args) => {

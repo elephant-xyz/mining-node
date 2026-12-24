@@ -65,7 +65,10 @@ const has = (text: string, re: RegExp) => re.test(text);
 
 /** The issue an error message points to, read in the light of its stage. */
 export function classify(text: string, stage: IssueStage | "node"): Issue {
-  if (has(text, /ENOSPC|no space left|disk[- ]pressure/i)) return "DISK_FULL";
+  if (
+    has(text, /ENOSPC|no space left|insufficient disk space|disk[- ]pressure/i)
+  )
+    return "DISK_FULL";
   if (has(text, /ENOMEM|out of memory|heap limit/i))
     return "RESOURCE_EXHAUSTED";
   if (has(text, /local IPFS node|IPFS node .*not available|kubo/i))

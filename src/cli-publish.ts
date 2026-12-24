@@ -11,11 +11,7 @@
 // is merged; then cleanupMerged() deletes them. Their transformed records
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
-import {
-  cleanPublishedFiles,
-  withBuildSpace,
-  type PublicationStorage,
-} from "./build-space.ts";
+import { cleanPublishedFiles, type PublicationStorage } from "./build-space.ts";
 import {
   link,
   mkdir,
@@ -32,6 +28,7 @@ import {
   Blocked,
   uploadGroupArtifacts,
   groupKey,
+  keepFree,
   short,
   writeJson,
   readJson,
@@ -560,30 +557,19 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   await rm(group, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await mkdir(group, { recursive: true });
-  let inputBytes = 0;
-  for (const name of ready) {
-    const zip = join(o.work, "validated", name);
-    inputBytes += (await stat(zip)).size;
-    await link(zip, join(group, name));
-  }
+  for (const name of ready)
+    await link(join(o.work, "validated", name), join(group, name));
 
-  // group/ is hardlinked from validated/; budget for the CAR and exported tables.
-  const { car, tablesDir, updated, entry } = await withBuildSpace(
-    o.work,
-    inputBytes * 2,
-    o,
-    () =>
-      buildGroupCar({
-        cli: o.cli,
-        groupDir: group,
-        outDir: out,
-        state: o.state,
-        county: o.county,
-        fips: o.fips,
-        groupKey: key,
-        page,
-      }),
-  );
+  const { car, tablesDir, updated, entry } = await buildGroupCar({
+    cli: keepFree(o.cli, o),
+    groupDir: group,
+    outDir: out,
+    state: o.state,
+    county: o.county,
+    fips: o.fips,
+    groupKey: key,
+    page,
+  });
   result.cid = entry.cid;
 
   const { title, body } = formatGroupPr({

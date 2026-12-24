@@ -17,7 +17,7 @@
 // Aya's draft (elephant-xyz/mining-node#7).
 import {
   cleanPublishedFiles,
-  withBuildSpace,
+  publicationStorage,
   type PublicationStorage,
 } from "./build-space.ts";
 import { execFile } from "node:child_process";
@@ -49,6 +49,17 @@ import type { LimitUpload } from "./upload-lanes.ts";
 // A publish that cannot go on without a person: a missing token or package,
 // or a mortgage group on the Atlas page this node did not publish.
 export class Blocked extends Error {}
+/** Waits for the next scheduled publish: a retry in a minute finds no more space. */
+export class NoSpace extends Blocked {
+  constructor(availableBytes: number, neededBytes?: number, detail = "") {
+    const gb = (bytes: number) => (bytes / 1e9).toFixed(1) + " GB";
+    const needed =
+      neededBytes === undefined ? "" : `, ${gb(neededBytes)} needed`;
+    super(
+      `Insufficient disk space: ${gb(availableBytes)} available${needed}. ${detail}`.trim(),
+    );
+  }
+}
 export const short = (value: unknown) =>
   (JSON.stringify(value) ?? "").slice(0, 300);
 // Bad PDFs, handler failures and invalid loans wait for new input.
@@ -105,6 +116,39 @@ export function elephantCli(binary: string): Cli {
       if (typeof error.code === "string") wrapped.code = error.code;
       throw wrapped;
     }
+  };
+}
+
+/** Lets the CLI refuse a build that would not leave the reserve free. */
+export function keepFree(
+  cli: Cli,
+  { reserveGB = publicationStorage().reserveGB, signal }: PublicationStorage,
+): Cli {
+  return async (args, ...rest) => {
+    if (args[0] !== "hash" && args[0] !== "export-tables")
+      return cli(args, ...rest);
+    signal?.throwIfAborted();
+    const bytes = String(Math.ceil(reserveGB * 1e9));
+    const result = await cli([...args, "--keep-free", bytes], ...rest).catch(
+      (e) => {
+        // A publish in progress keeps its CLI, which can be older than 2.18.
+        if (!String(e).includes("unexpected argument '--keep-free'")) throw e;
+        return cli(args, ...rest);
+      },
+    );
+    const report = result.report as {
+      error?: string;
+      error_kind?: string;
+      available_bytes: number;
+      needed_bytes?: number;
+    } | null;
+    if (report?.error_kind === "insufficient_disk_space")
+      throw new NoSpace(
+        report.available_bytes,
+        report.needed_bytes ?? undefined,
+        report.error,
+      );
+    return result;
   };
 }
 
@@ -834,7 +878,6 @@ export async function assemble(o: Options, page: CountyPage | null) {
   const keys: string[] = [];
   const fields: Record<string, number> = {};
   let read = 0;
-  let inputBytes = 0;
   for (const key of progress.plan.keys) {
     const s = progress.loans[key];
     const zip = join(o.work, "loans", key, "transformed.zip");
@@ -854,7 +897,6 @@ export async function assemble(o: Options, page: CountyPage | null) {
     else summary.seedless++;
     // hash reads a directory of ZIPs. Include only validated loans in this plan.
     await link(zip, join(county, key + ".zip"));
-    inputBytes += (await stat(zip)).size;
     for (const loan of loanFields(zip)) {
       read++;
       for (const [field, value] of Object.entries(loan))
@@ -867,71 +909,61 @@ export async function assemble(o: Options, page: CountyPage | null) {
   await mkdir(out, { recursive: true });
   if (!keys.length) return { summary, keys, car: null };
 
-  // county/ is hardlinked from loans/; budget for the CAR and exported tables.
-  return withBuildSpace(o.work, inputBytes * 2, o, async () => {
-    const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
-    const run = async (step: string, args: string[]) => {
-      const r = await o.cli(args);
-      if (!r.ok)
-        throw Error(
-          `${step} failed: ` + JSON.stringify(r.report).slice(0, 300),
-        );
-      return r.report;
-    };
-    await run("hash", [
-      "hash",
-      county,
-      "--no-output-zip",
-      "--output-csv",
-      join(out, "hash.csv"),
-      "--output-car",
-      car,
-    ]);
-    await run("validate", [
-      "validate",
-      car,
-      "--output-csv",
-      join(out, "car-validate.csv"),
-    ]);
-    const atlasPage = join(
-      out,
-      "atlas",
-      "counties",
-      o.state,
-      o.county + ".json",
-    );
-    await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
-    if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
-    await run("export-tables", [
-      "export-tables",
-      car,
-      "--output",
-      join(out, "tables"),
-      "--output-json",
-      join(out, "tables-export.json"),
-      "--atlas-page",
-      atlasPage,
-      "--county",
-      o.county,
-      "--state",
-      o.state,
-      "--fips",
-      o.fips,
-    ]);
-    const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
-    const group = updated.groups?.[groupKey(o.dataGroup)];
-    if (!group?.cid)
-      throw Error(`export-tables wrote no ${groupKey(o.dataGroup)} group`);
-    await writeJson(join(out, "summary.json"), summary);
-    return {
-      summary,
-      keys,
-      car,
-      tables: join(out, "tables"),
-      page: updated,
-      group,
-    };
-  });
+  const cli = keepFree(o.cli, o);
+  const car = join(out, `${o.county}-${groupKey(o.dataGroup)}.car`);
+  const run = async (step: string, args: string[]) => {
+    const r = await cli(args);
+    if (!r.ok)
+      throw Error(`${step} failed: ` + JSON.stringify(r.report).slice(0, 300));
+    return r.report;
+  };
+  await run("hash", [
+    "hash",
+    county,
+    "--no-output-zip",
+    "--output-csv",
+    join(out, "hash.csv"),
+    "--output-car",
+    car,
+  ]);
+  await run("validate", [
+    "validate",
+    car,
+    "--output-csv",
+    join(out, "car-validate.csv"),
+  ]);
+  const atlasPage = join(out, "atlas", "counties", o.state, o.county + ".json");
+  await mkdir(join(out, "atlas", "counties", o.state), { recursive: true });
+  if (page) await writeFile(atlasPage, JSON.stringify(page, null, 2) + "\n");
+  await run("export-tables", [
+    "export-tables",
+    car,
+    "--output",
+    join(out, "tables"),
+    "--output-json",
+    join(out, "tables-export.json"),
+    "--atlas-page",
+    atlasPage,
+    "--county",
+    o.county,
+    "--state",
+    o.state,
+    "--fips",
+    o.fips,
+  ]);
+  const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
+  const group = updated.groups?.[groupKey(o.dataGroup)];
+  if (!group?.cid)
+    throw Error(`export-tables wrote no ${groupKey(o.dataGroup)} group`);
+  await writeJson(join(out, "summary.json"), summary);
+  return {
+    summary,
+    keys,
+    car,
+    tables: join(out, "tables"),
+    page: updated,
+    group,
+  };
 }
 
 export type Assembled = Awaited<ReturnType<typeof assemble>>;
