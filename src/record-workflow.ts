@@ -1028,19 +1028,16 @@ async function drainWave(
     planned.some((t) => isOcrTransform(t.transformId, t.publicationGroup)) &&
     planned.some((t) => !isOcrTransform(t.transformId, t.publicationGroup));
   const laneCount: Record<DrainLane, number> = { all: 0, fast: 0, ocr: 0 };
+  const laneStarted: Record<DrainLane, number> = { all: 0, fast: 0, ocr: 0 };
   const released: string[] = [];
-  let started = 0;
   let stop = false;
 
   const processRecord = async (
-    archiveId: string,
-    run: number,
+    job: NonNullable<ReturnType<typeof readJob>>,
     lane: DrainLane,
-    preloaded?: NonNullable<ReturnType<typeof readJob>>,
   ) => {
-    const job = preloaded ?? readJob(db, plan, archiveId, run, stamp());
-    if (!job) return;
     const { record } = job;
+    const { archiveId, runs: run } = record;
     const todo = job.todo.filter((step) => stepInLane(step, lane));
     const outcomes = await Promise.all(
       todo.map((step) =>
@@ -1087,11 +1084,18 @@ async function drainWave(
     ? ["fast", "ocr"]
     : ["all"];
 
+  const laneWant = (lane: DrainLane) => {
+    // While OCR is holding this wave open, let fast work continue draining so
+    // non-OCR transforms never stall at the wave boundary behind slow OCR.
+    const budget =
+      lane === "fast" && laneCount.ocr > 0
+        ? DRAIN_CONCURRENCY
+        : maxRecords - laneStarted[lane];
+    return Math.min(DRAIN_CONCURRENCY - laneCount[lane], budget);
+  };
+
   const fillLane = (lane: DrainLane) => {
-    const want = Math.min(
-      DRAIN_CONCURRENCY - laneCount[lane],
-      maxRecords - started,
-    );
+    const want = laneWant(lane);
     if (stop || signal?.aborted || want <= 0) return;
     const nowAt = stamp();
     for (const { archiveId, runs } of nextRecords(
@@ -1103,28 +1107,24 @@ async function drainWave(
       released,
       lane,
     )) {
-      let preloaded: NonNullable<ReturnType<typeof readJob>> | undefined;
-      if (lane === "ocr") {
-        // Let the fast lane commit non-OCR steps first so slow OCR never holds
-        // up fast outputs on the same record.
-        const job = readJob(db, plan, archiveId, runs, nowAt);
-        if (!job || job.todo.some((s) => stepInLane(s, "fast"))) continue;
-        preloaded = job;
-      }
-      started++;
+      const job = readJob(db, plan, archiveId, runs, nowAt);
+      if (!job) continue;
+      // Let the fast lane commit non-OCR steps first so slow OCR never holds
+      // up fast outputs on the same record.
+      if (lane === "ocr" && job.todo.some((s) => stepInLane(s, "fast")))
+        continue;
+      laneStarted[lane]++;
       laneCount[lane]++;
-      const task = processRecord(archiveId, runs, lane, preloaded).finally(
-        () => {
-          laneCount[lane]--;
-          inFlight.delete(archiveId);
-        },
-      );
+      const task = processRecord(job, lane).finally(() => {
+        laneCount[lane]--;
+        inFlight.delete(archiveId);
+      });
       inFlight.set(archiveId, task);
     }
   };
 
   const fill = () => {
-    if (stop || signal?.aborted || started >= maxRecords) return;
+    if (stop || signal?.aborted || !lanes.some((l) => laneWant(l) > 0)) return;
     if (!isCurrentVersion(db, plan.configCommit)) {
       stop = true;
       return;
@@ -1132,13 +1132,10 @@ async function drainWave(
     for (const lane of lanes) fillLane(lane);
   };
 
-  const hasCapacity = () =>
-    started < maxRecords && lanes.some((l) => laneCount[l] < DRAIN_CONCURRENCY);
-
   try {
     fill();
     while (inFlight.size) {
-      if (!stop && !signal?.aborted && hasCapacity()) {
+      if (!stop && !signal?.aborted && lanes.some((l) => laneWant(l) > 0)) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const poll = new Promise<void>((resolve) => {
           timer = setTimeout(resolve, POLL_MS);
@@ -1157,7 +1154,10 @@ async function drainWave(
     await Promise.allSettled(inFlight.values());
     await deleteReleased();
   }
-  return { processed: started, stop };
+  const processed = hasMixedTransforms
+    ? Math.min(maxRecords, Math.max(laneStarted.fast, laneStarted.ocr))
+    : laneStarted.all;
+  return { processed, stop };
 }
 
 /** Shared feeder preamble; preserves exact journal order for `run` and `drain`. */

@@ -5,7 +5,15 @@ import {
   createWriteStream,
   type BigIntStats,
 } from "node:fs";
-import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -590,6 +598,23 @@ export function createArtifactStore(
     /** The ZIP an interrupted assembly commit already stored, if any. */
     storedAssembledArchive: (p: AssembledArtifactParams) =>
       storedArchive(assembledArtifactKey(p)),
+
+    /** Whether permanent storage already holds any assembled ZIP for this dataset version. */
+    async hasAssembledArchives(
+      p: Pick<AssembledArtifactParams, "fips" | "configCommit" | "datasetId">,
+    ): Promise<boolean> {
+      const dir = dirname(
+        join(
+          config.root,
+          assembledArtifactKey({ ...p, runId: "probe", recordKey: "probe" }),
+        ),
+      );
+      const entries = await readdir(dir).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === "ENOENT") return [];
+        throw e;
+      });
+      return entries.some((name) => name.endsWith(".zip"));
+    },
 
     putAssembledArchive: async (
       p: AssembledArtifactParams,

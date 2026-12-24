@@ -1461,7 +1461,7 @@ test("RecordFeeder/drain polls and picks up newly arriving records while earlier
   assert.equal(n.outputs("Sales History").length, 2);
 });
 
-test("RecordFeeder/drain routes OCR transforms (including group-only matches) through ocrTransformConcurrency with serve disabled, keeps >2*DRAIN_CONCURRENCY fast transforms moving while OCR is held, and honors false opt-out", async (t) => {
+test("RecordFeeder/drain routes OCR transforms (including group-only matches) through ocrTransformConcurrency with serve disabled, keeps >DRAIN_WAVE_RECORDS fast transforms moving while OCR is held, and honors false opt-out", async (t) => {
   const mixedPlan = {
     ...pinalPlan(COMMIT_A),
     dataGroups: ["County", "Tax", "Mortgage"],
@@ -1520,12 +1520,12 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     };
   }
 
-  // 1. > 2 * DRAIN_CONCURRENCY (36) mixed records with ocrTransformConcurrency=1
-  //    and transformConcurrency=2: hold the first group-only Mortgage OCR
-  //    transform and verify ALL 72 fast transforms across all 36 records
+  // 1. > DRAIN_WAVE_RECORDS (205) mixed records with ocrTransformConcurrency=1
+  //    and transformConcurrency=4: hold the first group-only Mortgage OCR
+  //    transform and verify ALL 410 fast transforms across all 205 records
   //    finish while OCR is held, and OCR sets ELEPHANT_CLI_SERVE=0 while
   //    validate and fast transforms do not.
-  const totalRecords = DRAIN_CONCURRENCY * 2 + 4;
+  const totalRecords = DRAIN_WAVE_RECORDS + 5;
   const ocrStarted = Promise.withResolvers<void>();
   const releaseOcr = Promise.withResolvers<void>();
   const fastDone = Promise.withResolvers<void>();
@@ -1558,7 +1558,7 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
       } else {
         activeFast++;
         maxFast = Math.max(maxFast, activeFast);
-        await new Promise((r) => setTimeout(r, 5));
+        await new Promise((r) => setImmediate(r));
       }
     },
     onTransformDone: (transform) => {
@@ -1580,7 +1580,7 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     undefined,
     undefined,
     undefined,
-    { transformConcurrency: 2, ocrTransformConcurrency: 1 },
+    { transformConcurrency: 4, ocrTransformConcurrency: 1 },
   );
   const db = openMigratedCounty(t, root, mixedPlan);
   const rows = countyRows(db);
@@ -1596,15 +1596,15 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
     plan: mixedPlan,
   });
   await ocrStarted.promise;
-  // All fast transforms across all 20 records (> DRAIN_CONCURRENCY) must finish while OCR is held.
   await fastDone.promise;
   assert.equal(maxOcr, 1);
-  assert.equal(maxFast, 2);
+  assert.equal(maxFast, 4);
   releaseOcr.resolve();
   await draining;
+  await drainAll(h);
 
   assert.equal(maxOcr, 1);
-  assert.equal(maxFast, 2);
+  assert.equal(maxFast, 4);
   assert.equal(rows.outputs("County").length, totalRecords);
   assert.equal(rows.outputs("Tax").length, totalRecords);
   assert.equal(rows.outputs("Mortgage").length, totalRecords);

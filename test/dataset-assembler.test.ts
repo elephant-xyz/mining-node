@@ -1419,16 +1419,11 @@ test("DatasetAssembler catches forward and backward equal-length index substitut
 
   // 2. Corrupt or 0-byte truncated consumed archive in permanent storage fails closed.
   for (const badBytes of ["corrupted-permanent-bytes", ""]) {
-    let corruptOnce = true;
     const s2 = await setup(t, {
-      hooks: {
-        beforeRun: async (_service, _key, name) => {
-          if (name !== "commit-page" || !corruptOnce) return;
-          corruptOnce = false;
-          // Let entry check + record 0 pass, then abort before DB commit.
-          s2.node.ownedChecks = 2;
-        },
-      },
+      hooks: beforeCommit(1, async () => {
+        // Let entry check + record 0 pass, then abort before DB commit.
+        s2.node.ownedChecks = 2;
+      }),
     });
     await s2.start(2);
     await s2.drain();
@@ -1452,46 +1447,70 @@ test("DatasetAssembler catches forward and backward equal-length index substitut
     assert.match(s2.dataset().lastError ?? "", /mismatch|conflict|empty/i);
   }
 
-  // 3. First-page partial consumption followed by missing second scratch ZIP
-  //    recovers under the same runId (asm-1) without orphaning asm-1 artifacts.
-  let outDir3 = "";
-  let firstAttempt = true;
-  const s3 = await setup(t, {
-    cli: async (args) => {
-      const report = await joinByParcel(args);
-      outDir3 = cliFlag(args, "--output");
-      return report;
-    },
-    hooks: {
-      beforeRun: async (_service, _key, name) => {
-        if (name !== "commit-page" || !firstAttempt) return;
-        firstAttempt = false;
+  // 3a. First-page partial consumption followed by missing second scratch ZIP
+  //     OR missing index.jsonl recovers under asm-1 without orphaning artifacts.
+  for (const deleteIndex of [false, true]) {
+    let outDir3 = "";
+    const s3 = await setup(t, {
+      cli: async (args) => {
+        const report = await joinByParcel(args);
+        outDir3 = cliFlag(args, "--output");
+        return report;
+      },
+      hooks: beforeCommit(1, async () => {
         // Consume record 0, then abort before record 1 commits.
         s3.node.ownedChecks = 2;
-      },
-    },
+      }),
+    });
+    await s3.start(3);
+    await s3.drain();
+    assert.equal(s3.joined().length, 0);
+    const lines3 = (await readFile(join(outDir3, "index.jsonl"), "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((l) => JSON.parse(l) as IndexLine);
+    await rm(join(outDir3, deleteIndex ? "index.jsonl" : lines3[1].archive));
+    s3.node.ownedChecks = Infinity;
+    await s3.run();
+    await s3.drain();
+    await s3.retryAfter(1000);
+    await s3.retryAfter(1000);
+    assert.equal((await s3.status())?.phase, "done");
+    assert.equal(s3.dataset().attempts, 1);
+    assert.deepEqual([...new Set(s3.joined().map((r) => r.runId))], ["asm-1"]);
+    assert.equal(s3.joined().length, 3);
+    const storedFiles = readdirSync(
+      dirname(join(s3.root, s3.joined()[0].location)),
+    );
+    assert.equal(storedFiles.length, 3, "no orphaned asm-* files in storage");
+  }
+
+  // 3b. First-page SQLite transaction failure after consuming ZIPs preserves
+  //     asm-1 and commits cleanly on retry with zero orphaned files.
+  const s4 = await setup(t, {
+    hooks: beforeCommit(1, async () => {
+      const origTx = s4.db.transaction.bind(s4.db);
+      let failedOnce = false;
+      s4.db.transaction = ((...args: Parameters<typeof origTx>) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw Error("SQLITE_BUSY: database is locked");
+        }
+        return origTx(...args);
+      }) as typeof s4.db.transaction;
+    }),
   });
-  await s3.start(3);
-  await s3.drain();
-  assert.equal(s3.joined().length, 0);
-  // Delete record 1's scratch ZIP so recovery hits ENOENT in loop 1 after
-  // staging record 0 from permanent storage.
-  const lines3 = (await readFile(join(outDir3, "index.jsonl"), "utf8"))
-    .trimEnd()
-    .split("\n")
-    .map((l) => JSON.parse(l) as IndexLine);
-  await rm(join(outDir3, lines3[1].archive));
-  s3.node.ownedChecks = Infinity;
-  await s3.run();
-  await s3.drain();
-  await s3.retryAfter(1000);
-  await s3.retryAfter(1000);
-  assert.equal((await s3.status())?.phase, "done");
-  assert.equal(s3.dataset().attempts, 1);
-  assert.deepEqual([...new Set(s3.joined().map((r) => r.runId))], ["asm-1"]);
-  assert.equal(s3.joined().length, 3);
-  const storedFiles = readdirSync(
-    dirname(join(s3.root, s3.joined()[0].location)),
+  await s4.start(3);
+  await s4.drain();
+  assert.equal(s4.joined().length, 0);
+  await s4.retryAfter(1000);
+  assert.equal((await s4.status())?.phase, "done");
+  assert.equal(s4.dataset().attempts, 1);
+  assert.equal(s4.node.joins, 1);
+  assert.deepEqual([...new Set(s4.joined().map((r) => r.runId))], ["asm-1"]);
+  assert.equal(s4.joined().length, 3);
+  assert.equal(
+    readdirSync(dirname(join(s4.root, s4.joined()[0].location))).length,
+    3,
   );
-  assert.equal(storedFiles.length, 3, "no orphaned asm-* files in storage");
 });

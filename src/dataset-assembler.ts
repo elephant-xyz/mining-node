@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { constants as fsConstants, createReadStream } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -262,43 +262,93 @@ async function readIndexLinesPage(
   indexPath: string,
   start: number,
   limit: number,
+  verify?: { bytes?: number; sha256?: string },
 ): Promise<{
   records: AssemblyIndexRecord[];
   nextByteOffset: number;
   eof: boolean;
 }> {
-  const { size } = await stat(indexPath);
-  if (start >= size) return { records: [], nextByteOffset: size, eof: true };
-  const records: AssemblyIndexRecord[] = [];
-  let consumed = start;
-  let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-  const stream = createReadStream(indexPath, { start });
+  let fh;
   try {
+    fh = await open(
+      indexPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP")
+      throw Error("Missing or unsafe assembly index.jsonl");
+    throw e;
+  }
+  const hash = verify?.sha256 ? createHash("sha256") : null;
+  const stream = createReadStream(indexPath, {
+    fd: fh,
+    autoClose: false,
+    start: hash ? 0 : start,
+  });
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw Error("Missing or unsafe assembly index.jsonl");
+    if (verify?.bytes !== undefined && st.size !== verify.bytes)
+      throw Error(
+        `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${st.size}`,
+      );
+    const size = st.size;
+    if (!hash && start >= size)
+      return { records: [], nextByteOffset: size, eof: true };
+    const rawLines: string[] = [];
+    let pos = hash ? 0 : start;
+    let consumed = start;
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     for await (const raw of stream) {
       const chunk = raw as Buffer;
-      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-      let off = 0;
-      for (
-        let nl: number;
-        records.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
-        off = nl + 1
-      ) {
-        records.push(
-          parseAssemblyIndexLine(buf.subarray(off, nl).toString("utf8")),
-        );
-        consumed += nl - off + 1;
+      if (hash) hash.update(chunk);
+      const chunkEnd = pos + chunk.length;
+      if (rawLines.length < limit && chunkEnd > start) {
+        const slice = pos < start ? chunk.subarray(start - pos) : chunk;
+        const buf = carry.length ? Buffer.concat([carry, slice]) : slice;
+        let off = 0;
+        for (
+          let nl: number;
+          rawLines.length < limit && (nl = buf.indexOf(0x0a, off)) !== -1;
+          off = nl + 1
+        ) {
+          rawLines.push(buf.subarray(off, nl).toString("utf8"));
+          consumed += nl - off + 1;
+        }
+        if (rawLines.length >= limit) {
+          carry = Buffer.alloc(0);
+          if (!hash) break;
+        } else {
+          carry = Buffer.from(buf.subarray(off));
+          if (carry.length > MAX_INDEX_LINE_BYTES)
+            throw Error("Assembly index.jsonl line exceeds maximum length");
+        }
       }
-      if (records.length >= limit)
-        return { records, nextByteOffset: consumed, eof: consumed >= size };
-      carry = Buffer.from(buf.subarray(off));
-      if (carry.length > MAX_INDEX_LINE_BYTES)
-        throw Error("Assembly index.jsonl line exceeds maximum length");
+      pos = chunkEnd;
     }
-    if (carry.length)
-      records.push(parseAssemblyIndexLine(carry.toString("utf8")));
-    return { records, nextByteOffset: size, eof: true };
+    if (hash) {
+      if (verify?.bytes !== undefined && pos !== verify.bytes)
+        throw Error(
+          `Assembly index.jsonl size mismatch: expected ${verify.bytes}, got ${pos}`,
+        );
+      if (hash.digest("hex") !== verify!.sha256)
+        throw Error("Assembly index.jsonl digest mismatch before commit");
+    }
+    if (start >= pos) return { records: [], nextByteOffset: pos, eof: true };
+    if (rawLines.length < limit && carry.length) {
+      rawLines.push(carry.toString("utf8"));
+      consumed = pos;
+    }
+    const nextByteOffset = rawLines.length >= limit ? consumed : pos;
+    return {
+      records: rawLines.map(parseAssemblyIndexLine),
+      nextByteOffset,
+      eof: nextByteOffset >= pos,
+    };
   } finally {
     stream.destroy();
+    await fh.close();
   }
 }
 
@@ -914,30 +964,11 @@ export function datasetAssembler(deps: {
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
                 const staged: StagedCommitItem[] = [];
                 try {
-                  const indexPath = join(outDir, "index.jsonl");
-                  const idxStat = await lstat(indexPath).catch(() => null);
-                  if (!idxStat || idxStat.isSymbolicLink() || !idxStat.isFile())
-                    throw Error("Missing or unsafe assembly index.jsonl");
-                  if (
-                    job!.indexBytes !== undefined &&
-                    idxStat.size !== job!.indexBytes
-                  )
-                    throw Error(
-                      `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
-                    );
-                  if (job!.indexSha256) {
-                    const actualIdx = await hashStream(
-                      createReadStream(indexPath),
-                    );
-                    if (actualIdx.sha256 !== job!.indexSha256)
-                      throw Error(
-                        "Assembly index.jsonl digest mismatch before commit",
-                      );
-                  }
                   page = await readIndexLinesPage(
-                    indexPath,
+                    join(outDir, "index.jsonl"),
                     job!.commitOffset,
                     PAGE_SIZE,
+                    { bytes: job!.indexBytes, sha256: job!.indexSha256 },
                   );
                   if (
                     page.eof &&
@@ -1057,52 +1088,57 @@ export function datasetAssembler(deps: {
                   lastError: _error,
                   ...rest
                 } = job!;
-                db.transaction((tx) => {
-                  if (!isCurrentVersion(tx, plan.configCommit))
-                    throw new AssignmentAborted("Configuration changed");
-                  // Read again: the county may have got more of them.
-                  const { transforms } = tx
-                    .select({ transforms: datasets.transforms })
-                    .from(datasets)
-                    .where(thisDataset)
-                    .get()!;
-                  for (const record of joined) {
-                    tx.insert(records).values(record).run();
-                    for (const target of transforms)
-                      tx.insert(steps)
-                        .values({
-                          archiveId: record.archiveId,
-                          configCommit: plan.configCommit,
-                          ...buildConsumer(
-                            { kind: "transform", datasetId, ...target },
-                            storedAt,
-                          ),
-                        })
-                        .run();
-                  }
-                  tx.update(datasets)
-                    .set({
-                      job: {
-                        ...rest,
-                        phase: page.eof ? "ack" : "commit",
-                        commitOffset: page.nextByteOffset,
-                        committedRecords:
-                          rest.committedRecords + page.records.length,
+                try {
+                  db.transaction((tx) => {
+                    if (!isCurrentVersion(tx, plan.configCommit))
+                      throw new AssignmentAborted("Configuration changed");
+                    // Read again: the county may have got more of them.
+                    const { transforms } = tx
+                      .select({ transforms: datasets.transforms })
+                      .from(datasets)
+                      .where(thisDataset)
+                      .get()!;
+                    for (const record of joined) {
+                      tx.insert(records).values(record).run();
+                      for (const target of transforms)
+                        tx.insert(steps)
+                          .values({
+                            archiveId: record.archiveId,
+                            configCommit: plan.configCommit,
+                            ...buildConsumer(
+                              { kind: "transform", datasetId, ...target },
+                              storedAt,
+                            ),
+                          })
+                          .run();
+                    }
+                    tx.update(datasets)
+                      .set({
+                        job: {
+                          ...rest,
+                          phase: page.eof ? "ack" : "commit",
+                          commitOffset: page.nextByteOffset,
+                          committedRecords:
+                            rest.committedRecords + page.records.length,
+                          updatedAt: storedAt,
+                        },
                         updatedAt: storedAt,
-                      },
-                      updatedAt: storedAt,
-                      ...(page.eof && {
-                        status: "completed" as const,
-                        lastError: null,
-                        completedAt: storedAt,
-                      }),
-                    })
-                    .where(thisDataset)
-                    .run();
-                });
-                // Restate goes on from this page even if a power cut undoes it
-                // here. Its records would be lost once the inputs are deleted.
-                syncCountyDb(db);
+                        ...(page.eof && {
+                          status: "completed" as const,
+                          lastError: null,
+                          completedAt: storedAt,
+                        }),
+                      })
+                      .where(thisDataset)
+                      .run();
+                  });
+                  // Restate goes on from this page even if a power cut undoes it
+                  // here. Its records would be lost once the inputs are deleted.
+                  syncCountyDb(db);
+                } catch (e) {
+                  if (e instanceof AssignmentAborted) throw e;
+                  return { storageError: errText(e), consumed };
+                }
                 return { stored: page.records.length };
               },
             );
@@ -1124,22 +1160,31 @@ export function datasetAssembler(deps: {
             if (err !== undefined) {
               const consumed =
                 commitRes.outcome === "ok" && Boolean(commitRes.value.consumed);
-              // Ask the table: a crash can leave stored records that the job
-              // does not count yet, and a new run would join them again.
-              const anyStored = await ctx.run("any-stored", async () =>
-                consumed
+              // Ask the table and permanent storage: a crash or rollback after
+              // consuming ZIPs can leave stored files with zero DB rows yet.
+              const anyStored = await ctx.run("any-stored", async () => {
+                if (consumed) return 1;
+                if (
+                  db
+                    .$count(
+                      records,
+                      and(
+                        is(records.datasetId, datasetId),
+                        is(records.configCommit, plan.configCommit),
+                        is(records.runId, runId),
+                      ),
+                    )
+                    .sync() > 0
+                )
+                  return 1;
+                return (await deps.artifacts.hasAssembledArchives({
+                  fips: plan.fips,
+                  configCommit: joinedBy,
+                  datasetId,
+                }))
                   ? 1
-                  : db
-                      .$count(
-                        records,
-                        and(
-                          is(records.datasetId, datasetId),
-                          is(records.configCommit, plan.configCommit),
-                          is(records.runId, runId),
-                        ),
-                      )
-                      .sync(),
-              );
+                  : 0;
+              });
               if (!anyStored) return void (await failAttempt(err));
               if (storageErr !== undefined) return void (await retryPage(err));
               if (!job.scratchFailed) {
