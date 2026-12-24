@@ -30,6 +30,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   Blocked,
+  uploadGroupArtifacts,
   groupKey,
   short,
   writeJson,
@@ -275,32 +276,6 @@ export function formatGroupPr(o: {
       : []),
   ].join("\n");
   return { title, body };
-}
-
-export async function uploadGroupArtifacts(o: {
-  cli: Cli;
-  car: string;
-  tablesDir: string;
-  outDir: string;
-  beforeUpload?: () => Promise<void>;
-}) {
-  // The target comes from the node's environment: the node's own Kubo at
-  // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
-  // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
-  for (const [kind, file] of [
-    ["car", o.car],
-    ["tables", o.tablesDir],
-  ]) {
-    await o.beforeUpload?.();
-    const res = await o.cli([
-      "upload",
-      file,
-      "--output-json",
-      join(o.outDir, `upload-${kind}.json`),
-    ]);
-    if (!res.ok)
-      throw Error(`upload of the ${kind} failed: ` + short(res.report));
-  }
 }
 
 async function readState(work: string) {
@@ -583,6 +558,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   }
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
   await uploadGroupArtifacts({
+    context: o.county + "." + key,
     cli: o.cli,
     car,
     tablesDir,

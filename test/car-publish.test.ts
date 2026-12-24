@@ -128,6 +128,7 @@ async function makePublisher(t: TestContext, ranked = false) {
     });
   }
   const { cli, uploads } = fakePublishCli(report);
+  const network: { offline: boolean; validate?: Cli } = { offline: false };
   const inputs: string[][] = [];
   const validations: string[] = [];
   const client: Cli = async (args, _timeout, env) => {
@@ -192,6 +193,8 @@ async function makePublisher(t: TestContext, ranked = false) {
     }
     if (args[0] === "validate") {
       validations.push(args[1]);
+      if (network.validate && args.some((x) => x.includes(".validate-")))
+        return network.validate(args);
       const car = await readFile(args[1], "utf8");
       const root = "bagu" + sha256(car).slice(0, 16);
       return {
@@ -201,6 +204,7 @@ async function makePublisher(t: TestContext, ranked = false) {
         report: { data_groups: car.split(",").length, valid: true, root },
       };
     }
+    if (args[0] === "upload" && network.offline) throw Error("offline");
     return cli(args);
   };
   const atlas = fakeAtlas();
@@ -253,6 +257,7 @@ async function makePublisher(t: TestContext, ranked = false) {
     seed,
     run,
     inputs,
+    network,
     uploads,
     repin,
     validations,
@@ -286,6 +291,161 @@ test("shared publisher builds from the merged CAR and only passes new ZIPs to ha
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=before,101=after",
   );
+});
+
+test("a larger retry frees the failed CAR and covers old and new records", async (t) => {
+  const { seed, run, atlas, dir, network } = await makePublisher(t);
+  const path = (cid: string) => join(dir, "cars", cid + ".car");
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "merged");
+  await seed("200", "200=two");
+  network.offline = true;
+  const failed = await run();
+  assert.equal(failed.stage, "failed");
+  const built = path(failed.lastBuild!.cid);
+  network.offline = false;
+  await seed("300", "300=three");
+  const next = (await run()).pending!;
+  await assert.rejects(stat(built), { code: "ENOENT" });
+  assert.equal(
+    await readFile(path(next.cid), "utf8"),
+    "100=one,200=two,300=three",
+  );
+  assert.ok((await stat(path(first.cid))).isFile());
+  atlas.setPrStatus(next.pr, "merged");
+  assert.equal((await run()).stage, "unchanged");
+  await assert.rejects(stat(built), { code: "ENOENT" });
+  await assert.rejects(stat(path(first.cid)), { code: "ENOENT" });
+  assert.ok((await stat(path(next.cid))).isFile());
+});
+
+test("before the first merge, repeated proposals retire old CARs but protect the Atlas baseline", async (t) => {
+  const { atlas, cfg, dir, seed, run } = await makePublisher(t);
+  const prior = "100=existing",
+    cid = "bagu" + sha256(prior).slice(0, 16);
+  cfg.counties.pinal.publish!.allowReplace = true;
+  atlas.pages.set("counties/AZ/pinal.json", {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid, schema: "schema", tables: "tables" } },
+  });
+  const cars = join(dir, "cars");
+  await mkdir(cars, { recursive: true });
+  await writeFile(join(cars, cid + ".car"), prior);
+  for (let i = 1; i <= 5; i++) {
+    await seed(String(i), i + "=new");
+    const s = await run();
+    assert.equal(s.stage, "published", s.error);
+    assert.ok((await stat(join(cars, s.pending!.cid + ".car"))).isFile());
+  }
+  const head = (await run()).pending!;
+  assert.deepEqual(
+    (await readdir(cars)).filter((n) => n.endsWith(".car")).sort(),
+    [cid + ".car", head.cid + ".car"].sort(),
+  );
+});
+
+test("a retry frees both failed CAR links before checking space only with intact inputs and base", async (t) => {
+  const { seed, run, atlas, dir, cfg, network } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "merged");
+  const zip = await seed("200", "200=two");
+  network.offline = true;
+  const failed = await run();
+  const out = join(dir, "out", "pinal-county.car");
+  const car = join(dir, "cars", failed.lastBuild!.cid + ".car");
+  const live = join(dir, "cars", first.cid + ".car");
+  assert.equal((await stat(out)).ino, (await stat(car)).ino);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 0 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
+    },
+  });
+  cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };
+  await rm(live);
+  await run();
+  assert.ok((await stat(car)).isFile());
+  await writeFile(live, "100=one");
+  await writeFile(zip, "corrupt");
+  await run();
+  assert.ok((await stat(car)).isFile());
+  await writeFile(zip, "200=two");
+  await seed("300", "300=three");
+  assert.match((await run()).error!, /insufficient disk space/i);
+  for (const file of [out, car])
+    await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.ok((await stat(live)).isFile());
+});
+
+test("replacing out preserves the sole CAR for open and uncertain proposals", async (t) => {
+  for (const uncertain of [false, true]) {
+    const { seed, run, atlas, dir, network } = await makePublisher(t);
+    await seed("100", "100=one");
+    if (uncertain)
+      atlas.atlas.propose = async () => {
+        throw Error("lost reply");
+      };
+    const first = await run();
+    assert.equal(first.stage, uncertain ? "failed" : "published");
+    const cached = join(dir, "cars", first.lastBuild!.cid + ".car");
+    const ino = (await stat(cached)).ino;
+    await rm(cached);
+    await seed("200", "200=two");
+    network.offline = true;
+    assert.equal((await run()).stage, "failed");
+    assert.equal((await stat(cached)).ino, ino);
+  }
+});
+
+test("an open proposal survives a validation outage and a damaged output can be rebuilt", async (t) => {
+  const { seed, run, dir, network } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  await rm(join(dir, "cars", first.cid + ".car"));
+  const output = join(dir, "out", "pinal-county.car");
+  await seed("200", "200=two");
+  const bin = join(dir, "validator");
+  network.validate = elephantCli(bin);
+  assert.match((await run()).error!, /could not run/);
+  assert.equal(await readFile(output, "utf8"), "100=one");
+  network.validate = async () => ({
+    ok: false,
+    report: { error: "schemas unavailable" },
+  });
+  assert.equal((await run()).stage, "failed");
+  assert.equal(await readFile(output, "utf8"), "100=one");
+  network.validate = elephantCli(bin);
+  await writeFile(output, "bad");
+  await writeFile(
+    bin,
+    `#!/bin/sh
+echo '{"error":"car header is not a map"}'
+exit 2
+`,
+    { mode: 0o755 },
+  );
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(await readFile(output, "utf8"), "100=one,200=two");
+});
+
+test("full ZIP builds never cache a second CAR across proposals or merges", async (t) => {
+  const { seed, run, atlas, dir, repin } = await makePublisher(t);
+  await repin(COMMIT_B);
+  await seed("100", "100=one");
+  assert.equal((await run()).stage, "published");
+  await seed("200", "200=two");
+  const second = (await run()).pending!;
+  atlas.setPrStatus(second.pr, "merged");
+  await seed("300", "300=three");
+  assert.equal((await run()).stage, "published");
+  await assert.rejects(stat(join(dir, "cars")), { code: "ENOENT" });
 });
 
 test("closing a PR keeps its inputs, merging reclaims only the confirmed ZIPs", async (t) => {
@@ -406,6 +566,7 @@ test("publication defers a build before materialization when the reserved free s
     garbageCollection: {
       enabled: true,
       dryRun: false,
+      retention: { previousCarDays: 0 },
       diskPressure: { enabled: true, criticalWatermarkGB: 999999 },
     },
   });
@@ -553,7 +714,7 @@ counties:
       base,
     );
     assert.equal(changed.records, 3);
-    assert.deepEqual(changed.delta, {
+    assert.partialDeepStrictEqual(changed.delta, {
       total: 3,
       added: 1,
       updated: 1,

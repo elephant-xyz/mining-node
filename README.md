@@ -738,7 +738,7 @@ garbageCollection:
     abandonedScratchHours: 24
     temporaryFilesHours: 24
     adoptedLegacyHours: 24
-    previousCarDays: 3
+    previousCarDays: 0
     logsDays: 7
     cliVersions: 2
     nodeVersions: 2
@@ -782,7 +782,7 @@ Remove any experimental `publish.carBaseline.identity` settings from the county'
 
 The CLI reconstructs a temporary identity index from a verified DataGroupIndex v2 CAR. It merges new and replacement records and emits a complete CAR and regenerated tables. The node checks the reported base CID, identity fields, counts and output root before proposing the result. An authorized takeover of an existing Atlas group starts from its current CID. A missing or corrupt local CAR requires a verified copy from the IPFS gateway. A mismatch with the previously confirmed Atlas head stops publication.
 
-Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The catalog tracks publication attempts and handoffs, including the proof that a particular set of inputs produced a confirmed root. On a subsequent live publisher pass, only an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its validated transform ZIPs and adopted copies. Older CARs become eligible after the configured grace period, measured from when they are first superseded. The publisher handles retirement under its group lock, separately from the scheduled sweep. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
+Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The catalog tracks publication attempts and handoffs, including the proof that a particular set of inputs produced a confirmed root. On a subsequent live publisher pass, only an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its validated transform ZIPs and adopted copies. By default the publisher removes superseded CARs on the first pass that verifies the merged replacement. Set `previousCarDays` above zero to keep them for that many days after retirement. The publisher handles retirement under its group lock, separately from the scheduled sweep. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
 
 After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. After a change of the pin the publisher reads the county's list of outputs again, and the newest output of each record counts, whichever version made it. If a changed output's ZIP is missing, the publisher blocks. Restore the exact archive or make the record again before retrying. Test identity choices in a dry run before enabling live publication.
 

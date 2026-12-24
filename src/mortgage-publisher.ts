@@ -27,6 +27,7 @@ import {
   readLast,
   writeJson,
   Blocked,
+  publishTimeouts,
   type AtlasClient,
   type Cli,
   type Last,
@@ -329,11 +330,7 @@ export function mortgagePublisher(deps: {
 
   const publisher = r.object({
     name: "MortgagePublisher",
-    options: {
-      // OCR of a chunk of loans or the county hash can run for many minutes.
-      inactivityTimeout: { minutes: 30 },
-      abortTimeout: { hours: 2 },
-    },
+    options: publishTimeouts,
     handlers: {
       status: r.handlers.object.shared(
         async (ctx: r.ObjectSharedContext) =>
