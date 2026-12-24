@@ -1145,10 +1145,9 @@ export function localCliFailure(label: string, report: unknown, limit = 4096) {
   return detail.slice(0, 300);
 }
 
-// A single durable step can upload both files in sequence, after dozens of large
-// uploads ahead of it in the queue.
+// A single durable step can upload both files in sequence, plus queue and build time.
 export const publishTimeouts = {
-  inactivityTimeout: { days: 3 },
+  inactivityTimeout: { hours: 14 },
   abortTimeout: { hours: 2 },
 };
 
