@@ -23,7 +23,7 @@ import {
   DRAIN_WAVE_RECORDS,
   nextRecords,
 } from "../src/record-workflow.ts";
-import { CliTransportError } from "../src/cli-serve.ts";
+import { cliError, CliTransportError } from "../src/cli-serve.ts";
 import {
   transformCli,
   outcome,
@@ -63,6 +63,7 @@ async function pinal(
   cli: Cli,
   hooks?: HarnessHooks,
   nodeConfig?: Record<string, unknown>,
+  cliVersion?: string,
 ) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "record-workflow-");
@@ -76,6 +77,7 @@ async function pinal(
     undefined,
     undefined,
     nodeConfig,
+    cliVersion,
   );
   const db = openMigratedCounty(t, root, plan);
   const rows = countyRows(db);
@@ -1930,4 +1932,465 @@ test("nextRecords reuses cached prepared SQLite statements per DB instance acros
     0,
     `expected 0 new prepare() calls after warm-up, got ${prepare.mock.callCount()}`,
   );
+});
+
+type CombinedSuccessReport = Record<string, unknown> & {
+  validation?: Record<string, unknown>;
+};
+
+const combinedOkReport = (
+  inputZip: string,
+  outputZip: string,
+  transform: string,
+  env?: NodeJS.ProcessEnv,
+): CombinedSuccessReport => ({
+  ...fakeTransformReport(pinalMeta(transform, env)).report,
+  input_zip: inputZip,
+  output_zip: outputZip,
+  files: ["data/record.json"],
+  validation: { valid: true, data_groups: 1, error_count: 0, errors: [] },
+});
+
+test("combined transform --validate runs in one CLI call on elephant-cli >= 2.18.0 without validate.csv and rejects missing or non-passing validation blocks", async (t) => {
+  const badSuccess: Record<string, (r: CombinedSuccessReport) => void> = {
+    MISSING_VALIDATION: (r) => {
+      delete r.validation;
+    },
+    ZERO_GROUPS: (r) => {
+      r.validation!.data_groups = 0;
+    },
+    EXIT0_INVALID_PII: (r) => {
+      r.validation = {
+        valid: false,
+        data_groups: 1,
+        error_count: 1,
+        errors: [{ current_value: "John Doe Secret" }],
+      };
+    },
+    MISSING_INPUT_ZIP: (r) => {
+      delete r.input_zip;
+    },
+  };
+  for (const version of ["2.18.0", "2.18.0-local"]) {
+    const invocations: string[][] = [];
+    const cli: Cli = async (args, _timeout, env) => {
+      invocations.push([...args]);
+      if (args[0] === "validate")
+        throw Error("standalone validate must not be called on >= 2.18.0");
+      assert.equal(args[0], "transform");
+      assert.ok(args.includes("--validate"), "expected --validate flag");
+      const inputZip = cliFlag(args, "--input-zip");
+      const outputZip = cliFlag(args, "--output-zip");
+      const transform = cliFlag(args, "--transform");
+      const row = await readFile(inputZip, "utf8");
+      await writeFile(outputZip, `tx:${transform}:${row}`);
+      const report = combinedOkReport(inputZip, outputZip, transform, env);
+      if (transform === "tax") badSuccess[row]?.(report);
+      return { ok: true, report };
+    };
+
+    const n = await pinal(t, cli, undefined, undefined, version);
+    const badNames = Object.keys(badSuccess);
+    const [okId, ...badIds] = await n.seed(["P-1", ...badNames]);
+
+    await n.drain();
+
+    assert.ok(
+      invocations.every(
+        (a) =>
+          a[0] === "transform" &&
+          a.includes("--validate") &&
+          !a.includes("--output-csv"),
+      ),
+      "every CLI call must be combined transform --validate without --output-csv",
+    );
+    // P-1 completes in 3 combined calls (1 per transform, 0 validate calls).
+    assert.equal(n.step(okId, "county").status, "completed");
+    assert.equal(n.step(okId, "tax").status, "completed");
+    assert.equal(n.step(okId, "sales_history").status, "completed");
+    const taxOut = n.outputs("Tax").find(from(okId))!;
+    assert.equal(taxOut.cliVersion, version);
+    assert.equal(
+      taxOut.scriptPath,
+      "states/AZ/Pinal/transforms/tax/handler.js",
+    );
+    // Missing, incomplete, or non-passing validation blocks on exit 0 must never be stored or leak PII.
+    for (const [i, name] of badNames.entries()) {
+      const badTax = n.step(badIds[i], "tax");
+      assert.equal(badTax.status, "rejected", name);
+      assert.equal(badTax.reason, "RETRY_EXHAUSTED", name);
+      assert.equal(badTax.unknownAttempts, 3, name);
+      assert.doesNotMatch(badTax.lastError!, /John Doe/, name);
+      assert.equal(n.outputs("Tax").find(from(badIds[i])), undefined, name);
+    }
+  }
+});
+
+test("combined transform --validate maps genuine invalid output identically to standalone validate and rejects malformed failure reports without leaking PII", async (t) => {
+  type CombinedReport = Record<string, unknown> & {
+    script: Record<string, unknown>;
+    validation: Record<string, unknown>;
+  };
+  const invalidReport = (
+    inputZip: string,
+    transform: string,
+    env?: NodeJS.ProcessEnv,
+  ): CombinedReport => ({
+    // Put validation first so unredacted JSON.stringify().slice(0, 300) would expose current_value.
+    validation: {
+      valid: false,
+      data_groups: 1,
+      error_count: 2,
+      errors: [
+        {
+          current_value: "John Doe Secret",
+          property_cid: "bafkprop",
+          data_group_cid: "bafkgroup",
+          file_path: "data/property.json",
+          error_path: "/property_type",
+          error_message: "invalid enum value",
+        },
+      ],
+    },
+    ...fakeTransformReport(pinalMeta(transform, env)).report,
+    input_zip: inputZip,
+  });
+
+  const malformed: Record<
+    string,
+    (r: CombinedReport, outputZip: string) => unknown
+  > = {
+    "error_count zero": (r) => {
+      r.validation.error_count = 0;
+    },
+    "validation error field": (r) => {
+      r.validation.error = "schema load failed";
+    },
+    "missing mode": (r) => {
+      delete r.mode;
+    },
+    "missing input_zip": (r) => {
+      delete r.input_zip;
+    },
+    "wrong input_zip": (r) => {
+      r.input_zip = "/wrong/input.zip";
+    },
+    "wrong commit": (r) => {
+      r.script.commit = COMMIT_B;
+    },
+    "output_zip in report": (r, outputZip) => {
+      r.output_zip = outputZip;
+    },
+    "array-shaped report with PII": () => [
+      { current_value: "John Doe Secret" },
+    ],
+    "output zip written on disk": async (_r, outputZip) => {
+      await writeFile(outputZip, "unexpected-invalid-zip");
+    },
+  };
+
+  let validateCalls = 0;
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") {
+      validateCalls++;
+      return validateOk();
+    }
+    assert.equal(args[0], "transform");
+    assert.ok(args.includes("--validate"));
+    const inputZip = cliFlag(args, "--input-zip");
+    const outputZip = cliFlag(args, "--output-zip");
+    const transform = cliFlag(args, "--transform");
+    const row = await readFile(inputZip, "utf8");
+    if (transform === "tax" && (row === "GENUINE_INVALID" || malformed[row])) {
+      const base = invalidReport(inputZip, transform, env);
+      const replaced = await malformed[row]?.(base, outputZip);
+      const report = replaced ?? base;
+      // Verify the unredacted fixture would expose PII within the 300-char limit.
+      assert.match(JSON.stringify(report).slice(0, 300), /John Doe/);
+      return { ok: false, report };
+    }
+    await writeFile(outputZip, `tx:${transform}:${row}`);
+    return {
+      ok: true,
+      report: combinedOkReport(inputZip, outputZip, transform, env),
+    };
+  };
+
+  const n = await pinal(t, cli, undefined, undefined, "2.18.0");
+  const badNames = Object.keys(malformed);
+  const [genuineId, ...badIds] = await n.seed(["GENUINE_INVALID", ...badNames]);
+
+  await n.drain();
+
+  assert.equal(validateCalls, 0);
+  const genuine = n.step(genuineId, "tax");
+  assert.equal(genuine.status, "rejected");
+  assert.equal(genuine.reason, "VALIDATION_FAILED");
+  assert.equal(
+    genuine.lastError,
+    "validate failed: valid=false error_count=2 data_groups=1",
+  );
+  assert.doesNotMatch(genuine.lastError!, /John Doe/);
+  assert.equal(genuine.attempts, 1);
+  assert.equal(genuine.unknownAttempts, null);
+  assert.equal(genuine.completedAt, null);
+  assert.equal(n.outputs("Tax").length, 0);
+  assert.equal(n.outputs("County").length, 1 + badNames.length);
+
+  for (const [i, name] of badNames.entries()) {
+    const step = n.step(badIds[i], "tax");
+    assert.equal(step.status, "rejected", name);
+    assert.equal(step.reason, "RETRY_EXHAUSTED", name);
+    assert.equal(step.unknownAttempts, 3, name);
+    assert.doesNotMatch(step.lastError!, /John Doe/, name);
+  }
+});
+
+test("combined transform --validate preserves manifest outcomes and retries dependency_unavailable without burning unknownAttempts", async (t) => {
+  let retries = 0;
+  let depThrown = 0;
+  let depReport = 0;
+  let validateCalls = 0;
+  const cli: Cli = async (args, _timeout, env) => {
+    if (args[0] === "validate") {
+      validateCalls++;
+      return validateOk();
+    }
+    assert.ok(args.includes("--validate"));
+    const transform = cliFlag(args, "--transform");
+    const inputZip = cliFlag(args, "--input-zip");
+    const outputZip = cliFlag(args, "--output-zip");
+    const row = await readFile(inputZip, "utf8");
+    if (transform === "sales_history")
+      return outcome(args, "skipped", "NO_QUALIFYING_SALE");
+    if (transform === "tax" && row === "P-REJECT")
+      return outcome(args, "rejected", "NO_HOUSE_NUMBER");
+    if (transform === "tax" && row === "P-BLOCK")
+      return outcome(args, "blocked", "INCOMPATIBLE_HANDLER");
+    if (transform === "county" && row === "P-RETRY" && retries++ < 2)
+      return outcome(args, "retryable", "TEMPORARY_UNAVAILABLE");
+    if (transform === "county" && row === "DEP_THROWN" && depThrown++ < 4) {
+      throw cliError("elephant-cli transform could not run: schema down", {
+        error: "schema cache unreachable",
+        error_kind: "dependency_unavailable",
+      });
+    }
+    if (transform === "county" && row === "DEP_REPORT" && depReport++ < 4) {
+      return {
+        ok: false,
+        report: {
+          error: "schema cache unreachable",
+          error_kind: "dependency_unavailable",
+        },
+      };
+    }
+    if (transform === "county" && row === "PLAIN_CRASH") {
+      throw cliError("elephant-cli transform could not run: internal crash", {
+        error: "unexpected internal crash",
+      });
+    }
+    await writeFile(outputZip, `tx:${transform}:${row}`);
+    return {
+      ok: true,
+      report: combinedOkReport(inputZip, outputZip, transform, env),
+    };
+  };
+
+  const n = await pinal(t, cli, undefined, undefined, "2.18.0");
+  const [retryId, rejectId, blockId, depThrownId, depReportId, crashId] =
+    await n.seed([
+      "P-RETRY",
+      "P-REJECT",
+      "P-BLOCK",
+      "DEP_THROWN",
+      "DEP_REPORT",
+      "PLAIN_CRASH",
+    ]);
+
+  await n.feed();
+
+  assert.equal(validateCalls, 0);
+  assert.equal(n.step(retryId, "county").status, "completed");
+  assert.equal(n.step(retryId, "county").attempts, 3);
+  assert.equal(n.step(rejectId, "tax").status, "rejected");
+  assert.equal(n.step(rejectId, "tax").reason, "NO_HOUSE_NUMBER");
+  assert.equal(n.step(blockId, "tax").status, "blocked");
+  assert.equal(n.step(blockId, "tax").reason, "INCOMPATIBLE_HANDLER");
+  assert.equal(n.step(retryId, "sales_history").status, "skipped");
+  assert.equal(n.step(retryId, "sales_history").reason, "NO_QUALIFYING_SALE");
+  for (const id of [depThrownId, depReportId]) {
+    const step = n.step(id, "county");
+    assert.equal(step.status, "completed");
+    assert.equal(step.attempts, 5);
+    assert.equal(step.unknownAttempts, null);
+  }
+  const crashed = n.step(crashId, "county");
+  assert.equal(crashed.status, "rejected");
+  assert.equal(crashed.reason, "RETRY_EXHAUSTED");
+  assert.equal(crashed.unknownAttempts, 3);
+});
+
+test("elephant-cli < 2.18.0 falls back cleanly to two-step transform + validate without extra failed attempts", async (t) => {
+  for (const version of ["2.17.3", "2.17.3-local", "2.18.0-rc.1-local"]) {
+    const invocations: string[][] = [];
+    const cli: Cli = async (args, _timeout, env) => {
+      invocations.push([...args]);
+      if (args[0] === "validate") {
+        assert.ok(cliFlag(args, "--output-csv").endsWith("validate.csv"));
+        const body = await readFile(args[1], "utf8");
+        if (body === "tx:tax:P-INVALID")
+          return { ok: false, report: { ...invalid, error_count: 2 } };
+        return validateOk();
+      }
+      assert.equal(args[0], "transform");
+      assert.equal(
+        args.includes("--validate"),
+        false,
+        `must not pass --validate to ${version}`,
+      );
+      const transform = cliFlag(args, "--transform");
+      const row = await readFile(cliFlag(args, "--input-zip"), "utf8");
+      await writeFile(cliFlag(args, "--output-zip"), `tx:${transform}:${row}`);
+      return fakeTransformReport(pinalMeta(transform, env));
+    };
+
+    const n = await pinal(t, cli, undefined, undefined, version);
+    const [okId, invalidId] = await n.seed(["P-1", "P-INVALID"]);
+    await n.drain();
+
+    // 2 records x 3 transforms x (1 transform + 1 validate) = 12 calls, zero retries.
+    assert.equal(invocations.length, 12, version);
+    assert.equal(
+      invocations.filter((a) => a[0] === "transform").length,
+      6,
+      version,
+    );
+    assert.equal(
+      invocations.filter((a) => a[0] === "validate").length,
+      6,
+      version,
+    );
+    assert.equal(n.step(okId, "tax").status, "completed");
+    assert.equal(n.step(okId, "tax").attempts, 1);
+    const bad = n.step(invalidId, "tax");
+    assert.equal(bad.status, "rejected");
+    assert.equal(bad.reason, "VALIDATION_FAILED");
+    assert.equal(
+      bad.lastError,
+      "validate failed: valid=false error_count=2 data_groups=1",
+    );
+    assert.equal(bad.attempts, 1);
+  }
+});
+
+test("OCR transforms on elephant-cli >= 2.18.0 use combined transform --validate with ELEPHANT_CLI_SERVE=0 and zero validate calls", async (t) => {
+  const ocrPlan = {
+    ...pinalPlan(COMMIT_A),
+    dataGroups: ["County", "Mortgage"],
+    transforms: {
+      county: { dataset: "parcel_detail" },
+      loans: { dataset: "parcel_detail" },
+    },
+    publications: {
+      County: ["county"],
+      Mortgage: ["loans"],
+    },
+  };
+  const calls: {
+    cmd: string;
+    transform?: string;
+    hasValidate: boolean;
+    serveEnv: string | undefined;
+  }[] = [];
+  const cli: Cli = async (args, _timeout, env) => {
+    calls.push({
+      cmd: args[0],
+      transform:
+        args[0] === "transform" ? cliFlag(args, "--transform") : undefined,
+      hasValidate: args.includes("--validate"),
+      serveEnv: env?.ELEPHANT_CLI_SERVE,
+    });
+    if (args[0] === "validate")
+      throw Error(
+        "standalone validate must not be called for OCR on >= 2.18.0",
+      );
+    const transform = cliFlag(args, "--transform");
+    const inputZip = cliFlag(args, "--input-zip");
+    const outputZip = cliFlag(args, "--output-zip");
+    const row = await readFile(inputZip, "utf8");
+    const base = {
+      ...fakeTransformReport({
+        transform,
+        dataset: "parcel_detail",
+        dataGroup: transform === "county" ? "County" : "Mortgage",
+        state: ocrPlan.state,
+        county: ocrPlan.scriptCounty,
+        commit: env?.ELEPHANT_CLI_CONFIGURATIONS_REF,
+      }).report,
+      input_zip: inputZip,
+    };
+    if (transform === "loans" && row === "OCR-BAD") {
+      return {
+        ok: false,
+        report: {
+          ...base,
+          validation: {
+            valid: false,
+            data_groups: 1,
+            error_count: 1,
+            errors: [],
+          },
+        },
+      };
+    }
+    await writeFile(outputZip, `tx:${transform}:${row}`);
+    return {
+      ok: true,
+      report: {
+        ...base,
+        output_zip: outputZip,
+        files: ["data/loan_1.json"],
+        validation: { valid: true, data_groups: 1, error_count: 0, errors: [] },
+      },
+    };
+  };
+
+  const root = await tmpRoot(t, "ocr-combined-");
+  const { c, h } = await setupSharedNode(
+    root,
+    "pinal",
+    {
+      ...pinalConfig(join(root, "unused.csv")),
+      dataGroups: ["County", "Mortgage"],
+      retryMs: 1000,
+    },
+    cli,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { transformConcurrency: 4, ocrTransformConcurrency: 1 },
+    "2.18.0",
+  );
+  const db = openMigratedCounty(t, root, ocrPlan);
+  const rows = countyRows(db);
+  const [okId, badId] = await seedRecords(root, db, ocrPlan, [
+    "OCR-OK",
+    "OCR-BAD",
+  ]);
+
+  await h.invoke("RecordFeeder", ocrPlan.fips, "drain", { c, plan: ocrPlan });
+
+  assert.equal(calls.filter((x) => x.cmd === "validate").length, 0);
+  const ocrCalls = calls.filter((x) => x.transform === "loans");
+  assert.equal(ocrCalls.length, 2);
+  assert.ok(ocrCalls.every((x) => x.hasValidate && x.serveEnv === "0"));
+  const fastCalls = calls.filter((x) => x.transform === "county");
+  assert.equal(fastCalls.length, 2);
+  assert.ok(fastCalls.every((x) => x.hasValidate && x.serveEnv === undefined));
+  assert.equal(rows.step(okId, "loans").status, "completed");
+  assert.equal(rows.step(badId, "loans").status, "rejected");
+  assert.equal(rows.step(badId, "loans").reason, "VALIDATION_FAILED");
+  assert.equal(rows.outputs("Mortgage").length, 1);
+  assert.equal(rows.outputs("County").length, 2);
 });

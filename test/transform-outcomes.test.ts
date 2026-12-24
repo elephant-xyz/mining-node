@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import AdmZip from "adm-zip";
 import { pinnedCli, planCounty, type CountyPlan } from "../src/county-plan.ts";
 import { publications, steps } from "../src/county-schema.ts";
@@ -322,6 +324,11 @@ test(
         ...env,
       });
     };
+    const { stdout: versionOut } = await promisify(execFile)(outcomesCliBin!, [
+      "--version",
+    ]);
+    const cliVersion =
+      versionOut.trim().replace(/^elephant-cli /, "") + "-local";
     const { c, h, runtime } = await setupSharedNode(
       root,
       "duval",
@@ -334,6 +341,12 @@ test(
         sources: { roll: { list: join(root, "unused.csv"), pacing } },
       },
       cli,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      cliVersion,
     );
     t.after(() => runtime.close());
     const plan = await planCounty(pinnedCli(cli, pin), "duval", c);

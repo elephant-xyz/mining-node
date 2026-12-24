@@ -685,7 +685,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     { dryRun: true },
   );
   assert.equal(dryTurn1.stage, "ingesting");
-  assert.equal(dryTurn1.pinCursor, 4000);
+  assert.equal(dryTurn1.pinCursor, 100_000);
   await h.invoke(
     "HarvestFleet",
     "studio",
@@ -693,13 +693,13 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     h.sent.find((s) => s.method === "sharedPublishDone")!.input,
   );
 
-  // Two more arrive before the second turn, which still stops at 4005.
+  // Two more arrive before the second turn, which still stops at 100,005.
   await seed(6);
   await seed(7);
 
   const dryFailed = await tick(h, pubKey);
   assert.equal(dryFailed.stage, "failed");
-  assert.equal(dryFailed.pinCursor, 4005);
+  assert.equal(dryFailed.pinCursor, 100_005);
   assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
   const delayedRetry = h.sent.find(
@@ -712,7 +712,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   await h.invoke("SharedPublisher", pubKey, "nudge", delayedRetry.input);
   const dryRecovered = await statusOf(h, pubKey);
   assert.equal(dryRecovered.stage, "dry-run");
-  assert.equal(dryRecovered.pinCursor, 4007);
+  assert.equal(dryRecovered.pinCursor, 100_007);
   assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
 

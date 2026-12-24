@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
+import { inspect } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import AdmZip from "adm-zip";
 import { createArtifactStore } from "../src/artifact-store.ts";
@@ -255,24 +256,27 @@ test("routeCliCommand routes HTTP prepare fetch to fetch, non-OCR shared transfo
     { role: "fetch", capability: "prepare.fetch" },
   );
 
-  // Compute worker: shared-input non-OCR transform
-  assert.deepEqual(
-    routeCliCommand([
-      "transform",
-      "--state",
-      "CA",
-      "--county",
-      "Sacramento",
-      "--transform",
-      "tax",
-      "--input-zip",
-      "/tmp/in.zip",
-      "--output-zip",
-      "/tmp/out.zip",
-      "--embed-captures",
-    ]),
-    { role: "compute", capability: "transform" },
-  );
+  // Compute worker: shared-input non-OCR transform (with and without --validate)
+  for (const extra of [[], ["--validate"]]) {
+    assert.deepEqual(
+      routeCliCommand([
+        "transform",
+        "--state",
+        "CA",
+        "--county",
+        "Sacramento",
+        "--transform",
+        "tax",
+        "--input-zip",
+        "/tmp/in.zip",
+        "--output-zip",
+        "/tmp/out.zip",
+        "--embed-captures",
+        ...extra,
+      ]),
+      { role: "compute", capability: "transform" },
+    );
+  }
   assert.deepEqual(
     routeCliCommand([
       "transform",
@@ -1025,6 +1029,24 @@ test("serve preserves exact exit code 0 / 1 / 2 / 3 classification parity with o
       if (scenario === "transform_schema_err") {
         return { exit_code: 2, report: { command: "transform", error: "schema registry unreachable" }, stderr: "schema err" };
       }
+      if (scenario === "transform_validate_invalid") {
+        return { exit_code: 1, report: { command: "transform", mode: "handler", validation: { valid: false, data_groups: 1, error_count: 2, errors: [] } }, stderr: "" };
+      }
+      if (scenario === "transform_dependency_unavailable") {
+        return { exit_code: 2, report: { error: "schema registry unreachable\\n--- stderr (tail) ---\\nfetch failed", error_kind: "dependency_unavailable", errors: [{ current_value: "John Doe Secret" }] }, stderr: "" };
+      }
+      if (scenario === "transform_truncated_stdout") {
+        process.stdout.write('{"validation":{"errors":[{"current_value":"John Doe Secret"');
+        process.exit(2);
+      }
+      if (scenario === "transform_killed_with_stdout") {
+        process.stdout.write('{"validation":{"errors":[{"current_value":"John Doe Secret"}]}}');
+        process.kill(process.pid, "SIGKILL");
+      }
+      if (scenario === "transform_malformed_exit0") {
+        process.stdout.write('John Doe Secret not-json');
+        process.exit(0);
+      }
     `,
   });
 
@@ -1034,6 +1056,7 @@ test("serve preserves exact exit code 0 / 1 / 2 / 3 classification parity with o
     args: string[];
     expectOk?: boolean;
     expectThrow?: boolean;
+    expectErrorKind?: string;
   }[] = [
     {
       name: "validate_invalid",
@@ -1151,27 +1174,57 @@ test("serve preserves exact exit code 0 / 1 / 2 / 3 classification parity with o
       ],
       expectThrow: true,
     },
+    {
+      name: "transform_validate_invalid",
+      args: [
+        "transform",
+        "--state",
+        "CA",
+        "--county",
+        "Sacramento",
+        "--transform",
+        "tax",
+        "--validate",
+        "--scenario",
+        "transform_validate_invalid",
+      ],
+      expectOk: false,
+    },
+    {
+      name: "transform_dependency_unavailable",
+      args: [
+        "transform",
+        "--state",
+        "CA",
+        "--county",
+        "Sacramento",
+        "--transform",
+        "tax",
+        "--validate",
+        "--scenario",
+        "transform_dependency_unavailable",
+      ],
+      expectThrow: true,
+      expectErrorKind: "dependency_unavailable",
+    },
   ];
 
   for (const c of cases) {
     // Compare serve (default) vs oneshot (ELEPHANT_CLI_SERVE=0)
     delete process.env.ELEPHANT_CLI_SERVE;
     if (c.expectThrow) {
-      await assert.rejects(
-        () => cli(c.args),
-        (e: unknown) =>
-          e instanceof Error &&
-          !(e instanceof CliTransportError) &&
-          /could not run/.test(e.message),
-        `serve ${c.name}`,
-      );
+      const matchesThrow = (e: unknown) =>
+        e instanceof Error &&
+        !(e instanceof CliTransportError) &&
+        /could not run/.test(e.message) &&
+        !/John Doe/.test(inspect(e)) &&
+        (c.expectErrorKind === undefined ||
+          (e as { errorKind?: string }).errorKind === c.expectErrorKind);
+      await assert.rejects(() => cli(c.args), matchesThrow, `serve ${c.name}`);
       process.env.ELEPHANT_CLI_SERVE = "0";
       await assert.rejects(
         () => cli(c.args),
-        (e: unknown) =>
-          e instanceof Error &&
-          !(e instanceof CliTransportError) &&
-          /could not run/.test(e.message),
+        matchesThrow,
         `oneshot ${c.name}`,
       );
     } else {
@@ -1181,6 +1234,36 @@ test("serve preserves exact exit code 0 / 1 / 2 / 3 classification parity with o
       assert.equal(serveRes.ok, c.expectOk, `serve ${c.name}`);
       assert.deepEqual(serveRes, oneShotRes, `parity ${c.name}`);
     }
+  }
+
+  // One-shot truncated JSON and signal-terminated (non-numeric code) stdout on
+  // transform/validate never retain raw validation PII on the thrown error cause.
+  process.env.ELEPHANT_CLI_SERVE = "0";
+  for (const scenario of [
+    "transform_truncated_stdout",
+    "transform_killed_with_stdout",
+    "transform_malformed_exit0",
+  ]) {
+    await assert.rejects(
+      () =>
+        cli([
+          "transform",
+          "--state",
+          "CA",
+          "--county",
+          "Sacramento",
+          "--transform",
+          "tax",
+          "--validate",
+          "--scenario",
+          scenario,
+        ]),
+      (e: unknown) =>
+        e instanceof Error &&
+        /could not run/.test(e.message) &&
+        !/John Doe/.test(inspect(e)),
+      `oneshot ${scenario}`,
+    );
   }
 });
 

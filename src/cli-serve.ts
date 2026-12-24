@@ -156,6 +156,37 @@ export const carFormatError = (error: unknown) =>
     error,
   );
 
+/** Serializes a CLI report without per-record validation error values at any depth. */
+export const sanitizeReportJson = (value: unknown) =>
+  JSON.stringify(value, (key, val) =>
+    key === "errors" || key === "current_value" ? undefined : val,
+  ) ?? "";
+
+export const shortReport = (value: unknown) =>
+  sanitizeReportJson(value).slice(0, 300);
+
+/**
+ * Why a CLI command failed, without the input and script its report starts with.
+ * For the county database only: a script's error can quote the record.
+ */
+export const failureReason = (report: unknown) => {
+  const { error_kind, error } = (report ?? {}) as Record<string, unknown>;
+  return shortReport(error ? { error_kind, error } : report);
+};
+
+export function cliError(
+  message: string,
+  report: unknown,
+  options?: ErrorOptions,
+): NodeJS.ErrnoException & { errorKind?: string } {
+  const err = new Error(message, options) as NodeJS.ErrnoException & {
+    errorKind?: string;
+  };
+  const kind = (report as { error_kind?: unknown } | null)?.error_kind;
+  if (typeof kind === "string") err.errorKind = kind;
+  return err;
+}
+
 export function isClassifiedCliFailure(
   args: readonly string[],
   exitCode: number,
@@ -171,6 +202,8 @@ export function isClassifiedCliFailure(
   if (args[0] === "validate" && args[1]?.endsWith(".car"))
     return carFormatError(errStr);
   if (args[0] !== "transform" && args[0] !== "prepare") return false;
+  if (args[0] === "transform" && r?.error_kind === "dependency_unavailable")
+    return false;
   return (
     (args[0] === "prepare" && r?.command === "prepare") ||
     Boolean(errStr?.includes("--- stderr (tail) ---")) ||
@@ -190,10 +223,11 @@ export function classifyCliOutcome(
   const detail =
     stderr ||
     (report !== null && report !== undefined
-      ? JSON.stringify(report)
+      ? shortReport(report)
       : `exit code ${exitCode}`);
-  throw new Error(
+  throw cliError(
     `elephant-cli ${args[0]} could not run: ${String(detail).slice(0, 300)}`,
+    report,
   );
 }
 

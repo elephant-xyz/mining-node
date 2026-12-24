@@ -19,6 +19,7 @@ import {
   StagedArtifactError,
   type ArtifactStore,
 } from "./artifact-store.ts";
+import { failureReason } from "./cli-serve.ts";
 import { resolveAssemblyConfig } from "./config.ts";
 import {
   countyMigrated,
@@ -49,7 +50,7 @@ import {
   type DatasetMeta,
   type StorageArchiveRef,
 } from "./input-state.ts";
-import { readJson, short, writeJson } from "./mortgage-publish.ts";
+import { readJson, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
@@ -1038,7 +1039,9 @@ export function datasetAssembler(deps: {
                 await rm(outDir, { recursive: true, force: true });
                 const res = await pinned(args, timeoutMs + 60000);
                 if (!res.ok)
-                  throw Error("prepare assemble failed: " + short(res.report));
+                  throw Error(
+                    "prepare assemble failed: " + failureReason(res.report),
+                  );
                 const { count } = validateAssemblyReport(
                   res.report,
                   plan,

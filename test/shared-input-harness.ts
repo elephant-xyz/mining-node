@@ -493,6 +493,7 @@ export async function setupSharedNode(
   loadOverride?: () => Promise<Config>,
   proxies?: Record<string, unknown>,
   nodeConfig?: Record<string, unknown>,
+  cliVersion = "2.11.0-test",
 ) {
   const cfg = readConfig(
     JSON.stringify({
@@ -520,7 +521,7 @@ export async function setupSharedNode(
     {
       root,
       gate: openGate,
-      resolve: async () => ({ cli, version: "2.11.0-test" }),
+      resolve: async () => ({ cli, version: cliVersion }),
       atlas,
       diskProbe: async () => 500 * DECIMAL_GB,
     },
@@ -861,14 +862,14 @@ export function writePublications(
   return ids;
 }
 
-/** Appends 4,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
+/** Appends 100,000 unplanned transform outputs so a publish pass pauses mid-ingest. */
 export const addUnplanned = (
   root: string,
   seeded: { output: RecordValidatedOutputInput },
 ) =>
   writePublications(
     root,
-    Array.from({ length: 4000 }, (_, i) => {
+    Array.from({ length: 100_000 }, (_, i) => {
       const producer = { ...seeded.output.producer, transformId: "unplanned" };
       const inputArchiveId = "s-" + sha256(String(i));
       const location = transformArtifactKey({

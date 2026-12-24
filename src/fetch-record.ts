@@ -14,7 +14,7 @@ import {
   stopReason,
   type SiteStop,
 } from "./cli-prepare.ts";
-import { CliTransportError } from "./cli-serve.ts";
+import { CliTransportError, failureReason } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
@@ -27,7 +27,7 @@ import {
   type StorageArchiveRef,
 } from "./input-state.ts";
 import { paced } from "./mining-worker.ts";
-import { short, writeJson } from "./mortgage-publish.ts";
+import { writeJson } from "./mortgage-publish.ts";
 import { permitMs, type PacingTarget } from "./pacer.ts";
 import type { ResolveCli } from "./publish-run.ts";
 import type { Gate } from "./runner.ts";
@@ -190,9 +190,9 @@ export function createRecordFetcher(deps: FetchDeps) {
       input,
       sourceArchiveKey(key),
       async (prepare, dir): Promise<Download> => {
-        const failed = (error: string) => {
+        const failed = (error: string, logged = error) => {
           console.warn(
-            `${input.c.county}.${input.sourceId}: ${input.runId} record ${input.recordIndex} failed: ${error}`,
+            `${input.c.county}.${input.sourceId}: ${input.runId} record ${input.recordIndex} failed: ${logged}`,
           );
           const { attempts } = request;
           return { outcome: "failed" as const, error, attempts };
@@ -209,9 +209,12 @@ export function createRecordFetcher(deps: FetchDeps) {
         );
         if (!result.ok) {
           const stopped = await stopReason(result.report, input.sourceProxy);
-          return stopped
-            ? { outcome: "stopped", stopped }
-            : failed(short(result.report));
+          if (stopped) return { outcome: "stopped", stopped };
+          // Heartbeats publish the log, so the reason stays in the database.
+          return failed(
+            failureReason(result.report),
+            "see requests.last_error",
+          );
         }
         try {
           const { archive } = await deps.artifacts.putSourceArchive(
