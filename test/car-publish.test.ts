@@ -1268,8 +1268,7 @@ test("adopted records are rebuilt even if the new root differs, for as long as t
   assert.equal(await car(), "100=legacy,101=mined");
   assert.match(atlas.proposals[0].body, /0 added, 1 updated, 1 unchanged/);
 
-  // An outdated proposal's CAR is due for deletion, but the CAR on Atlas is
-  // not here to confirm that. It must stay, and must not stop the publisher.
+  // The live root is absent, but a retired proposal is no longer needed.
   const cars = join(dir, "cars");
   await writeFile(join(cars, "prior.car"), "older");
   await writeFile(join(cars, ".retired.json"), JSON.stringify({ prior: 0 }));
@@ -1277,7 +1276,7 @@ test("adopted records are rebuilt even if the new root differs, for as long as t
   const again = await run();
   assert.equal(again.stage, "published", again.error);
   assert.equal(await car(), "100=legacy,101=mined,300=later");
-  assert.ok((await stat(join(cars, "prior.car"))).isFile());
+  assert.ok(!existsSync(join(cars, "prior.car")));
 
   const legacy = join(dir, "legacy-validated");
   assert.deepEqual((await readdir(legacy)).toSorted(), names);
@@ -1319,4 +1318,92 @@ test("a CAR of the old mortgage publisher is not rebuilt, because loans may be m
   assert.equal(next.last!.slotCount, 1);
   assert.match(next.error!, /fetch failed/);
   assert.deepEqual(inputs, []);
+});
+
+test("a rebuild preserves the only copy of an open proposal across failures and retry", async (t) => {
+  const { seed, run, dir, car, faults, liveCid, cfg, zips } =
+    await publishedWithoutCar(t, { a: "100=one" });
+  await seed("b", "101=two");
+  const first = await run();
+  const cached = join(dir, "cars", first.pending!.cid + ".car");
+  await rm(cached);
+  await rm(join(dir, "cars", liveCid + ".car"));
+  await seed("c", "102=three");
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 3 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 100000 },
+    },
+  });
+  assert.match((await run()).error!, /Insufficient disk space/);
+  assert.equal(await car(), "100=one,101=two");
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  await rm(zips.a);
+  assert.match((await run()).error!, /fetch failed/);
+  assert.equal(await car(), "100=one,101=two");
+  await writeFile(zips.a, "100=one");
+  faults.crashAt = "hash";
+  assert.match((await run()).error!, /crash/);
+  assert.equal(await car(), "100=one,101=two");
+  faults.crashAt = "hash+";
+  assert.match((await run()).error!, /crash/);
+  assert.equal(await readFile(cached, "utf8"), "100=one,101=two");
+  delete faults.crashAt;
+  assert.equal((await run()).stage, "published");
+  assert.equal(await car(), "100=one,101=two,102=three");
+  assert.equal(await readFile(cached, "utf8"), "100=one,101=two");
+});
+
+test("zero retention keeps a pending CAR, an uncertain attempt and the latest finished build", async (t) => {
+  const { cfg, seed, run, dir, atlas, faults, liveCid } =
+    await publishedWithoutCar(t, { a: "100=one" });
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 0 },
+      diskPressure: { enabled: false },
+    },
+  });
+  const cars = join(dir, "cars");
+  await seed("b", "101=two");
+  const pending = (await run()).pending!.cid;
+  await rm(join(cars, liveCid + ".car"));
+  atlas.atlas.propose = async () => {
+    throw Error("uncertain");
+  };
+  await seed("c", "102=three");
+  const attempt = await run();
+  assert.match(attempt.error!, /uncertain/);
+  await seed("d", "103=four");
+  faults.crashAt = "upload";
+  const finished = await run();
+  assert.match(finished.error!, /crash/);
+  await rm(join(cars, liveCid + ".car"));
+  await writeFile(join(cars, "prior.car"), "retired");
+  await seed("e", "104=five");
+  faults.crashAt = "hash";
+  assert.match((await run()).error!, /crash/);
+  assert.deepEqual(
+    (await readdir(cars)).filter((n) => n.endsWith(".car")).sort(),
+    [pending, attempt.lastBuild!.cid, finished.lastBuild!.cid]
+      .map((c) => c + ".car")
+      .sort(),
+  );
+});
+
+test("a damaged cache does not hide the only valid published output", async (t) => {
+  const { seed, run, dir, liveCid, zips } = await publishedWithoutCar(t, {
+    a: "100=one",
+  });
+  await mkdir(join(dir, "out"));
+  await writeFile(join(dir, "out", "pinal-county.car"), "100=one");
+  await mkdir(join(dir, "cars"));
+  await writeFile(join(dir, "cars", liveCid + ".car"), "damaged");
+  await rm(zips.a);
+  await seed("b", "101=two");
+  const result = await run();
+  assert.equal(result.stage, "published", result.error);
 });

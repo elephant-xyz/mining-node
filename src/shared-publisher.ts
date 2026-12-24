@@ -5,6 +5,7 @@ import {
   localBaseline,
   requireBaseline,
   pruneCars,
+  preserveOutput,
 } from "./car-cache.ts";
 import { createHash } from "node:crypto";
 import {
@@ -1662,6 +1663,7 @@ export function sharedPublisher(deps: {
           const attempts = builds.attempts();
           const keep = new Set([last.cid, ...attempts]);
           if (meta.pending) keep.add(meta.pending.cid);
+          if (s.lastBuild) keep.add(s.lastBuild.cid);
 
           // An idle pass should only need to fetch Atlas and validate a potentially
           // very large CAR when something is actually going to be deleted.
@@ -1685,13 +1687,19 @@ export function sharedPublisher(deps: {
                     pinned,
                     recovery.previousOutput,
                   );
-              if (!path) return false;
+              // A missing live CAR is already protected by CID. A damaged
+              // cache still warrants suspending deletion until repaired.
+              if (
+                !path &&
+                (await listDir(join(work, "cars"))).includes(last.cid + ".car")
+              )
+                return false;
               const head = await atlas.page(publish.atlasRepo, atlasPath);
               if (head?.groups?.[gKey]?.cid !== last.cid)
                 throw new Blocked(
                   "Atlas no longer references the confirmed CAR",
                 );
-              base = { cid: last.cid, path };
+              if (path) base = { cid: last.cid, path };
             }
             await checkCleanup(assignment);
             return true;
@@ -1712,8 +1720,6 @@ export function sharedPublisher(deps: {
             await retirePublished(catalog, assignment, work, ctx.key, last.cid);
             builds.finish(last);
           }
-          // Old CARs stay while the one on Atlas is not here. After a rebuild
-          // that can last until the next proposal is merged.
           await pruneCars(work, keep, gc.retention.previousCarDays, now, () =>
             confirm(false),
           );
@@ -1893,7 +1899,7 @@ export function sharedPublisher(deps: {
             )
               return;
             // Left over from an earlier build, whose space this one needs.
-            for (const dir of [out, groupDir, rebuiltDir])
+            for (const dir of [groupDir, rebuiltDir])
               await rm(dir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
             return withBuildSpace(
@@ -1978,6 +1984,18 @@ export function sharedPublisher(deps: {
             (base ? 2 * (await lstat(base.path)).size : 0);
           const { car, tablesDir, updated, entry, records, delta } =
             await withBuildSpace(work, estimatedBytes, reserveGB, async () => {
+              if (identity) {
+                const keep = new Set(builds.attempts());
+                if (meta.pending) keep.add(meta.pending.cid);
+                if (s.lastBuild && s.lastBuild.cid !== baseCid)
+                  keep.add(s.lastBuild.cid);
+                await preserveOutput(
+                  work,
+                  recovery.previousOutput,
+                  keep,
+                  pinned,
+                );
+              }
               await rm(out, { recursive: true, force: true });
               await mkdir(out, { recursive: true });
               await fillGroupDir(base ? "changes" : "effective");

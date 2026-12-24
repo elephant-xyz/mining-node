@@ -74,7 +74,7 @@ async function assertRegularOrMissing(
 async function validateCar(
   carsDir: string,
   path: string,
-  cid: string,
+  cid: string | undefined,
   cli: Cli,
 ) {
   const csv = join(carsDir, `.validate-${randomUUID()}.csv`);
@@ -82,8 +82,7 @@ async function validateCar(
     const res = await cli([
       "validate",
       path,
-      "--expected-root",
-      cid,
+      ...(cid ? ["--expected-root", cid] : []),
       "--output-csv",
       csv,
     ]);
@@ -96,13 +95,14 @@ async function validateCar(
     // The CLI includes unavailable schemas in lexicon findings. Fetching
     // the same intact root again cannot fix a schema-only failure.
     if (
-      report?.root === cid &&
+      report?.root &&
+      report.root === cid &&
       report.error_count &&
       report.error_count === report.errors?.lexicon
     )
       throw Error(`CAR lexicon validation failed for ${cid}: ${short(report)}`);
     return {
-      ok: res.ok && report?.valid === true && report.root === cid,
+      ok: res.ok && report?.valid === true && (!cid || report.root === cid),
       report,
     };
   } finally {
@@ -159,6 +159,30 @@ export async function cacheCandidate(
   } finally {
     await unlink(stagePath).catch(() => {});
   }
+}
+
+// Pre-cache nodes may have left the only copy of an open proposal in out/.
+// A normal build already linked it, so avoid revalidating a large CAR.
+export async function preserveOutput(
+  work: string,
+  path: string,
+  protectedCids: ReadonlySet<string>,
+  cli: Cli,
+) {
+  if (!protectedCids.size) return;
+  const output = await lstatOrNull(path);
+  if (!output?.isFile() || !output.size) return;
+  const cars = await ensureCarsDir(work);
+  for (const cid of protectedCids) {
+    assertSafeCid(cid);
+    const cached = await lstatOrNull(join(cars, cid + ".car"));
+    if (cached?.dev === output.dev && cached.ino === output.ino) return;
+  }
+  const { ok, report } = await validateCar(cars, path, undefined, cli);
+  if (!ok || !report?.root)
+    throw new InvalidCar("Cannot verify previous output before replacement");
+  if (protectedCids.has(report.root))
+    await cacheCandidate(work, path, report.root, "validated-build");
 }
 
 function gatewayUrl(gateway: string, cid: string): URL {
@@ -258,7 +282,7 @@ export async function localBaseline(
 
   // Upgrade from a pre-cache node. The last output may be an unrelated
   // dry run, so only adopt it after checking the entire CAR against Atlas.
-  if (!existing && previousOutput) {
+  if (previousOutput) {
     const file = await lstatOrNull(previousOutput);
     if (file?.isFile() && file.size > 0) {
       try {
