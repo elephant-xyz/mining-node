@@ -56,6 +56,7 @@ import {
   setupSharedNode,
   sha256,
   startRestate,
+  watchSyncs,
   writeOwner,
   writePublications,
   type HarnessHooks,
@@ -864,36 +865,47 @@ test("stops instead of skipping outputs when the database lost some", async (t) 
 });
 
 test("takes outputs only after the county database is safely on disk", async (t) => {
-  let writer: ReturnType<typeof openCountyDb> | undefined;
+  let failSync = false;
+  let failOnce = true;
+  let walSyncs = 0;
+  watchSyncs(
+    t,
+    () => {
+      walSyncs++;
+    },
+    () => {
+      if (failSync) throw Error("sync failed");
+    },
+  );
   const { root, run } = await pinalPublisher(t, "flush", ["100"], {
     beforeRun: (service, _key, name) => {
-      if (service === "SharedPublisher" && name === "ingest-page:0")
-        writer?.$client.exec("BEGIN IMMEDIATE");
+      if (
+        service === "SharedPublisher" &&
+        name === "ingest-page:0" &&
+        failOnce
+      ) {
+        failOnce = false;
+        failSync = true;
+      }
     },
   });
-  // Another writer keeps the database from being flushed, but not from being read.
-  writer = openCountyDb(root, "04021");
-  t.after(() => writer?.$client.close());
   const failed = await run();
   assert.equal(failed.stage, "failed");
-  assert.match(failed.error ?? "", /locked/);
+  assert.match(failed.error ?? "", /sync failed/);
   assert.equal(failed.pinCursor, 0);
   assert.equal(failed.counts.ingestedWorks, 0);
 
-  writer.$client.exec("ROLLBACK");
-  writer.$client.close();
-  writer = undefined;
+  failSync = false;
+  walSyncs = 0;
   // An open reader does not keep it from being flushed.
   const reader = openCountyDb(root, "04021");
   t.after(() => reader.$client.close());
   reader.$client.exec("BEGIN");
   reader.select().from(publications).all();
-  const log = join(root, "counties", "04021.sqlite-wal");
-  const before = (await stat(log)).size;
   const done = await run();
   assert.equal(done.stage, "published", done.error);
   assert.equal(done.pinCursor, 1);
-  assert.ok((await stat(log)).size > before);
+  assert.ok(walSyncs > 0);
 });
 
 /** Takes the last `count` outputs away, as a power cut or an old backup would. */
@@ -1004,8 +1016,18 @@ test("stops when an interior position before the cursor is missing", async (t) =
 });
 
 test("revalidates the consumed prefix when resuming an interrupted ingest after rollback and refill", async (t) => {
-  let writer: ReturnType<typeof openCountyDb> | undefined;
+  let failSync = false;
   let failOnce = true;
+  watchSyncs(
+    t,
+    () => {},
+    () => {
+      if (failSync) {
+        failSync = false;
+        throw Error("sync interrupted");
+      }
+    },
+  );
   const { root, proposals, run, add } = await pinalPublisher(
     t,
     "resume-refill",
@@ -1018,7 +1040,7 @@ test("revalidates the consumed prefix when resuming an interrupted ingest after 
           failOnce
         ) {
           failOnce = false;
-          writer?.$client.exec("BEGIN IMMEDIATE");
+          failSync = true;
         }
       },
     },
@@ -1028,14 +1050,9 @@ test("revalidates the consumed prefix when resuming an interrupted ingest after 
 
   // Second pass counts 3 outputs, keeps inFlightIngest, and fails ingest-page:2.
   await add("300");
-  writer = openCountyDb(root, "04021");
-  t.after(() => writer?.$client.close());
   const failed = await run();
   assert.equal(failed.stage, "failed");
   assert.equal(failed.pinCursor, 2);
-  writer.$client.exec("ROLLBACK");
-  writer.$client.close();
-  writer = undefined;
 
   // County DB rolls back below the cursor and refills positions 1 and 2.
   rollBack(root, 2);

@@ -1283,7 +1283,7 @@ export function datasetAssembler(deps: {
                   });
                   // Restate goes on from this page even if a power cut undoes it
                   // here. Its records would be lost once the inputs are deleted.
-                  syncCountyDb(db);
+                  await syncCountyDb(db);
                 } catch (e) {
                   if (e instanceof AssignmentAborted) throw e;
                   return { storageError: errText(e), consumed };
@@ -1401,7 +1401,7 @@ export function datasetAssembler(deps: {
                     },
                     { behavior: "immediate" },
                   );
-                  syncCountyDb(db);
+                  await syncCountyDb(db);
                   for (const archiveId of unread)
                     await deleteInput(
                       {

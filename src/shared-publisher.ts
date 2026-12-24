@@ -1630,14 +1630,12 @@ export function sharedPublisher(deps: {
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
     let verifiedPrefix = false;
-    const ingestPage = (
+    const ingestPage = async (
       catalog: SharedPublisherCatalog,
       pageOffset: number,
       targetOffset: number,
     ) => {
       const db = listDb();
-      // The cursor must never survive a power cut that these outputs do not.
-      syncCountyDb(db);
       const page = readOutputs(
         db,
         county,
@@ -1646,6 +1644,9 @@ export function sharedPublisher(deps: {
         pageOffset,
         Math.min(pageOffset + INGEST_PAGE_SIZE, targetOffset),
       );
+      // The cursor must never survive a power cut that these outputs do not.
+      await syncCountyDb(db);
+      listDb();
       const items: { idx: number; slot: CatalogWork }[] = [];
       for (const [i, slot] of page.entries()) {
         verifySlotBinding(ctx.key, slot, county);
@@ -1663,7 +1664,8 @@ export function sharedPublisher(deps: {
             publicationGroup,
             catalog,
           );
-          syncCountyDb(listDb());
+          await syncCountyDb(listDb());
+          listDb();
           return { ok: true as const, total };
         }),
       );
@@ -1694,7 +1696,7 @@ export function sharedPublisher(deps: {
             await countKeptOutputs(listDb, plan, publicationGroup, catalog);
           return {
             ok: true as const,
-            ...ingestPage(catalog, pageOffset, targetOffset),
+            ...(await ingestPage(catalog, pageOffset, targetOffset)),
           };
         }),
       );
@@ -2689,7 +2691,7 @@ export function sharedPublisher(deps: {
                     catalog,
                   );
                   for (let at = catalog.readMeta().pinCursor; at < total;) {
-                    at = ingestPage(catalog, at, total).nextCursor;
+                    at = (await ingestPage(catalog, at, total)).nextCursor;
                     await breathe();
                   }
                 }

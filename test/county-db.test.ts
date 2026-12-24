@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, statSync } from "node:fs";
-import {
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import fsPromises, {
   access,
   mkdtemp,
   readdir,
@@ -11,13 +12,17 @@ import {
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { constants, DatabaseSync } from "node:sqlite";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import {
+  countyDbs,
   countyMigrated,
   isCurrentVersion,
+  isWalResetSafe,
   openCountyDb,
   syncCountyDb,
   upgradeCountyDbs,
@@ -97,6 +102,17 @@ test("a county database keeps its data when it is opened again", async (t) => {
       .checkpoint_fullfsync,
     1,
   );
+  // Keep temp B-tree subjournals off APFS, cache hot pages, and cap WAL size.
+  assert.equal(first.$client.prepare("PRAGMA temp_store").get()!.temp_store, 2);
+  assert.equal(
+    first.$client.prepare("PRAGMA cache_size").get()!.cache_size,
+    -65536,
+  );
+  assert.equal(
+    first.$client.prepare("PRAGMA wal_autocheckpoint").get()!
+      .wal_autocheckpoint,
+    10000,
+  );
   first.insert(county).values(sacramento).run();
   first.$client.close();
 
@@ -105,82 +121,351 @@ test("a county database keeps its data when it is opened again", async (t) => {
   assert.equal(second.select().from(county).get()?.county, "Sacramento");
 });
 
-test("a sync commits with full durability even while another connection reads", async (t) => {
+test("a sync flushes the WAL asynchronously without blocking reads, writes, or the event loop", async (t) => {
   const root = await tempRoot(t);
   const db = openCountyDb(root, "06067");
-  t.after(() => db.$client.close());
+  t.after(() => db.$client[Symbol.dispose]());
   db.insert(county).values(sacramento).run();
   const reader = openCountyDb(root, "06067");
-  t.after(() => reader.$client.close());
+  t.after(() => reader.$client[Symbol.dispose]());
   reader.$client.exec("BEGIN");
   reader.select().from(county).all();
   // Behind the reader's snapshot, where a passive checkpoint does not get.
   db.update(county).set({ migratedAt: 1 }).run();
-  const wal = join(root, "counties", "06067.sqlite-wal");
+  const wal = db.$client.location()! + "-wal";
+  const walDir = dirname(wal);
 
-  // Twice: a write that changes nothing would leave the log as it is, and
-  // SQLite only syncs the log when a commit adds to it.
-  for (let i = 0; i < 2; i++) {
-    const before = statSync(wal).size;
-    const pragmas: string[] = [];
-    db.$client.setAuthorizer((action, name, value) => {
-      if (action === constants.SQLITE_PRAGMA) pragmas.push(`${name}=${value}`);
-      return constants.SQLITE_OK;
-    });
-    syncCountyDb(db);
-    db.$client.setAuthorizer(null);
+  const synced: [string, string][] = [];
+  const { open } = fsPromises;
+  let hold: PromiseWithResolvers<void> | undefined;
+  let syncStarted: PromiseWithResolvers<void> | undefined;
+  let failDirOnce = false;
+  t.mock.method(
+    fsPromises,
+    "open",
+    async (
+      path: Parameters<typeof open>[0],
+      flags?: Parameters<typeof open>[1],
+    ) => {
+      const handle = await open(path, flags);
+      const realSync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (String(path) === walDir && failDirOnce) {
+          failDirOnce = false;
+          throw Error("dir sync failed");
+        }
+        if (String(path) === wal && hold) {
+          syncStarted?.resolve();
+          await hold.promise;
+        }
+        await realSync();
+        synced.push([String(path), String(flags ?? "r")]);
+      };
+      return handle;
+    },
+  );
 
-    assert.ok(statSync(wal).size > before, "nothing was committed to the log");
-    assert.deepEqual(pragmas, [
-      "synchronous=FULL",
-      "fullfsync=ON",
-      "user_version=0",
-      "fullfsync=OFF",
-      "synchronous=NORMAL",
-    ]);
-    assert.deepEqual(durability(db), NORMAL);
-  }
-});
+  // If the initial parent-directory sync fails, the inode is not cached as synced.
+  failDirOnce = true;
+  await assert.rejects(() => syncCountyDb(db), /dir sync failed/);
+  synced.length = 0;
 
-test("a sync that fails says so and leaves later writes fast", async (t) => {
-  const root = await tempRoot(t);
-  const db = openCountyDb(root, "06067");
-  t.after(() => db.$client.close());
-  const writer = openCountyDb(root, "06067");
-  t.after(() => writer.$client.close());
-  writer.$client.exec("BEGIN IMMEDIATE");
-  db.$client.exec("PRAGMA busy_timeout = 0");
+  // Next sync flushes the WAL opened r+ (required for macOS F_FULLFSYNC) and
+  // retries the parent directory sync while timers continue firing on the loop.
+  hold = Promise.withResolvers();
+  syncStarted = Promise.withResolvers();
+  let syncResolved = false;
+  const firstSync = syncCountyDb(db).then(() => {
+    syncResolved = true;
+  });
+  await syncStarted.promise;
+  await delay(5);
+  assert.equal(
+    syncResolved,
+    false,
+    "event loop ran timers while WAL sync was still in flight",
+  );
+  hold.resolve();
+  await firstSync;
+  hold = undefined;
 
-  assert.throws(() => syncCountyDb(db), /locked/);
+  assert.deepEqual(synced, [
+    [wal, "r+"],
+    [walDir, "r"],
+  ]);
   assert.deepEqual(durability(db), NORMAL);
+
+  // Second sync on the same WAL inode skips the directory sync, and succeeds
+  // even while another connection holds a write lock (no SQLITE_BUSY).
+  synced.length = 0;
+  const writer = openCountyDb(root, "06067");
+  t.after(() => writer.$client[Symbol.dispose]());
+  writer.$client.exec("BEGIN IMMEDIATE");
+  await syncCountyDb(db);
   writer.$client.exec("ROLLBACK");
 
-  // SQLite cannot change `synchronous` halfway through a transaction.
+  assert.deepEqual(synced, [[wal, "r+"]]);
+  assert.deepEqual(durability(db), NORMAL);
+
+  // Reopening after close creates a fresh WAL inode, which gets dir-synced again.
+  reader.$client.exec("ROLLBACK");
+  reader.$client.close();
+  writer.$client.close();
+  db.$client.close();
+  synced.length = 0;
+  const reopened = openCountyDb(root, "06067");
+  t.after(() => reopened.$client.close());
+  reopened.update(county).set({ migratedAt: 2 }).run();
+  await syncCountyDb(reopened);
+  assert.deepEqual(synced, [
+    [wal, "r+"],
+    [walDir, "r"],
+  ]);
+});
+
+test("a sync fails closed inside a transaction, on a closed or missing DB/WAL, or on I/O failure", async (t) => {
+  const root = await tempRoot(t);
+  const db = openCountyDb(root, "06067");
+  t.after(() => db.$client[Symbol.dispose]());
+
+  // Freshly opened DB already has its WAL initialized and syncs cleanly.
+  await syncCountyDb(db);
+  assert.deepEqual(durability(db), NORMAL);
+
+  // Cannot sync uncommitted work inside an open transaction.
   db.$client.exec("BEGIN");
-  assert.throws(() => syncCountyDb(db), /inside a transaction/);
+  await assert.rejects(() => syncCountyDb(db), /inside a transaction/);
   db.$client.exec("ROLLBACK");
   assert.deepEqual(durability(db), NORMAL);
 
-  // If restoring NORMAL also fails, both errors are preserved.
-  const syncErr = Error("disk full");
-  const restoreErr = Error("i/o error");
-  let call = 0;
-  assert.throws(
-    () =>
-      syncCountyDb({
-        $client: {
-          exec() {
-            throw call++ === 0 ? syncErr : restoreErr;
-          },
-        } as unknown as CountyDb["$client"],
-      }),
-    (err: unknown) => {
-      assert.ok(err instanceof AggregateError);
-      assert.deepEqual(err.errors, [syncErr, restoreErr]);
-      assert.match(err.message, /disk full/);
-      return true;
+  // Underlying I/O failure propagates and closes the handle.
+  db.insert(county).values(sacramento).run();
+  let closedHandle = false;
+  const { open } = fsPromises;
+  const mockOpen = t.mock.method(
+    fsPromises,
+    "open",
+    async (
+      path: Parameters<typeof open>[0],
+      flags?: Parameters<typeof open>[1],
+    ) => {
+      const handle = await open(path, flags);
+      const realClose = handle.close.bind(handle);
+      handle.sync = async () => {
+        throw Error("disk full");
+      };
+      handle.close = async () => {
+        closedHandle = true;
+        return realClose();
+      };
+      return handle;
     },
   );
+  await assert.rejects(() => syncCountyDb(db), /disk full/);
+  mockOpen.mock.restore();
+  assert.equal(closedHandle, true);
+  assert.deepEqual(durability(db), NORMAL);
+
+  // Missing -wal while the database is open fails closed.
+  const walGone = openCountyDb(root, "12031");
+  t.after(() => walGone.$client[Symbol.dispose]());
+  walGone
+    .insert(county)
+    .values({ ...sacramento, fips: "12031" })
+    .run();
+  await rm(walGone.$client.location()! + "-wal");
+  await assert.rejects(() => syncCountyDb(walGone), { code: "ENOENT" });
+
+  // Unlinking -wal mid-sync (during handle.sync or dir.sync) also fails closed.
+  const walRaced = openCountyDb(root, "12086");
+  t.after(() => walRaced.$client[Symbol.dispose]());
+  walRaced
+    .insert(county)
+    .values({ ...sacramento, fips: "12086" })
+    .run();
+  const racedWal = walRaced.$client.location()! + "-wal";
+  const mockRace = t.mock.method(
+    fsPromises,
+    "open",
+    async (
+      path: Parameters<typeof open>[0],
+      flags?: Parameters<typeof open>[1],
+    ) => {
+      const handle = await open(path, flags);
+      if (String(path) === dirname(racedWal)) {
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await realSync();
+          await rm(racedWal);
+        };
+      }
+      return handle;
+    },
+  );
+  await assert.rejects(() => syncCountyDb(walRaced), { code: "ENOENT" });
+  mockRace.mock.restore();
+
+  // Replacing -wal with a new inode between syncs on the same open connection fails closed.
+  const walSwapped = openCountyDb(root, "12099");
+  t.after(() => walSwapped.$client[Symbol.dispose]());
+  walSwapped
+    .insert(county)
+    .values({ ...sacramento, fips: "12099" })
+    .run();
+  await syncCountyDb(walSwapped);
+  const swappedWal = walSwapped.$client.location()! + "-wal";
+  await rm(swappedWal);
+  await writeFile(swappedWal, "");
+  await assert.rejects(() => syncCountyDb(walSwapped), /WAL inode changed/);
+
+  // Missing .sqlite while -wal remains also fails closed.
+  const dbGone = openCountyDb(root, "12057");
+  t.after(() => dbGone.$client[Symbol.dispose]());
+  dbGone
+    .insert(county)
+    .values({ ...sacramento, fips: "12057" })
+    .run();
+  await rm(dbGone.$client.location()!);
+  await assert.rejects(() => syncCountyDb(dbGone), { code: "ENOENT" });
+
+  // Closed connection fails loudly.
+  db.$client.close();
+  await assert.rejects(() => syncCountyDb(db), /closed/);
+});
+
+const execFileAsync = promisify(execFile);
+
+/** Reads `migrated_at` from a copy of `.sqlite` taken by a separate process. */
+async function readMainDbMigratedAt(root: string, fips: string) {
+  const standalone = join(root, `snap-${Date.now()}-${Math.random()}.sqlite`);
+  // Separate process avoids opening/closing the live .sqlite in-process, which
+  // would cancel SQLite's POSIX fcntl advisory locks.
+  await execFileAsync("cp", [
+    join(root, "counties", fips + ".sqlite"),
+    standalone,
+  ]);
+  const check = new DatabaseSync(standalone, { readOnly: true });
+  try {
+    return (
+      check.prepare("SELECT migrated_at FROM county").get() as
+        | { migrated_at: number | null }
+        | undefined
+    )?.migrated_at;
+  } finally {
+    check.close();
+    await rm(standalone, { force: true });
+  }
+}
+
+test("isWalResetSafe gates concurrent checkpointing on patched SQLite versions", () => {
+  for (const unsafe of [
+    "3.44.5",
+    "3.45.0",
+    "3.50.4",
+    "3.50.6",
+    "3.51.0",
+    "3.51.2",
+  ])
+    assert.equal(isWalResetSafe(unsafe), false, unsafe);
+  for (const safe of ["3.44.6", "3.50.7", "3.51.3", "3.54.1", "4.0.0"])
+    assert.equal(isWalResetSafe(safe), true, safe);
+});
+
+test("countyDbs enables background checkpointing by default and rejects get() after close()", async (t) => {
+  const root = await tempRoot(t);
+  const timer = t.mock.method(globalThis, "setInterval");
+  const defaults = countyDbs(root);
+  const first = defaults.get("06067");
+  const { v } = first.$client.prepare("SELECT sqlite_version() AS v").get() as {
+    v: string;
+  };
+  assert.equal(
+    first.$client.prepare("PRAGMA checkpoint_fullfsync").get()!
+      .checkpoint_fullfsync,
+    1,
+  );
+  assert.equal(
+    first.$client.prepare("PRAGMA wal_autocheckpoint").get()!
+      .wal_autocheckpoint,
+    10000,
+  );
+  assert.deepEqual(
+    timer.mock.calls.map((call) => call.arguments[1]),
+    isWalResetSafe(v) ? [5000] : [],
+  );
+  first.insert(county).values(sacramento).run();
+  await defaults.close();
+  assert.throws(() => defaults.get("06067"), /closed/);
+});
+
+test("countyDbs checkpoints WAL off the main thread without blocking readers, writers, or syncs", async (t) => {
+  const root = await tempRoot(t);
+  const seed = openCountyDb(root, "06067");
+  const { v } = seed.$client.prepare("SELECT sqlite_version() AS v").get() as {
+    v: string;
+  };
+  seed.insert(county).values(sacramento).run();
+  seed.$client.close();
+  if (!isWalResetSafe(v)) {
+    t.skip(`SQLite ${v} is affected by the WAL-reset bug`);
+    return;
+  }
+
+  const waitForMigratedAt = async (expected: number) => {
+    const deadline = Date.now() + 5000;
+    let last: number | null | undefined;
+    while (Date.now() < deadline) {
+      last = await readMainDbMigratedAt(root, "06067");
+      if (last === expected) return;
+      await delay(20);
+    }
+    assert.equal(last, expected);
+  };
+
+  const dbs = countyDbs(root, { checkpointBytes: 1, checkpointIntervalMs: 20 });
+  t.after(() => dbs.close());
+  const db = dbs.get("06067");
+  const wal = db.$client.location()! + "-wal";
+
+  // Commit row 41 and wait deterministically for background PASSIVE to land it
+  // in the main .sqlite file while the connection remains open.
+  db.update(county).set({ migratedAt: 41 }).run();
+  await waitForMigratedAt(41);
+
+  // Hold a reader snapshot at 41, commit 42 and 43 behind it, and run
+  // syncCountyDb concurrently: PASSIVE stays blocked by the reader without
+  // marking the WAL complete, while writes and syncs proceed unblocked.
+  const reader = openCountyDb(root, "06067");
+  t.after(() => reader.$client[Symbol.dispose]());
+  reader.$client.exec("BEGIN");
+  assert.equal(reader.select().from(county).get()?.migratedAt, 41);
+  db.update(county).set({ migratedAt: 42 }).run();
+  db.update(county).set({ migratedAt: 43 }).run();
+  await syncCountyDb(db);
+  await delay(80);
+  assert.equal(await readMainDbMigratedAt(root, "06067"), 41);
+  reader.$client.exec("COMMIT");
+  reader.$client.close();
+
+  // Once the reader finishes, the next sweep backfills row 43 into .sqlite.
+  await waitForMigratedAt(43);
+
+  // After PASSIVE publishes backfill completion, a subsequent foreground write
+  // restarts and trims -wal via journal_size_limit without a blocking TRUNCATE.
+  const beforeRestart = (await fsPromises.stat(wal)).size;
+  let lastWritten = 43;
+  const shrinkDeadline = Date.now() + 5000;
+  while (Date.now() < shrinkDeadline) {
+    lastWritten++;
+    db.update(county).set({ migratedAt: lastWritten }).run();
+    if ((await fsPromises.stat(wal)).size < beforeRestart) break;
+    await delay(25);
+  }
+  assert.ok((await fsPromises.stat(wal)).size < beforeRestart);
+
+  // Closing immediately after a write cleanly awaits any in-flight checkpoint.
+  await dbs.close();
+  assert.equal(await readMainDbMigratedAt(root, "06067"), lastWritten);
 });
 
 test("a county counts as migrated only once its marker is saved, and asking creates nothing", async (t) => {

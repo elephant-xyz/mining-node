@@ -986,8 +986,8 @@ export function recordWorkflow(deps: Deps) {
           };
         });
         if (owned && released)
-          await ctx.run("delete-input", () => {
-            syncCountyDb(db);
+          await ctx.run("delete-input", async () => {
+            await syncCountyDb(db);
             return deleteInput(
               { db, fips: plan.fips, artifacts: deps.artifacts, verify },
               archiveId,
@@ -1071,7 +1071,7 @@ async function drainWave(
     deletingIds = batch;
     deleting = (async () => {
       try {
-        syncCountyDb(db);
+        await syncCountyDb(db);
         const cleanup = {
           db,
           fips: plan.fips,

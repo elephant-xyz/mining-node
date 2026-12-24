@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import {
+import fsPromises, {
   mkdir,
   mkdtemp,
   readdir,
@@ -13,7 +13,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -1045,14 +1044,29 @@ export const crash = (error: string) => ({
 });
 
 /** Calls `onSync` after each syncCountyDb(), before its caller goes on. */
-export function watchSyncs(t: TestContext, onSync: () => void) {
-  const { exec } = DatabaseSync.prototype;
+export function watchSyncs(
+  t: TestContext,
+  onSync: () => void,
+  beforeSync?: () => void,
+) {
+  const { open } = fsPromises;
   return t.mock.method(
-    DatabaseSync.prototype,
-    "exec",
-    function (this: DatabaseSync, sql: string) {
-      exec.call(this, sql);
-      if (sql.includes("PRAGMA user_version = 0")) onSync();
+    fsPromises,
+    "open",
+    async (
+      path: Parameters<typeof open>[0],
+      flags?: Parameters<typeof open>[1],
+    ) => {
+      const handle = await open(path, flags);
+      if (String(path).endsWith(".sqlite-wal")) {
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          beforeSync?.();
+          await realSync();
+          onSync();
+        };
+      }
+      return handle;
     },
   );
 }

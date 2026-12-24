@@ -99,6 +99,8 @@ export async function migrateCounty(
 ): Promise<MigrationResult> {
   const { $client: client } = openCountyDb(o.root, o.county.fips);
   try {
+    // Migration builds temporary copies of all county tables and indexes.
+    client.exec("PRAGMA temp_store = FILE;");
     // Nothing below may touch a county that already works from its database.
     if (
       client.prepare("SELECT 1 FROM county WHERE migrated_at IS NOT NULL").get()
