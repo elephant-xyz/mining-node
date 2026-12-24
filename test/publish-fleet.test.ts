@@ -923,11 +923,10 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
       await fleet.reconcile(ctx);
       const compactCall = ctx.sent.find((s) => s.method === "compact");
       assert.equal(compactCall?.key, "04021~county");
-      const otherNudges = ctx.sent.filter((s) => s.method === "nudge");
-      assert.equal(
-        otherNudges.some((s) => s.key === "04021~county"),
-        false,
-      );
+      const otherKeys = ctx.sent
+        .filter((s) => s.method === "nudge")
+        .map((s) => s.key);
+      assert.ok(!otherKeys.includes("04021~county"));
       // On poll 1, simulate a slow compaction (>5m): cooldown starts at completion so publish still runs next.
       if (poll === 1) ctx.tick(360_000);
       ctx.sent.length = 0;
@@ -941,10 +940,7 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
       );
       if (cap === 1) {
         // Compacting County must not occupy the sole publish slot: Tax publishes immediately.
-        assert.deepEqual(
-          otherNudges.map((s) => s.key),
-          ["04021~tax"],
-        );
+        assert.deepEqual(otherKeys, ["04021~tax"]);
         // Simulate 151s publish turns across multiple cycles (>5m total wait for County):
         // deferred County must get priority over its next compaction and receive publish turns.
         let countyTurns = 0;
@@ -969,8 +965,8 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
         assert.ok(countyTurns >= 2);
         break;
       }
-      for (const n of otherNudges) {
-        await fleet.sharedPublishDone(ctx, { pubKey: n.key, again: false });
+      for (const pubKey of otherKeys) {
+        await fleet.sharedPublishDone(ctx, { pubKey, again: false });
       }
       ctx.sent.length = 0;
       await fleet.reconcile(ctx);

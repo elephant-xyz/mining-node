@@ -2733,50 +2733,98 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   assert.match(blockedRun.error!, /pending CAR disagrees/);
   assert.deepEqual(await carNames(p.dir), beforeMissing);
 
-  // 1c. A recoverable proposal update (SQLite ahead with same PR + matching lastUpload + live Atlas CID)
-  // promotes cleanly when merged, and replaying a foreign-CID resolution is idempotent.
+  // 1c. Recoverable proposal updates (open PR + repin/failed upload, merged PR, and concurrent merge+PR2),
+  // foreign-CID replay, restored-catalog unuploaded CAR protection, and recovered merged attempts.
   const pRec = await makePublisher(t);
   await pRec.seed("100", "100=one");
   const recV1 = await pRec.run();
   await pRec.seed("200", "200=two");
   const recV2 = await pRec.run();
   assert.equal(recV2.pending!.pr, recV1.pending!.pr);
-  // Simulate crash after SQLite committed recV2 pending_json but before Restate updated s.pending.
-  pRec.h.stores.get("SharedPublisher::04021~county")!.set("status", {
-    ...recV2,
-    pending: recV1.pending,
-    lastUpload: {
-      cid: recV2.pending!.cid,
-      snapshotHash: recV2.pending!.snapshotHash,
-      slots: recV2.pending!.slotCount,
-    },
-  });
+  const recStore = pRec.h.stores.get("SharedPublisher::04021~county")!;
+  // Open PR syncs SQLite-ahead pending into Restate before a repin + failed upload drops lastUpload.
+  recStore.set("status", { ...recV2, pending: recV1.pending });
+  const syncedOpen = await pRec.compact();
+  assert.equal(syncedOpen.pending?.cid, recV2.pending!.cid);
+  await pRec.repin(COMMIT_B, ["parcel_identifier"]);
+  pRec.network.offline = true;
+  await pRec.seed("300", "300=three");
+  const failedUp = await pRec.run();
+  assert.equal(failedUp.stage, "failed");
+  pRec.network.offline = false;
   pRec.atlas.setPrStatus(recV1.pending!.pr, "merged");
-  const promotedAhead = await pRec.compact();
-  assert.equal(promotedAhead.pending, undefined);
-  assert.equal(promotedAhead.last?.cid, recV2.pending!.cid);
+  const promotedAfterRepin = await pRec.compact();
+  assert.equal(promotedAfterRepin.pending, undefined);
+  assert.equal(promotedAfterRepin.last?.cid, recV2.pending!.cid);
+
+  // Merged PR with SQLite ahead (same PR + lastUpload) AND concurrent merge(PR1)+commit(PR2) both recover.
+  const pRec2 = await makePublisher(t);
+  await pRec2.seed("100", "100=one");
+  const m1 = await pRec2.run();
+  pRec2.atlas.setPrStatus(m1.pending!.pr, "merged");
+  await pRec2.seed("200", "200=two");
+  const m2 = await pRec2.run();
+  assert.notEqual(m2.pending!.pr, m1.pending!.pr);
+  // Crash before Restate saw PR1 merged and PR2 committed: SQLite has last=m1, pending=m2.
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m2,
+    last: undefined,
+    pending: m1.pending,
+  });
+  const recoveredPair = await pRec2.compact();
+  assert.equal(recoveredPair.last?.pr, m1.pending!.pr);
+  assert.equal(recoveredPair.pending?.pr, m2.pending!.pr);
+
+  // Recovered merged attempt ahead of Restate s.last (interrupted before saveBuild) never permanently blocks.
+  pRec2.atlas.setPrStatus(m2.pending!.pr, "merged");
+  const m2Merged = await pRec2.compact();
+  pRec2.h.stores.get("SharedPublisher::04021~county")!.set("status", {
+    ...m2Merged,
+    last: m2.last,
+  });
+  await pRec2.seed("300", "300=three");
+  const m3 = await pRec2.run();
+  assert.equal(m3.stage, "published", m3.error);
+
+  // Stale catalog backup restored after ingesting B (before commitNewestCar) fails closed and keeps cars/B.car and out/.
+  const pBack = await makePublisher(t);
+  await pBack.seed("100", "100=one");
+  const b1 = await pBack.run();
+  pBack.atlas.setPrStatus(b1.pending!.pr, "merged");
+  await pBack.compact();
+  await pBack.seed("200", "200=two");
+  let backup!: Buffer;
+  pBack.hooks.beforeRun = async (_svc, _key, name) => {
+    if (name === "build-snapshot")
+      backup = await readFile(join(pBack.dir, "catalog.sqlite"));
+  };
+  pBack.network.offline = true;
+  const b2Failed = await pBack.run();
+  delete pBack.hooks.beforeRun;
+  assert.equal(b2Failed.stage, "failed");
+  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+  await writeFile(join(pBack.dir, "catalog.sqlite"), backup);
+  pBack.network.offline = false;
+  const b2Blocked = await pBack.run();
+  assert.equal(b2Blocked.stage, "blocked");
+  assert.match(b2Blocked.error!, /latest build CAR/);
+  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+  assert.ok(existsSync(join(pBack.dir, "out", "pinal-county.car")));
 
   // Foreign-CID resolution clears pending and replays idempotently after pending_json is gone.
   const pFor = await makePublisher(t);
   await pFor.seed("100", "100=one");
   const forV1 = await pFor.run();
-  const origPage = pFor.atlas.atlas.page;
-  pFor.atlas.atlas.page = async () => ({
-    county: "pinal",
-    state: "AZ",
-    fips: "04021",
-    groups: { county: { cid: "baguforeigncid", schema: "", tables: "" } },
-  });
   pFor.atlas.setPrStatus(forV1.pending!.pr, "merged");
+  pFor.atlas.pages.get("counties/AZ/pinal.json")!.groups.county.cid =
+    "baguforeigncid";
   const forId = "SharedPublisher::04021~county";
   const savedFor = structuredClone(pFor.h.stores.get(forId)!);
   const resolved = await pFor.compact();
   assert.equal(resolved.pending, undefined);
-  // Restore pre-commit Restate state (SQLite already cleared pending_json) and replay compact.
   pFor.h.stores.set(forId, savedFor);
   const replayed = await pFor.compact();
   assert.equal(replayed.pending, undefined);
-  pFor.atlas.atlas.page = origPage;
 
   // 2. Closed PR during a paused ingest after a pin switch clears pending and syncs counts.activeSlots.
   const p2 = await makePublisher(t);
@@ -2817,13 +2865,12 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   const root = await tmpRoot(t, "no-token-compact-");
   const list = join(root, "list.csv");
   await writeFile(list, "parcel_id\n100\n");
-  const { cli } = fakePublishCli(p.report);
   const hooks: HarnessHooks = {};
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
-    pinalCountyCfg(list, undefined, { dataGroups: ["County"] }),
-    cli,
+    pinalCountyCfg(list),
+    fakePublishCli(p.report).cli,
     hooks,
   );
   t.after(() => runtime.close());

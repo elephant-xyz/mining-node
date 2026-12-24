@@ -1057,38 +1057,31 @@ export function sharedPublisher(deps: {
     now: number,
     prStatus: "closed" | "merged",
     pendingRef: { pr: string; cid: string },
-    options?: {
-      keepAttemptCid?: string;
-      strictMergeMatch?: boolean;
-      lastUploadCid?: string;
-    },
+    options?: { keepAttemptCid?: string; lastUploadCid?: string },
   ): Promise<{
     outcome: "closed" | "merged";
     last?: SharedPublishLast;
+    pending?: SharedPublishPending;
     publishedSlots?: number;
     activeSlots: number;
   }> {
     const { county, groupKey: gKey, publish } = assignment;
     const activeSlots = () => catalog.readMeta().activeSlots;
     const meta = catalog.readMeta();
-    if (prStatus === "closed") {
-      if (
-        meta.pending &&
-        meta.pending.cid !== pendingRef.cid &&
-        !isPendingAhead(meta.pending, pendingRef, options?.lastUploadCid)
-      )
-        throw new Blocked(
-          "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
-        );
-      if (!options?.keepAttemptCid) await catalog.clearPending();
-      return { outcome: "closed", activeSlots: activeSlots() };
-    }
-    const page = await atlas.page(publish.atlasRepo, atlasPath);
+    const page =
+      prStatus === "merged"
+        ? await atlas.page(publish.atlasRepo, atlasPath)
+        : null;
     const liveCid = page?.groups?.[gKey]?.cid;
-    if (!meta.pending && meta.last?.pr === pendingRef.pr) {
+    if (
+      prStatus === "merged" &&
+      meta.last?.pr === pendingRef.pr &&
+      (!meta.pending || options?.lastUploadCid === meta.pending.cid)
+    ) {
       return {
         outcome: "merged",
         last: meta.last,
+        ...(meta.pending ? { pending: meta.pending } : {}),
         publishedSlots: catalog.publishedSlotsCount(),
         activeSlots: activeSlots(),
       };
@@ -1101,6 +1094,10 @@ export function sharedPublisher(deps: {
       throw new Blocked(
         "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
       );
+    if (prStatus === "closed") {
+      if (!options?.keepAttemptCid) await catalog.clearPending();
+      return { outcome: "closed", activeSlots: activeSlots() };
+    }
     if (liveCid && meta.pending?.cid === liveCid) {
       const promoted = await catalog.promotePendingToPublished(
         now,
@@ -1129,7 +1126,7 @@ export function sharedPublisher(deps: {
       throw new Blocked(
         "Publisher catalog lost pending PR state tracked by Restate; restore work directory before continuing",
       );
-    } else if (options?.strictMergeMatch !== false) {
+    } else if (!options?.keepAttemptCid) {
       throw Error(
         `Atlas page for ${county.state}/${county.county} ${gKey} does not yet reflect merged PR ${pendingRef.pr} (expected ${pendingRef.cid}, saw ${liveCid ?? "none"})`,
       );
@@ -1148,7 +1145,6 @@ export function sharedPublisher(deps: {
     now: number;
     effectiveDryRun: boolean;
     changedCount?: number;
-    extraKeep?: readonly (string | undefined)[];
   }) {
     const { catalog, s, assignment, atlasPath, work, key, now } = input;
     const { plan, county, groupKey: gKey, publish } = assignment;
@@ -1172,9 +1168,30 @@ export function sharedPublisher(deps: {
         throw new Blocked(
           "Publisher catalog pending CAR disagrees with Restate; restore work directory before continuing",
         );
-      if (s.last && meta.last?.cid !== s.last.cid)
+      if (
+        s.last &&
+        meta.last?.cid !== s.last.cid &&
+        !(
+          meta.last &&
+          catalog.hasCid(s.last.cid) &&
+          (await liveAtlas().page(publish.atlasRepo, atlasPath))?.groups?.[gKey]
+            ?.cid === meta.last.cid
+        )
+      )
         throw new Blocked(
           "Publisher catalog published CAR disagrees with Restate; restore work directory before continuing",
+        );
+      if (
+        newest &&
+        s.lastBuild &&
+        s.lastBuild.cid !== newest.cid &&
+        !catalog.hasCid(s.lastBuild.cid) &&
+        !catalog.readAttempt(s.lastBuild.cid) &&
+        catalog.changedInputs() > 0 &&
+        (await lstatOrNull(join(work, "cars", s.lastBuild.cid + ".car")))
+      )
+        throw new Blocked(
+          "Publisher catalog lost latest build CAR tracked by Restate; restore work directory before continuing",
         );
     }
     let base: CarBase | undefined;
@@ -1203,13 +1220,14 @@ export function sharedPublisher(deps: {
           }
           return !!base;
         },
-        [...(input.extraKeep ?? []), s.pending?.cid],
+        [s.pending?.cid, s.last?.cid, s.lastBuild?.cid],
       );
     } else if (identity && cleanup) {
       const last = meta.last;
       const attempts = builds.attempts();
       const keep = new Set(attempts);
       if (last) keep.add(last.cid);
+      if (s.last) keep.add(s.last.cid);
       if (meta.pending) keep.add(meta.pending.cid);
       if (s.pending) keep.add(s.pending.cid);
       if (s.lastBuild) keep.add(s.lastBuild.cid);
@@ -1315,8 +1333,24 @@ export function sharedPublisher(deps: {
         assignment.publish.atlasRepo,
         s.pending!.pr,
       );
-      if (prStatus === "open")
+      if (prStatus === "open") {
+        if (s.lastUpload && s.lastUpload.cid !== s.pending!.cid) {
+          const synced = await withCatalog(
+            work,
+            expectedProgress(s, { allowClearedPending: true }),
+            assignment.verificationSubset,
+            async (catalog) => {
+              const meta = catalog.readMeta();
+              return isPendingAhead(meta.pending, s.pending!, s.lastUpload!.cid)
+                ? { pending: meta.pending!, activeSlots: meta.activeSlots }
+                : null;
+            },
+          );
+          if (synced)
+            return { ok: true as const, outcome: "open" as const, ...synced };
+        }
         return { ok: true as const, outcome: "open" as const };
+      }
       return withCatalog(
         work,
         expectedProgress(s, { allowClearedPending: true }),
@@ -1337,19 +1371,30 @@ export function sharedPublisher(deps: {
       );
     });
     if (!prCheck.ok) return prCheck;
-    const changed = prCheck.outcome !== "open";
-    if (changed) {
+    if (prCheck.outcome === "open") {
+      if ("pending" in prCheck && prCheck.pending) {
+        s.pending = prCheck.pending;
+        s.counts.pendingSlots = prCheck.pending.slotCount;
+        s.counts.activeSlots = prCheck.activeSlots ?? s.counts.activeSlots;
+        return { ok: true, changed: true };
+      }
+      return { ok: true, changed: false };
+    }
+    if (prCheck.pending) {
+      s.pending = prCheck.pending;
+      s.counts.pendingSlots = prCheck.pending.slotCount;
+    } else {
       delete s.pending;
       s.counts.pendingSlots = 0;
-      s.counts.activeSlots = prCheck.activeSlots ?? s.counts.activeSlots;
-      if (prCheck.outcome === "closed") delete s.lastUpload;
-      if (prCheck.outcome === "merged" && prCheck.last) {
-        s.last = prCheck.last;
-        s.counts.publishedSlots =
-          prCheck.publishedSlots ?? s.counts.publishedSlots;
-      }
     }
-    return { ok: true, changed };
+    s.counts.activeSlots = prCheck.activeSlots ?? s.counts.activeSlots;
+    if (prCheck.outcome === "closed") delete s.lastUpload;
+    if (prCheck.outcome === "merged" && prCheck.last) {
+      s.last = prCheck.last;
+      s.counts.publishedSlots =
+        prCheck.publishedSlots ?? s.counts.publishedSlots;
+    }
+    return { ok: true, changed: true };
   }
 
   async function compactGroup(
@@ -1415,7 +1460,6 @@ export function sharedPublisher(deps: {
             key: ctx.key,
             now,
             effectiveDryRun: false,
-            extraKeep: [s.lastBuild?.cid],
           }),
       );
       return { ok: true as const };
@@ -3094,7 +3138,7 @@ export function sharedPublisher(deps: {
                 now,
                 "merged",
                 preCheck.prevPending,
-                { keepAttemptCid: ready.cid, strictMergeMatch: false },
+                { keepAttemptCid: ready.cid },
               );
             }
           }
