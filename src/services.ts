@@ -116,6 +116,7 @@ import {
   sharedPublisherKey,
   type SharedPublishCompletion,
 } from "./shared-publisher.ts";
+import { createUploadLanes } from "./upload-lanes.ts";
 import type { DiskProbe } from "./disk-pressure.ts";
 import {
   garbageCollector,
@@ -182,6 +183,7 @@ export function services(
   const publishLimiter = createTransformLimiter(
     resolvePublishConcurrency(initial.publishConcurrency),
   );
+  const uploadLanes = createUploadLanes();
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
@@ -823,6 +825,7 @@ export function services(
     readPinnedPlan,
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
+    limitUpload: uploadLanes.run,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
   });

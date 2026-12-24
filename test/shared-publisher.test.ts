@@ -7,6 +7,7 @@ import {
   readFile,
   rm,
   stat,
+  truncate,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -3011,5 +3012,126 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   assert.deepEqual(
     (await uncappedRuns).map((s) => s.stage),
     Array(5).fill("dry-run"),
+  );
+});
+
+test("uploads go one large and one small CAR at a time, and never keep builds waiting", async (t) => {
+  const { root, listPath } = await tmpRoot(
+    t,
+    "pub-upload-lanes",
+    "parcel_id\n100\n",
+  );
+  const large = ["Mortgage", "Permit"];
+  const small = ["County", "Tax", "Sales History"];
+  const groups = [...large, ...small];
+  const tidOf = (g: string) => g.toLowerCase().replace(/\s+/g, "_");
+  const report = {
+    command: "prepare",
+    operation: "plan",
+    input: { state: "AZ", county: "pinal", data_groups: groups },
+    version: 1,
+    config_commit: COMMIT_A,
+    sources: {
+      assessor: { mode: "direct", host: "assessor.pinal.example.org" },
+    },
+    datasets: { parcels: { sources: ["assessor"] } },
+    transforms: Object.fromEntries(
+      groups.map((g) => [tidOf(g), { dataset: "parcels" }]),
+    ),
+    publications: Object.fromEntries(groups.map((g) => [g, [tidOf(g)]])),
+  };
+  const baseFake = fakePublishCli(report);
+  const built: string[] = [];
+  const uploading = new Map<string, () => void>();
+  const groupOf = (path: string) =>
+    groups.map(tidOf).find((g) => path.includes(`/${g}/`))!;
+  const cli: Cli = async (args, timeout, env) => {
+    if (args[0] === "upload" && args[1].endsWith(".car")) {
+      const g = groupOf(args[1]);
+      await new Promise<void>((resolve) => uploading.set(g, resolve));
+      uploading.delete(g);
+    }
+    const result = await baseFake.cli(args, timeout, env);
+    if (args[0] === "export-tables") {
+      const g = groupOf(args[1]);
+      // A sparse file: 6 GB, as a mortgage CAR has at least.
+      if (large.map(tidOf).includes(g)) await truncate(args[1], 6e9);
+      built.push(g);
+    }
+    return result;
+  };
+  const cfg = readConfig(
+    JSON.stringify({
+      nodeId: "studio",
+      storage: { provider: "filesystem", root },
+      garbageCollection: { enabled: false },
+      // One build at a time: any upload that took its place would show.
+      publishConcurrency: 1,
+      counties: {
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          state: "AZ",
+          fips: "04021",
+          hosts: ["assessor.pinal.example.org"],
+          dataGroups: groups,
+          sources: { assessor: { list: listPath } },
+          publish: HOURLY_LIVE,
+        },
+      },
+    }),
+  );
+  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+    root,
+    gate: openGate,
+    resolve: async () => ({ cli, version: "2.11.0-test" }),
+    atlas: fakeAtlas().atlas,
+  });
+  t.after(() => runtime.close());
+  const h = createRuntimeHarness(
+    runtime.definitions as unknown as ServiceDef[],
+  );
+  markMigrated(root, PINAL);
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  for (const g of groups)
+    await seedValidatedOutput({
+      root,
+      county: PINAL,
+      publicationGroup: g,
+      transformId: tidOf(g),
+      runId: "run-1",
+      recordKey: "p-1",
+      payload: `zip-${g}`,
+    });
+  const until = async (done: () => boolean, what: string) => {
+    for (let i = 0; i < 300 && !done(); i++) await wait(10);
+    assert.ok(done(), what);
+  };
+  const runs: Promise<SharedPublisherStatus>[] = [];
+  for (const [i, g] of groups.entries()) {
+    runs.push(
+      h.invoke("SharedPublisher", sharedPublisherKey("04021", g), "run", {}),
+    );
+    await until(() => built.length === i + 1, `${g} waited for an upload`);
+  }
+  await until(() => uploading.size === 2, "no large and small upload");
+  await wait(30);
+  assert.deepEqual([...uploading.keys()], ["mortgage", "county"]);
+
+  // The small files follow each other while the first large one is uploading.
+  uploading.get("county")!();
+  await until(() => uploading.has("tax"), "tax waited for the large file");
+  uploading.get("tax")!();
+  await until(() => uploading.has("sales_history"), "sales history waited");
+  uploading.get("sales_history")!();
+  await wait(30);
+  assert.deepEqual([...uploading.keys()], ["mortgage"]);
+
+  uploading.get("mortgage")!();
+  await until(() => uploading.has("permit"), "the second large file waited");
+  uploading.get("permit")!();
+  assert.deepEqual(
+    (await Promise.all(runs)).map((s) => s.stage),
+    groups.map(() => "published"),
   );
 });

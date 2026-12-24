@@ -95,6 +95,7 @@ import {
   type CatalogWork,
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
+import type { LimitUpload } from "./upload-lanes.ts";
 
 const INGEST_PAGE_SIZE = 1000;
 const MAX_INGEST_PAGES_PER_TURN = 4;
@@ -699,10 +700,13 @@ export function sharedPublisher(deps: {
   ) => Promise<PinnedCountyPlan | null>;
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  limitUpload?: LimitUpload;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
 }) {
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
+  const runUploadLimited: LimitUpload = (car, fn) =>
+    deps.limitUpload ? deps.limitUpload(car, fn) : fn();
   async function resolvePublisherConfig(
     fips: string,
     gKey: string,
@@ -2348,7 +2352,7 @@ export function sharedPublisher(deps: {
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
-      runPublishLimited(() => {
+      runUploadLimited(buildStep.car, () => {
         attemptSignal?.throwIfAborted();
         return openCatalog(expectedProgress(s), async (catalog) => {
           const { cli } = await deps.resolve();
