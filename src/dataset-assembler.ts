@@ -6,6 +6,7 @@ import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
+  ArtifactIntegrityError,
   hashStream,
   inspectArtifactFile,
   StagedArtifactError,
@@ -899,7 +900,6 @@ export function datasetAssembler(deps: {
               verifyOwner,
               async (checkOwner) => {
                 type StagedCommitItem =
-                  | { rec: AssemblyIndexRecord; kind: "existing" }
                   | {
                       rec: AssemblyIndexRecord;
                       kind: "stored";
@@ -913,6 +913,7 @@ export function datasetAssembler(deps: {
                     };
                 let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
                 const staged: StagedCommitItem[] = [];
+                let indexVerified = false;
                 try {
                   const indexPath = join(outDir, "index.jsonl");
                   const idxStat = await lstat(indexPath).catch(() => null);
@@ -925,7 +926,8 @@ export function datasetAssembler(deps: {
                     throw Error(
                       `Assembly index.jsonl size mismatch: expected ${job!.indexBytes}, got ${idxStat.size}`,
                     );
-                  if (job!.scratchFailed && job!.indexSha256) {
+                  const verifyIndex = async () => {
+                    if (indexVerified || !job!.indexSha256) return;
                     const actualIdx = await hashStream(
                       createReadStream(indexPath),
                     );
@@ -933,7 +935,9 @@ export function datasetAssembler(deps: {
                       throw Error(
                         "Assembly index.jsonl digest mismatch before commit",
                       );
-                  }
+                    indexVerified = true;
+                  };
+                  if (job!.scratchFailed) await verifyIndex();
                   page = await readIndexLinesPage(
                     indexPath,
                     job!.commitOffset,
@@ -950,8 +954,8 @@ export function datasetAssembler(deps: {
                   for (const rec of page.records) {
                     // Stored before a crash or by an older version. Its
                     // transforms may have finished and deleted the ZIP since,
-                    // so do not require the consumed scratch file or bring the
-                    // ZIP back.
+                    // so authenticate index.jsonl and skip without bringing
+                    // the ZIP back.
                     if (
                       db
                         .$count(
@@ -964,8 +968,8 @@ export function datasetAssembler(deps: {
                         )
                         .sync()
                     ) {
+                      await verifyIndex();
                       assertAssemblyArchivePath(rec);
-                      staged.push({ rec, kind: "existing" });
                       continue;
                     }
                     try {
@@ -975,6 +979,7 @@ export function datasetAssembler(deps: {
                     } catch (e) {
                       if ((e as NodeJS.ErrnoException).code !== "ENOENT")
                         throw e;
+                      await verifyIndex();
                       // An interrupted attempt of this page may already have
                       // consumed the scratch ZIP into permanent storage before
                       // the DB transaction committed.
@@ -988,10 +993,11 @@ export function datasetAssembler(deps: {
                         });
                       if (!stored) throw e;
                       if (stored.sha256 !== rec.archive_sha256)
-                        throw Error(
-                          "Assembly archive changed before commit: " +
+                        return {
+                          permanentError:
+                            "Stored assembly archive SHA-256 mismatch for " +
                             rec.archive,
-                        );
+                        };
                       staged.push({ rec, kind: "stored", archive: stored });
                     }
                   }
@@ -1000,9 +1006,9 @@ export function datasetAssembler(deps: {
                 }
 
                 const joined: (typeof records.$inferInsert)[] = [];
+                let consumed = staged.some((item) => item.kind === "stored");
                 for (const item of staged) {
                   await checkOwner();
-                  if (item.kind === "existing") continue;
                   const { rec } = item;
                   const identity = {
                     configCommit: joinedBy,
@@ -1021,9 +1027,12 @@ export function datasetAssembler(deps: {
                         { sha256: rec.archive_sha256, bytes: item.bytes },
                         { consume: true, label: "assembled archive" },
                       ));
+                      consumed = true;
                     } catch (e) {
                       if (e instanceof StagedArtifactError)
-                        return { scratchError: errText(e) };
+                        return { scratchError: errText(e), consumed };
+                      if (e instanceof ArtifactIntegrityError)
+                        return { permanentError: errText(e) };
                       throw e;
                     }
                   }
@@ -1079,7 +1088,8 @@ export function datasetAssembler(deps: {
                         ...rest,
                         phase: page.eof ? "ack" : "commit",
                         commitOffset: page.nextByteOffset,
-                        committedRecords: rest.committedRecords + staged.length,
+                        committedRecords:
+                          rest.committedRecords + page.records.length,
                         updatedAt: storedAt,
                       },
                       updatedAt: storedAt,
@@ -1095,28 +1105,37 @@ export function datasetAssembler(deps: {
                 // Restate goes on from this page even if a power cut undoes it
                 // here. Its records would be lost once the inputs are deleted.
                 syncCountyDb(db);
-                return { stored: staged.length };
+                return { stored: page.records.length };
               },
             );
             if (commitRes.outcome === "aborted") return;
+            if (
+              commitRes.outcome === "ok" &&
+              commitRes.value.permanentError !== undefined
+            )
+              return void (await failClosed(commitRes.value.permanentError));
             const err =
               commitRes.outcome === "failed"
                 ? commitRes.error
                 : commitRes.value.scratchError;
             if (err !== undefined) {
+              const consumed =
+                commitRes.outcome === "ok" && Boolean(commitRes.value.consumed);
               // Ask the table: a crash can leave stored records that the job
               // does not count yet, and a new run would join them again.
-              const anyStored = await ctx.run("any-stored", () =>
-                db
-                  .$count(
-                    records,
-                    and(
-                      is(records.datasetId, datasetId),
-                      is(records.configCommit, plan.configCommit),
-                      is(records.runId, runId),
-                    ),
-                  )
-                  .sync(),
+              const anyStored = await ctx.run("any-stored", async () =>
+                consumed
+                  ? 1
+                  : db
+                      .$count(
+                        records,
+                        and(
+                          is(records.datasetId, datasetId),
+                          is(records.configCommit, plan.configCommit),
+                          is(records.runId, runId),
+                        ),
+                      )
+                      .sync(),
               );
               if (!anyStored) return void (await failAttempt(err));
               if (commitRes.outcome === "failed")

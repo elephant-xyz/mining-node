@@ -225,30 +225,31 @@ async function inspectAndSyncStaged(
     throw e;
   }
   try {
-    const st = await fh.stat();
+    const st = await fh.stat({ bigint: true });
     if (!st.isFile())
       throw new StagedArtifactError(
         `${label} must be a regular file: ${localPath}`,
       );
-    if (st.size <= 0)
+    if (st.size <= 0n)
       throw new StagedArtifactError(`${label} is empty: ${localPath}`);
+    const expectedSize = Number(st.size);
     const { sha256, bytes } = await hashStream(
       createReadStream(localPath, {
         fd: fh,
         autoClose: false,
         highWaterMark: 256 * 1024,
       }),
-      st.size,
+      expectedSize,
     );
     if (
-      bytes !== st.size ||
+      bytes !== expectedSize ||
       (expected && (bytes !== expected.bytes || sha256 !== expected.sha256))
     )
       throw new StagedArtifactError(
         "Staged artifact changed before commit: " + localPath,
       );
     await fh.sync();
-    return { sha256, bytes, nlink: st.nlink };
+    return { sha256, bytes, stat: st };
   } finally {
     await fh.close();
   }
@@ -290,6 +291,17 @@ function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
     a.size === b.size &&
     a.mtimeNs === b.mtimeNs &&
     a.ctimeNs === b.ctimeNs
+  );
+}
+
+function sameLinkedFile(inspected: BigIntStats, linked: BigIntStats): boolean {
+  // POSIX link(2) updates ctime and increments nlink from 1 to 2.
+  return (
+    inspected.dev === linked.dev &&
+    inspected.ino === linked.ino &&
+    inspected.size === linked.size &&
+    inspected.mtimeNs === linked.mtimeNs &&
+    linked.nlink === 2n
   );
 }
 
@@ -342,12 +354,12 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
     async putFile(key, localPath, expected, options) {
       const label = options?.label ?? "staged artifact";
       if (options?.consume) {
-        const [{ sha256, bytes, nlink }, target] = await Promise.all([
+        const [{ sha256, bytes, stat: inspected }, target] = await Promise.all([
           inspectAndSyncStaged(localPath, label, expected),
           containedPath(key),
         ]);
         const dir = dirname(target);
-        if (nlink === 1) {
+        if (inspected.nlink === 1n) {
           await mkdir(dir, { recursive: true });
           let created = true;
           try {
@@ -358,6 +370,15 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
             else if (code === "EXDEV")
               return copyToTarget(target, dir, localPath, { sha256, bytes });
             else throw e;
+          }
+          if (created) {
+            const targetStat = await lstat(target, { bigint: true });
+            if (!sameLinkedFile(inspected, targetStat)) {
+              await unlink(target).catch(() => {});
+              throw new StagedArtifactError(
+                "Staged artifact changed before commit: " + localPath,
+              );
+            }
           }
           await fsyncDir(dir);
           return { sha256, bytes, created };

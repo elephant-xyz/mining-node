@@ -220,10 +220,13 @@ export function services(
     return bytes;
   }
   const initialStorage = JSON.stringify(initial.storage);
+  // Loaded Config snapshots from settings.load() are replaced on update rather
+  // than deeply mutated in place; top-level identity fields (`enabled`, `owner`,
+  // `generation`) are still checked live on every call.
   type CountyVerifyCache = {
     matches: WeakSet<County>;
     shared?: { county: string; json: string };
-    owner?: Buffer;
+    owner?: { owner: string; generation: number; bytes: Buffer };
   };
   const countyVerifyCache = new WeakMap<CountyConfig, CountyVerifyCache>();
   const verifyCacheFor = (current: CountyConfig): CountyVerifyCache => {
@@ -239,6 +242,8 @@ export function services(
     c: County,
     cache: CountyVerifyCache,
   ): boolean => {
+    if (current.owner !== c.owner || current.generation !== c.generation)
+      return false;
     if (cache.matches.has(c)) return true;
     let same: boolean;
     if (
@@ -265,6 +270,23 @@ export function services(
     if (same) cache.matches.add(c);
     return same;
   };
+  const expectedOwnerMarker = (
+    current: CountyConfig,
+    cache: CountyVerifyCache,
+  ): Buffer => {
+    if (
+      !cache.owner ||
+      cache.owner.owner !== current.owner ||
+      cache.owner.generation !== current.generation
+    ) {
+      cache.owner = {
+        owner: current.owner,
+        generation: current.generation,
+        bytes: ownerMarker(current),
+      };
+    }
+    return cache.owner.bytes;
+  };
   async function verify(c: County, sourceId?: string, sourceProxy?: string) {
     const cfg = await loadConfig();
     const current = cfg.counties[c.county];
@@ -281,7 +303,7 @@ export function services(
       // Only shared pipelines bind work to a durable generation and subset.
       (isSharedInputCounty(current) &&
         !(await readOwner(c.county))?.equals(
-          (cache.owner ??= ownerMarker(current)),
+          expectedOwnerMarker(current, cache),
         ))
     )
       throw Error("Assignment changed");

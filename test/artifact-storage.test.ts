@@ -9,6 +9,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -1247,6 +1248,31 @@ test("putAssembledArchive supports consume: true hard-linking, StagedArtifactErr
 
   // storedAssembledArchive recovers the already-committed archive.
   assert.deepEqual(await store.storedAssembledArchive(params), first.archive);
+
+  // Replacing staged file between inspection and linkFile fails closed and
+  // leaves nothing stored at the target.
+  const raceParams = { ...params, recordKey: "P-0002" };
+  const raceStaged = join(staging, "p2.zip");
+  const swapped = join(staging, "p2-swapped.zip");
+  await writeFile(raceStaged, payload);
+  await writeFile(swapped, Buffer.from("PK\x03\x04tampered-after-inspect"));
+  const raceStore = createArtifactStore(
+    { provider: "filesystem", root: storageRoot },
+    async (src, dst) => {
+      await rename(swapped, String(src));
+      return link(src, dst);
+    },
+  );
+  await assert.rejects(
+    raceStore.putAssembledArchive(
+      raceParams,
+      raceStaged,
+      { sha256: sha256(payload), bytes: payload.length },
+      { consume: true, label: "assembled archive" },
+    ),
+    (e: unknown) => e instanceof StagedArtifactError,
+  );
+  assert.equal(await store.storedAssembledArchive(raceParams), null);
 });
 
 test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import {
@@ -303,22 +303,14 @@ function prepareWorkflowStatements(db: CountyDb | Tx) {
       )
       .groupBy(steps.datasetId)
       .prepare(),
-    firstNew: firstStepQuery(isNew, sql`${steps}.rowid`),
-    firstReady: firstStepQuery(eq(steps.status, "ready"), steps.nextRetryAt),
-    firstRunning: firstStepQuery(
-      eq(steps.status, "running"),
-      steps.nextRetryAt,
-    ),
-    firstRetryNull: firstStepQuery(
-      and(eq(steps.status, "failed"), isNull(steps.nextRetryAt)),
-      steps.nextRetryAt,
-    ),
-    firstRetryDue: firstStepQuery(
-      and(
-        eq(steps.status, "failed"),
-        lte(steps.nextRetryAt, sql.placeholder("now")),
+    firstQueue: [isNew, ...queued].map((pred) =>
+      firstStepQuery(
+        pred,
+        pred === isNew ? sql`${steps}.rowid` : steps.nextRetryAt,
       ),
-      steps.nextRetryAt,
+    ),
+    firstRetries: dueRetries(sql.placeholder("now")).map((pred) =>
+      firstStepQuery(pred, steps.nextRetryAt),
     ),
     // Deletions that failed or were cut short. The partial index needs this text.
     pendingDeletions: db
@@ -447,12 +439,10 @@ function firstRecord(
   takenJson: string,
   retrying: boolean,
 ) {
-  const queue = [stmts.firstNew, stmts.firstReady, stmts.firstRunning];
-  const retries = [stmts.firstRetryNull, stmts.firstRetryDue];
   // One small query per status and transform, so each is a plain index lookup.
   for (const query of retrying
-    ? [...queue, ...retries]
-    : [...retries, ...queue]) {
+    ? [...stmts.firstQueue, ...stmts.firstRetries]
+    : [...stmts.firstRetries, ...stmts.firstQueue]) {
     let best: { archiveId: string; runs: number; rank: number } | undefined;
     for (const { consumerId } of transforms) {
       const row = query.get({
@@ -489,21 +479,15 @@ export function nextRecords(
   const waiting = Map.groupBy(active, (t) => t.datasetId);
   while (found.size < limit && waiting.size) {
     const activeIds = [...running, ...found.keys()];
-    const busy = activeIds.length
-      ? new Map(
-          stmts.busyByDataset
-            .all({
-              active: JSON.stringify(activeIds),
-              consumers: consumersJson,
-              configCommit: plan.configCommit,
-              now,
-            })
-            .map((row) => [row.datasetId, row]),
-        )
-      : new Map<
-          string,
-          { datasetId: string; records: number; retrying: number }
-        >();
+    const busyRows = activeIds.length
+      ? stmts.busyByDataset.all({
+          active: JSON.stringify(activeIds),
+          consumers: consumersJson,
+          configCommit: plan.configCommit,
+          now,
+        })
+      : [];
+    const busy = new Map(busyRows.map((row) => [row.datasetId, row]));
     // ponytail: a tie goes to the first in the manifest. With more datasets
     // than MAX_RUNNING_RECORDS (counties have 4 at most) the last could starve.
     const [datasetId] = [...waiting.keys()].sort(
@@ -538,24 +522,6 @@ export function nextRecords(
   return [...found.values()];
 }
 
-export const runnableSteps = (
-  db: CountyDb,
-  plan: CountyPlan,
-  archiveId: string,
-  now: number,
-) =>
-  db
-    .select({ consumerId: steps.consumerId })
-    .from(steps)
-    .where(
-      and(
-        eq(steps.archiveId, archiveId),
-        // The + keeps SQLite off steps_progress, as in updateCatchUp().
-        sql`+${steps.configCommit} = ${plan.configCommit}`,
-        or(...runnableAt(now)),
-      ),
-    );
-
 /** The record and its transforms to run now, in plan order. */
 function readJob(
   db: CountyDb,
@@ -585,11 +551,11 @@ function readJob(
   return { record, todo };
 }
 
-const activeTransformWorkDirs = new Set<string>();
+const activeTransformAttempts = new Set<string>();
 
 /** Whether this process currently owns an in-flight transform attempt directory. */
-export const isTransformWorkDirActive = (dir: string) =>
-  activeTransformWorkDirs.has(resolve(dir));
+export const isTransformAttemptActive = (attemptName: string) =>
+  activeTransformAttempts.has(attemptName);
 
 /** Runs the pinned transform, validates its output and stores the ZIP. */
 async function transformRecord(
@@ -601,6 +567,7 @@ async function transformRecord(
 ): Promise<TransformResult> {
   const { archiveId } = record;
   const { datasetId, transformId, publicationGroup, redoRun } = step;
+  const attemptName = archiveId + "-" + randomUUID();
   const workDir = join(
     deps.root,
     "transform-work",
@@ -608,10 +575,9 @@ async function transformRecord(
     plan.configCommit,
     datasetId,
     transformId,
-    archiveId + "-" + randomUUID(),
+    attemptName,
   );
-  const resolvedWorkDir = resolve(workDir);
-  activeTransformWorkDirs.add(resolvedWorkDir);
+  activeTransformAttempts.add(attemptName);
   try {
     const inputZip = join(workDir, "input.zip");
     const outputZip = join(workDir, "output.zip");
@@ -624,9 +590,8 @@ async function transformRecord(
     const { cli, version } = await deps.resolve();
     const pinned = pinnedCli(cli, plan.configCommit);
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
-    const transformLimit = isOcrTransform(transformId, publicationGroup)
-      ? deps.limitOcrTransform
-      : deps.limitTransform;
+    const ocr = isOcrTransform(transformId, publicationGroup);
+    const transformLimit = ocr ? deps.limitOcrTransform : deps.limitTransform;
     const callTransform = <T>(fn: () => Promise<T>) =>
       transformLimit ? transformLimit(fn) : fn();
     const callValidate = <T>(fn: () => Promise<T>) =>
@@ -649,6 +614,9 @@ async function transformRecord(
           "--embed-captures",
         ],
         timeoutMs,
+        // Keep every classified OCR transform (including group-only matches)
+        // out of the shared compute serve worker.
+        ocr ? { ELEPHANT_CLI_SERVE: "0" } : undefined,
       ),
     );
     if (!t.ok) {
@@ -730,7 +698,7 @@ async function transformRecord(
     };
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
-    activeTransformWorkDirs.delete(resolvedWorkDir);
+    activeTransformAttempts.delete(attemptName);
   }
 }
 
@@ -1055,36 +1023,70 @@ async function drainWave(
   const began = Date.now();
   const stamp = () => now + (Date.now() - began);
   const inFlight = new Map<string, Promise<void>>();
+  const planned = plannedTransforms(plan);
+  const hasMixedTransforms =
+    planned.some((t) => isOcrTransform(t.transformId, t.publicationGroup)) &&
+    planned.some((t) => !isOcrTransform(t.transformId, t.publicationGroup));
+  const maxInFlight = hasMixedTransforms
+    ? DRAIN_CONCURRENCY * 2
+    : DRAIN_CONCURRENCY;
+  let fastInFlight = 0;
+  let fastSlotFreed = Promise.withResolvers<void>();
+  const releaseFastSlot = () => {
+    fastInFlight--;
+    fastSlotFreed.resolve();
+    fastSlotFreed = Promise.withResolvers<void>();
+  };
   const released: string[] = [];
   let started = 0;
   let stop = false;
 
   const processRecord = async (archiveId: string, run: number) => {
-    const job = readJob(db, plan, archiveId, run, stamp());
-    if (!job) return;
-    const { record, todo } = job;
-    const outcomes = await Promise.all(
-      todo.map((step) =>
-        runGuarded(verify, (check) =>
-          transformRecord(deps, input, record, step, check),
-        ),
-      ),
-    );
-    const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
-    const stillOwned = await verify().then(
-      () => true,
-      () => false,
-    );
-    const canDelete = storeResults(
-      db,
-      input,
-      archiveId,
-      run,
-      stillOwned ? results : [],
-      stamp(),
-    );
-    if (stillOwned && canDelete) released.push(archiveId);
-    if (!stillOwned) stop = true;
+    let holdsFastSlot = true;
+    const freeFastSlot = () => {
+      if (!holdsFastSlot) return;
+      holdsFastSlot = false;
+      releaseFastSlot();
+    };
+    try {
+      const job = readJob(db, plan, archiveId, run, stamp());
+      if (!job) return;
+      const { record, todo } = job;
+      let fastRemaining = todo.filter(
+        (step) => !isOcrTransform(step.transformId, step.publicationGroup),
+      ).length;
+      if (hasMixedTransforms && fastRemaining === 0) freeFastSlot();
+      const outcomes = await Promise.all(
+        todo.map(async (step) => {
+          const fast = !isOcrTransform(step.transformId, step.publicationGroup);
+          try {
+            return await runGuarded(verify, (check) =>
+              transformRecord(deps, input, record, step, check),
+            );
+          } finally {
+            if (hasMixedTransforms && fast && --fastRemaining === 0)
+              freeFastSlot();
+          }
+        }),
+      );
+      const results = todo.map((step, i) => ({ step, result: outcomes[i] }));
+      const stillOwned = await verify().then(
+        () => true,
+        () => false,
+      );
+      const canDelete = storeResults(
+        db,
+        input,
+        archiveId,
+        run,
+        stillOwned ? results : [],
+        stamp(),
+      );
+      if (stillOwned && canDelete) released.push(archiveId);
+      if (!stillOwned) stop = true;
+    } finally {
+      freeFastSlot();
+    }
   };
 
   const deleteReleased = async () => {
@@ -1104,11 +1106,15 @@ async function drainWave(
     if (failed) throw failed.reason;
   };
 
-  const fill = () => {
-    const want = Math.min(
-      DRAIN_CONCURRENCY - inFlight.size,
+  const capacity = () =>
+    Math.min(
+      DRAIN_CONCURRENCY - fastInFlight,
+      maxInFlight - inFlight.size,
       maxRecords - started,
     );
+
+  const fill = () => {
+    const want = capacity();
     if (stop || signal?.aborted || want <= 0) return;
     if (!isCurrentVersion(db, plan.configCommit)) {
       stop = true;
@@ -1123,6 +1129,7 @@ async function drainWave(
       released,
     )) {
       started++;
+      fastInFlight++;
       const task = processRecord(archiveId, runs).finally(() => {
         inFlight.delete(archiveId);
       });
@@ -1133,23 +1140,21 @@ async function drainWave(
   try {
     fill();
     while (inFlight.size) {
-      if (
-        !stop &&
-        !signal?.aborted &&
-        inFlight.size < DRAIN_CONCURRENCY &&
-        started < maxRecords
-      ) {
+      const waits: Promise<void>[] = [...inFlight.values()];
+      if (hasMixedTransforms && !stop && !signal?.aborted)
+        waits.push(fastSlotFreed.promise);
+      if (!stop && !signal?.aborted && capacity() > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const poll = new Promise<void>((resolve) => {
           timer = setTimeout(resolve, POLL_MS);
         });
         try {
-          await Promise.race([...inFlight.values(), poll]);
+          await Promise.race([...waits, poll]);
         } finally {
           clearTimeout(timer);
         }
       } else {
-        await Promise.race(inFlight.values());
+        await Promise.race(waits);
       }
       fill();
     }
