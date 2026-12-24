@@ -8,7 +8,6 @@ import { publicationStorage } from "./build-space.ts";
 // publish stages.
 import * as r from "@restatedev/restate-sdk";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import type { Config, County, LegacyCounty } from "./config.ts";
 import { ensureElephantCli, type CliRelease } from "./elephant-cli.ts";
 import { countyFips } from "./fips.ts";
@@ -270,7 +269,10 @@ export function mortgagePublisher(deps: {
             signal: attemptSignal,
             beforeUpload: async () => {
               attemptSignal?.throwIfAborted();
-              if (!isDeepStrictEqual((await load()).now, now))
+              // The clients and the repository are those of the assignment.
+              if (
+                JSON.stringify((await load()).now) !== JSON.stringify(c.publish)
+              )
                 throw new Blocked("the publish settings changed");
             },
             ...o,

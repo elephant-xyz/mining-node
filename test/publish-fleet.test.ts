@@ -538,11 +538,7 @@ const DUVAL_CLI = {
   site: "clerk",
   hosts: ["clerk.example"],
   backfill: { startFrom: "2026-01-01", through: "2025-01-01" },
-  prepare: {
-    workflowZip: "/tmp/w.zip",
-    sha256: "a".repeat(64),
-    transform: { packagePath: "/tmp/t.zip", sha256: "a".repeat(64) },
-  },
+  prepare: { source: "clerk.example" },
   publish: { enabled: true },
 };
 

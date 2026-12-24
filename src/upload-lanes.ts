@@ -16,20 +16,14 @@ export type LimitUpload = <T>(
 export function createUploadLanes() {
   const large = createTransformLimiter(1);
   const small = createTransformLimiter(1);
-  let pending = 0;
   const run: LimitUpload = async (car, upload, signal) => {
     const { size } = await stat(car);
-    pending++;
-    try {
-      return await (size < LARGE_CAR_BYTES ? small : large).run(upload, signal);
-    } finally {
-      pending--;
-    }
+    return (size < LARGE_CAR_BYTES ? small : large).run(upload, signal);
   };
   return {
     run,
     /** Uploads that run or wait. */
-    pending: () => pending,
+    pending: () => large.size() + small.size(),
     setLimit(limit: number | null) {
       large.setLimit(limit);
       small.setLimit(limit);

@@ -91,6 +91,8 @@ export type TransformLimiter = {
   /** Called within `run`: lets the next one start while `fn` runs. */
   outside: <T>(fn: () => Promise<T>) => Promise<T>;
   setLimit: (next: number | null) => void;
+  /** Runs that are active or wait. */
+  size: () => number;
 };
 
 /**
@@ -151,6 +153,7 @@ export function createTransformLimiter(
       limit = next;
       drain();
     },
+    size: () => active + waiters.length,
   };
 }
 

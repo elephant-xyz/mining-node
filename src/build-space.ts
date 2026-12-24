@@ -19,6 +19,7 @@ export async function withBuildSpace<T>(
   while (true) {
     const before = reservations.get(dev) ?? 0;
     const { bavail, bsize } = await statfs(work);
+    signal?.throwIfAborted();
     const reserved = reservations.get(dev) ?? 0;
     // Files and reservations changed in the meantime: measure again.
     if (reserved !== before) continue;

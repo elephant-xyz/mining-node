@@ -61,4 +61,11 @@ test("an attempt that ends while it waits for space never builds", async (t) => 
     setTimeout(() => attempt.abort(), 20);
     await assert.rejects(waiting, { name: "AbortError" });
   });
+  // Neither does one that ended just before the space was free.
+  await assert.rejects(
+    withBuildSpace(work, 0, { signal: attempt.signal }, async () =>
+      assert.fail("built"),
+    ),
+    { name: "AbortError" },
+  );
 });
