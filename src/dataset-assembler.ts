@@ -539,11 +539,15 @@ async function verifyAssembledIndex(
   };
 }
 
+// Not with `recursive`: that asks for every single file in a blocking call.
 async function countAssembledZips(outDir: string): Promise<number> {
-  const files = await readdir(join(outDir, "records"), {
-    recursive: true,
-  }).catch(() => []);
-  return files.filter((name) => name.endsWith(".zip")).length;
+  const names = (dir: string) => readdir(dir).catch(() => []);
+  const dir = join(outDir, "records");
+  let count = 0;
+  for (const shard of await names(dir))
+    for (const name of await names(join(dir, shard)))
+      if (name.endsWith(".zip")) count++;
+  return count;
 }
 
 async function writeAssemblyManifestFromPages(

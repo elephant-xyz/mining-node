@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-let last: Promise<unknown> = Promise.resolve();
+let last = Promise.resolve();
 
 /**
  * Deletes a folder that can hold very many files, such as one ZIP per record.
