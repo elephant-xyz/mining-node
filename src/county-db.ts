@@ -27,14 +27,14 @@ export type CountyDb = ReturnType<typeof openCountyDb>;
 const BACKUPS_KEPT = 3;
 const CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MS = 5000;
-const JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024;
+const JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024;
 // Runs PASSIVE only (never acquires WAL_WRITE_LOCK) off the main JS event loop
 // so APFS F_FULLFSYNC checkpoints never stall Node or foreground writers.
 const CHECKPOINT_WORKER = `
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort } from "node:worker_threads";
-parentPort.on("message", ({ path }) => {
+parentPort.on("message", ({ path, minBytes }) => {
   if (!existsSync(path)) {
     parentPort.postMessage({ path, complete: true });
     return;
@@ -42,6 +42,13 @@ parentPort.on("message", ({ path }) => {
   try {
     using client = new DatabaseSync(path, { timeout: 0 });
     client.exec("PRAGMA checkpoint_fullfsync = ON;");
+    // The file keeps its size when the log starts over, so ask how full it is.
+    // SQLite before 3.51 does not know NOOP and checkpoints right away.
+    const { log } = client.prepare("PRAGMA wal_checkpoint(NOOP)").get();
+    if (log >= 0 && log * 4096 < minBytes) {
+      parentPort.postMessage({ path, complete: true });
+      return;
+    }
     const p = client.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
     parentPort.postMessage({
       path,
@@ -59,9 +66,10 @@ parentPort.on("message", ({ path }) => {
 // WAL + NORMAL stays corruption-proof without running a synchronous F_FULLFSYNC
 // on the event loop for every record commit. Moving the log into the file (and
 // restarting the WAL header) needs checkpoint_fullfsync = ON on macOS. Keep temp
-// B-tree subjournals in memory, give each county a 64 MB page cache, trim -wal
-// on reset, and raise the foreground auto-checkpoint threshold to 40 MB behind
-// the 16 MiB background worker.
+// B-tree subjournals in memory, give each county a 64 MB page cache, and raise
+// the foreground auto-checkpoint threshold to 40 MB behind the 16 MiB background
+// worker. The -wal file stays that long: on APFS a write that extends a file
+// waits for every fsync in progress on the disk, a write over old frames does not.
 const WAL_NORMAL = `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000; PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT};`;
 // For commits that must survive power loss. macOS needs fullfsync for that.
 export const DURABLE =
@@ -234,10 +242,6 @@ export function countyDbs(
   const checkpointBytes = options?.checkpointBytes ?? CHECKPOINT_WAL_BYTES;
   const checkpointIntervalMs =
     options?.checkpointIntervalMs ?? CHECKPOINT_INTERVAL_MS;
-  const journalLimit = Math.min(
-    JOURNAL_SIZE_LIMIT,
-    Math.max(0, checkpointBytes - 1),
-  );
   const open = new Map<string, CountyDb>();
   let worker: Worker | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -302,7 +306,10 @@ export function countyDbs(
         const { promise, resolve } = Promise.withResolvers<void>();
         pending.set(dbPath, { stamp, done: resolve, promise });
         try {
-          ensureWorker().postMessage({ path: dbPath });
+          ensureWorker().postMessage({
+            path: dbPath,
+            minBytes: checkpointBytes,
+          });
         } catch (e) {
           pending.delete(dbPath);
           if (!closed)
@@ -325,8 +332,6 @@ export function countyDbs(
       let db = open.get(fips);
       if (!db) {
         db = openCountyDb(root, fips);
-        if (journalLimit !== JOURNAL_SIZE_LIMIT)
-          db.$client.exec(`PRAGMA journal_size_limit = ${journalLimit};`);
         if (threadsMayWrite() && !timer) {
           timer = setInterval(sweep, checkpointIntervalMs);
           timer.unref();
