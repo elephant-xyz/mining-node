@@ -385,6 +385,68 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   assert.equal(retained.total, 1);
 });
 
+test("an adopted record is left out once its named newer version is published, and only then", async (t) => {
+  const { root, listPath } = await tmpRoot(t, "replaced");
+  const legacyDir = join(root, "publish-runs", "pinal", "county", "validated");
+  await mkdir(legacyDir, { recursive: true });
+  for (const name of ["old-1", "old-2", "old-3"])
+    await writeFile(join(legacyDir, name + ".zip"), name);
+  const seed = (recordKey: string, recordIndex: number) =>
+    seedValidatedOutput({
+      root,
+      runId: "run-new",
+      recordKey,
+      recordIndex,
+      payload: "new-" + recordKey,
+    });
+  const first = await seed("1", 1);
+
+  const { cli } = fakePublishCli(pinalPlanReport());
+  const atlasObj = fakeAtlas();
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath),
+    cli,
+    undefined,
+    atlasObj.atlas,
+  );
+  t.after(() => runtime.close());
+  const pubKey = sharedPublisherKey("04021", "County");
+  const work = join(root, "publish-shared", "04021", "county");
+  await h.invoke("HarvestFleet", "studio", "reconcile");
+  const run = () =>
+    h.invoke<SharedPublisherStatus>("SharedPublisher", pubKey, "run", null);
+  const publish = async () => {
+    const status = await run();
+    assert.equal(status.error, undefined);
+    if (status.pending) atlasObj.setPrStatus(status.pending.pr, "merged");
+    const car = await readCar(root, "04021", "county");
+    return ["old-1", "old-2", "old-3", "new-1", "new-2"].filter((payload) =>
+      car.includes(sha256(payload)),
+    );
+  };
+  const name = (replaced: Record<string, string>) =>
+    writeFile(join(work, "replaced-legacy.json"), JSON.stringify(replaced));
+
+  await mkdir(work, { recursive: true });
+  await name({ "old-1.zip": first.slotId, "old-2.zip": "o-rejected" });
+  assert.deepEqual(await publish(), ["old-1", "old-2", "old-3", "new-1"]);
+  // Nothing new arrived, but the newer version is on Atlas now.
+  assert.deepEqual(await publish(), ["old-2", "old-3", "new-1"]);
+
+  const second = await seed("2", 2);
+  await publish();
+  await name({ "old-2.zip": second.slotId, "old-3.zip": second.slotId });
+  assert.deepEqual(await publish(), ["new-1", "new-2"]);
+  assert.equal((await run()).error, undefined);
+  for (const old of ["old-1", "old-2", "old-3"])
+    assert.equal(
+      await readFile(join(work, "legacy-validated", old + ".zip"), "utf8"),
+      old,
+    );
+});
+
 test("blocks unsafe or ambiguous legacy adoption with actionable error", async (t) => {
   const cases = [
     {

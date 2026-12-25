@@ -2261,6 +2261,12 @@ export function sharedPublisher(deps: {
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
         if (!verifiedPrefix)
           await countKeptOutputs(listDb, plan, publicationGroup, catalog);
+        // With an identity, `elephant-cli hash` finds the newer versions itself.
+        const newer =
+          !identity &&
+          !effectiveDryRun &&
+          (await readJson(join(work, "replaced-legacy.json"), null));
+        if (newer) catalog.leaveOutReplaced(newer);
         const meta = catalog.readMeta();
         const summary = await catalog.computeSnapshotSummary();
         if (

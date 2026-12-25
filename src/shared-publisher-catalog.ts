@@ -871,6 +871,30 @@ export class SharedPublisherCatalog {
     return this.count("SELECT COUNT(*) AS c FROM legacy_records");
   }
 
+  /**
+   * Leaves the ZIPs of the earlier publisher out of the next CARs that have a
+   * newer version here. `newer` has the slot of that version for each ZIP.
+   * A ZIP goes only once its newer version is published, and stays on disk.
+   */
+  leaveOutReplaced(newer: Record<string, string>) {
+    this.tx(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_legacy (
+        name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+        slot_id TEXT NOT NULL
+      ) WITHOUT ROWID`);
+      const move = this.db.prepare(
+        `INSERT INTO replaced_legacy
+         SELECT l.name, l.sha256, l.bytes, s.slot_id FROM legacy_records l, slots s
+         WHERE l.name = ? AND s.slot_id = ? AND s.published_work_id IS NOT NULL`,
+      );
+      for (const [name, slotId] of Object.entries(newer))
+        move.run(name, slotId);
+      this.db.exec(
+        "DELETE FROM legacy_records WHERE name IN (SELECT name FROM replaced_legacy)",
+      );
+    });
+  }
+
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
     const meta = this.readMeta();
     if (expected.legacyChecked && !meta.legacyAdoption?.checked)
@@ -916,7 +940,8 @@ export class SharedPublisherCatalog {
       );
     if (
       (expected.legacyRecords ?? 0) > 0 &&
-      !this.hasRow("SELECT 1 FROM legacy_records LIMIT 1")
+      !this.hasRow("SELECT 1 FROM legacy_records LIMIT 1") &&
+      !this.hasRow("SELECT 1 FROM sqlite_master WHERE name = 'replaced_legacy'")
     )
       throw new Blocked(
         "Publisher catalog lost adopted legacy records tracked by Restate; restore work directory before continuing",
