@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { carBytes } from "./pack-car.ts";
 import { createTransformLimiter } from "./record-workflow.ts";
 
 // A 5 GB file uploads in 15 minutes at most, even at half of the 12 MB/s that
@@ -17,7 +17,8 @@ export function createUploadLanes() {
   const large = createTransformLimiter(1);
   const small = createTransformLimiter(1);
   const run: LimitUpload = async (car, upload, signal) => {
-    const { size } = await stat(car);
+    // What is sent, not what a compressed file takes.
+    const size = await carBytes(car);
     return (size < LARGE_CAR_BYTES ? small : large).run(upload, signal);
   };
   return {

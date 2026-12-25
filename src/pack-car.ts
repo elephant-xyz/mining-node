@@ -71,6 +71,36 @@ async function* unpackedFrames(path: string) {
   }
 }
 
+/** Whether a CAR is compressed, by the CLI or by `pack`. */
+export async function isCompressed(path: string) {
+  const file = await open(path);
+  try {
+    const { buffer } = await file.read(Buffer.alloc(4), 0, 4, 0);
+    return buffer.readUInt32LE() === SKIPPED_FRAME;
+  } finally {
+    await file.close();
+  }
+}
+
+/** The size of a CAR, for a compressed one what it holds, to within 2 MB. */
+export async function carBytes(path: string) {
+  const file = await open(path);
+  try {
+    const { size } = await file.stat();
+    const head = Buffer.alloc(FRAME_HEAD_BYTES);
+    let at = 0;
+    let bytes = 0;
+    for (; at < size; at += FRAME_HEAD_BYTES + head.readUInt32LE(8)) {
+      await file.read(head, 0, FRAME_HEAD_BYTES, at);
+      if (head.readUInt32LE(0) !== SKIPPED_FRAME) return size;
+      bytes += CHUNK_BYTES;
+    }
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
 export async function freeDiskBytes(dir: string): Promise<number> {
   const st = await statfs(dir);
   return st.bavail * st.bsize;
@@ -141,7 +171,8 @@ export async function readPacked(
   await pipeline(
     body(),
     to
-      ? createWriteStream(to.path, { flags: "wx", flush: true })
+      ? // The stream would open it later, maybe after a caller has cleaned up.
+        (await open(to.path, "wx")).createWriteStream({ flush: true })
       : new Writable({ write: (_chunk, _encoding, done) => done() }),
   );
   if (hash.digest("hex") !== sha256)
