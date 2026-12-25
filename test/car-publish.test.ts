@@ -5,6 +5,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   writeFile,
@@ -1014,6 +1015,35 @@ test("an existing Atlas group supplies the first baseline when adoption is autho
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=existing,200=new",
   );
+});
+
+test("a paused group needs no CAR, and goes on from the restored one", async (t) => {
+  const { atlas, cfg, car, dir, inputs, seed, run } = await makePublisher(t);
+  const publish = cfg.counties.pinal.publish!;
+  publish.carBaseline = { gateway: "https://127.0.0.1:1" };
+  await seed("200", "200=first");
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+
+  const cars = join(dir, "cars");
+  const away = join(dir, "..", "away");
+  await rename(cars, away);
+  await rm(join(dir, "out"), { recursive: true });
+  await seed("300", "300=later");
+  publish.pausedGroups = ["County"];
+  const builds = inputs.length;
+  const paused = await run();
+  assert.equal(paused.stage, "published", paused.error);
+  assert.equal(paused.error, undefined);
+  assert.equal(inputs.length, builds);
+  assert.equal(atlas.proposals.length, 1);
+  assert.equal(existsSync(cars), false);
+
+  await rename(away, cars);
+  delete publish.pausedGroups;
+  const second = await run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await car(), "200=first,300=later");
 });
 
 test("a group named for replacement is replaced without its records, and only that exact CID", async (t) => {

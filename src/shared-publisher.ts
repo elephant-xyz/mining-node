@@ -762,6 +762,12 @@ export function sharedPublisher(deps: {
     if (!resolved.ok) return resolved;
     if (!resolved.match.config.publish?.enabled)
       return inactive("Publishing is not enabled");
+    if (
+      resolved.match.config.publish.pausedGroups?.includes(
+        resolved.match.publicationGroup,
+      )
+    )
+      return inactive("Publishing this group is paused");
     return {
       ok: true,
       match: { ...resolved.match, publish: resolved.match.config.publish },
