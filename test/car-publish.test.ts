@@ -3220,8 +3220,13 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
 
 test("a build reads its packed base directly if elephant-cli can", async (t) => {
   const p = await makePublisher(t, false, "County", "2.20.0");
+  // As after a restart, no check in this process has counted its records.
+  p.network.validate = async (args) => ({
+    ok: true,
+    report: { valid: true, root: cliFlag(args, "--expected-root") },
+  });
   t.mock.method(process, "uptime", () => 3600);
-  const big = (key: string) => key + "=" + "value".repeat(100_000);
+  const big = (key: string) => key + "=" + "direct".repeat(100_000);
   const cars = async () =>
     (await readdir(join(p.dir, "cars"))).filter((n) => !n.startsWith("."));
   await p.seed("100", big("100"));

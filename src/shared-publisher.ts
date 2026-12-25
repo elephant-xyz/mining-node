@@ -2694,9 +2694,10 @@ export function sharedPublisher(deps: {
           }
           const startCid = newest?.cid ?? (identity ? baseCid : undefined);
           if (startCid && base?.cid !== startCid) {
-            // An unpacked base would need the space of a second full CAR.
+            // An unpacked base would need the space of a second full CAR. Only
+            // for the newest CAR is the number of records known without it.
             const path =
-              (!resend && readsPackedBase(version)
+              (newest && !resend && readsPackedBase(version)
                 ? await packedBaseline(work, startCid)
                 : null) ??
               (await localBaseline(work, startCid, pinned, recovery));
@@ -2773,7 +2774,10 @@ export function sharedPublisher(deps: {
                     base,
                     inputs: base?.rebuilt ?? {
                       records: base
-                        ? Math.max(recordsIn(base.cid), published)
+                        ? Math.max(
+                            newest?.records ?? recordsIn(base.cid),
+                            published,
+                          )
                         : 0,
                       changes: changes + rechecked,
                     },
