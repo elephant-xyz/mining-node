@@ -1391,7 +1391,13 @@ export function sharedPublisher(deps: {
   }
 
   const catalogOpener =
-    (key: string, call: Call, work: string, verificationSubset?: string) =>
+    (
+      key: string,
+      call: Call,
+      work: string,
+      verificationSubset?: string,
+      identity?: readonly string[],
+    ) =>
     async <T>(
       expected: ExpectedCatalogProgress | undefined,
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
@@ -1405,6 +1411,10 @@ export function sharedPublisher(deps: {
         const catalog = (await SharedPublisherCatalog.open(work, {
           createIfMissing: true,
           expected,
+          // With an identity, `elephant-cli hash` finds newer versions itself.
+          newer: identity
+            ? undefined
+            : await readJson(join(work, "replaced-legacy.json"), {}),
         }))!;
         try {
           return await fn(catalog);
@@ -1511,11 +1521,18 @@ export function sharedPublisher(deps: {
     const { plan, county, publicationGroup, publish, verificationSubset } =
       assignment;
     if (publish.dryRun || publish.verificationId) return;
-    if (!plan.publicationIdentities?.[publicationGroup]) return;
+    const identity = plan.publicationIdentities?.[publicationGroup];
+    if (!identity) return;
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
+    const openCatalog = catalogOpener(
+      ctx.key,
+      call,
+      work,
+      verificationSubset,
+      identity,
+    );
 
     if (s.pending) {
       const prCheck = await checkPendingPr(
@@ -1631,7 +1648,13 @@ export function sharedPublisher(deps: {
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
+    const openCatalog = catalogOpener(
+      ctx.key,
+      call,
+      work,
+      verificationSubset,
+      identity,
+    );
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -2261,12 +2284,6 @@ export function sharedPublisher(deps: {
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
         if (!verifiedPrefix)
           await countKeptOutputs(listDb, plan, publicationGroup, catalog);
-        // With an identity, `elephant-cli hash` finds the newer versions itself.
-        const newer =
-          !identity &&
-          !effectiveDryRun &&
-          (await readJson(join(work, "replaced-legacy.json"), null));
-        if (newer) catalog.leaveOutReplaced(newer);
         const meta = catalog.readMeta();
         const summary = await catalog.computeSnapshotSummary();
         if (

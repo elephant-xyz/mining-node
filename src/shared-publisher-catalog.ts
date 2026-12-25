@@ -351,9 +351,11 @@ function parseWork(row: WorkRow): CatalogWork {
 
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
+  private readonly newer: Record<string, string>;
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, newer: Record<string, string>) {
     this.db = db;
+    this.newer = newer;
   }
 
   static async open(
@@ -361,6 +363,8 @@ export class SharedPublisherCatalog {
     options?: {
       createIfMissing?: boolean;
       expected?: ExpectedCatalogProgress;
+      /** The slot of the newer version of an adopted ZIP, by the ZIP's name. */
+      newer?: Record<string, string>;
     },
   ): Promise<SharedPublisherCatalog | null> {
     const createIfMissing = options?.createIfMissing ?? true;
@@ -452,7 +456,7 @@ export class SharedPublisherCatalog {
       wrapSqliteError(e);
     }
 
-    const catalog = new SharedPublisherCatalog(db);
+    const catalog = new SharedPublisherCatalog(db, options?.newer ?? {});
     try {
       if (createIfMissing) await catalog.recoverPendingOp();
       if (expected) catalog.verifyExpectedProgress(expected);
@@ -871,28 +875,16 @@ export class SharedPublisherCatalog {
     return this.count("SELECT COUNT(*) AS c FROM legacy_records");
   }
 
-  /**
-   * Leaves the ZIPs of the earlier publisher out of the next CARs that have a
-   * newer version here. `newer` has the slot of that version for each ZIP.
-   * A ZIP goes only once its newer version is published, and stays on disk.
-   */
-  leaveOutReplaced(newer: Record<string, string>) {
-    this.tx(() => {
-      this.db.exec(`CREATE TABLE IF NOT EXISTS replaced_legacy (
-        name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
-        slot_id TEXT NOT NULL
-      ) WITHOUT ROWID`);
-      const move = this.db.prepare(
-        `INSERT INTO replaced_legacy
-         SELECT l.name, l.sha256, l.bytes, s.slot_id FROM legacy_records l, slots s
-         WHERE l.name = ? AND s.slot_id = ? AND s.published_work_id IS NOT NULL`,
-      );
-      for (const [name, slotId] of Object.entries(newer))
-        move.run(name, slotId);
-      this.db.exec(
-        "DELETE FROM legacy_records WHERE name IN (SELECT name FROM replaced_legacy)",
-      );
-    });
+  /** The adopted ZIPs that the next CAR leaves out: Atlas has a newer version. */
+  private replacedLegacy() {
+    const isPublished = this.db.prepare(
+      "SELECT 1 FROM slots WHERE slot_id = ? AND published_work_id IS NOT NULL",
+    );
+    return new Set(
+      Object.keys(this.newer).filter((name) =>
+        isPublished.get(this.newer[name]),
+      ),
+    );
   }
 
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
@@ -940,8 +932,7 @@ export class SharedPublisherCatalog {
       );
     if (
       (expected.legacyRecords ?? 0) > 0 &&
-      !this.hasRow("SELECT 1 FROM legacy_records LIMIT 1") &&
-      !this.hasRow("SELECT 1 FROM sqlite_master WHERE name = 'replaced_legacy'")
+      !this.hasRow("SELECT 1 FROM legacy_records LIMIT 1")
     )
       throw new Blocked(
         "Publisher catalog lost adopted legacy records tracked by Restate; restore work directory before continuing",
@@ -1384,6 +1375,11 @@ export class SharedPublisherCatalog {
               "INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records",
             )
             .run(op.meta.cid);
+          const leaveOut = this.db.prepare(
+            "DELETE FROM attempt_legacy WHERE cid = ? AND name = ?",
+          );
+          for (const name of this.replacedLegacy())
+            leaveOut.run(op.meta.cid, name);
           this.db
             .prepare(
               `INSERT OR REPLACE INTO attempts
@@ -1741,6 +1737,7 @@ export class SharedPublisherCatalog {
       },
     );
 
+    const replaced = this.replacedLegacy();
     await this.forEachKeysetChunk<{
       name: string;
       sha256: string;
@@ -1757,6 +1754,7 @@ export class SharedPublisherCatalog {
       (r) => r.name,
       (rows) => {
         for (const row of rows) {
+          if (replaced.has(row.name)) continue;
           hash.update(
             JSON.stringify(["legacy", row.name, row.sha256, row.bytes]) + "\n",
           );
@@ -1822,6 +1820,7 @@ export class SharedPublisherCatalog {
     mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
+    const replaced = this.replacedLegacy();
     await this.forEachKeysetChunk<{
       name: string;
       sha256: string;
@@ -1836,7 +1835,8 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.name,
       async (rows) => {
-        await runBounded(rows, concurrency, (row) =>
+        const kept = rows.filter((row) => !replaced.has(row.name));
+        await runBounded(kept, concurrency, (row) =>
           fn(row.name, { sha256: row.sha256, bytes: row.bytes }),
         );
       },
