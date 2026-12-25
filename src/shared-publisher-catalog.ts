@@ -8,7 +8,7 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
-import { DURABLE } from "./county-db.ts";
+import { answerOf, DURABLE } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 
@@ -2006,18 +2006,10 @@ let lastCount: Promise<unknown> = Promise.resolve();
  */
 export function countMined(work: string, expected: ExpectedCatalogProgress) {
   const countMined: CountInput = { work, expected };
-  const count = lastCount.then(
-    () =>
-      new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
-        const worker = new Worker(new URL(import.meta.url), {
-          workerData: { countMined },
-        });
-        worker.once("message", resolve);
-        worker.once("error", reject);
-        worker.once("exit", () => reject(Error("The count was stopped")));
-        // A stuck count must not hold up the counts after it.
-        setTimeout(() => void worker.terminate(), 120_000).unref();
-      }),
+  const count = lastCount.then(() =>
+    answerOf<CatalogMinedCounts | undefined>(
+      new Worker(new URL(import.meta.url), { workerData: { countMined } }),
+    ),
   );
   lastCount = count.catch(() => {});
   return count;

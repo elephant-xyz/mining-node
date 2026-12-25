@@ -1,4 +1,3 @@
-import { once } from "node:events";
 import {
   closeSync,
   existsSync,
@@ -214,27 +213,40 @@ const READER = `
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 const { path, sql, params } = workerData;
-using client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+const client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
 const query = client.prepare(sql);
 query.setReturnArrays(true);
-parentPort.postMessage(query.all(...params));
+const rows = query.all(...params);
+client.close();
+parentPort.postMessage(rows);
 `;
+
+/** The one message of a thread that only counts or reads. */
+export function answerOf<T>(worker: Worker) {
+  return new Promise<T>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => reject(Error("The count was stopped")));
+    // A stuck one must not hold up what waits for it.
+    setTimeout(() => void worker.terminate(), 120_000).unref();
+  });
+}
 
 /**
  * Runs a query in a thread of its own and returns the columns of each row. For
  * queries that read much of a table: from a busy disk that takes seconds, and
  * on the main thread everything else waits.
  */
-export async function readAside<Row extends unknown[]>(
+export function readAside<Row extends unknown[]>(
   { $client }: Pick<CountyDb, "$client">,
   query: { toSQL(): Query },
 ): Promise<Row[]> {
-  const worker = new Worker(READER, {
-    eval: true,
-    workerData: { path: $client.location(), ...query.toSQL() },
-  });
-  const [rows] = await once(worker, "message");
-  return rows;
+  return answerOf<Row[]>(
+    new Worker(READER, {
+      eval: true,
+      workerData: { path: $client.location(), ...query.toSQL() },
+    }),
+  );
 }
 
 /** Opens the county's database, creating it on first use. */

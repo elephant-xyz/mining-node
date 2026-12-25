@@ -29,6 +29,7 @@ import {
   countyMigrated,
   isCurrentVersion,
   type CountyDb,
+  readAside,
 } from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
@@ -695,18 +696,24 @@ export function sourceWorker(
         if (halted)
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
         if (catchingUp) return { more: false, retryOnly: false, stopped };
-        const left = await step("left", () =>
-          deps
-            .db(plan.fips)
-            .select({
-              rows: count(),
-              tried: count(requests.nextRetryAt),
-              due: min(requests.nextRetryAt),
-            })
-            .from(requests)
-            .where(inRun(run))
-            .get()!,
-        );
+        // A list can have millions of rows left.
+        const left = await step("left", async () => {
+          const db = deps.db(plan.fips);
+          const [[rows, tried, due]] = await readAside<
+            [number, number, number | null]
+          >(
+            db,
+            db
+              .select({
+                rows: count(),
+                tried: count(requests.nextRetryAt),
+                due: min(requests.nextRetryAt),
+              })
+              .from(requests)
+              .where(inRun(run)),
+          );
+          return { rows, tried, due };
+        });
         if (resolved.list || planned.mode === "bulk")
           s.prepared = (s.expected ?? 0) - left.rows;
         return {
