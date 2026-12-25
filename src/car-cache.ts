@@ -327,8 +327,11 @@ export async function packCar(
   if (await isCompressed(car)) {
     // The CLI wrote it. A build of the same records can have left its base.
     const older = await packedOf(carsDir, cid);
-    if (older.length && (await validateCar(carsDir, car, cid, cli)).ok)
-      for (const { path } of older) await unlink(path);
+    if (!older.length || !(await validateCar(carsDir, car, cid, cli)).ok)
+      return;
+    // After this attempt a build may be using the older one.
+    signal?.throwIfAborted();
+    for (const { path } of older) await unlink(path);
     return;
   }
   const needed = await packedSize(car, file.size);

@@ -777,6 +777,16 @@ test("packCar leaves a CAR that the CLI has written compressed as it is", async 
   // A build of the same records leaves its base beside it.
   await writeFile(join(cars, packed), compressed);
   await packCar(work, cid, join(work, "none"), makeValidateCli(new Map()).cli);
+  await assert.rejects(
+    packCar(
+      work,
+      cid,
+      join(work, "none"),
+      makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+      AbortSignal.abort(),
+    ),
+    { name: "AbortError" },
+  );
   assert.equal((await readdir(cars)).length, 2);
   await packCar(
     work,
