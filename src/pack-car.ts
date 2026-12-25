@@ -1,7 +1,7 @@
 // Compresses the CARs that no build needs at the moment. `pack` runs in its own
 // process, so that it gets a low CPU priority. `unpack` is for people: it brings
 // every CAR back before a release that cannot read packed ones is started.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { lstat, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
@@ -22,10 +22,8 @@ export async function freeDiskBytes(dir: string): Promise<number> {
 }
 
 export class NoRoom extends Error {
-  readonly free: number;
   constructor(free: number) {
     super(`Insufficient disk space: ${free} bytes available`);
-    this.free = free;
   }
 }
 
@@ -142,9 +140,8 @@ async function unpackAll(root: string) {
       searched++;
       for (const packed of await packedCars(carsDir)) {
         const car = join(carsDir, packed.cid + ".car");
-        const temp = car + ".unpacking";
+        const temp = join(carsDir, `.tmp-${randomUUID()}.car`);
         try {
-          await rm(temp, { force: true });
           await readPacked(packed, {
             path: temp,
             minFreeBytes: PACK_MIN_FREE_BYTES,

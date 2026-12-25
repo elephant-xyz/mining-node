@@ -382,8 +382,16 @@ async function unpackCar(
       await commitValidatedCar(carsDir, tempPath, car, cid, cli);
     } catch (error) {
       if (error instanceof DamagedCar || error instanceof InvalidCar) continue;
-      if (error instanceof NoRoom)
-        throw new NoSpace(error.free, undefined, `Cannot unpack CAR ${cid}`);
+      // Other work can fill the disk between two looks at it.
+      if (
+        error instanceof NoRoom ||
+        (error as NodeJS.ErrnoException).code === "ENOSPC"
+      )
+        throw new NoSpace(
+          await freeDiskBytes(carsDir),
+          undefined,
+          `Cannot unpack CAR ${cid}`,
+        );
       throw error;
     } finally {
       await unlink(tempPath).catch(() => {});
