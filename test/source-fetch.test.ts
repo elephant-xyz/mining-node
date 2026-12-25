@@ -325,7 +325,7 @@ test("the next downloads start while ZIPs are being stored, with never more at t
 test("a push-back while a ZIP is being stored starts nothing new and keeps the ZIPs", async (t) => {
   const storing = holdStoring(t);
   const refused = Promise.withResolvers<void>();
-  const pause = () => new Promise<void>((done) => setTimeout(done, 50));
+  const pause = () => new Promise<void>((done) => setTimeout(done, 250));
   const n = await pinal(t, {
     ids: ["1", "2", "3", "4", "5"],
     source: { pacing: { minGapMs: 100, concurrency: 2 } },
