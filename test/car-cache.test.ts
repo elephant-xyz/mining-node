@@ -834,6 +834,11 @@ test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just on
 
   const car = join(cars, `${cid}.car`);
   await writeFile(car, "torn");
+  // An error of the CLI says nothing about the CAR.
+  await assert.rejects(
+    cachedCarIntact(work, cid, () => Promise.reject(Error("timeout"))),
+    /timeout/,
+  );
   assert.equal(await intact(), false);
   assert.equal(await intact(), false);
   assert.equal(checks, 1);
@@ -845,6 +850,11 @@ test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just on
   checks = 0;
   assert.equal(await intact(), true);
   const [name] = await readdir(cars);
+  await writeFile(car, "torn");
+  assert.equal(await intact(), true);
+  assert.equal(checks, 1);
+  await rm(car);
+  checks = 0;
   await writeFile(join(cars, name), "torn");
   assert.equal(await intact(), false);
   assert.equal(await intact(), false);
