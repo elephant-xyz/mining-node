@@ -350,29 +350,6 @@ async function enforceWorkDirScope(
   await writeJson(scopeFile, { verificationSubset });
 }
 
-async function withCatalog<T>(
-  work: string,
-  expected: ExpectedCatalogProgress | undefined,
-  verificationSubset: string | undefined,
-  fn: (catalog: SharedPublisherCatalog) => Promise<T>,
-): Promise<T> {
-  const release = await lock(work);
-  try {
-    await enforceWorkDirScope(work, verificationSubset);
-    const catalog = (await SharedPublisherCatalog.open(work, {
-      createIfMissing: true,
-      expected,
-    }))!;
-    try {
-      return await fn(catalog);
-    } finally {
-      catalog.close();
-    }
-  } finally {
-    await release();
-  }
-}
-
 function computeLegacySnapshotHash(
   legacyRecords: Record<string, CatalogLegacyRecord>,
   names: readonly string[],
@@ -1397,16 +1374,29 @@ export function sharedPublisher(deps: {
 
   const catalogOpener =
     (key: string, call: Call, work: string, verificationSubset?: string) =>
-    <T>(
+    async <T>(
       expected: ExpectedCatalogProgress | undefined,
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
-    ) =>
-      withCatalog(work, expected, verificationSubset, async (catalog) => {
+    ): Promise<T> => {
+      const release = await lock(work);
+      try {
         // Restate killed this one. The files in out/ may be of the next one.
         if (calls.get(key) !== call)
           throw new AssignmentAborted("Another call has started");
-        return fn(catalog);
-      });
+        await enforceWorkDirScope(work, verificationSubset);
+        const catalog = (await SharedPublisherCatalog.open(work, {
+          createIfMissing: true,
+          expected,
+        }))!;
+        try {
+          return await fn(catalog);
+        } finally {
+          catalog.close();
+        }
+      } finally {
+        await release();
+      }
+    };
 
   async function checkPendingPr(
     step: ReturnType<typeof makeStep>,
