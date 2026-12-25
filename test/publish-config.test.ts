@@ -280,7 +280,7 @@ test("verification publication needs a distinct safe ID, live uploads and no rep
   assert.throws(() => load({ ...settings, allowReplace: true }));
 });
 
-test("replaceGroups names a CID for one of the county's data groups", () => {
+test("replaceGroups and pausedGroups name data groups of the county", () => {
   const shared = (publish: object) =>
     readConfig(
       JSON.stringify({
@@ -298,6 +298,12 @@ test("replaceGroups names a CID for one of the county's data groups", () => {
         },
       }),
     );
+  const pausedGroups = ["Property Improvement"];
+  assert.deepEqual(
+    shared({ pausedGroups }).counties.volusia.publish?.pausedGroups,
+    pausedGroups,
+  );
+  assert.throws(() => shared({ pausedGroups: ["Tax"] }), /not in dataGroups/);
   const replaceGroups = { "Property Improvement": "baguold" };
   assert.deepEqual(
     shared({ replaceGroups }).counties.volusia.publish?.replaceGroups,
