@@ -675,7 +675,10 @@ const front = Effect.gen(function* () {
         HttpServerResponse.redirect(homeOf(name, env, doors.http) + url),
       );
     return yield* Effect.mapError(access.admit(request), (e) =>
-      HttpServerResponse.text(e.message, { status: e.status }),
+      HttpServerResponse.text(e.message, {
+        status: e.status,
+        headers: e.status === 503 ? { refresh: "3" } : {},
+      }),
     );
   });
 });
