@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout } from "node:timers/promises";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { zstdDecompressSync } from "node:zlib";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
@@ -174,8 +174,10 @@ async function makePublisher(
     crashAt?: string;
     /** The step for which elephant-cli finds too little space. */
     fullAt?: string;
+    before?: (command: string) => Promise<void>;
   } = {};
   const client: Cli = async (args, _timeout, env) => {
+    await faults.before?.(args[0]);
     const at = args[0] + (args.includes("--base-car") ? "+" : "");
     if (at.startsWith("hash") || at === "export-tables") {
       const keep = Number(cliFlag(args, "--keep-free"));
@@ -377,6 +379,7 @@ async function makePublisher(
     repin,
     validations,
     faults,
+    runtime,
   };
 }
 
@@ -3260,4 +3263,181 @@ test("a CAR whose upload failed is not packed", async (t) => {
   t.mock.method(process, "uptime", () => 9999);
   await p.compact();
   assert.deepEqual(await carNames(p.dir), [failed.lastBuild!.cid]);
+});
+
+/**
+ * Starts a publish and holds it in `during`. Restate drops every connection of a
+ * node that does not answer for a while, but the node still works on the calls.
+ */
+async function heldPublish(t: TestContext, during: "validate" | "upload") {
+  const p = await makePublisher(t);
+  assert.equal((await p.run()).stage, "empty");
+  await p.seed("100", "100=one");
+  const state = "SharedPublisher::04021~county";
+  const before = p.h.stores.get(state)!;
+  const connection = new AbortController();
+  /** A repeat starts from the state that the first try began with. */
+  const call = (id: string, input = {}, { signal } = new AbortController()) => {
+    p.h.stores.set(state, structuredClone(before));
+    return p.h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      "04021~county",
+      "run",
+      input,
+      { id, attemptCompletedSignal: signal },
+    );
+  };
+  const commands: string[] = [];
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  p.faults.before = async (command) => {
+    commands.push(command);
+    if (command !== during || commands.indexOf(during) < commands.length - 1)
+      return;
+    held.resolve();
+    await release.promise;
+  };
+  /** Resolves at the next start or end of a step. */
+  const step = (when: "beforeRun" | "afterRun", wanted: string) =>
+    new Promise<void>((resolve) => {
+      p.hooks[when] = (_service, _key, name) => {
+        if (name === wanted) resolve();
+      };
+    });
+  const first = call("first", {}, connection);
+  await held.promise;
+  return {
+    ...p,
+    call,
+    commands,
+    first,
+    step,
+    release: release.resolve,
+    drop: () => connection.abort(),
+  };
+}
+
+for (const [during, name] of [
+  ["validate", "build-snapshot"],
+  ["upload", "upload-artifacts"],
+] as const)
+  for (const finished of [false, true])
+    test(`a call repeated after a connection lost during ${during} takes the ${finished ? "finished" : "running"} work over`, async (t) => {
+      const p = await heldPublish(t, during);
+      p.drop();
+      if (finished) {
+        const ended = p.step("afterRun", name);
+        p.release();
+        await ended;
+      }
+      const joined = p.step("beforeRun", name);
+      const repeat = p.call("first");
+      await joined;
+      await setImmediate();
+      p.release();
+      const status = await repeat;
+      assert.equal(status.stage, "published", status.error);
+      assert.deepEqual(p.commands, [
+        "hash",
+        "validate",
+        "export-tables",
+        "upload",
+        "upload",
+      ]);
+    });
+
+test("a call that meets the work of a killed one tries again soon and counts no failure", async (t) => {
+  const p = await heldPublish(t, "validate");
+  p.drop();
+  p.h.sent.length = 0;
+  const met = await p.call("other");
+  assert.equal(met.stage, "building");
+  assert.match(met.error!, /Another publish is running/);
+  assert.equal(met.retryAttempt, undefined);
+  assert.equal(met.failingSince, undefined);
+  const retry = p.h.sent.find((s) => s.method === "nudge")!;
+  assert.equal(retry.delayMs, 60000);
+
+  const ended = p.step("afterRun", "build-snapshot");
+  p.release();
+  await ended;
+  p.h.advanceClock(60000);
+  await p.h.invoke("SharedPublisher", "04021~county", "nudge", retry.input);
+  assert.equal(p.uploads.length, 2);
+});
+
+test("a killed call does not upload the files of the call after it", async (t) => {
+  const p = await heldPublish(t, "validate");
+  const waiting = Promise.withResolvers<void>();
+  const lane = Promise.withResolvers<void>();
+  p.hooks.beforeRun = async (_service, _key, name) => {
+    if (name !== "upload-artifacts") return;
+    waiting.resolve();
+    await lane.promise;
+  };
+  p.release();
+  await waiting.promise;
+  p.drop();
+  const next = await p.call("other", { dryRun: true });
+  assert.equal(next.stage, "dry-run", next.error);
+  const ended = p.step("afterRun", "upload-artifacts");
+  lane.resolve();
+  await ended;
+  assert.deepEqual(p.uploads, []);
+});
+
+for (const during of ["validate", "upload"] as const)
+  test(`a node that stops during ${during} starts no further command and records no failure`, async (t) => {
+    const p = await heldPublish(t, during);
+    const started = [...p.commands];
+    p.runtime.stop();
+    p.release();
+    await assert.rejects(p.first, /aborted/);
+    assert.deepEqual(p.commands, started);
+  });
+
+test("a killed call does not take back the proposal of the call after it", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const first = (await p.run()).pending!;
+  p.atlas.setPrStatus(first.pr, "closed");
+  const state = "SharedPublisher::04021~county";
+  const before = structuredClone(p.h.stores.get(state)!);
+  const connection = new AbortController();
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const status = p.atlas.atlas.status!;
+  p.atlas.atlas.status = async (repo, url) => {
+    p.atlas.atlas.status = status;
+    asked.resolve();
+    await answer.promise;
+    return status(repo, url);
+  };
+  void p.h.invoke(
+    "SharedPublisher",
+    "04021~county",
+    "run",
+    {},
+    {
+      id: "killed",
+      attemptCompletedSignal: connection.signal,
+    },
+  );
+  await asked.promise;
+  connection.abort();
+  p.h.stores.set(state, before);
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  const ended = new Promise<void>((resolve) => {
+    p.hooks.afterRun = (_service, _key, name) => {
+      if (name === "check-pending-pr") resolve();
+    };
+  });
+  // The first pull request was closed, whatever became of the next one.
+  p.atlas.setPrStatus(first.pr, "closed");
+  answer.resolve();
+  await ended;
+  const again = await p.run();
+  assert.equal(again.stage, "unchanged", again.error);
+  assert.equal(again.pending?.pr, next.pending!.pr);
 });
