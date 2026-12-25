@@ -88,9 +88,22 @@ const countyDbPath = (root: string, fips: string) =>
 
 const migrated = new Set<string>();
 const syncedWalInodes = new WeakMap<CountyDb["$client"], string>();
-// Checked against SELECT sqlite_version() (not compile-time process.versions.sqlite)
-// because Homebrew node@24 dynamically links libsqlite3 on macOS.
 let runtimeWalResetSafe: boolean | undefined;
+/**
+ * Whether several threads may write and checkpoint one database. Checked against
+ * SELECT sqlite_version() (not compile-time process.versions.sqlite) because
+ * Homebrew node@24 dynamically links libsqlite3 on macOS.
+ */
+export function threadsMayWrite(): boolean {
+  if (runtimeWalResetSafe === undefined) {
+    using client = new DatabaseSync(":memory:");
+    const { v } = client.prepare("SELECT sqlite_version() AS v").get() as {
+      v: string;
+    };
+    runtimeWalResetSafe = isWalResetSafe(v);
+  }
+  return runtimeWalResetSafe;
+}
 
 /**
  * Whether the county's old progress has been moved into its database. Until
@@ -312,15 +325,9 @@ export function countyDbs(
       let db = open.get(fips);
       if (!db) {
         db = openCountyDb(root, fips);
-        if (runtimeWalResetSafe === undefined) {
-          const { v } = db.$client
-            .prepare("SELECT sqlite_version() AS v")
-            .get() as { v: string };
-          runtimeWalResetSafe = isWalResetSafe(v);
-        }
         if (journalLimit !== JOURNAL_SIZE_LIMIT)
           db.$client.exec(`PRAGMA journal_size_limit = ${journalLimit};`);
-        if (runtimeWalResetSafe && !timer) {
+        if (threadsMayWrite() && !timer) {
           timer = setInterval(sweep, checkpointIntervalMs);
           timer.unref();
         }

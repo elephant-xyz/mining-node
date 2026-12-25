@@ -1241,49 +1241,52 @@ export function datasetAssembler(deps: {
                   ...rest
                 } = job!;
                 try {
-                  db.transaction((tx) => {
-                    if (!isCurrentVersion(tx, plan.configCommit))
-                      throw new AssignmentAborted("Configuration changed");
-                    // Read again: the county may have got more of them.
-                    const { transforms } = tx
-                      .select({ transforms: datasets.transforms })
-                      .from(datasets)
-                      .where(thisDataset)
-                      .get()!;
-                    for (const record of joined) {
-                      tx.insert(records).values(record).run();
-                      for (const target of transforms)
-                        tx.insert(steps)
-                          .values({
-                            archiveId: record.archiveId,
-                            configCommit: plan.configCommit,
-                            ...buildConsumer(
-                              { kind: "transform", datasetId, ...target },
-                              storedAt,
-                            ),
-                          })
-                          .run();
-                    }
-                    tx.update(datasets)
-                      .set({
-                        job: {
-                          ...rest,
-                          phase: page.eof ? "ack" : "commit",
-                          commitOffset: page.nextByteOffset,
-                          committedRecords:
-                            rest.committedRecords + page.records.length,
+                  db.transaction(
+                    (tx) => {
+                      if (!isCurrentVersion(tx, plan.configCommit))
+                        throw new AssignmentAborted("Configuration changed");
+                      // Read again: the county may have got more of them.
+                      const { transforms } = tx
+                        .select({ transforms: datasets.transforms })
+                        .from(datasets)
+                        .where(thisDataset)
+                        .get()!;
+                      for (const record of joined) {
+                        tx.insert(records).values(record).run();
+                        for (const target of transforms)
+                          tx.insert(steps)
+                            .values({
+                              archiveId: record.archiveId,
+                              configCommit: plan.configCommit,
+                              ...buildConsumer(
+                                { kind: "transform", datasetId, ...target },
+                                storedAt,
+                              ),
+                            })
+                            .run();
+                      }
+                      tx.update(datasets)
+                        .set({
+                          job: {
+                            ...rest,
+                            phase: page.eof ? "ack" : "commit",
+                            commitOffset: page.nextByteOffset,
+                            committedRecords:
+                              rest.committedRecords + page.records.length,
+                            updatedAt: storedAt,
+                          },
                           updatedAt: storedAt,
-                        },
-                        updatedAt: storedAt,
-                        ...(page.eof && {
-                          status: "completed" as const,
-                          lastError: null,
-                          completedAt: storedAt,
-                        }),
-                      })
-                      .where(thisDataset)
-                      .run();
-                  });
+                          ...(page.eof && {
+                            status: "completed" as const,
+                            lastError: null,
+                            completedAt: storedAt,
+                          }),
+                        })
+                        .where(thisDataset)
+                        .run();
+                    },
+                    { behavior: "immediate" },
+                  );
                   // Restate goes on from this page even if a power cut undoes it
                   // here. Its records would be lost once the inputs are deleted.
                   await syncCountyDb(db);
