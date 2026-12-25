@@ -102,13 +102,12 @@ export function countyJobs(root: string, db: (fips: string) => CountyDb) {
     job: threadsMayWrite() ? (inThread as CountyJob) : jobHere(db),
     async close() {
       closed = true;
-      const all = [...threads.values()];
-      await Promise.allSettled(
-        all.flatMap(({ waiting }) =>
-          [...waiting.values()].map((j) => j.promise),
-        ),
+      await Promise.all(
+        [...threads.values()].map(async ({ worker, waiting }) => {
+          await Promise.allSettled([...waiting.values()].map((j) => j.promise));
+          await worker.terminate();
+        }),
       );
-      await Promise.all(all.map(({ worker }) => worker.terminate()));
     },
   };
 }

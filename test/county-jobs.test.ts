@@ -25,6 +25,10 @@ test("a county whose database is busy does not hold up the others", async (t) =>
   const store = (i: number) =>
     job("storeResults", plans[i].fips, { c, plan: plans[i] }, ids[i], 0, [], 1);
 
+  t.after(close);
+  // Both threads run before one of them has to wait.
+  await Promise.all([store(0), store(1)]);
+
   dbs[0].$client.exec("BEGIN IMMEDIATE");
   let first = "waits";
   const busy = store(0).then(() => (first = "done"));
