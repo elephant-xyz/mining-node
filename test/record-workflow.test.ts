@@ -68,7 +68,7 @@ async function pinal(
 ) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "record-workflow-");
-  const { c, h, ownerFile } = await setupSharedNode(
+  const { c, h, ownerFile, runtime } = await setupSharedNode(
     root,
     "pinal",
     { ...pinalConfig(join(root, "unused.csv")), retryMs: 1000 },
@@ -80,6 +80,7 @@ async function pinal(
     nodeConfig,
     cliVersion,
   );
+  t.after(() => runtime.close());
   const db = openMigratedCounty(t, root, plan);
   const rows = countyRows(db);
   return {

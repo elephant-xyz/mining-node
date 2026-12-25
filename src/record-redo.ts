@@ -182,14 +182,17 @@ function checkRecordKeys(
 
 /**
  * Finished work made under another config version, page by page. The preview
- * and the redo both read it, so their numbers cannot differ.
+ * and the redo both read it, so their numbers cannot differ. `use` runs in the
+ * transaction that reads the page: records are stored in another thread.
  */
-async function* pick(
+async function eachPicked(
   db: CountyDb,
   plan: CountyPlan,
   target: Target,
-  recordKeys?: string[],
-): AsyncGenerator<Picked[]> {
+  recordKeys: string[] | undefined,
+  behavior: "deferred" | "immediate",
+  use: (page: Picked[], tx: Tx) => void,
+) {
   if (recordKeys) checkRecordKeys(db, plan, target, recordKeys);
   const { configCommit } = plan;
   // The commit is part of a download's place: artifacts/v1/<fips>/<commit>/...
@@ -204,7 +207,7 @@ async function* pick(
     db.get<{ id: number | null }>(sql`SELECT max(rowid) AS id FROM records`)
       ?.id ?? 0;
   for (let from = 0; from < last; from += PAGE) {
-    yield db.all<Picked>(sql`
+    const page = sql`
       SELECT r.archive_id AS archiveId, s.consumer_id AS consumerId,
         CASE ${unfinished}
           WHEN r.kind = 'source' AND r.row IS NOT NULL THEN 'pending'
@@ -214,7 +217,8 @@ async function* pick(
         AND +r.config_commit = ${configCommit} AND +${target.records}
         AND ${inArray(sql`s.consumer_id`, target.consumerIds)}
         ${recordKeys ? sql`AND ${oneOf(sql`r.record_key`, recordKeys)}` : sql``}
-        AND ${old} AND NOT ${isSuperseded("r", sql`s.consumer_id`)}`);
+        AND ${old} AND NOT ${isSuperseded("r", sql`s.consumer_id`)}`;
+    db.transaction((tx) => use(tx.all<Picked>(page), tx), { behavior });
     await breathe();
   }
 }
@@ -242,8 +246,10 @@ const nothing = (): RedoPreview => ({
 
 async function preview(db: CountyDb, plan: CountyPlan, q: RedoRequest) {
   const counts = nothing();
-  for await (const page of pick(db, plan, findTarget(plan, q), q.recordKeys))
-    tally(counts, page);
+  const target = findTarget(plan, q);
+  await eachPicked(db, plan, target, q.recordKeys, "deferred", (page) =>
+    tally(counts, page),
+  );
   return counts;
 }
 
@@ -283,30 +289,26 @@ async function startRedo(
 ) {
   const counts = nothing();
   const target = findTarget(plan, q);
-  for await (const page of pick(db, plan, target, q.recordKeys)) {
+  const queue = (page: Picked[], tx: Tx) => {
     tally(counts, page);
     const queued = page.filter(
       ({ state }) => state === "ready" || state === "pending",
     );
-    if (!queued.length) continue;
-    db.transaction(
-      (tx) => {
-        checkVersion(tx, plan);
-        const ids = queued.map(({ archiveId }) => archiveId);
-        // Anything left from an earlier try starts afresh. New downloads also
-        // end the redos that still wanted the old ones.
-        if (target.redownload)
-          tx.delete(redos).where(oneOf(redos.archiveId, ids)).run();
-        tx.run(sql`
-          INSERT OR REPLACE INTO redos (archive_id, consumer_id, status, updated_at)
-          SELECT value ->> 'archiveId', value ->> 'consumerId', value ->> 'state', ${now}
-          FROM json_each(${JSON.stringify(queued)})`);
-        if (target.redownload) releaseInputs(tx, ids, now);
-        updateCatchUp(tx, plan.configCommit, ids);
-      },
-      { behavior: "immediate" },
-    );
-  }
+    if (!queued.length) return;
+    checkVersion(tx, plan);
+    const ids = queued.map(({ archiveId }) => archiveId);
+    // Anything left from an earlier try starts afresh. New downloads also
+    // end the redos that still wanted the old ones.
+    if (target.redownload)
+      tx.delete(redos).where(oneOf(redos.archiveId, ids)).run();
+    tx.run(sql`
+      INSERT OR REPLACE INTO redos (archive_id, consumer_id, status, updated_at)
+      SELECT value ->> 'archiveId', value ->> 'consumerId', value ->> 'state', ${now}
+      FROM json_each(${JSON.stringify(queued)})`);
+    if (target.redownload) releaseInputs(tx, ids, now);
+    updateCatchUp(tx, plan.configCommit, ids);
+  };
+  await eachPicked(db, plan, target, q.recordKeys, "immediate", queue);
   return counts;
 }
 

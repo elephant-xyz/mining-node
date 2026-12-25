@@ -59,10 +59,14 @@ export function countyJobs(root: string, db: (fips: string) => CountyDb) {
     let cause: unknown;
     started.on("error", (e) => (cause = e));
     // Whoever asked does the work again, which changes nothing if it was done.
+    // The kind keeps it from counting as a failure of the record's transform.
     started.on("exit", () => {
       worker = undefined;
-      for (const job of waiting.values())
-        job.reject(Error("The county database thread stopped", { cause }));
+      const error = Object.assign(
+        Error("The county database thread stopped", { cause }),
+        { errorKind: "dependency_unavailable" },
+      );
+      for (const job of waiting.values()) job.reject(error);
       waiting.clear();
     });
     return started;

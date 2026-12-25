@@ -87,6 +87,7 @@ async function pinal(
     cli,
     options.hooks,
   );
+  t.after(() => node.runtime.close());
   const db = openCountyDb(root, FIPS);
   t.after(() => db.$client.close());
   return {

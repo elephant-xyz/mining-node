@@ -1099,6 +1099,7 @@ async function drainWave(
   let deleteErr: unknown;
   let hasDeleteErr = false;
   let stop = false;
+  let finished = false;
 
   const processRecord = async (
     job: NonNullable<ReturnType<typeof readJob>>,
@@ -1218,6 +1219,7 @@ async function drainWave(
       laneCount[lane]++;
       // A failed one stays, so that the wave sees it even if it is picking.
       const task = processRecord(job, lane).then(() => {
+        finished = true;
         laneCount[lane]--;
         inFlight.delete(archiveId);
       });
@@ -1227,8 +1229,13 @@ async function drainWave(
   };
 
   const fill = async () => {
-    if (laneCount.ocr > 0 && released.length >= maxRecords) startDeleteBatch();
-    for (const lane of lanes) await fillLane(lane);
+    // Again for the places that became free while it was picking.
+    do {
+      finished = false;
+      if (laneCount.ocr > 0 && released.length >= maxRecords)
+        startDeleteBatch();
+      for (const lane of lanes) await fillLane(lane);
+    } while (finished);
   };
 
   try {
