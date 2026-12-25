@@ -1410,7 +1410,7 @@ export function sharedPublisher(deps: {
         const catalog = (await SharedPublisherCatalog.open(work, {
           createIfMissing: true,
           expected,
-          // With an identity, `elephant-cli hash` finds newer versions itself.
+          // With an identity, `elephant-cli hash` compares the versions.
           newer: plan.publicationIdentities?.[publicationGroup]
             ? undefined
             : await readJson(join(work, "replaced-legacy.json"), {}),
