@@ -1,6 +1,5 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { ChevronDownIcon, CopyIcon, FileDownIcon, TvIcon } from "lucide-react";
-import { useRef } from "react";
 import { toast } from "sonner";
 import type { Addresses, Session } from "../../shared/contract.ts";
 import {
@@ -112,13 +111,12 @@ function Address({
   text: string;
   current: boolean;
 }) {
-  const shown = useRef<HTMLSpanElement>(null);
   return (
     <button
       type="button"
       className={ITEM}
       onClick={() => {
-        void copy(text, shown.current!).then((done) =>
+        void copy(text).then((done) =>
           done ? toast.success(`Copied ${text}`) : toast.error("Not copied"),
         );
       }}
@@ -132,11 +130,7 @@ function Address({
             </span>
           ) : null}
         </span>
-        <span
-          ref={shown}
-          translate="no"
-          className="block break-all select-text"
-        >
+        <span translate="no" className="block break-all select-text">
           {text}
         </span>
       </span>

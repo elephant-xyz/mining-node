@@ -1,4 +1,6 @@
 // The node keeps errors as JSON reports, often cut off in the middle.
+import { redact } from "../../../../src/redact.ts";
+import { alike } from "../../../shared/contract.ts";
 
 const field = (text: string, name: string) => {
   // The closing quote is missing where the text was cut.
@@ -26,9 +28,12 @@ export function cause(text: string | null): string | null {
   return text.slice(0, from) + found.replace(/\n\s+at [\s\S]*$/, "");
 }
 
-/** The same failure of another record: only its numbers and ids differ. */
-export const alike = (text: string) =>
-  text.replace(/\b[0-9a-f]{12,}\b|\bbagu\w+|\d+/gi, "#");
+/** The cause as it may leave the machine, short enough to name a row. */
+export function causeName(text: string | null): string | null {
+  const found = cause(text);
+  // Cut last: half an address no longer looks like one with a password.
+  return found && redact(found).slice(0, 500);
+}
 
 /** The most frequent kind of text, shown as one of its originals. */
 export function commonest(texts: Iterable<string | null>): string | null {

@@ -291,6 +291,16 @@ u {
 i {
   min-width: 3px;
 }
+u.more {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--quiet) 0 2px,
+    transparent 2px 6px
+  );
+  background-size: 12% 100%;
+  background-position: right;
+  background-repeat: no-repeat;
+}
 i + i {
   margin-left: 2px;
 }

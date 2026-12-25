@@ -226,6 +226,18 @@
       no-repeat var(--card);
 }
 
+/* The end of a track that nobody knows, see components/track.tsx. */
+@utility hatched {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--input) 0 1.5px,
+    transparent 1.5px 4px
+  );
+  background-size: 12% 100%;
+  background-position: right;
+  background-repeat: no-repeat;
+}
+
 /* Keeps what runs from edge to edge clear of a notch at its sides. */
 @utility px-safe {
   padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);

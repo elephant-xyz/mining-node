@@ -65,6 +65,39 @@ function sumTransforms(groups: Group[]) {
   };
 }
 
+/** Its end is not known, or only that of some of its data groups. */
+export const isEndless = (county: County) =>
+  !isDone(county) && (county.etaAt === null || county.endless.length > 0);
+
+/** "without Tax and 1 more": what the time left of a county leaves out. */
+export const leftOut = ({ etaAt, endless: [first, ...more] }: County) =>
+  etaAt && first
+    ? `without ${first}${more.length ? ` and ${more.length} more` : ""}`
+    : null;
+
+/** Why nobody can tell the end of a data group, or null when that is known. */
+export function whyEndless({ name }: Group, county: County) {
+  if (!county.endless.includes(name)) return null;
+  const join = county.joins.find(
+    (j) => j.groups.includes(name) && j.state !== "completed",
+  );
+  // It has never run, so it has no speed yet.
+  const open = county.sources.filter(
+    (s) => join?.sources.includes(s.id) && !s.complete,
+  );
+  if (join?.state !== "waiting" || !open.length)
+    return {
+      after: [],
+      at: null,
+      text: join?.state === "failed" ? "Joining failed" : "End unknown",
+    };
+  return {
+    after: open.map((s) => s.id),
+    at: latest(open.map((s) => s.etaAt)),
+    text: null,
+  };
+}
+
 /** One data group with the sources and joins that feed it, as if it were all. */
 export const partOf = (county: County, group: Group): County => ({
   ...county,
@@ -94,6 +127,7 @@ export function summarize(
   const known = ready + (transform.upstream ?? 0);
   /** The data groups whose end nobody can tell. */
   const open = lines.filter((l) => l.open);
+  const walks = sources.filter((x) => x.dates && !x.complete);
   return {
     /** False while nothing about the county can be read. */
     read: sources.length > 0,
@@ -110,6 +144,14 @@ export function summarize(
       open.length < lines.length / 2 &&
       add(open, (l) => l.ready) < known / 2
         ? known
+        : null,
+    /**
+     * How far the slowest walk through dates is, 0 to 1, when only that is
+     * known about the end. Null otherwise.
+     */
+    dates:
+      open.length === lines.length && walks.length
+        ? Math.min(...walks.map((x) => sourceShare(x)!))
         : null,
     /**
      * How many of them got through each stage. Files and Atlas can hold more:
@@ -146,7 +188,7 @@ export type Summary = ReturnType<typeof summarize>;
 
 /** The words beside the number of a stage, or null when there are none. */
 export function shareOf(
-  { has, through, total }: Summary,
+  { has, through, total, more, dates }: Summary,
   stage: keyof Summary["has"],
 ) {
   const records = has[stage];
@@ -154,7 +196,14 @@ export function shareOf(
   // More than was transformed: most are older versions, not progress.
   if (records > Math.max(through[stage], through.transform))
     return "from before";
-  return total === null ? null : percent(through[stage], total);
+  if (total !== null)
+    return `${percent(through[stage], total)}${
+      // The later columns have no room for it, and their bars show it.
+      more && (stage === "prepare" || stage === "transform") ? " of known" : ""
+    }`;
+  return stage === "prepare" && dates !== null
+    ? `${percent(dates, 1)} of dates`
+    : null;
 }
 
 /** A county that runs well but cannot publish needs attention too. */

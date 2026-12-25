@@ -1,13 +1,8 @@
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { ViewTransition, type ReactNode } from "react";
-import type {
-  County,
-  Group,
-  Source,
-  StoragePart,
-} from "../../shared/contract.ts";
+import type { County, Source, StoragePart } from "../../shared/contract.ts";
 import { Breakdown, total } from "@/components/breakdown";
-import { Causes } from "@/components/causes";
+import { Failures } from "@/components/causes";
 import { Chart } from "@/components/chart";
 import { StartStop } from "@/components/county-actions";
 import { KnobsForm } from "@/components/knobs-form";
@@ -15,7 +10,7 @@ import { None, Panel, table } from "@/components/panel";
 import { RangeChoice } from "@/components/range-choice";
 import { PageTransition, Title } from "@/components/shell";
 import { HealthMark } from "@/components/status";
-import { Clock, Left, Roughly } from "@/components/time";
+import { Clock, Endless, Left, Roughly } from "@/components/time";
 import { Track } from "@/components/track";
 import { buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -23,12 +18,15 @@ import { useSession } from "@/lib/api";
 import {
   finished,
   JOINING,
+  leftOut,
   refused,
   sourceShare,
   standing,
+  whyEndless,
 } from "@/lib/county";
 import { bytes, count, percent, rate, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
+import { failuresAt } from "@/lib/reasons";
 import { Link, useParam } from "@/lib/router";
 import {
   asRange,
@@ -88,6 +86,7 @@ function Content({ county }: { county: County }) {
     disk && Object.values(disk.parts).filter((p) => p.county === county.name);
   const { canChange } = useSession();
   const { health, note } = standing(county, publishing ?? []);
+  const without = leftOut(county);
   // Of a problem that several counties share, only what is about this one.
   const items = (problems?.items ?? [])
     .filter((p) => p.counties.includes(county.name))
@@ -113,7 +112,9 @@ function Content({ county }: { county: County }) {
           <p className="text-muted-foreground max-sm:basis-full">
             {county.etaAt ? (
               <>
-                <Left at={county.etaAt} />, estimated{note ? " · " : null}
+                <Left at={county.etaAt} />
+                {without ? `, ${without}` : null}, estimated
+                {note ? " · " : null}
               </>
             ) : null}
             {county.running ? note : "Stopped"}
@@ -147,7 +148,7 @@ function Content({ county }: { county: County }) {
         {county.running ? (
           <>
             <Prepare county={county} />
-            <Transform groups={county.groups} />
+            <Transform county={county} />
           </>
         ) : (
           <Kept parts={storage} />
@@ -162,11 +163,21 @@ function Content({ county }: { county: County }) {
         ) : null}
         <Past county={county.name} />
         {reasons && county.running ? (
-          <Panel title="Why Records Are Rejected">
+          <Panel
+            title="Failures"
+            aside={
+              <Link
+                to={failuresAt({ county: county.name })}
+                className="underline underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:text-foreground"
+              >
+                Search and Filter
+              </Link>
+            }
+          >
             {problems?.missing?.includes(county.name) ? (
               <None>Not counted yet</None>
             ) : (
-              <Causes reasons={reasons} />
+              <Failures reasons={reasons} />
             )}
           </Panel>
         ) : null}
@@ -321,7 +332,7 @@ function SourceRow({ source: s }: { source: Source }) {
   );
 }
 
-function Transform({ groups }: { groups: Group[] }) {
+function Transform({ county }: { county: County }) {
   return (
     <Panel title="Transform">
       <div className={table.wrap}>
@@ -342,13 +353,21 @@ function Transform({ groups }: { groups: Group[] }) {
             </tr>
           </thead>
           <tbody className={table.body}>
-            {groups.map(({ key, name, sources, transform: t }) => {
+            {county.groups.map((group) => {
+              const { key, name, sources, transform: t } = group;
+              const why = whyEndless(group, county);
               const bad = refused(t);
               return (
                 <tr key={key} className="text-right align-top">
                   <Named name={name} note={sources.join(", ")} />
                   <td className="whitespace-nowrap">
-                    {t.etaAt ? <Roughly at={t.etaAt} /> : "–"}
+                    {t.etaAt ? (
+                      <Roughly at={t.etaAt} />
+                    ) : why ? (
+                      <Endless why={why} />
+                    ) : (
+                      "–"
+                    )}
                   </td>
                   <td
                     className={cn(

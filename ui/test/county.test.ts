@@ -3,11 +3,14 @@ import { test } from "node:test";
 import type { County, PublishGroup, Source } from "../shared/contract.ts";
 import {
   isDone,
+  isEndless,
   isMoving,
+  leftOut,
   partOf,
   shareOf,
   sourceShare,
   summarize,
+  whyEndless,
 } from "../src/lib/county.ts";
 import { roughly } from "../src/lib/format.ts";
 
@@ -186,4 +189,84 @@ test("only old files say so, not what waits for the transform", () => {
     ),
     ["60%", "10%", "from before", "5%"],
   );
+});
+
+test("a county says which data groups its time left leaves out, and why", () => {
+  const county = {
+    etaAt: 9,
+    endless: ["Tax", "Mortgage"],
+    sources: [
+      { id: "arcc", complete: false, etaAt: 5 },
+      { id: "sandag", complete: false, etaAt: 7 },
+      { id: "roll", complete: true, etaAt: null },
+    ],
+    joins: [
+      {
+        groups: ["Tax"],
+        state: "waiting",
+        sources: ["arcc", "sandag", "roll"],
+      },
+      { groups: ["Deeds"], state: "failed", sources: [] },
+    ],
+    groups: [],
+  } as unknown as County;
+  const why = (name: string, of = county) =>
+    whyEndless({ name } as County["groups"][number], of);
+  assert.equal(isEndless(county), true);
+  assert.equal(leftOut(county), "without Tax and 1 more");
+  assert.equal(leftOut({ ...county, endless: ["Tax"] }), "without Tax");
+  // Nothing is left to say it about.
+  assert.equal(leftOut({ ...county, etaAt: null }), null);
+  assert.deepEqual(why("Tax"), {
+    after: ["arcc", "sandag"],
+    at: 7,
+    text: null,
+  });
+  assert.equal(why("Mortgage")!.text, "End unknown");
+  // All of its sources are there, only the join has yet to notice.
+  const done = county.sources.map((s) => ({ ...s, complete: true }));
+  assert.equal(why("Tax", { ...county, sources: done })!.text, "End unknown");
+  assert.equal(why("Sales History"), null);
+  assert.equal(
+    why("Deeds", { ...county, endless: ["Deeds"] })!.text,
+    "Joining failed",
+  );
+});
+
+test("a walk without known totals shows its dates, and never a full bar", () => {
+  const group = (name: string, done: number, upstream: number | null) => ({
+    name,
+    transform: {
+      done,
+      upstream,
+      skipped: 0,
+      rejected: 0,
+      invalid: 0,
+      errored: 0,
+      waiting: 0,
+      retrying: 0,
+    },
+  });
+  const dates = { from: "2025-01-10", to: "2025-01-01", failed: 0 };
+  const of = (...groups: ReturnType<typeof group>[]) =>
+    summarize(
+      {
+        sources: [{ dates: { ...dates, reached: "2025-01-05" } }],
+        joins: [],
+        groups,
+      } as unknown as County,
+      [],
+    );
+  const walking = of(group("Mortgage", 5000, null));
+  assert.deepEqual(
+    [walking.total, shareOf(walking, "prepare"), shareOf(walking, "transform")],
+    [null, "50% of dates", null],
+  );
+  const mostly = of(
+    group("Tax", 9000, 0),
+    group("Deeds", 900, 100),
+    group("Mortgage", 10, null),
+  );
+  assert.equal(mostly.dates, null);
+  assert.match(shareOf(mostly, "transform")!, /^99% of known$/);
 });

@@ -1,13 +1,13 @@
 // Turns everything known into a short list of what holds work up.
-import type {
-  Live,
-  Pipeline,
-  Problem,
-  PublishGroup,
-  Reason,
+import {
+  alike,
+  type Live,
+  type Pipeline,
+  type Problem,
+  type PublishGroup,
+  type Reason,
 } from "../../../shared/contract.ts";
 import type { Facts } from "./facts.ts";
-import { alike } from "./texts.ts";
 
 /** Fewer failures than this are the normal noise of old websites. */
 const MANY = 100;
@@ -479,7 +479,7 @@ export function snapshot(
         if (
           r.county === county.name &&
           r.group === name &&
-          r.kind !== "skipped"
+          ["rejected", "invalid", "errored"].includes(r.kind)
         )
           codes.set(r.code, (codes.get(r.code) ?? 0) + r.count);
       tallies.set(`${county.name}/${name}`, {

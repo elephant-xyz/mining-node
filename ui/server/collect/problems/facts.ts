@@ -1,19 +1,28 @@
 // What a county's database says about failures. Read in short statements: the
 // caller lets other work run at every `yield`.
 import type { DatabaseSync } from "node:sqlite";
-import type { Reason } from "../../../shared/contract.ts";
-import { cause, commonest } from "./texts.ts";
+import { redact } from "../../../../src/redact.ts";
+import {
+  alike,
+  NO_CAUSE,
+  REST,
+  type Reason,
+} from "../../../shared/contract.ts";
+import { cause, causeName, commonest } from "./texts.ts";
 
 export type Facts = {
   reasons: Omit<Reason, "county">[];
   /** Downloads that failed at least once, by source. */
   downloads: {
     source: string;
-    /** Dates or lists with such downloads. */
+    /** Dates with such downloads among those the node tries again. */
     runs: number;
     /** Failed at least PATIENCE times. */
     stubborn: number;
+    /** The most frequent one. */
     error: string | null;
+    /** All of them, those that differ only in numbers as one. */
+    errors: { text: string | null; count: number }[];
   }[];
   /** Transforms that are tried again, or held up by one record. */
   steps: {
@@ -31,7 +40,6 @@ const PAGE = 2000;
 /** Failures of one download: half an hour of trying. */
 export const PATIENCE = 5;
 const CODES = 200;
-const REST = "Other reasons";
 export const NO_CODE = "UNKNOWN";
 
 export function* consumers(db: DatabaseSync, commit: string) {
@@ -84,7 +92,8 @@ function* readReasons(
         }[];
         yield;
         let read = 0;
-        for (const { code: own, transform, group, n, last: id } of rows) {
+        for (const { code: raw, transform, group, n, last: id } of rows) {
+          const own = redact(raw);
           // A script that puts record numbers into its codes has millions.
           const code =
             counts.has(own) ||
@@ -112,6 +121,81 @@ function* readReasons(
   return reasons.toSorted((a, b) => b.count - a.count);
 }
 
+/** The dates or lists with downloads that failed and still count; null for others. */
+export function* failingRuns(
+  db: DatabaseSync,
+  commit: string,
+  source: string,
+  through: string,
+): Generator<string | null> {
+  const next = db.prepare(
+    `SELECT min(run_id) AS id FROM requests
+     WHERE source_id = ? AND config_commit = ? AND run_id > ?`,
+  );
+  const failing = db.prepare(
+    `SELECT 1 FROM requests WHERE source_id = ? AND config_commit = ?
+       AND run_id = ? AND next_retry_at IS NOT NULL LIMIT 1`,
+  );
+  for (let run = ""; ;) {
+    const { id } = next.get(source, commit, run) as { id: string | null };
+    if (id === null) return;
+    run = id;
+    const counts =
+      // Old records whose file is fetched again for a new reader.
+      run !== "catch-up" &&
+      // A date before the end of the walk: the node leaves it alone.
+      !(run < through && run.includes("-backfill-")) &&
+      failing.get(source, commit, run);
+    yield counts ? run : null;
+  }
+}
+
+export type Failed = {
+  key: string;
+  row: string;
+  attempts: number;
+  at: number;
+  index: number;
+  error: string | null;
+};
+/** Failed downloads of one run in pages, the next to be tried first. */
+export function* failedDownloads(
+  db: DatabaseSync,
+  commit: string,
+  source: string,
+  run: string,
+): Generator<Failed[]> {
+  const page = db.prepare(
+    `SELECT record_key AS key, row, attempts, next_retry_at AS at,
+            record_index AS "index", last_error AS error
+     FROM requests WHERE source_id = ? AND config_commit = ? AND run_id = ?
+       AND (next_retry_at, record_index) > (?, ?)
+     ORDER BY next_retry_at, record_index LIMIT ${PAGE}`,
+  );
+  for (let at = -1, index = -1; ;) {
+    const rows = page.all(source, commit, run, at, index) as Failed[];
+    if (rows.length) yield rows;
+    if (rows.length < PAGE) return;
+    ({ at, index } = rows.at(-1)!);
+  }
+}
+
+/** The dates a source tries again, the ones it could not list among them. */
+export function retriesOf(db: DatabaseSync, commit: string, source: string) {
+  const row = db
+    .prepare(
+      `SELECT progress -> '$.retries' AS retries FROM sources
+       WHERE source_id = ? AND config_commit = ?`,
+    )
+    .get(source, commit) as { retries: string | null } | undefined;
+  return JSON.parse(row?.retries ?? "[]") as {
+    date: string;
+    run: string;
+    due: number;
+    attempt: number;
+  }[];
+}
+
 function* readDownloads(
   db: DatabaseSync,
   commit: string,
@@ -120,45 +204,40 @@ function* readDownloads(
   const sources = db
     .prepare("SELECT source_id AS id FROM sources WHERE config_commit = ?")
     .all(commit) as { id: string }[];
-  const nextRun = db.prepare(
-    "SELECT min(run_id) AS id FROM requests WHERE source_id = ? AND config_commit = ? AND run_id > ?",
-  );
-  // ponytail: looks at 10,000 failures of a run at most, enough to call it one.
-  const count = db.prepare(
-    `SELECT count(*) AS n, sum(attempts >= ${PATIENCE}) AS stubborn
-     FROM (SELECT attempts FROM requests WHERE source_id = ? AND config_commit = ?
-             AND run_id = ? AND next_retry_at IS NOT NULL
-           ORDER BY next_retry_at DESC LIMIT 10000)`,
-  );
-  const errors = db.prepare(
-    `SELECT last_error AS error FROM requests WHERE source_id = ? AND config_commit = ?
-       AND run_id = ? AND next_retry_at IS NOT NULL ORDER BY next_retry_at DESC LIMIT 50`,
-  );
   const found: Facts["downloads"] = [];
   for (const { id: source } of sources) {
     const one = { source, runs: 0, stubborn: 0 };
-    const texts: (string | null)[] = [];
-    for (let run = ""; ;) {
-      const next = nextRun.get(source, commit, run) as { id: string | null };
+    const errors = new Map<string, { text: string | null; count: number }>();
+    const retries = new Set(
+      retriesOf(db, commit, source).map(({ run }) => run),
+    );
+    for (const run of failingRuns(db, commit, source, throughOf(source))) {
       yield;
-      if (next.id === null) break;
-      run = next.id;
-      // Old records whose file is fetched again for a new reader.
-      if (run === "catch-up") continue;
-      // A date before the end of the walk: the node leaves it alone.
-      if (run < throughOf(source) && run.includes("-backfill-")) continue;
-      const { n, stubborn } = count.get(source, commit, run) as {
-        n: number;
-        stubborn: number | null;
-      };
-      if (!n) continue;
-      one.runs++;
-      one.stubborn += stubborn ?? 0;
-      if (texts.length < 500)
-        for (const { error } of errors.all(source, commit, run))
-          texts.push(cause(error as string | null));
+      if (run === null) continue;
+      // The date that is walked now is not among them yet.
+      if (retries.has(run)) one.runs++;
+      for (const rows of failedDownloads(db, commit, source, run)) {
+        for (const { attempts, error } of rows) {
+          if (attempts >= PATIENCE) one.stubborn++;
+          const text = causeName(error);
+          const key = text === null ? "" : alike(text);
+          const known = errors.get(key);
+          if (known) known.count++;
+          // A script may put a name into every error.
+          else if (errors.size < CODES) errors.set(key, { text, count: 1 });
+          else {
+            const rest = errors.get(REST) ?? { text: REST, count: 0 };
+            rest.count++;
+            errors.set(REST, rest);
+          }
+        }
+        yield;
+      }
     }
-    if (one.runs) found.push({ ...one, error: commonest(texts) });
+    if (!errors.size) continue;
+    const all = [...errors.values()].toSorted((a, b) => b.count - a.count);
+    const error = all.find(({ text }) => text !== null && text !== REST);
+    found.push({ ...one, error: error?.text ?? null, errors: all });
   }
   return found;
 }
@@ -222,4 +301,37 @@ export function* readFacts(
     steps: yield* readSteps(db, commit),
     joins: readJoins(db, commit),
   };
+}
+
+/** What waits for another try, said the same way as why records are refused. */
+export function failuresOf({
+  downloads,
+  steps,
+  joins,
+}: Pick<Facts, "downloads" | "steps" | "joins">): Omit<Reason, "county">[] {
+  return [
+    ...downloads.flatMap(({ source, errors }) =>
+      errors.map(({ text, count }) => ({
+        group: source,
+        transform: "",
+        kind: "download" as const,
+        code: text ?? NO_CAUSE,
+        count,
+      })),
+    ),
+    ...joins.map(({ id, error }) => ({
+      group: id,
+      transform: "",
+      kind: "join" as const,
+      code: causeName(error) ?? NO_CAUSE,
+      count: 1,
+    })),
+    ...steps.map(({ group, transform, status, count, error }) => ({
+      group,
+      transform,
+      kind: status === "blocked" ? status : ("retrying" as const),
+      code: causeName(error) ?? NO_CAUSE,
+      count,
+    })),
+  ];
 }

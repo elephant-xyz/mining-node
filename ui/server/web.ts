@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { constants, createGzip } from "node:zlib";
 import { Access } from "./access.ts";
 import { api, Gate, look, Refused, Viewer, type Asker } from "./api.ts";
-import { samples } from "./collect/problems/samples.ts";
+import { find, samples } from "./collect/problems/samples.ts";
 import { ConfigFiles, unzip } from "./config-files.ts";
 import { Control } from "./control.ts";
 import { Env } from "./env.ts";
@@ -195,22 +195,31 @@ const operate = HttpApiBuilder.group(
     const files = yield* ConfigFiles;
     const fleet = yield* Fleet;
     const share = yield* Share;
+    const live = yield* Live;
     // A change runs to its end even when the page goes away.
     const uninterruptible = { uninterruptible: true };
-    return handlers
-      .handle("samples", ({ query: { county, transform, kind, code } }) =>
-        samples(county, transform, kind, code).pipe(
-          Effect.provideService(Fleet, fleet),
-          Effect.catchCause((cause) =>
-            Effect.andThen(
-              Effect.logWarning("Samples cannot be read", cause),
-              new Refused({
-                status: 503,
-                message: "The county's records cannot be read now.",
-              }),
-            ),
+    // One at a time: it can read every failing record of a county.
+    const reading = yield* Semaphore.make(1);
+    const records = <A, E>(work: Effect.Effect<A, E, Fleet | Live>) =>
+      reading.withPermit(work).pipe(
+        Effect.provideService(Fleet, fleet),
+        Effect.provideService(Live, live),
+        Effect.catchCause((cause) =>
+          Effect.andThen(
+            Effect.logWarning("Failures cannot be read", cause),
+            new Refused({
+              status: 503,
+              message: "The county's records cannot be read now.",
+            }),
           ),
         ),
+      );
+    return handlers
+      .handle("samples", ({ query: { county, ...question } }) =>
+        records(samples(county, question)),
+      )
+      .handle("find", ({ query: { county, text } }) =>
+        records(find(county, text)),
       )
       .handle(
         "share",

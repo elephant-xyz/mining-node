@@ -231,6 +231,7 @@ test("counts every record once, across the past, the present and a restart", asy
       health: "stopped",
       note: null,
       etaAt: null,
+      endless: [],
       sources: [],
       joins: [],
       groups: [],
@@ -454,6 +455,7 @@ test("tells when the work ends, what is paused and what needs a person", () => {
   // Fast enough, so it ends with its source.
   assert.equal(sales!.etaAt, now + 5 * HOUR);
   assert.equal(seen.etaAt, now + 5 * HOUR);
+  assert.deepEqual(seen.endless, []);
 
   // What the present speed ends within the hour needs no usual one.
   const quick = countyOf(
@@ -502,7 +504,24 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     ).groups[1]!.transform.upstream;
   assert.deepEqual([missing(1), missing(5)], [0, null]);
 
-  // One source without an end leaves the county without one.
+  // The county ends with the groups that can be told, and names the others.
+  const partly = countyOf(
+    {
+      ...facts,
+      paces: {
+        ...facts.paces,
+        sources: new Map([["permits", pace(2)]]),
+      },
+    },
+    now,
+  );
+  assert.deepEqual(
+    [partly.etaAt, partly.endless],
+    [partly.groups[1]!.transform.etaAt, [partly.groups[0]!.name]],
+  );
+  assert.ok(partly.etaAt);
+
+  // Without a speed for any source there is no end at all.
   const unknown = countyOf(
     { ...facts, paces: { ...facts.paces, sources: new Map() } },
     now,

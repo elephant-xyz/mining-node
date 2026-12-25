@@ -534,6 +534,7 @@ export const quiet = (
   running,
   ...state,
   etaAt: null,
+  endless: [],
   sources: [],
   joins: [],
   groups: [],
@@ -564,14 +565,16 @@ export function countyOf(facts: Facts, now: number): County {
       joining(name) ||
       sources.some((s) => ids.includes(s.id) && mayBring(s)),
   );
-  const etas = unfinished.map(({ transform }) => transform.etaAt);
+  const etas = unfinished.flatMap(({ transform }) => transform.etaAt ?? []);
   return {
     ...quiet(
       county,
       healthOf(facts.verdict, sources, joins, groups, facts, now),
     ),
-    etaAt:
-      etas.length && etas.every((at) => at !== null) ? Math.max(...etas) : null,
+    etaAt: etas.length ? Math.max(...etas) : null,
+    endless: unfinished
+      .filter(({ transform }) => transform.etaAt === null)
+      .map(({ name }) => name),
     sources,
     joins,
     groups,

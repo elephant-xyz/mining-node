@@ -4,12 +4,13 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { NO_CAUSE, type Reason } from "../../shared/contract.ts";
 import { Env } from "../env.ts";
 import { Fleet } from "../fleet.ts";
 import { Live } from "../live.ts";
 import { Restate } from "../restate.ts";
 import { throughOf } from "./pipeline/facts.ts";
-import { readFacts, type Facts } from "./problems/facts.ts";
+import { failuresOf, readFacts, type Facts } from "./problems/facts.ts";
 import {
   problemsOf,
   snapshot,
@@ -18,7 +19,7 @@ import {
   type Surge,
 } from "./problems/items.ts";
 import { politely } from "./problems/samples.ts";
-import { readLogLine, type LogNews } from "./problems/texts.ts";
+import { causeName, readLogLine, type LogNews } from "./problems/texts.ts";
 
 const MINUTE = 60_000;
 /** A share of a second of work for all counties together. */
@@ -46,10 +47,51 @@ export const problems = Layer.effectDiscard(
     let surges: Surge[] = [];
     let sent = "";
 
-    const reasons = () =>
-      [...facts].flatMap(([county, { facts }]) =>
-        facts.reasons.map((reason) => ({ county, ...reason })),
-      );
+    const reasons = (): Reason[] => [
+      ...[...facts].flatMap(([county, { facts }]) =>
+        [...facts.reasons, ...failuresOf(facts)].map((reason) => ({
+          county,
+          ...reason,
+        })),
+      ),
+      ...(live.get("pipeline")?.counties ?? []).flatMap((county) =>
+        county.sources.flatMap((source): Reason[] => {
+          const known = facts.get(county.name)?.facts.downloads;
+          if (!county.running || !known) return [];
+          // The node's list of failed dates also holds those whose listing
+          // worked and only some downloads failed.
+          const runs = known.find((d) => d.source === source.id)?.runs ?? 0;
+          const count = (source.dates?.failed ?? 0) - runs;
+          const told = news.get(`${county.name}.${source.id}`);
+          return count > 0
+            ? [
+                {
+                  county: county.name,
+                  group: source.id,
+                  transform: "",
+                  kind: "list",
+                  code: causeName(told?.error ?? null) ?? NO_CAUSE,
+                  count,
+                },
+              ]
+            : [];
+        }),
+      ),
+      ...(live.get("publishing")?.groups ?? []).flatMap((g): Reason[] =>
+        g.error
+          ? [
+              {
+                county: g.county,
+                group: g.group,
+                transform: "",
+                kind: "publish",
+                code: causeName(g.error) ?? NO_CAUSE,
+                count: 1,
+              },
+            ]
+          : [],
+      ),
+    ];
 
     const readCounties = Effect.gen(function* () {
       const active = yield* fleet.active;

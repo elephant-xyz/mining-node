@@ -1,17 +1,28 @@
+import { Effect } from "effect";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { County, PublishGroup, Source } from "../shared/contract.ts";
-import { readFacts } from "../server/collect/problems/facts.ts";
+import type {
+  County,
+  PublishGroup,
+  Reason,
+  Source,
+} from "../shared/contract.ts";
+import { failuresOf, readFacts } from "../server/collect/problems/facts.ts";
 import {
   problemsOf,
   snapshot,
   surgesBetween,
   type Known,
 } from "../server/collect/problems/items.ts";
-import { readSamples } from "../server/collect/problems/samples.ts";
+import {
+  findFailing,
+  readSamples,
+} from "../server/collect/problems/samples.ts";
 import { cause, readLogLine } from "../server/collect/problems/texts.ts";
+import { Live } from "../server/live.ts";
+import { causes } from "../src/lib/reasons.ts";
 
 const finish = <A>(work: Generator<void, A>): A => {
   for (;;) {
@@ -102,13 +113,23 @@ test("shows the newest records behind a reason by the name people use", () => {
   for (let i = 1; i <= 60; i++)
     step({ status: "rejected", reason: "BAD", updated_at: 1000 - i });
   step({ status: "rejected", reason: "OTHER", updated_at: 5000 });
-  const found = finish(readSamples(db, "new", "property", "rejected", "BAD"));
+  const found = finish(
+    readSamples(db, "new", {
+      group: "County",
+      transform: "property",
+      kind: "rejected",
+      code: "BAD",
+    }),
+  );
   assert.equal(found.length, 50);
   assert.deepEqual(found[0], {
     record: "P1",
     source: "assessor",
     at: 999,
     error: null,
+    full: null,
+    attempts: null,
+    retryAt: null,
   });
 });
 
@@ -140,19 +161,185 @@ test("finds the cause in a report, also in one that was cut off", () => {
 
 test("reads failing downloads per source and what most of them say", () => {
   const { db, request } = county();
-  db.exec(`INSERT INTO sources VALUES ('clerk', 'new', '{}')`);
+  db.exec(`INSERT INTO sources VALUES ('clerk', 'new',
+    '{"retries":[{"run":"2025-01-02"},{"run":"2025-01-03"}]}')`);
   request({ run: "2025-01-01", attempts: 0, error: null });
   request({ run: "2025-01-02", attempts: 7, error: "HTTP 500 for 1" });
   request({ run: "2025-01-03", attempts: 6, error: "HTTP 500 for 2" });
   request({ run: "2025-01-03", attempts: 1, error: "Timeout" });
+  // The date that is walked now: the node does not call it failed yet.
+  request({ run: "2025-01-04", attempts: 1, error: "Timeout" });
   request({ run: "catch-up", attempts: 9, error: "Timeout" });
   assert.deepEqual(finish(readFacts(db, "new")).downloads, [
-    { source: "clerk", runs: 2, stubborn: 2, error: "HTTP 500 for 1" },
+    {
+      source: "clerk",
+      runs: 2,
+      stubborn: 2,
+      error: "HTTP 500 for 1",
+      errors: [
+        { text: "HTTP 500 for 1", count: 2 },
+        { text: "Timeout", count: 2 },
+      ],
+    },
   ]);
   // The node leaves dates alone that a walk no longer goes back to.
   request({ run: "2024-12-31-backfill-1", attempts: 9, error: "Timeout" });
   const [clerk] = finish(readFacts(db, "new", () => "2025-01-01")).downloads;
   assert.equal(clerk!.runs, 2);
+});
+
+test("tells every kind of failure with the records behind it", () => {
+  const { db, request, step } = county();
+  const day = (date: string, attempt: number) => ({
+    date,
+    run: date,
+    due: 77,
+    attempt,
+  });
+  db.prepare("INSERT INTO sources VALUES ('clerk', 'new', ?)").run(
+    JSON.stringify({ retries: [day("2025-01-02", 1), day("2025-01-05", 3)] }),
+  );
+  const cut = '{"command":"prepare","input":"data/x';
+  const full = String.raw`{"error":"Error: Parcel 12 is gone\n    at fetch (a.js:1)"}`;
+  request({ run: "2025-01-02", attempts: 2, error: full });
+  request({ run: "2025-01-02", attempts: 1, error: cut });
+  // More than one page, all at the same moment.
+  for (let i = 0; i < 4500; i++)
+    request({ run: "2025-01-03", attempts: 1, error: `HTTP 500 for ${i}` });
+  step({ status: "failed", next_retry_at: 5, last_error: "Killed" });
+  step({ status: "blocked", last_error: "Bad ZIP" });
+  step({ status: "rejected", reason: "BAD" });
+  db.exec(`INSERT INTO datasets (dataset_id, config_commit, sources, transforms, completed_sources, status, last_error, job)
+    VALUES ('deeds', 'new', '[]', '[]', '{}', 'failed', 'Invalid row 146', '{"blockedUntil":88}')`);
+
+  const failures = failuresOf(finish(readFacts(db, "new")));
+  assert.deepEqual(
+    failures.map((r) => [r.kind, r.group, r.code, r.count]),
+    [
+      ["download", "clerk", "HTTP 500 for 0", 4500],
+      ["download", "clerk", "Error: Parcel 12 is gone", 1],
+      ["download", "clerk", "CAUSE_NOT_KEPT", 1],
+      ["join", "deeds", "Invalid row 146", 1],
+      ["retrying", "County", "Killed", 1],
+      ["blocked", "County", "Bad ZIP", 1],
+    ],
+  );
+  const behind = failures.map((r) => finish(readSamples(db, "new", r)));
+  assert.deepEqual(
+    behind.map((s) => s.length),
+    [50, 1, 1, 1, 1, 1],
+  );
+  assert.deepEqual(behind[1]![0]!.full, full);
+  assert.equal(behind[2]![0]!.error, null);
+  assert.deepEqual(
+    behind.slice(3).map(([s]) => [s!.record, s!.error, s!.retryAt]),
+    [
+      ["deeds", "Invalid row 146", 88],
+      ["P4503", "Killed", 5],
+      ["P4504", "Bad ZIP", null],
+    ],
+  );
+  // A date whose downloads failed was listed.
+  const dates = finish(
+    readSamples(db, "new", {
+      group: "clerk",
+      transform: "",
+      kind: "list",
+      code: "rate_limited",
+    }),
+  );
+  assert.deepEqual(
+    dates.map((d) => [d.record, d.error, d.attempts, d.retryAt]),
+    [["2025-01-05", "rate_limited", 3, 77]],
+  );
+
+  const look = (text: string) =>
+    finish(findFailing(db, "new", ["clerk"], text)).map((f) => [
+      f.kind,
+      f.group,
+      f.record,
+    ]);
+  assert.deepEqual(look("p4505"), [["rejected", "County", "P4505"]]);
+  assert.deepEqual(look("p4503"), [["retrying", "County", "P4503"]]);
+  assert.deepEqual(look("nobody"), []);
+});
+
+test("looks through every waiting record, also those due at one moment", () => {
+  const { db, step } = county();
+  const all = ["failed", "blocked"].flatMap((status) =>
+    [null, 7].map((next_retry_at) => ({ status, next_retry_at })),
+  );
+  for (const o of all) for (let i = 0; i < 700; i++) step(o);
+  // The last one of each kind.
+  for (const [i, { status }] of all.entries()) {
+    const text = `P${700 * (i + 1)}`;
+    const found = finish(findFailing(db, "new", [], text));
+    assert.deepEqual(
+      found.map((f) => [f.record, f.kind]),
+      [[text, status === "blocked" ? "blocked" : "retrying"]],
+    );
+  }
+});
+
+test("what an error must not tell is hidden, and its records are found all the same", async () => {
+  const { db, request, step } = county();
+  db.exec(`INSERT INTO sources VALUES ('clerk', 'new', '{}')`);
+  const secret = "GET https://a.b/?token=SECRET123 failed at /home/bob/x";
+  request({ run: "2025-01-02", attempts: 2, error: secret });
+  step({ status: "rejected", reason: secret });
+  // Another secret makes no other error.
+  request({
+    run: "2025-01-02",
+    attempts: 2,
+    error: secret.replace("123", "456"),
+  });
+  step({ status: "rejected", reason: secret.replace("123", "456") });
+  // Too long, and cut in the middle of a password.
+  const long = `${"x".repeat(470)} https://bob:${"SECRET123".repeat(9)}@a.b`;
+  step({ status: "failed", last_error: long });
+  const facts = finish(readFacts(db, "new"));
+  const reasons = [...facts.reasons, ...failuresOf(facts)].map((r) => ({
+    county: "lake",
+    ...r,
+  }));
+  const sent = await Effect.gen(function* () {
+    const live = yield* Live;
+    yield* live.set("problems", { at: 1, items: [], reasons, missing: [] });
+    return live.snapshot(true).state.problems!.reasons;
+  }).pipe(Effect.provide(Live.layer), Effect.runPromise);
+  assert.deepEqual(
+    sent.map((r) => [r.kind, r.count]),
+    [
+      ["rejected", 2],
+      ["download", 2],
+      ["retrying", 1],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(sent), /SECRET|bob/);
+  for (const reason of sent) {
+    const found = finish(readSamples(db, "new", reason));
+    assert.equal(found.length, reason.count, reason.kind);
+    assert.doesNotMatch(JSON.stringify(found), /SECRET|bob/);
+  }
+  const found = finish(findFailing(db, "new", [], "parcel"));
+  assert.doesNotMatch(JSON.stringify(found), /SECRET123|bob/);
+});
+
+test("one error with other numbers is one row, two codes of a script are two", () => {
+  const rows = (kind: Reason["kind"], ...codes: string[]) =>
+    causes(
+      codes.map((code, i) => ({
+        county: `c${i}`,
+        group: "g",
+        transform: "",
+        kind,
+        code,
+        count: 1,
+      })),
+    ).map((c) => c.count);
+  assert.deepEqual(rows("download", "HTTP 500 for 12", "HTTP 500 for 87"), [2]);
+  assert.deepEqual(rows("rejected", "BAD_1", "BAD_2"), [1, 1]);
+  assert.deepEqual(rows("download", "HTTP 404", "HTTP 500"), [1, 1]);
 });
 
 const source = (o: Partial<Source>): Source => ({
@@ -201,6 +388,7 @@ const lake = (sources: Source[]): County => ({
   health: "ok",
   note: null,
   etaAt: null,
+  endless: [],
   sources,
   joins: [],
   groups: [],
@@ -275,7 +463,9 @@ test("joins equal causes and leaves ordinary retries out", () => {
             reasons: [],
             steps: [],
             joins: [],
-            downloads: [{ source: "clerk", runs: 7, stubborn: 99, error: "" }],
+            downloads: [
+              { source: "clerk", runs: 7, stubborn: 99, error: "", errors: [] },
+            ],
           },
         ],
       ]),

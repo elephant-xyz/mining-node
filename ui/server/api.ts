@@ -9,9 +9,12 @@ import {
   HttpApiSchema,
 } from "effect/http-api";
 import {
+  FAILURES,
   METRICS,
   type Checked,
   type ConfigFile,
+  type FailureKind,
+  type Found,
   type History,
   type Knobs,
   type Metric,
@@ -110,12 +113,23 @@ export const api = HttpApi.make("dashboard")
       HttpApiEndpoint.get("samples", "/samples", {
         query: {
           county: Name,
+          group: Name,
           transform: Name,
-          kind: Schema.Literals(["rejected", "invalid", "errored", "skipped"]),
+          kind: Schema.Literals(Object.keys(FAILURES) as FailureKind[]),
           /** Sometimes a whole error message. */
           code: Schema.String.check(Schema.isMaxLength(4000)),
         },
         success: answer<Sample[]>(),
+      }),
+      HttpApiEndpoint.get("find", "/failures", {
+        query: {
+          county: Name,
+          text: Schema.String.check(
+            Schema.isMinLength(3),
+            Schema.isMaxLength(100),
+          ),
+        },
+        success: answer<Found[]>(),
       }),
       HttpApiEndpoint.post("command", "/counties/command", {
         payload: CountyCommand,

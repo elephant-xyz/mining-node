@@ -1,27 +1,71 @@
 import type { Problem, Reason } from "../../shared/contract.ts";
-import { Causes } from "@/components/causes";
+import { Failures, Records } from "@/components/causes";
+import { Choice } from "@/components/choice";
 import { CountySelect, useTitles } from "@/components/county-select";
 import { None, Panel } from "@/components/panel";
 import { Page } from "@/components/shell";
 import { SeverityMark } from "@/components/status";
 import { Ago, Since, Until } from "@/components/time";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { api, useAsk } from "@/lib/api";
 import { readable } from "@/lib/format";
 import { useLive } from "@/lib/live";
+import { reasonName, stepOf, stepOfProblem, STEPS } from "@/lib/reasons";
 import { Link, useParam } from "@/lib/router";
 
+/** The filters stand in the address, so a link shows the same. */
 export function ProblemsPage() {
   const problems = useLive("problems");
+  const [county, setCounty] = useParam("county");
+  const [step, setStep] = useParam("step", ALL);
+  const items = problems?.items
+    .flatMap((p) =>
+      county && p.each.length
+        ? p.each.filter((e) => e.counties.includes(county))
+        : [p],
+    )
+    .filter(
+      (p) =>
+        (!county || p.counties.includes(county)) &&
+        (step === ALL || stepOfProblem(p) === step),
+    );
   return (
-    <Page title="Problems">
-      {problems ? (
-        <div className="grid gap-3">
-          <Items items={problems.items} />
-          <Rejected
-            reasons={problems.reasons}
-            missing={problems.missing ?? []}
+    <Page
+      title="Problems"
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          <Choice
+            label="Step"
+            value={step}
+            options={CHOICES}
+            onChange={setStep}
           />
+          <CountySelect value={county} onChange={setCounty} />
+        </div>
+      }
+    >
+      {problems && items ? (
+        <div className="grid gap-3">
+          {/* Below it may be failures that hold nothing up. */}
+          {items.length || (!county && step === ALL) ? (
+            <Items items={items} />
+          ) : null}
+          <div id="failures" className="min-w-0 scroll-mt-28">
+            <List
+              key={county}
+              county={county}
+              step={step}
+              reasons={problems.reasons}
+              missing={problems.missing ?? []}
+            />
+          </div>
         </div>
       ) : (
         <div className="grid gap-3" aria-busy="true">
@@ -32,17 +76,34 @@ export function ProblemsPage() {
     </Page>
   );
 }
+const ALL = "all";
+const CHOICES = [
+  [ALL, "All"],
+  ...Object.entries(STEPS).map(([key, { name }]) => [key, name] as const),
+] as const;
 
-function Items({ items }: { items: Problem[] }) {
+function Items({ items }: { items: Omit<Problem, "each">[] }) {
   const stops = items.filter((p) => p.severity === "stop");
   const slow = items.filter((p) => p.severity === "slow");
   return (
     <Panel
       title="Now"
       aside={
-        stops.length
-          ? `${stops.length} ${stops.length === 1 ? "needs" : "need"} you`
-          : null
+        <>
+          {stops.length ? (
+            <span>
+              {stops.length} {stops.length === 1 ? "needs" : "need"} you
+            </span>
+          ) : null}
+          {items.length > 3 ? (
+            <a
+              href="#failures"
+              className="font-medium text-foreground underline decoration-input underline-offset-3 pointer-coarse:py-3 hover:decoration-current"
+            >
+              All failures
+            </a>
+          ) : null}
+        </>
       }
     >
       {items.length ? (
@@ -101,7 +162,7 @@ export function ProblemItem({
         {p.id.startsWith("pace:") ? <LastStart /> : null}
         {p.detail ? (
           <p
-            className="mt-1 max-w-[100ch] font-mono text-xs break-words whitespace-pre-line text-muted-foreground"
+            className="mt-1 max-w-[170ch] font-mono text-xs break-words whitespace-pre-line text-muted-foreground"
             translate="no"
           >
             {readable(p.detail)}
@@ -123,42 +184,145 @@ function LastStart() {
   ) : null;
 }
 
-function Rejected({
+function List({
+  county,
+  step,
   reasons,
   missing,
 }: {
+  county: string;
+  step: string;
   reasons: Reason[];
   missing: string[];
 }) {
   const titles = useTitles();
-  const [county, setCounty] = useParam("county");
+  const [chosen, setPart] = useParam("part");
+  const [text, setText] = useParam("text");
   const [skipped, setSkipped] = useParam("skipped");
-  const shown = reasons.filter(
+  const here = reasons.filter(
     (r) =>
-      (!county || r.county === county) && (skipped || r.kind !== "skipped"),
+      (!county || r.county === county) &&
+      (step === ALL || stepOf(r.kind) === step),
+  );
+  const parts = [...new Set(here.map((r) => r.group))].toSorted();
+  // Another step or county has other parts, and one may fail no more.
+  const part = county && parts.includes(chosen) ? chosen : "";
+  const wanted = text.toLowerCase();
+  const shown = here.filter(
+    (r) =>
+      (skipped || r.kind !== "skipped") &&
+      (!part || r.group === part) &&
+      (!wanted ||
+        `${reasonName(r.code)} ${r.code} ${titles.get(r.county)} ${r.group}`
+          .toLowerCase()
+          .includes(wanted)),
   );
   return (
-    <Panel
-      title="Why Records Are Rejected"
-      aside={
-        <>
-          <label className="flex items-center gap-2 py-2 pointer-coarse:min-h-11">
+    <Panel title="Failures" aside="Counted every 10 minutes">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t px-4 py-2">
+        <form
+          role="search"
+          className="flex min-w-0 flex-1 basis-72 gap-2 sm:max-w-md"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const typed = new FormData(e.currentTarget).get("text") as string;
+            setText(typed.trim());
+          }}
+        >
+          <Input
+            // The address may change it, too.
+            key={text}
+            type="search"
+            name="text"
+            aria-label="Search failures"
+            placeholder={
+              county ? "Error, or a parcel or permit number" : "Error or county"
+            }
+            defaultValue={text}
+            enterKeyHint="search"
+            maxLength={100}
+            spellCheck={false}
+            autoComplete="off"
+            // The browser's own cross empties it.
+            onChange={(e) => e.target.value || setText("")}
+          />
+          <Button type="submit" variant="outline">
+            Search
+          </Button>
+        </form>
+        {county && parts.length > 1 ? (
+          <NativeSelect
+            size="sm"
+            aria-label="Source or data group"
+            name="part"
+            value={part}
+            onChange={(e) => setPart(e.target.value)}
+          >
+            <NativeSelectOption value="">
+              All sources and groups
+            </NativeSelectOption>
+            {parts.map((name) => (
+              <NativeSelectOption key={name} value={name}>
+                {name}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        ) : null}
+        {step === ALL || step === "transform" ? (
+          <label className="flex items-center gap-2 py-2 text-xs text-muted-foreground pointer-coarse:min-h-11">
             <Checkbox
               checked={skipped !== ""}
               onCheckedChange={(on) => setSkipped(on ? "1" : "")}
             />
             With nothing to publish
           </label>
-          <CountySelect value={county} onChange={setCounty} />
-        </>
-      }
-    >
-      {missing.length ? (
+        ) : null}
+      </div>
+      {missing.length && (!county || missing.includes(county)) ? (
         <p className="border-t px-4 py-2 text-muted-foreground">
           Not counted yet: {missing.map((c) => titles.get(c) ?? c).join("; ")}
         </p>
       ) : null}
-      <Causes reasons={shown} />
+      {text ? <Matches key={text} county={county} text={text} /> : null}
+      {text && !shown.length ? null : <Failures reasons={shown} />}
     </Panel>
+  );
+}
+
+/** The failing records that have the text in them, whatever their error. */
+function Matches({ county, text }: { county: string; text: string }) {
+  const long = text.length >= 3;
+  return (
+    <section
+      aria-label="Records"
+      className="border-t bg-background px-4 py-3 text-muted-foreground"
+    >
+      {county && long ? (
+        <Matching county={county} text={text} />
+      ) : (
+        <p>
+          {county
+            ? "Type at least 3 letters to look into the records."
+            : "Choose a county to look for it in the records, too."}
+        </p>
+      )}
+    </section>
+  );
+}
+function Matching({ county, text }: { county: string; text: string }) {
+  const titles = useTitles();
+  const { data, error } = useAsk(`failures ${county} ${text}`, (signal) =>
+    api.find(county, text, signal),
+  );
+  return (
+    <>
+      <h3 className="font-semibold text-foreground">Records with “{text}”</h3>
+      <Records
+        records={data}
+        error={error}
+        none="No failing record has it in its number or data. One that worked is not listed."
+        title={`${titles.get(county) ?? county}: failing records with “${text}”`}
+      />
+    </>
   );
 }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type {
   Checked,
   ConfigFile,
+  Found,
   History,
   Knobs,
   Metric,
@@ -72,8 +73,16 @@ export const api = {
   nodes: () => ask<Neighbour[]>("/nodes"),
   history: ({ metrics, ...rest }: HistoryQuestion) =>
     ask<History>("/history" + query({ metrics: metrics.join(), ...rest })),
-  samples: ({ county, transform, kind, code }: Reason) =>
-    ask<Sample[]>("/samples" + query({ county, transform, kind, code })),
+  samples: (
+    { county, group, transform, kind, code }: Reason,
+    signal: AbortSignal,
+  ) =>
+    ask<Sample[]>(
+      "/samples" + query({ county, group, transform, kind, code }),
+      { signal },
+    ),
+  find: (county: string, text: string, signal: AbortSignal) =>
+    ask<Found[]>("/failures" + query({ county, text }), { signal }),
   command: (command: CountyCommand) =>
     send<{ counties: Record<string, string> }>(
       "POST",
@@ -119,6 +128,8 @@ type Entry = {
   at: number;
   loading?: Promise<void>;
   reload?: () => Promise<void>;
+  /** Ends a question that nobody waits for any more, if it listens. */
+  stop?: AbortController;
   listeners: Set<() => void>;
   snapshot: { data?: unknown; error?: Refused };
 };
@@ -143,7 +154,7 @@ export async function refresh() {
  */
 export function useAsk<T>(
   key: string,
-  load: () => Promise<T>,
+  load: (signal: AbortSignal) => Promise<T>,
   every = Infinity,
 ) {
   let entry = cache.get(key);
@@ -154,26 +165,34 @@ export function useAsk<T>(
   useEffect(() => {
     latest.current = load;
   });
-  const reload = useCallback(
-    () =>
-      (e.loading ??= latest
-        .current()
-        .then(
-          (data) => ({ data }),
-          (error: Refused) => ({ data: e.snapshot.data, error }),
-        )
-        .then((snapshot) => {
-          e.snapshot = snapshot;
-          e.at = Date.now();
-          e.loading = undefined;
-          for (const listener of e.listeners) listener();
-        })),
-    [e],
-  );
+  const reload = useCallback(() => {
+    if (e.loading) return e.loading;
+    const { signal } = (e.stop = new AbortController());
+    return (e.loading = latest
+      .current(signal)
+      .then(
+        (data) => ({ data }),
+        (error: Refused) => ({ data: e.snapshot.data, error }),
+      )
+      .then((snapshot) => {
+        e.loading = undefined;
+        if (signal.aborted && "error" in snapshot) {
+          // Somebody came back before it had ended.
+          if (e.listeners.size) void e.reload?.();
+          return;
+        }
+        e.snapshot = snapshot;
+        e.at = Date.now();
+        for (const listener of e.listeners) listener();
+      }));
+  }, [e]);
   const subscribe = useCallback(
     (listener: () => void) => {
       e.listeners.add(listener);
-      return () => e.listeners.delete(listener);
+      return () => {
+        e.listeners.delete(listener);
+        if (!e.listeners.size) e.stop?.abort();
+      };
     },
     [e],
   );

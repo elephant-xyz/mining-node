@@ -6,6 +6,7 @@ import type { History, Live, Session } from "../../shared/contract.ts";
 import { apply } from "../../shared/patch.ts";
 import {
   isDone,
+  isEndless,
   isMoving,
   PHASE_NAMES,
   refused,
@@ -282,6 +283,7 @@ function draw() {
   );
   const paged = page.length < counties.length;
   const open = counties.filter((c) => !isDone(c));
+  const endless = open.filter(isEndless).length;
   const ends = open.flatMap((c) => c.etaAt ?? []);
   const left = (at: number) =>
     at - pipeline.at > YEAR ? "> 1 y" : roughly(at - pipeline.at);
@@ -322,7 +324,7 @@ function draw() {
   head(
     5,
     ends.length ? left(Math.max(...ends)) : open.length ? "–" : "Done",
-    open.length > ends.length ? `${open.length - ends.length} unknown` : "",
+    endless ? `${endless} unknown` : "",
   );
 
   page.items.forEach((county, i) => {
@@ -357,7 +359,9 @@ function draw() {
       const [b, small, u] = cells[k]!.children;
       text(b!, figure);
       text(small!, aside);
-      track(u!, s.total ?? 0, parts);
+      attribute(u!, "class", s.total && s.more ? "more" : "");
+      // The hatched end stands for what nobody knows yet.
+      track(u!, s.total ? s.total / (s.more ? 0.88 : 1) : 0, parts);
     };
     const bad = refused(t);
     cell(
@@ -376,7 +380,11 @@ function draw() {
     cell(3, share("publish"), "", [["done", s.through.publish]]);
     text(
       cells[4]!,
-      county.etaAt ? left(county.etaAt) : isDone(county) ? "Done" : "–",
+      county.etaAt
+        ? `${left(county.etaAt)}${county.endless.length ? "+" : ""}`
+        : isDone(county)
+          ? "Done"
+          : "–",
     );
   });
   // A shorter last page leaves its lines empty, so that the others stand still.

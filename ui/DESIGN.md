@@ -242,7 +242,13 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on 
 
 ### Track
 
-`Track` is a 4px bar. Green is done, amber was rejected or failed, and bare ground is still to come. Every bar of a county or data group is a share of the number under Data Source, so no stage seems ahead of the one before it, and that column needs no bar. If the end is unknown the track stays empty and there is no percent; a total that will grow has a plus. It always has a label with the numbers.
+`Track` is a 4px bar. Green is done, amber was rejected or failed, and bare ground is still to come. Every bar of a county or data group is a share of the number under Data Source, so no stage seems ahead of the one before it, and that column needs no bar. It always has a label with the numbers.
+
+What nobody can know is said, never guessed. A total that will grow has a plus, its percent says "of known" where there is room, and the end of its track is hatched, so it never looks full. Without a total there is no percent and the track stays empty, except that Prepare shows how many of its dates a source has walked through. A county ends with the data groups that have an end, and names the others: "5 d left, without Tax".
+
+### Failures
+
+The Problems page starts with what is stuck and goes on with everything that fails, by step: Download, Join, Transform, Publish. The same error is one row, which opens to its records, their tries and the next one, and the whole error with a Copy button. The filters stand in the address, so each "17% rejected" or "Joining failed" elsewhere is a link to its own rows. Long errors are cut, never the place they happen in.
 
 ### Status
 

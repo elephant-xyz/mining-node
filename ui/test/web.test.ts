@@ -1099,7 +1099,8 @@ test("a guest looks and can do nothing else", async (t) => {
     "/api/config/knobs?name=",
     "/api/config/export",
     "/api/miner.crt",
-    "/api/samples?county=a&transform=b&kind=errored&code=c",
+    "/api/samples?county=a&group=g&transform=b&kind=errored&code=c",
+    "/api/failures?county=a&text=parcel",
   ])
     assert.equal((await guest("GET", path, headers)).status, 403, path);
   for (const [method, path] of [

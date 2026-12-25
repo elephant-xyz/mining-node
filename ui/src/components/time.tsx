@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { whyEndless } from "@/lib/county";
 import { clock, duration, moment, roughly } from "@/lib/format";
 
 // One clock for every relative time on the page.
@@ -34,6 +35,11 @@ export function Until({ at }: { at: number }) {
   const left = at - useNow();
   return <Time at={at}>{left < 5_000 ? "now" : duration(left)}</Time>;
 }
+/** "in 3 h 20 min", or "due" once its time has come. */
+export function Soon({ at }: { at: number }) {
+  const left = at - useNow();
+  return <Time at={at}>{left < 5_000 ? "due" : `in ${duration(left)}`}</Time>;
+}
 /** "3 d", "over a year": an estimate, which promises no minutes. */
 export function Roughly({ at }: { at: number }) {
   return <Time at={at}>{roughly(at - useNow())}</Time>;
@@ -47,6 +53,19 @@ export const Left = ({ at }: { at: number }) => (
     left
   </span>
 );
+/** "Starts in 1 d, after arcc and sandag": a data group without an end. */
+export function Endless({ why }: { why: ReturnType<typeof whyEndless> }) {
+  if (!why) return null;
+  if (why.text !== null) return why.text;
+  const after = `after ${new Intl.ListFormat("en").format(why.after)}`;
+  return why.at === null ? (
+    `Starts ${after}`
+  ) : (
+    <>
+      Starts in <Roughly at={why.at} />, {after}
+    </>
+  );
+}
 export function Clock({ at }: { at: number }) {
   return <Time at={at}>{clock(at, useNow())}</Time>;
 }

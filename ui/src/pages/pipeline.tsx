@@ -15,16 +15,18 @@ import { StartStop } from "@/components/county-actions";
 import { PageTransition, Title } from "@/components/shell";
 import { Spark } from "@/components/spark";
 import { HealthMark, PhaseMark, SeverityMark } from "@/components/status";
-import { Ago, Clock, Left, Roughly, Until } from "@/components/time";
+import { Ago, Clock, Endless, Left, Roughly, Until } from "@/components/time";
 import { Track } from "@/components/track";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   isCapped,
   isDone,
+  isEndless,
   isMoving,
   isWalked,
   isWorking,
   JOINING,
+  leftOut,
   partOf,
   PHASE_NAMES,
   refused,
@@ -32,10 +34,12 @@ import {
   sourceShare,
   standing,
   summarize,
+  whyEndless,
   type Summary,
 } from "@/lib/county";
 import { bytes, count, percent, rate, readable, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
+import { failuresAt } from "@/lib/reasons";
 import { Link, useParam } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -272,7 +276,7 @@ const Notes = ({ children }: { children: ReactNode }) => (
 function WholeNode({ counties }: { counties: County[] }) {
   const open = counties.filter((c) => !isDone(c));
   const ends = open.flatMap((c) => c.etaAt ?? []);
-  const unknown = open.length - ends.length;
+  const unknown = open.filter(isEndless);
   return (
     <div
       role="columnheader"
@@ -291,9 +295,42 @@ function WholeNode({ counties }: { counties: County[] }) {
       )}
       <Notes>
         <span>{counties.length} running</span>
-        {ends.length && unknown ? <span>{unknown} unknown</span> : null}
+        {ends.length && unknown.length ? <Unknown counties={unknown} /> : null}
       </Notes>
     </div>
+  );
+}
+
+/** How many have work without a known end, and on request which. */
+function Unknown({ counties }: { counties: County[] }) {
+  return (
+    <>
+      <button
+        type="button"
+        popoverTarget="unknown"
+        className="shrink-0 underline decoration-input underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:text-foreground hover:decoration-current [anchor-name:--unknown]"
+        title={counties.map(({ title }) => title).join("; ")}
+      >
+        {counties.length} unknown
+      </button>
+      <div
+        id="unknown"
+        popover="auto"
+        className="max-h-[70dvh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto! rounded-lg bg-popover p-3 whitespace-normal! text-popover-foreground shadow-md ring-1 ring-foreground/10 not-supports-[top:anchor(bottom)]:m-auto supports-[top:anchor(bottom)]:inset-auto supports-[top:anchor(bottom)]:top-[calc(anchor(bottom)+0.25rem)] supports-[top:anchor(bottom)]:left-4 [position-anchor:--unknown]"
+      >
+        <p>The time left does not count these. Too little is known to tell.</p>
+        <ul className="mt-2 grid gap-1">
+          {counties.map((c) => (
+            <li key={c.name}>
+              <span className="font-medium">{c.title}</span>{" "}
+              <span className="text-muted-foreground">
+                {c.endless.join(", ")}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </>
   );
 }
 
@@ -358,12 +395,22 @@ const ON_THE_WAY = STAGES.filter((stage) => stage !== "source");
 /** How much of all known records got through a stage. */
 function StageTrack({
   stage,
-  of: { total, through, has, transform: t },
+  of: { total, more, dates, through, has, transform: t },
 }: {
   stage: Exclude<Stage, "source">;
   of: Summary;
 }) {
   const bad = stage === "transform" ? refused(t) : 0;
+  // Of a walk through dates only the way is known, not what it will bring.
+  if (total === null && stage === "prepare" && dates !== null)
+    return (
+      <Track
+        className="rounded-full"
+        parts={[{ value: dates, tone: "done" }]}
+        total={1}
+        label={`${NAMES[stage]}: ${percent(dates, 1)} of all dates`}
+      />
+    );
   return (
     <Track
       className="rounded-full"
@@ -372,7 +419,8 @@ function StageTrack({
         { value: bad, tone: "warning" },
       ]}
       total={total}
-      label={`${NAMES[stage]}: ${has[stage] === null ? "unknown" : count(through[stage])} of ${total ? count(total) : "an unknown number of"} records${bad ? `, ${count(bad)} of them rejected or failed` : ""}`}
+      more={more}
+      label={`${NAMES[stage]}: ${has[stage] === null ? "unknown" : count(through[stage])} of ${total ? count(total) : "an unknown number of"}${more && total ? " known" : ""} records${bad ? `, ${count(bad)} of them rejected or failed` : ""}`}
     />
   );
 }
@@ -382,7 +430,8 @@ function StageTrack({
  * are named only for a group.
  */
 function Stages({
-  county: { sources, joins },
+  county,
+  part,
   summary: s,
   publishing,
   open,
@@ -393,6 +442,8 @@ function Stages({
   publishing: PublishGroup[];
   open: boolean;
   names?: string;
+  /** The data group, when it is only one. */
+  part?: string;
 }) {
   const { read, known, through, has, transform: t, lead } = s;
   const bad = refused(t);
@@ -410,7 +461,7 @@ function Stages({
                 {names}
               </span>
             ) : read ? (
-              <span>{sourceCount(sources)}</span>
+              <span>{sourceCount(county.sources)}</span>
             ) : null}
             {s.more ? (
               <span className="shrink-0 lg:max-xl:hidden">More to come</span>
@@ -426,7 +477,7 @@ function Stages({
         aside={
           s.preparePerMinute && !names ? rate(s.preparePerMinute) : undefined
         }
-        note={<Prepared of={s} sources={sources} joins={joins} />}
+        note={<Prepared of={s} county={county} />}
         track={<StageTrack stage="prepare" of={s} />}
       />
       <Cell
@@ -445,7 +496,13 @@ function Stages({
                   {t.upstream === 0 && !s.more ? "Done" : "Waits for records"}
                 </span>
               )}
-              {bad > 0 ? <Refused part={bad} of={through.transform} /> : null}
+              {bad > 0 ? (
+                <Refused
+                  part={bad}
+                  of={through.transform}
+                  at={{ county: county.name, ...(part && { part }) }}
+                />
+              ) : null}
             </>
           ) : null
         }
@@ -491,7 +548,9 @@ function Strip({ of: s, children }: { of: Summary; children?: ReactNode }) {
             <div className="font-medium">
               {s.total && s.has[stage] !== null
                 ? percent(s.through[stage], s.total)
-                : short(s.has[stage])}
+                : stage === "prepare" && s.dates !== null
+                  ? `${percent(s.dates, 1)} of dates`
+                  : short(s.has[stage])}
             </div>
           </div>
         ))}
@@ -516,18 +575,20 @@ const Paused = ({ source }: { source: Source }) => (
 /** What the downloads wait for, or when they end. */
 function Prepared({
   of: s,
-  sources,
-  joins,
+  county: { name: county, sources, joins },
 }: {
   of: Summary;
-  sources: Source[];
-  joins: Join[];
+  county: County;
 }) {
   const failing = sources.reduce((sum, x) => sum + (x.dates?.failed ?? 0), 0);
   const retrying = sources.reduce((sum, x) => sum + x.retrying, 0);
   const joining = joins.find((j) => j.state === "running");
   if (joins.some((j) => j.state === "failed"))
-    return <span className="text-warning">Joining failed</span>;
+    return (
+      <Why at={{ county, step: "join" }} className="text-warning">
+        Joining failed
+      </Why>
+    );
   if (s.paused)
     return (
       <span>
@@ -536,8 +597,14 @@ function Prepared({
     );
   if (s.prepareDone) return <span>Done</span>;
   if (s.prepareEtaAt) return <Left at={s.prepareEtaAt} />;
-  if (failing) return <span>{count(failing)} dates fail</span>;
-  if (retrying) return <span>{count(retrying)} retrying</span>;
+  if (failing || retrying)
+    return (
+      <Why at={{ county, step: "download" }}>
+        {failing
+          ? `${count(failing)} dates fail`
+          : `${count(retrying)} retrying`}
+      </Why>
+    );
   return joining ? (
     <span>
       Joining
@@ -562,6 +629,7 @@ const CountyRow = memo(function CountyRow({
 }) {
   const s = summarize(county, publishing);
   const { health, note } = standing(county, publishing);
+  const without = leftOut(county);
   const id = `open-${county.name}`;
   return (
     <>
@@ -618,11 +686,20 @@ const CountyRow = memo(function CountyRow({
             </div>
             <div
               className="h-4 truncate text-xs leading-4 text-muted-foreground max-lg:h-auto max-lg:min-h-4 max-lg:whitespace-normal lg:pointer-coarse:line-clamp-2 lg:pointer-coarse:h-auto lg:pointer-coarse:wrap-anywhere lg:pointer-coarse:whitespace-normal"
-              title={note ?? undefined}
+              title={
+                [
+                  county.endless.length &&
+                    `No end known: ${county.endless.join(", ")}`,
+                  note,
+                ]
+                  .filter(Boolean)
+                  .join(". ") || undefined
+              }
             >
               {county.etaAt ? (
                 <>
                   <Left at={county.etaAt} />
+                  {without ? `, ${without}` : null}
                   {note ? " · " : null}
                 </>
               ) : null}
@@ -656,18 +733,50 @@ const sourceCount = (sources: Source[]) =>
   `${sources.length} ${sources.length === 1 ? "source" : "sources"}`;
 
 /** Loud only when the share is worth a look. */
-function Refused({ part, of }: { part: number; of: number }) {
+function Refused({
+  part,
+  of,
+  at,
+}: {
+  part: number;
+  of: number;
+  at: Parameters<typeof failuresAt>[0];
+}) {
   return (
-    <span className={part / of > 0.05 ? "text-warning" : undefined}>
+    <Why
+      at={{ ...at, step: "transform" }}
+      className={cn("shrink-0", part / of > 0.05 && "text-warning")}
+    >
       {/* The colour of that part of the bar. */}
       <span
         aria-hidden="true"
         className="mr-1 inline-block h-1 w-2 rounded-full bg-warning align-middle lg:max-xl:hidden"
       />
       {percent(part, of)} rejected
-    </span>
+    </Why>
   );
 }
+
+/** A short word on a failure, which leads to the records and their errors. */
+const Why = ({
+  at,
+  className,
+  children,
+}: {
+  at: Parameters<typeof failuresAt>[0];
+  className?: string;
+  children: ReactNode;
+}) => (
+  <Link
+    to={failuresAt(at)}
+    className={cn(
+      "underline decoration-input underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:decoration-current",
+      className,
+    )}
+  >
+    {children}
+  </Link>
+);
 
 function Phase({
   group,
@@ -678,6 +787,21 @@ function Phase({
   alone: boolean;
 }) {
   const { phase, progress } = group;
+  if (phase === "blocked" || phase === "failed")
+    return (
+      <span
+        className="flex min-w-0 items-center gap-1"
+        title={group.error ?? undefined}
+      >
+        <PhaseMark phase={phase} />
+        <Why
+          at={{ county: group.county, step: "publish", part: group.group }}
+          className="truncate"
+        >
+          {alone ? PHASE_NAMES[phase] : `${group.group} ${phase}`}
+        </Why>
+      </span>
+    );
   return (
     <span
       className="flex min-w-0 items-center gap-1"
@@ -689,9 +813,7 @@ function Phase({
           ? PHASE_NAMES[phase]
           : isWorking(phase)
             ? `${PHASE_NAMES[phase]} ${group.group}`
-            : phase === "blocked" || phase === "failed"
-              ? `${group.group} ${phase}`
-              : PHASE_NAMES[phase]}
+            : PHASE_NAMES[phase]}
         {progress ? ` ${percent(progress.done, progress.total)}` : null}
         {alone && phase === "waiting" && group.nextAt ? (
           <>
@@ -773,6 +895,7 @@ function Inside({
             {county.sources.map((s) => (
               <SourceLine
                 key={s.id}
+                county={county.name}
                 source={s}
                 join={opened.get(s.id)}
                 groups={county.groups.filter((g) => g.sources.includes(s.id))}
@@ -800,6 +923,7 @@ function GroupRow({
   publishing: PublishGroup[];
 }) {
   const { etaAt } = group.transform;
+  const why = whyEndless(group, county);
   const s = summarize(county, publishing);
   const bad = refused(s.transform);
   const error = publishing[0]?.error;
@@ -812,12 +936,19 @@ function GroupRow({
         <div className="truncate font-medium">{group.name}</div>
         <div
           className={cn(
-            "truncate text-xs text-muted-foreground",
+            "text-xs text-muted-foreground",
+            why && !error ? "line-clamp-2" : "truncate",
             error && ERROR,
           )}
-          title={error ?? undefined}
+          title={error ?? (why?.after.join(", ") || undefined)}
         >
-          {error ? readable(error) : etaAt ? <Left at={etaAt} /> : null}
+          {error ? (
+            readable(error)
+          ) : etaAt ? (
+            <Left at={etaAt} />
+          ) : (
+            <Endless why={why} />
+          )}
         </div>
       </div>
       <Strip of={s}>
@@ -828,13 +959,20 @@ function GroupRow({
           <Phase group={s.lead} alone />
         ) : null}
         <Review groups={publishing} />
-        {bad > 0 ? <Refused part={bad} of={s.through.transform} /> : null}
+        {bad > 0 ? (
+          <Refused
+            part={bad}
+            of={s.through.transform}
+            at={{ county: county.name, part: group.name }}
+          />
+        ) : null}
       </Strip>
       <Stages
         open={false}
         county={county}
         summary={s}
         publishing={publishing}
+        part={group.name}
         names={group.sources.join(", ")}
       />
     </div>
@@ -899,10 +1037,12 @@ function Feed({
 }
 
 function SourceLine({
+  county,
   source: s,
   join,
   groups,
 }: {
+  county: string;
   source: Source;
   /** What takes its one file apart. */
   join: Join | undefined;
@@ -913,6 +1053,9 @@ function SourceLine({
     ? `${count(s.dates.failed)} dates fail`
     : null;
   const error = s.error ?? join?.error ?? null;
+  const why = (words: string) => (
+    <Why at={{ county, step: "download", part: s.id }}>{words}</Why>
+  );
   const facts: ReactNode[] = [
     error,
     s.pausedUntil ? (
@@ -929,13 +1072,13 @@ function SourceLine({
     ) : s.etaAt ? (
       <Left at={s.etaAt} />
     ) : null,
-    failing,
+    failing && why(failing),
     share !== null && share < 1 ? percent(share, 1) : null,
     s.perMinute ? rate(s.perMinute) : null,
     s.dates && !isWalked(s)
       ? `At ${s.dates.reached}, going back to ${s.dates.to}`
       : null,
-    s.retrying ? `${short(s.retrying)} retrying` : null,
+    s.retrying ? why(`${short(s.retrying)} retrying`) : null,
   ].filter(Boolean);
   return (
     <Feed

@@ -100,9 +100,12 @@ export type County = {
   note: string | null;
   /**
    * An estimate: all of it is transformed. At the speed of the last 24 hours,
-   * or of the last ten minutes when that ends it within the hour.
+   * or of the last ten minutes when that ends it within the hour. Of the data
+   * groups that have one; null when none has.
    */
   etaAt: Millis | null;
+  /** Names of the unfinished data groups whose end nobody can tell. */
+  endless: string[];
   sources: Source[];
   joins: Join[];
   groups: Group[];
@@ -362,15 +365,47 @@ export type Problem = {
   each: Omit<Problem, "each">[];
 };
 
-/** Why records did not come out of the transform. */
+/** What went wrong, by the step it happened in. */
+export const FAILURES = {
+  list: "download", // dates of which the site shows no list
+  download: "download",
+  join: "join",
+  retrying: "transform", // the transform is tried again
+  blocked: "transform", // one record holds up the others
+  rejected: "transform",
+  invalid: "transform",
+  errored: "transform",
+  skipped: "transform", // nothing to publish, which is fine
+  publish: "publish",
+} as const;
+export type FailureKind = keyof typeof FAILURES;
+export type FailureStep = (typeof FAILURES)[FailureKind];
+
+/** Why records do not come out, counted by the same cause. */
 export type Reason = {
   county: string;
+  /** The data group; for a download its source, for a join its name. */
   group: string;
+  /** "" outside the transform. */
   transform: string;
-  kind: "rejected" | "invalid" | "errored" | "skipped";
+  kind: FailureKind;
+  /** The script's own code, or an error text; NO_CAUSE when it was cut off. */
   code: string;
   count: number;
 };
+/** Older releases of the node kept only the start of a report. */
+export const NO_CAUSE = "CAUSE_NOT_KEPT";
+/** All errors beyond the first 200 kinds of one place. */
+export const REST = "Other reasons";
+/**
+ * The same failure of another record: only its numbers and ids differ. The
+ * status of a site's answer is no such number.
+ */
+export const alike = (text: string) =>
+  text.replace(
+    /\b(HTTP|status)\W+\d{3}\b|\b[0-9a-f]{12,}\b|\bbagu\w+|\d+/gi,
+    (all, status) => (status ? all : "#"),
+  );
 
 // ----------------------------------------------------------- asked for once
 
@@ -401,13 +436,20 @@ export type Addresses = {
 /** Another dashboard in the same network, by its own words. */
 export type Neighbour = { name: string; url: string };
 
-/** One record behind a reason. */
+/** One record behind a reason: or a date, a join or a data group. */
 export type Sample = {
   record: string;
+  /** Null when it is what the reason names already. */
   source: string | null;
   at: Millis | null;
   error: string | null;
+  /** All that the node kept of the error, when that is more. */
+  full: string | null;
+  attempts: number | null;
+  retryAt: Millis | null;
 };
+/** A failing record that has the text somebody looked for. */
+export type Found = Sample & Pick<Reason, "group" | "kind">;
 
 /**
  * What is remembered over time, always per county and part (either may be "").

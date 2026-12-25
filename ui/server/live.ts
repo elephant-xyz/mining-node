@@ -7,7 +7,7 @@ import type { Live as Sections, Reason, Section } from "../shared/contract.ts";
 import { diff, share } from "../shared/patch.ts";
 
 const isText = (key: string, value: unknown): value is string =>
-  typeof value === "string" && /^(error|detail|note)$/.test(key);
+  typeof value === "string" && /^(error|detail|note|code)$/.test(key);
 /** Error texts can quote addresses with keys in them. */
 const forTrusted = (key: string, value: unknown) =>
   isText(key, value) ? redact(value) : value;

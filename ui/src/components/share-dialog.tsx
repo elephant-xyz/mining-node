@@ -1,5 +1,5 @@
 import { CopyIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { renderSVG } from "uqr";
 import type { Share } from "../../shared/contract.ts";
@@ -34,7 +34,6 @@ export function ShareDialog({
   const [hours, setHours] = useState<keyof typeof HOURS>("1");
   // The answer to a press is the next state, which comes with the live numbers.
   const [pressed, setPressed] = useState<Share>();
-  const link = useRef<HTMLParagraphElement>(null);
   const busy = pressed === share;
   const send = (hours: ShareFor["hours"]) => {
     setPressed(share);
@@ -112,7 +111,6 @@ export function ShareDialog({
                 className="row-span-2 size-52 rounded-lg [@media(max-height:480px)]:size-36"
               />
               <p
-                ref={link}
                 translate="no"
                 className="text-xs break-all text-muted-foreground select-text"
               >
@@ -134,7 +132,7 @@ export function ShareDialog({
               <Button
                 variant="outline"
                 onClick={() =>
-                  void copy(share.url, link.current!).then((done) =>
+                  void copy(share.url).then((done) =>
                     done
                       ? toast.success("Link copied")
                       : toast.error("Not copied"),
