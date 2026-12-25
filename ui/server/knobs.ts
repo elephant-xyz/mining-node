@@ -68,7 +68,7 @@ export function countyKnobs(county: Raw, planned: string[] = []): Knob[] {
       pacing("concurrency", login || interactiveBrowser ? 1 : 2);
       pacing("minGapMs", 1000);
       pacing("dailyCap", null);
-      add(["sources", id, "batchSize"], source.batchSize, 100);
+      add(["sources", id, "batchSize"], source.batchSize, 300);
     }
   add(["retryMs"], county.retryMs, 60_000);
   const { publish } = county;

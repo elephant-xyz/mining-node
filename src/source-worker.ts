@@ -605,10 +605,10 @@ export function sourceWorker(
                 const began = Date.now();
                 const stamp = () => now + (Date.now() - began);
                 const queue = [...waiting];
-                const active = new Map<number, Promise<FetchResult>>();
+                const active = new Map<number, Promise<void>>();
                 // Storing a ZIP takes as long as fetching it, so the next
-                // fetch does not wait for that. No more ZIPs than the site
-                // allows fetches are being stored on top of those.
+                // fetch does not wait for that. At most twice as many
+                // records are in work as the site allows fetches.
                 const atSite = new Set<number>();
                 let done = 0;
                 let batchStopped: SiteStop | undefined;
@@ -637,16 +637,16 @@ export function sourceWorker(
                     };
                     active.set(
                       recordIndex,
-                      fetcher.fetchOne(
-                        { ...input, runId, recordIndex },
-                        { now: stamp, signal, downloaded },
-                      ),
+                      fetcher
+                        .fetchOne(
+                          { ...input, runId, recordIndex },
+                          { now: stamp, signal, downloaded },
+                        )
+                        .then(settle),
                     );
                   }
                 };
-                fill();
-                while (active.size) {
-                  const one = await Promise.race(active.values());
+                const settle = (one: FetchResult) => {
                   active.delete(one.recordIndex);
                   atSite.delete(one.recordIndex);
                   if (one.outcome === "fetched") done++;
@@ -658,7 +658,9 @@ export function sourceWorker(
                   )
                     batchStopped = one.stopped;
                   fill();
-                }
+                };
+                fill();
+                while (active.size) await Promise.race(active.values());
                 return {
                   fetched: done,
                   stopped: batchStopped,

@@ -294,12 +294,15 @@ test("the next downloads start while ZIPs are being stored, with never more at t
   const storing = holdStoring(t);
   let atSite = 0;
   let most = 0;
+  const both = Promise.withResolvers<void>();
   const four = Promise.withResolvers<void>();
   const n = await pinal(t, {
     ids: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
     source: { pacing: { minGapMs: 100, concurrency: 2 } },
     fetch: async () => {
       most = Math.max(most, ++atSite);
+      if (atSite === 2) both.resolve();
+      await both.promise;
       await new Promise((done) => setTimeout(done, 20));
       atSite--;
       if (n.fetched.length === 4) four.resolve();
@@ -319,28 +322,38 @@ test("the next downloads start while ZIPs are being stored, with never more at t
   assert.equal(n.db.select().from(records).all().length, 9);
 });
 
-test("a push-back while a ZIP is being stored starts nothing new and keeps the ZIP", async (t) => {
+test("a push-back while a ZIP is being stored starts nothing new and keeps the ZIPs", async (t) => {
   const storing = holdStoring(t);
+  const refused = Promise.withResolvers<void>();
+  const pause = () => new Promise<void>((done) => setTimeout(done, 50));
   const n = await pinal(t, {
-    ids: ["1", "2", "3", "4"],
-    source: { pacing },
+    ids: ["1", "2", "3", "4", "5"],
+    source: { pacing: { minGapMs: 100, concurrency: 2 } },
     fetch: async (row) => {
-      if (idOf(row) === "1") return { ok: true, report: {} };
-      setTimeout(storing.resolve, 100);
-      return limited(120);
+      if (idOf(row) === "3") {
+        refused.resolve();
+        return limited(120);
+      }
+      // The site refuses 3 while 2 is still downloading.
+      if (idOf(row) === "2") {
+        await refused.promise;
+        await pause();
+        void pause().then(() => storing.resolve());
+      }
+      return { ok: true, report: {} };
     },
   });
   const turn = n.advanceBatched();
   await Promise.race([turn, rejectAfter(5000)]);
-  assert.deepEqual(n.fetched, ["1", "2"]);
-  assert.equal(n.db.select().from(records).all().length, 1);
+  assert.deepEqual(n.fetched.sort(), ["1", "2", "3"]);
+  assert.equal(n.db.select().from(records).all().length, 2);
   assert.deepEqual(
     n.db
       .select()
       .from(requests)
       .all()
       .map((r) => [idOf(r.row), r.attempts]),
-    ["2", "3", "4"].map((id) => [id, 0]),
+    ["3", "4", "5"].map((id) => [id, 0]),
   );
   assert.ok((await n.status()).blockedUntil);
 });
