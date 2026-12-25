@@ -723,6 +723,10 @@ export function sharedPublisher(deps: {
   stopping?: AbortSignal;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
+  /** Whether an update waits, so that no publish or compaction may begin. */
+  updating?: () => boolean;
+  /** The publishers with a call that has begun and not ended. */
+  atWork?: Set<string>;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
@@ -1067,8 +1071,19 @@ export function sharedPublisher(deps: {
   const getAtlas = (publish: FencedAssignment["publish"], dryRun: boolean) =>
     deps.atlas ?? atlasClient({ ...publish, dryRun });
 
-  const migrated = (ctx: r.ObjectContext, fips: string) =>
-    ctx.run("county-migrated", async () => deps.countyDbs.migrated(fips));
+  /** Not before the migration, and not by itself while an update waits. */
+  async function mayBegin(ctx: r.ObjectContext, fips: string, byHand = false) {
+    const begins = await ctx.run("county-migrated", async () => {
+      if (!byHand && deps.updating?.()) return false;
+      if (!deps.countyDbs.migrated(fips)) return false;
+      // At once, so that no update can miss it.
+      deps.atWork?.add(ctx.key);
+      return true;
+    });
+    // A repeated call does not run the step above again.
+    if (begins) deps.atWork?.add(ctx.key);
+    return begins;
+  }
 
   const isPendingAhead = (
     catalogPending: { pr: string; cid: string } | undefined,
@@ -1482,7 +1497,7 @@ export function sharedPublisher(deps: {
   ): Promise<void> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = await ctx.get<PublisherState>("status");
-    if (!s || !(await migrated(ctx, fips))) return;
+    if (!s || !(await mayBegin(ctx, fips))) return;
     const now = await ctx.date.now();
     const call = callOf(ctx);
     const step = makeStep(ctx, call);
@@ -1579,7 +1594,7 @@ export function sharedPublisher(deps: {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
     // Calls queued by the previous release arrive before the migration has run.
-    if (!(await migrated(ctx, fips)))
+    if (!(await mayBegin(ctx, fips, Boolean(manual))))
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const call = callOf(ctx);
@@ -3048,7 +3063,9 @@ export function sharedPublisher(deps: {
           | undefined;
         try {
           if (buildStep.newest) {
-            const waited = Date.now() - buildStep.builtAt >= UPDATE_WAITING_MS;
+            const waited =
+              !deps.updating?.() &&
+              Date.now() - buildStep.builtAt >= UPDATE_WAITING_MS;
             const mayBuild = await openCatalog(
               expectedProgress(s),
               async (catalog) => {
@@ -3386,6 +3403,7 @@ export function sharedPublisher(deps: {
             const result = await execute(ctx, input ?? {});
             again = result.again;
           } finally {
+            deps.atWork?.delete(ctx.key);
             if (input?.fromFleet || again)
               deps.done?.(ctx, { pubKey: ctx.key, again });
           }
@@ -3400,6 +3418,7 @@ export function sharedPublisher(deps: {
           try {
             await compactGroup(ctx, input ?? {});
           } finally {
+            deps.atWork?.delete(ctx.key);
             if (input?.fromFleet)
               deps.compactDone?.(ctx, { pubKey: ctx.key, lease: input.lease });
           }
@@ -3410,13 +3429,18 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectContext,
           request: { dryRun?: boolean } | null,
         ): Promise<SharedPublisherStatus> => {
-          const result = await execute(
-            ctx,
-            {},
-            { forceDryRun: Boolean(request?.dryRun) },
-          );
-          if (result.again) deps.done?.(ctx, { pubKey: ctx.key, again: true });
-          return result.status;
+          try {
+            const result = await execute(
+              ctx,
+              {},
+              { forceDryRun: Boolean(request?.dryRun) },
+            );
+            if (result.again)
+              deps.done?.(ctx, { pubKey: ctx.key, again: true });
+            return result.status;
+          } finally {
+            deps.atWork?.delete(ctx.key);
+          }
         },
       ),
     },

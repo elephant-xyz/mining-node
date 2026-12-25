@@ -278,7 +278,13 @@ export const nodeUpdater = r.object({
                 ? { checkedAt, checkId, result: "staged", version }
                 : { checkedAt, checkId, result: "current" };
             } catch {
-              return { checkedAt, checkId, result: "failed" };
+              // What is staged stays staged, and an update may be waiting.
+              return {
+                ...(previous?.checkId === checkId ? previous : {}),
+                checkedAt,
+                checkId,
+                result: "failed",
+              };
             }
           },
         );

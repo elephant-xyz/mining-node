@@ -126,6 +126,7 @@ async function setup(t: TestContext, continuous = false) {
   const attempt = new AbortController();
   const sends: { key?: string; parameter: { turn?: number } }[] = [];
   const live = {
+    updating: false,
     fleet: null as FleetStatus | null,
     checks: 0,
   };
@@ -137,6 +138,7 @@ async function setup(t: TestContext, continuous = false) {
           return continues(live.fleet, county, stage);
         }
       : undefined,
+    updating: () => live.updating,
     resolve: async () => {
       if (portal.releaseOffline) throw Error("offline");
       return { cli, version: "2.7.0" };
@@ -266,6 +268,13 @@ test("a worker with more to do starts its next batch itself and reads the fleet'
   assert.equal(s.live.checks, 0);
   s.live.fleet = { counties: { duval: "cooldown" } };
   await s.advance("prepare", 9);
+  assert.equal(s.live.checks, 1);
+  assert.equal(s.completed.at(-1)?.again, true);
+  assert.equal(s.sends.length, 9);
+
+  // An update that waits for this batch does not wait for the tenth.
+  s.live.updating = true;
+  await s.advance("prepare", 1);
   assert.equal(s.live.checks, 1);
   assert.equal(s.completed.at(-1)?.again, true);
   assert.equal(s.sends.length, 9);

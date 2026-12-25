@@ -303,6 +303,52 @@ test(
 );
 
 test(
+  "on real Restate, the node restarts soon after the last download ends, not at the next regular pass",
+  live,
+  async (t) => {
+    const n = await setup(t, 1, {});
+    n.settings.interval = 8000;
+    const { send } = process;
+    t.after(() => {
+      process.send = send;
+      delete process.env.MINING_RELEASES;
+    });
+    await n.startNode(fakeCli(ok));
+    await n.finished();
+    while (!(await n.calls(SOURCE_DONE, "completed"))) await wait(20);
+    const upgrade = Promise.withResolvers<unknown>();
+    process.env.MINING_RELEASES = n.root;
+    process.send = (message: { upgrade?: string }) => {
+      if (message.upgrade) upgrade.resolve(message.upgrade);
+      return true;
+    };
+    await n.seed("NodeUpdater", "studio", {
+      platform: {
+        checkedAt: Date.now(),
+        checkId: platformCheckId(platformFeed()!),
+        result: "staged",
+        version: "9.9.9",
+      },
+    });
+    // A download of another source, which ends during the wait for it.
+    await n.seed("HarvestFleet", "studio", {
+      "busy:cli:source:other~list": Date.now() + 60_000,
+    });
+    const draining = async () => {
+      const url = n.settings.ingress + "/HarvestFleet/studio/status";
+      const res = await fetch(url, { method: "POST" });
+      return ((await res.json()) as { draining?: boolean } | null)?.draining;
+    };
+    while (!(await draining())) await wait(50);
+    await n.seed("HarvestFleet", "studio", {});
+    const ended = Date.now();
+    assert.equal(await upgrade.promise, "9.9.9");
+    const late = Date.now() - ended;
+    assert.ok(late < 4000, `${late} ms after the download`);
+  },
+);
+
+test(
   "on real Restate, a cooldown of the site holds a source that goes on by itself",
   live,
   async (t) => {

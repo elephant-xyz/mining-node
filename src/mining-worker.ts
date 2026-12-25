@@ -44,6 +44,8 @@ export type FleetStatus = {
   draining?: boolean;
   counties?: Record<string, string>;
   settings?: Record<string, string>;
+  /** The staged release and since when an update waits. */
+  update?: { version: string; since: number };
 };
 // Until the first reconcile there is nothing to stop for. A site hold stops
 // only network work; disabling or changing the county stops every stage.
@@ -110,6 +112,8 @@ export function miningWorker(deps: {
   root: string;
   // Every tenth batch, whether the fleet's last checks let this worker go on.
   check?: (ctx: r.ObjectContext, c: County, stage: Stage) => Promise<boolean>;
+  /** Whether an update waits for this batch and nothing else. */
+  updating?: () => boolean;
   verify: (c: County) => Promise<void>;
   gate: (c: County) => Gate;
   resolve?: ResolveCli;
@@ -387,7 +391,8 @@ export function miningWorker(deps: {
             const next =
               result.again &&
               !!check &&
-              ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage)));
+              ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage))) &&
+              !deps.updating?.();
             if (next)
               ctx.genericSend({
                 service: "MiningWorker",

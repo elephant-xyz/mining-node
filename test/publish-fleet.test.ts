@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as r from "@restatedev/restate-sdk";
 import { readConfig, settingsOf } from "../src/config.ts";
+import type { AtlasClient } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import {
   platformCheckId,
+  platformFeed,
   updatesSchema,
   verifiedPayload,
 } from "../src/updates.ts";
@@ -16,6 +18,7 @@ import {
   COMMIT_A,
   hillsboroughConfig,
   hillsboroughPlan,
+  markCountyMigrated,
   openGate,
   pinalConfig,
   pinalPlan,
@@ -530,10 +533,12 @@ async function publishCapSetup(
     }
     throw Error("Unexpected CLI call: " + args.join(" "));
   };
+  const atlas = {} as AtlasClient;
   const runtime = services(cfg, "http://127.0.0.1:1", async () => cfg, {
     root,
     gate: openGate,
     resolve: async () => ({ cli: planCli, version: "2.11.0-test" }),
+    atlas,
   });
   t.after(() => runtime.close());
   return {
@@ -541,6 +546,10 @@ async function publishCapSetup(
     cfg,
     pPlan,
     hPlan,
+    atlas,
+    publisher: handlersOf(
+      runtime.definitions.find((d) => d.name === "SharedPublisher"),
+    ),
     fleet: handlersOf(
       runtime.definitions.find((d) => d.name === "HarvestFleet"),
     ),
@@ -983,4 +992,128 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
       }
     }
   }
+});
+
+/** A fleet whose next pass finds version 9.9.9 staged. */
+async function stagedUpdate(t: import("node:test").TestContext) {
+  const setup = await publishCapSetup(t, "fleet-update-");
+  await rm(join(await pendingRelease(t, setup.root), "pending"));
+  const { send } = process;
+  t.after(() => void (process.send = send));
+  process.send = () => true;
+  for (const plan of [setup.pPlan, setup.hPlan])
+    plan.publicationIdentities = { County: ["parcel_identifier"] };
+  for (const c of Object.values(setup.cfg.counties)) c.publish!.dryRun = false;
+  const ctx = fakeFleet("studio", {
+    "NodeUpdater/platformStatus": {
+      result: "staged",
+      version: "9.9.9",
+      checkedAt: Date.now(),
+      checkId: platformCheckId(platformFeed()!),
+    },
+  });
+  const lease = (await ctx.date.now()) + 86_400_000;
+  const started = () => [
+    ...new Set(ctx.sent.splice(0).map((s) => `${s.to}/${s.method}`)),
+  ];
+  const draining = () =>
+    Boolean((ctx.state.get("status") as { draining?: boolean }).draining);
+  const finishSources = () => {
+    for (const key of ctx.state.keys())
+      if (key.startsWith("busy:cli:source:")) ctx.clear(key);
+  };
+  return { ...setup, ctx, lease, started, draining, finishSources };
+}
+
+test("an update lets running publishers finish while the sources go on, and does not wait for queued compactions", async (t) => {
+  const { fleet, ctx, lease, started, draining, finishSources } =
+    await stagedUpdate(t);
+  ctx.set("busy:cli:compact:04021~county", lease);
+  ctx.set("busy:cli:publish:04021~tax", lease);
+
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(draining(), false);
+  const work = started();
+  assert.ok(work.includes("SourceWorker/advanceBatched"));
+  assert.ok(!work.some((s) => s.startsWith("SharedPublisher/")), String(work));
+
+  await fleet.sharedPublishDone(ctx, { pubKey: "04021~tax", again: false });
+  ctx.set("publishing:duval", await ctx.date.now());
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(draining(), false);
+
+  await fleet.publishDone(ctx, { name: "duval" });
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(draining(), true);
+  started();
+  finishSources();
+  assert.equal(await fleet.reconcile(ctx), "9.9.9");
+  assert.ok(ctx.state.has("busy:cli:compact:04021~county"));
+});
+
+test("an update waits three hours at most for a publisher", async (t) => {
+  const { fleet, ctx, lease, draining, finishSources } = await stagedUpdate(t);
+  ctx.set("busy:cli:publish:04021~tax", lease);
+  await fleet.reconcile(ctx);
+  ctx.tick(3 * 3_600_000 - 1);
+  await fleet.reconcile(ctx);
+  assert.equal(draining(), false);
+  ctx.tick(1);
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(draining(), true);
+  finishSources();
+  assert.equal(await fleet.reconcile(ctx), "9.9.9");
+});
+
+test("an update waits for a publisher that the fleet did not start, and none begins meanwhile", async (t) => {
+  const setup = await stagedUpdate(t);
+  const { root, cfg, fleet, publisher, atlas, ctx } = setup;
+  // A pass before the release is staged plans the counties.
+  const { send } = process;
+  delete process.send;
+  await fleet.reconcile(ctx);
+  process.send = send;
+  for (const key of ctx.state.keys())
+    if (key.startsWith("busy:cli:publish:")) ctx.clear(key);
+  markCountyMigrated(root, "pinal", cfg);
+  const call = (key: string) => {
+    const made = fakeFleet(key, {
+      "HarvestFleet/pinnedPlan": ctx.state.get("plan:pinal"),
+    });
+    made.set("status", {
+      stage: "failed",
+      nextRetryAt: 1,
+      pinCursor: 0,
+      counts: {},
+      pending: { pr: "https://github.com/elephant-xyz/atlas/pull/1" },
+    });
+    return made;
+  };
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<"open">();
+  let checks = 0;
+  atlas.status = () => {
+    checks++;
+    asked.resolve();
+    return answer.promise;
+  };
+  const running = publisher.compact(call("04021~county"), {});
+  await asked.promise;
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(setup.draining(), false);
+  for (const method of ["compact", "nudge"]) {
+    const next = call("04021~tax");
+    const before = structuredClone(next.state);
+    await publisher[method](next, { fromFleet: true });
+    assert.equal(checks, 1);
+    assert.deepEqual(next.state, before);
+  }
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(setup.draining(), false);
+  answer.resolve("open");
+  await running;
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(setup.draining(), true);
+  setup.finishSources();
+  assert.equal(await fleet.reconcile(ctx), "9.9.9");
 });

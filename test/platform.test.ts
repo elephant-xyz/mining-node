@@ -174,6 +174,16 @@ test("Restate reports platform failures safely and throttles only checks of the 
   assert.equal(fetch.mock.callCount(), 1);
   await object.platform(ctx, { ...cfg, publicKey: "changed" });
   assert.equal(fetch.mock.callCount(), 2);
+
+  // A staged release survives a failed check of the same feed, no other.
+  const version = async () =>
+    ((await object.platformStatus(ctx)) as { version?: string }).version;
+  const checkId = platformCheckId(cfg);
+  state.set("platform", { checkedAt: 0, checkId, version: "9.9.9" });
+  await object.platform(ctx, cfg);
+  assert.equal(await version(), "9.9.9");
+  await object.platform(ctx, { ...cfg, publicKey: "changed" });
+  assert.equal(await version(), undefined);
 });
 
 test("the release build signs the exact application archive accepted by the updater", async (t) => {
