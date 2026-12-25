@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import {
   lstat,
   mkdir,
@@ -26,6 +27,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
@@ -1080,6 +1082,28 @@ test("the unpack command brings every packed CAR back for an older release", asy
     "baguone.car",
     `bagutorn.${sha(body)}.car.zst`,
   ]);
+});
+
+test("a damaged packed CAR leaves no file that appears after the clean-up", async (t) => {
+  const work = await makeWork(t, "late-open");
+  const path = join(work, "torn.car.zst");
+  const to = join(work, "unpacked.car");
+  await writeFile(path, "torn");
+  // A busy disk can create the output later than it reads the damaged frame.
+  const slow = fs.open as (...args: unknown[]) => void;
+  t.mock.method(fs, "open", (...args: unknown[]) =>
+    setTimeout(() => slow(...args), 50),
+  );
+  await assert.rejects(
+    readPacked(
+      { cid: "bagutorn", sha256: "", path },
+      { path: to, minFreeBytes: 0 },
+    ),
+    DamagedCar,
+  );
+  await rm(to, { force: true });
+  await sleep(200);
+  assert.deepEqual(await readdir(work), ["torn.car.zst"]);
 });
 
 test("packCar never packs a damaged CAR over the good packed copy", async (t) => {

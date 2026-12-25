@@ -171,7 +171,8 @@ export async function readPacked(
   await pipeline(
     body(),
     to
-      ? createWriteStream(to.path, { flags: "wx", flush: true })
+      ? // The stream would open it later, maybe after a caller has cleaned up.
+        (await open(to.path, "wx")).createWriteStream({ flush: true })
       : new Writable({ write: (_chunk, _encoding, done) => done() }),
   );
   if (hash.digest("hex") !== sha256)
