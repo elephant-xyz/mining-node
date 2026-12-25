@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { promisify } from "node:util";
 import { readConfig } from "../src/config.ts";
 import { builtIn } from "../src/prepare-cli.ts";
 import { paths, publishSnapshot } from "../src/publish-run.ts";
@@ -1020,4 +1022,37 @@ test("the upload deadline stops a CLI that ignores termination", async (t) => {
     }),
     (e: Error) => (e.cause as { signal: string }).signal === "SIGKILL",
   );
+});
+
+test("an upload ends with the node that started it", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "orphan-upload-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, "elephant-cli");
+  await writeFile(bin, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 20\n', {
+    mode: 0o755,
+  });
+  const source = new URL("../src/mortgage-publish.ts", import.meta.url).href;
+  await promisify(execFile)(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    `const { elephantCli } = await import(${JSON.stringify(source)});
+     const { existsSync, readFileSync } = await import("node:fs");
+     elephantCli(${JSON.stringify(bin)})(["upload", "a.car"], 20000, {
+       IPFS_API: "https://ipfs.example",
+     });
+     const pid = ${JSON.stringify(bin + ".pid")};
+     setInterval(() => {
+       if (existsSync(pid) && readFileSync(pid, "utf8")) process.exit(0);
+     }, 10);`,
+  ]);
+  const pid = Number(await readFile(bin + ".pid", "utf8"));
+  const alive = () => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  for (let i = 0; alive() && i < 100; i++) await wait(20);
+  assert.equal(alive(), false);
 });

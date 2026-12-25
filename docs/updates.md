@@ -121,7 +121,7 @@ To restore a backup by hand:
 
 ## Packed CARs
 
-Releases that do not know `cars/<cid>.<hash>.car.zst` files miss the CAR in them. They try to download it and publish nothing for the group until that works. An automatic rollback cannot lead there from the first release that packs: it only happens before a release is accepted, and packing starts an hour after a start.
+Releases that do not know `cars/<cid>.<hash>.car.zst` files miss the CAR in them. They try to download it and publish nothing for the group until that works. An automatic rollback cannot lead there from the first release that packs: it only happens before a release is accepted, and packing starts after that. To leave time to go back by hand, packing waits an hour when the supervisor first tries a release and `current` still names one that cannot read packed CARs. The next restart ends that wait. Without a readable `current`, packing waits an hour after every start.
 
 To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/`:
 
