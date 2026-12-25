@@ -1,0 +1,906 @@
+{
+  "shared": {
+    "type": "object",
+    "properties": {
+      "platform": {
+        "anyOf": [
+          { "type": "boolean" },
+          {
+            "type": "object",
+            "properties": {
+              "repository": {
+                "type": "string",
+                "pattern": "^[\\w-]+\\/[\\w-][\\w.-]*$"
+              },
+              "directory": { "type": "string" },
+              "publicKey": { "type": "string" }
+            },
+            "required": ["repository", "directory", "publicKey"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "cliConfigurations": {
+        "description": "Take new county scripts by itself. On unless false",
+        "type": "boolean"
+      },
+      "dashboard": {
+        "description": "Install this dashboard. On unless false",
+        "type": "boolean"
+      },
+      "updates": {
+        "type": "object",
+        "properties": {
+          "repository": {
+            "type": "string",
+            "pattern": "^[\\w-]+\\/[\\w-][\\w.-]*$"
+          },
+          "directory": { "type": "string" },
+          "publicKey": { "type": "string" }
+        },
+        "required": ["repository", "directory", "publicKey"],
+        "additionalProperties": false
+      },
+      "nodeId": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+        "description": "The node's name. Mining stops when it changes"
+      },
+      "heartbeat": {
+        "default": { "intervalMs": 60000 },
+        "anyOf": [
+          { "type": "boolean", "const": false },
+          {
+            "type": "object",
+            "properties": {
+              "url": { "type": "string" },
+              "ipAddress": {
+                "type": "string",
+                "format": "ipv4",
+                "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$"
+              },
+              "intervalMs": {
+                "default": 60000,
+                "type": "integer",
+                "minimum": 10000,
+                "maximum": 600000
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "storage": {
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "const": "filesystem" },
+          "root": { "type": "string" }
+        },
+        "required": ["provider", "root"],
+        "additionalProperties": false
+      },
+      "garbageCollection": {
+        "description": "What is cleaned up and when",
+        "type": "object",
+        "properties": {
+          "enabled": { "default": true, "type": "boolean" },
+          "dryRun": { "default": false, "type": "boolean" },
+          "packCars": {
+            "default": true,
+            "description": "Keep uploaded CARs compressed until a build needs them",
+            "type": "boolean"
+          },
+          "schedule": { "default": "0 * * * *", "type": "string" },
+          "retention": {
+            "default": {},
+            "type": "object",
+            "properties": {
+              "abandonedScratchHours": {
+                "default": 24,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "temporaryFilesHours": {
+                "default": 24,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "adoptedLegacyHours": {
+                "default": 24,
+                "anyOf": [
+                  { "type": "integer", "exclusiveMinimum": 0 },
+                  { "type": "null" }
+                ]
+              },
+              "previousCarDays": {
+                "default": 0,
+                "type": "integer",
+                "minimum": 0
+              },
+              "logsDays": {
+                "default": 7,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "cliVersions": {
+                "default": 2,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "nodeVersions": {
+                "default": 2,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "failedInputsDays": { "default": null, "type": "null" }
+            },
+            "additionalProperties": false
+          },
+          "diskPressure": {
+            "default": {},
+            "type": "object",
+            "properties": {
+              "enabled": { "default": true, "type": "boolean" },
+              "checkIntervalMinutes": {
+                "default": 5,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "lowWatermarkGB": {
+                "default": 100,
+                "description": "Below this much free space the node cleans up sooner",
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "criticalWatermarkGB": {
+                "default": 10,
+                "description": "Below this much free space nothing new is downloaded",
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "resumeWatermarkGB": {
+                "default": 30,
+                "description": "Downloads go on above this much free space",
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "limits": {
+            "default": {},
+            "type": "object",
+            "properties": {
+              "maxConcurrentDeletes": {
+                "default": 4,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "batchSize": {
+                "default": 1000,
+                "type": "integer",
+                "exclusiveMinimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "transformConcurrency": {
+        "description": "Transforms at once, for all counties. false means no limit",
+        "anyOf": [
+          { "type": "boolean", "const": false },
+          { "type": "integer", "minimum": 1 }
+        ]
+      },
+      "ocrTransformConcurrency": {
+        "description": "Transforms with text recognition at once. false means no limit",
+        "anyOf": [
+          { "type": "boolean", "const": false },
+          { "type": "integer", "minimum": 1 }
+        ]
+      },
+      "publishConcurrency": {
+        "description": "Files built at once, for all counties. The default is 6, false means no limit",
+        "anyOf": [
+          { "type": "boolean", "const": false },
+          { "type": "integer", "minimum": 1 }
+        ]
+      },
+      "proxies": {
+        "description": "Proxies that a source can name",
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "properties": { "url": { "type": "string" } },
+          "required": ["url"],
+          "additionalProperties": false
+        }
+      },
+      "counties": {}
+    },
+    "required": ["nodeId", "storage", "counties"],
+    "additionalProperties": false
+  },
+  "county": {
+    "type": "object",
+    "properties": {
+      "login": {
+        "type": "object",
+        "properties": {
+          "deniedPath": { "type": "string", "pattern": "^\\/[\\w./-]+$" },
+          "url": { "type": "string", "format": "uri" },
+          "region": {
+            "type": "string",
+            "pattern": "^[a-z]{2}(-[a-z]+)+-\\d+$"
+          },
+          "username": { "type": "string", "pattern": "^\\/[A-Za-z0-9_./-]+$" },
+          "password": { "type": "string", "pattern": "^\\/[A-Za-z0-9_./-]+$" }
+        },
+        "required": ["deniedPath", "url", "region", "username", "password"],
+        "additionalProperties": false
+      },
+      "generation": {
+        "default": 1,
+        "description": "Goes up only when another node takes the county over",
+        "type": "integer",
+        "exclusiveMinimum": 0
+      },
+      "owner": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+        "description": "The nodeId of the node that mines this county"
+      },
+      "state": {
+        "type": "string",
+        "pattern": "^[A-Z]{2}$",
+        "description": "Two capital letters, such as FL"
+      },
+      "fips": {
+        "description": "Five-digit county code, in quotes. Without it the node looks it up",
+        "type": "string",
+        "pattern": "^[0-9]{5}$"
+      },
+      "site": {
+        "description": "Counties with the same site share one pace",
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+      },
+      "dataGroup": {
+        "type": "string",
+        "pattern": "^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$"
+      },
+      "dataGroups": {
+        "description": "What to mine, such as County, Tax, Permit or Mortgage",
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$"
+        }
+      },
+      "sources": {
+        "description": "Settings for single sources, by source id",
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "site": {
+              "description": "Sources with the same site share one pace",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+            },
+            "hosts": {
+              "description": "Hosts this source may ask. Each must also be in the county's hosts",
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "hostname",
+                "pattern": "^(?=.{1,253}\\.?$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[-0-9a-zA-Z]{0,61}[0-9a-zA-Z])?)*\\.?$"
+              }
+            },
+            "list": {
+              "description": "Full path of a CSV file with the records to fetch, instead of dates",
+              "type": "string"
+            },
+            "recent": {
+              "description": "New records, every day",
+              "type": "object",
+              "properties": {
+                "timeZone": {
+                  "type": "string",
+                  "description": "The county's time zone, such as America/New_York"
+                },
+                "runAt": {
+                  "default": "02:00",
+                  "description": "Local time of the daily run, such as \"02:00\"",
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "lookbackDays": {
+                  "default": 30,
+                  "description": "Days the first run looks back",
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 365
+                }
+              },
+              "required": ["timeZone"],
+              "additionalProperties": false
+            },
+            "backfill": {
+              "description": "Old records, from the newest day to the oldest",
+              "type": "object",
+              "properties": {
+                "startFrom": {
+                  "type": "string",
+                  "format": "date",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$",
+                  "description": "The newest day, where the backfill begins, such as \"2026-10-31\""
+                },
+                "through": {
+                  "type": "string",
+                  "format": "date",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$",
+                  "description": "The oldest day, where the backfill ends"
+                },
+                "importIndex": {
+                  "type": "string",
+                  "pattern": "^indexes\\/[a-z0-9-]+\\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\/$"
+                },
+                "cachedIndex": {
+                  "type": "string",
+                  "pattern": "^indexes\\/[a-z0-9-]+\\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\/$"
+                },
+                "pass": {
+                  "default": "initial",
+                  "description": "A new name starts the backfill again",
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+                }
+              },
+              "required": ["startFrom", "through"],
+              "additionalProperties": false
+            },
+            "params": {
+              "type": "object",
+              "propertyNames": { "type": "string" },
+              "additionalProperties": {}
+            },
+            "batchSize": {
+              "description": "Records fetched in one batch",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 100
+            },
+            "timeoutMs": {
+              "description": "Milliseconds until a batch is given up",
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 3600000
+            },
+            "retryMs": {
+              "description": "Milliseconds before a failed download is tried again",
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 86400000
+            },
+            "pacing": {
+              "description": "How fast this source is asked",
+              "type": "object",
+              "properties": {
+                "group": {
+                  "description": "Shares the pace with other sites of the same service",
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                      "description": "The same name on every site of one service makes them share their pace"
+                    },
+                    "minGapMs": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 15000
+                    }
+                  },
+                  "required": ["name"],
+                  "additionalProperties": false
+                },
+                "minGapMs": {
+                  "description": "Milliseconds between two requests to begin with. Each site then learns its own gap",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "fixedGap": {
+                  "description": "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
+                  "type": "boolean"
+                },
+                "dailyCap": {
+                  "description": "Most requests to the site in one day. Without it there is no limit",
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "concurrency": {
+                  "description": "Downloads at once from this source",
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "clearChallenge": {
+                  "description": "Add 1 after you passed the site's check in the browser, so the node goes on",
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "requiresDisclaimer": { "type": "boolean" },
+            "login": {
+              "type": "object",
+              "properties": {
+                "deniedPath": { "type": "string", "pattern": "^\\/[\\w./-]+$" },
+                "url": { "type": "string", "format": "uri" },
+                "region": {
+                  "type": "string",
+                  "pattern": "^[a-z]{2}(-[a-z]+)+-\\d+$"
+                },
+                "username": {
+                  "type": "string",
+                  "pattern": "^\\/[A-Za-z0-9_./-]+$"
+                },
+                "password": {
+                  "type": "string",
+                  "pattern": "^\\/[A-Za-z0-9_./-]+$"
+                }
+              },
+              "required": [
+                "deniedPath",
+                "url",
+                "region",
+                "username",
+                "password"
+              ],
+              "additionalProperties": false
+            },
+            "browser": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "engine": { "type": "string", "const": "chrome" }
+                  },
+                  "required": ["engine"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "engine": { "type": "string", "const": "camoucat" },
+                    "pythonPath": { "type": "string" },
+                    "diagnosticsDir": { "type": "string" },
+                    "headless": {
+                      "default": true,
+                      "anyOf": [
+                        { "type": "boolean" },
+                        { "type": "string", "const": "virtual" }
+                      ]
+                    },
+                    "os": {
+                      "type": "string",
+                      "enum": ["macos", "linux", "windows"]
+                    },
+                    "geoip": { "default": true, "type": "boolean" }
+                  },
+                  "required": ["engine", "pythonPath"],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "browserPath": { "type": "string" },
+            "profileDir": { "type": "string" },
+            "operatorBrowser": { "type": "boolean" },
+            "interactiveBrowser": { "type": "boolean" },
+            "browserSearchUrl": { "type": "string", "format": "uri" },
+            "browserPdfRedirect": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "pattern": "^\\/(?:[\\w-]+\\/)*[\\w-]+(?:\\.[\\w-]+)?$"
+                },
+                "directory": {
+                  "type": "string",
+                  "pattern": "^(?:\\/[\\w-]+)+\\/$"
+                }
+              },
+              "required": ["from", "directory"],
+              "additionalProperties": false
+            },
+            "proxy": {
+              "description": "A name from proxies in the shared settings",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "assembly": {
+        "description": "Settings for joining sources, by dataset id",
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "propertyNames": { "type": "string" },
+              "additionalProperties": {}
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 7200000
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "prepare": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string",
+            "format": "hostname",
+            "pattern": "^(?=.{1,253}\\.?$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[-0-9a-zA-Z]{0,61}[0-9a-zA-Z])?)*\\.?$"
+          },
+          "county": { "type": "string", "minLength": 1 },
+          "workflowZip": { "type": "string" },
+          "list": { "type": "string" },
+          "batchSize": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 100
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "params": {
+            "default": {},
+            "type": "object",
+            "propertyNames": { "type": "string" },
+            "additionalProperties": {}
+          },
+          "timeoutMs": {
+            "default": 300000,
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 3600000
+          },
+          "transform": {
+            "type": "object",
+            "properties": {
+              "packagePath": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "required": ["packagePath", "sha256"],
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "packagePath": { "type": "string" },
+      "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+      "hosts": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "format": "hostname",
+          "pattern": "^(?=.{1,253}\\.?$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[-0-9a-zA-Z]{0,61}[0-9a-zA-Z])?)*\\.?$"
+        },
+        "description": "Every host the county may ask"
+      },
+      "params": {
+        "default": {},
+        "type": "object",
+        "propertyNames": { "type": "string" },
+        "additionalProperties": {}
+      },
+      "docTypes": {
+        "minItems": 1,
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 }
+      },
+      "exitIp": {},
+      "requiresDisclaimer": { "default": false, "type": "boolean" },
+      "browser": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": { "engine": { "type": "string", "const": "chrome" } },
+            "required": ["engine"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "engine": { "type": "string", "const": "camoucat" },
+              "pythonPath": { "type": "string" },
+              "diagnosticsDir": { "type": "string" },
+              "headless": {
+                "default": true,
+                "anyOf": [
+                  { "type": "boolean" },
+                  { "type": "string", "const": "virtual" }
+                ]
+              },
+              "os": { "type": "string", "enum": ["macos", "linux", "windows"] },
+              "geoip": { "default": true, "type": "boolean" }
+            },
+            "required": ["engine", "pythonPath"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "browserPath": { "type": "string" },
+      "operatorBrowser": { "type": "boolean" },
+      "interactiveBrowser": { "type": "boolean" },
+      "browserSearchUrl": { "type": "string", "format": "uri" },
+      "profileDir": { "type": "string" },
+      "browserPdfRedirect": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "pattern": "^\\/(?:[\\w-]+\\/)*[\\w-]+(?:\\.[\\w-]+)?$"
+          },
+          "directory": { "type": "string", "pattern": "^(?:\\/[\\w-]+)+\\/$" }
+        },
+        "required": ["from", "directory"],
+        "additionalProperties": false
+      },
+      "retryMs": {
+        "default": 60000,
+        "description": "Milliseconds before a failed download is tried again",
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 86400000
+      },
+      "pacing": {
+        "description": "How fast the county's sites are asked",
+        "default": {},
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Shares the pace with other sites of the same service",
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                "description": "The same name on every site of one service makes them share their pace"
+              },
+              "minGapMs": { "type": "integer", "minimum": 0, "maximum": 15000 }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+          },
+          "minGapMs": {
+            "default": 1000,
+            "description": "Milliseconds between two requests to begin with. Each site then learns its own gap",
+            "type": "integer",
+            "minimum": 0
+          },
+          "fixedGap": {
+            "description": "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
+            "type": "boolean"
+          },
+          "dailyCap": {
+            "description": "Most requests to the site in one day. Without it there is no limit",
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Downloads at once"
+          },
+          "clearChallenge": {
+            "default": 0,
+            "description": "Add 1 after you passed the site's check in the browser, so the node goes on",
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "publish": {
+        "description": "When and how the county is published",
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Publish this county",
+            "type": "boolean"
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "cron": {
+                    "type": "string",
+                    "description": "Minute, hour, day, month and weekday, such as \"0 */6 * * *\""
+                  },
+                  "timeZone": { "type": "string" }
+                },
+                "required": ["cron", "timeZone"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "weekday": {
+                    "type": "string",
+                    "enum": ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+                  },
+                  "runAt": {
+                    "type": "string",
+                    "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                  },
+                  "timeZone": { "type": "string" }
+                },
+                "required": ["weekday", "runAt", "timeZone"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "onBackfillEnd": {
+            "default": false,
+            "description": "Also publish once when the backfill is done",
+            "type": "boolean"
+          },
+          "atlasRepo": {
+            "default": "elephant-xyz/atlas",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9-]+\\/[A-Za-z0-9._-]+$"
+          },
+          "dryRun": {
+            "default": true,
+            "description": "Build and check only: upload nothing and open no pull request",
+            "type": "boolean"
+          },
+          "verificationId": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+          },
+          "concurrency": {
+            "default": 1,
+            "description": "Loans transformed at once",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "elephantCli": { "type": "string" },
+          "package": {
+            "type": "object",
+            "properties": {
+              "packagePath": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "required": ["packagePath", "sha256"],
+            "additionalProperties": false
+          },
+          "allowReplace": {
+            "default": false,
+            "description": "Replace a group on the county's Atlas page that this node did not publish",
+            "type": "boolean"
+          },
+          "replaceGroups": {
+            "description": "By data group: the CID of another publisher's group on Atlas to replace. Any other CID is refused",
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$"
+            },
+            "additionalProperties": { "type": "string", "minLength": 1 }
+          },
+          "pausedGroups": {
+            "description": "Data groups that are not published now. Their records are still mined",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$"
+            }
+          },
+          "timeoutMs": {
+            "default": 300000,
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 600000
+          },
+          "carBaseline": {
+            "type": "object",
+            "properties": { "gateway": { "type": "string", "format": "uri" } },
+            "required": ["gateway"],
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "recent": {
+        "description": "New records, every day",
+        "type": "object",
+        "properties": {
+          "timeZone": {
+            "type": "string",
+            "description": "The county's time zone, such as America/New_York"
+          },
+          "runAt": {
+            "default": "02:00",
+            "description": "Local time of the daily run, such as \"02:00\"",
+            "type": "string",
+            "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+          },
+          "lookbackDays": {
+            "default": 30,
+            "description": "Days the first run looks back",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          }
+        },
+        "required": ["timeZone"],
+        "additionalProperties": false
+      },
+      "backfill": {
+        "description": "Old records, from the newest day to the oldest",
+        "type": "object",
+        "properties": {
+          "startFrom": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$",
+            "description": "The newest day, where the backfill begins, such as \"2026-10-31\""
+          },
+          "through": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$",
+            "description": "The oldest day, where the backfill ends"
+          },
+          "importIndex": {
+            "type": "string",
+            "pattern": "^indexes\\/[a-z0-9-]+\\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\/$"
+          },
+          "cachedIndex": {
+            "type": "string",
+            "pattern": "^indexes\\/[a-z0-9-]+\\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\/$"
+          },
+          "pass": {
+            "default": "initial",
+            "description": "A new name starts the backfill again",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+          }
+        },
+        "required": ["startFrom", "through"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["owner", "state", "hosts"],
+    "additionalProperties": false
+  }
+}

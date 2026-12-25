@@ -1,0 +1,315 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/inter";
+
+/* index.html always writes data-theme, also when it follows the system. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+@theme inline {
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --font-heading: var(--font-sans);
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-ink: var(--primary-ink);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-soft: var(--destructive-soft);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-warning-soft: var(--warning-soft);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  --color-info-soft: var(--info-soft);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-chart-7: var(--chart-7);
+  --color-chart-8: var(--chart-8);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 8px;
+}
+
+/* Elephant colours: warm neutrals, espresso ink, one green. The green
+   (--primary) is a fill; green text is --primary-ink or --success. Hover is
+   --muted, selected is --accent. The chart order keeps neighbours apart for
+   colour-blind eyes: never reorder or cycle it. */
+:root {
+  color-scheme: light;
+  --background: oklch(0.985 0.004 78);
+  --foreground: oklch(0.29 0.008 30);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.955 0.005 75);
+  --muted-foreground: oklch(0.49 0.009 40);
+  --border: oklch(0.885 0.007 70);
+  --input: oklch(0.62 0.01 60);
+  --ring: oklch(0.29 0.008 30);
+  --primary: oklch(0.818 0.197 154);
+  --primary-foreground: oklch(0.29 0.008 30);
+  --primary-ink: oklch(0.5 0.12 155);
+  --accent: oklch(0.937 0.055 153);
+  --accent-foreground: oklch(0.33 0.055 160);
+  --destructive: oklch(0.53 0.195 27);
+  --destructive-foreground: oklch(1 0 0);
+  --destructive-soft: oklch(0.955 0.022 20);
+  --success: oklch(0.5 0.12 155);
+  --success-foreground: oklch(1 0 0);
+  --success-soft: oklch(0.955 0.035 155);
+  --warning: oklch(0.53 0.11 68);
+  --warning-foreground: oklch(1 0 0);
+  --warning-soft: oklch(0.96 0.035 85);
+  --info: oklch(0.51 0.13 250);
+  --info-foreground: oklch(1 0 0);
+  --info-soft: oklch(0.955 0.02 250);
+  --sidebar: oklch(0.368 0.006 17);
+  --sidebar-foreground: oklch(0.97 0.004 75);
+  --sidebar-muted: oklch(0.8 0.008 60);
+  --sidebar-accent: oklch(0.3 0.006 17);
+  --sidebar-border: oklch(0.46 0.008 17);
+  --sidebar-primary: oklch(0.818 0.197 154);
+  --chart-1: oklch(0.65 0.11 180);
+  --chart-2: oklch(0.52 0.18 290);
+  --chart-3: oklch(0.44 0.12 50);
+  --chart-4: oklch(0.63 0.12 225);
+  --chart-5: oklch(0.45 0.18 350);
+  --chart-6: oklch(0.56 0.18 140);
+  --chart-7: oklch(0.53 0.16 252);
+  --chart-8: oklch(0.61 0.13 105);
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --secondary: var(--muted);
+  --secondary-foreground: var(--foreground);
+  --sidebar-accent-foreground: var(--sidebar-foreground);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-ring: var(--sidebar-foreground);
+  --radius: 0.5rem;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --background: oklch(0.215 0.005 17);
+  --foreground: oklch(0.95 0.006 75);
+  --card: oklch(0.25 0.005 17);
+  --muted: oklch(0.295 0.006 17);
+  --muted-foreground: oklch(0.76 0.01 63);
+  --border: oklch(0.365 0.008 17);
+  --input: oklch(0.56 0.01 40);
+  --ring: oklch(0.95 0.006 75);
+  --primary: oklch(0.818 0.197 154);
+  --primary-foreground: oklch(0.247 0.005 17);
+  --primary-ink: oklch(0.818 0.17 154);
+  --accent: oklch(0.36 0.06 160);
+  --accent-foreground: oklch(0.937 0.062 153);
+  --destructive: oklch(0.72 0.16 25);
+  --destructive-foreground: oklch(0.215 0.005 17);
+  --destructive-soft: oklch(0.32 0.07 22);
+  --success: oklch(0.78 0.15 155);
+  --success-soft: oklch(0.32 0.05 158);
+  --warning: oklch(0.82 0.14 80);
+  --warning-soft: oklch(0.33 0.05 75);
+  --info: oklch(0.76 0.105 245);
+  --info-soft: oklch(0.32 0.05 250);
+  --sidebar: oklch(0.185 0.005 17);
+  --sidebar-foreground: oklch(0.95 0.006 75);
+  --sidebar-muted: oklch(0.74 0.01 63);
+  --sidebar-accent: oklch(0.295 0.006 17);
+  --sidebar-border: oklch(0.33 0.007 17);
+  --sidebar-primary: oklch(0.818 0.197 154);
+  --chart-1: oklch(0.69 0.12 180);
+  --chart-2: oklch(0.58 0.18 290);
+  --chart-3: oklch(0.55 0.14 50);
+  --chart-4: oklch(0.69 0.13 225);
+  --chart-5: oklch(0.55 0.14 350);
+  --chart-6: oklch(0.64 0.18 140);
+  --chart-7: oklch(0.56 0.17 252);
+  --chart-8: oklch(0.57 0.12 105);
+  --success-foreground: oklch(0.215 0.005 17);
+  --warning-foreground: oklch(0.215 0.005 17);
+  --info-foreground: oklch(0.215 0.005 17);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+@layer base {
+  html {
+    scrollbar-color: var(--input) transparent;
+    /* A page without a scrollbar stands where the others stand. */
+    scrollbar-gutter: stable;
+    -webkit-tap-highlight-color: transparent;
+  }
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+  body {
+    /* Numbers change in place without pushing their neighbours. */
+    font-variant-numeric: tabular-nums;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    min-height: 100dvh;
+  }
+  ::selection {
+    background: var(--primary);
+    color: var(--primary-foreground);
+  }
+  button,
+  a,
+  label,
+  summary {
+    touch-action: manipulation;
+  }
+  input,
+  textarea {
+    caret-color: var(--primary-ink);
+  }
+}
+
+/* Scrolls sideways, with a shade at every edge that hides something: a phone
+   shows no scrollbar. The first two layers move along and cover the shades. */
+@utility scroll-x {
+  overflow-x: auto;
+  --shade: color-mix(in oklch, var(--foreground) 22%, transparent);
+  background:
+    linear-gradient(to right, var(--card) 40%, transparent) left / 2.5rem 100%
+      no-repeat local,
+    linear-gradient(to left, var(--card) 40%, transparent) right / 2.5rem 100%
+      no-repeat local,
+    linear-gradient(to right, var(--shade), transparent) left / 0.75rem 100%
+      no-repeat,
+    linear-gradient(to left, var(--shade), transparent) right / 0.75rem 100%
+      no-repeat var(--card);
+}
+
+/* The end of a track that nobody knows, see components/track.tsx. */
+@utility hatched {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--input) 0 1.5px,
+    transparent 1.5px 4px
+  );
+  background-size: 12% 100%;
+  background-position: right;
+  background-repeat: no-repeat;
+}
+
+/* Keeps what runs from edge to edge clear of a notch at its sides. */
+@utility px-safe {
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+
+/* Going into a county slides forward, coming back slides back. Everything
+   else changes at once: numbers move all day and must not flicker. */
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes slide {
+  from {
+    translate: var(--from);
+  }
+}
+::view-transition-group(root) {
+  animation-duration: 0s;
+}
+/* The band changes at once, or two pages look chosen in it. */
+::view-transition-group(band),
+::view-transition-new(band) {
+  animation: none;
+}
+::view-transition-old(band) {
+  display: none;
+}
+::view-transition-old(.forward),
+::view-transition-old(.back) {
+  animation: 120ms ease-in both fade reverse;
+}
+::view-transition-new(.forward) {
+  --from: 24px;
+  animation:
+    180ms ease-out 60ms both fade,
+    260ms cubic-bezier(0.16, 1, 0.3, 1) both slide;
+}
+::view-transition-new(.back) {
+  --from: -24px;
+  animation:
+    180ms ease-out 60ms both fade,
+    260ms cubic-bezier(0.16, 1, 0.3, 1) both slide;
+}
+::view-transition-group(.name) {
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* The county's name travels as text, never as a stretched picture. */
+::view-transition-old(.name) {
+  display: none;
+}
+::view-transition-new(.name) {
+  animation: none;
+  object-fit: none;
+  object-position: left center;
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+/* In index.html until the script is here; a fast line never sees it. */
+.first {
+  padding: 1rem;
+  color: var(--muted-foreground);
+  animation: 0s 0.4s both first;
+}
+@keyframes first {
+  from {
+    visibility: hidden;
+  }
+}

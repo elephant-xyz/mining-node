@@ -1,0 +1,337 @@
+/* The dark colours of ../index.css. The build turns them into what an old
+   browser knows, but not everything else: no @layer, no gap in a flex box, no
+   min(), max(), clamp() or inset. */
+/* Chrome 76 spaces the letters of a variable font wrongly, and does not know
+   this property. It takes the television's own font. */
+@supports (font-optical-sizing: auto) {
+  @font-face {
+    font-family: "Inter Variable";
+    font-display: swap;
+    font-weight: 100 900;
+    src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2")
+      format("woff2-variations");
+  }
+}
+:root {
+  --ground: oklch(0.215 0.005 17);
+  --text: oklch(0.95 0.006 75);
+  --note: oklch(0.76 0.01 63);
+  --line: oklch(0.365 0.008 17);
+  --quiet: oklch(0.56 0.01 40);
+  --done: oklch(0.818 0.197 154);
+  --success: oklch(0.78 0.15 155);
+  --warning: oklch(0.82 0.14 80);
+  --failed: oklch(0.72 0.16 25);
+  --failed-soft: oklch(0.32 0.07 22);
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+/* Everything is measured in hundredths of the width, so it is as big on any
+   screen: 1rem is 19 px at 1920. */
+html {
+  font-size: 1vw;
+}
+body {
+  overflow: hidden;
+  background: var(--ground);
+  color: var(--text);
+  font:
+    500 1.5rem/1.3 "Inter Variable",
+    system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: none;
+}
+#screen {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: 1.3rem 2.2rem;
+}
+small,
+b,
+h1,
+h2 {
+  font-size: inherit;
+  font-weight: inherit;
+  white-space: nowrap;
+}
+small {
+  color: var(--note);
+  font-size: 1.15rem;
+}
+svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+}
+header .mark {
+  align-self: center;
+  width: 2.1rem;
+  height: 2.1rem;
+  margin-right: 0.9rem;
+  stroke: none;
+}
+h1 {
+  font-size: 2.3rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+/* A hyphen would be as wide as a digit. */
+h1,
+#address {
+  font-variant-numeric: normal;
+}
+#address {
+  flex: 1;
+  margin-left: 1.4rem;
+  color: var(--note);
+  white-space: pre;
+}
+.vital {
+  margin-left: 2.4rem;
+  color: var(--note);
+  white-space: nowrap;
+}
+.vital b {
+  color: var(--text);
+  font-weight: 600;
+}
+#cpu {
+  display: inline-block;
+  min-width: 3.4rem;
+}
+#clock {
+  margin-left: 2.4rem;
+  font-size: 2.3rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.vital .warn,
+.warn {
+  color: var(--warning);
+}
+
+#alarm {
+  display: flex;
+  align-items: center;
+  margin: 0.7rem 0 1rem;
+  padding: 0.55rem 0;
+  border-radius: 8px;
+}
+#alarm svg {
+  width: 1.8rem;
+  height: 1.8rem;
+  margin-right: 0.8rem;
+}
+#alarm span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#alarm small {
+  margin-left: 1rem;
+  color: inherit;
+}
+#alarm.stop,
+#alarm.down {
+  padding: 0.55rem 1rem;
+  background: var(--failed-soft);
+  color: var(--failed);
+}
+#alarm.down {
+  background: var(--failed);
+  color: var(--ground);
+  font-weight: 650;
+}
+#alarm.stop svg,
+#alarm.down svg {
+  color: inherit;
+}
+.ok {
+  color: var(--success);
+}
+.waiting {
+  color: var(--note);
+}
+.attention {
+  color: var(--warning);
+}
+.old #heads,
+.old #counties,
+.old .vital {
+  opacity: 0.35;
+}
+
+/* One set of columns for the heads and the counties. */
+.line {
+  display: grid;
+  grid-template-columns: 26fr 18fr 18fr 16fr 16fr 9fr;
+  grid-column-gap: 1.6rem;
+}
+.line > * {
+  min-width: 0;
+}
+#heads {
+  padding-bottom: 1rem;
+}
+h2 {
+  font-weight: 600;
+}
+#heads p {
+  display: flex;
+  align-items: baseline;
+}
+#heads b {
+  margin-right: 0.5rem;
+  font-size: 3.1rem;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+}
+#heads small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 1.5rem;
+}
+#heads svg {
+  display: block;
+  width: 100%;
+  height: 2.6rem;
+  margin-top: 0.5rem;
+  border-bottom: 1px solid var(--quiet);
+  /* The average of the 24 hours. */
+  background: linear-gradient(var(--text), var(--text)) 0
+    calc(100% - var(--average, 0%)) / 100% 1px no-repeat;
+  fill: var(--quiet);
+  stroke: none;
+}
+#heads > :last-child,
+.left {
+  text-align: right;
+}
+#heads > :last-child p {
+  justify-content: flex-end;
+}
+#heads > :last-child b {
+  margin: 0;
+  font-size: 2.3rem;
+  line-height: 3.565rem;
+}
+
+#counties {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+#counties .line {
+  flex: 1 1 0;
+  align-items: center;
+  min-height: 0;
+  max-height: 7rem;
+  border-top: 1px solid var(--line);
+}
+[hidden],
+#counties .line[hidden] {
+  display: none;
+}
+.county {
+  display: flex;
+  align-items: center;
+}
+.county svg {
+  width: 1.8rem;
+  height: 1.8rem;
+  margin-right: 0.8rem;
+}
+.county div {
+  min-width: 0;
+}
+.county b {
+  display: block;
+  font-size: 1.7rem;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.county b,
+.county small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.county small {
+  display: block;
+}
+.line > div:not(.county) > b + small {
+  float: right;
+  line-height: 1.95rem;
+}
+u {
+  display: flex;
+  clear: both;
+  height: 0.5rem;
+  margin-top: 0.35rem;
+  overflow: hidden;
+  border-radius: 0.25rem;
+  background: var(--line);
+}
+i {
+  min-width: 3px;
+}
+u.more {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--quiet) 0 2px,
+    transparent 2px 6px
+  );
+  background-size: 12% 100%;
+  background-position: right;
+  background-repeat: no-repeat;
+}
+i + i {
+  margin-left: 2px;
+}
+.done {
+  background: var(--done);
+}
+.warning {
+  background: var(--warning);
+}
+
+/* An old phone lands here as well. */
+@media (max-aspect-ratio: 1/1) {
+  html {
+    font-size: 2.4vw;
+  }
+  header,
+  #heads p {
+    flex-wrap: wrap;
+  }
+  #address {
+    flex: none;
+    width: 100%;
+    margin: 0;
+  }
+  .vital {
+    margin: 0 2.4rem 0 0;
+  }
+  .line {
+    grid-template-columns: 5fr 4fr 4fr;
+  }
+  .line > :nth-child(n + 4) {
+    display: none;
+  }
+}

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1b1818" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>TV · Mining Node</title>
+  </head>
+  <body>
+    <svg hidden>
+      <symbol id="mark" viewBox="0 0 64 64">
+        <path
+          fill="currentColor"
+          d="M56.898 0H7.093A7.092 7.092 0 0 0 0 7.094v56.02A.89.89 0 0 0 .887 64h11.088V51.98c0-.794.642-1.437 1.436-1.437h9.24c.793 0 1.435.643 1.435 1.437V64h12.152V50.765c0-.382.151-.745.422-1.016l6.92-6.921a1.44 1.44 0 0 1 2.03 0l6.925 6.921c.27.27.422.634.422 1.016V64h3.95A7.092 7.092 0 0 0 64 56.906V7.094A7.092 7.092 0 0 0 56.907 0h-.01Zm-3.383 23.633a2.487 2.487 0 0 1-2.988-2.988 2.47 2.47 0 0 1 1.853-1.854 2.487 2.487 0 0 1 2.988 2.989 2.47 2.47 0 0 1-1.853 1.853Z"
+        />
+      </symbol>
+      <symbol id="ok" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <path d="m8 12.5 2.7 2.7L16 9.5" />
+      </symbol>
+      <symbol id="waiting" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <path d="M10 15V9M14 15V9" />
+      </symbol>
+      <symbol id="attention" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 7.5v5M12 16.4v.1" />
+      </symbol>
+      <symbol id="stop" viewBox="0 0 24 24">
+        <path
+          d="M7.9 2h8.2L22 7.9v8.2L16.1 22H7.9L2 16.1V7.9zM15 9l-6 6M9 9l6 6"
+        />
+      </symbol>
+    </svg>
+
+    <div id="screen">
+      <header>
+        <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
+        <h1 id="name" translate="no">Mining Node</h1>
+        <p id="address" translate="no"></p>
+        <p class="vital">CPU <b id="cpu">–</b></p>
+        <p class="vital">Free disk <b id="free">–</b></p>
+        <p id="clock"></p>
+      </header>
+      <p id="alarm" role="status">
+        <svg aria-hidden="true"><use /></svg><span></span><small></small>
+      </p>
+      <section class="line heads" id="heads">
+        <div>
+          <h2>County</h2>
+          <p><b>–</b><small>running</small></p>
+          <small></small>
+        </div>
+        <div>
+          <h2>Prepare</h2>
+          <p><b>–</b><small></small></p>
+          <small></small>
+          <svg viewBox="0 0 24 1" preserveAspectRatio="none" aria-hidden="true">
+            <path />
+          </svg>
+        </div>
+        <div>
+          <h2>Transform</h2>
+          <p><b>–</b><small></small></p>
+          <small></small>
+          <svg viewBox="0 0 24 1" preserveAspectRatio="none" aria-hidden="true">
+            <path />
+          </svg>
+        </div>
+        <div>
+          <h2>Upload</h2>
+          <p><b>–</b><small>in 24 h</small></p>
+          <small></small>
+        </div>
+        <div>
+          <h2>Publish</h2>
+          <p><b>–</b><small>in 24 h</small></p>
+          <small></small>
+        </div>
+        <div>
+          <h2>Time Left</h2>
+          <p><b>–</b></p>
+          <small></small>
+        </div>
+      </section>
+      <main id="counties"></main>
+    </div>
+
+    <template id="county">
+      <div class="line">
+        <div class="county">
+          <svg aria-hidden="true"><use /></svg>
+          <div><b translate="no"></b><small></small></div>
+        </div>
+        <div><b></b><small></small><u></u></div>
+        <div>
+          <b></b><small></small>
+          <u></u>
+        </div>
+        <div><b></b><small></small><u></u></div>
+        <div><b></b><small></small><u></u></div>
+        <b class="left"></b>
+      </div>
+    </template>
+    <script type="module" src="/src/tv/main.ts"></script>
+  </body>
+</html>

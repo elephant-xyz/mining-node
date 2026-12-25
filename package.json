@@ -12,12 +12,14 @@
     "publish-run": "node src/publish-run.ts",
     "issue-log": "node src/issue-log-cli.ts",
     "release": "gh workflow run test.yml --ref main",
+    "release:ui": "gh workflow run ui.yml --ref main",
     "check": "npm run lint && npm run format:check && npm run typecheck",
     "test": "MINING_HEARTBEAT=off node --test test/*.test.ts",
-    "format:check": "oxfmt --check .",
-    "lint": "oxlint --deny-warnings .",
-    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check . '!ui'",
+    "lint": "oxlint --deny-warnings --ignore-pattern ui .",
+    "format": "oxfmt --write . '!ui'",
     "typecheck": "tsc --noEmit",
+    "schema:generate": "node deploy/config-schema.ts && oxfmt --write ui/shared/config-schema.json",
     "db:generate": "drizzle-kit generate && node deploy/bundle-migrations.js && oxfmt --write migrations src/county-migrations.ts"
   },
   "dependencies": {

@@ -1,0 +1,77 @@
+name: Dashboard
+on:
+  pull_request:
+    paths:
+      - ui/**
+      - src/dashboard.ts
+      - src/fips.ts
+      - src/redact.ts
+      - deploy/sign.js
+      - .github/workflows/ui.yml
+  push:
+    branches: [main]
+    paths:
+      - ui/**
+      - src/dashboard.ts
+      - src/fips.ts
+      - src/redact.ts
+      - deploy/sign.js
+      - .github/workflows/ui.yml
+  # Cut a release: `npm run release:ui`, or Run workflow on main in the Actions tab.
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+  release:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    environment: releases
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Use the run number as the patch version
+        working-directory: ui
+        run: |
+          base=$(node -p "require('./package.json').version")
+          version="${base%.*}.$GITHUB_RUN_NUMBER"
+          npm version --no-git-tag-version "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and pack
+        working-directory: ui
+        run: npm ci --ignore-scripts && npm run build && bash deploy/pack.sh
+      - run: node deploy/sign.js ui
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      # Every node and the installer take the repository's latest release for
+      # the node's own, so a dashboard must never become it.
+      - run: |
+          gh release create "ui-v$VERSION" --target "$GITHUB_SHA" --latest=false --prerelease \
+            --title "Dashboard $VERSION" --notes "Installed dashboards update themselves to this release. See docs/dashboard.md." \
+            ui.zip ui.json
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          case "$latest" in v*) ;; *) echo "::error::$latest is the latest release: nodes cannot update"; exit 1 ;; esac
+        env:
+          GH_TOKEN: ${{ github.token }}

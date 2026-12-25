@@ -39,7 +39,8 @@ import {
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
-import { carBytes, DamagedCar, readPacked } from "../src/pack-car.ts";
+import { carBytes } from "../src/car-size.ts";
+import { DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
 import { carText } from "./shared-input-harness.ts";
 

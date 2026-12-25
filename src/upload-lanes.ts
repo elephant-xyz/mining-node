@@ -1,4 +1,4 @@
-import { carBytes } from "./pack-car.ts";
+import { carBytes } from "./car-size.ts";
 import { createTransformLimiter } from "./record-workflow.ts";
 
 // A 5 GB file uploads in 15 minutes at most, even at half of the 12 MB/s that

@@ -1,0 +1,56 @@
+{
+  "name": "@elephant-xyz/mining-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "server": "node --watch-path=server --watch-path=shared server/main.ts",
+    "build": "vite build && vite build --config vite.tv.config.ts && vite build --config vite.server.config.ts",
+    "typecheck": "tsc -b",
+    "check": "oxlint --deny-warnings . && oxfmt --check . && tsc -b",
+    "format": "oxfmt --write .",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-yaml": "^6.1.4",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/merge": "^6.13.0",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@effect/platform-node": "^4.2.2",
+    "@fontsource-variable/inter": "^5.3.2",
+    "@lezer/highlight": "^1.2.5",
+    "@tailwindcss/vite": "^4",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
+    "effect": "^4.2.2",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "shadcn": "^4.24.1",
+    "sonner": "^2.0.8",
+    "tailwindcss": "^4",
+    "tw-animate-css": "^1.5.0",
+    "uqr": "^0.1.3",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^6",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "typescript": "~6.0.2",
+    "vite": "^8"
+  },
+  "engines": {
+    "node": ">=24.10"
+  }
+}
