@@ -13,7 +13,6 @@ import {
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
-import { zstdDecompressSync } from "node:zlib";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
@@ -31,6 +30,7 @@ import type {
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
   addUnplanned,
+  carText,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -119,20 +119,6 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
   reportedBase = "wrong";
   await assert.rejects(build(), /hash report/);
 });
-
-/** A CAR as elephant-cli reads it, plain or packed. */
-async function readBase(path: string) {
-  const packed = await readFile(path);
-  if (packed.length < 12 || packed.readUInt32LE() !== 0x184d2a50)
-    return packed.toString();
-  let text = "";
-  for (let at = 0; at < packed.length;) {
-    const end = at + 12 + packed.readUInt32LE(at + 8);
-    text += zstdDecompressSync(packed.subarray(at + 12, end));
-    at = end;
-  }
-  return text;
-}
 
 async function makePublisher(t: TestContext, ranked = false, group = "County") {
   const root = await tmpRoot(t, "base-pub-");
@@ -232,7 +218,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       }
       const records = new Map<string, string>();
       if (args.includes("--base-car")) {
-        const base = await readBase(cliFlag(args, "--base-car"));
+        const base = await carText(cliFlag(args, "--base-car"));
         assert.equal(
           "bagu" + sha256(base).slice(0, 16),
           cliFlag(args, "--base-cid"),
@@ -288,7 +274,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       validations.push(args[1]);
       if (network.validate && args.some((x) => x.includes(".validate-")))
         return network.validate(args);
-      const car = await readBase(args[1]);
+      const car = await carText(args[1]);
       const root = "bagu" + sha256(car).slice(0, 16);
       return {
         ok:
@@ -3248,6 +3234,33 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   p.atlas.setPrStatus(second.pending!.pr, "merged");
   await p.compact();
   assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
+});
+
+test("a packed base that elephant-cli refuses is unpacked and used", async (t) => {
+  const p = await makePublisher(t);
+  const big = (key: string) => key + "=" + "value".repeat(100_000);
+  await p.seed("100", big("100"));
+  const first = (await p.run()).pending!;
+  t.mock.method(process, "uptime", () => 3600);
+  await p.compact();
+  const [packed] = (await readdir(join(p.dir, "cars"))).filter((n) =>
+    n.endsWith(".car.zst"),
+  );
+  assert.ok(packed);
+
+  p.network.validate = async (args) => {
+    const car = await readFile(args[1], "utf8");
+    const root = "bagu" + sha256(car).slice(0, 16);
+    return {
+      ok: root === cliFlag(args, "--expected-root"),
+      report: { valid: true, root, data_groups: car.split(",").length },
+    };
+  };
+  await p.seed("200", big("200"));
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await p.car(), big("100") + "," + big("200"));
+  assert.ok((await carNames(p.dir)).includes(first.cid));
 });
 
 test("packing waits only if the release to go back to cannot read packed CARs", async (t) => {

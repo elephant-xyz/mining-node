@@ -2869,43 +2869,45 @@ export function sharedPublisher(deps: {
               !unchecked,
             );
           }
-          // The order matters: the CAR is on disk, then the catalog names it as
-          // the original, and only then its ZIPs and older CARs go.
-          if (adopt && !resend) {
-            // The new version of a slot does not prove that the CAR has the
-            // old one, so a ZIP of that stays.
-            const unproven = new Set<string>();
-            if (recheck)
-              await catalog.forEachSlot(async (_, { workId, archive }) => {
-                if (
-                  await lstatOrNull(join(deps.storage.root, archive.location))
-                )
-                  unproven.add(workId);
-              }, "replaced");
-            // Its attempt can have records of an earlier configuration too.
-            const totalRecords = await catalog.commitNewestCar(
-              {
-                cid: entry.cid,
-                records: records!,
-                // Without its records, only the named CID may be replaced.
-                atlasCid: replaced ? null : (publishedCid ?? null),
-              },
-              {
-                snapshotHash: summary.snapshotHash,
-                configCommit: plan.configCommit,
-                slotCount: summary.totalRecords,
-                changedCount: summary.changedCount,
-              },
-              now,
-              unproven,
-            );
-            summary = { ...summary, totalRecords };
-          }
-          // This takes longer than the build itself and needs no CPU.
-          if (cleanup)
-            await outside(async () => {
-              await removeTree(groupDir);
-              if (adopt)
+          // Takes longer than the build itself and needs hardly any CPU.
+          await outside(async () => {
+            if (cleanup) await removeTree(groupDir);
+            if (adopt) {
+              // The order matters: the CAR is on disk, then the catalog names it
+              // as the original, and only then its ZIPs and older CARs go.
+              if (!resend) {
+                // The new version of a slot does not prove that the CAR has the
+                // old one, so a ZIP of that stays.
+                const unproven = new Set<string>();
+                if (recheck)
+                  await catalog.forEachSlot(async (_, { workId, archive }) => {
+                    if (
+                      await lstatOrNull(
+                        join(deps.storage.root, archive.location),
+                      )
+                    )
+                      unproven.add(workId);
+                  }, "replaced");
+                // Its attempt can have records of an earlier configuration too.
+                const totalRecords = await catalog.commitNewestCar(
+                  {
+                    cid: entry.cid,
+                    records: records!,
+                    // Without its records, only the named CID may be replaced.
+                    atlasCid: replaced ? null : (publishedCid ?? null),
+                  },
+                  {
+                    snapshotHash: summary.snapshotHash,
+                    configCommit: plan.configCommit,
+                    slotCount: summary.totalRecords,
+                    changedCount: summary.changedCount,
+                  },
+                  now,
+                  unproven,
+                );
+                summary = { ...summary, totalRecords };
+              }
+              if (cleanup)
                 await reclaim(
                   catalog,
                   assignment,
@@ -2914,7 +2916,8 @@ export function sharedPublisher(deps: {
                   now,
                   async () => true,
                 );
-            });
+            }
+          });
           // An older file does not have everything up to the cursor.
           const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           const producers = [...(plan.publications[publicationGroup] ?? [])]

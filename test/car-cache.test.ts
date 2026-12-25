@@ -41,6 +41,7 @@ import {
 } from "../src/car-cache.ts";
 import { carBytes, DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
+import { carText } from "./shared-input-harness.ts";
 
 const sha = (body: string) => createHash("sha256").update(body).digest("hex");
 
@@ -48,24 +49,6 @@ async function makeWork(t: TestContext, tag: string) {
   const dir = await mkdtemp(join(tmpdir(), `car-cache-${tag}-`));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
-}
-
-/** What a CAR holds, plain or in frames, as elephant-cli reads it. */
-function unpacked(file: Buffer) {
-  if (file.length < 12 || file.readUInt32LE() !== 0x184d2a50)
-    return file.toString();
-  let text = "";
-  try {
-    for (let at = 0; at < file.length;) {
-      const end = at + 12 + file.readUInt32LE(at + 8);
-      assert.ok(end <= file.length && file[at + 16] & 4);
-      text += zstdDecompressSync(file.subarray(at + 12, end));
-      at = end;
-    }
-    return text;
-  } catch {
-    return "damaged";
-  }
 }
 
 function makeValidateCli(expectedByContent: Map<string, string>) {
@@ -84,7 +67,9 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
     assert.ok(rootIdx > 1, "expected --expected-root flag");
     const carPath = args[1];
     const expectedRoot = args[rootIdx + 1];
-    const actualRoot = expectedByContent.get(unpacked(await readFile(carPath)));
+    const actualRoot = expectedByContent.get(
+      await carText(carPath).catch(() => "damaged"),
+    );
     if (actualRoot === expectedRoot) {
       return {
         ok: true,
