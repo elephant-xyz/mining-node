@@ -2005,7 +2005,8 @@ let lastCount: Promise<unknown> = Promise.resolve();
 /**
  * `minedCounts` in a thread of its own. It reads all slots, and every heartbeat
  * asks for every group: on the main thread that held up the downloads.
- * One count at a time, because each thread takes about 90 MiB.
+ * One count at a time, because each thread takes about 90 MiB. Only one that
+ * ran out of time can still be ending while the next starts.
  */
 export function countMined(work: string, expected: ExpectedCatalogProgress) {
   const countMined: CountInput = { work, expected };

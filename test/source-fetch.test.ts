@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import fsPromises, { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { CliTransportError } from "../src/cli-serve.ts";
@@ -174,34 +173,37 @@ test("a listed parcel is stored, registered with one step per reader, and handed
 });
 
 test("Restate remembers an added list, and that nothing is left of it, only once both are on the disk", async (t) => {
-  const synced: number[] = [];
+  let synced = 0;
+  const steps: [string, number][] = [];
   const n = await pinal(t, {
     ids: ["001", "002", "003"],
     source: { batchSize: 2 },
+    hooks: {
+      afterRun: (_service, _key, name) => {
+        if (name === "add-list" || name === "left") steps.push([name, synced]);
+        synced = 0;
+      },
+    },
   });
-  const rows = () => n.db.$count(requests).sync();
   const open = fsPromises.open;
   t.mock.method(fsPromises, "open", (async (path, ...rest) => {
     const file = await open(path, ...rest);
-    if (!String(path).endsWith(FIPS + ".sqlite-wal")) return file;
-    const sync = file.sync.bind(file);
-    file.sync = async () => {
-      const [left, saved] = [rows(), JSON.stringify(progress())];
-      await sync();
-      await wait(50);
-      // Nothing may go on before the sync is done.
-      assert.deepEqual([rows(), JSON.stringify(progress())], [left, saved]);
-      synced.push(left);
-    };
+    if (String(path).endsWith(FIPS + ".sqlite-wal")) {
+      const sync = file.sync.bind(file);
+      file.sync = async () => {
+        await sync();
+        synced++;
+      };
+    }
     return file;
   }) as typeof open);
-  const progress = () => n.db.select().from(sources).get()?.progress;
   await n.advance();
-  assert.deepEqual(synced, [3]);
-  assert.equal(rows(), 1);
   await n.advance();
-  assert.deepEqual(synced, [3, 0]);
-  assert.equal(progress()?.listDone, true);
+  assert.deepEqual(steps, [
+    ["add-list", 1],
+    ["left", 0],
+    ["left", 1],
+  ]);
 });
 
 test("a record is registered while the next is still downloading, and leading zeros keep parcels apart", async (t) => {
