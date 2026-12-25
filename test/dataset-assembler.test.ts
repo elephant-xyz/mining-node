@@ -1461,11 +1461,9 @@ test(
     );
     const shown = await post(`${ingress}/DatasetAssembler/${s.key}/status`, {});
     assert.equal(((await shown.json()) as AssemblyJobState).phase, "done");
-    const feeds = (await readFile(join(s.root, "feeds"), "utf8")).trimEnd();
-    assert.deepEqual(
-      feeds.split("\n"),
-      Array(2).fill(`12057 hillsborough ${COMMIT_A}`),
-    );
+    // One step stored all 30, and one call feeds everything that waits.
+    const feeds = await readFile(join(s.root, "feeds"), "utf8");
+    assert.equal(feeds, `12057 hillsborough ${COMMIT_A}\n`);
   },
 );
 
