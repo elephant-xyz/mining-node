@@ -11,7 +11,10 @@ import {
   type DiskProbe,
   type VolumeSpace,
 } from "./disk-pressure.ts";
-import { collectGarbage } from "./garbage-files.ts";
+import {
+  collectGarbage,
+  type GarbageCollectionInput,
+} from "./garbage-files.ts";
 import { previousRun } from "./publish-schedule.ts";
 
 const SWEEP_LEASE_MS = 5_400_000;
@@ -63,6 +66,7 @@ export function garbageCollector(deps: {
   load: () => Promise<Config>;
   probe?: DiskProbe;
   collect?: CollectGarbageFn;
+  carIntact?: GarbageCollectionInput["carIntact"];
 }) {
   const collectFn: CollectGarbageFn = deps.collect ?? collectGarbage;
 
@@ -104,6 +108,7 @@ export function garbageCollector(deps: {
                     root: deps.workRoot,
                     config: gc,
                     now: sweepNow,
+                    carIntact: deps.carIntact,
                     loadCounties: async () => {
                       const latest = await deps.load();
                       const latestGc = garbageCollectionConfig(latest);

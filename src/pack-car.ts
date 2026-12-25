@@ -76,7 +76,12 @@ export async function readPacked(
   const hash = createHash("sha256").update(cid);
   await pipeline(
     createReadStream(path, { highWaterMark: CHUNK_BYTES }),
-    createZstdDecompress({ chunkSize: CHUNK_BYTES }),
+    // The hash below tells whether the CAR is complete. Without this, Node 24.10
+    // and later versions disagree on a file that only lost its zstd checksum.
+    createZstdDecompress({
+      chunkSize: CHUNK_BYTES,
+      finishFlush: constants.ZSTD_e_continue,
+    }),
     async function* (body: AsyncIterable<Buffer>) {
       for await (const chunk of to
         ? withFreeSpace(body, dirname(to.path), to.minFreeBytes)
@@ -124,15 +129,20 @@ async function pack(car: string, path: string) {
   return sha256;
 }
 
-const folders = async (path: string) =>
-  (await readdir(path, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => join(path, entry.name));
-
 /** Unpacks the CARs of all groups under `publish-shared`. */
 async function unpackAll(root: string) {
   let left = 0;
   let searched = 0;
+  let links = 0;
+  const folders = async (path: string) =>
+    (await readdir(path, { withFileTypes: true })).flatMap((entry) => {
+      const found = join(path, entry.name);
+      if (entry.isSymbolicLink()) {
+        links++;
+        console.error("Not searched, because it is a link:", found);
+      }
+      return entry.isDirectory() ? [found] : [];
+    });
   for (const county of await folders(root))
     for (const group of await folders(county)) {
       const carsDir = join(group, "cars");
@@ -163,8 +173,9 @@ async function unpackAll(root: string) {
         }
     }
   if (!searched) throw new Error(`No <county>/<group>/cars folder in ${root}`);
-  console.log(left ? `${left} CARs are still packed` : "No CAR is packed");
-  return left;
+  if (left) console.log(`${left} CARs are still packed`);
+  else if (!links) console.log("No CAR is packed");
+  return left + links;
 }
 
 if (import.meta.main) {

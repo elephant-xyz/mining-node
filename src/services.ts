@@ -109,6 +109,7 @@ import {
   recordFeeder,
   recordWorkflow,
 } from "./record-workflow.ts";
+import { cachedCarIntact } from "./car-cache.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
@@ -169,6 +170,7 @@ export function services(
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
+  const resolveSharedCli = sharedCli(root, options?.resolve);
   const gc = garbageCollector({
     nodeId: initial.nodeId,
     archiveRoot: initial.storage.root,
@@ -176,8 +178,9 @@ export function services(
     load,
     probe: options?.diskProbe,
     collect: options?.collectGarbage,
+    carIntact: async (work, cid) =>
+      cachedCarIntact(work, cid, (await resolveSharedCli()).cli),
   });
-  const resolveSharedCli = sharedCli(root, options?.resolve);
   const cliConfigs = options?.cliConfigsWatcher;
   const switchConfig = configSwitcher(root);
   const transformLimiter = createTransformLimiter(

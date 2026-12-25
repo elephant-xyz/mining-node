@@ -368,6 +368,38 @@ export async function packedCarIntact(work: string, cid: string) {
   return false;
 }
 
+// The CARs that were damaged when they were last read, with the files as they
+// were then. A CAR can have 100 GB, too much to read it every hour in vain.
+// ponytail: also after an error of the CLI, until the files change or a restart.
+const notIntact = new Map<string, string>();
+
+/** Whether a CAR is here, packed or not, and complete. It changes nothing. */
+export async function cachedCarIntact(work: string, cid: string, cli: Cli) {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const car = join(carsDir, cid + ".car");
+  const files = (await readdir(carsDir)).filter(
+    (name) => cachedCid(name) === cid,
+  );
+  if (!files.length) return false;
+  const seen = JSON.stringify(
+    await Promise.all(
+      files.sort().map(async (name) => {
+        const { ino, size, mtimeMs } = await lstat(join(carsDir, name));
+        return [name, ino, size, mtimeMs];
+      }),
+    ),
+  );
+  if (notIntact.get(car) === seen) return false;
+  notIntact.set(car, seen);
+  const intact =
+    (await packedCarIntact(work, cid)) ||
+    ((await lstatOrNull(car))?.isFile() === true &&
+      (await validateCar(carsDir, car, cid, cli)).ok);
+  if (intact) notIntact.delete(car);
+  return intact;
+}
+
 async function unpackCar(
   carsDir: string,
   cid: string,

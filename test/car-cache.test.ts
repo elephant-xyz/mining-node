@@ -8,6 +8,7 @@ import {
   readdir,
   link,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -27,6 +28,7 @@ import { promisify } from "node:util";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import {
   cacheCandidate,
+  cachedCarIntact,
   localBaseline,
   packCar,
   packedCarIntact,
@@ -803,6 +805,9 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   // Without its checksum a frame can pass with other content.
   const unchecked = Buffer.from(flipped.subarray(0, -4));
   unchecked[4] &= ~4;
+  // The CAR is complete if only the checksum of zstd is cut off.
+  await writeFile(path, packed.subarray(0, -1));
+  assert.equal(await packedCarIntact(work, cid), true);
   for (const bytes of [packed.subarray(0, -10), flipped, unchecked]) {
     await writeFile(path, bytes);
     assert.equal(await packedCarIntact(work, cid), false);
@@ -811,6 +816,40 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
       `${cid}.${sha(cid + body)}.car.zst`,
     ]);
   }
+});
+
+test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just once", async (t) => {
+  const work = await makeWork(t, "intact");
+  const cars = join(work, "cars");
+  const cid = "baguintact";
+  const body = "parcel,2026\n".repeat(100_000);
+  const known = makeValidateCli(new Map([[body, cid]]));
+  let checks = 0;
+  const cli: typeof known.cli = (...args) => {
+    checks++;
+    return known.cli(...args);
+  };
+  const intact = () => cachedCarIntact(work, cid, cli);
+  assert.equal(await intact(), false);
+
+  const car = join(cars, `${cid}.car`);
+  await writeFile(car, "torn");
+  assert.equal(await intact(), false);
+  assert.equal(await intact(), false);
+  assert.equal(checks, 1);
+  await writeFile(car, body);
+  assert.equal(await intact(), true);
+  assert.equal(checks, 2);
+
+  await packCar(work, cid, join(work, "none"), cli);
+  checks = 0;
+  assert.equal(await intact(), true);
+  const [name] = await readdir(cars);
+  await writeFile(join(cars, name), "torn");
+  assert.equal(await intact(), false);
+  assert.equal(await intact(), false);
+  assert.equal(checks, 0);
+  assert.deepEqual(await readdir(cars), [name]);
 });
 
 test("packCar leaves a CAR alone that does not get smaller", async (t) => {
@@ -862,7 +901,8 @@ test("the unpack command brings every packed CAR back for an older release", asy
     assert.deepEqual(await readdir(dir), ["baguone.car"]);
     assert.equal(await readFile(join(dir, "baguone.car"), "utf8"), body);
   }
-  await writeFile(join(cars[0], `bagutorn.${sha(body)}.car.zst`), "torn");
+  const torn = `bagutorn.${sha(body)}.car.zst`;
+  await writeFile(join(cars[0], torn), "torn");
   // Neither a link nor what lies behind one is touched.
   const outside = await makeWork(t, "outside");
   await mkdir(join(outside, "tax", "cars"), { recursive: true });
@@ -872,6 +912,14 @@ test("the unpack command brings every packed CAR back for an older release", asy
   );
   await symlink(outside, join(root, "12105"));
   await assert.rejects(unpack(), /Still packed.*bagutorn/);
+  await rename(join(cars[0], torn), join(outside, torn));
+  await assert.rejects(
+    unpack(),
+    (error: { stdout: string; stderr: string }) =>
+      error.stderr.includes("a link: " + join(root, "12105")) &&
+      !error.stdout.includes("No CAR is packed"),
+  );
+  await rename(join(outside, torn), join(cars[0], torn));
   assert.equal((await readdir(join(outside, "tax", "cars"))).length, 1);
   assert.deepEqual((await readdir(cars[0])).sort(), [
     "baguone.car",
