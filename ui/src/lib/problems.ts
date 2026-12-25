@@ -107,7 +107,7 @@ export function problemRows(
       const stopped = p.severity === "stop";
       const said =
         // A source that stopped has its own error beside those of its records.
-        own.length === 1 && own[0]!.code !== "OTHER" && p.stage !== "source"
+        own.length === 1 && p.stage !== "source"
           ? main(own)
           : p.detail && !p.detail.includes("\n")
             ? readable(p.detail)

@@ -29,30 +29,31 @@ It works in browsers from 2021 on. The other pages need a browser from late 2023
 
 ## Who sees what
 
-| Visitor                                                     | Numbers | Error texts, records, settings | Changes |
-| ----------------------------------------------------------- | ------- | ------------------------------ | ------- |
-| The mining Mac                                              | yes     | yes                            | yes     |
-| The Tailscale user the Mac belongs to, and the `allow` list | yes     | yes                            | yes     |
-| Everybody else in the tailnet, and devices with a tag       | yes     | no                             | no      |
-| Everybody in the same local network                         | yes     | no                             | no      |
-| Whoever has a [share link](#share-it-by-a-link)             | yes     | no                             | no      |
-| Anyone else                                                 | no      | no                             | no      |
+| Visitor                                         | Numbers, error texts, failing records | Settings | Changes |
+| ----------------------------------------------- | ------------------------------------- | -------- | ------- |
+| The mining Mac                                  | yes                                   | yes      | yes     |
+| Everybody in the same Tailscale network         | yes                                   | yes      | yes     |
+| Everybody in the same local network             | yes                                   | no       | no      |
+| Whoever has a [share link](#share-it-by-a-link) | yes                                   | no       | no      |
+| Anyone else                                     | no                                    | no       | no      |
 
-A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name. So the Mac itself is sent on to its `.localhost` name when it opens that one.
+Everybody whom Tailscale lets reach the Mac may change everything here, so keep others away from it with the access rules of the tailnet. Error texts can quote a county's record. Keys, tokens, passwords, home folders and IP addresses are taken out of them first, for everybody.
 
-`~/.local/share/elephant-miner/dashboard/access.json` changes both rules. `allow` takes Tailscale logins. `lan: false` shuts the local network out, for a Mac in an office or another place with strangers:
+Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name. So the Mac itself is sent on to its `.localhost` name when it opens that one.
+
+To shut the local network out, for a Mac in an office or another place with strangers, write this into `~/.local/share/elephant-miner/dashboard/access.json`:
 
 ```json
-{ "allow": ["ann@example.com"], "lan": false }
+{ "lan": false }
 ```
 
-It works from the next request on, and within a minute for a page that is already open. A file that cannot be read allows nobody and shuts the local network out.
+It works from the next request on, and within a minute for a page that is already open. A file that cannot be read shuts the local network out too.
 
 ## Share it by a link
 
 The share button at the top right makes a link for somebody who is not in your network or tailnet. Choose 1, 8 or 24 hours, then send the link or let them scan the code. Only people who may make changes see the button. Nothing is shared, downloaded or started before you press "Create Link".
 
-- **Whoever has the link can look**, and can pass it on. Nobody can change anything through it. Guests see the node's name and the numbers. They do not see settings, records, error texts, addresses or folders.
+- **Whoever has the link can look**, and can pass it on. Nobody can change anything through it. Guests see the node's name, the numbers, and the errors with the records that failed. They do not see settings, addresses or folders.
 - **Cloudflare carries the traffic and could read it.** The link is one of its [quick tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/), which need no account and come without a promise of uptime. Cloudflare means them for testing and development.
 - **While it is shared**, the button at the top says so on every page, with the number of open pages behind the link. Somebody who leaves is counted for up to 20 seconds more.
 - **It ends** at the chosen time, with "Stop Sharing", and when the dashboard restarts. A new release of the dashboard waits until then. An ended link cannot come back: it shows an error page of Cloudflare, and pages that are still open say that the link may have ended.

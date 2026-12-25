@@ -1,12 +1,11 @@
-// Who asks, and what they may do. This computer and its owner may change
-// things, other people on the tailnet and in the same network may look,
-// everybody else gets nothing.
+// Who asks, and what they may do. This computer and everybody on its tailnet may
+// change things, others in the same network may look, everybody else gets
+// nothing. Guests with a link come in elsewhere, see share.ts.
 import { NodeHttpServerRequest } from "@effect/platform-node";
 import { Cache, Context, Effect, Exit, Layer, Schema } from "effect";
 import type { HttpServerRequest } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { readFileSync } from "node:fs";
-import type { Http2ServerRequest } from "node:http2";
 import { BlockList, isIPv4, isIPv6 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -94,17 +93,11 @@ export type Self = {
   /** The short name and the address, to show. */
   name: string | null;
   ip: string | null;
-  /** The login it belongs to, or null when it is tagged. */
-  owner: string | null;
   /** Without a network device, tailnet peers arrive from 127.0.0.1. */
   tun: boolean;
   /** As websites see it. Null when unknown or behind an exit node. */
   publicIp: string | null;
 };
-/** `login` is null for a tagged device. */
-export type Peer = { name: string; login: string | null };
-/** Tailscale is there but did not answer. */
-const UNSURE = "unsure" as const;
 
 const hostOf = (text: string) => {
   try {
@@ -159,92 +152,52 @@ export function refuse(
 /** Who sent an acceptable request, or null for nobody we may show anything. */
 export function identify(
   { address, headers }: { address: string | undefined; headers: Headers },
-  {
-    self,
-    peer,
-    allow,
-  }: {
-    self: Self | null;
-    /** Whose socket it is, or null when it belongs to no tailnet peer. */
-    peer: Peer | typeof UNSURE | null;
-    allow: readonly string[];
-  },
+  /** The login or device behind the socket, or null when no tailnet peer is. */
+  peer: string | null,
 ): Asker | null {
-  const tailscale = (who: string, login: string | null): Asker => {
-    const trusted =
-      login !== null &&
-      [self?.owner, ...allow].some(
-        (known) => known?.toLowerCase() === login.toLowerCase(),
-      );
-    return {
-      who,
-      via: "tailscale",
-      trusted,
-      reason: trusted
-        ? null
-        : login === null
-          ? "This device has a Tailscale tag instead of a user, so it can only look; make changes on the mining computer itself or from a device signed in by a user."
-          : `To make changes, add "${login}" to the "allow" list in access.json on the mining computer.`,
-    };
-  };
+  const trusted = (who: string, via: Asker["via"]): Asker => ({
+    who,
+    via,
+    trusted: true,
+    reason: null,
+  });
   // Before any header: a peer that seems local can write its own.
-  if (
-    peer &&
-    peer !== UNSURE &&
-    (within(tailnet, address) || within(loopback, address))
-  )
-    return tailscale(peer.login ?? peer.name, peer.login);
+  if (peer && (within(tailnet, address) || within(loopback, address)))
+    return trusted(peer, "tailscale");
   if (!within(loopback, address)) return null;
-  // Tailscale Serve and other proxies also come from this computer.
+  const local = isLocalName(hostOf(headers.host ?? ""));
+  // Tailscale Serve and other proxies also come from this computer. Only Serve
+  // keeps the name it was asked for and lets nobody else write the login.
   if (Object.keys(headers).some((name) => PROXY.test(name))) {
     const login = headers["tailscale-user-login"];
-    return login && peer !== UNSURE ? tailscale(login, login) : null;
+    return login && !local ? trusted(login, "tailscale") : null;
   }
-  if (!isLocalName(hostOf(headers.host ?? ""))) return null;
-  // It may be a peer that only seems local. Those may look too.
-  return peer === UNSURE
-    ? {
-        who: "This computer",
-        via: "here",
-        trusted: false,
-        reason:
-          "Tailscale does not answer, so the dashboard cannot tell this computer from others. Try again in a minute, or restart Tailscale.",
-      }
-    : { who: "This computer", via: "here", trusted: true, reason: null };
+  return local ? trusted("This computer", "here") : null;
 }
 
-const Node = Schema.Struct({
-  Tags: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
-});
 const Status = Schema.fromJsonString(
   Schema.Struct({
     TUN: Schema.optional(Schema.Boolean),
     BackendState: Schema.Literal("Running"),
     Self: Schema.Struct({
-      ...Node.fields,
       DNSName: Schema.String,
-      UserID: Schema.Number,
       TailscaleIPs: Schema.Array(Schema.String),
       Addrs: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
     }),
     ExitNodeStatus: Schema.optional(Schema.Unknown),
-    User: Schema.Record(
-      Schema.String,
-      Schema.Struct({ LoginName: Schema.String }),
-    ),
   }),
 );
 const Whois = Schema.fromJsonString(
   Schema.Struct({
-    Node: Schema.Struct({ ...Node.fields, Name: Schema.String }),
+    Node: Schema.Struct({
+      Name: Schema.String,
+      Tags: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+    }),
     UserProfile: Schema.Struct({ LoginName: Schema.String }),
   }),
 );
-const Allowed = Schema.fromJsonString(
-  Schema.Struct({
-    allow: Schema.optional(Schema.Array(Schema.String)),
-    lan: Schema.optional(Schema.Boolean),
-  }),
+const Rules = Schema.fromJsonString(
+  Schema.Struct({ lan: Schema.optional(Schema.Boolean) }),
 );
 
 /** Null when Tailscale says that it is off, so nobody can come through it. */
@@ -259,7 +212,6 @@ export const parseSelf = (text: string): Self | null => {
   const {
     TUN,
     Self: self,
-    User,
     ExitNodeStatus,
   } = Schema.decodeUnknownSync(Status)(objectIn(text));
   const name = self.DNSName.replace(/\.$/, "").toLowerCase();
@@ -270,7 +222,6 @@ export const parseSelf = (text: string): Self | null => {
     ],
     name: name.split(".")[0] || null,
     ip: self.TailscaleIPs[0] ?? null,
-    owner: self.Tags?.length ? null : (User[self.UserID]?.LoginName ?? null),
     tun: TUN !== false,
     publicIp: ExitNodeStatus
       ? null
@@ -280,16 +231,15 @@ export const parseSelf = (text: string): Self | null => {
 /** Tailscale may warn about its version around the answer. */
 const objectIn = (text: string) =>
   text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-/** Null for a socket that no peer has. */
-export const parsePeer = (text: string): Peer | null => {
+/** The login, or the name of a tagged device. Null for no peer's socket. */
+export const parsePeer = (text: string): string | null => {
   if (/^peer not found$/m.test(text)) return null;
   const { Node: node, UserProfile } = Schema.decodeUnknownSync(Whois)(
     objectIn(text),
   );
-  return {
-    name: node.Name.replace(/\.$/, ""),
-    login: node.Tags?.length ? null : UserProfile.LoginName,
-  };
+  return node.Tags?.length
+    ? node.Name.replace(/\.$/, "")
+    : UserProfile.LoginName;
 };
 
 const COMMANDS = [
@@ -344,10 +294,8 @@ export class Access extends Context.Service<
       type Known = { command: string; self: Self };
       let last: Known | null = null;
       // Asked again every minute, and only when somebody opens a page.
-      const [known, forget] = yield* Effect.cachedInvalidateWithTTL(
-        Effect.gen(function* (): Effect.fn.Return<
-          Known | typeof UNSURE | null
-        > {
+      const known = yield* Effect.cachedWithTTL(
+        Effect.gen(function* (): Effect.fn.Return<Known | null> {
           for (const command of COMMANDS) {
             const self = yield* ask(
               command,
@@ -358,12 +306,12 @@ export class Access extends Context.Service<
                 Effect.succeed(
                   e._tag === "PlatformError" && e.reason._tag === "NotFound"
                     ? null
-                    : UNSURE,
+                    : undefined,
                 ),
               ),
             );
             // No answer is not gone: peers may still come in.
-            if (self === UNSURE) return last ?? UNSURE;
+            if (self === undefined) return last;
             if (self) return (last = { command, self });
           }
           return (last = null);
@@ -373,7 +321,7 @@ export class Access extends Context.Service<
       const peers = yield* Cache.makeWith(
         Effect.fnUntraced(function* (socket: string) {
           const tailscale = yield* known;
-          if (!tailscale || tailscale === UNSURE) return tailscale;
+          if (!tailscale) return null;
           return yield* ask(
             tailscale.command,
             ["whois", "--json", socket],
@@ -383,31 +331,30 @@ export class Access extends Context.Service<
         {
           capacity: 256,
           timeToLive: (exit) =>
-            Exit.isSuccess(exit) && exit.value && exit.value !== UNSURE
-              ? "1 minute"
-              : "5 seconds",
+            Exit.isSuccess(exit) && exit.value ? "1 minute" : "5 seconds",
         },
       );
-      const met = new WeakSet<object>();
       // Read at every request, so a change needs no restart. A broken file
-      // opens nothing.
+      // shuts the network out.
       let wrong = "";
-      const rules = () => {
+      const lan = () => {
         try {
-          const { allow = [], lan = true } = Schema.decodeUnknownSync(Allowed)(
-            readFileSync(file, "utf8"),
+          return (
+            Schema.decodeUnknownSync(Rules)(readFileSync(file, "utf8")).lan ??
+            true
           );
-          return { allow, lan };
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "ENOENT")
-            return { allow: [], lan: true };
+          if ((e as NodeJS.ErrnoException).code === "ENOENT") return true;
           // Once: strangers must not be able to fill the log.
           if (wrong !== (wrong = String(e)))
-            console.warn(`${file} cannot be used: nobody is allowed.`, wrong);
-          return { allow: [], lan: false };
+            console.warn(
+              `${file} cannot be used: the local network is shut out.`,
+              wrong,
+            );
+          return false;
         }
       };
-      const near = () => (rules().lan ? lanOf(networkInterfaces()) : null);
+      const near = () => (lan() ? lanOf(networkInterfaces()) : null);
       const name = yield* Effect.cachedWithTTL(
         Effect.provideService(
           localName,
@@ -418,7 +365,7 @@ export class Access extends Context.Service<
       );
 
       return Access.of({
-        self: Effect.map(known, (k) => (k && k !== UNSURE ? k.self : null)),
+        self: Effect.map(known, (k) => k?.self ?? null),
         name,
         near: Effect.sync(() => near()?.hosts ?? null),
         mayConnect: (address) =>
@@ -446,18 +393,7 @@ export class Access extends Context.Service<
                 "The local network can only look. Make changes on the mining computer, or over Tailscale.",
             };
           }
-          // Without a network device Tailscale hands its peers on as if they
-          // were this computer. It may have started since the last answer, but
-          // not before a connection that was already judged.
-          const connection =
-            (incoming as Partial<Http2ServerRequest>).stream?.session ??
-            incoming.socket;
-          if (within(loopback, remoteAddress) && !met.has(connection)) {
-            met.add(connection);
-            yield* forget;
-          }
-          const tailscale = yield* known;
-          const self = tailscale === UNSURE ? null : (tailscale?.self ?? null);
+          const self = (yield* known)?.self;
           const denied = refuse(request, self?.hosts);
           if (denied)
             return yield* new Refused({ status: 403, message: denied });
@@ -468,18 +404,12 @@ export class Access extends Context.Service<
             : self?.tun === false && address && isIPv4(address)
               ? `${address}:${remotePort}`
               : undefined;
-          const peer =
-            tailscale === UNSURE
-              ? UNSURE
-              : socket
-                ? yield* Cache.get(peers, socket).pipe(
-                    Effect.orElseSucceed(() => UNSURE),
-                  )
-                : null;
-          const asker = identify(
-            { address, headers: request.headers },
-            { self, peer, allow: rules().allow },
-          );
+          const peer = socket
+            ? yield* Cache.get(peers, socket).pipe(
+                Effect.orElseSucceed(() => null),
+              )
+            : null;
+          const asker = identify({ address, headers: request.headers }, peer);
           return (
             asker ??
             (yield* new Refused({

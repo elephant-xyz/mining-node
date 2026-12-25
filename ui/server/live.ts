@@ -3,7 +3,7 @@
 // runs only while somebody looks.
 import { Context, Duration, Effect, Latch, Layer, Stream } from "effect";
 import { redact } from "../../src/redact.ts";
-import type { Live as Sections, Reason, Section } from "../shared/contract.ts";
+import type { Live as Sections, Section } from "../shared/contract.ts";
 import { diff, share } from "../shared/patch.ts";
 
 const isText = (key: string, value: unknown): value is string =>
@@ -11,28 +11,9 @@ const isText = (key: string, value: unknown): value is string =>
 /** Error texts can quote addresses with keys in them. */
 const forTrusted = (key: string, value: unknown) =>
   isText(key, value) ? redact(value) : value;
-/** They can also quote the record, which is not for everybody. */
-function forOthers(this: object, key: string, value: unknown) {
-  if (key === "error" && value)
-    return "Only people who may make changes see the error";
-  // A problem's detail is mostly such a text.
-  if (key === "detail" && "severity" in this) return null;
-  // So is a reason without a name of its own. A digit may be from the record.
-  if (key === "reasons") {
-    const named = (value as Reason[]).map((r) =>
-      /^[A-Z][A-Z_]*$/.test(r.code) ? r : { ...r, code: "OTHER" },
-    );
-    return [
-      ...Map.groupBy(named, (r) =>
-        JSON.stringify([r.county, r.group, r.transform, r.kind, r.code]),
-      ).values(),
-    ].map((same) => ({
-      ...same[0]!,
-      count: same.reduce((sum, r) => sum + r.count, 0),
-    }));
-  }
-  return typeof value === "string" ? redact(value) : value;
-}
+/** Names and titles too, for those who only look. */
+const forOthers = (_key: string, value: unknown) =>
+  typeof value === "string" ? redact(value) : value;
 
 export class Live extends Context.Service<
   Live,
