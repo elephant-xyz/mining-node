@@ -446,6 +446,8 @@ export function dueRedos(
     running = [],
   }: { limit?: number; archiveId?: string; running?: string[] } = {},
 ) {
+  // Mostly there are none, and this runs several times for every record.
+  if (!db.get(sql`SELECT 1 FROM redos LIMIT 1`)) return [];
   const consumerIds = transforms.map((t) => t.consumerId);
   const blocked = db
     .selectDistinct({ id: redos.consumerId })
