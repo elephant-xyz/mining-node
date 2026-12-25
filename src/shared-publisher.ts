@@ -3,6 +3,7 @@ import {
   downloadBaseline,
   localBaseline,
   packCar,
+  packedBaseline,
   packedCarIntact,
   lstatOrNull,
   protectOutput,
@@ -12,6 +13,7 @@ import {
   pruneCars,
   recordsIn,
 } from "./car-cache.ts";
+import { readsPackedBase } from "./elephant-cli.ts";
 import { cachedCid } from "./pack-car.ts";
 import { createHash } from "node:crypto";
 import {
@@ -2726,7 +2728,13 @@ export function sharedPublisher(deps: {
           }
           const startCid = newest?.cid ?? (identity ? baseCid : undefined);
           if (startCid && base?.cid !== startCid) {
-            const path = await localBaseline(work, startCid, pinned, recovery);
+            // An unpacked base would need the space of a second full CAR. Only
+            // for the newest CAR is the number of records known without it.
+            const path =
+              (newest && !resend && readsPackedBase(version)
+                ? await packedBaseline(work, startCid)
+                : null) ??
+              (await localBaseline(work, startCid, pinned, recovery));
             if (!path && newest && !catalog.hasCid(startCid))
               throw new Blocked(
                 `The newest CAR cars/${startCid}.car is missing or damaged and was never uploaded. Restore it from a backup; it has records that are nowhere else.`,
@@ -2800,7 +2808,10 @@ export function sharedPublisher(deps: {
                     base,
                     inputs: base?.rebuilt ?? {
                       records: base
-                        ? Math.max(recordsIn(base.cid), published)
+                        ? Math.max(
+                            newest?.records ?? recordsIn(base.cid),
+                            published,
+                          )
                         : 0,
                       changes: changes + rechecked,
                     },

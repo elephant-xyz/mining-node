@@ -12,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
+import { zstdDecompressSync } from "node:zlib";
 import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
@@ -118,7 +119,24 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
   await assert.rejects(build(), /hash report/);
 });
 
-async function makePublisher(t: TestContext, ranked = false, group = "County") {
+async function readBase(path: string) {
+  if (!path.endsWith(".zst")) return readFile(path, "utf8");
+  const packed = await readFile(path);
+  let text = "";
+  for (let at = 0; at < packed.length;) {
+    const end = at + 12 + packed.readUInt32LE(at + 8);
+    text += zstdDecompressSync(packed.subarray(at + 12, end));
+    at = end;
+  }
+  return text;
+}
+
+async function makePublisher(
+  t: TestContext,
+  ranked = false,
+  group = "County",
+  cliVersion?: string,
+) {
   const root = await tmpRoot(t, "base-pub-");
   const gKey = group.toLowerCase();
   const dir = join(root, "publish-shared", "04021", gKey);
@@ -216,7 +234,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       }
       const records = new Map<string, string>();
       if (args.includes("--base-car")) {
-        const base = await readFile(cliFlag(args, "--base-car"), "utf8");
+        const base = await readBase(cliFlag(args, "--base-car"));
         assert.equal(
           "bagu" + sha256(base).slice(0, 16),
           cliFlag(args, "--base-cid"),
@@ -293,6 +311,10 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     client,
     hooks,
     atlas.atlas,
+    undefined,
+    undefined,
+    undefined,
+    cliVersion,
   );
   t.after(() => runtime.close());
   const repin = async (commit: string, fields?: string[]) => {
@@ -3197,6 +3219,39 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   p.atlas.setPrStatus(second.pending!.pr, "merged");
   await p.compact();
   assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
+});
+
+test("a build reads its packed base directly if elephant-cli can", async (t) => {
+  const p = await makePublisher(t, false, "County", "2.20.0");
+  // As after a restart, no check in this process has counted its records.
+  p.network.validate = async (args) => ({
+    ok: true,
+    report: { valid: true, root: cliFlag(args, "--expected-root") },
+  });
+  t.mock.method(process, "uptime", () => 3600);
+  const big = (key: string) => key + "=" + "direct".repeat(100_000);
+  const cars = async () =>
+    (await readdir(join(p.dir, "cars"))).filter((n) => !n.startsWith("."));
+  await p.seed("100", big("100"));
+  const first = (await p.run()).pending!;
+  p.atlas.setPrStatus(first.pr, "merged");
+  await p.compact();
+  const [packed] = await cars();
+  assert.match(packed, /\.car\.zst$/);
+
+  // The base is as it was after a build that dies.
+  await p.seed("200", big("200"));
+  p.faults.crashAt = "hash+";
+  assert.match((await p.run()).error!, /crash/);
+  assert.deepEqual(await cars(), [packed]);
+  delete p.faults.crashAt;
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await p.car(), big("100") + "," + big("200"));
+  assert.deepEqual(
+    (await cars()).sort(),
+    [packed, second.pending!.cid + ".car"].sort(),
+  );
 });
 
 test("a CAR whose upload failed is not packed", async (t) => {
