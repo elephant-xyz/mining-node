@@ -3221,6 +3221,34 @@ test("an uploaded CAR stays packed between builds, once the release has run for 
   assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
 });
 
+test("packing waits only if the release to go back to cannot read packed CARs", async (t) => {
+  const releases = await tmpRoot(t, "releases-");
+  process.env.MINING_RELEASES = releases;
+  t.after(() => delete process.env.MINING_RELEASES);
+  t.mock.method(process, "uptime", () => 60);
+  /** The first start of 0.1.2, which the supervisor then accepts. */
+  const packsAfterUpdate = async () => {
+    await writeFile(join(releases, "current"), "0.1.1");
+    await writeFile(join(releases, "pending"), "0.1.2");
+    const p = await makePublisher(t);
+    await p.seed("100", "100=" + "value".repeat(100_000));
+    await p.run();
+    const isPacked = async () => {
+      await p.compact();
+      const names = await readdir(join(p.dir, "cars"));
+      return names.some((name) => name.endsWith(".car.zst"));
+    };
+    assert.equal(await isPacked(), false);
+    await writeFile(join(releases, "current"), "0.1.2");
+    await rm(join(releases, "pending"));
+    return isPacked();
+  };
+  await mkdir(join(releases, "0.1.1/src"), { recursive: true });
+  assert.equal(await packsAfterUpdate(), false);
+  await writeFile(join(releases, "0.1.1/src/pack-car.ts"), "");
+  assert.equal(await packsAfterUpdate(), true);
+});
+
 test("a build reads its packed base directly if elephant-cli can", async (t) => {
   const p = await makePublisher(t, false, "County", "2.20.0");
   // As after a restart, no check in this process has counted its records.

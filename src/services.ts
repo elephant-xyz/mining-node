@@ -1,5 +1,5 @@
 import { publicationStorage } from "./build-space.ts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { rejected } from "./platform.ts";
@@ -869,6 +869,18 @@ export function services(
     const dir = process.env.MINING_RELEASES;
     return Boolean(dir && existsSync(join(dir, "pending")));
   };
+  // Read at the start: on the first one after an update `current` still names
+  // the release before it, and later always the running one.
+  const canGoBackPacked = (() => {
+    const dir = process.env.MINING_RELEASES;
+    if (!dir) return false;
+    try {
+      const release = readFileSync(join(dir, "current"), "utf8").trim();
+      return existsSync(join(dir, release, "src/pack-car.ts"));
+    } catch {
+      return false;
+    }
+  })();
   const mining = miningWorker({
     publicationStorage: async () => ({
       ...publicationStorage((await loadConfig()).garbageCollection),
@@ -999,7 +1011,8 @@ export function services(
     limitPublish: publishLimiter.run,
     limitUpload: uploadLanes.run,
     stopping: stopping.signal,
-    mayPackCars: () => !pendingRelease() && process.uptime() >= 3600,
+    mayPackCars: () =>
+      !pendingRelease() && (canGoBackPacked || process.uptime() >= 3600),
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
     compactDone: (ctx, result) =>
