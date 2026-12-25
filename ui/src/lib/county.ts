@@ -151,6 +151,7 @@ export const PHASES: PublishPhase[] = [
   "queued",
   "waiting",
   "review",
+  "paused",
   "idle",
 ];
 const order = (p: PublishGroup) => PHASES.indexOf(p.phase);
@@ -166,6 +167,7 @@ export const PHASE_NAMES: Record<PublishPhase, string> = {
   queued: "Waiting to build",
   waiting: "New records",
   review: "In review",
+  paused: "Paused",
   idle: "Up to date",
 };
 /** Work is going on right now. */

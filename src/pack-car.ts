@@ -11,21 +11,14 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { constants, zstdCompress, zstdDecompress } from "node:zlib";
 import { fsyncDir } from "./artifact-store.ts";
+import { CHUNK_BYTES, FRAME_HEAD_BYTES, SKIPPED_FRAME } from "./car-size.ts";
 
-const CHUNK_BYTES = 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * CHUNK_BYTES;
 // Packing frees more than it takes, so it may use most of the reserve.
 export const PACK_MIN_FREE_BYTES = 2e9;
 
 const compress = promisify(zstdCompress);
 const decompress = promisify(zstdDecompress);
-
-// A packed CAR is a normal zstd file. Each 1 MB of the CAR is a frame of its own,
-// after a frame that zstd skips and that holds the length of the next one. So a
-// reader can unpack just the part it needs. It also needs no stream decoder: the
-// one of Node before 24.22 can lose the frames after the first ones.
-const SKIPPED_FRAME = 0x184d2a50;
-const FRAME_HEAD_BYTES = 12;
 
 function frameHead(length: number) {
   const head = Buffer.alloc(FRAME_HEAD_BYTES);
@@ -66,6 +59,17 @@ async function* unpackedFrames(path: string) {
       );
       at += FRAME_HEAD_BYTES + length;
     }
+  } finally {
+    await file.close();
+  }
+}
+
+/** Whether a CAR is compressed, by the CLI or by `pack`. */
+export async function isCompressed(path: string) {
+  const file = await open(path);
+  try {
+    const { buffer } = await file.read(Buffer.alloc(4), 0, 4, 0);
+    return buffer.readUInt32LE() === SKIPPED_FRAME;
   } finally {
     await file.close();
   }
@@ -141,7 +145,8 @@ export async function readPacked(
   await pipeline(
     body(),
     to
-      ? createWriteStream(to.path, { flags: "wx", flush: true })
+      ? // The stream would open it later, maybe after a caller has cleaned up.
+        (await open(to.path, "wx")).createWriteStream({ flush: true })
       : new Writable({ write: (_chunk, _encoding, done) => done() }),
   );
   if (hash.digest("hex") !== sha256)

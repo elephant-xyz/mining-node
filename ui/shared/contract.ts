@@ -190,6 +190,7 @@ export type PublishPhase =
   | "uploading"
   | "proposing" // opens the Atlas pull request
   | "review" // the pull request waits to be merged
+  | "paused" // by the settings
   | "failed" // retries by itself
   | "blocked"; // needs a person
 

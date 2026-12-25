@@ -20,6 +20,7 @@ export type Files = {
   /** Records gathered for the build, or null when they cannot be counted. */
   gathered: number | null;
   tablesAt: number | null;
+  /** What the file holds, not what it takes when it is compressed. */
   carBytes: number | null;
   tableBytes: number | null;
 };
@@ -229,6 +230,8 @@ export type Known = {
   countyTitle: string;
   group: string;
   dryRun: boolean;
+  /** By the settings: the node does nothing for it. */
+  paused: boolean;
   schedule: Schedule;
   status: Status | null;
   /** Records in the county's list, or null while its database is closed. */
@@ -270,14 +273,16 @@ export function groupsOf({
     const s = k.status;
     const { last: slot, next: nextAt } = slotsOf(k.schedule, now);
     const due =
+      !k.paused &&
       s !== null &&
       slot !== null &&
       slot > Math.max(s.armedAt ?? now, s.lastAttempt ?? 0);
     // Such a group does not wait for its schedule.
     const again =
+      !k.paused &&
       (s?.stage === "failed" || s?.stage === "building") &&
       (s.nextRetryAt ?? Infinity) <= now;
-    const half = s?.inFlightIngest;
+    const half = k.paused ? undefined : s?.inFlightIngest;
     const read = (s?.pinCursor ?? 0) - startOf(s);
 
     // The node looks at a pull request rarely; GitHub or an earlier look here
@@ -304,8 +309,9 @@ export function groupsOf({
     // A file that waited can name 0 here; then what was read is the best guess.
     const packed = s?.lastBuild ? s.lastBuild.pinCursor || s.pinCursor : 0;
     const newRecords = Math.max(0, (k.outputs ?? s?.pinCursor ?? 0) - packed);
-    const idle: [PublishPhase, string | null, number | null] =
-      s?.stage === "blocked"
+    const idle: [PublishPhase, string | null, number | null] = k.paused
+      ? ["paused", null, null]
+      : s?.stage === "blocked"
         ? ["blocked", null, s.failingSince ?? null]
         : s?.stage === "failed"
           ? ["failed", null, s.failingSince ?? null]
@@ -317,7 +323,7 @@ export function groupsOf({
                   : newRecords
                     ? "Waits for its turn"
                     : "Waits for its turn, nothing new so far",
-                due ? slot : (s.lastAttempt ?? null),
+                due ? slot : (s?.lastAttempt ?? null),
               ]
             : pending
               ? [
@@ -346,7 +352,7 @@ export function groupsOf({
       position: null,
       newRecords,
       published: current?.records ?? 0,
-      nextAt,
+      nextAt: phase === "paused" ? null : nextAt,
       error: failing ? (s?.error ?? null) : null,
       retryAt: phase === "failed" ? (s?.nextRetryAt ?? null) : null,
       attempt: s?.retryAttempt ?? 0,

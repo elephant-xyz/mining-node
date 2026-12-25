@@ -96,6 +96,7 @@ import {
 } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
+import { removeTree } from "./remove-tree.ts";
 import {
   catalogDbPath,
   countMined,
@@ -761,6 +762,12 @@ export function sharedPublisher(deps: {
     if (!resolved.ok) return resolved;
     if (!resolved.match.config.publish?.enabled)
       return inactive("Publishing is not enabled");
+    if (
+      resolved.match.config.publish.pausedGroups?.includes(
+        resolved.match.publicationGroup,
+      )
+    )
+      return inactive("Publishing this group is paused");
     return {
       ok: true,
       match: { ...resolved.match, publish: resolved.match.config.publish },
@@ -988,7 +995,7 @@ export function sharedPublisher(deps: {
       if (!(await intact())) return;
       await checkCleanup(assignment);
       // Its links would keep the space of the ZIPs in use.
-      await rm(join(work, "group"), { recursive: true, force: true });
+      await removeTree(join(work, "group"));
       await catalog.retireTakenZips(
         (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
         async (name, rec) => {
@@ -1213,9 +1220,11 @@ export function sharedPublisher(deps: {
       identity && JSON.stringify([publish.atlasRepo, key, identity]),
     );
     const gc = garbageCollectionConfig(await deps.load());
-    const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
+    const storage = publicationStorage(gc);
     const cleanup =
-      !input.effectiveDryRun && !publish.verificationId && cleanBuildFiles;
+      !input.effectiveDryRun &&
+      !publish.verificationId &&
+      storage.cleanBuildFiles;
     if (cleanup) {
       if (
         s.pending &&
@@ -1255,7 +1264,7 @@ export function sharedPublisher(deps: {
     let kept = false;
     const recovery = {
       previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
-      minFreeBytes: Math.ceil(reserveGB * 1e9),
+      minFreeBytes: Math.ceil(storage.reserveGB * 1e9),
     };
     if (newest && cleanup) {
       await reclaim(
@@ -1357,7 +1366,7 @@ export function sharedPublisher(deps: {
         confirm(false),
       );
     }
-    return { base, kept, cleanup, reserveGB, recovery };
+    return { base, kept, cleanup, storage, recovery };
   }
 
   // Restate repeats a call when it loses the connection to this node, but the
@@ -1390,7 +1399,12 @@ export function sharedPublisher(deps: {
   }
 
   const catalogOpener =
-    (key: string, call: Call, work: string, verificationSubset?: string) =>
+    (
+      key: string,
+      call: Call,
+      work: string,
+      { plan, publicationGroup, verificationSubset }: FencedAssignment,
+    ) =>
     async <T>(
       expected: ExpectedCatalogProgress | undefined,
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
@@ -1404,6 +1418,10 @@ export function sharedPublisher(deps: {
         const catalog = (await SharedPublisherCatalog.open(work, {
           createIfMissing: true,
           expected,
+          // With an identity, `elephant-cli hash` compares the versions.
+          newer: plan.publicationIdentities?.[publicationGroup]
+            ? undefined
+            : await readJson(join(work, "replaced-legacy.json"), {}),
         }))!;
         try {
           return await fn(catalog);
@@ -1507,14 +1525,13 @@ export function sharedPublisher(deps: {
     const fenced = await fence(ctx, fips, gKey, "compact", input);
     if (!fenced.ok) return;
     const assignment = fenced.assignment;
-    const { plan, county, publicationGroup, publish, verificationSubset } =
-      assignment;
+    const { plan, county, publicationGroup, publish } = assignment;
     if (publish.dryRun || publish.verificationId) return;
     if (!plan.publicationIdentities?.[publicationGroup]) return;
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
+    const openCatalog = catalogOpener(ctx.key, call, work, assignment);
 
     if (s.pending) {
       const prCheck = await checkPendingPr(
@@ -1630,7 +1647,7 @@ export function sharedPublisher(deps: {
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
+    const openCatalog = catalogOpener(ctx.key, call, work, assignment);
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -2278,8 +2295,8 @@ export function sharedPublisher(deps: {
             },
           };
 
-        const { base, kept, cleanup, reserveGB, recovery } =
-          await cleanupCatalog({
+        const { base, kept, cleanup, storage, recovery } = await cleanupCatalog(
+          {
             catalog,
             s,
             assignment,
@@ -2290,7 +2307,8 @@ export function sharedPublisher(deps: {
             now,
             effectiveDryRun,
             changedCount: summary.changedCount,
-          });
+          },
+        );
         const current = meta.pending ?? meta.last;
         // Only the CAR tells what is left to publish once there is a newest one.
         // ZIPs that were kept go through a build before the CAR replaces them.
@@ -2330,7 +2348,7 @@ export function sharedPublisher(deps: {
           done: null,
           base,
           cleanup,
-          reserveGB,
+          storage,
           recovery,
         };
       });
@@ -2346,9 +2364,11 @@ export function sharedPublisher(deps: {
             identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
           );
           let { base } = pre;
-          const { cleanup, reserveGB, recovery } = pre;
+          const { cleanup, storage, recovery } = pre;
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
+          // Other builds can take hours, and the settings can change meanwhile.
+          await verifyBeforeSideEffect(assignment, !effectiveDryRun);
 
           // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
           // promote its exact snapshot into published before building the next CAR.
@@ -2411,9 +2431,7 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await resolveCli();
-          const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
-            reserveGB,
-          });
+          const pinned = keepFree(pinnedCli(cli, plan.configCommit), storage);
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
@@ -2526,7 +2544,7 @@ export function sharedPublisher(deps: {
           const fillGroupDir = async (mode: InputMode) => {
             const isRecheck = mode === "unchanged";
             if (!isRecheck) {
-              await rm(groupDir, { recursive: true, force: true });
+              await removeTree(groupDir);
               await mkdir(groupDir, { recursive: true });
             }
             // A link proves only the size of the ZIP. These are deleted once
@@ -2628,15 +2646,12 @@ export function sharedPublisher(deps: {
               throw error;
             }
             // Left over from an earlier build, whose space this one needs.
-            for (const dir of [groupDir, rebuiltDir])
-              await rm(dir, { recursive: true, force: true });
+            await rm(rebuiltDir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
             try {
               await fillGroupDir("published");
             } catch (error) {
-              await rm(groupDir, { recursive: true, force: true }).catch(
-                () => {},
-              );
+              await removeTree(groupDir).catch(() => {});
               // Without every published record there is nothing to rebuild.
               if (
                 !(error instanceof NoSpace) &&
@@ -2656,9 +2671,7 @@ export function sharedPublisher(deps: {
               "--output-car",
               rebuiltCar,
               // Copies on another disk would take the space of the next build.
-            ]).finally(() =>
-              rm(groupDir, { recursive: true, force: true }).catch(() => {}),
-            );
+            ]).finally(() => removeTree(groupDir).catch(() => {}));
             const built = report as {
               car?: { root?: string };
               properties?: number;
@@ -2833,9 +2846,7 @@ export function sharedPublisher(deps: {
               // CARs that count are in cars/ by now.
               if (error instanceof NoSpace)
                 for (const dir of [out, groupDir])
-                  await rm(dir, { recursive: true, force: true }).catch(
-                    () => {},
-                  );
+                  await removeTree(dir).catch(() => {});
               throw error;
             });
           // Only after the build has accounted for every record: the next pass
@@ -2851,7 +2862,7 @@ export function sharedPublisher(deps: {
               !unchecked,
             );
           }
-          if (cleanup) await rm(groupDir, { recursive: true, force: true });
+          if (cleanup) await removeTree(groupDir);
           if (adopt) {
             // The order matters: the CAR is on disk, then the catalog names it
             // as the original, and only then its ZIPs and older CARs go.

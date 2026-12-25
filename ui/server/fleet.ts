@@ -38,6 +38,7 @@ export type CountySettings = {
   publish?: {
     enabled?: boolean;
     dryRun?: boolean;
+    pausedGroups?: string[];
     schedule?:
       | { cron: string; timeZone: string }
       | { weekday: string; runAt: string; timeZone: string };

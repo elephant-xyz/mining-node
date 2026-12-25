@@ -55,6 +55,7 @@ const PHASE: Record<PublishPhase, readonly [LucideIcon, string]> = {
   queued: [ClockIcon, "text-muted-foreground"],
   waiting: [ClockIcon, "text-muted-foreground"],
   review: [GitPullRequestArrowIcon, "text-muted-foreground"],
+  paused: [CirclePauseIcon, "text-muted-foreground"],
   idle: [CircleCheckIcon, "text-success"],
   failed: [CircleAlertIcon, "text-warning"],
   blocked: [OctagonXIcon, "text-destructive"],

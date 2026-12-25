@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import {
   lstat,
   mkdir,
@@ -26,6 +27,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
@@ -37,6 +39,7 @@ import {
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
+import { carBytes } from "../src/car-size.ts";
 import { DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
 
@@ -744,6 +747,59 @@ test("packCar keeps a CAR compressed under its CID and localBaseline brings the 
   assert.deepEqual(await readdir(cars), [`${cid}.car`]);
 });
 
+test("packCar leaves a CAR that the CLI has written compressed as it is", async (t) => {
+  const work = await makeWork(t, "pack-compressed");
+  const cars = join(work, "cars");
+  const cid = "bagucompressed";
+  const body = "parcel,2026\n".repeat(200_000);
+  const car = join(cars, `${cid}.car`);
+  await mkdir(cars);
+  await writeFile(car, body);
+  assert.equal(await carBytes(car), body.length);
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[body, cid]])).cli,
+  );
+  const [packed] = await readdir(cars);
+  await rename(join(cars, packed), car);
+  const compressed = await readFile(car);
+  assert.equal(await carBytes(car), 3 * 1024 ** 2);
+  // Such frames of repeated text would shrink once more.
+  assert.ok(zstdCompressSync(compressed).length < compressed.length * 0.8);
+
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+  );
+  assert.deepEqual(await readdir(cars), [`${cid}.car`]);
+
+  // A build of the same records leaves its base beside it.
+  await writeFile(join(cars, packed), compressed);
+  await packCar(work, cid, join(work, "none"), makeValidateCli(new Map()).cli);
+  await assert.rejects(
+    packCar(
+      work,
+      cid,
+      join(work, "none"),
+      makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+      AbortSignal.abort(),
+    ),
+    { name: "AbortError" },
+  );
+  assert.equal((await readdir(cars)).length, 2);
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+  );
+  assert.deepEqual(await readdir(cars), [`${cid}.car`]);
+});
+
 test("after a crash at any point of packing or unpacking a complete CAR is left and used", async (t) => {
   const cid = "bagucrash";
   const body = '{"parcel_identifier":"100","tax_year":2026}\n'.repeat(50_000);
@@ -1027,6 +1083,28 @@ test("the unpack command brings every packed CAR back for an older release", asy
     "baguone.car",
     `bagutorn.${sha(body)}.car.zst`,
   ]);
+});
+
+test("a damaged packed CAR leaves no file that appears after the clean-up", async (t) => {
+  const work = await makeWork(t, "late-open");
+  const path = join(work, "torn.car.zst");
+  const to = join(work, "unpacked.car");
+  await writeFile(path, "torn");
+  // A busy disk can create the output later than it reads the damaged frame.
+  const slow = fs.open as (...args: unknown[]) => void;
+  t.mock.method(fs, "open", (...args: unknown[]) =>
+    setTimeout(() => slow(...args), 50),
+  );
+  await assert.rejects(
+    readPacked(
+      { cid: "bagutorn", sha256: "", path },
+      { path: to, minFreeBytes: 0 },
+    ),
+    DamagedCar,
+  );
+  await rm(to, { force: true });
+  await sleep(200);
+  assert.deepEqual(await readdir(work), ["torn.car.zst"]);
 });
 
 test("packCar never packs a damaged CAR over the good packed copy", async (t) => {

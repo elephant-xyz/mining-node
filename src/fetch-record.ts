@@ -18,6 +18,7 @@ import { CliTransportError, failureReason } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
+import type { CountyJob } from "./county-jobs.ts";
 import { camoucatPython, pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { records, requests, steps } from "./county-schema.ts";
 import {
@@ -37,6 +38,7 @@ export type SharedCounty = SharedInputCountyConfig & { county: string };
 export type FetchDeps = {
   root: string;
   db: (fips: string) => CountyDb;
+  job: CountyJob;
   artifacts: ArtifactStore;
   verify: (
     c: SharedCounty,
@@ -158,22 +160,129 @@ const fetchTransportRetry = {
   initialRetryInterval: { seconds: 1 },
 };
 
-export function createRecordFetcher(deps: FetchDeps) {
-  const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
-    and(
-      eq(requests.sourceId, sourceId),
-      eq(requests.configCommit, plan.configCommit),
-      eq(requests.runId, runId),
-      eq(requests.recordIndex, recordIndex),
-    );
-  const archiveKey = (input: FetchInput) => ({
-    fips: input.plan.fips,
-    configCommit: input.plan.configCommit,
-    sourceId: input.sourceId,
-    runId: input.runId,
-    recordIndex: input.recordIndex,
-  });
+const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
+  and(
+    eq(requests.sourceId, sourceId),
+    eq(requests.configCommit, plan.configCommit),
+    eq(requests.runId, runId),
+    eq(requests.recordIndex, recordIndex),
+  );
+const archiveKey = (input: FetchInput) => ({
+  fips: input.plan.fips,
+  configCommit: input.plan.configCommit,
+  sourceId: input.sourceId,
+  runId: input.runId,
+  recordIndex: input.recordIndex,
+});
 
+/** Stores a finished download, or when to try it again. */
+export function saveDownload(
+  db: CountyDb,
+  input: FetchInput,
+  got: Extract<Download, { outcome: "fetched" | "failed" }>,
+  at: number,
+) {
+  const { plan, sourceId, runId, recordIndex } = input;
+  const { configCommit } = plan;
+  if (got.outcome === "failed") {
+    const { retryMs } = resolveSourceConfig(input.c, sourceId);
+    db.update(requests)
+      .set({
+        attempts: got.attempts + 1,
+        lastError: got.error,
+        nextRetryAt: at + Math.min(86400000, retryMs * 2 ** got.attempts),
+      })
+      .where(thisRequest(input))
+      .run();
+    return;
+  }
+  const archiveId = sourceArchiveKey(archiveKey(input));
+  db.transaction(
+    (tx) => {
+      const found = tx.select().from(requests).where(thisRequest(input)).get();
+      // After a redo was stopped, its number can go to another record.
+      const recordId = basename(got.archive.location, ".zip");
+      const request =
+        found?.archiveId && found.archiveId !== recordId ? undefined : found;
+      // A redo was stopped meanwhile: nobody will read this ZIP. Its record
+      // has to describe it, or the deletion would refuse another file.
+      // The county's next version may still ask for the same ZIP.
+      if (!request && runId === CATCH_UP_RUN) {
+        const { sha256, bytes } = got.archive;
+        if (!tx.$count(requests, eq(requests.archiveId, recordId)).sync())
+          tx.update(records)
+            .set({ sha256, bytes, cleanupPhase: "deleting" })
+            .where(
+              and(
+                eq(records.archiveId, recordId),
+                eq(records.cleanupPhase, "deleted"),
+              ),
+            )
+            .run();
+        return;
+      }
+      // Saved before a crash, or left to the county's next version.
+      if (!request || !isCurrentVersion(tx, configCommit)) return;
+      const { recordKey, row } = request;
+      if (request.archiveId)
+        return storeCatchUp(tx, request.archiveId, got.archive, at);
+      const known = tx
+        .select()
+        .from(records)
+        .where(eq(records.archiveId, archiveId))
+        .get();
+      if (known && known.recordKey !== recordKey)
+        throw Error("Conflicting record for archive " + archiveId);
+      const { location, sha256, bytes } = got.archive;
+      if (!known) {
+        // Joins page through records by this time, so one that took long to
+        // save must not land before a page that was already read.
+        const last = tx
+          .select({ at: max(records.registeredAt) })
+          .from(records)
+          .where(
+            and(
+              eq(records.sourceId, sourceId),
+              eq(records.configCommit, configCommit),
+            ),
+          )
+          .get();
+        tx.insert(records)
+          .values({
+            archiveId,
+            kind: "source",
+            configCommit,
+            sourceId,
+            runId,
+            recordIndex,
+            recordKey,
+            row,
+            location,
+            sha256,
+            bytes,
+            registeredAt: Math.max(at, (last?.at ?? 0) + 1),
+          })
+          .run();
+      }
+      // Once its ZIP is being deleted, a record can take no more readers.
+      if (!known?.cleanupPhase)
+        tx.insert(steps)
+          .values(
+            sourceConsumersFromPlan(plan, sourceId).map((spec) => ({
+              archiveId,
+              configCommit,
+              ...buildConsumer(spec, at),
+            })),
+          )
+          .onConflictDoNothing()
+          .run();
+      tx.delete(requests).where(thisRequest(input)).run();
+    },
+    { behavior: "immediate" },
+  );
+}
+
+export function createRecordFetcher(deps: FetchDeps) {
   async function download(input: FetchInput): Promise<Download> {
     const { fips } = input.plan;
     const db = deps.db(fips);
@@ -232,116 +341,6 @@ export function createRecordFetcher(deps: FetchDeps) {
     );
   }
 
-  function save(
-    input: FetchInput,
-    got: Extract<Download, { outcome: "fetched" | "failed" }>,
-    at: number,
-  ) {
-    const { plan, sourceId, runId, recordIndex } = input;
-    const { configCommit } = plan;
-    const db = deps.db(plan.fips);
-    if (got.outcome === "failed") {
-      const { retryMs } = resolveSourceConfig(input.c, sourceId);
-      db.update(requests)
-        .set({
-          attempts: got.attempts + 1,
-          lastError: got.error,
-          nextRetryAt: at + Math.min(86400000, retryMs * 2 ** got.attempts),
-        })
-        .where(thisRequest(input))
-        .run();
-      return;
-    }
-    const archiveId = sourceArchiveKey(archiveKey(input));
-    db.transaction(
-      (tx) => {
-        const found = tx
-          .select()
-          .from(requests)
-          .where(thisRequest(input))
-          .get();
-        // After a redo was stopped, its number can go to another record.
-        const recordId = basename(got.archive.location, ".zip");
-        const request =
-          found?.archiveId && found.archiveId !== recordId ? undefined : found;
-        // A redo was stopped meanwhile: nobody will read this ZIP. Its record
-        // has to describe it, or the deletion would refuse another file.
-        // The county's next version may still ask for the same ZIP.
-        if (!request && runId === CATCH_UP_RUN) {
-          const { sha256, bytes } = got.archive;
-          if (!tx.$count(requests, eq(requests.archiveId, recordId)).sync())
-            tx.update(records)
-              .set({ sha256, bytes, cleanupPhase: "deleting" })
-              .where(
-                and(
-                  eq(records.archiveId, recordId),
-                  eq(records.cleanupPhase, "deleted"),
-                ),
-              )
-              .run();
-          return;
-        }
-        // Saved before a crash, or left to the county's next version.
-        if (!request || !isCurrentVersion(tx, configCommit)) return;
-        const { recordKey, row } = request;
-        if (request.archiveId)
-          return storeCatchUp(tx, request.archiveId, got.archive, at);
-        const known = tx
-          .select()
-          .from(records)
-          .where(eq(records.archiveId, archiveId))
-          .get();
-        if (known && known.recordKey !== recordKey)
-          throw Error("Conflicting record for archive " + archiveId);
-        const { location, sha256, bytes } = got.archive;
-        if (!known) {
-          // Joins page through records by this time, so one that took long to
-          // save must not land before a page that was already read.
-          const last = tx
-            .select({ at: max(records.registeredAt) })
-            .from(records)
-            .where(
-              and(
-                eq(records.sourceId, sourceId),
-                eq(records.configCommit, configCommit),
-              ),
-            )
-            .get();
-          tx.insert(records)
-            .values({
-              archiveId,
-              kind: "source",
-              configCommit,
-              sourceId,
-              runId,
-              recordIndex,
-              recordKey,
-              row,
-              location,
-              sha256,
-              bytes,
-              registeredAt: Math.max(at, (last?.at ?? 0) + 1),
-            })
-            .run();
-        }
-        // Once its ZIP is being deleted, a record can take no more readers.
-        if (!known?.cleanupPhase)
-          tx.insert(steps)
-            .values(
-              sourceConsumersFromPlan(plan, sourceId).map((spec) => ({
-                archiveId,
-                configCommit,
-                ...buildConsumer(spec, at),
-              })),
-            )
-            .onConflictDoNothing()
-            .run();
-        tx.delete(requests).where(thisRequest(input)).run();
-      },
-      { behavior: "immediate" },
-    );
-  }
-
   async function fetchOne(
     input: FetchInput,
     { now, signal }: { now: () => number; signal?: AbortSignal },
@@ -383,19 +382,19 @@ export function createRecordFetcher(deps: FetchDeps) {
     if (got.outcome !== "fetched" && got.outcome !== "failed")
       return { ...result, ...got };
     try {
-      save(input, got, at);
+      await deps.job("saveDownload", input.plan.fips, input, got, at);
       return { ...result, outcome: got.outcome };
     } catch (e) {
       return halt(e);
     }
   }
 
-  return { download, save, fetchOne };
+  return { download, fetchOne };
 }
 
 // ponytail: kept for replay of in-flight FetchRecord workflows; remove once drained during planned maintenance.
 export function fetchRecord(deps: FetchDeps) {
-  const { download, save } = createRecordFetcher(deps);
+  const { download } = createRecordFetcher(deps);
   return r.workflow({
     name: "FetchRecord",
     options: {
@@ -456,8 +455,8 @@ export function fetchRecord(deps: FetchDeps) {
         const { outcome } = got;
         // Not checked again: a change of the configuration must not lose what is
         // already downloaded.
-        const saved = await step("save", () => {
-          save(input, got, at);
+        const saved = await step("save", async () => {
+          await deps.job("saveDownload", input.plan.fips, input, got, at);
           return { outcome };
         });
         return { ...result, ...saved };

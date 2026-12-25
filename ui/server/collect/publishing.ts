@@ -4,6 +4,7 @@ import { Effect, Layer } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { carBytes as contentOf } from "../../../src/car-size.ts";
 import { Env } from "../env.ts";
 import { Fleet, groupKey, type CountyInfo } from "../fleet.ts";
 import { History, HOUR, MINUTE, type Point } from "../history.ts";
@@ -57,7 +58,20 @@ type Group = { key: string; group: string; info: CountyInfo };
 const statOf = (path: string) => stat(path).catch(() => null);
 const listOf = (path: string) =>
   readdir(path, { recursive: true }).catch(() => [] as string[]);
-async function look(folder: string): Promise<Files> {
+/** By path: what a file holds. It takes a read for each megabyte to tell. */
+const contents = new Map<string, { version: string; bytes: number | null }>();
+async function sizeOf(path: string, growing: boolean) {
+  const file = await statOf(path);
+  if (!file || growing) return file?.size ?? null;
+  const version = `${file.mtimeMs} ${file.size}`;
+  let known = contents.get(path);
+  if (known?.version !== version) {
+    known = { version, bytes: await contentOf(path).catch(() => null) };
+    contents.set(path, known);
+  }
+  return known.bytes;
+}
+async function look(folder: string, hashing: boolean): Promise<Files> {
   const out = join(folder, "out");
   const [lock, made, group, tables, names] = await Promise.all([
     statOf(join(folder, ".lock")),
@@ -78,7 +92,7 @@ async function look(folder: string): Promise<Files> {
     // APFS counts a folder's entries as its links. Listing them would cost.
     gathered: process.platform === "darwin" && group ? group.nlink - 2 : null,
     tablesAt: tables?.mtimeMs ?? null,
-    carBytes: car ? ((await statOf(join(out, car)))?.size ?? null) : null,
+    carBytes: car ? await sizeOf(join(out, car), hashing) : null,
     tableBytes: parts.reduce((sum, part) => sum + (part?.size ?? 0), 0),
   };
 }
@@ -133,19 +147,22 @@ export const publishing = Layer.effectDiscard(
       const known = cars.get(cid);
       if (known !== undefined) return known;
       const newest = states.get(key)?.status?.lastBuild;
-      const file = yield* Effect.promise(async () => {
-        const kept = await statOf(join(folder(key), "cars", `${cid}.car`));
-        if (kept || newest?.cid !== cid) return kept;
+      const size = yield* Effect.promise(async () => {
+        const read = (path: string) => contentOf(path).catch(() => null);
+        const kept = await read(join(folder(key), "cars", `${cid}.car`));
+        if (kept !== null || newest?.cid !== cid) return kept;
         // Groups without record keys leave their newest file here, until the
         // next build begins.
         const out = join(folder(key), "out");
         const names = await readdir(out).catch(() => [] as string[]);
         const name = names.find((n) => n.endsWith(".car"));
         const left = name ? await statOf(join(out, name)) : null;
-        return left && left.mtimeMs <= newest.at ? left : null;
+        return left && left.mtimeMs <= newest.at
+          ? read(join(out, name!))
+          : null;
       });
-      if (file) cars.set(cid, file.size);
-      return file?.size ?? null;
+      if (size !== null) cars.set(cid, size);
+      return size;
     });
 
     /** Stores finished steps, and counts those that were not known yet. */
@@ -343,10 +360,12 @@ export const publishing = Layer.effectDiscard(
           )
         : new Map();
       for (const [id, run] of runs) {
-        const files = working(id)
-          ? yield* Effect.promise(() => look(folder(run.key)))
-          : null;
         const command = commands.get(run.key) ?? null;
+        const files = working(id)
+          ? yield* Effect.promise(() =>
+              look(folder(run.key), command?.verb === "hash"),
+            )
+          : null;
         const status = states.get(run.key)?.status;
         const now = doing(
           steps.get(id)!,
@@ -434,6 +453,8 @@ export const publishing = Layer.effectDiscard(
           countyTitle: g.info.title,
           group: g.group,
           dryRun: g.info.settings.publish!.dryRun ?? true,
+          paused:
+            g.info.settings.publish!.pausedGroups?.includes(g.group) ?? false,
           schedule: g.info.settings.publish!.schedule ?? {
             cron: "0 * * * *",
             timeZone: "UTC",

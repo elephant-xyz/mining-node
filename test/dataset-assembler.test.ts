@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import os from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -26,6 +27,7 @@ import {
   datasetAssembler,
   type AssemblyJobState,
 } from "../src/dataset-assembler.ts";
+import { AssignmentAborted } from "../src/dataset-dispatch.ts";
 import {
   ARTIFACT_STORAGE_PREFIX,
   assembledArtifactKey,
@@ -107,6 +109,8 @@ async function setup(
   const store = createArtifactStore(cfg.storage);
   const node = {
     ownedChecks: Infinity,
+    // Like release 0.1.385 and before, so that few records make several steps.
+    commitPages: 1 as number | undefined,
     joins: 0,
     mostPuts: 0,
   };
@@ -131,6 +135,9 @@ async function setup(
       if (node.ownedChecks-- <= 0) throw Error("Assignment changed");
     },
     resolve: async () => ({ cli, version: "2.11.0-test" }),
+    get commitPages() {
+      return node.commitPages;
+    },
     feedRecords: (ctx, msg) =>
       ctx
         .objectSendClient(
@@ -622,6 +629,160 @@ test("nothing moves while another node owns the county", async (t) => {
     await s.run();
   }
   assert.deepEqual([...phases], ["stage", "assemble", "commit", "ack", "done"]);
+});
+
+test("a finished join is used after a restart, and a damaged or unfinished one is made again", async (t) => {
+  type Damage = (args: string[]) => Promise<unknown>;
+  const cases: [string, number, Damage | undefined][] = [
+    [
+      "finished, and Finder looked at it",
+      1,
+      (a) =>
+        writeFile(join(cliFlag(a, "--output"), "records", ".DS_Store"), "x"),
+    ],
+    [
+      "without one of its ZIPs",
+      2,
+      async (a) =>
+        rm(join(cliFlag(a, "--output"), (await readIndex(a))[1].archive)),
+    ],
+    [
+      "index cut between two lines",
+      2,
+      async (a) => {
+        const [first] = await readIndex(a);
+        await writeFile(indexPath(a), JSON.stringify(first) + "\n");
+      },
+    ],
+    [
+      "nothing left in it",
+      2,
+      async (a) => {
+        await rm(cliFlag(a, "--output"), { recursive: true });
+        await writeFakeAssemblyOutput(cliFlag(a, "--output"), []);
+      },
+    ],
+    [
+      "the machine was started since",
+      2,
+      // Below zero: the files are only milliseconds old.
+      async () => t.mock.method(os, "uptime", () => -60),
+    ],
+    [
+      "the CLI was stopped",
+      2,
+      async (a) => {
+        const out = cliFlag(a, "--output");
+        await rename(out, join(out, "..", ".assemble-x1Y2z3"));
+      },
+    ],
+  ];
+  for (const [name, joins, damage] of cases) {
+    let args: string[] = [];
+    let found: string[] = [];
+    const s: Setup = await setup(t, {
+      cli: async (a) => {
+        found = readdirSync(join(cliFlag(a, "--output"), ".."));
+        const report = await joinByParcel(a);
+        // The node stops before it can save the first answer.
+        const first = !args.length;
+        args = a;
+        if (first) throw new AssignmentAborted("stopped");
+        return report;
+      },
+    });
+    await s.start(3);
+    await s.drain();
+    assert.equal(s.dataset().job?.phase, "assemble", name);
+    await damage?.(args);
+
+    await s.run();
+    await s.drain();
+    t.mock.restoreAll();
+    assert.equal(s.dataset().status, "completed", name);
+    assert.equal(s.dataset().attempts, 1, name);
+    assert.equal(s.joined().length, 3, name);
+    assert.equal(s.node.joins, joins, name);
+    assert.deepEqual(
+      found.filter((f) => f === "output" || f.startsWith(".")),
+      [],
+      name,
+    );
+  }
+});
+
+test("one step stores 250 records, a few at a time, and the release before goes on from there", async (t) => {
+  let commits = 0;
+  const s = await setup(t, {
+    hooks: {
+      beforeRun: (_service, _key, name) => {
+        // The node stops when some of the first ZIPs are moved.
+        if (name === "commit-page" && ++commits === 1) s.node.ownedChecks = 90;
+      },
+    },
+  });
+  s.node.commitPages = undefined;
+  await s.start(530);
+  await s.drain();
+  assert.equal(commits, 1);
+  assert.equal(s.joined().length, 0);
+
+  s.node.ownedChecks = Infinity;
+  await s.run();
+  assert.equal(commits, 2);
+  assert.equal(s.joined().length, 250);
+  assert.equal(s.dataset().job?.committedRecords, 250);
+  assert.equal(s.node.mostPuts, 32);
+
+  s.node.commitPages = 1;
+  await s.run();
+  assert.equal(s.joined().length, 275);
+
+  s.node.commitPages = undefined;
+  await s.drain();
+  assert.equal(commits, 5); // 250, 25, 250 and 5
+  assert.equal(s.dataset().status, "completed");
+  assert.equal(s.dataset().attempts, 1);
+  assert.deepEqual(
+    s.joined().map((r) => r.recordKey),
+    parcels(530),
+  );
+  assert.ok(s.joined().every((r) => zipOf(s, r)));
+});
+
+test("a damaged ZIP does not keep the pages before it from being stored", async (t) => {
+  let args: string[] = [];
+  const s = await setup(t, {
+    cli: async (a) => {
+      const report = await joinByParcel(a);
+      if (!args.length) {
+        const { archive } = (await readIndex(a))[60];
+        await writeFile(join(cliFlag(a, "--output"), archive), "damaged");
+      }
+      args = a;
+      return report;
+    },
+  });
+  s.node.commitPages = undefined;
+  await s.start(100);
+  await s.drain();
+  assert.equal(s.joined().length, 0);
+  await s.retryAfter(1000);
+  assert.equal(s.joined().length, 25);
+  await s.retryAfter(1000);
+  assert.equal(s.joined().length, 50);
+  await s.retryAfter(1000);
+  assert.equal(s.node.joins, 1);
+  await s.retryAfter(1000);
+  assert.equal(s.node.joins, 2);
+  assert.equal(s.dataset().status, "completed");
+  assert.deepEqual(
+    s
+      .joined()
+      .map((r) => r.recordKey)
+      .sort(),
+    parcels(100),
+  );
 });
 
 test("losing ownership while joined records are stored leaves none of them", async (t) => {
@@ -1300,11 +1461,9 @@ test(
     );
     const shown = await post(`${ingress}/DatasetAssembler/${s.key}/status`, {});
     assert.equal(((await shown.json()) as AssemblyJobState).phase, "done");
-    const feeds = (await readFile(join(s.root, "feeds"), "utf8")).trimEnd();
-    assert.deepEqual(
-      feeds.split("\n"),
-      Array(2).fill(`12057 hillsborough ${COMMIT_A}`),
-    );
+    // One step stored all 30, and one call feeds everything that waits.
+    const feeds = await readFile(join(s.root, "feeds"), "utf8");
+    assert.equal(feeds, `12057 hillsborough ${COMMIT_A}\n`);
   },
 );
 

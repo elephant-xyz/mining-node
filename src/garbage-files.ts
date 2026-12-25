@@ -4,7 +4,6 @@ import {
   readdir,
   readFile,
   realpath,
-  rm,
   rmdir,
   unlink,
 } from "node:fs/promises";
@@ -23,6 +22,7 @@ import { inspectArtifactFile } from "./artifact-store.ts";
 import { isCliInUse } from "./elephant-cli.ts";
 import { isTransformAttemptActive } from "./record-workflow.ts";
 import { resolveCounty } from "./fips.ts";
+import { removeTreeNow } from "./remove-tree.ts";
 import {
   groupKey,
   lock,
@@ -1638,7 +1638,7 @@ async function deleteAdoptedLegacyDir(
       return { status: "unsafe", bytes: 0 };
     }
 
-    await rm(targetPath, { recursive: true, force: true });
+    await removeTreeNow(targetPath);
     if (check.kind !== "publish") {
       await rmdir(dirname(targetPath)).catch(() => {});
     }
@@ -1717,7 +1717,7 @@ async function deleteContainedDir(
       return { status: "unsafe", bytes: 0 };
     }
     // rm -rf unlinks symlinks directly without following targets.
-    await rm(unit.path, { recursive: true, force: true });
+    await removeTreeNow(unit.path);
     return { status: "deleted", bytes: tree.bytes };
   } finally {
     await releaseSelf?.().catch(() => {});

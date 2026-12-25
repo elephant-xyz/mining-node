@@ -6,16 +6,15 @@ import {
   open,
   readdir,
   readFile,
-  rm,
   writeFile,
 } from "node:fs/promises";
+import os from "node:os";
 import { basename, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
 import { and, eq as is, exists, inArray, sql, type SQL } from "drizzle-orm";
 import {
   ArtifactIntegrityError,
-  inspectArtifactFile,
   StagedArtifactError,
   type ArtifactStore,
 } from "./artifact-store.ts";
@@ -52,9 +51,16 @@ import {
 } from "./input-state.ts";
 import { readJson, writeJson } from "./mortgage-publish.ts";
 import type { ResolveCli } from "./publish-run.ts";
+import { createTransformLimiter } from "./record-workflow.ts";
+import { removeTree } from "./remove-tree.ts";
 import type { SharedCounty } from "./source-worker.ts";
 
 const PAGE_SIZE = 25;
+// Of the index in one step. Each step also waits for five short ones, so with
+// single pages a busy node stored 9 records a second.
+const COMMIT_PAGES = 10;
+// For all datasets together: more would hold up the files of the downloads.
+const storing = createTransformLimiter(32);
 const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
 const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
 
@@ -292,50 +298,40 @@ async function openIndexFile(indexPath: string) {
   return { fh, size: st.size };
 }
 
-async function verifyPageMerkle(
-  treePath: string,
-  pageIdx: number,
-  pageDigest: Buffer,
-  expectedRoot: string,
-): Promise<void> {
-  let fh;
+async function readPageTree(treePath: string): Promise<Buffer> {
   try {
-    fh = await open(
-      treePath,
-      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
-    );
+    return await readFile(treePath, {
+      flag:
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ELOOP")
       throw Error("Missing or unsafe assembly page-tree.bin");
     throw e;
   }
-  try {
-    const { size } = await fh.stat();
-    const width = size / 64;
-    if (
-      size <= 0 ||
-      size % 64 !== 0 ||
-      (width & (width - 1)) !== 0 ||
-      pageIdx >= width
-    )
-      throw Error("Assembly index.jsonl digest mismatch before commit");
-    let cur = pageDigest;
-    const sibling = Buffer.alloc(32);
+}
+
+function verifyPageMerkle(
+  tree: Buffer,
+  pageIdx: number,
+  pageDigest: Buffer,
+  expectedRoot: string,
+) {
+  const width = tree.length / 64;
+  const valid =
+    width >= 1 && Number.isInteger(Math.log2(width)) && pageIdx < width;
+  let cur = pageDigest;
+  if (valid)
     for (let idx = width + pageIdx; idx > 1; idx >>= 1) {
-      const { bytesRead } = await fh.read(sibling, 0, 32, (idx ^ 1) * 32);
-      if (bytesRead !== 32)
-        throw Error("Assembly index.jsonl digest mismatch before commit");
-      const hash = createHash("sha256");
-      if ((idx & 1) === 0) hash.update(cur).update(sibling);
-      else hash.update(sibling).update(cur);
-      cur = hash.digest();
+      const sibling = tree.subarray((idx ^ 1) * 32, ((idx ^ 1) + 1) * 32);
+      cur = createHash("sha256")
+        .update((idx & 1) === 0 ? cur : sibling)
+        .update((idx & 1) === 0 ? sibling : cur)
+        .digest();
     }
-    if (cur.toString("hex") !== expectedRoot)
-      throw Error("Assembly index.jsonl digest mismatch before commit");
-  } finally {
-    await fh.close();
-  }
+  if (!valid || cur.toString("hex") !== expectedRoot)
+    throw Error("Assembly index.jsonl digest mismatch before commit");
 }
 
 async function readIndexLinesPage(
@@ -344,7 +340,7 @@ async function readIndexLinesPage(
   limit: number,
   verify?: {
     bytes?: number;
-    pageMerkle?: { treePath: string; pageIdx: number; root: string };
+    pageMerkle?: { tree: Buffer; pageIdx: number; root: string };
     indexSha256?: string;
   },
 ): Promise<{
@@ -423,8 +419,8 @@ async function readIndexLinesPage(
           : totalSize;
     const eof = nextByteOffset >= totalSize;
     if (pageHash)
-      await verifyPageMerkle(
-        verify!.pageMerkle!.treePath,
+      verifyPageMerkle(
+        verify!.pageMerkle!.tree,
         verify!.pageMerkle!.pageIdx,
         pageHash.digest(),
         verify!.pageMerkle!.root,
@@ -440,12 +436,18 @@ async function readIndexLinesPage(
   }
 }
 
+// Only the index: the commit phase checks each ZIP when it stores it. Reading
+// all of them here as well took an hour for 280,000 records.
 async function verifyAssembledIndex(
   outDir: string,
   treePath: string,
-  declaredCount: number,
   stagedBySourceKey: Map<string, { ref: string | null; sha256: string }>,
-): Promise<{ sha256: string; bytes: number; pageRoot: string }> {
+): Promise<{
+  count: number;
+  indexSha256: string;
+  indexBytes: number;
+  pageRoot: string;
+}> {
   const indexPath = join(outDir, "index.jsonl");
   const { fh } = await openIndexFile(indexPath);
   const fullHash = createHash("sha256");
@@ -455,7 +457,7 @@ async function verifyAssembledIndex(
   const seenKeys = new Set<string>();
   let total = 0;
 
-  const verifyRecord = async (lineWithNl: Buffer, lineText: string) => {
+  const verifyRecord = (lineWithNl: Buffer, lineText: string) => {
     pageHash.update(lineWithNl);
     const rec = parseAssemblyIndexLine(lineText);
     if (seenKeys.has(rec.record_key))
@@ -472,10 +474,7 @@ async function verifyAssembledIndex(
           `Contributing source mismatch in assembly index: ${src.source_id}/${src.key}`,
         );
     }
-    const { path: abs } = await resolveConfinedAssemblyFile(outDir, rec);
-    const actual = await inspectArtifactFile(abs);
-    if (actual.sha256 !== rec.archive_sha256)
-      throw Error("Assembly archive SHA-256 mismatch for " + rec.archive);
+    assertAssemblyArchivePath(rec);
     total++;
     if (total % PAGE_SIZE === 0) {
       pageDigests.push(pageHash.digest());
@@ -493,7 +492,7 @@ async function verifyAssembledIndex(
       const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
       let off = 0;
       for (let nl: number; (nl = buf.indexOf(0x0a, off)) !== -1; off = nl + 1) {
-        await verifyRecord(
+        verifyRecord(
           buf.subarray(off, nl + 1),
           buf.subarray(off, nl).toString("utf8"),
         );
@@ -502,16 +501,12 @@ async function verifyAssembledIndex(
       if (carry.length > MAX_INDEX_LINE_BYTES)
         throw Error("Assembly index.jsonl line exceeds maximum length");
     }
-    if (carry.length) await verifyRecord(carry, carry.toString("utf8"));
+    if (carry.length) verifyRecord(carry, carry.toString("utf8"));
     if (total % PAGE_SIZE !== 0) pageDigests.push(pageHash.digest());
   } finally {
     stream.destroy();
     await fh.close();
   }
-  if (total !== declaredCount)
-    throw Error(
-      `Assembly index count mismatch: declared ${declaredCount}, found ${total}`,
-    );
   // Build a binary SHA-256 Merkle tree over per-page digests so datasets.job
   // holds only an immutable 64-byte root while each commit page verifies in
   // O(page size + log pages) from page-tree.bin.
@@ -532,7 +527,23 @@ async function verifyAssembledIndex(
     await writeFile(treePath, tree);
     pageRoot = tree.subarray(32, 64).toString("hex");
   }
-  return { sha256: fullHash.digest("hex"), bytes, pageRoot };
+  return {
+    count: total,
+    indexSha256: fullHash.digest("hex"),
+    indexBytes: bytes,
+    pageRoot,
+  };
+}
+
+// Not with `recursive`: that asks for every single file in a blocking call.
+async function countAssembledZips(outDir: string): Promise<number> {
+  const names = (dir: string) => readdir(dir).catch(() => []);
+  const dir = join(outDir, "records");
+  let count = 0;
+  for (const shard of await names(dir))
+    for (const name of await names(join(dir, shard)))
+      if (name.endsWith(".zip")) count++;
+  return count;
 }
 
 async function writeAssemblyManifestFromPages(
@@ -666,6 +677,8 @@ export async function countInputs(
 }
 
 export function datasetAssembler(deps: {
+  /** Pages of the index that one step stores. */
+  commitPages?: number;
   root: string;
   artifacts: ArtifactStore;
   verify: (c: SharedCounty) => Promise<void>;
@@ -797,10 +810,9 @@ export function datasetAssembler(deps: {
               const work = join(deps.root, "assembly-work", plan.fips);
               for (const commit of await readdir(work).catch(() => []))
                 if (commit !== plan.configCommit)
-                  await rm(join(work, commit, datasetId), {
-                    recursive: true,
-                    force: true,
-                  }).catch(() => {});
+                  await removeTree(join(work, commit, datasetId)).catch(
+                    () => {},
+                  );
             });
             job = freshJob(attempts, {
               runId: "asm-" + attempts,
@@ -836,7 +848,7 @@ export function datasetAssembler(deps: {
 
           const cleanup = () =>
             ctx.run("cleanup-assembly-scratch", () =>
-              rm(runDir, { recursive: true, force: true }).catch(() => {}),
+              removeTree(runDir).catch(() => {}),
             );
 
           const park = async (
@@ -1009,6 +1021,33 @@ export function datasetAssembler(deps: {
               "prepare-assemble",
               verifyOwner,
               async () => {
+                const checkIndex = async () =>
+                  verifyAssembledIndex(
+                    outDir,
+                    treePath,
+                    await loadStagedManifestMap(manifestPath),
+                  );
+                // The CLI renames its finished result to output/. So what an
+                // earlier start of this step left there is complete, unless
+                // the machine went down since and lost a part of it. Only the
+                // CLI can say that a result without records is right.
+                const names = await readdir(runDir);
+                if (names.includes("output")) {
+                  const made = await checkIndex().catch(() => undefined);
+                  if (
+                    made?.count &&
+                    made.count === (await countAssembledZips(outDir)) &&
+                    (await lstat(join(outDir, "index.jsonl"))).mtimeMs >
+                      Date.now() - os.uptime() * 1000
+                  )
+                    return made;
+                  await removeTree(outDir);
+                }
+                // A CLI that outlived a killed node may still write to its own.
+                for (const name of names)
+                  if (name.startsWith(".assemble-"))
+                    await removeTree(join(runDir, name)).catch(() => {});
+
                 const { cli } = await deps.resolve();
                 const pinned = pinnedCli(cli, plan.configCommit);
                 const { params: asmParams, timeoutMs } = resolveAssemblyConfig(
@@ -1036,7 +1075,6 @@ export function datasetAssembler(deps: {
                   await writeJson(paramsPath, asmParams);
                   args.push("--params", paramsPath);
                 }
-                await rm(outDir, { recursive: true, force: true });
                 const res = await pinned(args, timeoutMs + 60000);
                 if (!res.ok)
                   throw Error(
@@ -1048,18 +1086,12 @@ export function datasetAssembler(deps: {
                   { datasetId, assemble, sources },
                   snapshotCounts,
                 );
-                const indexIntegrity = await verifyAssembledIndex(
-                  outDir,
-                  treePath,
-                  count,
-                  await loadStagedManifestMap(manifestPath),
-                );
-                return {
-                  count,
-                  indexSha256: indexIntegrity.sha256,
-                  indexBytes: indexIntegrity.bytes,
-                  pageRoot: indexIntegrity.pageRoot,
-                };
+                const made = await checkIndex();
+                if (made.count !== count)
+                  throw Error(
+                    `Assembly index count mismatch: declared ${count}, found ${made.count}`,
+                  );
+                return made;
               },
             );
             if (asmRes.outcome === "aborted") return;
@@ -1101,30 +1133,48 @@ export function datasetAssembler(deps: {
                       abs: string;
                       bytes: number;
                     };
-                let page: Awaited<ReturnType<typeof readIndexLinesPage>>;
-                const staged: StagedCommitItem[] = [];
+                const page = {
+                  records: [] as AssemblyIndexRecord[],
+                  nextByteOffset: job!.commitOffset,
+                  eof: false,
+                };
+                let staged: StagedCommitItem[];
                 let consumed = false;
                 try {
-                  const pageMerkle =
-                    job!.pageRoot &&
+                  const root =
                     job!.committedRecords % PAGE_SIZE === 0 &&
                     (job!.declaredCount ?? 0) > 0
-                      ? {
-                          treePath,
-                          pageIdx: job!.committedRecords / PAGE_SIZE,
-                          root: job!.pageRoot,
-                        }
+                      ? job!.pageRoot
                       : undefined;
-                  page = await readIndexLinesPage(
-                    join(outDir, "index.jsonl"),
-                    job!.commitOffset,
-                    PAGE_SIZE,
-                    {
-                      bytes: job!.indexBytes,
-                      pageMerkle,
-                      indexSha256: job!.indexSha256,
-                    },
-                  );
+                  const tree = root && (await readPageTree(treePath));
+                  // After a failure one page at a time, so that those before a
+                  // damaged ZIP are stored.
+                  const pages = deps.commitPages ?? COMMIT_PAGES;
+                  const most = PAGE_SIZE * (job!.commitRetries ? 1 : pages);
+                  while (!page.eof && page.records.length < most) {
+                    const { records: read, ...position } =
+                      await readIndexLinesPage(
+                        join(outDir, "index.jsonl"),
+                        page.nextByteOffset,
+                        tree ? PAGE_SIZE : most,
+                        {
+                          bytes: job!.indexBytes,
+                          pageMerkle: tree
+                            ? {
+                                tree,
+                                pageIdx:
+                                  (job!.committedRecords +
+                                    page.records.length) /
+                                  PAGE_SIZE,
+                                root: root!,
+                              }
+                            : undefined,
+                          indexSha256: job!.indexSha256,
+                        },
+                      );
+                    page.records.push(...read);
+                    Object.assign(page, position);
+                  }
                   if (
                     page.eof &&
                     job!.committedRecords + page.records.length !==
@@ -1133,29 +1183,33 @@ export function datasetAssembler(deps: {
                     throw Error(
                       `Committed record count ${job!.committedRecords + page.records.length} does not match declared ${job!.declaredCount}`,
                     );
-                  for (const rec of page.records) {
-                    // Stored before a crash or by an older version. Its
-                    // transforms may have finished and deleted the ZIP since,
-                    // so skip without bringing the ZIP back.
-                    if (
-                      db
-                        .$count(
-                          records,
-                          and(
-                            is(records.datasetId, datasetId),
-                            is(records.configCommit, plan.configCommit),
-                            is(records.recordKey, rec.record_key),
+                  // Stored before a crash or by an older version. Its
+                  // transforms may have finished and deleted the ZIP since,
+                  // so skip without bringing the ZIP back.
+                  const known = new Set(
+                    db
+                      .select({ key: records.recordKey })
+                      .from(records)
+                      .where(
+                        and(
+                          is(records.datasetId, datasetId),
+                          is(records.configCommit, plan.configCommit),
+                          inArray(
+                            records.recordKey,
+                            page.records.map((rec) => rec.record_key),
                           ),
-                        )
-                        .sync()
-                    ) {
-                      assertAssemblyArchivePath(rec);
-                      continue;
-                    }
+                        ),
+                      )
+                      .all()
+                      .map((row) => row.key),
+                  );
+                  const find = async (
+                    rec: AssemblyIndexRecord,
+                  ): Promise<StagedCommitItem> => {
                     try {
                       const { path: abs, bytes } =
                         await resolveConfinedAssemblyFile(outDir, rec);
-                      staged.push({ rec, kind: "file", abs, bytes });
+                      return { rec, kind: "file", abs, bytes };
                     } catch (e) {
                       if ((e as NodeJS.ErrnoException).code !== "ENOENT")
                         throw e;
@@ -1172,57 +1226,69 @@ export function datasetAssembler(deps: {
                         });
                       if (!stored) throw e;
                       if (stored.sha256 !== rec.archive_sha256)
-                        return {
-                          permanentError:
-                            "Stored assembly archive SHA-256 mismatch for " +
+                        throw new ArtifactIntegrityError(
+                          "Stored assembly archive SHA-256 mismatch for " +
                             rec.archive,
-                        };
+                        );
                       consumed = true;
-                      staged.push({ rec, kind: "stored", archive: stored });
+                      return { rec, kind: "stored", archive: stored };
                     }
-                  }
+                  };
+                  const found = await Promise.allSettled(
+                    page.records.flatMap((rec) => {
+                      if (!known.has(rec.record_key))
+                        return storing.run(() => find(rec));
+                      assertAssemblyArchivePath(rec);
+                      return [];
+                    }),
+                  );
+                  staged = found.map((item) => {
+                    if (item.status === "rejected") throw item.reason;
+                    return item.value;
+                  });
                 } catch (e) {
                   if (e instanceof ArtifactIntegrityError)
                     return { permanentError: errText(e) };
                   return { scratchError: errText(e), consumed };
                 }
 
-                // All at once: each waits for the disk several times.
-                const puts = await Promise.allSettled(
-                  staged.map(async (item) => {
-                    await checkOwner();
-                    const { rec } = item;
-                    const identity = {
-                      configCommit: joinedBy,
-                      datasetId,
-                      runId,
-                      recordKey: rec.record_key,
-                    };
-                    let archive: StorageArchiveRef;
-                    if (item.kind === "stored") archive = item.archive;
-                    else {
-                      ({ archive } = await deps.artifacts.putAssembledArchive(
-                        { fips: plan.fips, ...identity },
-                        item.abs,
-                        { sha256: rec.archive_sha256, bytes: item.bytes },
-                        { consume: true, label: "assembled archive" },
-                      ));
-                      consumed = true;
-                    }
-                    return {
-                      archiveId: assembledArchiveKey({
-                        fips: plan.fips,
-                        ...identity,
-                      }),
-                      kind: "assembled" as const,
+                const store = async (item: StagedCommitItem) => {
+                  await checkOwner();
+                  const { rec } = item;
+                  const identity = {
+                    configCommit: joinedBy,
+                    datasetId,
+                    runId,
+                    recordKey: rec.record_key,
+                  };
+                  let archive: StorageArchiveRef;
+                  if (item.kind === "stored") archive = item.archive;
+                  else {
+                    ({ archive } = await deps.artifacts.putAssembledArchive(
+                      { fips: plan.fips, ...identity },
+                      item.abs,
+                      { sha256: rec.archive_sha256, bytes: item.bytes },
+                      { consume: true, label: "assembled archive" },
+                    ));
+                    consumed = true;
+                  }
+                  return {
+                    archiveId: assembledArchiveKey({
+                      fips: plan.fips,
                       ...identity,
-                      configCommit: plan.configCommit,
-                      location: archive.location,
-                      sha256: archive.sha256,
-                      bytes: archive.bytes,
-                      registeredAt: storedAt,
-                    };
-                  }),
+                    }),
+                    kind: "assembled" as const,
+                    ...identity,
+                    configCommit: plan.configCommit,
+                    location: archive.location,
+                    sha256: archive.sha256,
+                    bytes: archive.bytes,
+                    registeredAt: storedAt,
+                  };
+                };
+                // Several at once: each waits for the disk several times.
+                const puts = await Promise.allSettled(
+                  staged.map((item) => storing.run(() => store(item))),
                 );
                 const joined = puts.flatMap((put) =>
                   put.status === "fulfilled" ? [put.value] : [],

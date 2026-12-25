@@ -350,6 +350,7 @@ test("orders the queue and trusts GitHub about merges", () => {
     countyTitle: id.toUpperCase(),
     group: "Tax",
     dryRun: false,
+    paused: false,
     schedule,
     status,
     outputs: 130,
@@ -384,6 +385,8 @@ test("orders the queue and trusts GitHub about merges", () => {
     group("g", done, { carBytes: null }),
     // Its retry is due, its schedule is not.
     group("h", { ...done, stage: "failed", nextRetryAt: T - 1 }),
+    // Due, but its county has paused it.
+    group("i", { ...due, stage: "failed", nextRetryAt: 5 }, { paused: true }),
   ];
   const see = (draining: boolean) =>
     groupsOf({
@@ -409,6 +412,7 @@ test("orders the queue and trusts GitHub about merges", () => {
       ["f", "review", null, null, 0],
       ["g", "waiting", null, null, 0],
       ["h", "failed", 3, null, 0],
+      ["i", "paused", null, null, 0],
     ],
   );
   assert.deepEqual(

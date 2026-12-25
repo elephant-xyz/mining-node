@@ -143,7 +143,11 @@ for (const healthy of [true, false]) {
   );
 }
 
-import { nodeUpdater, platformCheckId } from "../src/updates.ts";
+import {
+  nodeUpdater,
+  platformCheckId,
+  runningVersion,
+} from "../src/updates.ts";
 import type { ObjectContext, VirtualObject } from "@restatedev/restate-sdk";
 test("Restate reports platform failures safely and throttles only checks of the same feed", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => {
@@ -184,6 +188,17 @@ test("Restate reports platform failures safely and throttles only checks of the 
   assert.equal(await version(), "9.9.9");
   await object.platform(ctx, { ...cfg, publicKey: "changed" });
   assert.equal(await version(), undefined);
+
+  // The release before may have to end a check that this one begins right after
+  // the update, so both skip it for the same time.
+  const calls = fetch.mock.callCount();
+  state.set("platform", {
+    checkedAt: 1000000,
+    checkId: "of the release before",
+    version: runningVersion,
+  });
+  await object.platform(ctx, cfg);
+  assert.equal(fetch.mock.callCount(), calls);
 });
 
 test("the release build signs the exact application archive accepted by the updater", async (t) => {

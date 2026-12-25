@@ -188,6 +188,12 @@ const publish = z.strictObject({
     .describe(
       "By data group: the CID of another publisher's group on Atlas to replace. Any other CID is refused",
     ),
+  pausedGroups: z
+    .array(dataGroupName)
+    .optional()
+    .describe(
+      "Data groups that are not published now. Their records are still mined",
+    ),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
   // Record identities belong to the pinned county manifest.
   carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
@@ -411,13 +417,17 @@ const source = z
     const { dataGroups, prepare, publish } = county;
     if (publish?.enabled && (dataGroups || prepare))
       publish.schedule ??= { cron: "0 * * * *", timeZone: "UTC" };
-    for (const group of Object.keys(publish?.replaceGroups ?? {}))
-      if (!dataGroups?.includes(group))
-        ctx.addIssue({
-          code: "custom",
-          path: ["publish", "replaceGroups", group],
-          message: `${group} is not in dataGroups`,
-        });
+    for (const [setting, groups] of [
+      ["replaceGroups", Object.keys(publish?.replaceGroups ?? {})],
+      ["pausedGroups", publish?.pausedGroups ?? []],
+    ] as const)
+      for (const group of groups)
+        if (!dataGroups?.includes(group))
+          ctx.addIssue({
+            code: "custom",
+            path: ["publish", setting, group],
+            message: `${group} is not in dataGroups`,
+          });
     if (dataGroups) {
       if (
         new Set(dataGroups.map((g) => g.toLowerCase())).size !==

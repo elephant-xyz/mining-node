@@ -698,8 +698,9 @@ To verify a few public parcels with the scheduler, configure `verification_ids` 
   - `artifacts/v1/<fips>/<configCommit>/datasets/<datasetId>/a-<hash>.zip` — assembled dataset archives (deleted automatically once every downstream transform has completed or skipped it).
   - `artifacts/v1/<fips>/<configCommit>/transforms/<datasetId>/<transformId>/t-<hash>.zip` — durable validated transform outputs retained for canonical publication (never deleted with the inputs).
 - **Persistent local publisher catalog:** `data/publish-shared/<fips>/<groupKey>/` stores `catalog.sqlite`, build outputs under `out/`, a `cars/` cache for groups with incremental publishing, and any one-time adopted `legacy-validated/` files. Keep this directory on persistent local storage and transfer it with the county.
+- **Old versions among adopted files:** a publisher before this one can have published a record that the node has since made again. For a group without an identity in `publication_identities`, both stay in the CAR. If you know which records those are, list them in `replaced-legacy.json` in the group's directory, as `{"<name in legacy-validated/>": "<slot id of the newer version>"}`. Once the newer version is on Atlas, the next CARs leave the old one out. All other adopted files stay in, and every ZIP stays on disk. To put an old one back, remove its entry. The file has no effect in a group with an identity. If the group gets one later, the node refuses to publish because the left out records are missing, and deletes nothing.
 - **County database:** `data/counties/<fips>.sqlite` holds the rows still to fetch, every fetched record with its readers, and each source's progress. Keep it on persistent local storage and transfer it with the county: it is what prevents fetching the same record twice.
-- **Scratch files:** `data/transform-work/` (also used while listing and fetching) and `data/assembly-work/` hold files of work in progress. They are removed when that work ends; what a crash leaves behind is garbage-collected.
+- **Scratch files:** `data/transform-work/` (also used while listing and fetching) and `data/assembly-work/` hold files of work in progress. They are removed when that work ends; what a crash leaves behind is garbage-collected. A finished split of a bulk file is used again after a restart; an unfinished one starts again.
 - **Earlier releases** kept fetch progress in `data/prepare-sources/<entry>/<sourceId>/<configCommit>/`. Those files are no longer written or read by the source workers; leave them in place as the backup of that progress.
 - **Reader-based cleanup:** The county database lists every planned reader of an input ZIP (`assemble:<datasetId>` or `transform:<datasetId>:<transformId>`) in `steps`. Once all of them have completed or skipped it, the node checks active ownership and the exact location, hash and size, then deletes the ZIP. A failed deletion is retried with exponential backoff and explained in `cleanup_error` and `cleanup_retry_at` of the `records` table.
 - **Owner transfer:** Stop the county and drain the old owner, advance `generation` in `progress/owners/<county>.json` and the county's file, move `data/counties/<fips>.sqlite` and `data/publish-shared/<fips>/<groupKey>/` (plus Restate state if preserving pacing/retry state) and that file to the new owner, then start it on the new node. Stop the old node before copying the database, and copy any `-wal` file next to it too. The publisher blocks if the database is older than what it already published.
@@ -804,6 +805,23 @@ Once a live build has passed every check, its CAR is the original of all records
 
 Dry runs, verification drafts and nodes with `garbageCollection` off or in `dryRun` delete no ZIPs. Groups without record keys also keep theirs.
 
+To free the space of a large CAR for a while, pause its group in the county's file:
+
+```yaml
+publish:
+  pausedGroups: [Mortgage]
+```
+
+Mining goes on, and the validated ZIPs wait for the next build. The node does not build, upload, propose or pack this group. Other groups of the county are published as before.
+
+To take the CAR away:
+
+1. Check that all of it is on Filebase and that you can restore the same file.
+2. `apply` the county's file and wait until no build, upload or clean-up of this group runs.
+3. Delete `cars/<cid>.car`. A file in `out/` can be a second link to it. The space is free only when both are gone.
+
+Put the same file back in `cars/` before you remove the setting and `apply` the file again. Otherwise the next build downloads it. That takes a build slot, for up to an hour per gateway, which can be too short for a CAR of 50 GB. Before a rollback to a release that does not know the setting, remove it and `apply` too.
+
 For groups with record keys, `allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. For groups without record keys, `allowReplace` drops those records: every build has only this node's records. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
 
 ```yaml
@@ -817,7 +835,9 @@ The new group then has only this node's records, plus any that an earlier `allow
 
 Keep `catalog.sqlite`, the `cars/` directory and pending inputs together across restarts and ownership transfers. The newest CAR can hold records that exist nowhere else, and the catalog says which ones. By default the publisher deletes superseded CARs as soon as a newer one is checked. Set `previousCarDays` above zero to keep them for that many days. The publisher does this under its group lock, separately from the scheduled sweep. Until a group has its first such CAR, an exact merged Atlas snapshot with a verified local CAR and no unresolved proposal authorizes retirement of its ZIPs. Original legacy `publish-runs/.../validated/` inputs stay available to legacy publishers until no legacy county references them and garbage collection reclaims the adopted directory after `adoptedLegacyHours` (or indefinitely when `adoptedLegacyHours: null`).
 
-Between builds, `cars/` holds each uploaded CAR as `<cid>.<hash>.car.zst`. Most shrink to about a third. A CAR that would stay above 80 % of its size, like those of mortgages, is left as it is. The node packs one CAR at a time in a process with a low priority, usually within minutes of the upload. Right after an update from a release that cannot read packed CARs, it waits an hour. The original goes only after the packed copy is on the disk and has given the same bytes back. From elephant-cli 2.20 on, a build reads its packed base directly, so the unpacked base takes no space. With an older one, or for a group whose catalog has no newest CAR yet, it unpacks the base first. It keeps `criticalWatermarkGB` free while it does, and needs space for the unpacked base and the new CAR together. `packCars: false` stops the packing. Packed CARs are still read. Before you start a release that does not know `.car.zst` files, unpack them all: see [Packed CARs](docs/updates.md#packed-cars).
+From elephant-cli 2.21 on, a build writes its CAR compressed (`hash --compress-car`), so the disk never has to hold all of it. `out/<county>-<group>.car` and `cars/<cid>.car` are then zstd files, and all commands of the CLI read them. Such a file stays as it is until it is replaced.
+
+A CAR that an older CLI built, or that came from a gateway, is packed between builds. Once it was uploaded, `cars/` holds it as `<cid>.<hash>.car.zst`. Most shrink to about a third. A CAR that would stay above 80 % of its size, like those of mortgages, is left as it is. The node packs one CAR at a time in a process with a low priority, usually within minutes of the upload. Right after an update from a release that cannot read packed CARs, it waits an hour. The original goes only after the packed copy is on the disk and has given the same bytes back. From elephant-cli 2.20 on, a build reads its packed base directly, so the unpacked base takes no space. With an older one, or for a group whose catalog has no newest CAR yet, it unpacks the base first. It keeps `criticalWatermarkGB` free while it does, and needs space for the unpacked base and the new CAR together. `packCars: false` stops both the compressed builds and the packing. Compressed CARs are still read. Before you start a release that does not know `.car.zst` files, unpack them all: see [Packed CARs](docs/updates.md#packed-cars).
 
 After a live identity-based build, changing or removing that manifest key or switching Atlas destinations requires a migration. A rollback must retain the same record key and a compatible CLI. After a change of the pin the publisher reads the county's list of outputs again, and the newest output of each record counts, whichever version made it. If a changed output's ZIP is missing, the publisher blocks. Restore the exact archive or make the record again before retrying. Test identity choices in a dry run before enabling live publication.
 

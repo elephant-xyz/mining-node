@@ -817,6 +817,14 @@
             },
             "additionalProperties": { "type": "string", "minLength": 1 }
           },
+          "pausedGroups": {
+            "description": "Data groups that are not published now. Their records are still mined",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(?=.{1,63}$)[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)*$"
+            }
+          },
           "timeoutMs": {
             "default": 300000,
             "type": "integer",

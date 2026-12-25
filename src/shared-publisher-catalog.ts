@@ -351,9 +351,11 @@ function parseWork(row: WorkRow): CatalogWork {
 
 export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
+  private readonly newer: Record<string, string>;
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, newer: Record<string, string>) {
     this.db = db;
+    this.newer = newer;
   }
 
   static async open(
@@ -361,6 +363,8 @@ export class SharedPublisherCatalog {
     options?: {
       createIfMissing?: boolean;
       expected?: ExpectedCatalogProgress;
+      /** The slot of the newer version of an adopted ZIP, by the ZIP's name. */
+      newer?: Record<string, string>;
     },
   ): Promise<SharedPublisherCatalog | null> {
     const createIfMissing = options?.createIfMissing ?? true;
@@ -452,7 +456,7 @@ export class SharedPublisherCatalog {
       wrapSqliteError(e);
     }
 
-    const catalog = new SharedPublisherCatalog(db);
+    const catalog = new SharedPublisherCatalog(db, options?.newer ?? {});
     try {
       if (createIfMissing) await catalog.recoverPendingOp();
       if (expected) catalog.verifyExpectedProgress(expected);
@@ -869,6 +873,22 @@ export class SharedPublisherCatalog {
 
   legacyRecordsCount(): number {
     return this.count("SELECT COUNT(*) AS c FROM legacy_records");
+  }
+
+  /**
+   * The adopted ZIPs that the next CAR leaves out: Atlas has a newer version.
+   * They still count as published. Otherwise a later merge into a CAR would
+   * take them as new and put the old version back.
+   */
+  private replacedLegacy() {
+    const isPublished = this.db.prepare(
+      "SELECT 1 FROM slots WHERE slot_id = ? AND published_work_id IS NOT NULL",
+    );
+    return new Set(
+      Object.keys(this.newer).filter((name) =>
+        isPublished.get(this.newer[name]),
+      ),
+    );
   }
 
   private verifyExpectedProgress(expected: ExpectedCatalogProgress) {
@@ -1363,9 +1383,9 @@ export class SharedPublisherCatalog {
             .prepare(
               `INSERT OR REPLACE INTO attempts
                  (cid, snapshot_hash, config_commit, slot_count, changed_count, created_at)
-               SELECT ?1, ?2, ?3,
+               SELECT ?1, ?2, ?3, COALESCE(?6,
                  (SELECT COUNT(*) FROM attempt_slots WHERE cid = ?1) +
-                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1), ?4, ?5`,
+                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1)), ?4, ?5`,
             )
             .run(
               op.meta.cid,
@@ -1373,6 +1393,9 @@ export class SharedPublisherCatalog {
               op.meta.configCommit ?? null,
               op.meta.changedCount,
               op.createdAt,
+              // Without the replaced adopted ZIPs, but also without what the
+              // new CAR inherits.
+              op.inherit ? null : op.meta.slotCount,
             );
           this.setOp(null);
         });
@@ -1716,6 +1739,7 @@ export class SharedPublisherCatalog {
       },
     );
 
+    const replaced = this.replacedLegacy();
     await this.forEachKeysetChunk<{
       name: string;
       sha256: string;
@@ -1732,6 +1756,7 @@ export class SharedPublisherCatalog {
       (r) => r.name,
       (rows) => {
         for (const row of rows) {
+          if (replaced.has(row.name)) continue;
           hash.update(
             JSON.stringify(["legacy", row.name, row.sha256, row.bytes]) + "\n",
           );
@@ -1797,6 +1822,7 @@ export class SharedPublisherCatalog {
     mode: InputMode = "effective",
     concurrency = 1,
   ): Promise<void> {
+    const replaced = this.replacedLegacy();
     await this.forEachKeysetChunk<{
       name: string;
       sha256: string;
@@ -1811,7 +1837,8 @@ export class SharedPublisherCatalog {
       READ_CHUNK_SIZE,
       (r) => r.name,
       async (rows) => {
-        await runBounded(rows, concurrency, (row) =>
+        const kept = rows.filter((row) => !replaced.has(row.name));
+        await runBounded(kept, concurrency, (row) =>
           fn(row.name, { sha256: row.sha256, bytes: row.bytes }),
         );
       },

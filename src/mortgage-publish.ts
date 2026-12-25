@@ -20,6 +20,7 @@ import {
   publicationStorage,
   type PublicationStorage,
 } from "./build-space.ts";
+import { removeTree } from "./remove-tree.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -89,9 +90,10 @@ export function elephantCli(binary: string): Cli {
     }
     let stdout: string;
     let child: ChildProcess | undefined;
-    // The next node uploads the file again, and must not do so beside this one.
+    // The next node starts these again, and must not do so beside this one.
     const stop = () => child?.kill("SIGKILL");
-    if (args[0] === "upload") process.once("exit", stop);
+    if (args[0] === "upload" || args[1] === "assemble")
+      process.once("exit", stop);
     try {
       const running = run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
@@ -149,25 +151,38 @@ export function elephantCli(binary: string): Cli {
   };
 }
 
-/** Lets the CLI refuse a build that would not leave the reserve free. */
+/**
+ * Lets the CLI refuse a build that would not leave the reserve free, and write
+ * the CAR compressed, so that the disk never has to hold all of it.
+ */
 export function keepFree(
   cli: Cli,
-  { reserveGB = publicationStorage().reserveGB, signal }: PublicationStorage,
+  {
+    reserveGB = publicationStorage().reserveGB,
+    packCars = true,
+    signal,
+  }: PublicationStorage,
 ): Cli {
   return async (args, ...rest) => {
     if (args[0] !== "hash" && args[0] !== "export-tables")
       return cli(args, ...rest);
-    signal?.throwIfAborted();
-    const bytes = String(Math.ceil(reserveGB * 1e9));
-    const result = await cli([...args, "--keep-free", bytes], ...rest).catch(
-      (e) => {
-        // A publish in progress keeps its CLI, which can be older than 2.18.
-        if (!String(e).includes("unexpected argument '--keep-free'")) throw e;
-        return cli(args, ...rest);
-      },
-    );
-    throwIfNoSpace(result.report);
-    return result;
+    let options = [["--keep-free", String(Math.ceil(reserveGB * 1e9))]];
+    if (args[0] === "hash" && packCars) options.unshift(["--compress-car"]);
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        const result = await cli([...args, ...options.flat()], ...rest);
+        throwIfNoSpace(result.report);
+        return result;
+      } catch (e) {
+        // A publish in progress keeps its CLI, which can be older than an option.
+        const known = options.filter(
+          ([name]) => !String(e).includes(`unexpected argument '${name}'`),
+        );
+        if (known.length === options.length) throw e;
+        options = known;
+      }
+    }
   };
 }
 
@@ -915,7 +930,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   const out = join(o.work, "out");
   const county = join(o.work, "county");
   await rm(out, { recursive: true, force: true });
-  await rm(county, { recursive: true, force: true });
+  await removeTree(county);
   await mkdir(county, { recursive: true });
   const summary: Summary = {
     documents: progress.plan.keys.length,
