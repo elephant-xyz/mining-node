@@ -1956,20 +1956,29 @@ export class SharedPublisherCatalog {
 
 type CountInput = { work: string; expected: ExpectedCatalogProgress };
 
+let lastCount: Promise<unknown> = Promise.resolve();
+
 /**
  * `minedCounts` in a thread of its own. It reads all slots, and every heartbeat
  * asks for every group: on the main thread that held up the downloads.
+ * One count at a time, because each thread takes about 90 MiB.
  */
-export const countMined = (work: string, expected: ExpectedCatalogProgress) =>
-  new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
-    const countMined: CountInput = { work, expected };
-    const worker = new Worker(new URL(import.meta.url), {
-      workerData: { countMined },
-    });
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", () => reject(Error("The count was stopped")));
-  });
+export function countMined(work: string, expected: ExpectedCatalogProgress) {
+  const countMined: CountInput = { work, expected };
+  const count = lastCount.then(
+    () =>
+      new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: { countMined },
+        });
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", () => reject(Error("The count was stopped")));
+      }),
+  );
+  lastCount = count.catch(() => {});
+  return count;
+}
 
 if (!isMainThread && workerData?.countMined) {
   const { work, expected }: CountInput = workerData.countMined;
@@ -1977,9 +1986,11 @@ if (!isMainThread && workerData?.countMined) {
     createIfMissing: false,
     expected,
   });
+  let counts: CatalogMinedCounts | undefined;
   try {
-    parentPort!.postMessage(await catalog?.minedCounts());
+    counts = await catalog?.minedCounts();
   } finally {
     catalog?.close();
   }
+  parentPort!.postMessage(counts);
 }
