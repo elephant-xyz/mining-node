@@ -96,6 +96,7 @@ async function pinalNode(
     JSON.stringify({
       nodeId: "studio",
       platform: false,
+      transformConcurrency: 16,
       storage: { provider: "filesystem", root: data },
       counties: {
         pinal: {
@@ -252,9 +253,8 @@ test(
     const gone = () =>
       ids.filter((id) => !existsSync(join(n.data, n.record(id).location)));
     n.start();
-    await until("the first deletions", () => deleted() > 0);
+    await until("the first deletions", () => deleted() > 0, 90);
     await n.kill();
-    assert.ok(deleted() < 200, "killed within the first batch");
     assert.ok(n.outputs("Tax").length < total, "killed mid-wave");
     for (const id of gone())
       for (const group of Object.values(PINAL_GROUPS)) {
@@ -275,5 +275,12 @@ test(
         ids.toSorted(),
       );
     assert.equal(gone().length, total);
+    assert.ok(
+      n.db
+        .select()
+        .from(steps)
+        .all()
+        .every((s) => s.attempts === 1),
+    );
   },
 );

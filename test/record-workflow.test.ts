@@ -1308,9 +1308,16 @@ test("recordConcurrency sets how many records of a county are in work", async (t
       most ||= rows.size;
     });
     let most = 0;
-    const n = await pinal(t, cli, undefined, undefined, undefined, {
-      recordConcurrency,
-    });
+    const n = await pinal(
+      t,
+      cli,
+      undefined,
+      { transformConcurrency: false },
+      undefined,
+      { recordConcurrency },
+    );
+    // Running work is compared with the stored county, so no default may show.
+    assert.equal(n.c.recordConcurrency, recordConcurrency);
     await n.seed(Array.from({ length: 50 }, (_, i) => "P-" + i));
     await n.drain();
     assert.equal(most, expected);

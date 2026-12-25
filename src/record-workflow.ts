@@ -75,8 +75,8 @@ const IDLE_MS = 60000;
  */
 export const DRAIN_CONCURRENCY = 16;
 /**
- * Records processed per Restate turn before yielding and self-continuing, more
- * if many are in work. Also the input ZIPs deleted in one batch.
+ * Records processed per Restate turn before yielding and self-continuing. Also
+ * how many input ZIPs a wave leaves before it deletes them.
  */
 export const DRAIN_WAVE_RECORDS = 200;
 const MAX_DRAIN_TURNS = 100;
@@ -1074,7 +1074,8 @@ export function recordWorkflow(deps: Deps) {
 }
 
 /**
- * Processes up to `maxRecords` ready records in-process using a bounded
+ * Processes up to `atLeast` ready records, or more if the county has many in
+ * work at once, in-process using a bounded
  * concurrency pool, avoiding per-record Restate workflow overhead.
  * Crash recovery relies on SQLite (`records.runs`, `steps`, `publications`)
  * and idempotent `putTransformOutput` / `deleteInput`. Input ZIPs go in batches
@@ -1085,11 +1086,13 @@ async function drainWave(
   db: CountyDb,
   input: FeederInput,
   now: number,
-  maxRecords: number,
+  atLeast: number,
   signal?: AbortSignal,
 ) {
   const { c, plan } = input;
   const inWork = c.recordConcurrency ?? DRAIN_CONCURRENCY;
+  // While the last records of a wave finish, their places stay empty.
+  const maxRecords = Math.max(atLeast, 12 * (c.recordConcurrency ?? 0));
   const verify = () => deps.verify(c);
   const began = Date.now();
   const stamp = () => now + (Date.now() - began);
@@ -1196,7 +1199,8 @@ async function drainWave(
         ? inWork
         : maxRecords - laneStarted[lane];
     // Few OCR transforms run at once, so more records would only wait there.
-    const places = lane === "ocr" ? DRAIN_CONCURRENCY : inWork;
+    const places =
+      lane === "ocr" ? Math.min(inWork, DRAIN_CONCURRENCY) : inWork;
     return Math.min(places - laneCount[lane], budget);
   };
 
@@ -1410,11 +1414,6 @@ export function recordFeeder(
           if (!started) return;
           const { c, plan, db } = started;
           let { idleUntil } = started;
-          // While the last ones of a wave finish, their places stay empty.
-          const waveRecords = Math.max(
-            DRAIN_WAVE_RECORDS,
-            12 * (c.recordConcurrency ?? 0),
-          );
           let totalProcessed = 0;
           let stop = false;
           let turn = 0;
@@ -1427,19 +1426,26 @@ export function recordFeeder(
                 db,
                 { c, plan },
                 now,
-                waveRecords - totalProcessed,
+                DRAIN_WAVE_RECORDS - totalProcessed,
                 signal,
               ),
             );
             totalProcessed += wave.processed;
             stop = wave.stop;
             if (wave.processed > 0) idleUntil = now + IDLE_MS;
-            if (stop || totalProcessed >= waveRecords || now >= idleUntil)
+            if (
+              stop ||
+              totalProcessed >= DRAIN_WAVE_RECORDS ||
+              now >= idleUntil
+            )
               break;
             await ctx.sleep(POLL_MS);
           }
           ctx.set("idleUntil", idleUntil);
-          if (stop || (totalProcessed < waveRecords && turn < MAX_DRAIN_TURNS))
+          if (
+            stop ||
+            (totalProcessed < DRAIN_WAVE_RECORDS && turn < MAX_DRAIN_TURNS)
+          )
             return;
           ctx.set("resumeSent", await ctx.date.now());
           ctx.objectSendClient(self, ctx.key).drain({ c, plan, resumed: true });
