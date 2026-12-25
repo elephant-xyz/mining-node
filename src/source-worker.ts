@@ -25,6 +25,7 @@ import {
   type SiteStop,
 } from "./cli-prepare.ts";
 import { isCanonicalProxyUrl, resolveSourceConfig } from "./config.ts";
+import { isActive } from "./config-change.ts";
 import {
   countyMigrated,
   isCurrentVersion,
@@ -406,21 +407,24 @@ export function sourceWorker(
     };
     let loaded = false;
     let isRetry: boolean | undefined;
-    const mine = and(
-      eq(sources.sourceId, sourceId),
-      eq(sources.configCommit, configCommit),
-    );
-    let hasProgress = false;
     /**
      * Whether no change of the configuration came in between, not even one that
      * was taken back. Such a change moves the requests, and the progress last.
      * The turn must not take that for finished work, nor save what it knew.
      */
     const isCurrent = (db: Pick<CountyDb, "select">) => {
-      const row = db.select().from(sources).where(mine).get();
+      const rows = db
+        .select()
+        .from(sources)
+        .where(
+          and(eq(sources.sourceId, sourceId), isActive(sources.configCommit)),
+        )
+        .all();
+      const own = rows.find((row) => row.configCommit === configCommit);
       return (
         isCurrentVersion(db, configCommit) &&
-        (row ? row.progress.movedAt === s.movedAt : !hasProgress)
+        // Only a source without any progress may start without.
+        (own ? own.progress.movedAt === s.movedAt : !rows.length)
       );
     };
     const saveProgress = async (newList?: Run) => {
@@ -451,7 +455,6 @@ export function sourceWorker(
           );
           if (saved && newList) await dropOldLists(db, newList);
         });
-      hasProgress = loaded;
       ctx.set("status", s);
     };
     let retryMs = c.retryMs;
@@ -479,7 +482,12 @@ export function sourceWorker(
           .db(plan.fips)
           .select({ progress: sources.progress })
           .from(sources)
-          .where(mine)
+          .where(
+            and(
+              eq(sources.sourceId, sourceId),
+              eq(sources.configCommit, configCommit),
+            ),
+          )
           .get()?.progress;
         if (!saved) return null;
         // Decided here, so another release that replays the turn takes the
@@ -489,7 +497,6 @@ export function sourceWorker(
       });
       Object.assign(s, { ...prior, ...s });
       loaded = true;
-      hasProgress = !!prior;
       const resolved = resolveSourceConfig(c, sourceId);
       retryMs = resolved.retryMs;
       if (resolved.proxy !== undefined) {

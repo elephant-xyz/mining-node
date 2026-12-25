@@ -64,7 +64,7 @@ const CHUNK = 250;
 const REPLACED = "replaced:";
 const replaced = (commit: string) => REPLACED + commit;
 // Commits are hex, so they all sort before it.
-const isActive = (commit: AnySQLiteColumn) => lt(commit, REPLACED);
+export const isActive = (commit: AnySQLiteColumn) => lt(commit, REPLACED);
 
 /** A range, since LIKE cannot use the index. */
 const isBulk = (runId: AnySQLiteColumn) =>

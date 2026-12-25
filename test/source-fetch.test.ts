@@ -1280,7 +1280,7 @@ for (const [what, before, change] of [
     },
   ],
 ] as const)
-  test(`a date is not skipped if the configuration ${what} during its turn`, async (t) => {
+  test(`a date is not skipped if the configuration ${what} before ${before}`, async (t) => {
     let turns = 0;
     const n = await dated(
       t,
@@ -1303,6 +1303,33 @@ for (const [what, before, change] of [
     }
     assert.deepEqual(n.fetched.toSorted(), ["a", "b", "first"]);
   });
+
+test("a turn that starts while the configuration is changing back does not take the source for new", async (t) => {
+  let change = false;
+  const n = await dated(
+    t,
+    { "2026-12-18": ["a"], "2026-12-19": ["b"], "2026-12-20": ["c"] },
+    { recent: { timeZone: "UTC", runAt: "02:00", lookbackDays: 1 } },
+    undefined,
+    {
+      beforeRun: async (_service, _key, name) => {
+        if (name !== "load-progress" || !change) return;
+        change = false;
+        await adopt(n, nextDated, datedPlan);
+        // No row has moved yet.
+        n.db.update(county).set({ configCommit: COMMIT_A }).run();
+      },
+    },
+  );
+  for (let i = 0; i < 3; i++) await n.advance();
+  n.h.advanceClock(2 * 86400000);
+  change = true;
+  for (let i = 0; i < 3; i++) await n.advance();
+  assert.equal(change, false);
+  await adopt(n, datedPlan, nextDated);
+  for (let i = 0; i < 4; i++) await n.advance();
+  assert.deepEqual(n.fetched.toSorted(), ["a", "b", "c"]);
+});
 
 test("a turn that outlives its configuration completes no source", async (t) => {
   let turns = 0;

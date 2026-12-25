@@ -3,8 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
-import { and, asc, eq, getTableName, inArray, max, sql } from "drizzle-orm";
+import { and, asc, eq, getTableName, inArray, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
@@ -1091,24 +1090,13 @@ test("work of the old version is refused before the first row moves", async (t) 
 
 test("a repeated switch keeps what a turn saves meanwhile", async (t) => {
   const db = await openTestCounty(t);
-  halfway(db);
-  let done = false;
-  const switched = adoptConfig(db, sacramento, sacramento, 1).finally(
-    () => (done = true),
-  );
-  const saved = () =>
-    workUnder(db, A).sources.map(({ progress }) => progress.list);
-  let turn = 0;
-  for (; !done; turn++) {
-    const list = "list-" + turn;
-    db.update(sources)
-      .set({ progress: sql`json_set(progress, '$.list', ${list})` })
-      .run();
-    await setImmediate();
-    assert.deepEqual(new Set(saved()), new Set([list]));
-  }
-  assert.ok(turn > 5, `only ${turn} turns`);
-  await switched;
+  setProgress(db, sacramento, "assessor", { list: "list-1" });
+  addRecord(db, sacramento, "assessor", "1");
+  db.delete(steps).run();
+  db.$client.exec(`CREATE TRIGGER turn BEFORE INSERT ON steps BEGIN
+    UPDATE sources SET progress = json_set(progress, '$.list', 'list-2'); END`);
+  await adoptConfig(db, sacramento, sacramento);
+  assert.equal(workUnder(db, A).sources[0].progress.list, "list-2");
 });
 
 /**
@@ -1267,6 +1255,25 @@ test("a switch that fails keeps the old plan, says why and is tried again", asyn
   tick(60001);
   assert.equal((await pass()).started.length, 3);
   assert.equal(workUnder(db, B).records.length, 3);
+});
+
+test("a switch that was cut off ends before the old settings come back", async (t) => {
+  const { db, pass, tick, configure, plan } = await nodeWithNewConfig(t);
+  halfway(db);
+  const before = workUnder(db, A);
+  db.$client
+    .exec(`CREATE TRIGGER crash BEFORE UPDATE OF config_commit ON sources
+    BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await pass()).county, /^config error: [^]*"sources"/);
+  assert.ok(workUnder(db, A).requests.length < before.requests.length);
+  db.$client.exec("DROP TRIGGER crash");
+
+  configure(1);
+  plan(sacramento);
+  tick(60001);
+  assert.deepEqual((await pass()).started, []);
+  assert.equal((await pass()).pinned, A);
+  assert.deepEqual(workUnder(db, A), before);
 });
 
 test("a long switch does not hold up the fleet, and nothing starts before it ends", async (t) => {

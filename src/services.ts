@@ -1556,7 +1556,11 @@ export function services(
                 counties[name] = error;
               };
               if (adopting?.fingerprint !== fingerprint) {
+                // A switch that has begun ends first. Else its rows stay under
+                // two versions, and no plan would find all of them.
+                const begun = adopting;
                 const planned = await ctx.run("plan:" + name, async () => {
+                  if (begun) return { ok: true as const, plan: begun.plan };
                   try {
                     const { cli } = await resolveSharedCli();
                     return {
@@ -1574,7 +1578,10 @@ export function services(
                   tryLater("plan error: " + planned.error.slice(0, 200));
                   continue;
                 }
-                adopting = { plan: planned.plan, fingerprint };
+                adopting = {
+                  plan: planned.plan,
+                  fingerprint: begun?.fingerprint ?? fingerprint,
+                };
                 ctx.set("adopting:" + name, adopting);
               }
               const next = adopting.plan;
@@ -1595,7 +1602,7 @@ export function services(
               }
               plan = next;
               ctx.clear("adopting:" + name);
-              ctx.set("plan:" + name, { plan, fingerprint });
+              ctx.set("plan:" + name, adopting);
               ctx.clear("planFailure:" + name);
               ctx.clear("after:dispatch:" + name);
               const afterPrefix = "after:source:" + name + "~";
@@ -1605,6 +1612,10 @@ export function services(
                 ctx.clear(
                   "after:publish:" + sharedPublisherKey(plan.fips, group),
                 );
+              if (adopting.fingerprint !== fingerprint) {
+                counties[name] = "switching to the new configuration";
+                continue;
+              }
             }
 
             const preflightError = await ctx.run(
