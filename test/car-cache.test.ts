@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { gzipSync, zstdCompressSync } from "node:zlib";
+import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   cacheCandidate,
   cachedCarIntact,
@@ -816,6 +816,27 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
       `${cid}.${sha(cid + body)}.car.zst`,
     ]);
   }
+});
+
+test("a large CAR is packed in frames that can be read one by one", async (t) => {
+  const work = await makeWork(t, "frames");
+  const cid = "baguframes";
+  const line = "parcel,2026\n";
+  const body = line.repeat(Math.ceil((2.5 * 2 ** 20) / line.length));
+  const { cli } = makeValidateCli(new Map([[body, cid]]));
+  await mkdir(join(work, "cars"));
+  await writeFile(join(work, "cars", `${cid}.car`), body);
+  await packCar(work, cid, join(work, "none"), cli);
+  const packed = await readFile(
+    join(work, "cars", `${cid}.${sha(cid + body)}.car.zst`),
+  );
+  const starts = [];
+  for (let at = 0; (at = packed.indexOf("28b52ffd", at, "hex")) >= 0; at += 4)
+    starts.push(at);
+  assert.equal(starts.length, 3);
+  const second = zstdDecompressSync(packed.subarray(starts[1], starts[2]));
+  assert.equal(second.toString(), body.slice(2 ** 20, 2 * 2 ** 20));
+  assert.equal(zstdDecompressSync(packed).toString(), body);
 });
 
 test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just once", async (t) => {

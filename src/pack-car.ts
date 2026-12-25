@@ -3,18 +3,21 @@
 // every CAR back before a release that cannot read packed ones is started.
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
+import { readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
+import { promisify } from "node:util";
+import { constants, createZstdDecompress, zstdCompress } from "node:zlib";
 import { fsyncDir } from "./artifact-store.ts";
 
 const CHUNK_BYTES = 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * CHUNK_BYTES;
 // Packing frees more than it takes, so it may use most of the reserve.
 export const PACK_MIN_FREE_BYTES = 2e9;
+
+const compress = promisify(zstdCompress);
 
 export async function freeDiskBytes(dir: string): Promise<number> {
   const st = await statfs(dir);
@@ -104,24 +107,21 @@ export async function readPacked(
 
 /** Writes a compressed copy to the disk and proves that it gives the same bytes. */
 async function pack(car: string, path: string) {
-  const { size } = await lstat(car);
   const cid = cachedCid(basename(car))!;
   const original = createHash("sha256").update(cid);
+  // Each piece is a frame of its own. Together they are still one zstd file, and
+  // a reader can unpack just the part it needs.
+  async function* frames() {
+    const pieces = createReadStream(car, { highWaterMark: CHUNK_BYTES });
+    for await (const piece of pieces) {
+      original.update(piece);
+      yield await compress(piece, {
+        params: { [constants.ZSTD_c_checksumFlag]: 1 },
+      });
+    }
+  }
   await pipeline(
-    createReadStream(car, { highWaterMark: CHUNK_BYTES }),
-    async function* (body: AsyncIterable<Buffer>) {
-      for await (const chunk of body) {
-        original.update(chunk);
-        yield chunk;
-      }
-    },
-    createZstdCompress({
-      chunkSize: CHUNK_BYTES,
-      pledgedSrcSize: size,
-      params: { [constants.ZSTD_c_checksumFlag]: 1 },
-    }),
-    (body: AsyncIterable<Buffer>) =>
-      withFreeSpace(body, dirname(path), PACK_MIN_FREE_BYTES),
+    withFreeSpace(frames(), dirname(path), PACK_MIN_FREE_BYTES),
     createWriteStream(path, { flags: "wx", flush: true }),
   );
   const sha256 = original.digest("hex");
