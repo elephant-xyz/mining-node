@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { lstat } from "node:fs/promises";
 import { promisify } from "node:util";
 
 let last = Promise.resolve();
@@ -21,8 +22,16 @@ export async function removeTreeNow(path: string): Promise<void> {
   }
 }
 
-/** The same, one folder at a time. Can wait minutes for the ones before it. */
-export function removeTree(path: string): Promise<void> {
+/**
+ * The same, one folder at a time. Can wait minutes for the ones before it, but
+ * not if there is nothing to delete.
+ */
+export async function removeTree(path: string): Promise<void> {
+  const missing = await lstat(path).then(
+    () => false,
+    (e: NodeJS.ErrnoException) => e.code === "ENOENT",
+  );
+  if (missing) return;
   const removed = last.then(() => removeTreeNow(path));
   last = removed.catch(() => {});
   return removed;

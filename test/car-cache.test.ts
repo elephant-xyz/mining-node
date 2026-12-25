@@ -35,13 +35,14 @@ import {
   cachedCarIntact,
   localBaseline,
   packCar,
-  packedCarIntact,
+  packedBaseline,
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
 import { carBytes } from "../src/car-size.ts";
 import { DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
+import { carText } from "./shared-input-harness.ts";
 
 const sha = (body: string) => createHash("sha256").update(body).digest("hex");
 
@@ -66,9 +67,11 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
     const rootIdx = args.indexOf("--expected-root");
     assert.ok(rootIdx > 1, "expected --expected-root flag");
     const carPath = args[1];
+    assert.ok(carPath.endsWith(".car"), "the CLI refuses a root for others");
     const expectedRoot = args[rootIdx + 1];
-    const body = await readFile(carPath, "utf8");
-    const actualRoot = expectedByContent.get(body);
+    const actualRoot = expectedByContent.get(
+      await carText(carPath).catch(() => "damaged"),
+    );
     if (actualRoot === expectedRoot) {
       return {
         ok: true,
@@ -738,7 +741,7 @@ test("packCar keeps a CAR compressed under its CID and localBaseline brings the 
     (await stat(join(cars, `${cid}.${sha(cid + body)}.car.zst`))).size <
       body.length / 10,
   );
-  assert.equal(await packedCarIntact(work, cid), true);
+  assert.ok(await packedBaseline(work, cid, cli));
   assert.deepEqual(await readdir(cars), [`${cid}.${sha(cid + body)}.car.zst`]);
 
   const path = await localBaseline(work, cid, cli);
@@ -773,7 +776,7 @@ test("packCar leaves a CAR that the CLI has written compressed as it is", async 
     work,
     cid,
     join(work, "none"),
-    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+    makeValidateCli(new Map([[body, cid]])).cli,
   );
   assert.deepEqual(await readdir(cars), [`${cid}.car`]);
 
@@ -785,7 +788,7 @@ test("packCar leaves a CAR that the CLI has written compressed as it is", async 
       work,
       cid,
       join(work, "none"),
-      makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+      makeValidateCli(new Map([[body, cid]])).cli,
       AbortSignal.abort(),
     ),
     { name: "AbortError" },
@@ -795,7 +798,7 @@ test("packCar leaves a CAR that the CLI has written compressed as it is", async 
     work,
     cid,
     join(work, "none"),
-    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+    makeValidateCli(new Map([[body, cid]])).cli,
   );
   assert.deepEqual(await readdir(cars), [`${cid}.car`]);
 });
@@ -844,7 +847,7 @@ test("after a crash at any point of packing or unpacking a complete CAR is left 
       [`${cid}.${sha(cid + body)}.car.zst`],
       at,
     );
-    assert.equal(await packedCarIntact(work, cid), true, at);
+    assert.ok(await packedBaseline(work, cid, cli), at);
   }
 });
 
@@ -885,7 +888,7 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   ];
   for (const bytes of damaged) {
     await writeFile(path, bytes);
-    assert.equal(await packedCarIntact(work, cid), false);
+    assert.equal(await packedBaseline(work, cid, cli), null);
     assert.equal(await localBaseline(work, cid, cli), null);
     assert.deepEqual(await readdir(cars), [
       `${cid}.${sha(cid + body)}.car.zst`,
@@ -917,7 +920,18 @@ test("a packed CAR is read to its end when the disk returns less than asked", as
       return read.call(this, to, offset, Math.ceil(n / 2), at);
     },
   );
-  assert.equal(await packedCarIntact(work, "bagushort"), true);
+  const path = await localBaseline(work, "bagushort", cli);
+  assert.equal(await readFile(path!, "utf8"), body);
+});
+
+test("no frame of a packed CAR holds nothing", async (t) => {
+  const work = await makeWork(t, "no-empty-frame");
+  const car = join(work, "baguempty.car");
+  const to = join(work, "to.zst");
+  // This gives a frame that ends where the 16 KB output buffer of zlib ends.
+  await writeFile(car, randomBytes(16_370));
+  await once(fork("src/pack-car.ts", ["pack", car, to]), "message");
+  assert.equal((await stat(to)).size, 12 + 16_384);
 });
 
 test("a CAR of any size is packed in frames that can be read one by one", async (t) => {
@@ -1000,13 +1014,13 @@ test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just on
   const [name] = await readdir(cars);
   await writeFile(car, "torn");
   assert.equal(await intact(), true);
-  assert.equal(checks, 1);
+  assert.equal(checks, 3);
   await rm(car);
   checks = 0;
   await writeFile(join(cars, name), "torn");
   assert.equal(await intact(), false);
   assert.equal(await intact(), false);
-  assert.equal(checks, 0);
+  assert.equal(checks, 1);
   assert.deepEqual(await readdir(cars), [name]);
 });
 

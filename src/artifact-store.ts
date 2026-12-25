@@ -31,6 +31,7 @@ import {
   type StorageArchiveRef,
   type TransformArtifactParams,
 } from "./input-state.ts";
+import { syncFile } from "./shared-sync.ts";
 
 export type ArtifactIntegrity = {
   sha256: string;
@@ -105,7 +106,7 @@ async function streamToTemp(
 async function syncDirOnce(dir: string) {
   const fh = await open(dir, "r");
   try {
-    await fh.sync();
+    await syncFile(fh);
   } finally {
     await fh.close();
   }
@@ -256,7 +257,7 @@ async function inspectAndSyncStaged(
       throw new StagedArtifactError(
         "Staged artifact changed before commit: " + localPath,
       );
-    await fh.sync();
+    await syncFile(fh);
     return { sha256, bytes, stat: st };
   } finally {
     await fh.close();
@@ -600,9 +601,11 @@ export function createArtifactStore(
       if (e instanceof MissingArtifact) return null;
       throw e;
     });
-    return (
-      stream && { kind: "storage", location, ...(await hashStream(stream)) }
-    );
+    if (!stream) return null;
+    const found = await hashStream(stream);
+    // Whoever stored it can have stopped or failed before this sync.
+    await fsyncDir(dirname(join(config.root, location)));
+    return { kind: "storage", location, ...found };
   }
 
   return {

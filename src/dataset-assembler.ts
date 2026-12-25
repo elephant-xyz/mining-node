@@ -1249,6 +1249,12 @@ export function datasetAssembler(deps: {
                 } catch (e) {
                   if (e instanceof ArtifactIntegrityError)
                     return { permanentError: errText(e) };
+                  // A failed shared sync, see roundFailed(): the ZIPs are there.
+                  if (
+                    (e as { errorKind?: string }).errorKind ===
+                    "dependency_unavailable"
+                  )
+                    return { storageError: errText(e), consumed };
                   return { scratchError: errText(e), consumed };
                 }
 

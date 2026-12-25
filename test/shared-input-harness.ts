@@ -13,6 +13,7 @@ import fsPromises, {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import type { TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -639,6 +640,21 @@ export const noRoom = {
 };
 export const NO_ROOM =
   "Insufficient disk space: 45.6 GB available, 90.0 GB needed. no room";
+
+/** A CAR as elephant-cli reads it, plain or packed. */
+export async function carText(path: string) {
+  const file = await readFile(path);
+  if (file.length < 12 || file.readUInt32LE() !== 0x184d2a50)
+    return file.toString();
+  let text = "";
+  for (let at = 0; at < file.length;) {
+    const end = at + 12 + file.readUInt32LE(at + 8);
+    assert.ok(end <= file.length && file[at + 16] & 4, "a damaged frame");
+    text += zstdDecompressSync(file.subarray(at + 12, end));
+    at = end;
+  }
+  return text;
+}
 
 export function fakePublishCli(planReport: unknown) {
   const uploads: string[] = [];
