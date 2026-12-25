@@ -93,7 +93,7 @@ const at = (host: string, port: number, scheme = "http") =>
 /** The address on the mining computer itself. */
 const homeOf = (name: string | null, env: Env["Service"], open: boolean) =>
   // `dev/attach.ts` takes any free port there, which nobody can open.
-  env.version === "attached"
+  env.version.startsWith("attached")
     ? ""
     : at(`${name ?? "miner"}.localhost`, open ? env.publicPort : env.port);
 

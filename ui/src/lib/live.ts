@@ -27,7 +27,7 @@ const SECTIONS: Section[] = [
   "problems",
   "share",
 ];
-const subscriptions = Object.fromEntries(
+export const subscriptions = Object.fromEntries(
   SECTIONS.map((section) => [section, subscribe(section)]),
 ) as Record<Section, ReturnType<typeof subscribe>>;
 
@@ -72,14 +72,19 @@ function receive(id: string, change: unknown) {
   since = id;
   const before = values;
   // A server that has just started does not know every section yet.
-  values = { ...before, ...(apply(before, change) as Partial<Live>) };
-  const { machine, node } = values;
-  if (machine && machine !== before.machine)
-    recent = [...recent.slice(1 - RECENT), machine];
+  const next = { ...before, ...(apply(before, change) as Partial<Live>) };
+  const { machine, node } = next;
   if (node) {
     release ??= node.dashboard;
-    if (node.dashboard !== release && !holding) location.reload();
+    // This page may not be able to draw what another release sends.
+    if (node.dashboard !== release && !holding) {
+      source?.close();
+      return location.reload();
+    }
   }
+  values = next;
+  if (machine && machine !== before.machine)
+    recent = [...recent.slice(1 - RECENT), machine];
   for (const section of SECTIONS)
     if (values[section] !== before[section]) tell(section);
 }

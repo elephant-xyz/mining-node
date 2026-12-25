@@ -70,7 +70,7 @@ function receive(id: string, change: unknown) {
   const { node } = values;
   if (node) {
     release ??= node.dashboard;
-    if (node.dashboard !== release) location.reload();
+    if (node.dashboard !== release) return location.reload();
   }
   draw();
 }
