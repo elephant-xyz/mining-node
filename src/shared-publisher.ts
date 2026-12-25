@@ -1534,7 +1534,7 @@ export function sharedPublisher(deps: {
                 continue;
               await checkCleanup(assignment);
               if (!garbageCollectionConfig(await deps.load()).packCars) return;
-              if (deps.updating?.() || !deps.mayPackCars?.()) return;
+              if (!deps.mayPackCars?.()) return;
               const { cli } = await deps.resolve();
               await packCar(
                 work,
