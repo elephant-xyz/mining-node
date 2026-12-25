@@ -71,6 +71,25 @@ async function* unpackedFrames(path: string) {
   }
 }
 
+/** The size of a CAR, for a compressed one what it holds, to within 2 MB. */
+export async function carBytes(path: string) {
+  const file = await open(path);
+  try {
+    const { size } = await file.stat();
+    const head = Buffer.alloc(FRAME_HEAD_BYTES);
+    let at = 0;
+    let bytes = 0;
+    for (; at < size; at += FRAME_HEAD_BYTES + head.readUInt32LE(8)) {
+      await file.read(head, 0, FRAME_HEAD_BYTES, at);
+      if (head.readUInt32LE(0) !== SKIPPED_FRAME) return size;
+      bytes += CHUNK_BYTES;
+    }
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
 export async function freeDiskBytes(dir: string): Promise<number> {
   const st = await statfs(dir);
   return st.bavail * st.bsize;

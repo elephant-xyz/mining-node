@@ -37,7 +37,7 @@ import {
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
-import { DamagedCar, readPacked } from "../src/pack-car.ts";
+import { carBytes, DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
 
 const sha = (body: string) => createHash("sha256").update(body).digest("hex");
@@ -741,6 +741,37 @@ test("packCar keeps a CAR compressed under its CID and localBaseline brings the 
   const path = await localBaseline(work, cid, cli);
   assert.equal(path, join(cars, `${cid}.car`));
   assert.equal(await readFile(path!, "utf8"), body);
+  assert.deepEqual(await readdir(cars), [`${cid}.car`]);
+});
+
+test("packCar leaves a CAR that the CLI has written compressed as it is", async (t) => {
+  const work = await makeWork(t, "pack-compressed");
+  const cars = join(work, "cars");
+  const cid = "bagucompressed";
+  const body = "parcel,2026\n".repeat(200_000);
+  const car = join(cars, `${cid}.car`);
+  await mkdir(cars);
+  await writeFile(car, body);
+  assert.equal(await carBytes(car), body.length);
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[body, cid]])).cli,
+  );
+  const [packed] = await readdir(cars);
+  await rename(join(cars, packed), car);
+  const compressed = await readFile(car);
+  assert.equal(await carBytes(car), 3 * 1024 ** 2);
+  // Such frames of repeated text would shrink once more.
+  assert.ok(zstdCompressSync(compressed).length < compressed.length * 0.8);
+
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+  );
   assert.deepEqual(await readdir(cars), [`${cid}.car`]);
 });
 

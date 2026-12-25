@@ -2,23 +2,28 @@ import assert from "node:assert/strict";
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { PublicationStorage } from "../src/build-space.ts";
 import { Blocked, elephantCli, keepFree } from "../src/mortgage-publish.ts";
 import { NO_ROOM, noRoom, tmpRoot } from "./shared-input-harness.ts";
 
 /** An executable that answers like elephant-cli and logs each call. */
-async function binary(t: TestContext, body: string) {
+async function binary(
+  t: TestContext,
+  body: string,
+  storage: PublicationStorage = {},
+) {
   const root = await tmpRoot(t, "build-space-");
   const path = join(root, "elephant-cli");
   const log = join(root, "calls");
   await writeFile(path, `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`);
   await chmod(path, 0o755);
   return {
-    cli: keepFree(elephantCli(path), { reserveGB: 2.5 }),
+    cli: keepFree(elephantCli(path), { reserveGB: 2.5, ...storage }),
     calls: async () => (await readFile(log, "utf8")).trim().split("\n"),
   };
 }
 
-test("only the commands that write a build get the reserve", async (t) => {
+test("only the commands that write a build get the reserve, and the CAR is compressed", async (t) => {
   const { cli, calls } = await binary(t, `echo '{"ok":true}'`);
   for (const args of [
     ["hash", "group", "--output-car", "a.car"],
@@ -27,7 +32,7 @@ test("only the commands that write a build get the reserve", async (t) => {
   ])
     assert.deepEqual(await cli(args), { ok: true, report: { ok: true } });
   assert.deepEqual(await calls(), [
-    "--json hash group --output-car a.car --keep-free 2500000000",
+    "--json hash group --output-car a.car --compress-car --keep-free 2500000000",
     "--json validate a.car",
     "--json export-tables a.car --output tables --keep-free 2500000000",
   ]);
@@ -49,11 +54,39 @@ test("a build the CLI refuses for lack of space waits for the next schedule and 
   }
 });
 
+test("a CLI from before --compress-car writes the CAR as before", async (t) => {
+  const { cli, calls } = await binary(
+    t,
+    `case "$*" in *--compress-car*)
+      echo "error: unexpected argument '--compress-car' found" >&2
+      exit 2;;
+    esac
+    echo '{"ok":true}'`,
+  );
+  await cli(["hash", "group"]);
+  assert.equal(
+    (await calls()).at(-1),
+    "--json hash group --keep-free 2500000000",
+  );
+});
+
+test("packCars: false leaves CARs uncompressed", async (t) => {
+  const { cli, calls } = await binary(t, `echo '{"ok":true}'`, {
+    packCars: false,
+  });
+  await cli(["hash", "group"]);
+  assert.deepEqual(await calls(), ["--json hash group --keep-free 2500000000"]);
+});
+
 test("a CLI from before --keep-free still finishes the build it is pinned to", async (t) => {
   // What elephant-cli 2.17.1 prints.
   const { cli, calls } = await binary(
     t,
-    `case "$*" in *--keep-free*)
+    `case "$*" in
+    *--compress-car*)
+      echo "error: unexpected argument '--compress-car' found" >&2
+      exit 2;;
+    *--keep-free*)
       echo '{"error":"unexpected argument '"'--keep-free'"' found"}'
       echo "error: unexpected argument '--keep-free' found" >&2
       exit 2;;

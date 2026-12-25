@@ -21,6 +21,7 @@ import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
   cachedCid,
+  carBytes,
   DamagedCar,
   freeDiskBytes,
   NoRoom,
@@ -323,6 +324,8 @@ export async function packCar(
   const car = join(carsDir, cid + ".car");
   const file = await lstatOrNull(car);
   if (!file?.isFile() || !file.size) return;
+  // The CLI has written it compressed.
+  if ((await carBytes(car)) !== file.size) return;
   const needed = await packedSize(car, file.size);
   if (
     needed > file.size * 0.8 ||

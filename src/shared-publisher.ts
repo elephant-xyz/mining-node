@@ -1220,9 +1220,11 @@ export function sharedPublisher(deps: {
       identity && JSON.stringify([publish.atlasRepo, key, identity]),
     );
     const gc = garbageCollectionConfig(await deps.load());
-    const { reserveGB, cleanBuildFiles } = publicationStorage(gc);
+    const storage = publicationStorage(gc);
     const cleanup =
-      !input.effectiveDryRun && !publish.verificationId && cleanBuildFiles;
+      !input.effectiveDryRun &&
+      !publish.verificationId &&
+      storage.cleanBuildFiles;
     if (cleanup) {
       if (
         s.pending &&
@@ -1262,7 +1264,7 @@ export function sharedPublisher(deps: {
     let kept = false;
     const recovery = {
       previousOutput: join(work, "out", `${county.county}-${gKey}.car`),
-      minFreeBytes: Math.ceil(reserveGB * 1e9),
+      minFreeBytes: Math.ceil(storage.reserveGB * 1e9),
     };
     if (newest && cleanup) {
       await reclaim(
@@ -1364,7 +1366,7 @@ export function sharedPublisher(deps: {
         confirm(false),
       );
     }
-    return { base, kept, cleanup, reserveGB, recovery };
+    return { base, kept, cleanup, storage, recovery };
   }
 
   // Restate repeats a call when it loses the connection to this node, but the
@@ -2293,8 +2295,8 @@ export function sharedPublisher(deps: {
             },
           };
 
-        const { base, kept, cleanup, reserveGB, recovery } =
-          await cleanupCatalog({
+        const { base, kept, cleanup, storage, recovery } = await cleanupCatalog(
+          {
             catalog,
             s,
             assignment,
@@ -2305,7 +2307,8 @@ export function sharedPublisher(deps: {
             now,
             effectiveDryRun,
             changedCount: summary.changedCount,
-          });
+          },
+        );
         const current = meta.pending ?? meta.last;
         // Only the CAR tells what is left to publish once there is a newest one.
         // ZIPs that were kept go through a build before the CAR replaces them.
@@ -2345,7 +2348,7 @@ export function sharedPublisher(deps: {
           done: null,
           base,
           cleanup,
-          reserveGB,
+          storage,
           recovery,
         };
       });
@@ -2361,7 +2364,7 @@ export function sharedPublisher(deps: {
             identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
           );
           let { base } = pre;
-          const { cleanup, reserveGB, recovery } = pre;
+          const { cleanup, storage, recovery } = pre;
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
           // Other builds can take hours, and the settings can change meanwhile.
@@ -2428,9 +2431,7 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await resolveCli();
-          const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
-            reserveGB,
-          });
+          const pinned = keepFree(pinnedCli(cli, plan.configCommit), storage);
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
