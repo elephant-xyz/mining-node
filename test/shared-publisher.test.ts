@@ -426,7 +426,7 @@ test("an adopted record is left out once its named newer version is published, a
   assert.equal((await run()).pending, undefined);
   // If the group gets an identity, no old version is merged as a new one.
   const catalog = (await SharedPublisherCatalog.open(work))!;
-  assert.equal(catalog.changedInputs(), 0);
+  assert.equal(await catalog.changedInputs(), 0);
   catalog.close();
   // A mistake can be corrected: the old ZIPs are still there.
   await name({ ...all, "old-3.zip": "o-rejected" });
@@ -3097,7 +3097,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
     fakeAtlas().atlas,
     undefined,
     undefined,
-    { publishConcurrency: 1 },
+    { publishConcurrency: 2 },
   );
   t.after(() => runtime.close());
   const runs: Promise<unknown>[] = [];

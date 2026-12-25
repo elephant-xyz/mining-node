@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import {
   closeSync,
   existsSync,
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
+import type { Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
@@ -206,6 +208,33 @@ export async function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
   if (liveWal.dev !== dev || liveWal.ino !== ino)
     throw Error("county database WAL was replaced during sync");
   syncedWalInodes.set($client, inodeKey);
+}
+
+const READER = `
+import { DatabaseSync } from "node:sqlite";
+import { parentPort, workerData } from "node:worker_threads";
+const { path, sql, params } = workerData;
+using client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+const query = client.prepare(sql);
+query.setReturnArrays(true);
+parentPort.postMessage(query.all(...params));
+`;
+
+/**
+ * Runs a query in a thread of its own and returns the columns of each row. For
+ * queries that read much of a table: from a busy disk that takes seconds, and
+ * on the main thread everything else waits.
+ */
+export async function readAside<Row extends unknown[]>(
+  { $client }: Pick<CountyDb, "$client">,
+  query: { toSQL(): Query },
+): Promise<Row[]> {
+  const worker = new Worker(READER, {
+    eval: true,
+    workerData: { path: $client.location(), ...query.toSQL() },
+  });
+  const [rows] = await once(worker, "message");
+  return rows;
 }
 
 /** Opens the county's database, creating it on first use. */

@@ -198,6 +198,9 @@ const SCHEMA_VERSION = 1;
 // The newest CAR has replaced its ZIPs. Versions that build from the ZIPs know
 // only version 1, so they refuse this catalog instead of publishing the rest.
 export const NEWEST_CAR_VERSION = 2;
+// A pass changes much of the catalog. The default cache of 2 MB would write and
+// read pages again and again, and move the log into the file at every commit.
+const BULK = "PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000;";
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;
@@ -415,7 +418,7 @@ export class SharedPublisherCatalog {
       // Restate remembers what was committed here, so a power cut must not
       // undo it. A publish pass commits rarely enough for full syncs. A reader
       // needs them too: closing last, it moves the log into the file.
-      db.exec(createIfMissing ? DURABLE : "PRAGMA fullfsync = ON;");
+      db.exec(createIfMissing ? DURABLE + BULK : "PRAGMA fullfsync = ON;");
 
       if (!info || info.size === 0) {
         initSchema();
@@ -603,16 +606,27 @@ export class SharedPublisherCatalog {
         };
   }
 
-  /** How many ZIPs the next CAR takes. */
-  changedInputs(): number {
+  /**
+   * How many ZIPs the next CAR takes. In pages: from a busy disk, counting a
+   * million slots at once stops the node for seconds.
+   */
+  async changedInputs(): Promise<number> {
     const { slot, legacy } = this.changed();
-    return (
-      this.count(
-        `SELECT COUNT(*) AS c FROM slots s LEFT JOIN works w
-         ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
-         WHERE ${slot}`,
-      ) + this.count(`SELECT COUNT(*) AS c FROM legacy_records WHERE ${legacy}`)
+    let changed = this.count(
+      `SELECT COUNT(*) AS c FROM legacy_records WHERE ${legacy}`,
     );
+    await this.forEachKeysetChunk<{ slot_id: string; changed: number }>(
+      `SELECT s.slot_id, ${slot} AS changed FROM slots s LEFT JOIN works w
+       ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
+       WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) => {
+        for (const row of rows) changed += row.changed;
+      },
+    );
+    return changed;
   }
 
   /**

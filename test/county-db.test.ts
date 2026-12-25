@@ -25,6 +25,7 @@ import {
   isCurrentVersion,
   isWalResetSafe,
   openCountyDb,
+  readAside,
   syncCountyDb,
   threadsMayWrite,
   upgradeCountyDbs,
@@ -413,6 +414,35 @@ test("countyDbs enables background checkpointing by default and rejects get() af
   first.insert(county).values(sacramento).run();
   await defaults.close();
   assert.throws(() => defaults.get("06067"), /closed/);
+});
+
+test("a long read leaves the main thread free and sees what was just written", async (t) => {
+  const db = openCountyDb(await tempRoot(t), "12021");
+  t.after(() => db.$client.close());
+  db.insert(county)
+    .values({
+      fips: "12021",
+      state: "FL",
+      county: "Collier",
+      scriptCounty: "x",
+    })
+    .run();
+  const slow = db
+    .select({
+      fips: county.fips,
+      counted: sql<number>`(WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL
+        SELECT i + 1 FROM n WHERE i < 3000000) SELECT count(*) FROM n)`,
+    })
+    .from(county);
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 5);
+  t.after(() => clearInterval(timer));
+  assert.deepEqual(await readAside(db, slow), [["12021", 3000000]]);
+  assert.ok(ticks > 5, `the main thread ran ${ticks} times`);
+  await assert.rejects(
+    readAside(db, { toSQL: () => ({ sql: "SELECT missing", params: [] }) }),
+    /no such column/,
+  );
 });
 
 test("countyDbs checkpoints WAL off the main thread without blocking readers, writers, or syncs", async (t) => {
