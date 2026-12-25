@@ -62,7 +62,7 @@ function Content({ publishing }: { publishing: Publishing }) {
             ) : null}
           </span>
         }
-        active={queue("building", "reading")}
+        active={[...queue("building", "reading"), ...queue("clearing")]}
         waiting={queue("queued", "failed").filter(
           (g) => g.phase === "queued" || g.position !== null,
         )}

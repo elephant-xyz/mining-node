@@ -107,6 +107,9 @@ export function doing(
     // Files from before the lock are left over from the last build.
     const fresh = files!.outAt !== null && files!.outAt >= since;
     const { gathered, tablesAt } = files!;
+    // From here on the node lets the next one build.
+    if (!command && fresh && tablesAt !== null && tablesAt >= since)
+      return at("clearing", "Built, removing old files", tablesAt);
     const records =
       gathered === null ? "the records" : `${number(gathered)} records`;
     return at(
@@ -121,9 +124,7 @@ export function doing(
             ? "Writing the tables"
             : !fresh
               ? "Getting ready to build"
-              : tablesAt !== null && tablesAt >= since
-                ? "Removing packed ZIPs"
-                : `Gathering ${records}`,
+              : `Gathering ${records}`,
       since,
     );
   };

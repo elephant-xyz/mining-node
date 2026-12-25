@@ -52,6 +52,8 @@ type Run = {
   entries: Entry[];
   /** When it got its turn, as seen while it had it. */
   began: { built?: number; uploaded?: number };
+  /** When its file was built. What it deletes after that takes no slot. */
+  builtAt?: number;
 };
 type Group = { key: string; group: string; info: CountyInfo };
 
@@ -282,7 +284,8 @@ export const publishing = Layer.effectDiscard(
             yield* history.finished(Date.now() - DAY),
           ).map((e) => {
             const began = run.began[e.kind as "built" | "uploaded"];
-            return e.from && began ? { ...e, ms: e.at - began } : e;
+            const end = (e.kind === "built" && run.builtAt) || e.at;
+            return e.from && began ? { ...e, ms: end - began } : e;
           }),
         );
       }
@@ -383,7 +386,9 @@ export const publishing = Layer.effectDiscard(
         );
         if (!now) continue;
         found.set(run.key, now);
-        if (now.phase === "building") run.began.built ??= now.since;
+        if (now.phase === "building" || now.phase === "clearing")
+          run.began.built ??= files!.lockAt!;
+        if (now.phase === "clearing") run.builtAt ??= now.since;
         if (now.phase === "uploading") run.began.uploaded ??= now.since;
       }
       return found;

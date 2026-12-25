@@ -265,10 +265,13 @@ test("tells the parts of a build and an upload apart", () => {
     see(build, own, commands.get("12103~county"))[1],
     "Hashing 11,940 records",
   );
-  assert.equal(
-    see(build, { ...own, tablesAt: at(12) })[1],
-    "Removing packed ZIPs",
-  );
+  const tables = { ...own, tablesAt: at(12) };
+  assert.deepEqual(see(build, tables), [
+    "clearing",
+    "Built, removing old files",
+    12,
+    null,
+  ]);
   const upload = journal(
     ["build-snapshot", 0, 600, ready("one", 1)],
     ["upload-artifacts", 600, null],
@@ -377,6 +380,16 @@ test("orders the queue and trusts GitHub about merges", () => {
         lane: null,
       },
     }),
+    // It gave its slot to the next one, which waits for B alone.
+    group("a2", done, {
+      doing: {
+        phase: "clearing",
+        detail: "Built, removing old files",
+        since: T,
+        progress: null,
+        lane: null,
+      },
+    }),
     group("c", due),
     group("d", { ...due, stage: "failed", error: "No space", nextRetryAt: 5 }),
     group("e", { ...done, pending }, { outputs: 100 }),
@@ -406,6 +419,7 @@ test("orders the queue and trusts GitHub about merges", () => {
     [
       ["a", "queued", 4, "Waits for its turn", 0],
       ["b", "building", null, "Hashing 7 records", 0],
+      ["a2", "clearing", null, "Built, removing old files", 0],
       ["c", "queued", 1, "Waits for B, Tax", 0],
       ["d", "failed", 2, null, 0],
       ["e", "idle", null, null, 150],
@@ -416,12 +430,12 @@ test("orders the queue and trusts GitHub about merges", () => {
     ],
   );
   assert.deepEqual(
-    [groups[3]!.error, groups[3]!.retryAt, groups[6]!.newRecords],
+    [groups[4]!.error, groups[4]!.retryAt, groups[7]!.newRecords],
     ["No space", 5, 30],
   );
-  assert.deepEqual(groups[4]!.last, { at: T - MINUTE, records: 150, url: pr });
-  assert.equal(groups[5]!.pr!.number, 78);
-  assert.equal(groups[6]!.car!.bytes, 900);
+  assert.deepEqual(groups[5]!.last, { at: T - MINUTE, records: 150, url: pr });
+  assert.equal(groups[6]!.pr!.number, 78);
+  assert.equal(groups[7]!.car!.bytes, 900);
 });
 
 const step = (o: Partial<Finished>): Finished => ({
@@ -482,6 +496,12 @@ test("guesses when the line of builds ends", () => {
   assert.equal(buildsEnd(waiting, finished, 1, T), T + 6.5 * HOUR);
   assert.equal(buildsEnd(waiting, finished, 2, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting, finished, null, T), T + 4 * HOUR);
+  // One that only deletes holds nobody up.
+  const clearing = group("c", "clearing", T);
+  assert.equal(
+    buildsEnd([clearing, ...waiting], finished, 1, T),
+    T + 6.5 * HOUR,
+  );
   assert.equal(buildsEnd(waiting, [], 1, T), null);
   // Nobody runs out of memory over a limit that is no limit.
   assert.equal(buildsEnd(waiting, finished, 1e9, T), T + 4 * HOUR);

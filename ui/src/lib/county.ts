@@ -266,6 +266,7 @@ export const PHASES: PublishPhase[] = [
   "building",
   "proposing",
   "reading",
+  "clearing",
   "upload-queued",
   "queued",
   "waiting",
@@ -280,6 +281,7 @@ export const PHASE_NAMES: Record<PublishPhase, string> = {
   building: "Building",
   proposing: "Proposing",
   reading: "Reading",
+  clearing: "Cleaning up",
   "upload-queued": "Waiting to upload",
   blocked: "Blocked",
   failed: "Failed",
@@ -291,7 +293,7 @@ export const PHASE_NAMES: Record<PublishPhase, string> = {
 };
 /** Work is going on right now. */
 export const isWorking = (phase: PublishPhase) =>
-  ["uploading", "building", "proposing", "reading"].includes(phase);
+  ["uploading", "building", "proposing", "reading", "clearing"].includes(phase);
 /** Being published or in a line for it. A failed one may be in line again. */
 export const isMoving = ({
   phase,

@@ -52,6 +52,7 @@ const PHASE: Record<PublishPhase, readonly [LucideIcon, string]> = {
   building: [CirclePlayIcon, "text-info"],
   proposing: [CirclePlayIcon, "text-info"],
   reading: [CirclePlayIcon, "text-info"],
+  clearing: [CirclePlayIcon, "text-muted-foreground"],
   "upload-queued": [ClockIcon, "text-muted-foreground"],
   queued: [ClockIcon, "text-muted-foreground"],
   waiting: [ClockIcon, "text-muted-foreground"],

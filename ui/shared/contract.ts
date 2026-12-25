@@ -191,6 +191,7 @@ export type PublishPhase =
   | "queued" // due, waits for a build slot
   | "reading" // takes in new records
   | "building" // hashes and packs the file
+  | "clearing" // built, deletes what the file replaces and holds no slot
   | "upload-queued" // built, waits for the upload lane
   | "uploading"
   | "proposing" // opens the Atlas pull request
