@@ -1253,15 +1253,16 @@ export function services(
           const stage = await ctx
             .objectClient(nodeUpdater, cfg.nodeId)
             .platformStatus();
-          if (
-            stage?.version &&
-            stage.checkId === platformCheckId(platform) &&
-            stage.version !== runningVersion
-          ) {
+          if (stage?.version) {
             const version = stage.version;
+            // The running version counts only inside the step: a pass that one
+            // release starts and the other one ends must take the same steps.
             const allowed = await ctx.run(
               "check-rejected",
-              async () => (await rejected(platform.directory)) !== version,
+              async () =>
+                stage.checkId === platformCheckId(platform) &&
+                version !== runningVersion &&
+                (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
               // From here on none begins that the check below could miss.
@@ -1401,11 +1402,17 @@ export function services(
               // After one whole pass of this version, so that a release which
               // fails its startup check is rolled back with nothing moved.
               // The release before leaves this version too, with "draining".
+              // Before the supervisor commits this release a second pass may
+              // begin, and the release before may have to end that one.
               const last = await ctx.get<{
                 version?: string;
                 draining?: boolean;
               }>("status");
-              if (last?.version === runningVersion && !last.draining)
+              if (
+                cappedPublish &&
+                last?.version === runningVersion &&
+                !last.draining
+              )
                 ctx.objectSendClient(migration.definition, fips).migrate({
                   county: { state: c.state, ...canonical },
                   name,
@@ -1737,6 +1744,7 @@ export function services(
           draining?: boolean;
         }>("status");
         const versionSettled =
+          cappedPublish &&
           !update &&
           lastFleet?.version === runningVersion &&
           !lastFleet.draining;
