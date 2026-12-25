@@ -433,19 +433,21 @@ export function buildsEnd(
   if (!waiting.length || !took.size) return null;
   const all = [...took.values()].toSorted((a, b) => a - b);
   const of = (g: PublishGroup) => took.get(g.id) ?? all[all.length >> 1]!;
-  const work = groups.reduce(
-    (sum, g) =>
-      sum +
-      (waiting.includes(g)
-        ? of(g)
-        : g.phase === "building"
-          ? Math.max(0, of(g) - (now - g.since!))
-          : 0),
-    0,
+  const busy = groups
+    .filter((g) => g.phase === "building")
+    .map((g) => Math.max(0, of(g) - (now - g.since!)));
+  // When each slot is free. The next in line takes the first.
+  const free = Array.from(
+    { length: Math.max(busy.length, slots ?? busy.length + waiting.length) },
+    (_, i) => busy[i] ?? 0,
   );
-  // ponytail: a build as long as all others together would end later.
-  const left = work / Math.min(slots ?? Infinity, waiting.length);
-  return Math.ceil((now + left) / MINUTE) * MINUTE;
+  let last = 0;
+  for (const g of waiting.toSorted((a, b) => a.position! - b.position!)) {
+    const end = Math.min(...free) + of(g);
+    free[free.indexOf(Math.min(...free))] = end;
+    last = Math.max(last, end);
+  }
+  return Math.ceil((now + last) / MINUTE) * MINUTE;
 }
 
 const STEPS: PublishEvent["kind"][] = [

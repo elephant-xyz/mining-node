@@ -506,14 +506,20 @@ const CountyRow = memo(function CountyRow({
         <Cell
           open={open}
           stage="upload"
-          figure={s.newRecords ? `${count(s.newRecords)} new` : "Nothing new"}
+          figure={
+            s.newRecords
+              ? `${count(s.newRecords)} new`
+              : lead
+                ? "Nothing new"
+                : count(null)
+          }
           note={lead ? <Phase group={lead} /> : null}
           track={tracks.upload}
         />
         <Cell
           open={open}
           stage="publish"
-          figure={count(s.published)}
+          figure={count(lead ? s.published : null)}
           note={<Review groups={publishing} />}
           track={tracks.publish}
         />

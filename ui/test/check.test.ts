@@ -80,6 +80,17 @@ test("names every kind of value a setting may have", () => {
   );
 });
 
+test("an empty value is no text", () => {
+  for (const nothing of ["", " null", " ~"])
+    assert.equal(
+      remarks(
+        `nodeId:${nothing}\nstorage: { provider: filesystem, root: /a }\ncounties: {}\n`,
+        "",
+      ).length,
+      1,
+    );
+});
+
 test("marks the first mistake in the YAML", () => {
   assert.equal(syntaxRemarks(COUNTY).length, 0);
   const [remark, ...more] = syntaxRemarks("state: MD\nstate: FL\n");

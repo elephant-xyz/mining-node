@@ -221,10 +221,9 @@ export async function showDashboard(
     })
       .then((r) => r.json() as Promise<{ addresses?: Record<string, string> }>)
       .catch(() => null);
-    if (session) {
-      const { here, network, tailnet } = session.addresses ?? {
-        here: `http://localhost:${port}`,
-      };
+    const { here = "", network, tailnet } = session?.addresses ?? {};
+    // Another program on this port could name anything to open.
+    if (/^http:\/\/[\w-]+\.localhost(:\d+)?$/.test(here)) {
       log(`Dashboard on this Mac:  ${here}`);
       if (network) log(`In the same network:    ${network}`);
       if (tailnet) log(`Over Tailscale:         ${tailnet}`);

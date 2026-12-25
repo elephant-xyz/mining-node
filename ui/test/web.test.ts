@@ -884,7 +884,7 @@ test("only people who may make changes get the texts of errors", async () => {
     const problem = { severity: "slow", title: "2 fail", detail: "parcel 7" };
     yield* live.set("problems", {
       items: [problem],
-      reasons: ["INVALID_SITUS", "parcel 7", "No such parcel 7"].map(
+      reasons: ["INVALID_SITUS", "PARCEL_77", "No such parcel 7"].map(
         (code) => ({ county: "lake", code, count: 2 }),
       ),
       error: "parcel 7",
@@ -898,8 +898,8 @@ test("only people who may make changes get the texts of errors", async () => {
     JSON.stringify(others),
     /INVALID_SITUS\\",\\"count\\":2\}.*OTHER\\",\\"count\\":4\}/,
   );
-  assert.doesNotMatch(JSON.stringify(others), /parcel 7/);
-  assert.match(JSON.stringify(trusted), /parcel 7.*parcel 7/);
+  assert.doesNotMatch(JSON.stringify(others), /parcel.?7/i);
+  assert.match(JSON.stringify(trusted), /parcel 7.*PARCEL_77/);
 });
 
 test("nothing changes while a command without an answer may still run", async () => {
@@ -1225,6 +1225,14 @@ test("a link ends on time, and guests cannot ask without end", async (t) => {
       ),
     );
   assert.equal(await status(door(Date.now() - 1)), 410);
+  // One who looks already asks with the effect made at the start.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const early = door(Date.now() + 1000);
+  const again = Effect.runPromise(Effect.isSuccess(early.admit()));
+  const [asked, before] = [early.admit(), early.open()];
+  t.mock.timers.tick(1000);
+  assert.deepEqual([await again, before, early.open()], [true, true, false]);
+  assert.equal(await Effect.runPromise(Effect.isSuccess(asked)), false);
   const busy = door(Date.now() + 1e6);
   const answers = new Set<number>();
   for (let i = 0; i < 1300; i++) answers.add(await status(busy));

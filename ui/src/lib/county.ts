@@ -83,7 +83,7 @@ export function summarize(county: County, publishing: PublishGroup[]) {
     pausedUntil: pausedUntil(sources),
     transform,
     /** Records in a built file, of those the transform has made. */
-    packed: Math.max(0, transform.done - newRecords),
+    packed: publishing.length ? Math.max(0, transform.done - newRecords) : 0,
     newRecords,
     published: add(publishing, (p) => p.published),
     lead: publishing.toSorted((a, b) => order(a) - order(b))[0],
@@ -116,9 +116,10 @@ export const updateNote = (node: NodeState | undefined) =>
       : null;
 
 /** Every known record went through the transform. */
-export const isDone = ({ sources, groups }: County) =>
+export const isDone = ({ sources, joins, groups }: County) =>
   sources.length > 0 &&
   sources.every((s) => sourceShare(s) === 1) &&
+  joins.every((j) => j.state === "completed") &&
   groups.every(({ transform: t }) => t.waiting + t.retrying === 0);
 
 function pausedUntil(sources: Source[]) {

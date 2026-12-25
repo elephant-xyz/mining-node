@@ -173,10 +173,11 @@ test("the dashboard's addresses are shown once it answers", async (t) => {
     "Dashboard on this Mac:  http://mini.localhost",
     "In the same network:    http://mini.local",
   ]);
-  answers = [{ who: "a release from before the addresses" }];
-  assert.deepEqual(await show(50), [
-    "Dashboard on this Mac:  http://localhost:18888",
-  ]);
+  // Another program on the port.
+  for (const here of [undefined, "file:///Applications/X.app", "http://x.io"]) {
+    answers = [{ addresses: { here } }];
+    await assert.rejects(show(0), /not installed yet/);
+  }
   await assert.rejects(show(0), /not installed yet.*miner\.node\.log/);
   await mkdir(join(root, "ui-releases"));
   await writeFile(join(root, "ui-releases/checked"), "");

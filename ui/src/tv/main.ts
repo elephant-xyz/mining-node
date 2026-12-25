@@ -375,15 +375,19 @@ function draw() {
     );
     cell(
       2,
-      percent(s.packed, t.done),
+      percent(s.packed, mine.length ? t.done : 0),
       s.lead ? PHASE_NAMES[s.lead.phase] : "",
       t.done,
       [["done", s.packed]],
     );
     // After a new configuration, more can be published than is made again.
-    cell(3, percent(Math.min(s.published, t.done), t.done), "", t.done, [
-      ["done", s.published],
-    ]);
+    cell(
+      3,
+      percent(Math.min(s.published, t.done), mine.length ? t.done : 0),
+      "",
+      t.done,
+      [["done", s.published]],
+    );
     text(
       cells[4]!,
       county.etaAt ? left(county.etaAt) : isDone(county) ? "Done" : "–",

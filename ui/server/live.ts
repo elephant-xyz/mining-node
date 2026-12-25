@@ -17,10 +17,10 @@ function forOthers(this: object, key: string, value: unknown) {
     return "Only people who may make changes see the error";
   // A problem's detail is mostly such a text.
   if (key === "detail" && "severity" in this) return null;
-  // So is a reason without a name of its own.
+  // So is a reason without a name of its own. A digit may be from the record.
   if (key === "reasons") {
     const named = (value as Reason[]).map((r) =>
-      /^[A-Z][A-Z\d_]*$/.test(r.code) ? r : { ...r, code: "OTHER" },
+      /^[A-Z][A-Z_]*$/.test(r.code) ? r : { ...r, code: "OTHER" },
     );
     return [
       ...Map.groupBy(named, (r) =>

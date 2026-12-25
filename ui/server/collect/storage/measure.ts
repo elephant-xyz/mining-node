@@ -173,7 +173,12 @@ async function packedName(file: FileHandle, entry: number) {
     entry,
   );
   const start = 30 + buffer.readUInt16LE(26) + buffer.readUInt16LE(28);
-  const cut = { finishFlush: constants.Z_SYNC_FLUSH };
+  // The name stands at the start; whatever swells to more than this is no
+  // document, and an error leaves the entry its own name.
+  const cut = {
+    finishFlush: constants.Z_SYNC_FLUSH,
+    maxOutputLength: 1024 * 1024,
+  };
   const body = buffer.subarray(start, bytesRead);
   const packed =
     buffer.readUInt16LE(8) === 8 ? inflateRawSync(body, cut) : body;

@@ -473,7 +473,8 @@ test("guesses when the line of builds ends", () => {
     group("b", "idle"),
   ];
   assert.equal(buildsEnd(waiting, finished, 1, T), T + 6.5 * HOUR);
-  assert.equal(buildsEnd(waiting, finished, 2, T), T + 3.25 * HOUR);
+  assert.equal(buildsEnd(waiting, finished, 2, T), T + 4 * HOUR);
+  assert.equal(buildsEnd(waiting, finished, null, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting, [], 1, T), null);
   // It failed and is in line again; the other has to wait before that.
   const again = group("c", "failed");

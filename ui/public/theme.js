@@ -3,8 +3,12 @@
 if (!Map.groupBy || !window.CSSLayerBlockRule) location.replace("/tv");
 
 // A device that trusts this node's certificate moves on to HTTPS; any other one
-// stays here. See server/tls.ts.
-if (location.protocol === "http:" && location.hostname.endsWith(".local"))
+// stays here. See server/tls.ts. On other ports than usual nobody is moved.
+if (
+  location.protocol === "http:" &&
+  location.hostname.endsWith(".local") &&
+  !location.port
+)
   fetch(`https://${location.host}/theme.js`, {
     method: "HEAD",
     mode: "no-cors",

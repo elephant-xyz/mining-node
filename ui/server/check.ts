@@ -101,7 +101,8 @@ function remarksOf(node: Node, schema: Schema, whole: Schema): Remark[] {
       : schema.enum
         ? schema.enum.includes(value as string)
         : schema.type === "string"
-          ? new RegExp(schema.pattern ?? "").test(value as string)
+          ? typeof value === "string" &&
+            new RegExp(schema.pattern ?? "").test(value)
           : schema.type === "integer" || schema.type === "number"
             ? (schema.type === "number" || Number.isInteger(number)) &&
               number >= (schema.minimum ?? -Infinity) &&

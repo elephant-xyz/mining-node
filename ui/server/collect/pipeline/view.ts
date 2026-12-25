@@ -534,10 +534,18 @@ export function countyOf(facts: Facts, now: number): County {
   const groups = Object.keys(plan.publications).map((name) =>
     groupOf(facts, name, sources, joins, now),
   );
+  // All of its records can still be ahead when the downloads are done.
+  const joining = (name: string) =>
+    plan.publications[name]!.some((id) =>
+      joins.some(
+        (j) => j.id === plan.transforms[id]!.dataset && j.state !== "completed",
+      ),
+    );
   const unfinished = groups.filter(
-    ({ sources: ids, transform: t }) =>
+    ({ name, sources: ids, transform: t }) =>
       t.waiting ||
       t.retrying ||
+      joining(name) ||
       sources.some((s) => ids.includes(s.id) && isOpen(s)),
   );
   const etas = unfinished.map(({ transform }) => transform.etaAt);

@@ -18,11 +18,15 @@ test("a county is done when nothing is left to download or transform", () => {
   const county = (complete: boolean, waiting: number) =>
     ({
       sources: [{ complete }],
+      joins: [],
       groups: [{ transform: { waiting, retrying: 0 } }],
-    }) as County;
+    }) as unknown as County;
   assert.equal(isDone(county(true, 0)), true);
   assert.equal(isDone(county(true, 1)), false);
   assert.equal(isDone(county(false, 0)), false);
+  // All is downloaded, and all of it has yet to be joined.
+  const joins = [{ state: "running" }] as County["joins"];
+  assert.equal(isDone({ ...county(true, 0), joins }), false);
   // Its sources are not known yet.
   assert.equal(isDone({ ...county(true, 0), sources: [] }), false);
 });

@@ -100,15 +100,18 @@ export const makeDoor = ({
           );
     });
   // The timer that ends it may be late after the computer has slept.
+  const open = () => Date.now() < until;
   const admit = () =>
-    Date.now() < until
-      ? Effect.succeed(GUEST)
-      : Effect.fail(
-          new Refused({
-            status: 410,
-            message: "This link has ended. Ask for a new one.",
-          }),
-        );
+    Effect.suspend(() =>
+      open()
+        ? Effect.succeed(GUEST)
+        : Effect.fail(
+            new Refused({
+              status: 410,
+              message: "This link has ended. Ask for a new one.",
+            }),
+          ),
+    );
   const pass: Pass = Effect.fnUntraced(function* (request) {
     yield* Effect.mapError(admit(), (e) => text(e.status, e.message));
     const now = Date.now();
@@ -167,9 +170,9 @@ export const makeDoor = ({
     ),
     () => Effect.suspend(() => count(--guests)),
   );
-  return { key, admit, pass, watch };
+  return { key, open, admit, pass, watch };
 };
-export type Door = Pick<ReturnType<typeof makeDoor>, "pass" | "watch">;
+export type Door = Pick<ReturnType<typeof makeDoor>, "open" | "pass" | "watch">;
 
 /** What the guests' routes take from here. */
 type Needs =

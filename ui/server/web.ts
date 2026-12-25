@@ -317,7 +317,11 @@ const operate = HttpApiBuilder.group(
   }),
 );
 
-const events = (watch: Door["watch"] | Effect.Effect<void> = Effect.void) =>
+const events = (
+  watch: Door["watch"] | Effect.Effect<void> = Effect.void,
+  /** Asked before each event, so that nothing goes out too late. */
+  open: Door["open"] = () => true,
+) =>
   HttpRouter.add(
     "GET",
     "/api/live",
@@ -344,7 +348,11 @@ const events = (watch: Door["watch"] | Effect.Effect<void> = Effect.void) =>
         new URL(request.url, "http://x").searchParams.get("since") ?? "";
       const plain = live
         .events(trusted, request.headers["last-event-id"] ?? since)
-        .pipe(Stream.interruptWhen(over), Stream.encodeText);
+        .pipe(
+          Stream.interruptWhen(over),
+          Stream.takeWhile(open),
+          Stream.encodeText,
+        );
       return /\bgzip\b/.test(request.headers["accept-encoding"] ?? "")
         ? HttpServerResponse.stream(
             NodeStream.pipeThroughSimple(plain, () =>
@@ -606,7 +614,7 @@ const listeners = Layer.effectContext(
 /** For guests: only what shows something, and only past the door. */
 const guests =
   (dist: string) =>
-  ({ pass, watch }: Door) =>
+  ({ pass, watch, open }: Door) =>
     HttpRouter.serve(
       Layer.mergeAll(
         guard(dist, Effect.succeed(pass)),
@@ -614,7 +622,7 @@ const guests =
           Layer.provide(view),
           Layer.provide(gate),
         ),
-        events(watch),
+        events(watch, open),
         unknown(403, GUEST.reason),
         HttpStaticServer.layer({ root: dist, spa: true }),
       ),
