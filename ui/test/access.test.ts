@@ -263,6 +263,15 @@ test("a busy computer keeps nobody out who may come in", async () => {
     says.status = says.whois = Effect.never;
     assert.deepEqual(yield* bob(), ["bob@example.com", 6]);
     assert.equal((yield* visit("100.64.0.10", "studio"))[0], 503);
+    // Without a network device it knows only a port, which others get later.
+    yield* TestClock.adjust("2 minutes");
+    says.status = Effect.succeed(status({}, { TUN: false }));
+    says.whois = Effect.succeed(BOB);
+    const relayed = () => visit("127.0.0.1", "studio");
+    assert.deepEqual(yield* relayed(), ["bob@example.com", 0]);
+    yield* TestClock.adjust("2 minutes");
+    says.whois = Effect.never;
+    assert.deepEqual(yield* relayed(), [503, 20]);
     // It answers, and the device is gone.
     yield* TestClock.adjust("2 minutes");
     says.status = Effect.succeed(status({}));

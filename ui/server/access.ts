@@ -243,11 +243,11 @@ export const parsePeer = (text: string): string | null => {
     : UserProfile.LoginName;
 };
 
-/** Nobody is refused because of it: the page asks again by itself. */
+/** Nobody is refused because of it: a page asks again by itself, see web.ts. */
 const SLOW = new Refused({
   status: 503,
   message:
-    "The mining computer is busy and has not said yet who you are. This page tries again by itself.",
+    "The mining computer is busy and has not said yet who you are. Try again in a moment.",
 });
 
 const COMMANDS = [
@@ -338,7 +338,8 @@ export class Access extends Context.Service<
       );
       const known = Cache.get(status, "status");
       // A busy computer can take long to say who comes. That is no reason to
-      // turn away somebody it has already named.
+      // turn away a device it has already named. A relayed one has no address of
+      // its own, and somebody else may get its port.
       const met = new Map<string, string>();
       const peers = yield* Cache.makeWith(
         Effect.fnUntraced(function* (socket: string) {
@@ -352,7 +353,9 @@ export class Access extends Context.Service<
           ).pipe(
             Effect.tap((peer) =>
               Effect.sync(() =>
-                peer ? met.set(socket, peer) : met.delete(socket),
+                peer && within(tailnet, socket)
+                  ? met.set(socket, peer)
+                  : met.delete(socket),
               ),
             ),
             Effect.catch((e) => {
