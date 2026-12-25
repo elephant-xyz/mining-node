@@ -20,6 +20,7 @@ import {
   publicationStorage,
   type PublicationStorage,
 } from "./build-space.ts";
+import { removeTree } from "./remove-tree.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -915,7 +916,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   const out = join(o.work, "out");
   const county = join(o.work, "county");
   await rm(out, { recursive: true, force: true });
-  await rm(county, { recursive: true, force: true });
+  await removeTree(county);
   await mkdir(county, { recursive: true });
   const summary: Summary = {
     documents: progress.plan.keys.length,

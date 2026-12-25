@@ -26,6 +26,7 @@ import {
   datasetAssembler,
   type AssemblyJobState,
 } from "../src/dataset-assembler.ts";
+import { AssignmentAborted } from "../src/dataset-dispatch.ts";
 import {
   ARTIFACT_STORAGE_PREFIX,
   assembledArtifactKey,
@@ -622,6 +623,74 @@ test("nothing moves while another node owns the county", async (t) => {
     await s.run();
   }
   assert.deepEqual([...phases], ["stage", "assemble", "commit", "ack", "done"]);
+});
+
+test("a finished join is used after a restart, and a damaged or unfinished one is made again", async (t) => {
+  type Damage = (args: string[]) => Promise<unknown>;
+  const cases: [string, number, Damage | undefined][] = [
+    ["finished", 1, undefined],
+    [
+      "without one of its ZIPs",
+      2,
+      async (a) =>
+        rm(join(cliFlag(a, "--output"), (await readIndex(a))[1].archive)),
+    ],
+    [
+      "index cut between two lines",
+      2,
+      async (a) => {
+        const [first] = await readIndex(a);
+        await writeFile(indexPath(a), JSON.stringify(first) + "\n");
+      },
+    ],
+    [
+      "nothing left in it",
+      2,
+      async (a) => {
+        await rm(cliFlag(a, "--output"), { recursive: true });
+        await writeFakeAssemblyOutput(cliFlag(a, "--output"), []);
+      },
+    ],
+    [
+      "the CLI was stopped",
+      2,
+      async (a) => {
+        const out = cliFlag(a, "--output");
+        await rename(out, join(out, "..", ".assemble-x1Y2z3"));
+      },
+    ],
+  ];
+  for (const [name, joins, damage] of cases) {
+    let args: string[] = [];
+    let found: string[] = [];
+    const s: Setup = await setup(t, {
+      cli: async (a) => {
+        found = readdirSync(join(cliFlag(a, "--output"), ".."));
+        const report = await joinByParcel(a);
+        // The node stops before it can save the first answer.
+        const first = !args.length;
+        args = a;
+        if (first) throw new AssignmentAborted("stopped");
+        return report;
+      },
+    });
+    await s.start(3);
+    await s.drain();
+    assert.equal(s.dataset().job?.phase, "assemble", name);
+    await damage?.(args);
+
+    await s.run();
+    await s.drain();
+    assert.equal(s.dataset().status, "completed", name);
+    assert.equal(s.dataset().attempts, 1, name);
+    assert.equal(s.joined().length, 3, name);
+    assert.equal(s.node.joins, joins, name);
+    assert.deepEqual(
+      found.filter((f) => f === "output" || f.startsWith(".")),
+      [],
+      name,
+    );
+  }
 });
 
 test("losing ownership while joined records are stored leaves none of them", async (t) => {
