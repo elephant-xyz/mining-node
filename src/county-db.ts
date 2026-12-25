@@ -212,10 +212,10 @@ export async function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
 const READER = `
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-const { path, sql, params } = workerData;
+const { path, sql, params, arrays } = workerData;
 const client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
 const query = client.prepare(sql);
-query.setReturnArrays(true);
+query.setReturnArrays(arrays);
 const rows = query.all(...params);
 client.close();
 parentPort.postMessage(rows);
@@ -250,10 +250,21 @@ export function readAside<Row extends unknown[]>(
   { $client }: Pick<CountyDb, "$client">,
   query: { toSQL(): Query },
 ): Promise<Row[]> {
+  const { sql, params } = query.toSQL();
+  return rowsAside($client, sql, params, true);
+}
+
+/** `readAside` for plain SQL. Its rows are objects unless `arrays` is set. */
+export function rowsAside<Row>(
+  client: DatabaseSync,
+  sql: string,
+  params: unknown[],
+  arrays = false,
+): Promise<Row[]> {
   return answerOf<Row[]>(
     new Worker(READER, {
       eval: true,
-      workerData: { path: $client.location(), ...query.toSQL() },
+      workerData: { path: client.location(), sql, params, arrays },
     }),
   );
 }
