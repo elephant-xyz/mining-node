@@ -7,7 +7,7 @@ import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { CliTransportError } from "../src/cli-serve.ts";
 import { adoptConfig } from "../src/config-change.ts";
-import { openCountyDb } from "../src/county-db.ts";
+import { openCountyDb, threadsMayWrite } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
   datasets,
@@ -87,6 +87,7 @@ async function pinal(
     cli,
     options.hooks,
   );
+  t.after(() => node.runtime.close());
   const db = openCountyDb(root, FIPS);
   t.after(() => db.$client.close());
   return {
@@ -1325,6 +1326,27 @@ test("SourceWorker/advanceBatched fetches a batch in-process with zero FetchReco
   assert.equal(st.prepared, 6);
   assert.equal(st.listDone, true);
   assert.equal(n.h.sent.filter((m) => m.to === "RecordFeeder").length, 1);
+});
+
+test("a download waits for the county's database without holding up the node", async (t) => {
+  if (!threadsMayWrite()) return t.skip("no thread may write");
+  let locked = false;
+  const n = await pinal(t, {
+    ids: ["P-1"],
+    fetch: async () => {
+      locked = true;
+      n.db.$client.exec("BEGIN IMMEDIATE");
+      // Never comes if the main thread is the one that waits.
+      setTimeout(() => n.db.$client.exec("COMMIT"), 300);
+      return { ok: true, report: {} };
+    },
+  });
+
+  await n.advanceBatched();
+
+  assert.ok(locked);
+  assert.equal(n.db.$count(records).sync(), 1);
+  assert.equal(n.db.$count(requests).sync(), 0);
 });
 
 test("SourceWorker/advanceBatched retries CliTransportError in-process without burning request attempts", async (t) => {

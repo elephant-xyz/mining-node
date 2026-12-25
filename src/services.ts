@@ -111,6 +111,7 @@ import {
 } from "./record-workflow.ts";
 import { cachedCarIntact } from "./car-cache.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
+import { countyJobs } from "./county-jobs.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
   ownerKey,
@@ -167,6 +168,7 @@ export function services(
   const archive = createArchive(initial.storage);
   const artifacts = createArtifactStore(initial.storage);
   const databases = countyDbs(root);
+  const { job, close: closeJobs } = countyJobs(root, databases.get);
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
@@ -911,6 +913,7 @@ export function services(
     verify,
     resolve: resolveSharedCli,
     db: databases.get,
+    job,
     limitTransform: transformLimiter.run,
     limitOcrTransform: ocrTransformLimiter.run,
   };
@@ -969,6 +972,7 @@ export function services(
   const fetchDeps = {
     root,
     db: databases.get,
+    job,
     artifacts,
     gate: options?.gate ?? localPacer.gate,
     verify,
@@ -2367,6 +2371,7 @@ export function services(
         closeCliWorkers(),
         ...runners.map((runner) => runner.close()),
       ]);
+      await closeJobs();
       await databases.close();
     },
   };
