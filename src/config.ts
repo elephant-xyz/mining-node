@@ -50,6 +50,12 @@ const policy = z.strictObject({
     .describe(
       "Milliseconds between two requests to begin with. Each site then learns its own gap",
     ),
+  fixedGap: z
+    .boolean()
+    .optional()
+    .describe(
+      "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
+    ),
   // No daily cap unless configured; adaptive gaps and 403/429 cooldowns still apply.
   dailyCap: dailyCap
     .optional()
@@ -72,6 +78,12 @@ const sourcePolicy = z.strictObject({
     .optional()
     .describe(
       "Milliseconds between two requests to begin with. Each site then learns its own gap",
+    ),
+  fixedGap: z
+    .boolean()
+    .optional()
+    .describe(
+      "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
     ),
   dailyCap: dailyCap
     .optional()
@@ -587,6 +599,10 @@ const gcLimits = z.strictObject({
 const garbageCollection = z.strictObject({
   enabled: z.boolean().default(true),
   dryRun: z.boolean().default(false),
+  packCars: z
+    .boolean()
+    .default(true)
+    .describe("Keep uploaded CARs compressed until a build needs them"),
   schedule: z
     .string()
     .refine(validCron, "Invalid cron expression")
@@ -1008,7 +1024,11 @@ export function policyTracker() {
   const recordSite = (site: string, p: PacingPolicy) => {
     recordGroup(p.group);
     // Each may run its own number at once: the site counts them together.
-    const settings = JSON.stringify({ ...p, concurrency: undefined });
+    const settings = JSON.stringify({
+      ...p,
+      concurrency: undefined,
+      fixedGap: p.fixedGap || undefined,
+    });
     if (sites.has(site) && sites.get(site) !== settings)
       throw Error(
         `Inconsistent site policy for ${site}: running counties on one site need the same pacing`,

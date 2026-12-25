@@ -9,6 +9,7 @@ import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
   isCurrentVersion,
   openCountyDb,
+  threadsMayWrite,
   type CountyDb,
 } from "../src/county-db.ts";
 import { planFingerprint, type CountyPlan } from "../src/county-plan.ts";
@@ -1246,23 +1247,23 @@ test("a switch that fails keeps the old plan, says why and is tried again", asyn
 });
 
 test("a long switch does not hold up the fleet, and nothing starts before it ends", async (t) => {
+  if (!threadsMayWrite())
+    return t.skip("this SQLite switches on the main thread");
   const { db, pass, configure, plan } = await nodeWithNewConfig(t);
   db.$client.exec(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 15000)
     INSERT INTO records (archive_id, kind, config_commit, source_id, run_id, record_index, record_key, row, location, sha256, bytes, registered_at)
     SELECT 's-' || i, 'source', '${A}', 'assessor', 'list-1', i, 'r-' || i, '{}', 'x', 'x', 1, i FROM n`);
 
-  // Other work of the node takes 30 ms between any two chunks, so the 60 of
-  // them outlast the second that a pass waits, however fast the machine is.
-  let busy = true;
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  const otherWork = () => {
-    Atomics.wait(pause, 0, 0, 30);
-    if (busy) setImmediate(otherWork);
-  };
-  otherWork();
-  const first = await pass();
-  busy = false;
+  // Another writer keeps the switch waiting for longer than a pass does.
+  db.$client.exec("BEGIN IMMEDIATE");
+  const pending = pass();
+  let ticks = 0;
+  const ticking = setInterval(() => ticks++, 10);
+  const first = await pending;
+  clearInterval(ticking);
+  db.$client.exec("COMMIT");
+  assert.ok(ticks > 50, "the switch held up the main thread");
   assert.equal(first.county, "switching to the new configuration");
   // The publisher and the heartbeat ask for it, and would find half of the rows.
   assert.equal(first.pinned, undefined);

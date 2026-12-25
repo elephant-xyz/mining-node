@@ -1046,6 +1046,7 @@ test("CAR recovery scratch expires under the publisher lock without touching con
   const expired = [
     `.download-${id}.car`,
     `.tmp-${id}.car`,
+    `.tmp-${id}.car.zst`,
     `.validate-${id}.csv`,
     `.retired-${id}.tmp`,
   ];
@@ -1662,13 +1663,35 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
     sourceWorkDir: "data/publish-runs/duval/mortgage",
     compacted: true,
   });
+  const sharedWork = join(root, "publish-shared", "12031", "mortgage");
 
-  const res = await collectGarbage({
-    root,
-    config: baseConfig(),
-    now: NOW,
-    loadCounties: noLegacy,
-  });
+  // The CAR has the only other copy: while it is damaged, or cannot be read,
+  // nothing goes.
+  const asked: string[][] = [];
+  const sweep = (carIntact?: () => Promise<boolean>) =>
+    collectGarbage({
+      root,
+      config: baseConfig(),
+      now: NOW,
+      loadCounties: noLegacy,
+      carIntact:
+        carIntact &&
+        ((...args) => {
+          asked.push(args);
+          return carIntact();
+        }),
+    });
+  const bad = [undefined, async () => false, () => Promise.reject(Error("io"))];
+  for (const carIntact of bad) {
+    await sweep(carIntact);
+    assert.equal(
+      await exists(join(legacyWork, "validated", "2026-01-01-0001.zip")),
+      true,
+    );
+    await setTreeMtime(legacyWork, oldMtime);
+  }
+  const res = await sweep(async () => true);
+  assert.deepEqual(asked, Array(3).fill([sharedWork, "bafycompacted"]));
   assert.equal(res.deleted, 1);
   assert.deepEqual(res.errors, []);
   assert.equal(await exists(legacyWork), false);
@@ -1741,6 +1764,8 @@ test("cleans adopted publish-runs once a merged CAR replaced their copies, not b
       config: baseConfig(),
       now: NOW,
       loadCounties: noLegacy,
+      carIntact: async (work, cid) =>
+        work === sharedWork && cid === "bafynewest",
     });
     assert.deepEqual(res.errors, []);
     return exists(legacyWork);

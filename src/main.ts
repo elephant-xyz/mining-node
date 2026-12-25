@@ -91,6 +91,7 @@ export async function start({
   let stopped = false;
   const close = async () => {
     stopped = true;
+    runtime.stop();
     clearTimeout(timer);
     clearTimeout(beatTimer);
     clearTimeout(feedTimer);
@@ -181,7 +182,7 @@ export async function start({
         process.send?.("healthy");
         healthy = true;
       }
-      if (upgrade) process.send?.({ upgrade });
+      if (upgrade && !stopped) process.send?.({ upgrade });
       // Until the supervisor removes `pending`, it may still restore the
       // previous release, which knows only config.yaml.
       const releases = process.env.MINING_RELEASES;
@@ -191,7 +192,18 @@ export async function start({
     } catch (e) {
       if (!stopped) console.error("Fleet reconcile failed", String(e));
     } finally {
-      if (!stopped) timer = setTimeout(poll, interval);
+      const due = Date.now() + interval;
+      // Only the answer to a poll restarts the node, but any pass can stop
+      // the downloads.
+      const sleep = () => {
+        if (stopped) return;
+        timer = setTimeout(
+          () =>
+            runtime.downloadsStopped() || Date.now() >= due ? poll() : sleep(),
+          Math.min(1000, interval),
+        );
+      };
+      sleep();
     }
   }
   void poll();

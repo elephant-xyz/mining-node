@@ -109,6 +109,7 @@ import {
   recordFeeder,
   recordWorkflow,
 } from "./record-workflow.ts";
+import { cachedCarIntact } from "./car-cache.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
 import type { AtlasClient } from "./mortgage-publish.ts";
 import {
@@ -169,6 +170,7 @@ export function services(
   const pageRoot = join(initial.storage.root, ".pages");
   const runners = [createRunner()];
   const pacer = sitePacer(load);
+  const resolveSharedCli = sharedCli(root, options?.resolve);
   const gc = garbageCollector({
     nodeId: initial.nodeId,
     archiveRoot: initial.storage.root,
@@ -176,8 +178,9 @@ export function services(
     load,
     probe: options?.diskProbe,
     collect: options?.collectGarbage,
+    carIntact: async (work, cid) =>
+      cachedCarIntact(work, cid, (await resolveSharedCli()).cli),
   });
-  const resolveSharedCli = sharedCli(root, options?.resolve);
   const cliConfigs = options?.cliConfigsWatcher;
   const switchConfig = configSwitcher(root);
   const transformLimiter = createTransformLimiter(
@@ -319,6 +322,9 @@ export function services(
   // The only pacer in this process: counties and sources on one site share it.
   const localPacer = createLocalPacer(ingress);
   let onHold = false;
+  // A staged release waits: first for the publishers, then for the downloads.
+  let updating: "publishers" | "downloads" | undefined;
+  const publishersAtWork = new Set<string>();
   const gate = (c: County) =>
     localPacer.gate({ ...c, leaseMs: permitMs(c.prepare?.timeoutMs) }, () =>
       verify(c),
@@ -719,6 +725,11 @@ export function services(
       await sendMortgagePublish(ctx, name, { ...c, county: name }, now);
     }
   }
+  const isPublishMark = (key: string) =>
+    key.startsWith("busy:cli:publish:") ||
+    (key.startsWith("busy:cli:") &&
+      !key.startsWith("busy:cli:source:") &&
+      key.endsWith("-publish"));
   // Dispatch eligible publishers in round-robin order while fewer than `limit` run.
   // Each publisher decides whether its schedule or a finished backfill makes it due.
   async function dispatchPublishes(
@@ -731,12 +742,7 @@ export function services(
     const now = await ctx.date.now();
     const activeKeys = new Set<string>();
     for (const key of await ctx.stateKeys()) {
-      if (
-        key.startsWith("busy:cli:publish:") ||
-        (key.startsWith("busy:cli:") &&
-          !key.startsWith("busy:cli:source:") &&
-          key.endsWith("-publish"))
-      ) {
+      if (isPublishMark(key)) {
         if (((await ctx.get<number>(key)) ?? 0) > now) activeKeys.add(key);
         else ctx.clear(key);
       } else if (key.startsWith("publishing:")) {
@@ -856,6 +862,9 @@ export function services(
     else ctx.clear("compactDeferred");
     return { activeCompacts, waitingOnPublish };
   }
+  // While publishers finish, the downloads go on, so waiting costs no records
+  // and a build that is cut starts over. But a hung one must not stop updates.
+  const UPDATE_WAIT_MS = 3 * 3_600_000;
   const pendingRelease = () => {
     const dir = process.env.MINING_RELEASES;
     return Boolean(dir && existsSync(join(dir, "pending")));
@@ -876,6 +885,7 @@ export function services(
         .status()) as FleetStatus | null;
       return continues(status, c, stage);
     },
+    updating: () => updating === "downloads",
     resolve: options?.resolve,
     atlas: options?.atlas,
     done: (ctx, result) =>
@@ -972,7 +982,10 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
+  const stopping = new AbortController();
   const sharedPub = sharedPublisher({
+    updating: () => updating !== undefined,
+    atWork: publishersAtWork,
     root,
     nodeId: initial.nodeId,
     storage: initial.storage,
@@ -985,6 +998,8 @@ export function services(
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
     limitUpload: uploadLanes.run,
+    stopping: stopping.signal,
+    mayPackCars: () => !pendingRelease() && process.uptime() >= 3600,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
     compactDone: (ctx, result) =>
@@ -1218,6 +1233,7 @@ export function services(
             "Restart needed for storage or identity change",
           );
         const counties: Record<string, string> = {};
+        let update: FleetStatus["update"];
         const platform = platformFeed(cfg.platform);
         if (platform) {
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).platform(platform);
@@ -1235,28 +1251,54 @@ export function services(
               async () => (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
+              // From here on none begins that the check below could miss.
+              updating ??= "publishers";
               const now = await ctx.date.now();
+              const last = (await ctx.get<FleetStatus>("status"))?.update;
+              update = { version, since: last?.since ?? now };
+              // Not every publisher has a mark: some retry by themselves, and
+              // an operator can start one.
+              let publishing = await ctx.run(
+                "publishing",
+                async () =>
+                  publishersAtWork.size > 0 ||
+                  publishLimiter.size() > 0 ||
+                  uploadLanes.pending() > 0,
+              );
               let busy = false;
               for (const key of await ctx.stateKeys()) {
+                if (key.startsWith("publishing:")) {
+                  const started = (await ctx.get<number>(key)) ?? 0;
+                  if (now - started < 86400000) publishing = true;
+                }
                 if (!key.startsWith("busy:")) continue;
                 if (
                   key.startsWith("busy:cli:") &&
                   ((await ctx.get<number>(key)) ?? 0) <= now
                 )
                   ctx.clear(key);
+                // One that has begun is at work, see above. One that still
+                // waits in Restate goes on after the update.
+                else if (key.startsWith("busy:cli:compact:")) continue;
+                else if (isPublishMark(key)) publishing = true;
                 else if ((await ctx.get(key)) !== "migrating") busy = true;
               }
-              onHold = true;
-              ctx.set("status", {
-                draining: true,
-                version,
-                checkedAt: await ctx.date.now(),
-              });
-              await keepQueued(ctx);
-              return busy ? null : version;
+              if (!publishing || now - update.since >= UPDATE_WAIT_MS) {
+                updating = "downloads";
+                onHold = true;
+                ctx.set("status", {
+                  draining: true,
+                  version,
+                  update,
+                  checkedAt: await ctx.date.now(),
+                });
+                await keepQueued(ctx);
+                return busy ? null : version;
+              }
             }
           }
         }
+        updating = update && "publishers";
         if (cfg.updates)
           ctx.objectSendClient(nodeUpdater, cfg.nodeId).reconcile(cfg.updates);
         if (!cappedPublish) await nudgePublishers(ctx, cfg);
@@ -1658,10 +1700,11 @@ export function services(
               .advance({ c: { ...c, ...pin, county: name }, cooldown });
           }
         }
-        const compaction = compactEnabled
-          ? await dispatchCompactions(ctx, compactCandidates)
-          : undefined;
-        if (cappedPublish)
+        const compaction =
+          compactEnabled && !update
+            ? await dispatchCompactions(ctx, compactCandidates)
+            : undefined;
+        if (cappedPublish && !update)
           await dispatchPublishes(
             ctx,
             publishCandidates,
@@ -1681,7 +1724,9 @@ export function services(
           draining?: boolean;
         }>("status");
         const versionSettled =
-          lastFleet?.version === runningVersion && !lastFleet.draining;
+          !update &&
+          lastFleet?.version === runningVersion &&
+          !lastFleet.draining;
         if (versionSettled) {
           const REJECT_TTL_MS = 3_600_000;
           const TRANSIENT_DEFER_MS = 5 * 60_000;
@@ -2224,6 +2269,7 @@ export function services(
           counties,
           settings,
           version: runningVersion,
+          update,
         });
         await keepQueued(ctx);
         return null;
@@ -2289,7 +2335,11 @@ export function services(
     ],
     fleet,
     countyDbs: databases,
+    /** Publishes start no further command. */
+    stop: () => stopping.abort(),
     flushPacer: () => localPacer.close(),
+    /** Whether the downloads stand still until the node restarts. */
+    downloadsStopped: () => updating === "downloads",
     close: async () => {
       await migration.close();
       await Promise.all([

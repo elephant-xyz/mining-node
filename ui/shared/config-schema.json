@@ -85,6 +85,11 @@
         "properties": {
           "enabled": { "default": true, "type": "boolean" },
           "dryRun": { "default": false, "type": "boolean" },
+          "packCars": {
+            "default": true,
+            "description": "Keep uploaded CARs compressed until a build needs them",
+            "type": "boolean"
+          },
           "schedule": { "default": "0 * * * *", "type": "string" },
           "retention": {
             "default": {},
@@ -417,6 +422,10 @@
                   "type": "integer",
                   "minimum": 0
                 },
+                "fixedGap": {
+                  "description": "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
+                  "type": "boolean"
+                },
                 "dailyCap": {
                   "description": "Most requests to the site in one day. Without it there is no limit",
                   "type": "integer",
@@ -693,6 +702,10 @@
             "description": "Milliseconds between two requests to begin with. Each site then learns its own gap",
             "type": "integer",
             "minimum": 0
+          },
+          "fixedGap": {
+            "description": "Never learn a gap shorter than minGapMs, for a site that blocks by rate",
+            "type": "boolean"
           },
           "dailyCap": {
             "description": "Most requests to the site in one day. Without it there is no limit",
