@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   access,
+  chmod,
   link,
   lstat,
   mkdir,
@@ -1299,6 +1300,36 @@ test("putAssembledArchive supports consume: true hard-linking, StagedArtifactErr
     (e: unknown) => e instanceof StagedArtifactError,
   );
   assert.equal(await store.storedAssembledArchive(mutateParams), null);
+});
+
+test("a ZIP whose folder could not be synced is not found as stored until its folder is on disk", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "artifact-unsynced-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const storage = join(root, "storage");
+  const store = createArtifactStore({ provider: "filesystem", root: storage });
+  const params = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    sourceId: "assessor",
+    runId: "run-1",
+    recordIndex: 1,
+  };
+  const dir = dirname(join(storage, sourceArtifactKey(params)));
+  const zip = join(root, "output.zip");
+  await writeFile(zip, "zip");
+  await mkdir(dir, { recursive: true });
+  // Files can still be linked into it, but it cannot be opened for its sync.
+  await chmod(dir, 0o333);
+  await assert.rejects(
+    store.putSourceArchive(params, zip, undefined, { consume: true }),
+    { code: "EACCES" },
+  );
+  await assert.rejects(store.storedSourceArchive(params), { code: "EACCES" });
+  await chmod(dir, 0o755);
+  assert.equal(
+    (await store.storedSourceArchive(params))?.sha256,
+    sha256("zip"),
+  );
 });
 
 test("materialize with link option hardlinks same-fs artifacts, preserves stored data on unlink, enforces safety checks, and falls back on EXDEV/EMLINK/local", async (t) => {
