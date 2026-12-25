@@ -4,6 +4,7 @@ import { chmod, lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import type { Worker } from "node:worker_threads";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
@@ -156,6 +157,39 @@ test("a drain waits for the county's database without holding up the node", asyn
   await n.drain();
 
   assert.ok(locked);
+  assert.deepEqual(n.releaseState(id), ["completed", "deleted", false]);
+});
+
+test("work that waits when the database thread stops is refused, and the next starts a new thread", async (t) => {
+  if (!threadsMayWrite()) return t.skip("no thread may write");
+  const threads: Worker[] = [];
+  const started = (thread: Worker) => void threads.push(thread);
+  process.on("worker", started);
+  t.after(() => process.off("worker", started));
+  let locked = false;
+  const { cli } = transformCli(() => {
+    if (locked) return;
+    locked = true;
+    // Until the thread is told to stop it can only wait to store the result.
+    n.db.$client.exec("BEGIN IMMEDIATE");
+    setTimeout(() => {
+      void threads[0].terminate();
+      n.db.$client.exec("COMMIT");
+    }, 300);
+  });
+  const n = await pinal(t, cli);
+  const [id] = await n.seed(["P-1"]);
+
+  await assert.rejects(n.drain(), {
+    message: "The county database thread stopped",
+    errorKind: "dependency_unavailable",
+  });
+  assert.equal(threads.length, 1);
+  assert.equal(n.step(id, "tax").status, "ready");
+
+  await n.drain();
+
+  assert.equal(threads.length, 2);
   assert.deepEqual(n.releaseState(id), ["completed", "deleted", false]);
 });
 
