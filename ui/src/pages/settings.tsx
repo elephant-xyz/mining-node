@@ -64,7 +64,6 @@ export function SettingsPage() {
           <Skeleton className="h-96" />
         </div>
       )}
-      <About />
     </Page>
   );
 }
@@ -189,7 +188,7 @@ function File({ file }: { file: ConfigFile }) {
             value={view === "raw" ? "raw" : "form"}
             options={[
               ["form", "Common"],
-              ["raw", "File"],
+              ["raw", "YAML"],
             ]}
             onChange={setView}
           />
@@ -207,17 +206,5 @@ function File({ file }: { file: ConfigFile }) {
         <KnobsForm name={file.name} sources={sources} />
       )}
     </Panel>
-  );
-}
-
-function About() {
-  const node = useLive("node");
-  const { who } = useSession();
-  if (!node) return null;
-  return (
-    <p className="mt-6 text-xs text-muted-foreground">
-      Mining node {node.version ?? "not answering"} · Dashboard {node.dashboard}
-      {who ? ` · ${who}` : null}
-    </p>
   );
 }

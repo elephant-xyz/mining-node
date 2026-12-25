@@ -61,7 +61,7 @@ export function MachinePage() {
       }
     >
       <div className="grid gap-3">
-        {machine ? <Now machine={machine} /> : null}
+        <Now machine={machine} />
         {range in RANGES ? (
           <Past range={range as Range} machine={machine} />
         ) : (
@@ -72,15 +72,17 @@ export function MachinePage() {
   );
 }
 
-function Now({ machine }: { machine: Machine }) {
-  const { memory } = machine;
+/** Before the first numbers it already has its place, with "–" in it. */
+function Now({ machine }: { machine: Machine | undefined }) {
+  const memory = machine?.memory;
   return (
     <div className="grid gap-3 lg:grid-cols-[1fr_1.4fr]">
       <section
         aria-label="Cores"
-        className="flex flex-col gap-3 rounded-lg border bg-card p-4"
+        // The height of two kinds of cores, as most Macs have.
+        className="flex min-h-56.5 flex-col gap-3 rounded-lg border bg-card p-4"
       >
-        {machine.clusters.map(({ name, cores: load }) => (
+        {machine?.clusters.map(({ name, cores: load }) => (
           <div key={name} className="flex flex-1 flex-col">
             <h2 className="mb-1.5 flex justify-between font-semibold">
               {load.length} {name} cores
@@ -116,16 +118,16 @@ function Now({ machine }: { machine: Machine }) {
         aria-label="Use by program"
         className="relative overflow-x-auto rounded-lg border bg-card px-4 py-2"
       >
-        <table className="w-full whitespace-nowrap">
+        <table className="w-full min-w-168 table-fixed whitespace-nowrap">
           <thead>
             <tr className="text-right text-xs text-muted-foreground">
-              <th className="py-1.5 text-left font-normal">Program</th>
-              <th className="px-3 font-normal">CPU cores</th>
-              <th className="px-3 font-normal">Memory</th>
-              <th className="px-3 font-normal">Received</th>
-              <th className="px-3 font-normal">Sent</th>
-              <th className="px-3 font-normal">Disk read</th>
-              <th className="pl-3 font-normal">Disk written</th>
+              <th className="w-32 py-1.5 text-left font-normal">Program</th>
+              <th className="px-2 font-normal">CPU cores</th>
+              <th className="w-31 px-2 font-normal">Memory</th>
+              <th className="px-2 font-normal">Received</th>
+              <th className="px-2 font-normal">Sent</th>
+              <th className="px-2 font-normal">Disk read</th>
+              <th className="pl-2 font-normal">Disk written</th>
             </tr>
           </thead>
           <tbody>
@@ -136,19 +138,19 @@ function Now({ machine }: { machine: Machine }) {
                   <span className="flex items-center gap-2">
                     <span
                       aria-hidden="true"
-                      className="size-2.5 rounded-[2px]"
+                      className="size-2.5 shrink-0 rounded-[2px]"
                       style={{ background: color }}
                     />
                     {name}
                   </span>
                 }
                 cells={[
-                  machine.cpu[c].toFixed(2),
-                  bytes(memory.parts[c]),
-                  byteRate(machine.network.parts[c].rx),
-                  byteRate(machine.network.parts[c].tx),
-                  byteRate(machine.disk.parts[c].read),
-                  byteRate(machine.disk.parts[c].write),
+                  machine?.cpu[c].toFixed(2) ?? "–",
+                  bytes(memory?.parts[c]),
+                  byteRate(machine?.network.parts[c].rx),
+                  byteRate(machine?.network.parts[c].tx),
+                  byteRate(machine?.disk.parts[c].read),
+                  byteRate(machine?.disk.parts[c].write),
                 ]}
               />
             ))}
@@ -157,29 +159,32 @@ function Now({ machine }: { machine: Machine }) {
             <Row
               name="Total"
               cells={[
-                COMPONENTS.reduce((sum, c) => sum + machine.cpu[c], 0).toFixed(
-                  2,
-                ),
-                `${bytes(memory.used)} of ${bytes(memory.total)}`,
-                byteRate(machine.network.rx),
-                byteRate(machine.network.tx),
-                byteRate(machine.disk.read),
-                byteRate(machine.disk.write),
+                machine
+                  ? COMPONENTS.reduce(
+                      (sum, c) => sum + machine.cpu[c],
+                      0,
+                    ).toFixed(2)
+                  : "–",
+                memory
+                  ? `${bytes(memory.used)} of ${bytes(memory.total)}`
+                  : "–",
+                byteRate(machine?.network.rx),
+                byteRate(machine?.network.tx),
+                byteRate(machine?.disk.read),
+                byteRate(machine?.disk.write),
               ]}
             />
           </tfoot>
         </table>
         <p className="mt-1 mb-2 text-xs text-muted-foreground">
           The disk traffic of finished transforms counts as everything else.
+          <span className="text-warning">
+            {memory && memory.pressure !== "normal"
+              ? ` Memory pressure is ${memory.pressure}.`
+              : null}
+            {memory?.swap ? ` ${bytes(memory.swap)} is swapped out.` : null}
+          </span>
         </p>
-        {memory.pressure !== "normal" || memory.swap > 0 ? (
-          <p className="mt-1 mb-2 text-xs text-warning">
-            {memory.pressure === "normal"
-              ? null
-              : `Memory pressure is ${memory.pressure}. `}
-            {memory.swap > 0 ? `${bytes(memory.swap)} is swapped out.` : null}
-          </p>
-        ) : null}
       </section>
     </div>
   );
@@ -190,7 +195,7 @@ const Row = ({ name, cells }: { name: ReactNode; cells: string[] }) => (
       {name}
     </th>
     {cells.map((cell, i) => (
-      <td key={i} className="px-3 last:pr-0">
+      <td key={i} className="px-2 last:pr-0">
         {cell}
       </td>
     ))}

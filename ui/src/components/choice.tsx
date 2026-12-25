@@ -23,7 +23,11 @@ export function Choice<T extends string>({
       onValueChange={([next]) => next && onChange(next as T)}
     >
       {options.map(([key, name]) => (
-        <ToggleGroupItem key={key} value={key}>
+        <ToggleGroupItem
+          key={key}
+          value={key}
+          className="max-[380px]:px-1.5! max-[340px]:px-1!"
+        >
           {name}
         </ToggleGroupItem>
       ))}

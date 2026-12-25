@@ -6,13 +6,15 @@ import {
   use,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
 } from "react";
 
-type Direction = "nav-forward" | "nav-back" | "nav-side";
+type Direction = "nav-forward" | "nav-back";
 type Router = {
   url: URL;
   go: (to: string, how?: { direction?: Direction; replace?: boolean }) => void;
@@ -21,9 +23,19 @@ const RouterContext = createContext<Router | null>(null);
 
 export function RouterProvider({ children }: { children: ReactNode }) {
   const [url, setUrl] = useState(() => new URL(location.href));
+  // A new page starts at its top, but only once it is there: scrolling in the
+  // click would first show the top of the page that is left.
+  const toTop = useRef(false);
+  useLayoutEffect(() => {
+    if (toTop.current) scrollTo(0, 0);
+    toTop.current = false;
+  }, [url.pathname]);
   useEffect(() => {
     // The browser restores the scroll position itself, so no animation here.
-    const back = () => setUrl(new URL(location.href));
+    const back = () => {
+      toTop.current = false;
+      setUrl(new URL(location.href));
+    };
     addEventListener("popstate", back);
     return () => removeEventListener("popstate", back);
   }, []);
@@ -33,11 +45,11 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     const samePage = next.pathname === location.pathname;
     if (how.replace) history.replaceState(null, "", next);
     else history.pushState(null, "", next);
+    if (!samePage) toTop.current = true;
     startTransition(() => {
-      if (!samePage) addTransitionType(how.direction ?? "nav-side");
+      if (!samePage && how.direction) addTransitionType(how.direction);
       setUrl(next);
     });
-    if (!samePage) scrollTo(0, 0);
   }, []);
   const value = useMemo(() => ({ url, go }), [url, go]);
   return <RouterContext value={value}>{children}</RouterContext>;

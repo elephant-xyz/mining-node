@@ -7,6 +7,8 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { NodeMenu } from "@/components/node-menu";
+import { useSession } from "@/lib/api";
 import { bytes, percent } from "@/lib/format";
 import { useLink, useLive } from "@/lib/live";
 import { Link, useRouter } from "@/lib/router";
@@ -36,7 +38,7 @@ function Mark() {
 
 export function Shell({ children }: { children: ReactNode }) {
   return (
-    <>
+    <div className="flex min-h-dvh flex-col">
       <a
         href="#main"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-card focus:px-3 focus:py-2"
@@ -44,7 +46,7 @@ export function Shell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <header
-        className="sticky top-0 z-30 bg-sidebar pt-[env(safe-area-inset-top)] text-sidebar-foreground"
+        className="px-safe sticky top-0 z-30 bg-sidebar pt-[env(safe-area-inset-top)] text-sidebar-foreground"
         // The band stands still while pages change under it.
         style={{ viewTransitionName: "band" }}
       >
@@ -56,34 +58,66 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       </header>
       <Notice />
-      <main id="main" tabIndex={-1} className="outline-none">
+      <main id="main" tabIndex={-1} className="px-safe flex-1 outline-none">
         {children}
       </main>
-    </>
+      <Footer />
+    </div>
+  );
+}
+
+/** The same end for every page: which releases run and who is looking. */
+function Footer() {
+  const node = useLive("node");
+  const { who, canChange } = useSession();
+  return (
+    <footer className="px-safe border-t pb-[env(safe-area-inset-bottom)] text-xs text-muted-foreground">
+      <div className="flex min-h-9 flex-wrap items-center justify-between gap-x-4 px-4 py-2">
+        <span>
+          Mining node {node ? (node.version ?? "not answering") : "–"} ·
+          Dashboard {node?.dashboard ?? "–"}
+        </span>
+        {who ? (
+          <span className="min-w-0 truncate">
+            You: {who}
+            {canChange ? null : ", can only look"}
+          </span>
+        ) : null}
+      </div>
+    </footer>
   );
 }
 
 function NodeName() {
   const node = useLive("node");
   return (
-    <Link
-      to="/"
-      className="mr-3 flex h-8 items-center gap-2 rounded-md text-sm font-semibold focus-visible:outline-2 focus-visible:outline-current max-lg:mr-auto"
-    >
-      <Mark />
-      <span
-        translate="no"
-        className="truncate max-sm:max-w-24 max-[380px]:sr-only"
+    <div className="mr-1 flex min-w-0 items-center gap-0.5 max-lg:mr-auto max-sm:flex-1 max-sm:basis-0">
+      <Link
+        to="/"
+        className="flex h-8 min-w-0 items-center gap-2 rounded-md text-sm font-semibold focus-visible:outline-2 focus-visible:outline-current [&>svg]:shrink-0"
       >
-        {node?.id ?? "Mining Node"}
-      </span>
-    </Link>
+        <Mark />
+        <span
+          translate="no"
+          title={node?.id}
+          className="truncate max-sm:max-w-24 max-[380px]:sr-only"
+        >
+          {node?.id ?? "Mining Node"}
+        </span>
+      </Link>
+      <NodeMenu />
+    </div>
   );
 }
 
 // A narrow window shows only some of the pages at once.
-const intoView = (link: HTMLElement | null) =>
-  link?.scrollIntoView({ inline: "center", block: "nearest" });
+const intoView = (link: HTMLElement | null) => {
+  const show = () =>
+    link?.scrollIntoView({ inline: "center", block: "nearest" });
+  show();
+  // The names get wider when their font arrives.
+  void document.fonts.ready.then(show);
+};
 
 function Pages() {
   const { url } = useRouter();
@@ -91,7 +125,7 @@ function Pages() {
   return (
     <nav
       aria-label="Pages"
-      className="flex h-12 items-stretch max-lg:no-scrollbar max-lg:order-last max-lg:-mx-4 max-lg:h-10 max-lg:w-screen max-lg:overflow-x-auto max-lg:px-2"
+      className="flex h-12 items-stretch max-lg:no-scrollbar max-lg:order-last max-lg:-mx-4 max-lg:h-10 max-lg:w-[calc(100%+2rem)] max-lg:overflow-x-auto max-lg:px-2"
     >
       {PAGES.map(([to, name]) => (
         <Link
@@ -100,7 +134,7 @@ function Pages() {
           aria-current={path === to ? "page" : undefined}
           ref={path === to ? intoView : undefined}
           className={cn(
-            "relative flex shrink-0 items-center gap-1.5 px-2.5 font-medium text-sidebar-muted transition-colors hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-current",
+            "relative flex shrink-0 items-center gap-1.5 px-2.5 font-medium lg:max-xl:px-2 text-sidebar-muted transition-colors hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-current",
             "aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-foreground",
           )}
         >
@@ -113,29 +147,33 @@ function Pages() {
   );
 }
 
-const pill =
-  "min-w-4.5 rounded-full px-1.5 text-center text-xs leading-4.5 font-semibold";
+// It keeps its place while there is nothing to count, or the links after it
+// would move away from under the mouse.
+const pill = (n: number, colours: string) =>
+  cn(
+    "min-w-6.5 rounded-full px-1.5 text-center text-xs leading-4.5 font-semibold",
+    colours,
+    !n && "invisible",
+  );
 function ProblemCount() {
-  const stops = useLive("problems")?.items.filter(
-    (p) => p.severity === "stop",
-  ).length;
-  return stops ? (
-    <span className={cn(pill, "bg-destructive text-destructive-foreground")}>
+  const stops =
+    useLive("problems")?.items.filter((p) => p.severity === "stop").length ?? 0;
+  return (
+    <span className={pill(stops, "bg-destructive text-destructive-foreground")}>
       {stops}
       <span className="sr-only"> need you</span>
     </span>
-  ) : null;
+  );
 }
 function PublishCount() {
-  const active = useLive("publishing")?.groups.filter((g) =>
-    isWorking(g.phase),
-  ).length;
-  return active ? (
-    <span className={cn(pill, "bg-sidebar-border")}>
+  const active =
+    useLive("publishing")?.groups.filter((g) => isWorking(g.phase)).length ?? 0;
+  return (
+    <span className={pill(active, "bg-sidebar-border")}>
       {active}
       <span className="sr-only"> in progress</span>
     </span>
-  ) : null;
+  );
 }
 
 /** The three numbers that end a mining run when they run out. */
@@ -149,7 +187,7 @@ function Vitals() {
     storage.disk.lowAt !== null &&
     storage.disk.free < storage.disk.lowAt;
   return (
-    <div className="ml-auto flex items-center gap-4 pr-2 text-xs text-sidebar-muted max-lg:gap-3 max-sm:gap-2 max-sm:pr-0">
+    <div className="ml-auto flex items-center gap-4 pr-2 text-xs text-sidebar-muted max-xl:gap-3 max-xl:pr-0 max-sm:gap-2">
       {cores ? (
         <Vital to="/machine" name="CPU" value={percent(busy, cores.length)} />
       ) : null}
@@ -190,7 +228,7 @@ function Vital({
       <span className={cn(warn && "max-sm:sr-only")}>{name} </span>
       <span
         className={cn(
-          "font-medium text-sidebar-foreground",
+          "inline-block min-w-8 font-medium text-sidebar-foreground",
           warn && "rounded-sm bg-warning-soft px-1 text-warning",
         )}
       >
@@ -269,12 +307,18 @@ function Notice() {
   return (
     <div role="status">
       {text ? (
-        <p className="border-b bg-warning-soft px-4 py-2 font-medium text-warning">
-          {text}
+        <p className="px-safe border-b bg-warning-soft font-medium text-warning">
+          <span className="block px-4 py-2">{text}</span>
         </p>
       ) : null}
     </div>
   );
+}
+
+/** The tab says which page it is, and of which node. */
+export function Title({ children }: { children: string }) {
+  const node = useLive("node");
+  return <title>{`${children} · ${node?.id ?? "Mining Node"}`}</title>;
 }
 
 /** A page with its heading. `actions` sit on the right of it. */
@@ -289,10 +333,12 @@ export function Page({
 }) {
   return (
     <PageTransition>
-      <div className="mx-auto max-w-[100rem] px-4 pt-5 pb-16">
-        <title>{`${title} · Mining Node`}</title>
+      <div className="mx-auto max-w-[100rem] px-4 pt-5 pb-6">
+        <Title>{title}</Title>
         <div className="mb-4 flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          <h1 className="text-lg font-semibold tracking-tight">{title}</h1>
+          <h1 className="text-lg leading-8 font-semibold tracking-tight">
+            {title}
+          </h1>
           {actions}
         </div>
         {children}
@@ -304,7 +350,6 @@ export function Page({
 const enter = {
   "nav-forward": "forward",
   "nav-back": "back",
-  "nav-side": "fade",
   default: "none",
 };
 export function PageTransition({ children }: { children: ReactNode }) {

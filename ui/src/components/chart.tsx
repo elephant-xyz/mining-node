@@ -3,7 +3,7 @@ import { TableIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { Toggle } from "@/components/ui/toggle";
 import { date, hour, moment } from "@/lib/format";
-import { useWidth } from "@/lib/use-width";
+import { useSize } from "@/lib/use-size";
 import { cn } from "@/lib/utils";
 
 export type Line = {
@@ -25,6 +25,8 @@ export const REST = "var(--input)";
 const LEFT = 60;
 const BOTTOM = 20;
 const TOP = 8;
+/** Of the legend and the plot together. */
+const HEIGHT = 234;
 
 /** Round steps: 1, 2 or 5 times a power of ten, three or four of them. */
 function ticks(max: number) {
@@ -99,18 +101,16 @@ function Plot({
   data: { from, step, lines },
   shape,
   format,
-  height,
   max: fixed,
   title,
 }: {
   data: ChartData;
   shape: Shape;
   format: (value: number) => string;
-  height: number;
   max?: number;
   title: string;
 }) {
-  const [ref, width] = useWidth<HTMLDivElement>();
+  const [ref, width, height] = useSize<HTMLDivElement>();
   const [at, setAt] = useState<number | null>(null);
   const clip = useId();
   const length = lines[0]?.values.length ?? 0;
@@ -163,15 +163,18 @@ function Plot({
   return (
     <div
       ref={ref}
-      className="relative touch-pan-y rounded-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
-      style={{ height }}
+      className="relative h-full touch-pan-y rounded-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
       role="group"
       aria-label={`${title}. Arrow keys read the values.`}
       tabIndex={0}
       onPointerMove={(e) =>
         seek(e.clientX, e.currentTarget.getBoundingClientRect())
       }
-      onPointerLeave={() => setAt(null)}
+      onPointerDown={(e) =>
+        seek(e.clientX, e.currentTarget.getBoundingClientRect())
+      }
+      // A finger is gone after every tap; the readout stays until the next one.
+      onPointerLeave={(e) => e.pointerType === "touch" || setAt(null)}
       onBlur={() => setAt(null)}
       onKeyDown={(e) => {
         const move = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
@@ -181,7 +184,12 @@ function Plot({
       }}
     >
       {width > 0 && length > 0 ? (
-        <svg width={width} height={height} aria-hidden="true">
+        <svg
+          width={width}
+          height={height}
+          className="block overflow-visible"
+          aria-hidden="true"
+        >
           <clipPath id={clip}>
             <rect x={LEFT} y={0} width={right - LEFT} height={bottom} />
           </clipPath>
@@ -310,14 +318,16 @@ const Swatch = ({ color }: { color: string }) => (
   />
 );
 
-/** A chart with its name, its legend and the same numbers as a table. */
+/**
+ * A chart with its name, its legend and the same numbers as a table. It has its
+ * height before it has its data; a long legend takes room from the plot.
+ */
 export function Chart({
   title,
   aside,
   data,
   shape = "stack",
   format,
-  height = 200,
   max,
   className,
 }: {
@@ -326,7 +336,6 @@ export function Chart({
   data: ChartData | undefined;
   shape?: Shape;
   format: (value: number) => string;
-  height?: number;
   max?: number;
   className?: string;
 }) {
@@ -352,36 +361,34 @@ export function Chart({
           </Toggle>
         </div>
       </div>
-      {data && data.lines.length > 1 ? (
-        <ul className="-mt-1 flex flex-wrap gap-x-3 gap-y-0.5 px-4 pb-1.5 text-xs text-muted-foreground">
-          {data.lines.map((line) => (
-            <li key={line.key} className="flex items-center gap-1.5">
-              <Swatch color={line.color} />
-              {line.label}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      <div className="px-3 pt-1 pb-3">
-        {!data || !known ? (
-          <p
-            className="grid place-items-center text-muted-foreground"
-            style={{ height }}
-          >
-            {data ? "Nothing was recorded in this time" : "Loading…"}
-          </p>
-        ) : table ? (
-          <Numbers data={data} format={format} height={height} />
-        ) : (
-          <Plot
-            title={title}
-            data={data}
-            shape={shape}
-            format={format}
-            height={height}
-            max={max}
-          />
-        )}
+      <div className="flex flex-col" style={{ height: HEIGHT }}>
+        {data && data.lines.length > 1 ? (
+          <ul className="-mt-1 flex flex-wrap gap-x-3 gap-y-0.5 px-4 pb-1.5 text-xs text-muted-foreground">
+            {data.lines.map((line) => (
+              <li key={line.key} className="flex items-center gap-1.5">
+                <Swatch color={line.color} />
+                {line.label}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="min-h-0 flex-1 px-3 pt-1 pb-3">
+          {!data || !known ? (
+            <p className="grid h-full place-items-center text-muted-foreground">
+              {data ? "Nothing was recorded in this time" : "Loading…"}
+            </p>
+          ) : table ? (
+            <Numbers data={data} format={format} />
+          ) : (
+            <Plot
+              title={title}
+              data={data}
+              shape={shape}
+              format={format}
+              max={max}
+            />
+          )}
+        </div>
       </div>
     </section>
   );
@@ -390,17 +397,15 @@ export function Chart({
 function Numbers({
   data: { from, step, lines },
   format,
-  height,
 }: {
   data: ChartData;
   format: (value: number) => string;
-  height: number;
 }) {
   const rows = Array.from({ length: lines[0]?.values.length ?? 0 }, (_, i) => i)
     .filter((i) => lines.some((l) => l.values[i] !== null))
     .toReversed();
   return (
-    <div className="overflow-auto overscroll-contain" style={{ height }}>
+    <div className="h-full overflow-auto overscroll-contain">
       <table className="w-full text-xs">
         <thead className="sticky top-0 bg-card text-left">
           <tr>

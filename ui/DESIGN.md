@@ -188,10 +188,14 @@ Warm neutrals, espresso ink and one green. All values, light and dark, live in `
 
 ## Layout
 
-- `Page` gives a page its title, its actions on the right, 16px side padding and a 1600px limit. The pipeline alone runs edge to edge.
+- `Page` gives a page its title, its actions on the right, 16px side padding and a 1600px limit. The pipeline alone runs edge to edge. `Title` names the browser tab: page, then node.
+- Every page ends in the same line: the releases and who is looking. It stands at the bottom of the window, or after the content when that is longer. Do not stretch panels to reach it.
+- What runs from edge to edge keeps clear of a notch with `px-safe`; the band and the last line also at the top and the bottom.
 - Panels sit 12px apart, in one column, and in two from 1024px (`lg`).
 - `lg` is the main break. Below it the band takes two rows and its page list scrolls sideways.
 - The pipeline's heads, county rows and opened rows share one set of columns (`COLUMNS`). Change it there only.
+
+**The Standing Still Rule.** A page has its final height before its numbers arrive: "–" in a table, "Loading…" in a chart, a `Skeleton` of the real size. A count that comes and goes keeps its place (`invisible`). The room for the scrollbar is always there.
 
 **The Wide Table Rule.** A wide table scrolls sideways inside its panel (`table.wrap`), never the page. Do not drop columns to make it fit.
 
@@ -227,7 +231,7 @@ Outline, 28px high (`size="sm"`), with an icon if it helps. One filled button at
 
 ### Navigation
 
-One sticky espresso band: mark and node name, pages, CPU, RAM and free disk, theme. A new page goes into `PAGES` in `shell.tsx` and `load` in `App.tsx`.
+One sticky espresso band: mark and node name, pages, CPU, RAM and free disk, theme. A new page goes into `PAGES` in `shell.tsx` and `load` in `App.tsx`. Counts in it are pills of one width.
 
 ### Track
 
@@ -239,11 +243,11 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk, the
 
 ### Chart
 
-`Chart` has the title, unit, legend, keyboard reading and the same numbers as a table. Use bars for amounts per hour, lines for rates and shares, stacks for parts of a whole. A gap in the data stays a gap.
+`Chart` has the title, unit, legend, keyboard reading and the same numbers as a table. Use bars for amounts per hour, lines for rates and shares, stacks for parts of a whole. A gap in the data stays a gap. All charts are equally high, and a long legend takes room from the plot. Charts that share colours appear together, when all their answers are in.
 
 ### Motion
 
-Going into a county slides forward, coming back slides back, other pages fade in 160ms. Live numbers never animate; only tracks and core bars glide. Everything respects reduced motion.
+Going into a county slides forward, coming back slides back. Other pages change at once, like the band: a fade between them reads as blinking. Live numbers never animate; only tracks and core bars glide. Everything respects reduced motion.
 
 ## Do's and Don'ts
 

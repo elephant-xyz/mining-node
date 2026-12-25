@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type ComponentType } from "react";
 import { Failure } from "@/components/failure";
 import { Page, Shell } from "@/components/shell";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -23,10 +23,28 @@ const load = {
 };
 const loadCounty = () =>
   import("@/pages/county").then((m) => ({ default: m.CountyPage }));
-const PAGES = Object.fromEntries(
+const PAGES: Record<string, ComponentType> = Object.fromEntries(
   Object.entries(load).map(([path, page]) => [path, lazy(page)]),
 );
-const CountyPage = lazy(loadCounty);
+let CountyPage: ComponentType<{ name: string }> = lazy(loadCounty);
+/**
+ * Waits a moment for the page in the address. The first picture is then that
+ * page at its full height: React shows a placeholder for at least 300 ms.
+ */
+export async function firstPage() {
+  const { pathname } = location;
+  const soon = <T,>(page: Promise<T>) =>
+    Promise.race([
+      page,
+      new Promise<undefined>((done) => setTimeout(done, 300)),
+    ]).catch(() => undefined);
+  if (pathname.startsWith("/county/"))
+    CountyPage = (await soon(loadCounty()))?.default ?? CountyPage;
+  else if (pathname in load) {
+    const page = await soon(load[pathname as keyof typeof load]());
+    if (page) PAGES[pathname] = page.default;
+  }
+}
 // Safari has no requestIdleCallback.
 setTimeout(() => {
   for (const page of [...Object.values(load), loadCounty])
@@ -37,11 +55,21 @@ export default function App() {
   return (
     <RouterProvider>
       <Shell>
-        <Suspense fallback={<Skeleton className="m-4 h-96" />}>
+        <Suspense
+          fallback={
+            // Taller than the window, so that the footer waits for the page.
+            <div className="min-h-dvh p-4">
+              <Skeleton className="h-96" />
+            </div>
+          }
+        >
           <Route />
         </Suspense>
       </Shell>
-      <Toaster position="bottom-right" />
+      <Toaster
+        position="bottom-right"
+        mobileOffset={{ bottom: "calc(1rem + env(safe-area-inset-bottom))" }}
+      />
     </RouterProvider>
   );
 }

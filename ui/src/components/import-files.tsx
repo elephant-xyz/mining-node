@@ -107,7 +107,7 @@ export function ImportFiles() {
               apply them.
             </DialogDescription>
           </DialogHeader>
-          <ul className="-mx-4 max-h-80 overflow-y-auto overscroll-contain border-y">
+          <ul className="-mx-4 -mb-4 max-h-[min(20rem,calc(100dvh-14rem))] overflow-y-auto overscroll-contain border-t">
             {found.files.map(({ name, state, message }) => {
               const usable = state === "new" || state === "changed";
               return (

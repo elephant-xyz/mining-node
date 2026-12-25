@@ -44,16 +44,26 @@ export function HistoryPage() {
   const free = useHistory(range, { metrics: ["diskFree"], by: "metric" });
 
   // Sources and data groups are different things; counties are the same ones.
-  const later = [done.data, uploaded.data, published.data, waiting.data];
-  const second = leaders(county ? later : [prepared.data, ...later], label);
+  const later = [done, uploaded, published, waiting];
+  const all = [prepared, ...later].every((h) => h.data ?? h.error);
+  const second = leaders(
+    (county ? later : [prepared, ...later]).map((h) => h.data),
+    label,
+  );
   const first = county ? leaders([prepared.data], label) : second;
+  // Nothing is drawn before every answer is in: each could change the colours.
+  const lines = (history: typeof done, keys: string[]) =>
+    all ? biggest(history.data, label, keys) : undefined;
 
   return (
     <Page
       title="History"
       actions={
         <div className="flex flex-wrap gap-2">
-          <CountySelect value={county} onChange={setCounty} />
+          {/* On a phone a line of its own, however long the name. */}
+          <div className="max-sm:w-full">
+            <CountySelect value={county} onChange={setCounty} />
+          </div>
           <RangeChoice value={range} onChange={setRange} />
         </div>
       }
@@ -63,14 +73,14 @@ export function HistoryPage() {
           title="Prepared"
           aside={HOURLY}
           shape="bars"
-          data={perHour(biggest(prepared.data, label, first))}
+          data={perHour(lines(prepared, first))}
           format={short}
         />
         <Chart
           title="Transformed"
           aside={HOURLY}
           shape="bars"
-          data={perHour(biggest(done.data, label, second))}
+          data={perHour(lines(done, second))}
           format={short}
         />
         <Chart
@@ -91,20 +101,20 @@ export function HistoryPage() {
           title="Uploaded"
           aside={HOURLY}
           shape="bars"
-          data={perHour(biggest(uploaded.data, label, second))}
+          data={perHour(lines(uploaded, second))}
           format={short}
         />
         <Chart
-          title="Published"
+          title="Proposed"
           aside={HOURLY}
           shape="bars"
-          data={perHour(biggest(published.data, label, second))}
+          data={perHour(lines(published, second))}
           format={short}
         />
         <Chart
           title="Waiting for the Transform"
           aside="records"
-          data={biggest(waiting.data, label, second)}
+          data={lines(waiting, second)}
           format={short}
         />
         {county ? null : (

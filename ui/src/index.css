@@ -178,6 +178,8 @@
 @layer base {
   html {
     scrollbar-color: var(--input) transparent;
+    /* A page without a scrollbar stands where the others stand. */
+    scrollbar-gutter: stable;
     -webkit-tap-highlight-color: transparent;
   }
   @media (pointer: fine) {
@@ -208,6 +210,11 @@
   }
 }
 
+/* Keeps what runs from edge to edge clear of a notch at its sides. */
+@utility px-safe {
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+
 /* Going into a county slides forward, coming back slides back. Everything
    else changes at once: numbers move all day and must not flicker. */
 @keyframes fade {
@@ -222,6 +229,14 @@
 }
 ::view-transition-group(root) {
   animation-duration: 0s;
+}
+/* The band changes at once, or two pages look chosen in it. */
+::view-transition-group(band),
+::view-transition-new(band) {
+  animation: none;
+}
+::view-transition-old(band) {
+  display: none;
 }
 ::view-transition-old(.forward),
 ::view-transition-old(.back) {
@@ -239,13 +254,7 @@
     180ms ease-out 60ms both fade,
     260ms cubic-bezier(0.16, 1, 0.3, 1) both slide;
 }
-::view-transition-old(.fade) {
-  animation: 100ms ease-in both fade reverse;
-}
-::view-transition-new(.fade) {
-  animation: 160ms ease-out both fade;
-}
-::view-transition-group(.move) {
+::view-transition-group(.name) {
   animation-duration: 260ms;
   animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
 }

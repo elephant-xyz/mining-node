@@ -19,6 +19,12 @@ import { useLive } from "@/lib/live";
 import { useParam } from "@/lib/router";
 import { linesOf, useHistory } from "@/lib/series";
 
+// How tall the page was last time, so that loading does not move its end.
+const HEIGHT = "storage-height";
+const remember = (page: HTMLElement | null) => {
+  if (page) localStorage.setItem(HEIGHT, `${page.offsetHeight}px`);
+};
+
 export function StoragePage() {
   const storage = useLive("storage");
   return (
@@ -26,9 +32,13 @@ export function StoragePage() {
       {storage ? (
         <Content storage={storage} />
       ) : (
-        <div className="grid gap-3" aria-busy="true">
-          <Skeleton className="h-32" />
-          <Skeleton className="h-96" />
+        <div
+          className="grid grid-rows-[8rem_1fr] gap-3"
+          style={{ height: localStorage.getItem(HEIGHT) ?? "75rem" }}
+          aria-busy="true"
+        >
+          <Skeleton />
+          <Skeleton />
         </div>
       )}
     </Page>
@@ -42,7 +52,7 @@ function Content({ storage }: { storage: Storage }) {
   const free = useHistory("30d", { metrics: ["diskFree"], by: "metric" });
   const used = useHistory("30d", { metrics: ["storage"], by: "part" });
   return (
-    <div className="grid gap-3">
+    <div className="grid gap-3" ref={remember}>
       <Disk storage={storage} />
       <Panel
         title="Use"
