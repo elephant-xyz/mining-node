@@ -17,6 +17,7 @@ import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
+import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import AdmZip from "adm-zip";
 import type {
   SharedCompactInput,
@@ -1823,6 +1824,16 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
   assert.deepEqual(await mined(), { records: 3, published: 3, pinCursor: 3 });
   assert.equal((await run()).stage, "unchanged");
   assert.deepEqual(await carNames(dir), [next.pending!.cid]);
+});
+
+test("the status counts the catalog outside the main thread", async (t) => {
+  const { seed, run, mined } = await makePublisher(t);
+  await seed("100", "100=one");
+  await run();
+  t.mock.method(SharedPublisherCatalog.prototype, "minedCounts", () => {
+    throw Error("counted on the main thread");
+  });
+  assert.deepEqual(await mined(), { records: 1, published: 1, pinCursor: 1 });
 });
 
 test("a closed proposal loses nothing: its records go out with the next version", async (t) => {

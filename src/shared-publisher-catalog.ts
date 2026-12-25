@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import {
+  isMainThread,
+  parentPort,
+  Worker,
+  workerData,
+} from "node:worker_threads";
 import { DURABLE } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
@@ -1945,5 +1951,35 @@ export class SharedPublisherCatalog {
       nextOffset: end < total ? end : null,
       total,
     };
+  }
+}
+
+type CountInput = { work: string; expected: ExpectedCatalogProgress };
+
+/**
+ * `minedCounts` in a thread of its own. It reads all slots, and every heartbeat
+ * asks for every group: on the main thread that held up the downloads.
+ */
+export const countMined = (work: string, expected: ExpectedCatalogProgress) =>
+  new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
+    const countMined: CountInput = { work, expected };
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: { countMined },
+    });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => reject(Error("The count was stopped")));
+  });
+
+if (!isMainThread && workerData?.countMined) {
+  const { work, expected }: CountInput = workerData.countMined;
+  const catalog = await SharedPublisherCatalog.open(work, {
+    createIfMissing: false,
+    expected,
+  });
+  try {
+    parentPort!.postMessage(await catalog?.minedCounts());
+  } finally {
+    catalog?.close();
   }
 }

@@ -91,6 +91,7 @@ import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import {
   catalogDbPath,
+  countMined,
   SharedPublisherCatalog,
   type CatalogLastMeta,
   type CatalogLegacyAdoption,
@@ -3280,8 +3281,12 @@ export function sharedPublisher(deps: {
         ): Promise<SharedPublisherStatus | null> => {
           const s = await ctx.get<PublisherState>("status");
           if (!s) return null;
+          const { fips, groupKey: gKey } = parseKey(ctx.key);
           const mined = await ctx.run("count-mined", () =>
-            readCatalog(ctx.key, s, (c) => c.minedCounts()).catch((e) => {
+            countMined(
+              workDirFor(deps.root, fips, gKey),
+              expectedProgress(s, { allowClearedPending: true }),
+            ).catch((e) => {
               console.warn("Cannot read the catalog of", ctx.key, String(e));
               return undefined;
             }),
