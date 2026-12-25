@@ -1,9 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  constants as fsConstants,
-  createReadStream,
-  existsSync,
-} from "node:fs";
+import { constants as fsConstants, createReadStream } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -12,6 +8,7 @@ import {
   readFile,
   writeFile,
 } from "node:fs/promises";
+import os from "node:os";
 import { basename, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
@@ -1030,10 +1027,15 @@ export function datasetAssembler(deps: {
                     await loadStagedManifestMap(manifestPath),
                   );
                 // The CLI renames its finished result to output/. So what an
-                // earlier start of this step left there is complete, unless a
-                // power cut damaged it. Only the CLI can say that a result
-                // without records is right.
-                if (existsSync(outDir)) {
+                // earlier start of this step left there is complete, unless
+                // the machine went down since and lost a part of it. Only the
+                // CLI can say that a result without records is right.
+                const names = await readdir(runDir);
+                if (
+                  names.includes("output") &&
+                  (await lstat(outDir)).ctimeMs >
+                    Date.now() - os.uptime() * 1000
+                ) {
                   const made = await checkIndex().catch(() => undefined);
                   if (
                     made?.count &&
@@ -1041,7 +1043,7 @@ export function datasetAssembler(deps: {
                   )
                     return made;
                 }
-                for (const name of await readdir(runDir))
+                for (const name of names)
                   if (name === "output" || name.startsWith(".assemble-"))
                     await removeTree(join(runDir, name));
 

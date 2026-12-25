@@ -22,7 +22,7 @@ import { inspectArtifactFile } from "./artifact-store.ts";
 import { isCliInUse } from "./elephant-cli.ts";
 import { isTransformAttemptActive } from "./record-workflow.ts";
 import { resolveCounty } from "./fips.ts";
-import { removeTree } from "./remove-tree.ts";
+import { removeTreeNow } from "./remove-tree.ts";
 import {
   groupKey,
   lock,
@@ -1638,7 +1638,7 @@ async function deleteAdoptedLegacyDir(
       return { status: "unsafe", bytes: 0 };
     }
 
-    await removeTree(targetPath);
+    await removeTreeNow(targetPath);
     if (check.kind !== "publish") {
       await rmdir(dirname(targetPath)).catch(() => {});
     }
@@ -1717,7 +1717,7 @@ async function deleteContainedDir(
       return { status: "unsafe", bytes: 0 };
     }
     // rm -rf unlinks symlinks directly without following targets.
-    await removeTree(unit.path);
+    await removeTreeNow(unit.path);
     return { status: "deleted", bytes: tree.bytes };
   } finally {
     await releaseSelf?.().catch(() => {});

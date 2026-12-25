@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import os from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -652,6 +653,11 @@ test("a finished join is used after a restart, and a damaged or unfinished one i
       },
     ],
     [
+      "the machine was started since",
+      2,
+      async () => t.mock.method(os, "uptime", () => 0),
+    ],
+    [
       "the CLI was stopped",
       2,
       async (a) => {
@@ -681,6 +687,7 @@ test("a finished join is used after a restart, and a damaged or unfinished one i
 
     await s.run();
     await s.drain();
+    t.mock.restoreAll();
     assert.equal(s.dataset().status, "completed", name);
     assert.equal(s.dataset().attempts, 1, name);
     assert.equal(s.joined().length, 3, name);

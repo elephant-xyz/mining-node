@@ -2629,7 +2629,7 @@ export function sharedPublisher(deps: {
               throw error;
             }
             // Left over from an earlier build, whose space this one needs.
-            for (const dir of [groupDir, rebuiltDir]) await removeTree(dir);
+            await rm(rebuiltDir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
             try {
               await fillGroupDir("published");
