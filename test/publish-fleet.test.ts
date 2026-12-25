@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as r from "@restatedev/restate-sdk";
@@ -511,6 +514,7 @@ async function publishCapSetup(
   prefix: string,
   extraCounties: Record<string, unknown> = {},
   initialCap?: number | false,
+  admin?: string,
 ) {
   const root = await tmpRoot(t, prefix);
   const list = join(root, "list.csv");
@@ -557,6 +561,7 @@ async function publishCapSetup(
     gate: openGate,
     resolve: async () => ({ cli: planCli, version: "2.11.0-test" }),
     atlas,
+    admin,
   });
   t.after(() => runtime.close());
   return {
@@ -1012,9 +1017,79 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
   }
 });
 
+/** Answers as Restate's admin API: these publishers have a call. */
+async function restateWith(
+  t: import("node:test").TestContext,
+  publishers: string[] | "broken" | "reporting",
+) {
+  const server = createServer((_req, res) => {
+    if (publishers === "broken") res.statusCode = 500;
+    const rows = Array.isArray(publishers)
+      ? publishers.map((key) => ({ report: false, key }))
+      : publishers === "reporting"
+        ? [{ report: true, key: "studio" }]
+        : [];
+    res.end(JSON.stringify({ rows }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const TAX = "04021~tax";
+const HOUR = 3_600_000;
+for (const { name, publishers, age, held } of [
+  { name: "was killed", publishers: [], age: HOUR, held: false },
+  { name: "still has a call", publishers: [TAX], age: HOUR, held: true },
+  { name: "was started just now", publishers: [], age: 60_000, held: true },
+  {
+    name: "has a report on its way",
+    publishers: "reporting" as const,
+    age: HOUR,
+    held: true,
+  },
+  {
+    name: "Restate says nothing about",
+    publishers: "broken" as const,
+    age: HOUR,
+    held: true,
+  },
+])
+  test(`the place of a publisher that ${name} is ${held ? "kept" : "given to the next one"}`, async (t) => {
+    const { root, cfg, fleet } = await publishCapSetup(
+      t,
+      "fleet-killed-",
+      {},
+      1,
+      await restateWith(t, publishers),
+    );
+    delete cfg.counties.hillsborough;
+    markCountyMigrated(root, "pinal", cfg);
+    const ctx = fakeFleet("studio", {});
+    const until = (await ctx.date.now()) - age + 24 * HOUR;
+    ctx.set("busy:cli:publish:" + TAX, until);
+    await fleet.reconcile(ctx);
+    const nudged = ctx.sent.filter((s) => s.method === "nudge");
+    assert.equal(nudged.length, held ? 0 : 1);
+    if (held) assert.equal(ctx.state.get("busy:cli:publish:" + TAX), until);
+  });
+
+test("an update does not wait for a publisher that was killed", async (t) => {
+  const { ctx, lease, fleet, draining } = await stagedUpdate(
+    t,
+    await restateWith(t, []),
+  );
+  ctx.set("busy:cli:publish:" + TAX, lease - HOUR);
+  await fleet.reconcile(ctx);
+  assert.equal(draining(), true);
+});
+
 /** A fleet whose next pass finds version 9.9.9 staged. */
-async function stagedUpdate(t: import("node:test").TestContext) {
-  const setup = await publishCapSetup(t, "fleet-update-");
+async function stagedUpdate(
+  t: import("node:test").TestContext,
+  admin?: string,
+) {
+  const setup = await publishCapSetup(t, "fleet-update-", {}, undefined, admin);
   await rm(join(await pendingRelease(t, setup.root), "pending"));
   const { send } = process;
   t.after(() => void (process.send = send));

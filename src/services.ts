@@ -732,6 +732,68 @@ export function services(
     (key.startsWith("busy:cli:") &&
       !key.startsWith("busy:cli:source:") &&
       key.endsWith("-publish"));
+  const DAY_MS = 86_400_000;
+  const LOST_AFTER_MS = 600_000;
+  let lookedForPublishers = -Infinity;
+  /**
+   * The shared publishers with a call that has not ended, or only just did.
+   * Undefined if it is not known, was asked a short time ago, or a publisher's
+   * report still waits for the fleet.
+   */
+  async function livePublishers(): Promise<string[] | undefined> {
+    const at = performance.now();
+    if (!options?.admin || at - lookedForPublishers < LOST_AFTER_MS / 2) return;
+    lookedForPublishers = at;
+    const atWork = [...publishersAtWork];
+    try {
+      const res = await fetch(options.admin + "/query", {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          query: `SELECT DISTINCT target_handler_name = 'sharedPublishDone' AS report,
+              target_service_key AS key FROM sys_invocation
+            WHERE target_service_name = 'SharedPublisher'
+                AND target_handler_name IN ('nudge', 'run', 'compact')
+                AND (status <> 'completed' OR completed_at > now() - interval '10 minutes')
+              OR target_service_name = 'HarvestFleet'
+                AND target_handler_name = 'sharedPublishDone'
+                AND status <> 'completed'`,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw Error("HTTP " + res.status);
+      const { rows } = (await res.json()) as {
+        rows: { report: boolean; key: string }[];
+      };
+      if (rows.some(({ report }) => report)) return;
+      const live = rows.map(({ key }) => key);
+      for (const key of atWork)
+        if (!live.includes(key)) publishersAtWork.delete(key);
+      return live;
+    } catch (e) {
+      console.warn("Cannot ask Restate for the publishers:", errText(e));
+    }
+  }
+  /**
+   * Whether a mark counts no more. Killing a call in Restate also kills the
+   * publishers it started, and those never report back.
+   */
+  const markEnded = (
+    key: string,
+    until: number,
+    now: number,
+    live: string[] | undefined,
+  ) => {
+    if (until <= now) return true;
+    const pubKey = key.split("busy:cli:publish:")[1];
+    if (!pubKey || !live || live.includes(pubKey)) return false;
+    if (now - (until - DAY_MS) < LOST_AFTER_MS) return false;
+    console.warn(`The publisher ${pubKey} ended without a word`);
+    return true;
+  };
   // Dispatch eligible publishers in round-robin order while fewer than `limit` run.
   // Each publisher decides whether its schedule or a finished backfill makes it due.
   async function dispatchPublishes(
@@ -740,13 +802,15 @@ export function services(
     limit: number | null,
     activeCompacts?: ReadonlySet<string>,
     deferred = false,
+    live?: string[],
   ) {
     const now = await ctx.date.now();
     const activeKeys = new Set<string>();
     for (const key of await ctx.stateKeys()) {
       if (isPublishMark(key)) {
-        if (((await ctx.get<number>(key)) ?? 0) > now) activeKeys.add(key);
-        else ctx.clear(key);
+        const until = (await ctx.get<number>(key)) ?? 0;
+        if (markEnded(key, until, now, live)) ctx.clear(key);
+        else activeKeys.add(key);
       } else if (key.startsWith("publishing:")) {
         const started = await ctx.get<number>(key);
         // A run can take hours; a lost completion frees the county after a day.
@@ -1217,6 +1281,7 @@ export function services(
           _cappedPublish: cappedPublish,
           _publishLimit: publishLimit,
           _compact: compactEnabled,
+          _publishers: live,
           ...cfg
         } = await ctx.run(
           "read-config",
@@ -1225,6 +1290,7 @@ export function services(
               _cappedPublish?: true;
               _publishLimit?: number | null;
               _compact?: true;
+              _publishers?: string[];
             }
           > => {
             const loaded = await loadConfig();
@@ -1238,6 +1304,7 @@ export function services(
               _publishLimit:
                 builds === null ? null : builds + uploadLanes.pending(),
               _compact: true,
+              _publishers: await livePublishers(),
             };
           },
         );
@@ -1292,7 +1359,7 @@ export function services(
                 if (!key.startsWith("busy:")) continue;
                 if (
                   key.startsWith("busy:cli:") &&
-                  ((await ctx.get<number>(key)) ?? 0) <= now
+                  markEnded(key, (await ctx.get<number>(key)) ?? 0, now, live)
                 )
                   ctx.clear(key);
                 // One that has begun is at work, see above. One that still
@@ -1738,6 +1805,7 @@ export function services(
               : publishLimit,
             compaction?.activeCompacts,
             compaction?.waitingOnPublish,
+            live,
           );
         // Trailing cli-configurations auto-refresh & unattended legacy migration.
         // Placed after the existing loop and gated on a settled version pass so
