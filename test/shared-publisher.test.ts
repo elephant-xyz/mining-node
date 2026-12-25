@@ -3058,7 +3058,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   const { root, listPath } = await tmpRoot(t, "pub-delete-outside");
   const groups = ["County", "Tax", "Sales History"];
   const { cli: fake, uploads } = fakePublishCli({
-    ...groupsPlanReport(groups),
+    ...groupsPlanReport([...groups, "Permit"]),
     publication_identities: Object.fromEntries(
       groups.map((g) => [g, ["parcel_identifier"]]),
     ),
@@ -3089,7 +3089,9 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
-    pinalCountyCfg(listPath, HOURLY_LIVE, { dataGroups: groups }),
+    pinalCountyCfg(listPath, HOURLY_LIVE, {
+      dataGroups: [...groups, "Permit"],
+    }),
     cli,
     undefined,
     fakeAtlas().atlas,
@@ -3124,8 +3126,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
     await Promise.all(runs);
   }
   h.advanceClock(2 * 3_600_000);
-  const zips: string[] = [];
-  for (const g of groups) {
+  const seed = async (g: string) => {
     const { archive } = await seedValidatedOutput({
       root,
       county: PINAL,
@@ -3135,8 +3136,9 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
       recordKey: "p-1",
       payload: `zip-${g}`,
     });
-    zips.push(join(root, archive.location));
-  }
+    return join(root, archive.location);
+  };
+  const zips = await Promise.all(groups.map(seed));
   for (let n = 0; n < 300 && (built < groups.length || !deleting); n++) {
     h.advanceClock(60_000);
     await pass();
@@ -3145,6 +3147,13 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   assert.equal(built, groups.length);
   assert.deepEqual(uploads, []);
   for (const zip of zips) assert.ok((await stat(zip)).isFile());
+
+  // A dry run deletes nothing, so it does not wait for the others.
+  await seed("Permit");
+  const key = `${PINAL.fips}~permit`;
+  const dry = h.invoke("SharedPublisher", key, "run", { dryRun: true });
+  const stage = dry.then((s) => (s as { stage: string }).stage);
+  assert.equal(await Promise.race([stage, wait(5_000)]), "dry-run");
 
   go();
   await Promise.all(runs);

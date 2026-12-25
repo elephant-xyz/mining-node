@@ -2362,7 +2362,8 @@ export function sharedPublisher(deps: {
       type Run = <T>(fn: () => Promise<T>) => Promise<T>;
       const here: Run = (fn) => fn();
       const limit: Run = limited ? runPublishLimited : here;
-      const outside: Run = (limited && deps.outsidePublish) || here;
+      const outside: Run =
+        (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
