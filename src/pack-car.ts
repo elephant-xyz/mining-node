@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { lstat, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
@@ -48,7 +48,8 @@ async function* withFreeSpace(
   }
 }
 
-// The name has the hash of the CAR, because damage can get past zstd's checksum.
+// The name has a hash of the CID and the CAR, because damage can get past zstd's
+// checksum. A copy that got the name of another CAR does not match either.
 const PACKED_RE = /^([^.]+)\.([0-9a-f]{64})\.car\.zst$/;
 
 /** The CID of a cached CAR, packed or not. */
@@ -67,25 +68,24 @@ export async function packedCars(carsDir: string) {
   });
 }
 
-type PackedCar = { sha256: string; path: string };
+type PackedCar = { cid: string; sha256: string; path: string };
 
 /** Reads a packed CAR to its end. It fails if that is not the original. */
 export async function readPacked(
-  { path, sha256 }: PackedCar,
+  { cid, path, sha256 }: PackedCar,
   to?: { path: string; minFreeBytes: number },
 ) {
-  const hash = createHash("sha256");
+  const hash = createHash("sha256").update(cid);
   await pipeline(
     createReadStream(path, { highWaterMark: CHUNK_BYTES }),
     createZstdDecompress({ chunkSize: CHUNK_BYTES }),
     async function* (body: AsyncIterable<Buffer>) {
-      for await (const chunk of body) {
+      for await (const chunk of to
+        ? withFreeSpace(body, dirname(to.path), to.minFreeBytes)
+        : body) {
         hash.update(chunk);
         yield chunk;
       }
-    },
-    async function* (body: AsyncIterable<Buffer>) {
-      yield* to ? withFreeSpace(body, dirname(to.path), to.minFreeBytes) : body;
     },
     to
       ? createWriteStream(to.path, { flags: "wx", flush: true })
@@ -102,7 +102,8 @@ export async function readPacked(
 /** Writes a compressed copy to the disk and proves that it gives the same bytes. */
 async function pack(car: string, path: string) {
   const { size } = await lstat(car);
-  const original = createHash("sha256");
+  const cid = cachedCid(basename(car))!;
+  const original = createHash("sha256").update(cid);
   await pipeline(
     createReadStream(car, { highWaterMark: CHUNK_BYTES }),
     async function* (body: AsyncIterable<Buffer>) {
@@ -121,7 +122,7 @@ async function pack(car: string, path: string) {
     createWriteStream(path, { flags: "wx", flush: true }),
   );
   const sha256 = original.digest("hex");
-  await readPacked({ path, sha256 });
+  await readPacked({ cid, path, sha256 });
   return sha256;
 }
 
@@ -151,11 +152,16 @@ async function unpackAll(root: string) {
           await unlink(packed.path);
           console.log("Unpacked", car);
         } catch (error) {
-          left++;
           await rm(temp, { force: true });
-          console.error("Still packed:", packed.path, String(error));
+          console.error("Not unpacked:", packed.path, String(error));
         }
       }
+      // Also the files with a name that is not understood.
+      for (const name of await readdir(carsDir))
+        if (name.endsWith(".zst") && !name.startsWith(".tmp-")) {
+          left++;
+          console.error("Still packed:", join(carsDir, name));
+        }
     }
   console.log(left ? `${left} CARs are still packed` : "No CAR is packed");
   return left;

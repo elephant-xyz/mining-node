@@ -331,6 +331,8 @@ export async function packCar(
   const stagePath = join(carsDir, `.tmp-${randomUUID()}.car.zst`);
   try {
     const sha256 = await runPack(car, stagePath, signal);
+    // After this attempt a build may be using the original.
+    signal?.throwIfAborted();
     const older = await packedOf(carsDir, cid);
     const packed = join(carsDir, `${cid}.${sha256}.car.zst`);
     await rename(stagePath, packed);
