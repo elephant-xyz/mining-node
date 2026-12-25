@@ -96,6 +96,7 @@ import {
 } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
+import { removeTree } from "./remove-tree.ts";
 import {
   catalogDbPath,
   countMined,
@@ -988,7 +989,7 @@ export function sharedPublisher(deps: {
       if (!(await intact())) return;
       await checkCleanup(assignment);
       // Its links would keep the space of the ZIPs in use.
-      await rm(join(work, "group"), { recursive: true, force: true });
+      await removeTree(join(work, "group"));
       await catalog.retireTakenZips(
         (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
         async (name, rec) => {
@@ -2526,7 +2527,7 @@ export function sharedPublisher(deps: {
           const fillGroupDir = async (mode: InputMode) => {
             const isRecheck = mode === "unchanged";
             if (!isRecheck) {
-              await rm(groupDir, { recursive: true, force: true });
+              await removeTree(groupDir);
               await mkdir(groupDir, { recursive: true });
             }
             // A link proves only the size of the ZIP. These are deleted once
@@ -2628,15 +2629,12 @@ export function sharedPublisher(deps: {
               throw error;
             }
             // Left over from an earlier build, whose space this one needs.
-            for (const dir of [groupDir, rebuiltDir])
-              await rm(dir, { recursive: true, force: true });
+            await rm(rebuiltDir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
             try {
               await fillGroupDir("published");
             } catch (error) {
-              await rm(groupDir, { recursive: true, force: true }).catch(
-                () => {},
-              );
+              await removeTree(groupDir).catch(() => {});
               // Without every published record there is nothing to rebuild.
               if (
                 !(error instanceof NoSpace) &&
@@ -2656,9 +2654,7 @@ export function sharedPublisher(deps: {
               "--output-car",
               rebuiltCar,
               // Copies on another disk would take the space of the next build.
-            ]).finally(() =>
-              rm(groupDir, { recursive: true, force: true }).catch(() => {}),
-            );
+            ]).finally(() => removeTree(groupDir).catch(() => {}));
             const built = report as {
               car?: { root?: string };
               properties?: number;
@@ -2833,9 +2829,7 @@ export function sharedPublisher(deps: {
               // CARs that count are in cars/ by now.
               if (error instanceof NoSpace)
                 for (const dir of [out, groupDir])
-                  await rm(dir, { recursive: true, force: true }).catch(
-                    () => {},
-                  );
+                  await removeTree(dir).catch(() => {});
               throw error;
             });
           // Only after the build has accounted for every record: the next pass
@@ -2851,7 +2845,7 @@ export function sharedPublisher(deps: {
               !unchecked,
             );
           }
-          if (cleanup) await rm(groupDir, { recursive: true, force: true });
+          if (cleanup) await removeTree(groupDir);
           if (adopt) {
             // The order matters: the CAR is on disk, then the catalog names it
             // as the original, and only then its ZIPs and older CARs go.

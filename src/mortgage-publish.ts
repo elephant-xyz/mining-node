@@ -20,6 +20,7 @@ import {
   publicationStorage,
   type PublicationStorage,
 } from "./build-space.ts";
+import { removeTree } from "./remove-tree.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -89,9 +90,10 @@ export function elephantCli(binary: string): Cli {
     }
     let stdout: string;
     let child: ChildProcess | undefined;
-    // The next node uploads the file again, and must not do so beside this one.
+    // The next node starts these again, and must not do so beside this one.
     const stop = () => child?.kill("SIGKILL");
-    if (args[0] === "upload") process.once("exit", stop);
+    if (args[0] === "upload" || args[1] === "assemble")
+      process.once("exit", stop);
     try {
       const running = run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
@@ -915,7 +917,7 @@ export async function assemble(o: Options, page: CountyPage | null) {
   const out = join(o.work, "out");
   const county = join(o.work, "county");
   await rm(out, { recursive: true, force: true });
-  await rm(county, { recursive: true, force: true });
+  await removeTree(county);
   await mkdir(county, { recursive: true });
   const summary: Summary = {
     documents: progress.plan.keys.length,

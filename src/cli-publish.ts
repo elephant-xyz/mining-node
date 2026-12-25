@@ -12,6 +12,7 @@
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import { cleanPublishedFiles, type PublicationStorage } from "./build-space.ts";
+import { removeTree } from "./remove-tree.ts";
 import {
   link,
   mkdir,
@@ -554,7 +555,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   const out = join(o.work, "out");
   const group = join(o.work, "group");
   await rm(out, { recursive: true, force: true });
-  await rm(group, { recursive: true, force: true });
+  await removeTree(group);
   await mkdir(out, { recursive: true });
   await mkdir(group, { recursive: true });
   for (const name of ready)
