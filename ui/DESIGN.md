@@ -238,7 +238,7 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on 
 
 ### Track
 
-`Track` is a 4px stretch of pipe. Green is done, amber rejected, red failed, grey waits here, and bare ground is still to come. If the end is unknown the track stays empty. It always has a label with the numbers.
+`Track` is a 4px stretch of pipe. Green is done, amber rejected, red failed, grey waits here, and bare ground is still to come. In a county, transform, upload and publish are measured against the same total, all records expected, so none seems ahead of the one before it. If the end is unknown the track stays empty. It always has a label with the numbers.
 
 ### Status
 

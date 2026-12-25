@@ -69,7 +69,8 @@ export function summarize(county: County, publishing: PublishGroup[]) {
   const lists = sources.filter((s) => s.total !== null);
   const shares = sources.map(sourceShare);
   const transform = sumTransforms(groups);
-  const newRecords = add(publishing, (p) => p.newRecords);
+  const published = add(publishing, (p) => p.published);
+  const built = add(publishing, (p) => p.car?.records ?? null);
   return {
     /** Null while nothing about the county can be read. */
     prepared: sources.length ? add(sources, (s) => s.done) : null,
@@ -92,10 +93,24 @@ export function summarize(county: County, publishing: PublishGroup[]) {
     /** Set when every unfinished source is paused: nothing can move. */
     pausedUntil: pausedUntil(sources),
     transform,
-    /** Records in a built file, of those the transform has made. */
-    packed: publishing.length ? Math.max(0, transform.done - newRecords) : 0,
-    newRecords,
-    published: add(publishing, (p) => p.published),
+    /**
+     * All records the county is expected to have. The transform, the upload and
+     * the publish are all measured against it, so none seems ahead of the one
+     * before it.
+     */
+    expected:
+      finished(transform) +
+      transform.waiting +
+      transform.retrying +
+      (transform.upstream ?? 0),
+    /**
+     * How many of them are in the newest files, and on Atlas. Both can hold
+     * older versions of records that are being made again.
+     */
+    packed: Math.min(transform.done, Math.max(built, published)),
+    onAtlas: Math.min(transform.done, published),
+    newRecords: add(publishing, (p) => p.newRecords),
+    published,
     lead: publishing.toSorted((a, b) => order(a) - order(b))[0],
   };
 }

@@ -330,7 +330,7 @@ function draw() {
     const mine = groups.filter((g) => g.county === county.name);
     const s = summarize(county, mine);
     const t = s.transform;
-    const all = finished(t) + t.waiting + t.retrying + (t.upstream ?? 0);
+    const all = s.expected;
     const { health, note } = standing(county, mine);
     const [first, ...cells] = row.children;
     const [title, state] = first!.lastElementChild!.children;
@@ -370,19 +370,14 @@ function draw() {
     );
     cell(
       2,
-      percent(s.packed, mine.length ? t.done : 0),
+      percent(s.packed, mine.length ? all : 0),
       s.lead ? PHASE_NAMES[s.lead.phase] : "",
-      t.done,
+      all,
       [["done", s.packed]],
     );
-    // After a new configuration, more can be published than is made again.
-    cell(
-      3,
-      percent(Math.min(s.published, t.done), mine.length ? t.done : 0),
-      "",
-      t.done,
-      [["done", s.published]],
-    );
+    cell(3, percent(s.onAtlas, mine.length ? all : 0), "", all, [
+      ["done", s.onAtlas],
+    ]);
     text(
       cells[4]!,
       county.etaAt ? left(county.etaAt) : isDone(county) ? "Done" : "–",

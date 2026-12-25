@@ -325,7 +325,7 @@ const CountyRow = memo(function CountyRow({
 }) {
   const s = summarize(county, publishing);
   const t = s.transform;
-  const all = finished(t) + t.waiting + t.retrying + (t.upstream ?? 0);
+  const all = s.expected;
   const bad = refused(t);
   const { lead } = s;
   const { health, note } = standing(county, publishing);
@@ -357,16 +357,16 @@ const CountyRow = memo(function CountyRow({
     upload: (
       <Track
         parts={[{ value: s.packed, tone: "done" }]}
-        total={t.done}
-        label={`${percent(s.packed, t.done)} packed for upload`}
+        total={all}
+        label={`${percent(s.packed, all)} packed for upload`}
       />
     ),
     publish: (
       <Track
         className="lg:rounded-r-full"
-        parts={[{ value: s.published, tone: "done" }]}
-        total={t.done}
-        label={`${percent(s.published, t.done)} published`}
+        parts={[{ value: s.onAtlas, tone: "done" }]}
+        total={all}
+        label={`${percent(s.onAtlas, all)} published`}
       />
     ),
   };

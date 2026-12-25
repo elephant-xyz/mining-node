@@ -64,3 +64,30 @@ test("a failed group with a place in line is in line", () => {
   assert.equal(group("failed", null), false);
   assert.equal(group("queued", null), true);
 });
+
+test("no stage seems ahead of the one before it", () => {
+  const shares = (done: number, built: number | null, published: number) => {
+    const transform = {
+      done,
+      skipped: 5,
+      rejected: 5,
+      invalid: 0,
+      errored: 0,
+      waiting: 40,
+      retrying: 0,
+      upstream: 950 - done,
+    };
+    const { expected, packed, onAtlas } = summarize(
+      { sources: [], groups: [{ transform }] } as unknown as County,
+      [
+        { car: built && { records: built }, published },
+      ] as unknown as PublishGroup[],
+    );
+    return [expected, packed, onAtlas];
+  };
+  assert.deepEqual(shares(600, 500, 400), [1000, 500, 400]);
+  // The files hold older versions of records that are being made again.
+  assert.deepEqual(shares(300, 500, 400), [1000, 300, 300]);
+  // Published before this node built a file.
+  assert.deepEqual(shares(600, null, 400), [1000, 400, 400]);
+});
