@@ -543,7 +543,9 @@ async function countAssembledZips(outDir: string): Promise<number> {
   const records = join(outDir, "records");
   let count = 0;
   for (const dir of await readdir(records).catch(() => []))
-    count += (await readdir(join(records, dir))).length;
+    count += (await readdir(join(records, dir))).filter((name) =>
+      name.endsWith(".zip"),
+    ).length;
   return count;
 }
 
@@ -1031,21 +1033,21 @@ export function datasetAssembler(deps: {
                 // the machine went down since and lost a part of it. Only the
                 // CLI can say that a result without records is right.
                 const names = await readdir(runDir);
-                if (
-                  names.includes("output") &&
-                  (await lstat(outDir)).ctimeMs >
-                    Date.now() - os.uptime() * 1000
-                ) {
+                if (names.includes("output")) {
                   const made = await checkIndex().catch(() => undefined);
                   if (
                     made?.count &&
-                    made.count === (await countAssembledZips(outDir))
+                    made.count === (await countAssembledZips(outDir)) &&
+                    (await lstat(join(outDir, "index.jsonl"))).mtimeMs >
+                      Date.now() - os.uptime() * 1000
                   )
                     return made;
+                  await removeTree(outDir);
                 }
+                // A CLI that outlived a killed node may still write to its own.
                 for (const name of names)
-                  if (name === "output" || name.startsWith(".assemble-"))
-                    await removeTree(join(runDir, name));
+                  if (name.startsWith(".assemble-"))
+                    await removeTree(join(runDir, name)).catch(() => {});
 
                 const { cli } = await deps.resolve();
                 const pinned = pinnedCli(cli, plan.configCommit);

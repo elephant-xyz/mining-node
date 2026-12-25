@@ -655,7 +655,8 @@ test("a finished join is used after a restart, and a damaged or unfinished one i
     [
       "the machine was started since",
       2,
-      async () => t.mock.method(os, "uptime", () => 0),
+      // Below zero: the files are only milliseconds old.
+      async () => t.mock.method(os, "uptime", () => -60),
     ],
     [
       "the CLI was stopped",

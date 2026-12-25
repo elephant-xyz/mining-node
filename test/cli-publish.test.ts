@@ -1024,35 +1024,39 @@ test("the upload deadline stops a CLI that ignores termination", async (t) => {
   );
 });
 
-test("an upload ends with the node that started it", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "orphan-upload-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const bin = join(dir, "elephant-cli");
-  await writeFile(bin, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 20\n', {
-    mode: 0o755,
-  });
-  const source = new URL("../src/mortgage-publish.ts", import.meta.url).href;
-  await promisify(execFile)(process.execPath, [
-    "--input-type=module",
-    "--eval",
-    `const { elephantCli } = await import(${JSON.stringify(source)});
+for (const args of [
+  ["upload", "a.car"],
+  ["prepare", "assemble"],
+])
+  test(`${args.join(" ")} ends with the node that started it`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "orphan-upload-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const bin = join(dir, "elephant-cli");
+    await writeFile(bin, '#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 20\n', {
+      mode: 0o755,
+    });
+    const source = new URL("../src/mortgage-publish.ts", import.meta.url).href;
+    await promisify(execFile)(process.execPath, [
+      "--input-type=module",
+      "--eval",
+      `const { elephantCli } = await import(${JSON.stringify(source)});
      const { existsSync, readFileSync } = await import("node:fs");
-     elephantCli(${JSON.stringify(bin)})(["upload", "a.car"], 20000, {
+     elephantCli(${JSON.stringify(bin)})(${JSON.stringify(args)}, 20000, {
        IPFS_API: "https://ipfs.example",
      });
      const pid = ${JSON.stringify(bin + ".pid")};
      setInterval(() => {
        if (existsSync(pid) && readFileSync(pid, "utf8")) process.exit(0);
      }, 10);`,
-  ]);
-  const pid = Number(await readFile(bin + ".pid", "utf8"));
-  const alive = () => {
-    try {
-      return process.kill(pid, 0);
-    } catch {
-      return false;
-    }
-  };
-  for (let i = 0; alive() && i < 100; i++) await wait(20);
-  assert.equal(alive(), false);
-});
+    ]);
+    const pid = Number(await readFile(bin + ".pid", "utf8"));
+    const alive = () => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; alive() && i < 100; i++) await wait(20);
+    assert.equal(alive(), false);
+  });

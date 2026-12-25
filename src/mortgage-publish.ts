@@ -90,9 +90,10 @@ export function elephantCli(binary: string): Cli {
     }
     let stdout: string;
     let child: ChildProcess | undefined;
-    // The next node uploads the file again, and must not do so beside this one.
+    // The next node starts these again, and must not do so beside this one.
     const stop = () => child?.kill("SIGKILL");
-    if (args[0] === "upload") process.once("exit", stop);
+    if (args[0] === "upload" || args[1] === "assemble")
+      process.once("exit", stop);
     try {
       const running = run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
