@@ -2,7 +2,7 @@ import { count, eq, sql } from "drizzle-orm";
 import { day } from "./schedule.ts";
 import { recordDays, uploadedRecords } from "./cli-publish.ts";
 import { paths } from "./publish-run.ts";
-import type { CountyDb, CountyDbs } from "./county-db.ts";
+import { readAside, type CountyDb, type CountyDbs } from "./county-db.ts";
 import { datasets, sources, steps } from "./county-schema.ts";
 import { canonicalCounty, countyFips } from "./fips.ts";
 import { mergeLog } from "./merge-log.ts";
@@ -372,19 +372,31 @@ type RecordProgress = {
   sources: Map<string, SourceWorkerStatus>;
 };
 
-function recordProgress(db: CountyDb, plan: CountyPlan): RecordProgress {
-  const rows = db
-    .select({
-      consumerId: steps.consumerId,
-      status: steps.status,
-      count: count(),
-      // A failed step without a time is due now.
-      nextRetryAt: sql<number>`min(coalesce(${steps.nextRetryAt}, 0))`,
-    })
-    .from(steps)
-    .where(eq(steps.configCommit, plan.configCommit))
-    .groupBy(steps.consumerId, steps.status)
-    .all();
+async function recordProgress(
+  db: CountyDb,
+  plan: CountyPlan,
+): Promise<RecordProgress> {
+  const rows = (
+    await readAside<[string, ConsumerStatus, number, number]>(
+      db,
+      db
+        .select({
+          consumerId: steps.consumerId,
+          status: steps.status,
+          count: count(),
+          // A failed step without a time is due now.
+          nextRetryAt: sql<number>`min(coalesce(${steps.nextRetryAt}, 0))`,
+        })
+        .from(steps)
+        .where(eq(steps.configCommit, plan.configCommit))
+        .groupBy(steps.consumerId, steps.status),
+    )
+  ).map(([consumerId, status, count, nextRetryAt]) => ({
+    consumerId,
+    status,
+    count,
+    nextRetryAt,
+  }));
   const joined = db
     .select()
     .from(datasets)
@@ -773,7 +785,9 @@ export function heartbeats(
     let progress: RecordProgress | null;
     try {
       if (countyDbs.migrated(plan.fips)) db = countyDbs.get(plan.fips);
-      progress = db ? recordProgress(db, plan) : await oldRecordProgress(plan);
+      progress = await (db
+        ? recordProgress(db, plan)
+        : oldRecordProgress(plan));
     } catch (e) {
       console.warn("Cannot read the database of", name, String(e));
       return withoutStages(true, {

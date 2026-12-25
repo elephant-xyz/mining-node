@@ -1253,7 +1253,7 @@ export function sharedPublisher(deps: {
         s.lastBuild.cid !== newest.cid &&
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
-        catalog.changedInputs() > 0 &&
+        (await catalog.changedInputs()) > 0 &&
         (await isCached(s.lastBuild.cid))
       )
         throw new Blocked(
@@ -1351,7 +1351,7 @@ export function sharedPublisher(deps: {
       const settled = !meta.pending && !attempts.length && last;
       if (settled && builds.isUnchecked(last)) {
         kept = await hasKeptZips(catalog, work);
-        if (!kept && !(input.changedCount ?? catalog.changedInputs()))
+        if (!kept && !(input.changedCount ?? (await catalog.changedInputs())))
           builds.finish(last);
       } else if (settled && builds.needsCompaction(last)) {
         if (
@@ -2318,7 +2318,9 @@ export function sharedPublisher(deps: {
         const same = kept
           ? null
           : newest && !effectiveDryRun
-            ? current?.cid === newest.cid && !catalog.changedInputs() && current
+            ? current?.cid === newest.cid &&
+              !(await catalog.changedInputs()) &&
+              current
             : !effectiveDryRun &&
                 meta.pending?.snapshotHash === summary.snapshotHash
               ? meta.pending
@@ -2704,7 +2706,7 @@ export function sharedPublisher(deps: {
               rebuilt: { records, changes: summary.changedCount },
             };
           };
-          const changes = catalog.changedInputs();
+          const changes = await catalog.changedInputs();
           // Up to v0.1.281 a CAR could lack a change that its snapshot names.
           // The ZIPs that are left of it are therefore built in once more.
           const unchecked =
@@ -3122,7 +3124,9 @@ export function sharedPublisher(deps: {
                 const { pinCursor, ingestedWorks, activeSlots } =
                   catalog.readMeta();
                 progress = { pinCursor, ingestedWorks, activeSlots };
-                return (update || !filesReady) && catalog.changedInputs() > 0;
+                return (
+                  (update || !filesReady) && (await catalog.changedInputs()) > 0
+                );
               },
             );
             // ponytail: the lane stands still while this builds. Let the next

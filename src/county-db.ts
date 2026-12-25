@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
+import type { Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
@@ -206,6 +207,55 @@ export async function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
   if (liveWal.dev !== dev || liveWal.ino !== ino)
     throw Error("county database WAL was replaced during sync");
   syncedWalInodes.set($client, inodeKey);
+}
+
+const READER = `
+import { DatabaseSync } from "node:sqlite";
+import { parentPort, workerData } from "node:worker_threads";
+const { path, sql, params } = workerData;
+const client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+const query = client.prepare(sql);
+query.setReturnArrays(true);
+const rows = query.all(...params);
+client.close();
+parentPort.postMessage(rows);
+`;
+
+/** The one message of a thread that only counts or reads. */
+export function answerOf<T>(worker: Worker) {
+  return new Promise<T>((resolve, reject) => {
+    // A stuck one must not hold up what waits for it. It ends only after the
+    // SQLite call it is in, so do not wait for that.
+    const limit = setTimeout(() => {
+      reject(Error("The count took too long"));
+      void worker.terminate();
+    }, 120_000).unref();
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => {
+      clearTimeout(limit);
+      reject(Error("The count was stopped"));
+    });
+  });
+}
+
+/**
+ * Runs a query in a thread of its own and returns the columns of each row. For
+ * queries that read much of a table: from a busy disk that takes seconds, and
+ * on the main thread everything else waits.
+ * ponytail: one thread per call, about 11 MB each. Limit them if hundreds of
+ * sources ever end a turn at once.
+ */
+export function readAside<Row extends unknown[]>(
+  { $client }: Pick<CountyDb, "$client">,
+  query: { toSQL(): Query },
+): Promise<Row[]> {
+  return answerOf<Row[]>(
+    new Worker(READER, {
+      eval: true,
+      workerData: { path: $client.location(), ...query.toSQL() },
+    }),
+  );
 }
 
 /** Opens the county's database, creating it on first use. */

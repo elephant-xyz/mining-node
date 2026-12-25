@@ -29,6 +29,8 @@ import {
   countyMigrated,
   isCurrentVersion,
   type CountyDb,
+  readAside,
+  syncCountyDb,
 } from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
@@ -508,12 +510,19 @@ export function sourceWorker(
         return output;
       };
 
+      // Restate remembers that a list was added, or that nothing is left of it.
+      // A power cut must not undo either in the database: its rows would never
+      // be fetched. So these steps sync before they end.
+
       /** Lists a date unless its rows are already waiting. */
       const listDate = (runId: string, date: string) =>
         step("list", async (): Promise<Listing> => {
           const run = { sourceId, configCommit, runId };
           const db = deps.db(plan.fips);
-          if (hasRequests(db, run)) return { listed: true };
+          if (hasRequests(db, run)) {
+            await syncCountyDb(db);
+            return { listed: true };
+          }
           const scratch = sourceArchiveKey({
             fips: plan.fips,
             ...run,
@@ -547,6 +556,7 @@ export function sourceWorker(
             // first time.
             const minedAgain = s.lastRecent && runId.includes("-recent-");
             addWindow(db, run, rows, s.relisting && !minedAgain);
+            await syncCountyDb(db);
             return { listed: true };
           });
         });
@@ -695,18 +705,25 @@ export function sourceWorker(
         if (halted)
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
         if (catchingUp) return { more: false, retryOnly: false, stopped };
-        const left = await step("left", () =>
-          deps
-            .db(plan.fips)
-            .select({
-              rows: count(),
-              tried: count(requests.nextRetryAt),
-              due: min(requests.nextRetryAt),
-            })
-            .from(requests)
-            .where(inRun(run))
-            .get()!,
-        );
+        // A list can have more than a million rows left.
+        const left = await step("left", async () => {
+          const db = deps.db(plan.fips);
+          const [[rows, tried, due]] = await readAside<
+            [number, number, number | null]
+          >(
+            db,
+            db
+              .select({
+                rows: count(),
+                tried: count(requests.nextRetryAt),
+                due: min(requests.nextRetryAt),
+              })
+              .from(requests)
+              .where(inRun(run)),
+          );
+          if (!rows) await syncCountyDb(db);
+          return { rows, tried, due };
+        });
         if (resolved.list || planned.mode === "bulk")
           s.prepared = (s.expected ?? 0) - left.rows;
         return {
@@ -888,6 +905,7 @@ export function sourceWorker(
             const db = deps.db(plan.fips);
             await addList(db, run, rows);
             await dropOldLists(db, run);
+            await syncCountyDb(db);
             return rows.length;
           });
           Object.assign(s, { list: runId, expected, listDone: false });
@@ -901,12 +919,13 @@ export function sourceWorker(
 
       if (planned.mode === "bulk") {
         if (s.bulkDone) return await endTurn(true);
-        const runId = await step("list", () => {
+        const runId = await step("list", async () => {
           const db = deps.db(plan.fips);
           const runId = bulkRun(db, sourceId, configCommit);
           const run = { sourceId, configCommit, runId };
           const row = { request_identifier: sourceId, run: runId };
           if (!hasRequests(db, run)) addWindow(db, run, [JSON.stringify(row)]);
+          await syncCountyDb(db);
           return runId;
         });
         s.expected = 1;

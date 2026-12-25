@@ -8,7 +8,7 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
-import { DURABLE } from "./county-db.ts";
+import { answerOf, DURABLE } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 
@@ -198,6 +198,9 @@ const SCHEMA_VERSION = 1;
 // The newest CAR has replaced its ZIPs. Versions that build from the ZIPs know
 // only version 1, so they refuse this catalog instead of publishing the rest.
 export const NEWEST_CAR_VERSION = 2;
+// A pass changes much of the catalog, more than the default cache of 2 MB holds.
+// Moving the log into the file less often does not change what a commit syncs.
+const BULK = "PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000;";
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;
@@ -415,7 +418,7 @@ export class SharedPublisherCatalog {
       // Restate remembers what was committed here, so a power cut must not
       // undo it. A publish pass commits rarely enough for full syncs. A reader
       // needs them too: closing last, it moves the log into the file.
-      db.exec(createIfMissing ? DURABLE : "PRAGMA fullfsync = ON;");
+      db.exec(createIfMissing ? DURABLE + BULK : "PRAGMA fullfsync = ON;");
 
       if (!info || info.size === 0) {
         initSchema();
@@ -603,16 +606,30 @@ export class SharedPublisherCatalog {
         };
   }
 
-  /** How many ZIPs the next CAR takes. */
-  changedInputs(): number {
+  /**
+   * How many ZIPs the next CAR takes. In pages: from a busy disk, counting a
+   * million slots at once stops the node for seconds.
+   */
+  async changedInputs(): Promise<number> {
     const { slot, legacy } = this.changed();
-    return (
-      this.count(
-        `SELECT COUNT(*) AS c FROM slots s LEFT JOIN works w
-         ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
-         WHERE ${slot}`,
-      ) + this.count(`SELECT COUNT(*) AS c FROM legacy_records WHERE ${legacy}`)
-    );
+    let changed = 0;
+    for (const page of [
+      `SELECT s.slot_id AS id, ${slot} AS changed FROM slots s LEFT JOIN works w
+       ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
+       WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
+      `SELECT name AS id, ${legacy} AS changed FROM legacy_records
+       WHERE name > ? ORDER BY name LIMIT ?`,
+    ])
+      await this.forEachKeysetChunk<{ id: string; changed: number }>(
+        page,
+        "",
+        READ_CHUNK_SIZE,
+        (row) => row.id,
+        (rows) => {
+          for (const row of rows) changed += row.changed;
+        },
+      );
+    return changed;
   }
 
   /**
@@ -1988,22 +2005,15 @@ let lastCount: Promise<unknown> = Promise.resolve();
 /**
  * `minedCounts` in a thread of its own. It reads all slots, and every heartbeat
  * asks for every group: on the main thread that held up the downloads.
- * One count at a time, because each thread takes about 90 MiB.
+ * One count at a time, because each thread takes about 90 MiB. Only one that
+ * ran out of time can still be ending while the next starts.
  */
 export function countMined(work: string, expected: ExpectedCatalogProgress) {
   const countMined: CountInput = { work, expected };
-  const count = lastCount.then(
-    () =>
-      new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
-        const worker = new Worker(new URL(import.meta.url), {
-          workerData: { countMined },
-        });
-        worker.once("message", resolve);
-        worker.once("error", reject);
-        worker.once("exit", () => reject(Error("The count was stopped")));
-        // A stuck count must not hold up the counts after it.
-        setTimeout(() => void worker.terminate(), 120_000).unref();
-      }),
+  const count = lastCount.then(() =>
+    answerOf<CatalogMinedCounts | undefined>(
+      new Worker(new URL(import.meta.url), { workerData: { countMined } }),
+    ),
   );
   lastCount = count.catch(() => {});
   return count;
