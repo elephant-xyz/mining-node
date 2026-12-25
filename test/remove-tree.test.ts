@@ -32,3 +32,15 @@ test("a failed deletion is reported and does not stop the next one", async (t) =
   await next;
   assert.equal(existsSync(dir), false);
 });
+
+test("a folder that is not there does not wait for the deletion of others", async (t) => {
+  const root = await tmpRoot(t, "remove-tree-");
+  const dir = join(root, "dir");
+  await mkdir(dir);
+  const order: string[] = [];
+  await Promise.all([
+    removeTree(dir).then(() => order.push("dir")),
+    removeTree(join(root, "missing")).then(() => order.push("missing")),
+  ]);
+  assert.deepEqual(order, ["missing", "dir"]);
+});

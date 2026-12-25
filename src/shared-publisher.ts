@@ -4,7 +4,6 @@ import {
   localBaseline,
   packCar,
   packedBaseline,
-  packedCarIntact,
   lstatOrNull,
   protectOutput,
   discardFailedBuild,
@@ -13,7 +12,6 @@ import {
   pruneCars,
   recordsIn,
 } from "./car-cache.ts";
-import { readsPackedBase } from "./elephant-cli.ts";
 import { cachedCid } from "./pack-car.ts";
 import { createHash } from "node:crypto";
 import {
@@ -721,6 +719,8 @@ export function sharedPublisher(deps: {
   ) => Promise<PinnedCountyPlan | null>;
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Gives the place of a build to the next one while `fn` runs. */
+  outsidePublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
   /** The node goes down: no command starts any more, and no step fails. */
   stopping?: AbortSignal;
@@ -1275,18 +1275,20 @@ export function sharedPublisher(deps: {
         now,
         async () => {
           // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
-          if (
-            !base &&
-            !catalog.hasTakenZips() &&
-            (await packedCarIntact(work, newest.cid))
-          )
-            return true;
           if (!base) {
-            const { cli } = await resolveCli();
+            const pinned = pinnedCli(
+              (await resolveCli()).cli,
+              plan.configCommit,
+            );
+            if (
+              !catalog.hasTakenZips() &&
+              (await packedBaseline(work, newest.cid, pinned))
+            )
+              return true;
             const path = await localBaseline(
               work,
               newest.cid,
-              pinnedCli(cli, plan.configCommit),
+              pinned,
               recovery,
             );
             if (path) base = { cid: newest.cid, path };
@@ -1322,7 +1324,8 @@ export function sharedPublisher(deps: {
       const confirm = async (download: boolean) => {
         if (last && !base) {
           const pinned = pinnedCli((await resolveCli()).cli, plan.configCommit);
-          const intact = !download && (await packedCarIntact(work, last.cid));
+          const intact =
+            !download && (await packedBaseline(work, last.cid, pinned));
           const path = intact
             ? null
             : download
@@ -2271,7 +2274,7 @@ export function sharedPublisher(deps: {
         last: recovered.last,
       };
     };
-    const buildSnapshot = async (limit = runPublishLimited) => {
+    const buildSnapshot = async (limited = true) => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(publish, effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
@@ -2356,6 +2359,11 @@ export function sharedPublisher(deps: {
 
       const rebuiltDir = join(work, "rebuilt");
       const rebuiltCar = join(rebuiltDir, "base.car");
+      type Run = <T>(fn: () => Promise<T>) => Promise<T>;
+      const here: Run = (fn) => fn();
+      const limit: Run = limited ? runPublishLimited : here;
+      const outside: Run =
+        (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
@@ -2744,8 +2752,8 @@ export function sharedPublisher(deps: {
             // An unpacked base would need the space of a second full CAR. Only
             // for the newest CAR is the number of records known without it.
             const path =
-              (newest && !resend && readsPackedBase(version)
-                ? await packedBaseline(work, startCid)
+              (newest && !resend
+                ? await packedBaseline(work, startCid, pinned)
                 : null) ??
               (await localBaseline(work, startCid, pinned, recovery));
             if (!path && newest && !catalog.hasCid(startCid))
@@ -2862,50 +2870,55 @@ export function sharedPublisher(deps: {
               !unchecked,
             );
           }
-          if (cleanup) await removeTree(groupDir);
-          if (adopt) {
-            // The order matters: the CAR is on disk, then the catalog names it
-            // as the original, and only then its ZIPs and older CARs go.
-            if (!resend) {
-              // The new version of a slot does not prove that the CAR has the
-              // old one, so a ZIP of that stays.
-              const unproven = new Set<string>();
-              if (recheck)
-                await catalog.forEachSlot(async (_, { workId, archive }) => {
-                  if (
-                    await lstatOrNull(join(deps.storage.root, archive.location))
-                  )
-                    unproven.add(workId);
-                }, "replaced");
-              // Its attempt can have records of an earlier configuration too.
-              const totalRecords = await catalog.commitNewestCar(
-                {
-                  cid: entry.cid,
-                  records: records!,
-                  // Without its records, only the named CID may be replaced.
-                  atlasCid: replaced ? null : (publishedCid ?? null),
-                },
-                {
-                  snapshotHash: summary.snapshotHash,
-                  configCommit: plan.configCommit,
-                  slotCount: summary.totalRecords,
-                  changedCount: summary.changedCount,
-                },
-                now,
-                unproven,
-              );
-              summary = { ...summary, totalRecords };
+          // Takes longer than the build itself and needs hardly any CPU.
+          await outside(async () => {
+            if (cleanup) await removeTree(groupDir);
+            if (adopt) {
+              // The order matters: the CAR is on disk, then the catalog names it
+              // as the original, and only then its ZIPs and older CARs go.
+              if (!resend) {
+                // The new version of a slot does not prove that the CAR has the
+                // old one, so a ZIP of that stays.
+                const unproven = new Set<string>();
+                if (recheck)
+                  await catalog.forEachSlot(async (_, { workId, archive }) => {
+                    if (
+                      await lstatOrNull(
+                        join(deps.storage.root, archive.location),
+                      )
+                    )
+                      unproven.add(workId);
+                  }, "replaced");
+                // Its attempt can have records of an earlier configuration too.
+                const totalRecords = await catalog.commitNewestCar(
+                  {
+                    cid: entry.cid,
+                    records: records!,
+                    // Without its records, only the named CID may be replaced.
+                    atlasCid: replaced ? null : (publishedCid ?? null),
+                  },
+                  {
+                    snapshotHash: summary.snapshotHash,
+                    configCommit: plan.configCommit,
+                    slotCount: summary.totalRecords,
+                    changedCount: summary.changedCount,
+                  },
+                  now,
+                  unproven,
+                );
+                summary = { ...summary, totalRecords };
+              }
+              if (cleanup)
+                await reclaim(
+                  catalog,
+                  assignment,
+                  work,
+                  ctx.key,
+                  now,
+                  async () => true,
+                );
             }
-            if (cleanup)
-              await reclaim(
-                catalog,
-                assignment,
-                work,
-                ctx.key,
-                now,
-                async () => true,
-              );
-          }
+          });
           // An older file does not have everything up to the cursor.
           const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
@@ -3118,7 +3131,7 @@ export function sharedPublisher(deps: {
             // With nothing new it only exports the tables of the finished CAR
             // again. That needs no place among the builds, which can be taken
             // for an hour.
-            else if (!filesReady) update = await buildSnapshot((fn) => fn());
+            else if (!filesReady) update = await buildSnapshot(false);
           }
           const ready = update ?? buildStep;
           if (ready.action !== "ready-to-upload")

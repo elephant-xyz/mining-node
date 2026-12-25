@@ -363,29 +363,28 @@ const packedOf = async (carsDir: string, cid: string) =>
   (await packedCars(carsDir)).filter((packed) => packed.cid === cid);
 
 /**
- * Reads a packed CAR to its end and compares it with the CAR it was made of.
- * That is enough to delete CARs which this one replaces. ZIPs that only it still
- * has are deleted after the CLI has checked the unpacked CAR.
+ * The packed copy of a CAR that is only here packed, if it is complete. The CLI
+ * reads it: here each of its thousands of frames would wait for the node's other
+ * work. A CLI that cannot read packed CARs finds none complete.
  */
-export const packedCarIntact = async (work: string, cid: string) =>
-  !!(await packedBaseline(work, cid));
-
-/** The packed copy of a CAR that is only here packed, if it is complete. */
-export async function packedBaseline(work: string, cid: string) {
+export async function packedBaseline(work: string, cid: string, cli: Cli) {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
   if (await lstatOrNull(join(carsDir, cid + ".car"))) return null;
-  return intactCopy(carsDir, cid);
+  return intactCopy(carsDir, cid, cli);
 }
 
-async function intactCopy(carsDir: string, cid: string) {
-  for (const packed of await packedOf(carsDir, cid))
+async function intactCopy(carsDir: string, cid: string, cli: Cli) {
+  for (const { path } of await packedOf(carsDir, cid)) {
+    // The CLI checks a root only in a file with this ending.
+    const car = join(carsDir, `.tmp-${randomUUID()}.car`);
     try {
-      await readPacked(packed);
-      return packed.path;
-    } catch (error) {
-      if (!(error instanceof DamagedCar)) throw error;
+      await link(path, car);
+      if ((await validateCar(carsDir, car, cid, cli)).ok) return path;
+    } finally {
+      await unlink(car).catch(() => {});
     }
+  }
   return null;
 }
 
@@ -414,7 +413,7 @@ export async function cachedCarIntact(work: string, cid: string, cli: Cli) {
   if (
     ((await lstatOrNull(car))?.isFile() &&
       (await validateCar(carsDir, car, cid, cli)).ok) ||
-    (await intactCopy(carsDir, cid))
+    (await intactCopy(carsDir, cid, cli))
   )
     return true;
   notIntact.set(car, seen);

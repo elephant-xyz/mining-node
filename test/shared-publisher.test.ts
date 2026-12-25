@@ -3054,6 +3054,117 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   );
 });
 
+test("the next group builds while the ZIPs of a finished build are deleted, which still comes before the upload", async (t) => {
+  const { root, listPath } = await tmpRoot(t, "pub-delete-outside");
+  const groups = ["County", "Tax", "Sales History"];
+  const { cli: fake, uploads } = fakePublishCli({
+    ...groupsPlanReport([...groups, "Permit"]),
+    publication_identities: Object.fromEntries(
+      groups.map((g) => [g, ["parcel_identifier"]]),
+    ),
+  });
+  let built = 0;
+  const cli: Cli = async (args, timeout, env) => {
+    const result = await fake(args, timeout, env);
+    if (args[0] === "hash") built++;
+    return result;
+  };
+  let deleting = 0;
+  let mostDeleting = 0;
+  let go!: () => void;
+  const released = new Promise<void>((resolve) => (go = resolve));
+  const retire = SharedPublisherCatalog.prototype.retireTakenZips;
+  t.mock.method(
+    SharedPublisherCatalog.prototype,
+    "retireTakenZips",
+    async function (
+      this: SharedPublisherCatalog,
+      ...args: Parameters<typeof retire>
+    ) {
+      mostDeleting = Math.max(mostDeleting, ++deleting);
+      await released;
+      return retire.apply(this, args).finally(() => deleting--);
+    },
+  );
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath, HOURLY_LIVE, {
+      dataGroups: [...groups, "Permit"],
+    }),
+    cli,
+    undefined,
+    fakeAtlas().atlas,
+    undefined,
+    undefined,
+    { publishConcurrency: 1 },
+  );
+  t.after(() => runtime.close());
+  const runs: Promise<unknown>[] = [];
+  const pass = async () => {
+    h.sent.length = 0;
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    for (const { to, key, method, input } of h.sent.splice(0))
+      if (to === "SharedPublisher")
+        runs.push(
+          h.invoke("SharedPublisher", key, method, input).then(() =>
+            method === "nudge"
+              ? h.invoke("HarvestFleet", "studio", "sharedPublishDone", {
+                  pubKey: key,
+                  again: false,
+                })
+              : h.invoke("HarvestFleet", "studio", "sharedCompactDone", {
+                  pubKey: key,
+                  lease: (input as { lease: number }).lease,
+                }),
+          ),
+        );
+  };
+  // The first nudge of a group only starts its schedule.
+  for (const _ of groups) {
+    await pass();
+    await Promise.all(runs);
+  }
+  h.advanceClock(2 * 3_600_000);
+  const seed = async (g: string) => {
+    const { archive } = await seedValidatedOutput({
+      root,
+      county: PINAL,
+      publicationGroup: g,
+      transformId: groupKey(g),
+      runId: "run-1",
+      recordKey: "p-1",
+      payload: `zip-${g}`,
+    });
+    return join(root, archive.location);
+  };
+  const zips = await Promise.all(groups.map(seed));
+  for (let n = 0; n < 300 && (built < groups.length || !deleting); n++) {
+    h.advanceClock(60_000);
+    await pass();
+    await wait(10);
+  }
+  assert.equal(built, groups.length);
+  assert.deepEqual(uploads, []);
+  for (const zip of zips) assert.ok((await stat(zip)).isFile());
+
+  // A dry run deletes nothing, so it does not wait for the others.
+  await seed("Permit");
+  const key = `${PINAL.fips}~permit`;
+  const dry = h.invoke("SharedPublisher", key, "run", { dryRun: true });
+  const stage = dry.then((s) => (s as { stage: string }).stage);
+  assert.equal(
+    await Promise.race([stage, wait(5_000, undefined, { ref: false })]),
+    "dry-run",
+  );
+
+  go();
+  await Promise.all(runs);
+  assert.equal(mostDeleting, 1);
+  for (const zip of zips) await assert.rejects(stat(zip), { code: "ENOENT" });
+  assert.equal(uploads.length, 2 * groups.length);
+});
+
 test("uploads go one large and one small CAR at a time, and never keep builds waiting", async (t) => {
   const { root, listPath } = await tmpRoot(t, "pub-upload-lanes");
   const large = ["Mortgage", "Permit"];

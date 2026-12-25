@@ -188,6 +188,9 @@ async function pack(car: string, path: string) {
     for await (const piece of pieces) {
       original.update(piece);
       const frame = await compress(piece, {
+        // More than a frame takes. If one ends right at the end of this buffer,
+        // zlib adds another that holds nothing, which the CLI once refused.
+        chunkSize: 2 * CHUNK_BYTES,
         pledgedSrcSize: piece.length,
         params: { [constants.ZSTD_c_checksumFlag]: 1 },
       });
