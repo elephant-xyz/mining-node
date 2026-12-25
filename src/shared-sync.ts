@@ -22,18 +22,28 @@ parentPort.on("message", (fds) => {
   try {
     const disks = new Map();
     for (const fd of fds) {
-      if (fsync(fd) !== 0) throw Error("fsync failed");
+      if (fsync(fd) !== 0) {
+        fsyncSync(fd); // Only for its error code: the data can be lost already.
+        throw Error("fsync failed");
+      }
       disks.set(fstatSync(fd).dev, fd);
     }
     for (const fd of disks.values()) fsyncSync(fd);
   } catch (e) {
-    error = e;
+    error = { message: e.message, code: e.code };
   }
   parentPort.postMessage(error);
 });
 `;
 
 class ThreadStopped extends Error {}
+
+/** It can be another file's fault, so it must not count as a failed attempt. */
+const roundFailed = (error: { message: string; code?: string }) =>
+  Object.assign(Error(error.message), {
+    code: error.code,
+    errorKind: "dependency_unavailable",
+  });
 
 /** Takes one list of open files at a time. */
 export function startSyncThread() {
@@ -43,14 +53,15 @@ export function startSyncThread() {
     if (stopped) return;
     stopped = new ThreadStopped("The sync thread stopped", { cause });
     console.warn("Every file is synced on its own from now on:", stopped);
-    waiting?.reject(stopped);
+    // Nobody knows how far it got, so its files have to be stored again.
+    waiting?.reject(roundFailed(stopped));
   };
   let worker: Worker | undefined;
   try {
     worker = new Worker(SYNC_THREAD, { eval: true });
-    worker.on("message", (error?: Error) => {
+    worker.on("message", (error?: { message: string; code?: string }) => {
       worker!.unref();
-      if (error) waiting!.reject(error);
+      if (error) waiting!.reject(roundFailed(error));
       else waiting!.resolve();
     });
     worker.on("error", stop);

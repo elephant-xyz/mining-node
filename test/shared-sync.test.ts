@@ -56,13 +56,13 @@ test(
     await using folder = await open(dir, "r");
     await file.write("a");
     await syncAll([file.fd, folder.fd]);
-    await assert.rejects(syncAll([file.fd, 1_000_000]), /fsync/);
+    await assert.rejects(syncAll([file.fd, 1_000_000]), { code: "EBADF" });
     await syncAll([folder.fd]);
   },
 );
 
 test(
-  "a disk error is passed on, but a thread that stops only costs the sharing",
+  "a disk error or a thread that stops fails its round, and later files are synced one by one",
   { skip: !isBuiltin("node:ffi") && "no node:ffi" },
   async (t) => {
     const { platform } = process;
@@ -73,7 +73,10 @@ test(
     const own: string[] = [];
     const file = (fd: number) =>
       ({ fd, sync: async () => void own.push("synced") }) as never;
-    await assert.rejects(syncFile(file(1_000_000)), /fsync/);
+    await assert.rejects(syncFile(file(1_000_000)), {
+      code: "EBADF",
+      errorKind: "dependency_unavailable",
+    });
     assert.deepEqual(own, []);
 
     const emit = t.mock.method(
@@ -84,9 +87,12 @@ test(
       },
     );
     t.mock.method(console, "warn", () => {});
-    await syncFile(file(1));
+    await assert.rejects(syncFile(file(1)), {
+      errorKind: "dependency_unavailable",
+    });
     emit.mock.restore();
+    assert.deepEqual(own, []);
     await syncFile(file(1));
-    assert.deepEqual(own, ["synced", "synced"]);
+    assert.deepEqual(own, ["synced"]);
   },
 );
