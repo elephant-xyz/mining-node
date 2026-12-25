@@ -149,6 +149,10 @@ test("reads failing downloads per source and what most of them say", () => {
   assert.deepEqual(finish(readFacts(db, "new")).downloads, [
     { source: "clerk", runs: 2, stubborn: 2, error: "HTTP 500 for 1" },
   ]);
+  // The node leaves dates alone that a walk no longer goes back to.
+  request({ run: "2024-12-31-backfill-1", attempts: 9, error: "Timeout" });
+  const [clerk] = finish(readFacts(db, "new", () => "2025-01-01")).downloads;
+  assert.equal(clerk!.runs, 2);
 });
 
 const source = (o: Partial<Source>): Source => ({
@@ -193,7 +197,6 @@ const group = (o: Partial<PublishGroup>): PublishGroup => ({
 const lake = (sources: Source[]): County => ({
   name: "lake",
   title: "Lake, FL",
-  fips: "12069",
   running: true,
   health: "ok",
   note: null,
@@ -226,6 +229,7 @@ test("joins equal causes and leaves ordinary retries out", () => {
         publishing: {
           at: 0,
           slots: 1,
+          builtAt: null,
           recent: [],
           groups: [
             group({ error: space(100), attempt: 21, since: 7, retryAt: 50 }),
@@ -249,6 +253,7 @@ test("joins equal causes and leaves ordinary retries out", () => {
         },
         pipeline: {
           at: 0,
+          slow: [],
           totals: {} as never,
           counties: [
             lake([
@@ -299,10 +304,61 @@ test("joins equal causes and leaves ordinary retries out", () => {
     [detail, since, retryAt, counties],
     [`${space(100)}\n${space(222)}`, 5, 50, ["lake", "polk"]],
   );
+  // A county's own page tells only of that county.
+  assert.deepEqual(
+    items[3]!.each.map((e) => [e.counties, e.title, e.detail, e.since]),
+    [
+      [["lake"], "Not enough disk space to build Lake Mortgage", space(100), 7],
+      [["polk"], "Not enough disk space to build Polk Mortgage", space(222), 5],
+    ],
+  );
   assert.equal(
     items[4]!.hint,
     "Its settings allow only 1 request a day (dailyCap).",
   );
+});
+
+test("says that work is slow, but not just after a start", () => {
+  const now = 100 * 60_000;
+  const seen = (startedAt: number | null, draining = false) =>
+    problemsOf(
+      known({
+        verdicts: {
+          lake: "running",
+          polk: "switching to the new configuration",
+        },
+        live: {
+          node: {
+            id: "n",
+            version: null,
+            up: true,
+            restateUp: true,
+            startedAt,
+            draining,
+            diskLevel: null,
+            dashboard: "",
+            readOnly: true,
+          },
+          pipeline: {
+            at: now,
+            totals: {} as never,
+            counties: [],
+            slow: [{ stage: "transform", perMinute: 70, usual: 1213 }],
+          },
+        },
+      }),
+    ).map((p) => [p.id, p.title, p.hint]);
+  const notice = [
+    [
+      "pace:transform",
+      "Transform is slow: 70 records a minute, usually about 1,200",
+      "One county is switching to a new configuration and waits meanwhile.",
+    ],
+  ];
+  assert.deepEqual(seen(null), notice);
+  assert.deepEqual(seen(now - 31 * 60_000), notice);
+  assert.deepEqual(seen(now - 29 * 60_000), []);
+  assert.deepEqual(seen(null, true), []);
 });
 
 test("a node that is down is the first problem", () => {
@@ -314,6 +370,7 @@ test("a node that is down is the first problem", () => {
           version: null,
           up: false,
           restateUp: true,
+          startedAt: null,
           draining: false,
           diskLevel: "critical",
           dashboard: "",
@@ -333,6 +390,7 @@ test("notices rejections far above the county's own, but not redone ones", () =>
     snapshot(
       {
         at: time,
+        slow: [],
         totals: {} as never,
         counties: [
           {

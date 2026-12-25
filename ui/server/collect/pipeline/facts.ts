@@ -21,12 +21,12 @@ export type Progress = {
 };
 export type SourceFacts = {
   progress: Progress;
-  /** Dates that could not be listed or still miss records. */
+  /** Wanted dates that could not be listed or still miss records. */
   failedDates: number;
   retrying: number;
   lastTen: number;
   lastHour: number;
-  /** A date the walk was at, an hour ago or longer. */
+  /** A date the walk was at a day ago, or when it began. */
   walk: { date: string; at: number } | null;
 };
 export type Pacer = {
@@ -57,35 +57,41 @@ export const siteOf = (county: CountyInfo, id: string) =>
   county.settings.sources?.[id]?.site ??
   `${county.settings.site ?? county.name}~${id}`;
 
+/** Where the walk back through dates ends. */
+export const throughOf = ({ settings }: CountyInfo, id: string) =>
+  (settings.sources?.[id]?.backfill ?? settings.backfill)?.through ?? "";
+
 export function readSources(
   db: DatabaseSync,
   county: CountyInfo,
   plan: Plan,
   now: number,
 ) {
-  const saved = db
-    .prepare(
-      // The list of failed dates can take megabytes; only its length matters.
-      `SELECT source_id AS id, json_remove(progress, '$.retries') AS progress,
-              coalesce(json_array_length(progress, '$.retries'), 0) AS failedDates
-       FROM sources WHERE config_commit = ?`,
-    )
-    .all(plan.configCommit) as {
-    id: string;
-    progress: string;
-    failedDates: number;
-  }[];
+  const saved = db.prepare(
+    // The list of failed dates can take megabytes; only its length matters. The
+    // node puts dates before the end of the walk last and leaves them alone, so
+    // the whole list is looked through only when its last date is one of them.
+    `SELECT json_remove(progress, '$.retries') AS progress,
+            iif(progress ->> '$.retries[#-1].date' < :through,
+              (SELECT count(*) FROM json_each(progress, '$.retries')
+               WHERE value ->> 'date' >= :through OR value ->> 'run' NOT LIKE '%-backfill-%'),
+              coalesce(json_array_length(progress, '$.retries'), 0)) AS failedDates
+     FROM sources WHERE source_id = :id AND config_commit = :commit`,
+  );
   return new Map(
     Object.keys(plan.sources).map((id): [string, SourceFacts] => {
-      const row = saved.find((s) => s.id === id);
+      const through = throughOf(county, id);
+      const row = saved.get({ through, id, commit: plan.configCommit }) as
+        | { progress: string; failedDates: number }
+        | undefined;
       const progress: Progress = JSON.parse(row?.progress ?? "{}");
       const { list } = progress;
       const { retrying } = db
         .prepare(
           `SELECT count(*) AS retrying FROM requests WHERE source_id = ? AND config_commit = ?
-             AND next_retry_at IS NOT NULL ${list ? "AND run_id = ?" : "AND run_id <> 'catch-up'"}`,
+             AND next_retry_at IS NOT NULL ${list ? "AND run_id = ?" : "AND run_id <> 'catch-up' AND (run_id >= ? OR run_id NOT LIKE '%-backfill-%')"}`,
         )
-        .get(id, plan.configCommit, ...(list ? [list] : [])) as {
+        .get(id, plan.configCommit, list ?? through) as {
         retrying: number;
       };
       const { lastHour, lastTen } = db
@@ -97,8 +103,15 @@ export function readSources(
         lastHour: number;
         lastTen: number;
       };
+      const began =
+        kindOf(county, plan, id) === "dates" &&
+        (db
+          .prepare(
+            "SELECT min(registered_at) AS at FROM records WHERE source_id = ? AND config_commit = ?",
+          )
+          .get(id, plan.configCommit)!.at as number | null);
       const walk =
-        kindOf(county, plan, id) === "dates"
+        typeof began === "number"
           ? (db
               .prepare(
                 // A run is named "2004-02-24-backfill-<pass>". Dates tried
@@ -109,7 +122,11 @@ export function readSources(
                    ORDER BY registered_at DESC LIMIT 200)
                  WHERE run_id LIKE '%-backfill-%'`,
               )
-              .get(id, plan.configCommit, now - HOUR) as {
+              .get(
+                id,
+                plan.configCommit,
+                Math.max(now - 24 * HOUR, began + 10 * MINUTE),
+              ) as {
               date: string | null;
               at: number;
             })
@@ -138,21 +155,3 @@ export const readJoins = (db: DatabaseSync, commit: string) =>
        FROM datasets WHERE config_commit = ? AND assembler IS NOT NULL`,
     )
     .all(commit) as JoinFacts[];
-
-/** Records of the sources that walk through dates, found since then. */
-export const foundSince = (
-  db: DatabaseSync,
-  commit: string,
-  ids: string[],
-  since: number,
-) =>
-  ids.reduce(
-    (sum, id) =>
-      sum +
-      (db
-        .prepare(
-          "SELECT count(*) AS n FROM records WHERE source_id = ? AND config_commit = ? AND registered_at > ?",
-        )
-        .get(id, commit, since)!.n as number),
-    0,
-  );

@@ -114,6 +114,7 @@ function* readReasons(
 function* readDownloads(
   db: DatabaseSync,
   commit: string,
+  throughOf: (source: string) => string,
 ): Generator<void, Facts["downloads"]> {
   const sources = db
     .prepare("SELECT source_id AS id FROM sources WHERE config_commit = ?")
@@ -143,6 +144,8 @@ function* readDownloads(
       run = next.id;
       // Old records whose file is fetched again for a new reader.
       if (run === "catch-up") continue;
+      // A date before the end of the walk: the node leaves it alone.
+      if (run < throughOf(source) && run.includes("-backfill-")) continue;
       const { n, stubborn } = count.get(source, commit, run) as {
         n: number;
         stubborn: number | null;
@@ -209,10 +212,12 @@ const readJoins = (db: DatabaseSync, commit: string) =>
 export function* readFacts(
   db: DatabaseSync,
   commit: string,
+  /** The oldest date that is wanted from a source, or "". */
+  throughOf: (source: string) => string = () => "",
 ): Generator<void, Facts> {
   return {
     reasons: yield* readReasons(db, commit),
-    downloads: yield* readDownloads(db, commit),
+    downloads: yield* readDownloads(db, commit, throughOf),
     steps: yield* readSteps(db, commit),
     joins: readJoins(db, commit),
   };

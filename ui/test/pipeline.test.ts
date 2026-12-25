@@ -1,3 +1,4 @@
+import { NodeServices } from "@effect/platform-node";
 import { Effect, Fiber, Layer, Stream } from "effect";
 import { TestClock } from "effect/testing";
 import assert from "node:assert/strict";
@@ -13,7 +14,13 @@ import {
   countEnded,
   type Counts,
 } from "../server/collect/pipeline/counts.ts";
-import { countyOf, type Facts } from "../server/collect/pipeline/view.ts";
+import {
+  countyOf,
+  pacesOf,
+  slowOf,
+  type Facts,
+  type Pace,
+} from "../server/collect/pipeline/view.ts";
 import { Env } from "../server/env.ts";
 import { Fleet, type CountyInfo, type Plan } from "../server/fleet.ts";
 import { History, HOUR, MINUTE } from "../server/history.ts";
@@ -186,7 +193,7 @@ test("counts every record once, across the past, the present and a restart", asy
   const run = () =>
     session.pipe(
       Effect.provide(pipeline.pipe(Layer.provideMerge(services))),
-      Effect.provide(TestClock.layer()),
+      Effect.provide(Layer.merge(TestClock.layer(), NodeServices.layer)),
       Effect.runPromise,
     );
 
@@ -207,7 +214,6 @@ test("counts every record once, across the past, the present and a restart", asy
     assert.deepEqual(wake, {
       name: "wake",
       title: "Wake, NC",
-      fips: "04021",
       running: false,
       health: "stopped",
       note: null,
@@ -233,13 +239,14 @@ test("counts every record once, across the past, the present and a restart", asy
       concurrency: 3,
       gapMs: 250,
       dailyCap: null,
-      today: 7,
+      today: null,
     });
     assert.deepEqual(first.node, {
       id: "studio",
       version: "0.1.9",
       up: true,
       restateUp: true,
+      startedAt: null,
       draining: false,
       diskLevel: null,
       dashboard: "test",
@@ -277,6 +284,11 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     errored: 0,
     ...o,
   });
+  const pace = (perMinute: number): Pace => ({
+    perMinute,
+    since: now - 20 * HOUR,
+    last: now - HOUR,
+  });
   const idle = { failedDates: 0, retrying: 0, lastTen: 0, lastHour: 0 };
   const facts: Facts = {
     county,
@@ -298,8 +310,8 @@ test("tells when the work ends, what is paused and what needs a person", () => {
           ...idle,
           progress: { cursor: "2024-01-05", pass: "initial" },
           lastTen: 20,
-          // Two days in two hours, and five to go.
-          walk: { date: "2024-01-07", at: now - 2 * HOUR },
+          // Three days in three hours, and five to go.
+          walk: { date: "2024-01-08", at: now - 3 * HOUR },
         },
       ],
     ]),
@@ -320,6 +332,18 @@ test("tells when the work ends, what is paused and what needs a person", () => {
       ["sales_history", { ten: 100, hour: 6000 }],
     ]),
     measured: true,
+    // What the last minutes were like does not matter to the estimates.
+    paces: {
+      sources: new Map([
+        ["assessor", pace(5)],
+        ["permits", pace(2)],
+      ]),
+      groups: new Map([
+        ["county", pace(7)],
+        ["sales_history", pace(100)],
+      ]),
+    },
+    switching: false,
     verdict: "running",
   };
   const seen = countyOf(facts, now);
@@ -339,6 +363,22 @@ test("tells when the work ends, what is paused and what needs a person", () => {
   // Fast enough, so it ends with its source.
   assert.equal(sales!.etaAt, now + 5 * HOUR);
   assert.equal(seen.etaAt, now + 5 * HOUR);
+
+  // One source without an end leaves the county without one.
+  const unknown = countyOf(
+    { ...facts, paces: { ...facts.paces, sources: new Map() } },
+    now,
+  );
+  assert.deepEqual(
+    [unknown.etaAt, ...unknown.sources.map((s) => s.etaAt)],
+    [null, null, null],
+  );
+  const moving = countyOf({ ...facts, switching: true }, now);
+  assert.deepEqual(
+    [moving.note, moving.etaAt, moving.sources[0]!.perMinute],
+    ["Switching to a new configuration", null, null],
+  );
+  assert.equal(moving.groups[0]!.transform.perMinute, null);
 
   // What a source does not say itself comes from its county, then the node.
   const { sources, ...rest } = county.settings!;
@@ -379,7 +419,8 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     [
       "waiting",
       "Today's request limit for permits.example.gov is used up",
-      null,
+      // It goes on at midnight, and so does the estimate.
+      Date.parse("2026-12-26T00:00:00Z"),
     ],
   );
   const slowed = facts.sources.get("assessor")!;
@@ -427,6 +468,51 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     ]),
     [["attention", "This county belongs to another node"]],
   );
+});
+
+test("takes the usual speed from the hours with work in the last day", () => {
+  const now = Date.parse("2026-12-25T10:30:00Z");
+  const from = Date.parse("2026-12-24T10:00:00Z");
+  const hours = (o: Record<number, number>) =>
+    Array.from({ length: 25 }, (_, i) => o[i] ?? null);
+  const paces = pacesOf(
+    {
+      from,
+      step: HOUR,
+      series: [
+        // Half of the first hour is older than a day.
+        { key: "steady", values: hours({ 0: 1200, 10: 600, 24: 240 }) },
+        { key: "new", values: hours({ 22: 300, 23: 300, 24: 150 }) },
+        { key: "rare", values: hours({ 3: 900, 4: 900 }) },
+      ],
+    },
+    now,
+  );
+  assert.deepEqual([...paces.keys()], ["steady", "new"]);
+  assert.equal(paces.get("steady")!.perMinute, 1440 / (24 * 60));
+  assert.equal(paces.get("new")!.perMinute, 5);
+});
+
+test("notices a stage that is far slower than usual", () => {
+  const usual = (perMinute: number) => ({ perMinute, since: 0, last: 0 });
+  const row = (perMinute: number, waiting: number) => ({
+    view: {
+      sources: [
+        { id: "list", total: 9, done: 0, retrying: 0, perMinute: 90 },
+      ].map((s) => ({ ...s, dates: null, complete: false, pausedUntil: null })),
+      groups: [{ key: "tax", transform: { waiting, perMinute } }],
+    } as never,
+    paces: {
+      sources: new Map([["list", usual(100)]]),
+      groups: new Map([["tax", usual(100)]]),
+    },
+  });
+  assert.deepEqual(slowOf([row(10, 50_000), row(30, 50_000)]), [
+    { stage: "transform", perMinute: 40, usual: 200 },
+  ]);
+  assert.deepEqual(slowOf([row(10, 50_000), row(95, 50_000)]), []);
+  // It has done almost everything there is.
+  assert.deepEqual(slowOf([row(10, 40)]), []);
 });
 
 test("rejections that are done again leave the right kinds behind", () => {

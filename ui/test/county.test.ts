@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Source } from "../shared/contract.ts";
-import { sourceShare } from "../src/lib/county.ts";
+import type { County, Source } from "../shared/contract.ts";
+import { isDone, sourceShare } from "../src/lib/county.ts";
+import { roughly } from "../src/lib/format.ts";
 
 test("a walk through dates counts the days behind it, and all at the end", () => {
   const share = (reached: string, complete: boolean) =>
@@ -11,4 +12,27 @@ test("a walk through dates counts the days behind it, and all at the end", () =>
     } as Source);
   assert.equal(share("2025-01-05", false), 0.5);
   assert.equal(share("2025-01-01", true), 1);
+});
+
+test("a county is done when nothing is left to download or transform", () => {
+  const county = (complete: boolean, waiting: number) =>
+    ({
+      sources: [{ complete }],
+      groups: [{ transform: { waiting, retrying: 0 } }],
+    }) as County;
+  assert.equal(isDone(county(true, 0)), true);
+  assert.equal(isDone(county(true, 1)), false);
+  assert.equal(isDone(county(false, 0)), false);
+  // Its sources are not known yet.
+  assert.equal(isDone({ ...county(true, 0), sources: [] }), false);
+});
+
+test("an estimate promises no minutes and no years", () => {
+  const HOUR = 3_600_000;
+  assert.deepEqual(
+    [0.7, 5.4, 47, 61.2, 24 * 90, 24 * 4000].map((h) => roughly(h * HOUR)),
+    ["42 min", "5 h", "1 d 23 h", "3 d", "90 d", "over a year"].map((s) =>
+      s.replaceAll(/(\d) /g, "$1\u00a0"),
+    ),
+  );
 });

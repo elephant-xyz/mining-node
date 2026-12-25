@@ -1,7 +1,14 @@
 // Turns the facts about a county into what the page draws. No I/O here.
-import type { County, Group, Join, Source } from "../../../shared/contract.ts";
+import type {
+  County,
+  Group,
+  History,
+  Join,
+  Pipeline,
+  Source,
+} from "../../../shared/contract.ts";
 import { groupKey, type CountyInfo, type Plan } from "../../fleet.ts";
-import { MINUTE } from "../../history.ts";
+import { HOUR, MINUTE } from "../../history.ts";
 import type { Counts } from "./counts.ts";
 import {
   kindOf,
@@ -16,6 +23,41 @@ const dayNumber = (date: string) => Date.parse(date) / DAY;
 const nextDay = (date: string) =>
   new Date(Date.parse(date) + DAY).toISOString().slice(0, 10);
 
+/** Records per minute over the last day, or since it began. */
+export type Pace = { perMinute: number; since: number; last: number };
+export type Paces = {
+  sources: ReadonlyMap<string, Pace>;
+  /** By key of the data group. */
+  groups: ReadonlyMap<string, Pace>;
+};
+/** From the history by hour. Too few busy hours promise nothing. */
+export function pacesOf({ from, step, series }: History, now: number) {
+  const day = now - 24 * HOUR;
+  const paces = new Map<string, Pace>();
+  for (const { key, values } of series) {
+    let sum = 0;
+    const busy = values.flatMap((value, i) => {
+      const at = from + i * step;
+      // The oldest hour counts for as much of it as is in the day.
+      const share = Math.min(1, (at + step - day) / step);
+      if (!value || share <= 0) return [];
+      sum += value * share;
+      return Math.max(at, day);
+    });
+    const [since] = busy;
+    if (since !== undefined && busy.length >= 3)
+      paces.set(key, {
+        perMinute: sum / ((now - since) / MINUTE),
+        since,
+        last: busy.at(-1)!,
+      });
+  }
+  return paces;
+}
+/** What came to a halt has no end in sight. */
+const alive = (pace: Pace | undefined, now: number) =>
+  pace && now - pace.last < 4 * HOUR ? pace : undefined;
+
 export type Facts = {
   county: CountyInfo;
   plan: Plan;
@@ -27,6 +69,9 @@ export type Facts = {
   pacers: ReadonlyMap<string, Pacer>;
   /** Attempts under way by "<source>/fetch" or "<dataset>/<transform>". */
   active: ReadonlyMap<string, number>;
+  paces: Paces;
+  /** Its records move to another configuration: nothing is mined meanwhile. */
+  switching: boolean;
   /** Records a data group finished in the last ten minutes and the last hour. */
   finished: ReadonlyMap<string, { ten: number; hour: number }>;
   /** Whether `finished` covers the last hour. */
@@ -76,7 +121,7 @@ const isOpen = (source: Source) =>
 function sourceOf(facts: Facts, id: string, now: number): Source {
   const { county, plan, sources, stored, pacers, active } = facts;
   const settings = county.settings.sources?.[id];
-  const { progress, failedDates, retrying, lastTen, lastHour, walk } =
+  const { progress, failedDates, retrying, lastTen, walk } =
     sources.get(id) ?? UNKNOWN;
   const kind = kindOf(county, plan, id);
   // The node's own defaults, see `resolveSourceConfig`.
@@ -136,14 +181,17 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
   const pausedUntil = until > now ? until : null;
 
   let etaAt: number | null = null;
-  if (!complete && !pausedUntil) {
+  // A pause is a part of the usual day.
+  const usual = facts.paces.sources.get(id);
+  const pace = pausedUntil ? usual : alive(usual, now);
+  if (!complete && !facts.switching && pace) {
     const rest = Math.max(0, (total ?? 0) - done - retrying);
-    if (kind === "list" && rest && lastHour)
-      etaAt = now + (rest / lastHour) * 60 * MINUTE;
+    if (kind === "list" && rest) etaAt = now + (rest / pace.perMinute) * MINUTE;
     else if (dates && !walkedAll && walk && cursor) {
       const walked = dayNumber(walk.date) - dayNumber(cursor);
       const days = dayNumber(cursor) - dayNumber(dates.to) + 1;
-      if (walked > 0) etaAt = now + (days / walked) * (now - walk.at);
+      if (walked >= 3)
+        etaAt = now + (days / walked) * (now - Math.max(walk.at, pace.since));
     }
   }
   return {
@@ -154,8 +202,8 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
     done,
     retrying,
     active: active.get(`${id}/fetch`) ?? 0,
-    perMinute: lastTen / 10,
-    etaAt: etaAt && Math.round(etaAt),
+    perMinute: facts.switching ? null : lastTen / 10,
+    etaAt: etaAt && wholeMinute(Math.max(etaAt, pausedUntil ?? 0)),
     complete,
     dates,
     pausedUntil,
@@ -168,10 +216,12 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
       concurrency: pacing.concurrency ?? (login || interactiveBrowser ? 1 : 2),
       gapMs: pacer?.gap ?? null,
       dailyCap,
-      today: today ?? null,
+      // Without a cap the node saves no count.
+      today: dailyCap === null ? null : (today ?? null),
     },
   };
 }
+const wholeMinute = (at: number) => Math.round(at / MINUTE) * MINUTE;
 
 function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
   const row = facts.joins.find((join) => join.id === id);
@@ -200,7 +250,7 @@ function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
 }
 
 function groupOf(
-  { plan, counts, active, finished, measured }: Facts,
+  { plan, counts, active, finished, measured, paces, switching }: Facts,
   name: string,
   sources: readonly Source[],
   joins: readonly Join[],
@@ -258,18 +308,20 @@ function groupOf(
       (n, s) =>
         n +
         (s.dates && s.etaAt
-          ? (s.perMinute ?? 0) * ((s.etaAt - now) / MINUTE)
+          ? paces.sources.get(s.id)!.perMinute * ((s.etaAt - now) / MINUTE)
           : s.complete
             ? 0
             : left(s)),
       n,
     );
   }, 0);
-  const rate = finished.get(key);
+  const pace = alive(paces.groups.get(key), now);
   const rest = waiting + retrying + coming;
   const open = feeds.filter(isOpen);
   const unknown =
-    !rate?.hour ||
+    switching ||
+    // With nothing in line it ends with its sources, however fast it is.
+    (!pace && (rest > coming || own.some(({ join }) => join))) ||
     open.some((s) => s.etaAt === null) ||
     own.some(({ join }) => join?.state === "failed" || join?.total === null);
   return {
@@ -286,13 +338,14 @@ function groupOf(
       retrying,
       active: own.reduce((n, { id }) => n + (active.get(id) ?? 0), 0),
       upstream,
-      perMinute: measured ? (rate?.ten ?? 0) / 10 : null,
+      perMinute:
+        measured && !switching ? (finished.get(key)?.ten ?? 0) / 10 : null,
       etaAt:
         rest < 1 || unknown
           ? null
-          : Math.round(
+          : wholeMinute(
               Math.max(
-                now + (rest / rate.hour) * 60 * MINUTE,
+                now + (pace ? rest / pace.perMinute : 0) * MINUTE,
                 ...open.map((s) => s.etaAt!),
               ),
             ),
@@ -328,7 +381,12 @@ export function healthOf(
   if (state === "plan error")
     return attention("The plan for this county does not work");
   if (state === "config error") return attention("The settings do not work");
-  const known = VERDICTS[verdict ?? ""];
+  const known =
+    VERDICTS[verdict ?? ""] ??
+    // The county's database knows it before the node says so.
+    (facts?.switching
+      ? VERDICTS["switching to the new configuration"]
+      : undefined);
   if (known?.[0] === "attention") return { health: known[0], note: known[1] };
 
   const nameOf = (s: Source) => s.host ?? s.id;
@@ -394,12 +452,11 @@ export function healthOf(
 
 /** A county that has no live numbers: stopped, or not readable now. */
 export const quiet = (
-  { name, title, fips, running }: CountyInfo,
+  { name, title, running }: CountyInfo,
   state: Pick<County, "health" | "note">,
 ): County => ({
   name,
   title,
-  fips,
   running,
   ...state,
   etaAt: null,
@@ -434,4 +491,52 @@ export function countyOf(facts: Facts, now: number): County {
     joins,
     groups,
   };
+}
+
+/**
+ * Stages where that which still has work is far slower than on the last day.
+ * Work that came to an end is no slowdown.
+ */
+export function slowOf(
+  counties: readonly { view: County; paces: Paces }[],
+): Pipeline["slow"] {
+  const compare = (
+    stage: "prepare" | "transform",
+    rows: { pace: Pace | undefined; perMinute: number | null; busy: boolean }[],
+  ) => {
+    const busy = rows.filter((row) => row.busy && row.pace);
+    const sum = (of: (row: (typeof busy)[number]) => number) =>
+      Math.round(busy.reduce((n, row) => n + of(row), 0));
+    return {
+      stage,
+      perMinute: sum((row) => row.perMinute ?? 0),
+      usual: sum((row) => row.pace!.perMinute),
+    };
+  };
+  return [
+    compare(
+      "prepare",
+      counties.flatMap(({ view, paces }) =>
+        view.sources.map((s) => ({
+          pace: paces.sources.get(s.id),
+          perMinute: s.perMinute,
+          busy: isOpen(s) && s.pausedUntil === null,
+        })),
+      ),
+    ),
+    compare(
+      "transform",
+      counties.flatMap(({ view, paces }) =>
+        view.groups.map(({ key, transform: t }) => {
+          const pace = paces.groups.get(key);
+          return {
+            pace,
+            perMinute: t.perMinute,
+            // Half an hour of work, or it only waits for the next record.
+            busy: t.waiting > (pace?.perMinute ?? 0) * 30,
+          };
+        }),
+      ),
+    ),
+  ].filter(({ perMinute, usual }) => usual >= 20 && perMinute < usual / 4);
 }

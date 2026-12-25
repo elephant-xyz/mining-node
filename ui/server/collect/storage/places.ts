@@ -112,7 +112,7 @@ export async function placesOf(
           for (const file of await list(join(folder, name))) {
             const path = `${name}/${file}`;
             if (file === "hashed")
-              flat.push(place(path, "Work in progress", "Other"));
+              flat.push(place(path, "Hashed files", "Other"));
             else if (file === "tables" || file.startsWith("."))
               small.push(place(path, "Work in progress", "Other"));
             else

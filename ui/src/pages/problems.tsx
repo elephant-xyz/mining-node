@@ -1,10 +1,10 @@
 import type { Problem, Reason } from "../../shared/contract.ts";
 import { Causes } from "@/components/causes";
-import { CountySelect } from "@/components/county-select";
+import { CountySelect, useTitles } from "@/components/county-select";
 import { None, Panel } from "@/components/panel";
 import { Page } from "@/components/shell";
 import { SeverityMark } from "@/components/status";
-import { Since, Until } from "@/components/time";
+import { Ago, Since, Until } from "@/components/time";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { readable } from "@/lib/format";
@@ -18,7 +18,10 @@ export function ProblemsPage() {
       {problems ? (
         <div className="grid gap-3">
           <Items items={problems.items} />
-          <Rejected reasons={problems.reasons} />
+          <Rejected
+            reasons={problems.reasons}
+            missing={problems.missing ?? []}
+          />
         </div>
       ) : (
         <div className="grid gap-3" aria-busy="true">
@@ -55,7 +58,11 @@ function Items({ items }: { items: Problem[] }) {
   );
 }
 
-export function ProblemItem({ problem: p }: { problem: Problem }) {
+export function ProblemItem({
+  problem: p,
+}: {
+  problem: Omit<Problem, "each">;
+}) {
   const [county, ...more] = p.counties;
   return (
     <li className="flex gap-2.5 border-t px-4 py-3">
@@ -91,6 +98,7 @@ export function ProblemItem({ problem: p }: { problem: Problem }) {
           </span>
         </div>
         {p.hint ? <p className="max-w-[100ch]">{p.hint}</p> : null}
+        {p.id.startsWith("pace:") ? <LastStart /> : null}
         {p.detail ? (
           <p
             className="mt-1 max-w-[100ch] font-mono text-xs break-words whitespace-pre-line text-muted-foreground"
@@ -104,7 +112,25 @@ export function ProblemItem({ problem: p }: { problem: Problem }) {
   );
 }
 
-function Rejected({ reasons }: { reasons: Reason[] }) {
+/** What happened last to the node may be why it is slow. */
+function LastStart() {
+  const node = useLive("node");
+  return node?.startedAt ? (
+    <p>
+      The node last started <Ago at={node.startedAt} />
+      {node.version ? `, version ${node.version}` : null}.
+    </p>
+  ) : null;
+}
+
+function Rejected({
+  reasons,
+  missing,
+}: {
+  reasons: Reason[];
+  missing: string[];
+}) {
+  const titles = useTitles();
   const [county, setCounty] = useParam("county");
   const [skipped, setSkipped] = useParam("skipped");
   const shown = reasons.filter(
@@ -127,6 +153,11 @@ function Rejected({ reasons }: { reasons: Reason[] }) {
         </>
       }
     >
+      {missing.length ? (
+        <p className="border-t px-4 py-2 text-muted-foreground">
+          Not counted yet: {missing.map((c) => titles.get(c) ?? c).join("; ")}
+        </p>
+      ) : null}
       <Causes reasons={shown} />
     </Panel>
   );

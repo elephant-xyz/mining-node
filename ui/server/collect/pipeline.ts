@@ -2,15 +2,11 @@
 // of the node itself. Counts are kept here and moved on by what each county's
 // database adds, so the numbers on the page move with the work.
 import { Effect, Layer } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  Metric,
-  NodeState,
-  Stage,
-  StageTotal,
-} from "../../shared/contract.ts";
+import type { Metric, NodeState, StageTotal } from "../../shared/contract.ts";
 import { Env } from "../env.ts";
 import { Fleet, groupKey, type CountyInfo, type Plan } from "../fleet.ts";
 import { History, HOUR, MINUTE, type Point } from "../history.ts";
@@ -32,8 +28,6 @@ import {
   type Rows,
 } from "./pipeline/counts.ts";
 import {
-  foundSince,
-  kindOf,
   readJoins,
   readSources,
   siteOf,
@@ -41,7 +35,14 @@ import {
   type Pacer,
   type SourceFacts,
 } from "./pipeline/facts.ts";
-import { countyOf, healthOf, quiet } from "./pipeline/view.ts";
+import {
+  countyOf,
+  healthOf,
+  pacesOf,
+  quiet,
+  slowOf,
+  type Paces,
+} from "./pipeline/view.ts";
 
 const FINISHED: Metric[] = ["done", ...ENDED];
 /** Counts drift when somebody has records made again, so start over at times. */
@@ -66,6 +67,8 @@ type Track = {
   stored: Map<string, number>;
   joins: JoinFacts[];
   detailsAt: number;
+  paces: Paces;
+  switching: boolean;
   /** The history knows its last hour. */
   measured: boolean;
   /** For the history, written once a minute. */
@@ -96,6 +99,7 @@ const collect = Effect.gen(function* () {
   const restate = yield* Restate;
   const fleet = yield* Fleet;
   const history = yield* History;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const tracks = new Map<string, Track>();
   const pacers = new Map<string, Pacer>();
@@ -105,17 +109,36 @@ const collect = Effect.gen(function* () {
   let recent: (Point & { county: string; part: string; at: number })[] = [];
   let writtenAt = 0;
   let downAt = 0;
-  let day: { at: number } & Record<Stage, number | null> = {
+  let day: { at: number; upload: number | null; publish: number | null } = {
     at: 0,
-    source: null,
-    prepare: null,
-    transform: null,
     upload: null,
     publish: null,
   };
-  let sent: Record<string, { at: number; value: number }[]> = {};
 
   // ------------------------------------------------------------------ node
+
+  /** The process that listens for work. Asked for once in its life. */
+  let worker: { pid: number; startedAt: number } | undefined;
+  let askedAt = 0;
+  const print = (command: string, args: string[]) =>
+    spawner
+      .string(ChildProcess.make(command, args))
+      .pipe(Effect.timeout("10 seconds"));
+  const findWorker = Effect.gen(function* () {
+    if (worker && isRunning(worker.pid)) return;
+    if (!worker && Date.now() - askedAt < 5 * MINUTE) return;
+    worker = undefined;
+    askedAt = Date.now();
+    const pid = Number(
+      (yield* print(
+        // The node's agent on a Mac does not have this folder in its PATH.
+        process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof",
+        `-nP -t -sTCP:LISTEN -iTCP:${env.workerPort}`.split(" "),
+      )).split("\n")[0],
+    );
+    const age = ageOf(yield* print("ps", ["-o", "etime=", "-p", `${pid}`]));
+    if (pid && age !== null) worker = { pid, startedAt: Date.now() - age };
+  }).pipe(Effect.ignore);
 
   let version: string | null = null;
   const node = Effect.gen(function* () {
@@ -124,6 +147,8 @@ const collect = Effect.gen(function* () {
       Effect.catch(() => Effect.succeed("")),
     );
     const up = yield* restate.nodeUp;
+    if (up) yield* findWorker;
+    else [worker, askedAt] = [undefined, 0];
     // Without the node its handlers would only wait.
     const [status, collector] = up
       ? yield* Effect.all(
@@ -159,6 +184,7 @@ const collect = Effect.gen(function* () {
       version,
       up,
       restateUp,
+      startedAt: worker?.startedAt ?? null,
       draining: answer?.draining ?? false,
       diskLevel: disk?.diskPressure?.level ?? null,
       dashboard: env.version,
@@ -211,6 +237,8 @@ const collect = Effect.gen(function* () {
       stored: new Map(),
       joins: [],
       detailsAt: 0,
+      paces: { sources: new Map(), groups: new Map() },
+      switching: false,
       measured: false,
       points: [],
     };
@@ -232,6 +260,7 @@ const collect = Effect.gen(function* () {
       settle(t, all, now);
     }
     yield* seed(t);
+    yield* readPaces(t, now);
     tracks.set(name, t);
     return t;
   });
@@ -335,6 +364,26 @@ const collect = Effect.gen(function* () {
     }
   });
 
+  const readPaces = Effect.fnUntraced(function* (t: Track, now: number) {
+    if (!t.measured) return;
+    const ask = (metrics: Metric[]) =>
+      Effect.map(
+        history.ask({
+          metrics,
+          by: "part",
+          county: t.county.name,
+          // Over 26 hours the answer comes from the short table of hours.
+          from: now - 28 * HOUR,
+          to: now,
+        }),
+        (answer) => pacesOf(answer, now),
+      );
+    t.paces = {
+      sources: yield* ask(["prepare"]),
+      groups: yield* ask(FINISHED),
+    };
+  });
+
   const write = Effect.fnUntraced(function* (now: number) {
     for (const t of tracks.values()) {
       const groups = groupsOf(t.plan);
@@ -375,18 +424,6 @@ const collect = Effect.gen(function* () {
       t.points = [];
     }
     recent = recent.filter((p) => p.at >= minuteOf(now) - HOUR);
-    const { from, step, series } = yield* history.ask({
-      metrics: ["uploaded", "published"],
-      by: "metric",
-      from: minuteOf(now) - HOUR,
-      to: now,
-    });
-    sent = Object.fromEntries(
-      series.map(({ key, values }) => [
-        key,
-        values.map((value, i) => ({ at: from + i * step, value: value ?? 0 })),
-      ]),
-    );
     writtenAt = now;
   });
 
@@ -415,12 +452,11 @@ const collect = Effect.gen(function* () {
   // ---------------------------------------------------------------- totals
 
   const lastDay = Effect.fnUntraced(function* (now: number) {
-    const ask = (metrics: Metric[]) =>
+    const ask = (metric: Metric) =>
       Effect.map(
         history.ask({
-          metrics,
+          metrics: [metric],
           by: "metric",
-          // Over 26 hours the answer comes from the short table of hours.
           from: now - 28 * HOUR,
           to: now,
         }),
@@ -437,21 +473,14 @@ const collect = Effect.gen(function* () {
           return Math.round(sum);
         },
       );
-    let found = 0;
-    for (const { db, county, plan } of tracks.values()) {
-      const walks = Object.keys(plan.sources).filter(
-        (id) => kindOf(county, plan, id) === "dates",
-      );
-      found += foundSince(db, plan.configCommit, walks, now - 24 * HOUR);
+    for (const t of tracks.values()) {
+      yield* readPaces(t, now);
       yield* Effect.yieldNow;
     }
     day = {
       at: now,
-      source: found,
-      prepare: yield* ask(["prepare"]),
-      transform: yield* ask(FINISHED),
-      upload: yield* ask(["uploaded"]),
-      publish: yield* ask(["published"]),
+      upload: yield* ask("uploaded"),
+      publish: yield* ask("published"),
     };
   });
 
@@ -510,11 +539,6 @@ const collect = Effect.gen(function* () {
       );
     });
 
-    const walks = new Set(
-      views.flatMap(({ name, sources }) =>
-        sources.filter((s) => s.kind === "dates").map((s) => `${name}/${s.id}`),
-      ),
-    );
     const downloads = recent.filter((p) => p.metric === "prepare");
     const sources = views.flatMap((v) => v.sources);
     const transforms = views.flatMap((v) => v.groups.map((g) => g.transform));
@@ -524,42 +548,34 @@ const collect = Effect.gen(function* () {
       groups?.filter((g) => phases.includes(g.phase)).length ?? 0;
     const total = (
       spark: number[],
-      rest: Omit<StageTotal, "spark" | "perMinute">,
+      rest: Pick<StageTotal, "waiting" | "active">,
     ): StageTotal => ({
       perMinute: measured ? Math.round(sum(spark.slice(-10))) / 10 : null,
+      lastDay: null,
       ...rest,
       spark,
     });
     yield* live.set("pipeline", {
       at: now,
       totals: {
-        // A list is known at once; only dates bring records nobody knew.
-        source: total(
-          perMinute(
-            downloads.filter((p) => walks.has(`${p.county}/${p.part}`)),
-          ),
-          {
-            lastDay: day.source,
-            waiting: null,
-            active: sources.filter((s) => !s.complete && !s.pausedUntil).length,
-          },
-        ),
         prepare: total(perMinute(downloads), {
-          lastDay: day.prepare,
           waiting: sum(sources.map((s) => (s.total ?? s.done) - s.done)),
           active: sum(sources.map((s) => s.active)),
         }),
         transform: total(perMinute([...byPart.values()].flat()), {
-          lastDay: day.transform,
           waiting: sum(transforms.map((t) => t.waiting + t.retrying)),
           active: sum(transforms.map((t) => t.active)),
         }),
-        upload: total(perMinute(sent.uploaded ?? []), {
+        upload: {
+          perMinute: null,
+          spark: [],
           lastDay: day.upload,
           waiting: groups ? sum(groups.map((g) => g.newRecords)) : null,
           active: inPhase("reading", "building", "uploading"),
-        }),
-        publish: total(perMinute(sent.published ?? []), {
+        },
+        publish: {
+          perMinute: null,
+          spark: [],
           lastDay: day.publish,
           // In a built file, but not in the version that Atlas shows.
           waiting: groups
@@ -570,9 +586,17 @@ const collect = Effect.gen(function* () {
               )
             : null,
           active: inPhase("proposing", "review"),
-        }),
+        },
       },
       counties: views,
+      slow: measured
+        ? slowOf(
+            views.flatMap((view) => {
+              const t = tracks.get(view.name);
+              return t ? [{ view, paces: t.paces }] : [];
+            }),
+          )
+        : [],
     });
   });
 
@@ -622,10 +646,13 @@ const collect = Effect.gen(function* () {
     const commit = yield* fleet.commit(county);
     const plan = up ? yield* fleet.plan(county) : known?.plan;
     // While its records move to another version no count is right.
-    if (!db || !commit || plan?.configCommit !== commit) return;
+    if (!db || !commit || plan?.configCommit !== commit) {
+      if (known) known.switching = !!commit;
+      return;
+    }
     if (known?.plan.configCommit !== commit || known.db !== db)
       return yield* load(county, plan, db);
-    Object.assign(known, { county, plan });
+    Object.assign(known, { county, plan, switching: false });
     advance(known);
     return known;
   });
@@ -679,6 +706,23 @@ const collect = Effect.gen(function* () {
     live.poll("The past", past, { active: "30 seconds", idle: "30 seconds" }),
   );
 });
+
+const isRunning = (pid: number) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+/** Of "02-03:04:05", days and hours only when there are any. */
+const ageOf = (etime: string) => {
+  const m = /^\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s*$/.exec(etime);
+  if (!m) return null;
+  const [days = 0, hours = 0, minutes = 0, seconds = 0] = m
+    .slice(1)
+    .map((part) => Number(part ?? 0));
+  return (days * 24 + hours) * HOUR + minutes * MINUTE + seconds * 1000;
+};
 
 const list = (folder: string) => {
   try {

@@ -25,6 +25,7 @@ export type Known = {
   surges: Surge[];
 };
 
+type Single = Omit<Problem, "each">;
 type Draft = Partial<Problem> &
   Pick<Problem, "id" | "severity" | "stage" | "title"> & { county?: string };
 
@@ -42,6 +43,7 @@ export function problemsOf(known: Known): Problem[] {
     // The most important first: finished work that cannot leave comes before
     // records that are still to come.
     ...node(known),
+    ...pace(known),
     ...verdicts(known),
     ...publishing(known),
     ...transforms(known),
@@ -57,6 +59,7 @@ export function problemsOf(known: Known): Problem[] {
       since: null,
       retryAt: null,
       count: null,
+      each: [],
       ...draft,
     }))
     .toSorted(
@@ -116,6 +119,35 @@ function* node({ live }: Known): Generator<Draft> {
       severity: "slow",
       stage: "node",
       title: "The computer is almost out of memory",
+    };
+}
+
+/** Downloads and transforms take a while to get going after a start. */
+const WARM_UP = 30 * 60_000;
+const SWITCHING = "switching to the new configuration";
+
+/** Work that goes on, but far slower than on the last day. */
+function* pace({ live, verdicts }: Known): Generator<Draft> {
+  const { node, pipeline } = live;
+  if (
+    !pipeline ||
+    !node?.up ||
+    // These have a notice of their own.
+    node.draining ||
+    node.diskLevel === "critical" ||
+    pipeline.at - (node.startedAt ?? 0) < WARM_UP
+  )
+    return;
+  const moving = Object.values(verdicts).filter((v) => v === SWITCHING).length;
+  for (const { stage, perMinute, usual } of pipeline.slow)
+    yield {
+      id: `pace:${stage}`,
+      severity: "slow",
+      stage,
+      title: `${stage === "prepare" ? "Prepare" : "Transform"} is slow: ${n(perMinute)} records a minute, usually about ${n(Number(usual.toPrecision(2)))}`,
+      hint: moving
+        ? `${moving === 1 ? "One county is" : `${moving} counties are`} switching to a new configuration and ${moving === 1 ? "waits" : "wait"} meanwhile.`
+        : null,
     };
 }
 
@@ -303,7 +335,14 @@ const CAUSES: {
     title: (names) =>
       `Atlas already has records this node did not publish: ${names}`,
     stage: "publish",
-    hint: "Decide how the records there carry over, then set publish.allowReplace in the county's settings.",
+    hint: "If your sources have every record of the group there, name its CID under publish.replaceGroups in the county's settings. To keep its records as well, set publish.allowReplace; a group without record keys loses them either way.",
+  },
+  {
+    test: /replaceGroups names|^Atlas changed: its /,
+    title: (names) =>
+      `Atlas now has another file than the one you agreed to replace: ${names}`,
+    stage: "publish",
+    hint: "Check the records of the file there, then put its CID under publish.replaceGroups in the county's settings.",
   },
 ];
 
@@ -320,47 +359,68 @@ function* publishing({ live }: Known): Generator<Draft> {
       CAUSES.find((c) => c.test.test(g.error!))?.test.source ??
       `${g.phase}:${alike(g.error!)}`,
   );
-  for (const [key, groups] of causes) {
+  const free = live.storage?.disk.free ?? 0;
+  for (const [key, all] of causes) {
     const cause = CAUSES.find((c) => c.test.source === key);
-    const names = list(groups.map((g) => `${short(g.countyTitle)} ${g.group}`));
-    const first = groups[0]!;
-    const blocked = groups.some((g) => g.phase === "blocked");
-    const oldest = groups.flatMap((g) => g.since ?? []);
-    const retries = groups.flatMap((g) => g.retryAt ?? []);
-    yield {
-      id: `publish:${cause ? key : groups.map((g) => g.id).join()}`,
-      severity: blocked && !cause?.slow ? "stop" : "slow",
-      stage: cause?.stage ?? "publish",
-      counties: [...new Set(groups.map((g) => g.county))],
-      where: list([...new Set(groups.map((g) => g.group))]),
-      title:
-        cause?.title(names) ??
-        `${names} ${blocked ? "cannot be published" : `failed to publish ${n(first.attempt)} times`}`,
-      detail: [...new Set(groups.map((g) => g.error))].slice(0, 5).join("\n"),
-      hint: cause?.hint ?? null,
-      since: oldest.length ? Math.min(...oldest) : null,
-      retryAt: retries.length ? Math.min(...retries) : null,
-      count: groups.length,
+    const id = `publish:${cause ? key : all.map((g) => g.id).join()}`;
+    const tell = (groups: PublishGroup[]): Single => {
+      const names = list(
+        groups.map((g) => `${short(g.countyTitle)} ${g.group}`),
+      );
+      const first = groups[0]!;
+      const blocked = groups.some((g) => g.phase === "blocked");
+      const oldest = groups.flatMap((g) => g.since ?? []);
+      const retries = groups.flatMap((g) => g.retryAt ?? []);
+      const needs = groups.map((g) => Number(/need (\d+)/.exec(g.error!)?.[1]));
+      return {
+        id,
+        severity: blocked && !cause?.slow ? "stop" : "slow",
+        stage: cause?.stage ?? "publish",
+        counties: [...new Set(groups.map((g) => g.county))],
+        where: list([...new Set(groups.map((g) => g.group))]),
+        title:
+          cause?.title(names) ??
+          `${names} ${blocked ? "cannot be published" : `failed to publish ${n(first.attempt)} times`}`,
+        detail: [...new Set(groups.map((g) => g.error))].slice(0, 5).join("\n"),
+        hint:
+          cause?.test === NO_SPACE && Math.max(...needs) < free
+            ? `${bytes(free)} are free by now, which is enough: the next try starts by itself.`
+            : (cause?.hint ?? null),
+        since: oldest.length ? Math.min(...oldest) : null,
+        retryAt: retries.length ? Math.min(...retries) : null,
+        count: groups.length,
+      };
     };
+    const own = [...Map.groupBy(all, (g) => g.county).values()];
+    yield { ...tell(all), each: own.length > 1 ? own.map(tell) : [] };
   }
 }
 
 function* scripts({ outdated, titles }: Known): Generator<Draft> {
-  if (!outdated.size) return;
-  const counties = [...outdated.keys()].toSorted();
-  const reasons = [...outdated.values()].toSorted();
-  yield {
-    id: "scripts",
-    severity: "slow",
-    stage: "node",
-    counties,
-    title: `${list(counties.map((c) => short(titles.get(c) ?? c)))} cannot take newer scripts`,
-    detail: reasons.join("\n"),
-    hint: reasons.some((r) => r.includes("not in consented hosts"))
-      ? "Add the named hosts to the county's hosts and apply its settings."
-      : null,
-    count: counties.length,
+  const tell = (counties: string[]): Single => {
+    const reasons = counties.map((c) => outdated.get(c)!).toSorted();
+    return {
+      id: "scripts",
+      severity: "slow",
+      stage: "node",
+      counties,
+      where: null,
+      since: null,
+      retryAt: null,
+      title: `${list(counties.map((c) => short(titles.get(c) ?? c)))} cannot take newer scripts`,
+      detail: reasons.join("\n"),
+      hint: reasons.some((r) => r.includes("not in consented hosts"))
+        ? "Add the named hosts to the county's hosts and apply its settings."
+        : null,
+      count: counties.length,
+    };
   };
+  const all = [...outdated.keys()].toSorted();
+  if (all.length)
+    yield {
+      ...tell(all),
+      each: all.length > 1 ? all.map((county) => tell([county])) : [],
+    };
 }
 
 // ------------------------------------------------- sudden rejections

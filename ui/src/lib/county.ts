@@ -105,6 +105,12 @@ export function standing(
     : { health, note };
 }
 
+/** Every known record went through the transform. */
+export const isDone = ({ sources, groups }: County) =>
+  sources.length > 0 &&
+  sources.every((s) => sourceShare(s) === 1) &&
+  groups.every(({ transform: t }) => t.waiting + t.retrying === 0);
+
 function pausedUntil(sources: Source[]) {
   const open = sources.filter((s) => !s.complete);
   if (!open.length || open.some((s) => s.pausedUntil === null)) return null;

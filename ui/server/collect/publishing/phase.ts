@@ -8,7 +8,7 @@ import type {
   PublishPhase,
 } from "../../../shared/contract.ts";
 import type { CountySettings } from "../../fleet.ts";
-import type { Finished } from "../../history.ts";
+import { MINUTE, type Finished } from "../../history.ts";
 import type { Pull, Status, Step } from "./facts.ts";
 
 /** The folder of a publisher at work. Times are null for what is not there. */
@@ -408,4 +408,71 @@ export function groupsOf({
     );
   }
   return groups.map((g) => g.result);
+}
+
+/**
+ * When the last file in line would be built, if each takes as long as the last
+ * one of its group. null: nothing waits, or no build has been timed yet.
+ */
+export function buildsEnd(
+  groups: readonly PublishGroup[],
+  finished: readonly Finished[],
+  slots: number | null,
+  now: number,
+): number | null {
+  const took = new Map<string, number>();
+  for (const { kind, id, ms } of finished)
+    if (kind === "built" && ms !== null && !took.has(id)) took.set(id, ms);
+  // Without new records a group only looks and lets the next one go.
+  const waiting = groups.filter((g) => g.phase === "queued" && g.newRecords);
+  if (!waiting.length || !took.size) return null;
+  const all = [...took.values()].toSorted((a, b) => a - b);
+  const of = (g: PublishGroup) => took.get(g.id) ?? all[all.length >> 1]!;
+  const work = groups.reduce(
+    (sum, g) =>
+      sum +
+      (waiting.includes(g)
+        ? of(g)
+        : g.phase === "building"
+          ? Math.max(0, of(g) - (now - g.since!))
+          : 0),
+    0,
+  );
+  // ponytail: a build as long as all others together would end later.
+  const left = work / Math.min(slots ?? Infinity, waiting.length);
+  return Math.ceil((now + left) / MINUTE) * MINUTE;
+}
+
+const STEPS: PublishEvent["kind"][] = [
+  "built",
+  "uploaded",
+  "proposed",
+  "merged",
+];
+/** Each file once, with its last step and all that is known; failures stay. */
+export function filesOf(finished: readonly Finished[]): Finished[] {
+  const files = Map.groupBy(finished, (e) =>
+    e.kind === "failed" ? e : `${e.id} ${e.cid}`,
+  );
+  return [...files.values()]
+    .map((steps) => {
+      const last = steps.reduce((a, b) =>
+        STEPS.indexOf(b.kind) > STEPS.indexOf(a.kind) ? b : a,
+      );
+      const some = <K extends "records" | "bytes" | "url">(key: K) =>
+        last[key] ?? steps.find((e) => e[key] !== null)?.[key] ?? null;
+      const work = steps.flatMap((e) =>
+        e.ms !== null && (e.kind === "built" || e.kind === "uploaded")
+          ? e.ms
+          : [],
+      );
+      return {
+        ...last,
+        records: some("records"),
+        bytes: some("bytes"),
+        url: some("url"),
+        ms: work.length ? work.reduce((a, b) => a + b, 0) : null,
+      };
+    })
+    .toSorted((a, b) => b.at - a.at);
 }

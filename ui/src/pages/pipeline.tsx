@@ -12,14 +12,15 @@ import {
   type Storage,
 } from "../../shared/contract.ts";
 import { StartStop } from "@/components/county-actions";
-import { PageTransition } from "@/components/shell";
+import { PageTransition, Title } from "@/components/shell";
 import { Spark } from "@/components/spark";
 import { HealthMark, PhaseMark, SeverityMark } from "@/components/status";
-import { Clock, Until } from "@/components/time";
+import { Ago, Clock, Roughly, Until } from "@/components/time";
 import { Track } from "@/components/track";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   finished,
+  isDone,
   isWorking,
   PHASE_NAMES,
   refused,
@@ -42,7 +43,7 @@ const NAMES: Record<Stage, string> = {
 
 // One set of columns for the heads, the counties and what opens under them.
 const COLUMNS =
-  "lg:grid-cols-[minmax(11rem,1.15fr)_minmax(8.5rem,.8fr)_minmax(11rem,1.15fr)_minmax(12rem,1.35fr)_minmax(10rem,1fr)_minmax(10rem,1fr)_2.75rem]";
+  "lg:grid-cols-[minmax(10.5rem,1.15fr)_minmax(8rem,.8fr)_minmax(10.5rem,1.15fr)_minmax(12rem,1.35fr)_minmax(9.5rem,1fr)_minmax(9.5rem,1fr)_2.75rem]";
 const ROW = "lg:col-span-full lg:grid lg:grid-cols-subgrid";
 const NONE: PublishGroup[] = [];
 
@@ -59,9 +60,10 @@ export function PipelinePage() {
   const stopped = pipeline?.counties.filter((c) => !c.running) ?? [];
   return (
     <PageTransition>
-      <title>Pipeline · Mining Node</title>
+      <Title>Pipeline</Title>
       <h1 className="sr-only">Pipeline</h1>
       <FirstProblems />
+      <Slowdown />
       {pipeline ? (
         <div role="table" aria-label="Counties by stage">
           <div className={cn("lg:grid", COLUMNS)}>
@@ -106,7 +108,7 @@ function Heads({
   const inPhase = (...phases: PublishGroup["phase"][]) =>
     groups.filter((g) => !g.dryRun && phases.includes(g.phase)).length;
   const open = sources.filter((s) => !s.complete).length;
-  const { source, prepare, transform, upload, publish } = totals;
+  const { prepare, transform, upload, publish } = totals;
   return (
     <div
       role="row"
@@ -115,35 +117,22 @@ function Heads({
         ROW,
       )}
     >
-      <div
-        role="columnheader"
-        className="flex flex-col justify-end px-4 py-3 max-lg:hidden"
-      >
-        <span className="font-semibold">County</span>
-        <span className="text-xs text-muted-foreground">
-          {counties.length} running
-        </span>
-      </div>
+      <WholeNode counties={counties} />
       <Head
         stage="source"
         figure={short(addTotals(sources))}
-        unit="records"
-        values={null}
+        unit="known"
         notes={[
-          `${sources.length} sources`,
-          open ? `${open} open` : "all done",
+          open
+            ? `${open} of ${sources.length} open`
+            : `${sources.length} sources, all done`,
         ]}
       />
       <Head
         stage="prepare"
         figure={rate(prepare.perMinute)}
         values={prepare.spark}
-        notes={[
-          source.waiting === null && prepare.waiting === null
-            ? null
-            : `${short(prepare.waiting ?? source.waiting)} waiting`,
-          space(storage, "prepare"),
-        ]}
+        notes={[`${short(prepare.waiting)} waiting`, space(storage, "prepare")]}
       />
       <Head
         stage="transform"
@@ -158,7 +147,6 @@ function Heads({
         stage="upload"
         figure={short(upload.lastDay)}
         unit="in 24 h"
-        values={upload.spark}
         notes={[
           `${inPhase("queued", "reading", "building", "upload-queued", "uploading")} in line`,
           space(storage, "upload"),
@@ -167,9 +155,12 @@ function Heads({
       <Head
         stage="publish"
         figure={short(publish.lastDay)}
-        unit="in 24 h"
-        values={publish.spark}
-        notes={[`${inPhase("review")} in review`]}
+        unit={
+          <>
+            <span className="lg:max-xl:hidden">proposed </span>in 24 h
+          </>
+        }
+        notes={[`${groups.filter((g) => g.pr).length} in review`]}
       />
       <span role="columnheader" className="max-lg:hidden">
         <span className="sr-only">Actions</span>
@@ -199,30 +190,78 @@ function Head({
 }: {
   stage: Stage;
   figure: string;
-  unit?: string;
-  values: number[] | null;
+  unit?: ReactNode;
+  values?: number[];
   notes: (string | null)[];
 }) {
   return (
-    <div
-      role="columnheader"
-      className="min-w-0 border-l px-3 py-3 max-lg:border-b max-lg:nth-6:col-span-2"
-    >
+    <div role="columnheader" className={HEAD}>
       <div className="font-semibold">{NAMES[stage]}</div>
       <div className="flex items-end justify-between gap-2">
-        <div className="text-xl leading-7 font-semibold tracking-tight whitespace-nowrap">
-          {figure}
-          {unit ? (
-            <span className="ml-1 text-xs font-normal tracking-normal text-muted-foreground">
-              {unit}
-            </span>
-          ) : null}
-        </div>
-        {values && values.some((v) => v > 0) ? <Spark values={values} /> : null}
+        <Figure unit={unit}>{figure}</Figure>
+        {values?.some((v) => v > 0) ? <Spark values={values} /> : null}
       </div>
-      <div className="flex gap-x-3 text-xs whitespace-nowrap text-muted-foreground">
+      <Notes>
         {notes.map((note) => (note ? <span key={note}>{note}</span> : null))}
-      </div>
+      </Notes>
+    </div>
+  );
+}
+const HEAD =
+  "min-w-0 border-l px-3 py-3 max-lg:border-b lg:first:border-l-0 lg:first:pl-4";
+const Figure = ({
+  unit,
+  children,
+}: {
+  unit?: ReactNode;
+  children: ReactNode;
+}) => (
+  <div
+    className={cn(
+      "flex items-baseline gap-1 text-xl leading-7 font-semibold tracking-tight whitespace-nowrap",
+      unit ? "min-w-0" : "shrink-0",
+    )}
+  >
+    <span className="block first-letter:uppercase">{children}</span>
+    {unit ? (
+      <span className="truncate text-xs font-normal tracking-normal text-muted-foreground">
+        {unit}
+      </span>
+    ) : null}
+  </div>
+);
+/** A line of short facts. Each is cut on its own when there is no room. */
+const Notes = ({ children }: { children: ReactNode }) => (
+  <div className="flex h-4 items-center gap-x-3 text-xs leading-4 text-muted-foreground *:min-w-0 *:truncate">
+    {children}
+  </div>
+);
+
+/** When the last county would be through. */
+function WholeNode({ counties }: { counties: County[] }) {
+  const open = counties.filter((c) => !isDone(c));
+  const ends = open.flatMap((c) => c.etaAt ?? []);
+  const unknown = open.length - ends.length;
+  return (
+    <div
+      role="columnheader"
+      className={HEAD}
+      title="An estimate at the speed of the last 24 hours, until every known record is transformed. Unknown: too little work in that time to tell."
+    >
+      <div className="font-semibold">County</div>
+      {ends.length ? (
+        <Figure unit="left, estimated">
+          <Roughly at={Math.max(...ends)} />
+        </Figure>
+      ) : (
+        <Figure unit={open.length ? "time left unknown" : undefined}>
+          {open.length ? null : "All done"}
+        </Figure>
+      )}
+      <Notes>
+        <span>{counties.length} running</span>
+        {ends.length && unknown ? <span>{unknown} unknown</span> : null}
+      </Notes>
     </div>
   );
 }
@@ -264,9 +303,7 @@ function Cell({
             <span className="text-muted-foreground">{aside}</span>
           ) : null}
         </div>
-        <div className="flex h-4 items-center gap-x-3 truncate text-xs leading-4 text-muted-foreground">
-          {note}
-        </div>
+        <Notes>{note}</Notes>
       </div>
       <div className="max-lg:col-start-2">{track}</div>
     </div>
@@ -386,17 +423,21 @@ const CountyRow = memo(function CountyRow({
               <HealthMark health={health} />
             </div>
             <div
-              className="truncate text-xs leading-4 text-muted-foreground"
+              className="h-4 truncate text-xs leading-4 text-muted-foreground"
               title={note ?? undefined}
             >
+              {county.etaAt ? (
+                <>
+                  <span className="inline-block first-letter:uppercase">
+                    <Roughly at={county.etaAt} />
+                  </span>{" "}
+                  left{note ? " · " : null}
+                </>
+              ) : null}
               {note ??
-                (county.etaAt ? (
-                  <>
-                    <Until at={county.etaAt} /> left
-                  </>
-                ) : t.waiting + t.retrying === 0 && s.prepareShare === 1 ? (
-                  "Everything transformed"
-                ) : null)}
+                (!county.etaAt && isDone(county)
+                  ? "Everything transformed"
+                  : null)}
             </div>
           </div>
         </div>
@@ -417,7 +458,7 @@ const CountyRow = memo(function CountyRow({
           open={open}
           stage="source"
           figure={sourceCount(county.sources)}
-          note={s.total === null ? "By date" : <>{short(s.total)} records</>}
+          note={<span>{knownRecords(county.sources, s.total)}</span>}
           track={tracks.source}
         />
         <Cell
@@ -431,14 +472,14 @@ const CountyRow = memo(function CountyRow({
                 Paused until <Clock at={s.pausedUntil} />
               </span>
             ) : s.prepareShare === 1 ? (
-              "Done"
+              <span>Done</span>
             ) : s.prepareEtaAt ? (
               <span>
-                {percent(s.prepareShare ?? 0, 1)}, <Until at={s.prepareEtaAt} />{" "}
-                left
+                {percent(s.prepareShare ?? 0, 1)},{" "}
+                <Roughly at={s.prepareEtaAt} /> left
               </span>
             ) : s.prepareShare !== null ? (
-              percent(s.prepareShare, 1)
+              <span>{percent(s.prepareShare, 1)}</span>
             ) : null
           }
           track={tracks.prepare}
@@ -450,9 +491,7 @@ const CountyRow = memo(function CountyRow({
           aside={t.perMinute ? rate(t.perMinute) : null}
           note={
             <>
-              {t.waiting + t.retrying > 0 ? (
-                <span>{short(t.waiting + t.retrying)} waiting</span>
-              ) : null}
+              <span>{short(t.waiting + t.retrying)} waiting</span>
               {bad > 0 ? <Refused part={bad} of={finished(t)} /> : null}
             </>
           }
@@ -484,6 +523,12 @@ const CountyRow = memo(function CountyRow({
   );
 });
 
+/** A walk through dates finds its records on the way. */
+function knownRecords(sources: Source[], total: number | null) {
+  if (total !== null) return `${short(total)} records`;
+  const open = sources.filter((s) => !s.complete).length;
+  return open ? `${open} open` : sources.length ? "All done" : null;
+}
 const sourceCount = (sources: Source[]) =>
   `${sources.length} ${sources.length === 1 ? "source" : "sources"}`;
 
@@ -597,6 +642,16 @@ function Inside({
 
 const LINE = "py-1.5 lg:col-span-full lg:grid lg:grid-cols-subgrid";
 
+/** On a narrow window the stage is named here, for there are no columns. */
+const Part = ({ stage, children }: { stage: Stage; children: ReactNode }) => (
+  <div className="min-w-0 max-lg:grid max-lg:grid-cols-[6rem_1fr] max-lg:gap-x-1.5 max-lg:py-0.5 lg:px-3">
+    <span className="text-xs leading-5 text-muted-foreground lg:hidden">
+      {NAMES[stage]}
+    </span>
+    <div className="min-w-0">{children}</div>
+  </div>
+);
+
 function SourceLine({ source: s }: { source: Source }) {
   const share = sourceShare(s);
   return (
@@ -609,12 +664,15 @@ function SourceLine({ source: s }: { source: Source }) {
           {s.host}
         </div>
       </div>
-      <div className="min-w-0 lg:px-3">
-        <div className="whitespace-nowrap">
+      <Part stage="source">
+        <div className="truncate">
           {s.dates ? (
-            <>Back to {s.dates.reached}</>
+            <>
+              <span className="lg:max-xl:hidden">Back to </span>
+              {s.dates.reached}
+            </>
           ) : (
-            <>{short(s.total)} records</>
+            `${short(s.total)} ${s.total === 1 ? "record" : "records"}`
           )}
         </div>
         <div className="truncate text-xs text-muted-foreground">
@@ -628,8 +686,8 @@ function SourceLine({ source: s }: { source: Source }) {
             ]
           )}
         </div>
-      </div>
-      <div className="min-w-0 lg:px-3">
+      </Part>
+      <Part stage="prepare">
         <div className="flex justify-between gap-2 whitespace-nowrap">
           <span>{count(s.done)}</span>
           {s.perMinute ? (
@@ -656,14 +714,14 @@ function SourceLine({ source: s }: { source: Source }) {
               {share === null ? null : percent(share, 1)}
               {s.etaAt ? (
                 <>
-                  , <Until at={s.etaAt} /> left
+                  , <Roughly at={s.etaAt} /> left
                 </>
               ) : null}
               {s.retrying ? ` · ${short(s.retrying)} retrying` : null}
             </>
           )}
         </div>
-      </div>
+      </Part>
     </div>
   );
 }
@@ -686,7 +744,7 @@ function JoinLine({ join: j }: { join: Join }) {
           Joins {j.sources.join(", ")}
         </div>
       </div>
-      <div className="min-w-0 lg:px-3">
+      <Part stage="prepare">
         <div>{count(j.done)}</div>
         <div
           className={cn(
@@ -699,7 +757,7 @@ function JoinLine({ join: j }: { join: Join }) {
             ? `${state} ${percent(j.done, j.total)}`
             : (j.error ?? state)}
         </div>
-      </div>
+      </Part>
     </div>
   );
 }
@@ -715,9 +773,10 @@ function GroupLine({
   const bad = refused(t);
   return (
     <div className={LINE}>
-      <div className="min-w-0 lg:px-3">
+      <div className="font-medium lg:hidden">{g.name}</div>
+      <Part stage="transform">
         <div className="flex justify-between gap-2 whitespace-nowrap">
-          <span className="truncate font-medium">{g.name}</span>
+          <span className="truncate font-medium max-lg:hidden">{g.name}</span>
           <span>{count(finished(t))}</span>
         </div>
         <div className="flex justify-between gap-2 truncate text-xs text-muted-foreground">
@@ -736,12 +795,10 @@ function GroupLine({
           </span>
           {t.perMinute ? <span>{rate(t.perMinute)}</span> : null}
         </div>
-      </div>
-      <div className="min-w-0 lg:px-3">
-        <div className="flex justify-between gap-2 whitespace-nowrap">
-          <span>
-            {p?.newRecords ? `${count(p.newRecords)} new` : "Nothing new"}
-          </span>
+      </Part>
+      <Part stage="upload">
+        <div className="truncate">
+          {p?.newRecords ? `${count(p.newRecords)} new` : "Nothing new"}
         </div>
         {p ? (
           <div
@@ -762,8 +819,8 @@ function GroupLine({
             </span>
           </div>
         ) : null}
-      </div>
-      <div className="min-w-0 lg:px-3">
+      </Part>
+      <Part stage="publish">
         <div>{count(p?.published)}</div>
         <div className="truncate text-xs text-muted-foreground">
           {p?.pr ? (
@@ -783,7 +840,7 @@ function GroupLine({
             "Never published"
           ) : null}
         </div>
-      </div>
+      </Part>
     </div>
   );
 }
@@ -809,8 +866,38 @@ function FirstProblems() {
   ) : null;
 }
 
+/** Everything looks fine, but it takes much longer than usual. */
+function Slowdown() {
+  const slow = useLive("problems")?.items.find((p) => p.id.startsWith("pace:"));
+  const node = useLive("node");
+  return slow ? (
+    <Link
+      to="/problems"
+      className="flex items-center gap-2 border-b bg-card px-4 py-2 hover:underline"
+    >
+      <SeverityMark severity="slow" />
+      <span className="truncate">
+        {slow.title}
+        <span className="text-muted-foreground">
+          {slow.hint ? ` · ${slow.hint}` : null}
+          {node?.startedAt ? (
+            <>
+              {" "}
+              · Node started <Ago at={node.startedAt} />
+              {node.version ? `, version ${node.version}` : null}
+            </>
+          ) : null}
+        </span>
+      </span>
+    </Link>
+  ) : null;
+}
+
 function Stopped({ counties }: { counties: County[] }) {
+  const parts = useLive("storage")?.parts ?? [];
   if (!counties.length) return null;
+  const used = (name: string) =>
+    parts.reduce((sum, p) => (p.county === name ? sum + p.bytes : sum), 0);
   return (
     <details className="group px-4 py-3">
       <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-md font-medium text-muted-foreground hover:text-foreground">
@@ -830,6 +917,9 @@ function Stopped({ counties }: { counties: County[] }) {
             >
               {c.title}
             </Link>
+            <span className="ml-auto pr-1 pl-2 text-xs whitespace-nowrap text-muted-foreground">
+              {used(c.name) ? bytes(used(c.name)) : null}
+            </span>
             <StartStop county={c} variant="ghost" size="icon-sm" />
           </li>
         ))}
@@ -840,7 +930,12 @@ function Stopped({ counties }: { counties: County[] }) {
 
 function Loading() {
   return (
-    <div className="grid gap-px" aria-busy="true" aria-label="Loading…">
+    // Taller than the window: the footer must not show up and leave again.
+    <div
+      className="grid min-h-dvh content-start gap-px"
+      aria-busy="true"
+      aria-label="Loading…"
+    >
       <Skeleton className="h-24 rounded-none" />
       {Array.from({ length: 8 }, (_, i) => (
         <Skeleton key={i} className="h-14 rounded-none opacity-60" />

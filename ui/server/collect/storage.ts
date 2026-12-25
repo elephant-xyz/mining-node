@@ -121,7 +121,10 @@ export const storage = Layer.effectDiscard(
       Effect.orElseSucceed(() => ({ samples: {}, folders: {} })),
     );
     const samples = new Map(
-      Object.entries(remembered.samples as Record<string, Sample>),
+      Object.entries(remembered.samples as Record<string, Sample>).filter(
+        // A newer dashboard may recognise what an older one could not.
+        ([, { kind }]) => kind !== "Other",
+      ),
     );
     const folders = new Map(
       Object.entries(remembered.folders as Record<string, Folder>),

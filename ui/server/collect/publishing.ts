@@ -22,7 +22,9 @@ import {
   type Status,
 } from "./publishing/facts.ts";
 import {
+  buildsEnd,
   doing,
+  filesOf,
   groupsOf,
   parseCommands,
   parseSent,
@@ -35,7 +37,7 @@ import {
 
 const DAY = 24 * HOUR;
 /** The page shows this much of the past. */
-const SHOWN = { ms: 3 * DAY, events: 100 };
+const SHOWN = { ms: 3 * DAY, files: 50 };
 const STATE = `((service_name = 'SharedPublisher' and key = 'status')
   or (service_name = 'HarvestFleet' and key in ('status', 'publishCursor')))`;
 // The answers of the fences repeat all settings, up to 2 MB in a run.
@@ -446,21 +448,23 @@ export const publishing = Layer.effectDiscard(
       const { publishConcurrency: limit = 6 } = shared;
       const slots = limit === false ? null : limit;
       const names = new Map(known.map((k) => [k.id, k]));
+      const shown = groupsOf({
+        known,
+        cursor,
+        slots,
+        draining,
+        pulls,
+        finished,
+        now,
+      });
       yield* live.set("publishing", {
         at: Date.now(),
         slots,
-        groups: groupsOf({
-          known,
-          cursor,
-          slots,
-          draining,
-          pulls,
-          finished,
-          now,
-        }),
-        recent: finished
+        builtAt: buildsEnd(shown, finished, slots, now),
+        groups: shown,
+        recent: filesOf(finished)
           .filter((e) => e.at > now - SHOWN.ms && names.has(e.id))
-          .slice(0, SHOWN.events)
+          .slice(0, SHOWN.files)
           .map(({ at, id, kind, records, bytes, ms, url }) => {
             const { countyTitle, group } = names.get(id)!;
             return {

@@ -8,7 +8,7 @@ import { Choice } from "@/components/choice";
 import { None, Panel, table } from "@/components/panel";
 import { Page } from "@/components/shell";
 import { PhaseMark } from "@/components/status";
-import { Ago, Clock, Since, Until } from "@/components/time";
+import { Ago, Clock, Roughly, Since, Until } from "@/components/time";
 import { Track } from "@/components/track";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isWorking, PHASE_NAMES, PHASES } from "@/lib/county";
@@ -42,21 +42,28 @@ export function PublishingPage() {
 }
 
 function Content({ publishing }: { publishing: Publishing }) {
-  const { groups, slots, recent } = publishing;
+  const { groups, slots, recent, builtAt } = publishing;
   const queue = (...phases: PublishGroup["phase"][]) =>
     groups
       .filter((g) => phases.includes(g.phase))
       .toSorted((a, b) => (a.position ?? 0) - (b.position ?? 0));
-  const queued = queue("queued");
-  // It has left the line and is about to build.
-  const next = (g: PublishGroup) => g.position === null;
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Lane
         title="Build"
-        aside={slots ? `${slots} at a time` : null}
-        active={[...queue("building", "reading"), ...queued.filter(next)]}
-        waiting={queued.filter((g) => !next(g))}
+        aside={
+          <span className="text-muted-foreground">
+            {slots ? `${slots} at a time` : null}
+            {slots && builtAt ? " · " : null}
+            {builtAt ? (
+              <span title="An estimate from the builds of the last days">
+                all built in about <Roughly at={builtAt} />
+              </span>
+            ) : null}
+          </span>
+        }
+        active={queue("building", "reading")}
+        waiting={queue("queued")}
         empty="Nothing is being built"
       />
       <Lane
@@ -118,7 +125,12 @@ function Lane({
               </span>
               <Name group={g} />
               <span className="ml-auto shrink-0 text-muted-foreground">
-                {g.newRecords ? `${count(g.newRecords)} new` : null}
+                {/* It has left the line and is about to build. */}
+                {g.position === null
+                  ? "Getting ready"
+                  : g.newRecords
+                    ? `${count(g.newRecords)} new`
+                    : null}
               </span>
             </li>
           ))}
@@ -413,7 +425,10 @@ function Recent({ events }: { events: PublishEvent[] }) {
 
 function Loading() {
   return (
-    <div className="grid gap-3 lg:grid-cols-2" aria-busy="true">
+    <div
+      className="grid min-h-dvh content-start gap-3 lg:grid-cols-2"
+      aria-busy="true"
+    >
       <Skeleton className="h-40" />
       <Skeleton className="h-40" />
       <Skeleton className="h-96 lg:col-span-2" />

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { PublishGroup } from "../shared/contract.ts";
 import { test } from "node:test";
 import {
   eventsOfRun,
@@ -10,7 +11,9 @@ import {
   type Status,
 } from "../server/collect/publishing/facts.ts";
 import {
+  buildsEnd,
   doing,
+  filesOf,
   groupsOf,
   parseCommands,
   parseSent,
@@ -18,7 +21,7 @@ import {
   type Files,
   type Known,
 } from "../server/collect/publishing/phase.ts";
-import { HOUR, MINUTE, openHistory } from "../server/history.ts";
+import { HOUR, MINUTE, openHistory, type Finished } from "../server/history.ts";
 
 const T = Date.parse("2026-12-24T22:00:00Z");
 
@@ -410,4 +413,59 @@ test("orders the queue and trusts GitHub about merges", () => {
   );
   assert.deepEqual(groups[4]!.last, { at: T - MINUTE, records: 150, url: pr });
   assert.equal(groups[5]!.pr!.number, 78);
+});
+
+const step = (o: Partial<Finished>): Finished => ({
+  at: T,
+  id: "lake/tax",
+  kind: "built",
+  records: null,
+  bytes: null,
+  ms: null,
+  url: null,
+  cid: "a",
+  ...o,
+});
+
+test("a file is one row, whatever has happened to it", () => {
+  const files = filesOf([
+    step({ kind: "proposed", at: T + 3, records: 9, url: "pr" }),
+    step({ kind: "uploaded", at: T + 2, bytes: 70, ms: 20 }),
+    step({ kind: "built", at: T + 1, records: 9, ms: 100 }),
+    step({ kind: "failed", at: T + 4, cid: "" }),
+    step({ kind: "failed", at: T + 5, cid: "" }),
+    step({ kind: "built", at: T, cid: "b", ms: 80 }),
+  ]);
+  assert.deepEqual(
+    files.map((f) => [f.kind, f.at - T, f.records, f.bytes, f.ms, f.url]),
+    [
+      ["failed", 5, null, null, null, null],
+      ["failed", 4, null, null, null, null],
+      ["proposed", 3, 9, 70, 120, "pr"],
+      ["built", 0, null, null, 80, null],
+    ],
+  );
+});
+
+test("guesses when the line of builds ends", () => {
+  const group = (id: string, phase: string, since: number | null = null) =>
+    ({ id, phase, since, newRecords: id === "empty" ? 0 : 5 }) as PublishGroup;
+  const finished = [
+    step({ id: "a", ms: HOUR }),
+    step({ id: "a", ms: 9 * HOUR }),
+    step({ id: "b", ms: 2 * HOUR }),
+    step({ id: "c", ms: 4 * HOUR }),
+  ];
+  const waiting = [
+    group("a", "building", T - HOUR / 2),
+    group("c", "queued"),
+    // Never timed: it takes as long as the usual one.
+    group("new", "queued"),
+    group("empty", "queued"),
+    group("b", "idle"),
+  ];
+  assert.equal(buildsEnd(waiting, finished, 1, T), T + 6.5 * HOUR);
+  assert.equal(buildsEnd(waiting, finished, 2, T), T + 3.25 * HOUR);
+  assert.equal(buildsEnd(waiting, [], 1, T), null);
+  assert.equal(buildsEnd(waiting.slice(0, 1), finished, 1, T), null);
 });

@@ -127,6 +127,7 @@ test("shows what takes the space, again after a restart", async (t) => {
         workerPort: 1,
         port: 1,
         publicPort: 0,
+        tlsPort: 0,
         readOnly: true,
         version: "test",
       }),

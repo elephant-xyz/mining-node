@@ -1,6 +1,11 @@
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { ViewTransition, type ReactNode } from "react";
-import type { County, Group, Source } from "../../shared/contract.ts";
+import type {
+  County,
+  Group,
+  Source,
+  StoragePart,
+} from "../../shared/contract.ts";
 import { Breakdown, total } from "@/components/breakdown";
 import { Causes } from "@/components/causes";
 import { Chart } from "@/components/chart";
@@ -8,9 +13,9 @@ import { StartStop } from "@/components/county-actions";
 import { KnobsForm } from "@/components/knobs-form";
 import { None, Panel, table } from "@/components/panel";
 import { RangeChoice } from "@/components/range-choice";
-import { PageTransition } from "@/components/shell";
+import { PageTransition, Title } from "@/components/shell";
 import { HealthMark } from "@/components/status";
-import { Clock, Until } from "@/components/time";
+import { Clock, Roughly } from "@/components/time";
 import { Track } from "@/components/track";
 import { buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -38,7 +43,7 @@ export function CountyPage({ name }: { name: string }) {
   const county = pipeline?.counties.find((c) => c.name === name);
   return (
     <PageTransition>
-      <div className="mx-auto max-w-[100rem] px-4 pt-3 pb-16">
+      <div className="mx-auto max-w-[100rem] px-4 pt-3 pb-6">
         <Link
           to="/"
           direction="nav-back"
@@ -51,7 +56,7 @@ export function CountyPage({ name }: { name: string }) {
           <Content county={county} />
         ) : pipeline ? (
           <>
-            <title>County · Mining Node</title>
+            <Title>County</Title>
             <h1 className="mt-1 text-lg font-semibold">
               This node has no county “{name}”
             </h1>
@@ -60,7 +65,7 @@ export function CountyPage({ name }: { name: string }) {
             </p>
           </>
         ) : (
-          <Skeleton className="mt-3 h-96" />
+          <Skeleton className="mt-3 h-dvh" />
         )}
       </div>
     </PageTransition>
@@ -77,33 +82,41 @@ function Content({ county }: { county: County }) {
   );
   const { canChange } = useSession();
   const { health, note } = standing(county, publishing ?? []);
-  const items =
-    problems?.items.filter((p) => p.counties.includes(county.name)) ?? [];
+  // Of a problem that several counties share, only what is about this one.
+  const items = (problems?.items ?? [])
+    .filter((p) => p.counties.includes(county.name))
+    .map((p) => p.each?.find((e) => e.counties[0] === county.name) ?? p);
   const reasons = problems?.reasons.filter(
     (r) => r.county === county.name && r.kind !== "skipped",
   );
   return (
     <>
-      <title>{`${county.title} · Mining Node`}</title>
+      <Title>{county.title}</Title>
       <div className="mt-1 mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-x-2 max-sm:w-full max-sm:flex-wrap">
           <ViewTransition
             name={`county-${county.name}`}
             share="name"
             default="none"
           >
-            <h1 className="w-fit truncate text-lg font-semibold tracking-tight">
+            <h1 className="w-fit shrink-0 text-lg font-semibold tracking-tight">
               {county.title}
             </h1>
           </ViewTransition>
           <HealthMark health={health} />
-          <p className="truncate text-muted-foreground">
-            {note ??
-              (county.etaAt ? (
-                <>
-                  <Until at={county.etaAt} /> left
-                </>
-              ) : null)}
+          <p
+            className="truncate text-muted-foreground max-sm:basis-full"
+            title={note ?? undefined}
+          >
+            {county.etaAt ? (
+              <>
+                <span className="inline-block first-letter:uppercase">
+                  <Roughly at={county.etaAt} />
+                </span>{" "}
+                left, estimated{note ? " · " : null}
+              </>
+            ) : null}
+            {county.running ? note : "Stopped"}
           </p>
         </div>
         <div className="flex gap-2">
@@ -131,8 +144,14 @@ function Content({ county }: { county: County }) {
             </ul>
           </Panel>
         ) : null}
-        <Prepare county={county} />
-        <Transform groups={county.groups} />
+        {county.running ? (
+          <>
+            <Prepare county={county} />
+            <Transform groups={county.groups} />
+          </>
+        ) : (
+          <Kept parts={storage} />
+        )}
         {publishing?.length ? (
           <Panel title="Upload and Publish">
             <GroupTable
@@ -142,9 +161,13 @@ function Content({ county }: { county: County }) {
           </Panel>
         ) : null}
         <Past county={county.name} />
-        {reasons ? (
+        {reasons && county.running ? (
           <Panel title="Why Records Are Rejected">
-            <Causes reasons={reasons} />
+            {problems?.missing?.includes(county.name) ? (
+              <None>Not counted yet</None>
+            ) : (
+              <Causes reasons={reasons} />
+            )}
           </Panel>
         ) : null}
         {canChange ? (
@@ -159,6 +182,24 @@ function Content({ county }: { county: County }) {
         ) : null}
       </div>
     </>
+  );
+}
+
+/** The disk knows what a stopped county has: nobody asks its database. */
+function Kept({ parts }: { parts: StoragePart[] | undefined }) {
+  const files = (what: string) =>
+    (parts ?? []).reduce(
+      (sum, p) => (p.what === what ? sum + (p.files ?? 0) : sum),
+      0,
+    );
+  return (
+    <Panel title="Mining Is Stopped">
+      <p className="px-4 pb-3">
+        {parts
+          ? `${count(files("Downloads"))} downloads and ${count(files("Transformed records"))} transformed records are on the disk. After a start the county goes on from there.`
+          : "Counting what is on the disk…"}
+      </p>
+    </Panel>
   );
 }
 
@@ -259,7 +300,7 @@ function SourceRow({ source: s }: { source: Source }) {
                   : percent(share, 1)}
               {s.etaAt ? (
                 <>
-                  , <Until at={s.etaAt} /> left
+                  , <Roughly at={s.etaAt} /> left
                 </>
               ) : null}
             </>
@@ -300,7 +341,7 @@ function Transform({ groups }: { groups: Group[] }) {
               <th>Failed validation</th>
               <th>Errors</th>
               <th>Rejected or failed</th>
-              <th>Left</th>
+              <th>Time left, estimated</th>
             </tr>
           </thead>
           <tbody className={table.body}>
@@ -324,7 +365,7 @@ function Transform({ groups }: { groups: Group[] }) {
                     {percent(bad, finished(t))}
                   </td>
                   <td className="whitespace-nowrap">
-                    {t.etaAt ? <Until at={t.etaAt} /> : "–"}
+                    {t.etaAt ? <Roughly at={t.etaAt} /> : "–"}
                   </td>
                 </tr>
               );

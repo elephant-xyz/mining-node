@@ -67,6 +67,17 @@ export function duration(ms: number) {
   if (ms < 14 * DAY) return parts(DAY, "d", HOUR, "h");
   return `${whole.format(ms / DAY)}\u00a0d`;
 }
+/** For estimates: whole hours up to two days, then whole days. */
+export const roughly = (ms: number) =>
+  ms > 365 * DAY
+    ? "over a year"
+    : duration(
+        ms >= 2 * DAY
+          ? Math.round(ms / DAY) * DAY
+          : ms >= HOUR
+            ? Math.round(ms / HOUR) * HOUR
+            : Math.max(MINUTE, ms),
+      );
 
 const time = new Intl.DateTimeFormat(undefined, {
   hour: "2-digit",

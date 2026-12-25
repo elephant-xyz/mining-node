@@ -8,6 +8,7 @@ import { Env } from "../env.ts";
 import { Fleet } from "../fleet.ts";
 import { Live } from "../live.ts";
 import { Restate } from "../restate.ts";
+import { throughOf } from "./pipeline/facts.ts";
 import { readFacts, type Facts } from "./problems/facts.ts";
 import {
   problemsOf,
@@ -59,6 +60,9 @@ export const problems = Layer.effectDiscard(
           const db = yield* fleet.db(county);
           const commit = yield* fleet.commit(county);
           if (!db || !commit) return;
+          // While its records move to another version only a few are there yet.
+          const plan = yield* fleet.plan(county);
+          if (plan && plan.configCommit !== commit) return;
           const known = facts.get(county.name);
           const fresh = known?.commit === commit;
           if (fresh && Date.now() - known.at < FACTS_AGE) return;
@@ -68,7 +72,9 @@ export const problems = Layer.effectDiscard(
             at: Date.now(),
             version,
             commit,
-            facts: yield* politely(readFacts(db, commit)),
+            facts: yield* politely(
+              readFacts(db, commit, (id) => throughOf(county, id)),
+            ),
           });
         }).pipe(
           Effect.catchCause((cause) =>
@@ -168,6 +174,11 @@ export const problems = Layer.effectDiscard(
           surges,
         }),
         reasons: why,
+        missing: counties
+          .filter(
+            (c) => c.running && c.settings.dataGroups && !facts.has(c.name),
+          )
+          .map((c) => c.name),
       };
       // `at` alone is no news worth sending.
       const text = JSON.stringify(value);
