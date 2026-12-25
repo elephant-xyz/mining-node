@@ -32,7 +32,9 @@ const indexPrefix = z
   .optional();
 const minGapMs = z.int().nonnegative();
 const pacingGroup = z.strictObject({
-  name: slug,
+  name: slug.describe(
+    "The same name on every site of one service makes them share their pace",
+  ),
   // Legacy group gaps are accepted. The site supplies its learned gap.
   minGapMs: minGapMs.max(15000).optional(),
 });
@@ -40,20 +42,50 @@ const dailyCap = z.int().positive();
 const concurrency = z.int().min(1);
 const clearChallenge = z.int().nonnegative();
 const policy = z.strictObject({
-  group: pacingGroup.optional(),
-  minGapMs: minGapMs.default(1000),
+  group: pacingGroup
+    .optional()
+    .describe("Shares the pace with other sites of the same service"),
+  minGapMs: minGapMs
+    .default(1000)
+    .describe(
+      "Milliseconds between two requests to begin with. Each site then learns its own gap",
+    ),
   // No daily cap unless configured; adaptive gaps and 403/429 cooldowns still apply.
-  dailyCap: dailyCap.optional(),
-  concurrency,
-  clearChallenge: clearChallenge.default(0),
+  dailyCap: dailyCap
+    .optional()
+    .describe(
+      "Most requests to the site in one day. Without it there is no limit",
+    ),
+  concurrency: concurrency.describe("Downloads at once"),
+  clearChallenge: clearChallenge
+    .default(0)
+    .describe(
+      "Add 1 after you passed the site's check in the browser, so the node goes on",
+    ),
 });
 const countyPolicy = policy.partial({ concurrency: true });
 const sourcePolicy = z.strictObject({
-  group: pacingGroup.optional(),
-  minGapMs: minGapMs.optional(),
-  dailyCap: dailyCap.optional(),
-  concurrency: concurrency.optional(),
-  clearChallenge: clearChallenge.optional(),
+  group: pacingGroup
+    .optional()
+    .describe("Shares the pace with other sites of the same service"),
+  minGapMs: minGapMs
+    .optional()
+    .describe(
+      "Milliseconds between two requests to begin with. Each site then learns its own gap",
+    ),
+  dailyCap: dailyCap
+    .optional()
+    .describe(
+      "Most requests to the site in one day. Without it there is no limit",
+    ),
+  concurrency: concurrency
+    .optional()
+    .describe("Downloads at once from this source"),
+  clearChallenge: clearChallenge
+    .optional()
+    .describe(
+      "Add 1 after you passed the site's check in the browser, so the node goes on",
+    ),
 });
 const login = z.strictObject({
   deniedPath: z.string().regex(/^\/[\w./-]+$/),
@@ -80,10 +112,18 @@ const httpsGatewayBase = z.url({ protocol: /^https$/ }).refine((raw) => {
 // nothing and opens no pull request. Tokens and storage keys come from the
 // environment, never from this file.
 const publish = z.strictObject({
-  enabled: z.boolean().default(false),
+  enabled: z.boolean().default(false).describe("Publish this county"),
   schedule: z
     .union([
-      z.strictObject({ cron: z.string().refine(validCron), timeZone }),
+      z.strictObject({
+        cron: z
+          .string()
+          .refine(validCron)
+          .describe(
+            'Minute, hour, day, month and weekday, such as "0 */6 * * *"',
+          ),
+        timeZone,
+      }),
       z.strictObject({
         weekday: z.enum(weekdays),
         runAt: clock,
@@ -92,15 +132,26 @@ const publish = z.strictObject({
     ])
     .optional(),
   // Also publish once when the backfill pass finishes and its queue drains.
-  onBackfillEnd: z.boolean().default(false),
+  onBackfillEnd: z
+    .boolean()
+    .default(false)
+    .describe("Also publish once when the backfill is done"),
   atlasRepo: z
     .string()
     .regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/)
     .default("elephant-xyz/atlas"),
-  dryRun: z.boolean().default(true),
+  dryRun: z
+    .boolean()
+    .default(true)
+    .describe("Build and check only: upload nothing and open no pull request"),
   verificationId: slug.optional(),
   // Loans transformed at once; each runs OCR in elephant-cli.
-  concurrency: z.int().min(1).max(4).default(1),
+  concurrency: z
+    .int()
+    .min(1)
+    .max(4)
+    .default(1)
+    .describe("Loans transformed at once"),
   // Accept legacy configs. Publishers always use the managed release.
   elephantCli: absolute.optional(),
   // A pinned mortgage package; otherwise the signed county-scripts release's.
@@ -111,10 +162,20 @@ const publish = z.strictObject({
     })
     .optional(),
   // Replace a mortgage group on the county's Atlas page this node did not publish.
-  allowReplace: z.boolean().default(false),
+  allowReplace: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Replace a group on the county's Atlas page that this node did not publish",
+    ),
   // By data group: the CID of another publisher's group to replace without
   // taking over its records. Any other CID on Atlas is refused.
-  replaceGroups: z.record(dataGroupName, z.string().min(1)).optional(),
+  replaceGroups: z
+    .record(dataGroupName, z.string().min(1))
+    .optional()
+    .describe(
+      "By data group: the CID of another publisher's group on Atlas to replace. Any other CID is refused",
+    ),
   timeoutMs: z.int().min(1000).max(600000).default(300000),
   // Record identities belong to the pinned county manifest.
   carBaseline: z.strictObject({ gateway: httpsGatewayBase }).optional(),
@@ -137,28 +198,68 @@ const browserPdfRedirect = z.strictObject({
   directory: z.string().regex(/^(?:\/[\w-]+)+\/$/),
 });
 const recent = z.strictObject({
-  timeZone,
-  runAt: clock.default("02:00"),
-  lookbackDays: z.int().min(1).max(365).default(30),
+  timeZone: timeZone.describe(
+    "The county's time zone, such as America/New_York",
+  ),
+  runAt: clock
+    .default("02:00")
+    .describe('Local time of the daily run, such as "02:00"'),
+  lookbackDays: z
+    .int()
+    .min(1)
+    .max(365)
+    .default(30)
+    .describe("Days the first run looks back"),
 });
 const backfill = z.strictObject({
-  startFrom: date,
-  through: date,
+  startFrom: date.describe(
+    'The newest day, where the backfill begins, such as "2026-10-31"',
+  ),
+  through: date.describe("The oldest day, where the backfill ends"),
   importIndex: indexPrefix,
   cachedIndex: indexPrefix,
-  pass: slug.default("initial"),
+  pass: slug
+    .default("initial")
+    .describe("A new name starts the backfill again"),
 });
 const sourceOverride = z.strictObject({
-  site: slug.optional(),
-  hosts: z.array(z.hostname()).min(1).optional(),
-  list: absolute.optional(),
-  recent: recent.optional(),
-  backfill: backfill.optional(),
+  site: slug.optional().describe("Sources with the same site share one pace"),
+  hosts: z
+    .array(z.hostname())
+    .min(1)
+    .optional()
+    .describe(
+      "Hosts this source may ask. Each must also be in the county's hosts",
+    ),
+  list: absolute
+    .optional()
+    .describe(
+      "Full path of a CSV file with the records to fetch, instead of dates",
+    ),
+  recent: recent.optional().describe("New records, every day"),
+  backfill: backfill
+    .optional()
+    .describe("Old records, from the newest day to the oldest"),
   params: z.record(z.string(), z.unknown()).optional(),
-  batchSize: z.int().positive().max(100).optional(),
-  timeoutMs: z.int().min(1000).max(3600000).optional(),
-  retryMs: z.int().min(1000).max(86400000).optional(),
-  pacing: sourcePolicy.optional(),
+  batchSize: z
+    .int()
+    .positive()
+    .max(100)
+    .optional()
+    .describe("Records fetched in one batch"),
+  timeoutMs: z
+    .int()
+    .min(1000)
+    .max(3600000)
+    .optional()
+    .describe("Milliseconds until a batch is given up"),
+  retryMs: z
+    .int()
+    .min(1000)
+    .max(86400000)
+    .optional()
+    .describe("Milliseconds before a failed download is tried again"),
+  pacing: sourcePolicy.optional().describe("How fast this source is asked"),
   requiresDisclaimer: z.boolean().optional(),
   login: login.optional(),
   browser: browser.optional(),
@@ -168,7 +269,7 @@ const sourceOverride = z.strictObject({
   interactiveBrowser: z.boolean().optional(),
   browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
   browserPdfRedirect: browserPdfRedirect.optional(),
-  proxy: slug.optional(),
+  proxy: slug.optional().describe("A name from proxies in the shared settings"),
 });
 export const DEFAULT_ASSEMBLY_TIMEOUT_MS = 1800000;
 export const MAX_ASSEMBLY_TIMEOUT_MS = 7200000;
@@ -179,17 +280,29 @@ const assemblyOverride = z.strictObject({
 const source = z
   .strictObject({
     login: login.optional(),
-    generation: z.int().positive().default(1),
+    generation: z
+      .int()
+      .positive()
+      .default(1)
+      .describe("Goes up only when another node takes the county over"),
     enabled: z.boolean().default(false),
-    owner: slug,
-    state: z.string().regex(/^[A-Z]{2}$/),
+    owner: slug.describe("The nodeId of the node that mines this county"),
+    state: z
+      .string()
+      .regex(/^[A-Z]{2}$/)
+      .describe("Two capital letters, such as FL"),
     // Five-digit county FIPS code. Leave it out to look it up from `state` and
     // the resolved county name. A county with no code sends no heartbeat.
     fips: z
       .string()
       .regex(/^[0-9]{5}$/)
-      .optional(),
-    site: slug.optional(),
+      .optional()
+      .describe(
+        "Five-digit county code, in quotes. Without it the node looks it up",
+      ),
+    site: slug
+      .optional()
+      .describe("Counties with the same site share one pace"),
     // The Atlas data group this county's run produces, as elephant-cli names
     // it (Mortgage, Permit, County, ...). It is part of the run's input and is
     // carried to every step: transform, the Atlas group, the heartbeat. The
@@ -199,9 +312,19 @@ const source = z
     // compare the serialized assignment, so appending the default later
     // would make unchanged counties look reassigned across an upgrade.
     dataGroup: dataGroupName.optional().transform((name) => name ?? null),
-    dataGroups: z.array(dataGroupName).min(1).optional(),
-    sources: z.record(logicalId, sourceOverride).optional(),
-    assembly: z.record(logicalId, assemblyOverride).optional(),
+    dataGroups: z
+      .array(dataGroupName)
+      .min(1)
+      .optional()
+      .describe("What to mine, such as County, Tax, Permit or Mortgage"),
+    sources: z
+      .record(logicalId, sourceOverride)
+      .optional()
+      .describe("Settings for single sources, by source id"),
+    assembly: z
+      .record(logicalId, assemblyOverride)
+      .optional()
+      .describe("Settings for joining sources, by dataset id"),
     // The new prepare path: elephant-cli `prepare list` and `prepare fetch`
     // run this county's workflow ZIP (one handler.js) and the node keeps
     // whatever each fetch returns. Until elephant-cli finds workflows from
@@ -239,7 +362,10 @@ const source = z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
-    hosts: z.array(z.hostname()).min(1),
+    hosts: z
+      .array(z.hostname())
+      .min(1)
+      .describe("Every host the county may ask"),
     params: z.record(z.string(), z.unknown()).default({}),
     docTypes: z.array(z.string().min(1)).min(1).optional(),
     // Read old configs without carrying obsolete network settings into sessions.
@@ -252,11 +378,22 @@ const source = z
     browserSearchUrl: z.url({ protocol: /^https$/ }).optional(),
     profileDir: absolute.optional(),
     browserPdfRedirect: browserPdfRedirect.optional(),
-    retryMs: z.int().min(1000).max(86400000).default(60000),
-    pacing: countyPolicy.prefault({}),
-    publish: publish.optional(),
-    recent: recent.optional(),
-    backfill: backfill.optional(),
+    retryMs: z
+      .int()
+      .min(1000)
+      .max(86400000)
+      .default(60000)
+      .describe("Milliseconds before a failed download is tried again"),
+    pacing: countyPolicy
+      .prefault({})
+      .describe("How fast the county's sites are asked"),
+    publish: publish
+      .optional()
+      .describe("When and how the county is published"),
+    recent: recent.optional().describe("New records, every day"),
+    backfill: backfill
+      .optional()
+      .describe("Old records, from the newest day to the oldest"),
   })
   .transform(({ exitIp: _legacy, ...county }, ctx) => {
     const { dataGroups, prepare, publish } = county;
@@ -421,9 +558,21 @@ const gcDiskPressure = z
   .strictObject({
     enabled: z.boolean().default(true),
     checkIntervalMinutes: z.int().positive().default(5),
-    lowWatermarkGB: z.number().positive().default(100),
-    criticalWatermarkGB: z.number().positive().default(10),
-    resumeWatermarkGB: z.number().positive().default(30),
+    lowWatermarkGB: z
+      .number()
+      .positive()
+      .default(100)
+      .describe("Below this much free space the node cleans up sooner"),
+    criticalWatermarkGB: z
+      .number()
+      .positive()
+      .default(10)
+      .describe("Below this much free space nothing new is downloaded"),
+    resumeWatermarkGB: z
+      .number()
+      .positive()
+      .default(30)
+      .describe("Downloads go on above this much free space"),
   })
   .refine(
     (d) =>
@@ -448,16 +597,22 @@ const garbageCollection = z.strictObject({
 });
 export type GarbageCollectionConfig = z.infer<typeof garbageCollection>;
 
-const schema = z.strictObject({
+export const schema = z.strictObject({
   platform: z.union([z.boolean(), updatesSchema]).optional(),
   // Automatically pull updates from elephant-xyz/cli-configurations (new
   // commits for running dataGroups counties, and unattended migration from
   // legacy configs when a Manifest v1 lands). On by default; set false to opt out.
-  cliConfigurations: z.boolean().optional(),
+  cliConfigurations: z
+    .boolean()
+    .optional()
+    .describe("Take new county scripts by itself. On unless false"),
   // Install the dashboard beside the node on macOS. On unless set to false.
-  dashboard: z.boolean().optional(),
+  dashboard: z
+    .boolean()
+    .optional()
+    .describe("Install this dashboard. On unless false"),
   updates: updatesSchema.optional(),
-  nodeId: slug,
+  nodeId: slug.describe("The node's name. Mining stops when it changes"),
   // Send a status heartbeat per county to HEARTBEAT_URL. On unless set to
   // false, so every node shows on the dashboard without a setting.
   heartbeat: z
@@ -476,24 +631,38 @@ const schema = z.strictObject({
     provider: z.literal("filesystem"),
     root: absolute,
   }),
-  garbageCollection: garbageCollection.optional(),
+  garbageCollection: garbageCollection
+    .optional()
+    .describe("What is cleaned up and when"),
   // Node-wide limit on simultaneous non-OCR record transforms (and validate).
   // Omitted: defaults to CPU parallelism on macOS and uncapped elsewhere. Set a
   // positive integer to cap explicitly, or false to disable the cap.
-  transformConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
+  transformConcurrency: z
+    .union([z.literal(false), z.int().min(1)])
+    .optional()
+    .describe("Transforms at once, for all counties. false means no limit"),
   // Node-wide limit on simultaneous OCR/mortgage record transforms, separate
   // from `transformConcurrency` so slow OCR never starves fast transforms.
   // Omitted: defaults to 4 on macOS and uncapped elsewhere. Set a positive
   // integer to cap explicitly, or false to disable the cap.
   ocrTransformConcurrency: z
     .union([z.literal(false), z.int().min(1)])
-    .optional(),
+    .optional()
+    .describe("Transforms with text recognition at once. false means no limit"),
   // Node-wide limit on simultaneous publication builds across all counties and
   // groups. Defaults to 6. Uploads do not count: one large and one small file
   // go at a time. Set a positive integer to override, or false to limit
   // neither builds nor uploads.
-  publishConcurrency: z.union([z.literal(false), z.int().min(1)]).optional(),
-  proxies: z.record(slug, proxy).optional(),
+  publishConcurrency: z
+    .union([z.literal(false), z.int().min(1)])
+    .optional()
+    .describe(
+      "Files built at once, for all counties. The default is 6, false means no limit",
+    ),
+  proxies: z
+    .record(slug, proxy)
+    .optional()
+    .describe("Proxies that a source can name"),
   counties: z.record(slug, source),
 });
 

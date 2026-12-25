@@ -19,6 +19,7 @@
     "lint": "oxlint --deny-warnings --ignore-pattern ui .",
     "format": "oxfmt --write . '!ui'",
     "typecheck": "tsc --noEmit",
+    "schema:generate": "node deploy/config-schema.ts && oxfmt --write ui/shared/config-schema.json",
     "db:generate": "drizzle-kit generate && node deploy/bundle-migrations.js && oxfmt --write migrations src/county-migrations.ts"
   },
   "dependencies": {
