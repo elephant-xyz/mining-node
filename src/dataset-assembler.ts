@@ -319,7 +319,8 @@ function verifyPageMerkle(
   expectedRoot: string,
 ) {
   const width = tree.length / 64;
-  const valid = Number.isInteger(Math.log2(width)) && pageIdx < width;
+  const valid =
+    width >= 1 && Number.isInteger(Math.log2(width)) && pageIdx < width;
   let cur = pageDigest;
   if (valid)
     for (let idx = width + pageIdx; idx > 1; idx >>= 1) {
