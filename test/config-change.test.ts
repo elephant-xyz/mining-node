@@ -1271,7 +1271,6 @@ test("a switch that was cut off ends before the old settings come back", async (
   configure(1);
   plan(sacramento);
   tick(60001);
-  assert.deepEqual((await pass()).started, []);
   assert.equal((await pass()).pinned, A);
   assert.deepEqual(workUnder(db, A), before);
 });
@@ -1279,7 +1278,7 @@ test("a switch that was cut off ends before the old settings come back", async (
 test("a long switch does not hold up the fleet, and nothing starts before it ends", async (t) => {
   if (!threadsMayWrite())
     return t.skip("this SQLite switches on the main thread");
-  const { db, pass, configure, plan } = await nodeWithNewConfig(t);
+  const { db, pass, tick, configure, plan } = await nodeWithNewConfig(t);
   db.$client.exec(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 15000)
     INSERT INTO records (archive_id, kind, config_commit, source_id, run_id, record_index, record_key, row, location, sha256, bytes, registered_at)
@@ -1304,7 +1303,10 @@ test("a long switch does not hold up the fleet, and nothing starts before it end
   configure(1);
   plan(under(C));
   let last = first;
-  while (!last.started.length) last = await pass();
+  while (!last.started.length) {
+    tick(60001);
+    last = await pass();
+  }
   assert.deepEqual(
     [...new Set(last.started.map((s) => s.plan.configCommit))],
     [C],

@@ -1556,12 +1556,13 @@ export function services(
                 counties[name] = error;
               };
               if (adopting?.fingerprint !== fingerprint) {
-                // A switch that has begun ends first. Else its rows stay under
-                // two versions, and no plan would find all of them.
-                const begun = adopting;
+                const begun = adopting?.plan;
                 const planned = await ctx.run("plan:" + name, async () => {
-                  if (begun) return { ok: true as const, plan: begun.plan };
                   try {
+                    // Else its rows stay under two versions, and no plan
+                    // would find all of them.
+                    if (begun && !(await switchConfig(begun, existing?.plan)))
+                      throw Error("the last switch has not ended yet");
                     const { cli } = await resolveSharedCli();
                     return {
                       ok: true as const,
@@ -1578,10 +1579,7 @@ export function services(
                   tryLater("plan error: " + planned.error.slice(0, 200));
                   continue;
                 }
-                adopting = {
-                  plan: planned.plan,
-                  fingerprint: begun?.fingerprint ?? fingerprint,
-                };
+                adopting = { plan: planned.plan, fingerprint };
                 ctx.set("adopting:" + name, adopting);
               }
               const next = adopting.plan;
@@ -1602,7 +1600,7 @@ export function services(
               }
               plan = next;
               ctx.clear("adopting:" + name);
-              ctx.set("plan:" + name, adopting);
+              ctx.set("plan:" + name, { plan, fingerprint });
               ctx.clear("planFailure:" + name);
               ctx.clear("after:dispatch:" + name);
               const afterPrefix = "after:source:" + name + "~";
@@ -1612,10 +1610,6 @@ export function services(
                 ctx.clear(
                   "after:publish:" + sharedPublisherKey(plan.fips, group),
                 );
-              if (adopting.fingerprint !== fingerprint) {
-                counties[name] = "switching to the new configuration";
-                continue;
-              }
             }
 
             const preflightError = await ctx.run(

@@ -174,10 +174,12 @@ function addWindow(
   db: CountyDb,
   run: Run,
   rows: string[],
+  checkCurrent: (tx: Pick<CountyDb, "select">) => void,
   everFetched = false,
 ) {
   db.transaction(
     (tx) => {
+      checkCurrent(tx);
       const got = tx
         .select({ key: records.recordKey, index: records.recordIndex })
         .from(records)
@@ -227,7 +229,12 @@ function addWindow(
  * rows. Its progress names the run only once all are in, and a row keeps its
  * number, so an interrupted list is simply added again.
  */
-async function addList(db: CountyDb, run: Run, rows: string[]) {
+async function addList(
+  db: CountyDb,
+  run: Run,
+  rows: string[],
+  checkCurrent: (tx: Pick<CountyDb, "select">) => void,
+) {
   for (let start = 0; start < rows.length; start += LIST_CHUNK) {
     const chunk = rows
       .slice(start, start + LIST_CHUNK)
@@ -251,7 +258,13 @@ async function addList(db: CountyDb, run: Run, rows: string[]) {
     );
     const fresh = chunk.filter(({ recordKey }) => !fetched.has(recordKey));
     if (fresh.length)
-      db.insert(requests).values(fresh).onConflictDoNothing().run();
+      db.transaction(
+        (tx) => {
+          checkCurrent(tx);
+          tx.insert(requests).values(fresh).onConflictDoNothing().run();
+        },
+        { behavior: "immediate" },
+      );
     await breathe();
   }
 }
@@ -427,6 +440,9 @@ export function sourceWorker(
         (own ? own.progress.movedAt === s.movedAt : !rows.length)
       );
     };
+    const checkCurrent = (db: Pick<CountyDb, "select">) => {
+      if (!isCurrent(db)) throw Error("Configuration changed");
+    };
     const saveProgress = async (newList?: Run) => {
       if (loaded)
         await ctx.run("save-progress", async () => {
@@ -527,8 +543,7 @@ export function sourceWorker(
           try {
             await deps.verify(c, sourceId, sourceProxy);
             const output = await fn();
-            if (!isCurrent(deps.db(plan.fips)))
-              throw Error("Configuration changed");
+            checkCurrent(deps.db(plan.fips));
             return output;
           } catch (e) {
             console.warn(
@@ -590,7 +605,7 @@ export function sourceWorker(
             // Recent rows are mined again on purpose, except the
             // first time.
             const minedAgain = s.lastRecent && runId.includes("-recent-");
-            addWindow(db, run, rows, s.relisting && !minedAgain);
+            addWindow(db, run, rows, checkCurrent, s.relisting && !minedAgain);
             await syncCountyDb(db);
             return { listed: true };
           });
@@ -938,7 +953,7 @@ export function sourceWorker(
             if (list.id !== state.id) throw Error("List changed");
             const rows = [...uniqueRows(list.rows)];
             const db = deps.db(plan.fips);
-            await addList(db, run, rows);
+            await addList(db, run, rows, checkCurrent);
             await syncCountyDb(db);
             return rows.length;
           });
@@ -960,7 +975,8 @@ export function sourceWorker(
           const runId = bulkRun(db, sourceId, configCommit);
           const run = { sourceId, configCommit, runId };
           const row = { request_identifier: sourceId, run: runId };
-          if (!hasRequests(db, run)) addWindow(db, run, [JSON.stringify(row)]);
+          if (!hasRequests(db, run))
+            addWindow(db, run, [JSON.stringify(row)], checkCurrent);
           await syncCountyDb(db);
           return runId;
         });

@@ -1260,11 +1260,12 @@ const elsewhere: CountyPlan = {
   ...nextDated,
   sources: { assessor: { mode: "list", host: "permits.example.org" } },
 };
-for (const [what, before, change] of [
-  ["changes", "left", (n: Node) => adopt(n, nextDated, datedPlan)],
+for (const [what, before, nth, change] of [
+  ["changes", "left", 2, (n: Node) => adopt(n, nextDated, datedPlan)],
   [
     "changes and is changing back",
     "left",
+    2,
     async (n: Node) => {
       await adopt(n, nextDated, datedPlan);
       // No row has moved yet.
@@ -1274,28 +1275,32 @@ for (const [what, before, change] of [
   [
     "changes to another site and back",
     "pick",
+    2,
     async (n: Node) => {
       await adopt(n, elsewhere, datedPlan);
       await adopt(n, datedPlan, elsewhere);
     },
   ],
+  [
+    "changes, and the site has another order,",
+    "list",
+    3,
+    async (n: Node, days: Record<string, string[]>) => {
+      await adopt(n, nextDated, datedPlan);
+      days["2026-12-02"].reverse();
+    },
+  ],
 ] as const)
   test(`a date is not skipped if the configuration ${what} before ${before}`, async (t) => {
     let turns = 0;
-    const n = await dated(
-      t,
-      { "2026-12-03": ["first"], "2026-12-02": ["a", "b"] },
-      { backfill, batchSize: 1 },
-      undefined,
-      {
-        beforeRun: async (_service, _key, name) => {
-          if (name === before && ++turns === 2) await change(n);
-        },
+    const days = { "2026-12-03": ["first"], "2026-12-02": ["a", "b"] };
+    const n = await dated(t, days, { backfill, batchSize: 1 }, undefined, {
+      beforeRun: async (_service, _key, name) => {
+        if (name === before && ++turns === nth) await change(n, days);
       },
-    );
-    await n.advance();
-    await n.advance();
-    assert.equal(turns, 2);
+    });
+    for (let i = 0; i < nth; i++) await n.advance();
+    assert.equal(turns, nth);
     await adopt(n, datedPlan, nextDated);
     for (let i = 0; i < 6; i++) {
       n.h.advanceClock(1000);
