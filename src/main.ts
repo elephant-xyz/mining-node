@@ -91,6 +91,7 @@ export async function start({
   let stopped = false;
   const close = async () => {
     stopped = true;
+    runtime.stop();
     clearTimeout(timer);
     clearTimeout(beatTimer);
     clearTimeout(feedTimer);

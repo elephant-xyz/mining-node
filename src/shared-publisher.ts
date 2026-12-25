@@ -742,6 +742,8 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
+  /** The node is going down: no step starts another command or fails. */
+  stopping?: AbortSignal;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
@@ -1378,13 +1380,15 @@ export function sharedPublisher(deps: {
     return call;
   }
 
-  function makeStep(ctx: r.ObjectContext) {
-    const { steps } = callOf(ctx);
+  function makeStep(ctx: r.ObjectContext, { steps } = callOf(ctx)) {
     return <T extends { ok: boolean }>(name: string, fn: () => Promise<T>) =>
       ctx.run<T | StepFailure>(name, () => {
         const work =
           (steps.get(name) as Promise<T | StepFailure> | undefined) ??
-          fn().catch(classifyStepError);
+          fn().catch((e) => {
+            if (deps.stopping?.aborted) throw e;
+            return classifyStepError(e);
+          });
         steps.set(name, work);
         return work;
       });
@@ -1582,7 +1586,7 @@ export function sharedPublisher(deps: {
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const call = callOf(ctx);
-    const step = makeStep(ctx);
+    const step = makeStep(ctx, call);
 
     const fenced = await fence(ctx, fips, gKey, "start", input);
     if (!fenced.ok) {
@@ -1615,7 +1619,14 @@ export function sharedPublisher(deps: {
     const openCatalog = <T>(
       expected: ExpectedCatalogProgress | undefined,
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
-    ) => withCatalog(work, expected, verificationSubset, fn);
+    ) =>
+      withCatalog(work, expected, verificationSubset, async (catalog) => {
+        deps.stopping?.throwIfAborted();
+        // Restate killed this one. The files in out/ may be of the next one.
+        if (calls.get(ctx.key) !== call)
+          throw new AssignmentAborted("Another call has started");
+        return fn(catalog);
+      });
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -2399,6 +2410,7 @@ export function sharedPublisher(deps: {
           const { cli, version } = await deps.resolve();
           const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
             reserveGB,
+            signal: deps.stopping,
           });
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
@@ -3113,7 +3125,7 @@ export function sharedPublisher(deps: {
             };
           });
         } catch (e) {
-          if (!progress) throw e;
+          if (!progress || deps.stopping?.aborted) throw e;
           return { ...classifyStepError(e), update, progress };
         }
       }),

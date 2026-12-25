@@ -975,6 +975,7 @@ export function services(
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
+  const stopping = new AbortController();
   const sharedPub = sharedPublisher({
     root,
     nodeId: initial.nodeId,
@@ -988,6 +989,7 @@ export function services(
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
     limitUpload: uploadLanes.run,
+    stopping: stopping.signal,
     mayPackCars: () => !pendingRelease() && process.uptime() >= 3600,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
@@ -2293,6 +2295,8 @@ export function services(
     ],
     fleet,
     countyDbs: databases,
+    /** Publishes start no further command. */
+    stop: () => stopping.abort(),
     flushPacer: () => localPacer.close(),
     close: async () => {
       await migration.close();
