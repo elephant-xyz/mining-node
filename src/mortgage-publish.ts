@@ -158,20 +158,25 @@ export function keepFree(
         return cli(args, ...rest);
       },
     );
-    const report = result.report as {
-      error?: string;
-      error_kind?: string;
-      available_bytes: number;
-      needed_bytes?: number;
-    } | null;
-    if (report?.error_kind === "insufficient_disk_space")
-      throw new NoSpace(
-        report.available_bytes,
-        report.needed_bytes ?? undefined,
-        report.error,
-      );
+    throwIfNoSpace(result.report);
     return result;
   };
+}
+
+/** Out of space the CLI says nothing about its input. */
+export function throwIfNoSpace(result: unknown) {
+  const report = result as {
+    error?: string;
+    error_kind?: string;
+    available_bytes: number;
+    needed_bytes?: number;
+  } | null;
+  if (report?.error_kind === "insufficient_disk_space")
+    throw new NoSpace(
+      report.available_bytes,
+      report.needed_bytes ?? undefined,
+      report.error,
+    );
 }
 
 export type GroupEntry = {

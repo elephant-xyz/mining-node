@@ -3114,3 +3114,71 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   h.stores.get(id)!.set("status", { ...first, pending: undefined });
   await h.invoke(...pub, "compact", {});
 });
+
+test("an uploaded CAR stays packed between builds, once the release has run for an hour", async (t) => {
+  const p = await makePublisher(t);
+  const big = (key: string) => key + "=" + "value".repeat(100_000);
+  const cars = async () =>
+    (await readdir(join(p.dir, "cars")))
+      .filter((n) => !n.startsWith("."))
+      .map((n) => n.replace(/\.[0-9a-f]{64}\.car\.zst$/, ".packed"));
+  await p.seed("100", big("100"));
+  const first = (await p.run()).pending!;
+
+  // The node may still return to the release before this one.
+  let uptime = 3599;
+  t.mock.method(process, "uptime", () => uptime);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  uptime = 3600;
+  const releases = join(p.root, "releases");
+  await mkdir(releases);
+  await writeFile(join(releases, "pending"), "0.1.999");
+  process.env.MINING_RELEASES = releases;
+  t.after(() => delete process.env.MINING_RELEASES);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  await rm(join(releases, "pending"));
+
+  Object.assign(p.cfg, { garbageCollection: { packCars: false } });
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+  assert.ok(!existsSync(join(p.dir, "out", "pinal-county.car")));
+
+  // The merge is taken over without unpacking anything.
+  p.atlas.setPrStatus(first.pr, "merged");
+  const merged = await p.compact();
+  assert.equal(merged.last?.cid, first.cid);
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+
+  // A build that dies has unpacked its base. The next one goes on from there.
+  await p.seed("200", big("200"));
+  p.faults.crashAt = "hash+";
+  await p.run();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+  delete p.faults.crashAt;
+
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await p.car(), big("100") + "," + big("200"));
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+  await p.compact();
+  assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
+});
+
+test("a CAR whose upload failed is not packed", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=" + "value".repeat(100_000));
+  p.network.offline = true;
+  const failed = await p.run();
+  assert.ok(failed.error);
+  t.mock.method(process, "uptime", () => 9999);
+  await p.compact();
+  assert.deepEqual(await carNames(p.dir), [failed.lastBuild!.cid]);
+});

@@ -438,6 +438,8 @@ const gcLimits = z.strictObject({
 const garbageCollection = z.strictObject({
   enabled: z.boolean().default(true),
   dryRun: z.boolean().default(false),
+  // Keep CARs that were uploaded compressed until a build needs them.
+  packCars: z.boolean().default(true),
   schedule: z
     .string()
     .refine(validCron, "Invalid cron expression")
