@@ -59,7 +59,9 @@ export function permit(
     // other sites of a provider group; wait outside the queue if that matters.
     return { state, wait: Math.min(100, Math.min(...leases) - now) };
   state.count++;
-  const gap = (state.gap ??= p.minGapMs);
+  state.gap ??= p.minGapMs;
+  if (p.fixedGap) state.gap = Math.max(state.gap, p.minGapMs);
+  const gap = state.gap;
   state.next = Math.max(
     now + gap,
     state.count >= cap ? (day + 1) * 86400000 : 0,
