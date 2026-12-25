@@ -104,10 +104,19 @@ async function setup(
       migratedAt: opts.migrated === false ? null : 1,
     })
     .run();
-  const artifacts = createArtifactStore(cfg.storage);
+  const store = createArtifactStore(cfg.storage);
   const node = {
     ownedChecks: Infinity,
     joins: 0,
+    mostPuts: 0,
+  };
+  let puts = 0;
+  const artifacts: typeof store = {
+    ...store,
+    putAssembledArchive: async (...args) => {
+      node.mostPuts = Math.max(node.mostPuts, ++puts);
+      return store.putAssembledArchive(...args).finally(() => puts--);
+    },
   };
   const cli: Cli = async (args, timeoutMs, env) => {
     assert.deepEqual(args.slice(0, 2), ["prepare", "assemble"]);
@@ -1373,6 +1382,7 @@ test("DatasetAssembler verifies and commits 100 and 101 record assemblies cleanl
     await s.drain();
     assert.equal((await s.status())?.phase, "done", `count=${total}`);
     assert.equal(s.node.joins, 1, `count=${total}`);
+    assert.equal(s.node.mostPuts, 25, "a page is stored at once");
     assert.equal(s.joined().length, total, `count=${total}`);
     assert.deepEqual(
       s.joined().map((r) => r.recordKey),

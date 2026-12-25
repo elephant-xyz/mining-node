@@ -409,8 +409,7 @@ test(
     }
     // The work goes on, and so do the passes.
     const later = await n.calls(RECONCILE);
-    await wait(500);
-    assert.ok((await n.calls(RECONCILE)) > later);
+    while ((await n.calls(RECONCILE)) === later) await wait(20);
   },
 );
 

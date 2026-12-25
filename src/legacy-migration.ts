@@ -306,6 +306,7 @@ function buildSourceOverride(
     .map((e) => e.config.pacing.dailyCap)
     .filter((x): x is number => x !== undefined);
   if (dailyCaps.length) pacing.dailyCap = Math.min(...dailyCaps);
+  if (matched.some((e) => e.config.pacing.fixedGap)) pacing.fixedGap = true;
   const groups = matched
     .map((e) => e.config.pacing.group)
     .filter(
