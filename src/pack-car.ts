@@ -71,6 +71,17 @@ async function* unpackedFrames(path: string) {
   }
 }
 
+/** Whether a CAR is compressed, by the CLI or by `pack`. */
+export async function isCompressed(path: string) {
+  const file = await open(path);
+  try {
+    const { buffer } = await file.read(Buffer.alloc(4), 0, 4, 0);
+    return buffer.readUInt32LE() === SKIPPED_FRAME;
+  } finally {
+    await file.close();
+  }
+}
+
 /** The size of a CAR, for a compressed one what it holds, to within 2 MB. */
 export async function carBytes(path: string) {
   const file = await open(path);

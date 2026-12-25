@@ -106,9 +106,18 @@ test("any other failure of the CLI is not run again", async (t) => {
   assert.equal((await calls()).length, 1);
 });
 
-test("a cancelled attempt starts no build", async () => {
-  const cli = keepFree(() => assert.fail("started"), {
-    signal: AbortSignal.abort(),
-  });
-  await assert.rejects(cli(["hash", "group"]), { name: "AbortError" });
+test("a cancelled attempt starts no build, also not without an option", async () => {
+  const attempt = new AbortController();
+  let calls = 0;
+  const cli = keepFree(
+    async () => {
+      calls++;
+      attempt.abort();
+      throw new Error("unexpected argument '--compress-car' found");
+    },
+    { signal: attempt.signal },
+  );
+  for (const _ of ["cancelled meanwhile", "cancelled before"])
+    await assert.rejects(cli(["hash", "group"]), { name: "AbortError" });
+  assert.equal(calls, 1);
 });

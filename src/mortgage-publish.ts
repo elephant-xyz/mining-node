@@ -166,10 +166,10 @@ export function keepFree(
   return async (args, ...rest) => {
     if (args[0] !== "hash" && args[0] !== "export-tables")
       return cli(args, ...rest);
-    signal?.throwIfAborted();
     let options = [["--keep-free", String(Math.ceil(reserveGB * 1e9))]];
     if (args[0] === "hash" && packCars) options.unshift(["--compress-car"]);
-    for (;;)
+    for (;;) {
+      signal?.throwIfAborted();
       try {
         const result = await cli([...args, ...options.flat()], ...rest);
         throwIfNoSpace(result.report);
@@ -182,6 +182,7 @@ export function keepFree(
         if (known.length === options.length) throw e;
         options = known;
       }
+    }
   };
 }
 

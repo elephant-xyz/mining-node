@@ -773,6 +773,18 @@ test("packCar leaves a CAR that the CLI has written compressed as it is", async 
     makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
   );
   assert.deepEqual(await readdir(cars), [`${cid}.car`]);
+
+  // A build of the same records leaves its base beside it.
+  await writeFile(join(cars, packed), compressed);
+  await packCar(work, cid, join(work, "none"), makeValidateCli(new Map()).cli);
+  assert.equal((await readdir(cars)).length, 2);
+  await packCar(
+    work,
+    cid,
+    join(work, "none"),
+    makeValidateCli(new Map([[compressed.toString(), cid]])).cli,
+  );
+  assert.deepEqual(await readdir(cars), [`${cid}.car`]);
 });
 
 test("after a crash at any point of packing or unpacking a complete CAR is left and used", async (t) => {
