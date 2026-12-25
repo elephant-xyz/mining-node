@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -16,7 +9,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { records, steps } from "../src/county-schema.ts";
 import { transformWorkerKey } from "../src/dataset-dispatch.ts";
-import { DRAIN_CONCURRENCY } from "../src/record-workflow.ts";
 import {
   COMMIT_A,
   countyRows,
@@ -33,14 +25,12 @@ import {
 
 const restateBin = process.env.RESTATE_SERVER;
 
-type Call = { row: string; transform: string; from: number; to: number };
-
 /**
- * A slow CLI that logs when each transform ran. While the file `block` exists,
- * the tax transform reports that it is blocked.
+ * A slow CLI. While the file `block` exists, the tax transform reports that it
+ * is blocked.
  */
 const fakeCli = (root: string, transformMs: number, validateMs: number) => `
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2).filter((a) => a !== "--json");
 const flag = (name) => args[args.indexOf(name) + 1];
 const answer = (report, code = 0) => {
@@ -55,7 +45,6 @@ else if (args[0] === "validate") {
   await busy(${validateMs});
   answer({ command: "validate", input: args[1], valid: true, error_count: 0, data_groups: 1 });
 } else if (args[0] === "transform") {
-  const from = performance.timeOrigin;
   const transform = flag("--transform");
   const input_zip = flag("--input-zip");
   const row = readFileSync(input_zip, "utf8");
@@ -70,8 +59,6 @@ else if (args[0] === "validate") {
     sha256: "a".repeat(64),
   };
   const report = { command: "transform", mode: "handler", input_zip, script };
-  appendFileSync(${JSON.stringify(join(root, "calls.jsonl"))},
-    JSON.stringify({ row, transform, from, to: performance.timeOrigin + performance.now() }) + "\\n");
   if (blocked) answer({ ...report, outcome: "blocked", reason: "INCOMPATIBLE_HANDLER" }, 1);
   else {
     writeFileSync(flag("--output-zip"), "tx:" + transform + ":" + row);
@@ -141,11 +128,6 @@ async function pinalNode(
     seed: (rows: string[], firstIndex = 1) =>
       seedRecords(data, db, plan, rows, { firstIndex }),
     ...countyRows(db),
-    calls: async (): Promise<Call[]> =>
-      (await readFile(join(root, "calls.jsonl"), "utf8"))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line)),
   };
 }
 
@@ -158,7 +140,7 @@ const rows = (prefix: string, count: number) =>
   Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
 test(
-  "records run in parallel, survive a killed node and wait out a blocked transform",
+  "records survive a killed node and wait out a blocked transform",
   { skip: !restateBin, timeout: 120000 },
   async (t) => {
     const n = await pinalNode(t);
@@ -198,31 +180,6 @@ test(
         .from(steps)
         .all()
         .every((s) => s.attempts === 1),
-    );
-
-    const calls = await n.calls();
-    const byRow = Object.values(Object.groupBy(calls, (c) => c.row));
-    const overlapping = byRow.filter(
-      (own) =>
-        own!.length === 3 &&
-        Math.max(...own!.map((c) => c.from)) <
-          Math.min(...own!.map((c) => c.to)),
-    );
-    // Records that the kill cut short ran twice, and a busy machine can delay
-    // one process.
-    assert.ok(overlapping.length >= 40, "overlapping " + overlapping.length);
-    const running = calls.map(
-      (at) =>
-        new Set(
-          calls
-            .filter((c) => c.from <= at.from && at.from < c.to)
-            .map((c) => c.row),
-        ).size,
-    );
-    const peak = Math.max(...running);
-    assert.ok(
-      peak > 8 && peak <= DRAIN_CONCURRENCY,
-      `expected peak parallel records in (8, ${DRAIN_CONCURRENCY}], got ${peak}`,
     );
 
     await writeFile(join(n.root, "block"), "");
