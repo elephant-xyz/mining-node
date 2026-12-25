@@ -601,9 +601,11 @@ export function createArtifactStore(
       if (e instanceof MissingArtifact) return null;
       throw e;
     });
-    return (
-      stream && { kind: "storage", location, ...(await hashStream(stream)) }
-    );
+    if (!stream) return null;
+    const found = await hashStream(stream);
+    // Whoever stored it can have stopped or failed before this sync.
+    await fsyncDir(dirname(join(config.root, location)));
+    return { kind: "storage", location, ...found };
   }
 
   return {
