@@ -135,7 +135,7 @@ type Listing = { listed: boolean; stopped?: SiteStop };
 
 const LIST_CHUNK = 1000;
 // A turn hands back after this many rows or this long, whichever is first.
-const TURN_ROWS = 100;
+const TURN_ROWS = 300;
 const TURN_MS = 60_000;
 const PAUSE_CHECK_MS = 5_000;
 // How long a source goes from turn to turn before the fleet looks at it again.
@@ -605,7 +605,11 @@ export function sourceWorker(
                 const began = Date.now();
                 const stamp = () => now + (Date.now() - began);
                 const queue = [...waiting];
-                const active = new Map<number, Promise<FetchResult>>();
+                const active = new Map<number, Promise<void>>();
+                // Storing a ZIP takes as long as fetching it, so the next
+                // fetch does not wait for that. At most twice as many
+                // records are in work as the site allows fetches.
+                const atSite = new Set<number>();
                 let done = 0;
                 let batchStopped: SiteStop | undefined;
                 let batchHalted: string | undefined;
@@ -620,21 +624,31 @@ export function sourceWorker(
                     queue.length = 0;
                     return;
                   }
-                  while (active.size < width && queue.length) {
+                  while (
+                    atSite.size < width &&
+                    active.size < width * 2 &&
+                    queue.length
+                  ) {
                     const recordIndex = queue.shift()!;
+                    atSite.add(recordIndex);
+                    const downloaded = () => {
+                      atSite.delete(recordIndex);
+                      fill();
+                    };
                     active.set(
                       recordIndex,
-                      fetcher.fetchOne(
-                        { ...input, runId, recordIndex },
-                        { now: stamp, signal },
-                      ),
+                      fetcher
+                        .fetchOne(
+                          { ...input, runId, recordIndex },
+                          { now: stamp, signal, downloaded },
+                        )
+                        .then(settle),
                     );
                   }
                 };
-                fill();
-                while (active.size) {
-                  const one = await Promise.race(active.values());
+                const settle = (one: FetchResult) => {
                   active.delete(one.recordIndex);
+                  atSite.delete(one.recordIndex);
                   if (one.outcome === "fetched") done++;
                   else if (one.outcome === "halted") batchHalted = one.error;
                   else if (
@@ -644,7 +658,9 @@ export function sourceWorker(
                   )
                     batchStopped = one.stopped;
                   fill();
-                }
+                };
+                fill();
+                while (active.size) await Promise.race(active.values());
                 return {
                   fetched: done,
                   stopped: batchStopped,

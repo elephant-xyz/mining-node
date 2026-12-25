@@ -283,7 +283,10 @@ export function saveDownload(
 }
 
 export function createRecordFetcher(deps: FetchDeps) {
-  async function download(input: FetchInput): Promise<Download> {
+  async function download(
+    input: FetchInput,
+    downloaded?: () => void,
+  ): Promise<Download> {
     const { fips } = input.plan;
     const db = deps.db(fips);
     const request = db.select().from(requests).where(thisRequest(input)).get();
@@ -325,6 +328,7 @@ export function createRecordFetcher(deps: FetchDeps) {
             "see requests.last_error",
           );
         }
+        downloaded?.();
         try {
           const { archive } = await deps.artifacts.putSourceArchive(
             key,
@@ -343,7 +347,16 @@ export function createRecordFetcher(deps: FetchDeps) {
 
   async function fetchOne(
     input: FetchInput,
-    { now, signal }: { now: () => number; signal?: AbortSignal },
+    {
+      now,
+      signal,
+      downloaded,
+    }: {
+      now: () => number;
+      signal?: AbortSignal;
+      /** The site has answered, and only storing the ZIP is left. */
+      downloaded?: () => void;
+    },
   ): Promise<FetchResult> {
     const { c, sourceId, sourceProxy, recordIndex } = input;
     const halt = (e: unknown): FetchResult => ({
@@ -356,7 +369,7 @@ export function createRecordFetcher(deps: FetchDeps) {
     for (let attempt = 1; ; attempt++) {
       try {
         await deps.verify(c, sourceId, sourceProxy);
-        got = await download(input);
+        got = await download(input, downloaded);
         break;
       } catch (e) {
         if (

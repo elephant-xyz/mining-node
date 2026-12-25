@@ -102,7 +102,7 @@ test("shows what a source inherits", () => {
   assert.deepEqual(at("sources.a.pacing.minGapMs"), [null, 500]);
   assert.deepEqual(at("sources.a.pacing.dailyCap"), [null, null]);
   assert.deepEqual(at("sources.b.pacing.concurrency"), [null, 1]);
-  assert.deepEqual(at("sources.c.batchSize"), [null, 100]);
+  assert.deepEqual(at("sources.c.batchSize"), [null, 300]);
   assert.deepEqual(at("retryMs"), [null, 60000]);
   // A weekly schedule has no cron to change.
   assert.equal(
