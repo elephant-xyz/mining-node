@@ -765,6 +765,8 @@ The node does not estimate the space of a build. It passes `criticalWatermarkGB`
 
 The node builds up to six publication groups at once. Uploads have their own limit: one CAR below 5 GB and one larger CAR at a time, so a large upload never delays builds or small uploads. A top-level `publishConcurrency: <number>` changes only the number of builds, and `publishConcurrency: false` lifts both limits. A change applies without a restart.
 
+The node works on 16 downloads of a county at once. Most of that time a download waits for the disk, so a county with a long queue goes faster with more: set `recordConcurrency: <number>` in the county's file and `apply` it. `transformConcurrency` still limits the transforms of all counties together.
+
 ### Publishing from the previous CAR
 
 Define record keys once in `cli-configurations`, alongside the transforms in `states/<ST>/<County>/manifest.yaml`. In this example each parcel has one County record and one Tax record containing its tax history.

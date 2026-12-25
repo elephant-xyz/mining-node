@@ -405,6 +405,13 @@ const source = z
     pacing: countyPolicy
       .prefault({})
       .describe("How fast the county's sites are asked"),
+    // No default here: it would change every stored county on an upgrade.
+    recordConcurrency: z
+      .int()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Downloads of this county transformed at once, 16 if not set"),
     publish: publish
       .optional()
       .describe("When and how the county is published"),

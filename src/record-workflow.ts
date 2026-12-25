@@ -69,9 +69,15 @@ const MAX_RUNNING_RECORDS = 8;
 const MAX_TURNS = 500;
 const POLL_MS = 1000;
 const IDLE_MS = 60000;
-/** Concurrent records processed in-process inside one RecordFeeder/drain wave. */
+/**
+ * Records of one county in work at once inside a RecordFeeder/drain wave, if
+ * the county sets no `recordConcurrency`.
+ */
 export const DRAIN_CONCURRENCY = 16;
-/** Records processed per Restate turn before yielding and self-continuing. */
+/**
+ * Records processed per Restate turn before yielding and self-continuing, more
+ * if many are in work. Also the input ZIPs deleted in one batch.
+ */
 export const DRAIN_WAVE_RECORDS = 200;
 const MAX_DRAIN_TURNS = 100;
 
@@ -1071,8 +1077,8 @@ export function recordWorkflow(deps: Deps) {
  * Processes up to `maxRecords` ready records in-process using a bounded
  * concurrency pool, avoiding per-record Restate workflow overhead.
  * Crash recovery relies on SQLite (`records.runs`, `steps`, `publications`)
- * and idempotent `putTransformOutput` / `deleteInput`. Input ZIPs go at the end
- * of the wave, so that one database sync covers all of them.
+ * and idempotent `putTransformOutput` / `deleteInput`. Input ZIPs go in batches
+ * and at the end of the wave, so that one database sync covers many of them.
  */
 async function drainWave(
   deps: Deps,
@@ -1083,6 +1089,7 @@ async function drainWave(
   signal?: AbortSignal,
 ) {
   const { c, plan } = input;
+  const inWork = c.recordConcurrency ?? DRAIN_CONCURRENCY;
   const verify = () => deps.verify(c);
   const began = Date.now();
   const stamp = () => now + (Date.now() - began);
@@ -1186,9 +1193,11 @@ async function drainWave(
     // datasets never stall behind OCR either).
     const budget =
       lane === "fast" && laneCount.ocr > 0 && released.length < maxRecords
-        ? DRAIN_CONCURRENCY
+        ? inWork
         : maxRecords - laneStarted[lane];
-    return Math.min(DRAIN_CONCURRENCY - laneCount[lane], budget);
+    // Few OCR transforms run at once, so more records would only wait there.
+    const places = lane === "ocr" ? DRAIN_CONCURRENCY : inWork;
+    return Math.min(places - laneCount[lane], budget);
   };
 
   const fillLane = async (lane: DrainLane) => {
@@ -1232,7 +1241,7 @@ async function drainWave(
     // Again for the places that became free while it was picking.
     do {
       finished = false;
-      if (laneCount.ocr > 0 && released.length >= maxRecords)
+      if (released.length >= Math.min(maxRecords, DRAIN_WAVE_RECORDS))
         startDeleteBatch();
       for (const lane of lanes) await fillLane(lane);
     } while (finished);
@@ -1401,6 +1410,11 @@ export function recordFeeder(
           if (!started) return;
           const { c, plan, db } = started;
           let { idleUntil } = started;
+          // While the last ones of a wave finish, their places stay empty.
+          const waveRecords = Math.max(
+            DRAIN_WAVE_RECORDS,
+            12 * (c.recordConcurrency ?? 0),
+          );
           let totalProcessed = 0;
           let stop = false;
           let turn = 0;
@@ -1413,26 +1427,19 @@ export function recordFeeder(
                 db,
                 { c, plan },
                 now,
-                DRAIN_WAVE_RECORDS - totalProcessed,
+                waveRecords - totalProcessed,
                 signal,
               ),
             );
             totalProcessed += wave.processed;
             stop = wave.stop;
             if (wave.processed > 0) idleUntil = now + IDLE_MS;
-            if (
-              stop ||
-              totalProcessed >= DRAIN_WAVE_RECORDS ||
-              now >= idleUntil
-            )
+            if (stop || totalProcessed >= waveRecords || now >= idleUntil)
               break;
             await ctx.sleep(POLL_MS);
           }
           ctx.set("idleUntil", idleUntil);
-          if (
-            stop ||
-            (totalProcessed < DRAIN_WAVE_RECORDS && turn < MAX_DRAIN_TURNS)
-          )
+          if (stop || (totalProcessed < waveRecords && turn < MAX_DRAIN_TURNS))
             return;
           ctx.set("resumeSent", await ctx.date.now());
           ctx.objectSendClient(self, ctx.key).drain({ c, plan, resumed: true });

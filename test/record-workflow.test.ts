@@ -66,13 +66,18 @@ async function pinal(
   hooks?: HarnessHooks,
   nodeConfig?: Record<string, unknown>,
   cliVersion?: string,
+  countyConfig?: Record<string, unknown>,
 ) {
   const plan = pinalPlan(COMMIT_A);
   const root = await tmpRoot(t, "record-workflow-");
   const { c, h, ownerFile, runtime } = await setupSharedNode(
     root,
     "pinal",
-    { ...pinalConfig(join(root, "unused.csv")), retryMs: 1000 },
+    {
+      ...pinalConfig(join(root, "unused.csv")),
+      retryMs: 1000,
+      ...countyConfig,
+    },
     cli,
     hooks,
     undefined,
@@ -1285,6 +1290,72 @@ test("RecordFeeder/drain syncs the database once per wave, after storing results
     assert.equal(existsSync(n.zip(id)), false);
   }
   assert.equal(existsSync(n.zip(kept)), true);
+});
+
+test("recordConcurrency sets how many records of a county are in work", async (t) => {
+  for (const [recordConcurrency, expected] of [
+    [undefined, DRAIN_CONCURRENCY],
+    [40, 40],
+  ]) {
+    const rows = new Set<string>();
+    const all = Promise.withResolvers<void>();
+    const { cli } = transformCli(async (_transform, row) => {
+      rows.add(row);
+      if (rows.size === expected) all.resolve();
+      await all.promise;
+      // Time for one too many to show up.
+      if (rows.size === expected) await new Promise((r) => setTimeout(r, 200));
+      most ||= rows.size;
+    });
+    let most = 0;
+    const n = await pinal(t, cli, undefined, undefined, undefined, {
+      recordConcurrency,
+    });
+    await n.seed(Array.from({ length: 50 }, (_, i) => "P-" + i));
+    await n.drain();
+    assert.equal(most, expected);
+    assert.equal(n.outputs("Tax").length, 50);
+  }
+});
+
+test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after a sync that follows its stored results", async (t) => {
+  const total = 2 * DRAIN_WAVE_RECORDS + 20;
+  const durable = new Set<string>();
+  let ids: string[] = [];
+  let completed: string[] = [];
+  const gone = () => ids.filter((id) => !existsSync(n.zip(id)));
+  let goneMidWave = 0;
+  const { cli } = transformCli((_transform, row) => {
+    if (row === "P-" + (total - 1)) goneMidWave = gone().length;
+  });
+  const n = await pinal(t, cli, undefined, undefined, undefined, {
+    recordConcurrency: 64,
+  });
+  ids = await n.seed(Array.from({ length: total }, (_, i) => "P-" + i));
+  let syncs = 0;
+  watchSyncs(
+    t,
+    () => {
+      for (const id of completed) durable.add(id);
+      syncs++;
+    },
+    () => {
+      for (const id of gone()) assert.ok(durable.has(id), id);
+      completed = ids.filter((id) =>
+        ["county", "tax", "sales_history"].every(
+          (transform) => n.step(id, transform).status === "completed",
+        ),
+      );
+    },
+  );
+
+  await n.drain();
+
+  assert.equal(n.outputs("Tax").length, total, "all in one wave");
+  assert.ok(goneMidWave >= DRAIN_WAVE_RECORDS / 2, `${goneMidWave} deleted`);
+  assert.ok(syncs >= 2);
+  for (const id of gone()) assert.ok(durable.has(id), id);
+  assert.equal(gone().length, total);
 });
 
 test("RecordFeeder/drain ends no wave while its deletions still run, even if one of them breaks", async (t) => {

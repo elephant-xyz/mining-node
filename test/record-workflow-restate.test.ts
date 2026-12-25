@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -70,7 +71,11 @@ else if (args[0] === "validate") {
 /** A node in its own process, so it can be killed like in a power cut. */
 async function pinalNode(
   t: TestContext,
-  { transformMs = 300, validateMs = 60 } = {},
+  { transformMs = 300, validateMs = 60, ...countyConfig } = {} as {
+    transformMs?: number;
+    validateMs?: number;
+    recordConcurrency?: number;
+  },
 ) {
   const plan = pinalPlan(COMMIT_A);
   // startRestate removes it once the server has stopped.
@@ -93,7 +98,12 @@ async function pinalNode(
       platform: false,
       storage: { provider: "filesystem", root: data },
       counties: {
-        pinal: { enabled: true, owner: "studio", ...pinalConfig(list) },
+        pinal: {
+          enabled: true,
+          owner: "studio",
+          ...pinalConfig(list),
+          ...countyConfig,
+        },
       },
     }),
   );
@@ -109,6 +119,7 @@ async function pinalNode(
   const db = openMigratedCounty(t, data, plan);
   return {
     root,
+    data,
     ingress,
     db,
     kill,
@@ -218,5 +229,51 @@ test(
     await until("the resumed transform", () => n.outputs("Tax").length === 72);
     for (const group of Object.values(PINAL_GROUPS))
       checkOutputs(group, [...ids, ...later]);
+  },
+);
+
+test(
+  "a node killed while it deletes ZIPs mid-wave with many records in work loses and repeats no result",
+  { skip: !restateBin, timeout: 120000 },
+  async (t) => {
+    const total = 300;
+    const n = await pinalNode(t, {
+      transformMs: 0,
+      validateMs: 0,
+      recordConcurrency: 64,
+    });
+    const ids = await n.seed(rows("P", total));
+    const deleted = () =>
+      n.db
+        .select()
+        .from(records)
+        .where(eq(records.cleanupPhase, "deleted"))
+        .all().length;
+    const gone = () =>
+      ids.filter((id) => !existsSync(join(n.data, n.record(id).location)));
+    n.start();
+    await until("the first deletions", () => deleted() > 0);
+    await n.kill();
+    assert.ok(deleted() < 200, "killed within the first batch");
+    assert.ok(n.outputs("Tax").length < total, "killed mid-wave");
+    for (const id of gone())
+      for (const group of Object.values(PINAL_GROUPS)) {
+        const made = n
+          .outputs(group)
+          .find((o) => o.lineage.inputArchiveId === id);
+        assert.ok(made && existsSync(join(n.data, made.location)), id);
+      }
+
+    n.start();
+    await until("all ZIPs to be deleted", () => deleted() === total, 90);
+    for (const group of Object.values(PINAL_GROUPS))
+      assert.deepEqual(
+        n
+          .outputs(group)
+          .map((o) => o.lineage.inputArchiveId)
+          .sort(),
+        ids.toSorted(),
+      );
+    assert.equal(gone().length, total);
   },
 );
