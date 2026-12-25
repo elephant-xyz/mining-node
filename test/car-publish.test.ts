@@ -3337,7 +3337,7 @@ for (const during of ["validate", "upload"] as const)
     const started = [...p.commands];
     p.runtime.stop();
     p.release();
-    await assert.rejects(p.first, { name: "AbortError" });
+    await assert.rejects(p.first, /aborted/);
     assert.deepEqual(p.commands, started);
   });
 

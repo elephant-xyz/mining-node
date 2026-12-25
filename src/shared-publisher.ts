@@ -83,6 +83,7 @@ import {
   short,
   writeJson,
   type AtlasClient,
+  type Cli,
   type CountyPage,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
@@ -741,7 +742,7 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
-  /** The node is going down: no step starts another command or fails. */
+  /** The node goes down: no command starts any more, and no step fails. */
   stopping?: AbortSignal;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
@@ -749,6 +750,14 @@ export function sharedPublisher(deps: {
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
   let packing = false;
+  const resolveCli: ResolveCli = async () => {
+    const resolved = await deps.resolve();
+    const cli: Cli = async (...args) => {
+      deps.stopping?.throwIfAborted();
+      return resolved.cli(...args);
+    };
+    return { ...resolved, cli };
+  };
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
   const runUploadLimited: LimitUpload = (car, fn) =>
@@ -856,7 +865,6 @@ export function sharedPublisher(deps: {
     foreignCid?: string | null,
     cfg?: Config,
   ): Promise<Omit<FencedAssignment, "plan">> {
-    deps.stopping?.throwIfAborted();
     const resolved = await resolvePublisherConfig(
       assignment.county.fips,
       assignment.groupKey,
@@ -1271,7 +1279,7 @@ export function sharedPublisher(deps: {
           )
             return true;
           if (!base) {
-            const { cli } = await deps.resolve();
+            const { cli } = await resolveCli();
             const path = await localBaseline(
               work,
               newest.cid,
@@ -1310,10 +1318,7 @@ export function sharedPublisher(deps: {
       // very large CAR when something is actually going to be deleted.
       const confirm = async (download: boolean) => {
         if (last && !base) {
-          const pinned = pinnedCli(
-            (await deps.resolve()).cli,
-            plan.configCommit,
-          );
+          const pinned = pinnedCli((await resolveCli()).cli, plan.configCommit);
           const intact = !download && (await packedCarIntact(work, last.cid));
           const path = intact
             ? null
@@ -1364,18 +1369,13 @@ export function sharedPublisher(deps: {
   // Restate repeats a call when it loses the connection to this node, but the
   // work goes on here. So the repeat takes over the steps of the try before it,
   // running or finished. Only the last call of each publisher is kept.
-  type Call = {
-    id: string;
-    steps: Map<string, Promise<unknown>>;
-    /** After a restart the files in out/ may belong to another build. */
-    filesReady: boolean;
-  };
+  type Call = { id: string; steps: Map<string, Promise<unknown>> };
   const calls = new Map<string, Call>();
   function callOf(ctx: r.ObjectContext): Call {
     const { id } = ctx.request();
     let call = calls.get(ctx.key);
     if (call?.id !== id) {
-      call = { id, steps: new Map(), filesReady: false };
+      call = { id, steps: new Map() };
       calls.set(ctx.key, call);
     }
     return call;
@@ -1402,7 +1402,6 @@ export function sharedPublisher(deps: {
       fn: (catalog: SharedPublisherCatalog) => Promise<T>,
     ) =>
       withCatalog(work, expected, verificationSubset, async (catalog) => {
-        deps.stopping?.throwIfAborted();
         // Restate killed this one. The files in out/ may be of the next one.
         if (calls.get(key) !== call)
           throw new AssignmentAborted("Another call has started");
@@ -1560,7 +1559,7 @@ export function sharedPublisher(deps: {
             await checkCleanup(assignment);
             if (!garbageCollectionConfig(await deps.load()).packCars) return;
             if (!deps.mayPackCars?.()) return;
-            const { cli } = await deps.resolve();
+            const { cli } = await resolveCli();
             await packCar(
               work,
               cid,
@@ -2334,7 +2333,6 @@ export function sharedPublisher(deps: {
       const rebuiltCar = join(rebuiltDir, "base.car");
       return limit(() => {
         const build = async (catalog: SharedPublisherCatalog) => {
-          call.filesReady = false;
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
           const builds = catalog.carBuilds(
@@ -2405,10 +2403,9 @@ export function sharedPublisher(deps: {
               `Atlas now has a ${gKey} group (${publishedCid}) whose records are not in this node's newest CAR ${newest.cid}. Publishing it would drop them.`,
             );
 
-          const { cli, version } = await deps.resolve();
+          const { cli, version } = await resolveCli();
           const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
             reserveGB,
-            signal: deps.stopping,
           });
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
@@ -2825,7 +2822,6 @@ export function sharedPublisher(deps: {
                   );
               throw error;
             });
-          call.filesReady = true;
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
           if (base?.rebuilt && base.cid === baseCid)
@@ -3053,6 +3049,8 @@ export function sharedPublisher(deps: {
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
       runUploadLimited(buildStep.car, async () => {
+        // After a restart the files in out/ may belong to another build.
+        const filesReady = call.steps.has("build-snapshot");
         let update: Build | undefined;
         // A waiting CAR also takes outputs that came after the ingest above.
         let progress:
@@ -3082,9 +3080,7 @@ export function sharedPublisher(deps: {
                 const { pinCursor, ingestedWorks, activeSlots } =
                   catalog.readMeta();
                 progress = { pinCursor, ingestedWorks, activeSlots };
-                return (
-                  (update || !call.filesReady) && catalog.changedInputs() > 0
-                );
+                return (update || !filesReady) && catalog.changedInputs() > 0;
               },
             );
             // ponytail: the lane stands still while this builds. Let the next
@@ -3093,14 +3089,13 @@ export function sharedPublisher(deps: {
             // With nothing new it only exports the tables of the finished CAR
             // again. That needs no place among the builds, which can be taken
             // for an hour.
-            else if (!call.filesReady)
-              update = await buildSnapshot((fn) => fn());
+            else if (!filesReady) update = await buildSnapshot((fn) => fn());
           }
           const ready = update ?? buildStep;
           if (ready.action !== "ready-to-upload")
             return { ok: true as const, mined: undefined, update, progress };
           return await openCatalog(expectedProgress(s), async (catalog) => {
-            const { cli } = await deps.resolve();
+            const { cli } = await resolveCli();
             await uploadGroupArtifacts({
               context: county.county + "." + gKey,
               cli: pinnedCli(cli, plan.configCommit),
