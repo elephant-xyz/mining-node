@@ -1,11 +1,8 @@
 import { useMemo } from "react";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
 import { useLive } from "@/lib/live";
 
 /** County names to titles: "san-diego" to "San Diego, CA". */
@@ -25,29 +22,25 @@ export function CountySelect({
   value: string;
   onChange: (county: string) => void;
 }) {
-  const running = useLive("pipeline")?.counties.filter((c) => c.running) ?? [];
-  const items = [
-    { value: "", label: "All counties" },
-    ...running
-      .map((c) => ({ value: c.name, label: c.title }))
-      .toSorted((a, b) => a.label.localeCompare(b.label)),
-  ];
+  const counties =
+    useLive("pipeline")
+      // A link may lead here from a county that is stopped.
+      ?.counties.filter((c) => c.running || c.name === value)
+      .toSorted((a, b) => a.title.localeCompare(b.title)) ?? [];
   return (
-    <Select
-      items={items}
+    <NativeSelect
+      size="sm"
+      aria-label="County"
+      name="county"
       value={value}
-      onValueChange={(next) => onChange(next ?? "")}
+      onChange={(e) => onChange(e.target.value)}
     >
-      <SelectTrigger size="sm" aria-label="County">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {items.map((item) => (
-          <SelectItem key={item.value} value={item.value}>
-            {item.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+      <NativeSelectOption value="">All counties</NativeSelectOption>
+      {counties.map((c) => (
+        <NativeSelectOption key={c.name} value={c.name}>
+          {c.title}
+        </NativeSelectOption>
+      ))}
+    </NativeSelect>
   );
 }

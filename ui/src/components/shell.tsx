@@ -12,15 +12,9 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { NodeMenu } from "@/components/node-menu";
 import type { ShareDialog } from "@/components/share-dialog";
+import { NativeSelectOption } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import { useSession } from "@/lib/api";
 import { bytes, percent } from "@/lib/format";
@@ -333,30 +327,27 @@ function ThemeMenu() {
   );
   const Icon = THEMES.find(([value]) => value === chosen)?.[2] ?? MonitorIcon;
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
+    <label className="relative grid size-8 shrink-0 place-items-center rounded-md pointer-coarse:-my-1.5 pointer-coarse:-mr-3 pointer-coarse:size-11 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground has-focus-visible:outline-2 has-focus-visible:outline-current">
+      <Icon className="size-4" aria-hidden="true" />
+      <select
         aria-label="Theme"
-        className="grid size-8 shrink-0 place-items-center rounded-md pointer-coarse:-my-1.5 pointer-coarse:-mr-3 pointer-coarse:size-11 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current"
+        name="theme"
+        value={chosen}
+        onChange={({ target: { value } }) => {
+          if (value) localStorage.setItem("theme", value);
+          else localStorage.removeItem("theme");
+          dispatchEvent(new Event("theme"));
+        }}
+        // Only the icon shows. An iPhone zooms in on smaller letters.
+        className="absolute inset-0 w-full cursor-default appearance-none opacity-0 pointer-coarse:text-base"
       >
-        <Icon className="size-4" aria-hidden="true" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuRadioGroup
-          value={chosen}
-          onValueChange={(value: string) => {
-            if (value) localStorage.setItem("theme", value);
-            else localStorage.removeItem("theme");
-            dispatchEvent(new Event("theme"));
-          }}
-        >
-          {THEMES.map(([value, name]) => (
-            <DropdownMenuRadioItem key={value} value={value}>
-              {name}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+        {THEMES.map(([value, name]) => (
+          <NativeSelectOption key={value} value={value}>
+            {name}
+          </NativeSelectOption>
+        ))}
+      </select>
+    </label>
   );
 }
 

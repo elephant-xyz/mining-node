@@ -206,7 +206,7 @@ Warm neutrals, espresso ink and one green. All values, light and dark, live in `
 
 ## Elevation & Depth
 
-Flat. Pages use 1px lines and the step from `--background` to `--card`, no shadows but the shade at the edge of a wide table. Only what floats over the page (menu, select, chart readout) has a small shadow. A dialog has a hairline ring and a dimmed page behind it.
+Flat. Pages use 1px lines and the step from `--background` to `--card`, no shadows but the shade at the edge of a wide table. Only what floats over the page (the node's menu, chart readout) has a small shadow. A dialog has a hairline ring and a dimmed page behind it.
 
 ## Shapes
 
@@ -222,7 +222,7 @@ Outline, 28px high (`size="sm"`), with an icon if it helps. One filled button at
 
 ### Choice
 
-`Choice` shows a few options side by side, the selected one in `--accent`. For a long list use a select. Keep the value in the address with `useParam`, so a link and a reload show the same page.
+`Choice` shows a few options side by side, the selected one in `--accent`. For a long list use `NativeSelect`: the browser's own list suits a phone and a keyboard, and costs nothing. Keep the value in the address with `useParam`, so a link and a reload show the same page.
 
 ### Panel and Table
 
@@ -234,7 +234,7 @@ Outline, 28px high (`size="sm"`), with an icon if it helps. One filled button at
 
 ### Navigation
 
-One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on a phone the disk alone), share, theme. Whoever came by a share link sees no addresses and no Settings (`GUEST` in `lib/live.ts`). A new page goes into `PAGES` in `shell.tsx` and `load` in `App.tsx`. Counts in it are pills of one width.
+One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on a phone the disk alone), share, theme. Whoever came by a share link sees no addresses and no Settings (`GUEST` in `lib/live.ts`). A new page goes into `PAGES` in `shell.tsx` and in `App.tsx`. All pages come in one file; only the YAML editor and the share dialog load when they are opened. Counts in it are pills of one width.
 
 ### Track
 

@@ -1,19 +1,17 @@
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { ChevronDownIcon, CopyIcon, FileDownIcon, TvIcon } from "lucide-react";
 import { useRef } from "react";
 import { toast } from "sonner";
 import type { Addresses, Session } from "../../shared/contract.ts";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+  Dialog,
+  DialogPortal,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { api, useAsk } from "@/lib/api";
 import { useLive } from "@/lib/live";
-import { copy } from "@/lib/utils";
+import { cn, copy } from "@/lib/utils";
 
 const PLACES: [keyof Addresses, string][] = [
   ["here", "On the mining computer"],
@@ -23,6 +21,11 @@ const PLACES: [keyof Addresses, string][] = [
   ["tailnetIp", "Tailscale IP"],
   ["publicIp", "Public IP"],
 ];
+
+const ITEM =
+  "flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left pointer-coarse:min-h-11 hover:bg-muted focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring [&_svg]:size-4 [&_svg]:shrink-0";
+const LABEL = "px-1.5 py-1 text-xs font-medium text-muted-foreground";
+const LINE = "-mx-1 my-1";
 
 /** The one in the browser's address bar. */
 function used({ via, addresses }: Session): keyof Addresses | "link" {
@@ -44,17 +47,21 @@ export function NodeMenu() {
   const ip = addresses.publicIp ?? addresses.localIp;
   const { secure } = addresses;
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger className="flex h-8 shrink-0 items-center gap-1 rounded-md px-1 text-xs pointer-coarse:-my-1.5 pointer-coarse:h-11 max-xl:justify-center max-xl:pointer-coarse:-mx-2.75 max-xl:pointer-coarse:w-11 xl:min-w-32 xl:px-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current">
+    <Dialog>
+      <DialogTrigger className="flex h-8 shrink-0 items-center gap-1 rounded-md px-1 text-xs pointer-coarse:-my-1.5 pointer-coarse:h-11 max-xl:justify-center max-xl:pointer-coarse:-mx-2.75 max-xl:pointer-coarse:w-11 xl:min-w-32 xl:px-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current">
         <span className="sr-only">Addresses of this node</span>
         {ip ? <span className="max-xl:hidden">{ip}</span> : null}
         <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent className="w-80 max-w-[calc(100vw-1rem)]">
-        <DropdownMenuGroup>
-          <DropdownMenuLabel translate="no">
+      </DialogTrigger>
+      <DialogPortal>
+        {/* Under the node's name, and without a shade, unlike other dialogs. */}
+        <DialogPrimitive.Popup
+          data-slot="dialog-content"
+          className="fixed top-[calc(2.75rem+env(safe-area-inset-top))] left-[calc(1rem+env(safe-area-inset-left))] z-50 max-h-[calc(100dvh-3.25rem-env(safe-area-inset-top))] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-none"
+        >
+          <DialogTitle translate="no" className={LABEL}>
             {node?.id ?? "This node"}
-          </DropdownMenuLabel>
+          </DialogTitle>
           {PLACES.map(([key, name]) => {
             const text =
               key === "network" && location.protocol === "https:"
@@ -69,33 +76,30 @@ export function NodeMenu() {
               />
             ) : null;
           })}
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem render={<a href="/tv" />}>
-          <TvIcon aria-hidden="true" />
-          TV view
-        </DropdownMenuItem>
-        {secure && via !== "network" ? (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              // No `download`: a phone then offers to install it.
-              render={<a href="/api/miner.crt" />}
-              className="items-start"
-            >
-              <FileDownIcon className="mt-0.5" aria-hidden="true" />
-              <span>
-                Save certificate for phones and laptops
-                <span className="block text-xs text-pretty text-muted-foreground">
-                  A device that trusts it opens {secure} without a warning.
+          <hr className={LINE} />
+          <a href="/tv" className={ITEM}>
+            <TvIcon aria-hidden="true" />
+            TV view
+          </a>
+          {secure && via !== "network" ? (
+            <>
+              <hr className={LINE} />
+              {/* No `download`: a phone then offers to install it. */}
+              <a href="/api/miner.crt" className={cn(ITEM, "items-start")}>
+                <FileDownIcon className="mt-0.5" aria-hidden="true" />
+                <span>
+                  Save certificate for phones and laptops
+                  <span className="block text-xs text-pretty text-muted-foreground">
+                    A device that trusts it opens {secure} without a warning.
+                  </span>
                 </span>
-              </span>
-            </DropdownMenuItem>
-          </>
-        ) : null}
-        {via === "tailscale" ? null : <Others />}
-      </DropdownMenuContent>
-    </DropdownMenu>
+              </a>
+            </>
+          ) : null}
+          {via === "tailscale" ? null : <Others />}
+        </DialogPrimitive.Popup>
+      </DialogPortal>
+    </Dialog>
   );
 }
 
@@ -110,8 +114,9 @@ function Address({
 }) {
   const shown = useRef<HTMLSpanElement>(null);
   return (
-    <DropdownMenuItem
-      closeOnClick={false}
+    <button
+      type="button"
+      className={ITEM}
       onClick={() => {
         void copy(text, shown.current!).then((done) =>
           done ? toast.success(`Copied ${text}`) : toast.error("Not copied"),
@@ -137,7 +142,7 @@ function Address({
       </span>
       <CopyIcon className="text-muted-foreground" aria-hidden="true" />
       <span className="sr-only">Copy</span>
-    </DropdownMenuItem>
+    </button>
   );
 }
 
@@ -146,22 +151,20 @@ function Others() {
   const { data, error } = useAsk("nodes", api.nodes);
   return (
     <>
-      <DropdownMenuSeparator />
-      <DropdownMenuGroup>
-        <DropdownMenuLabel>Other nodes in this network</DropdownMenuLabel>
-        {data?.map(({ name, url }) => (
-          <DropdownMenuItem key={name} render={<a href={url} />}>
-            <span translate="no" className="truncate">
-              {name}
-            </span>
-          </DropdownMenuItem>
-        ))}
-        {data?.length ? null : (
-          <p role="status" className="px-1.5 pb-1 text-muted-foreground">
-            {data ? "None found" : error ? error.message : "Looking…"}
-          </p>
-        )}
-      </DropdownMenuGroup>
+      <hr className={LINE} />
+      <h3 className={LABEL}>Other nodes in this network</h3>
+      {data?.map(({ name, url }) => (
+        <a key={name} href={url} className={ITEM}>
+          <span translate="no" className="truncate">
+            {name}
+          </span>
+        </a>
+      ))}
+      {data?.length ? null : (
+        <p role="status" className="px-1.5 pb-1 text-muted-foreground">
+          {data ? "None found" : error ? error.message : "Looking…"}
+        </p>
+      )}
     </>
   );
 }
