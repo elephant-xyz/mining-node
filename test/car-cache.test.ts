@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import {
   lstat,
   mkdir,
@@ -35,6 +36,7 @@ import {
   pruneCars,
   requireBaseline,
 } from "../src/car-cache.ts";
+import { DamagedCar, readPacked } from "../src/pack-car.ts";
 import { NoSpace, type Cli } from "../src/mortgage-publish.ts";
 
 const sha = (body: string) => createHash("sha256").update(body).digest("hex");
@@ -802,13 +804,19 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   const packed = await readFile(path);
   const flipped = Buffer.from(packed);
   flipped[flipped.length >> 1] ^= 0xff;
-  // Without its checksum a frame can pass with other content.
-  const unchecked = Buffer.from(flipped.subarray(0, -4));
-  unchecked[4] &= ~4;
-  // The CAR is complete if only the checksum of zstd is cut off.
-  await writeFile(path, packed.subarray(0, -1));
-  assert.equal(await packedCarIntact(work, cid), true);
-  for (const bytes of [packed.subarray(0, -10), flipped, unchecked]) {
+  // Whole frames in another order, or without the last one, are valid zstd.
+  const second = 12 + packed.readUInt32LE(8);
+  const third = second + 12 + packed.readUInt32LE(second + 8);
+  const swapped = Buffer.concat([
+    packed.subarray(second, third),
+    packed.subarray(0, second),
+    packed.subarray(third),
+  ]);
+  const short = packed.subarray(0, third);
+  // The way a CAR would be packed without frames.
+  const plain = zstdCompressSync(body);
+  const damaged = [packed.subarray(0, -10), flipped, swapped, short, plain];
+  for (const bytes of damaged) {
     await writeFile(path, bytes);
     assert.equal(await packedCarIntact(work, cid), false);
     assert.equal(await localBaseline(work, cid, cli), null);
@@ -818,28 +826,45 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   }
 });
 
-test("a large CAR is packed in frames that can be read one by one", async (t) => {
-  const work = await makeWork(t, "frames");
+test("a CAR of any size is packed in frames that can be read one by one", async (t) => {
+  const MB = 2 ** 20;
   const cid = "baguframes";
-  const line = "parcel,2026\n";
-  const body = line.repeat(Math.ceil((2.5 * 2 ** 20) / line.length));
-  const { cli } = makeValidateCli(new Map([[body, cid]]));
-  await mkdir(join(work, "cars"));
-  await writeFile(join(work, "cars", `${cid}.car`), body);
-  await packCar(work, cid, join(work, "none"), cli);
-  const packed = await readFile(
-    join(work, "cars", `${cid}.${sha(cid + body)}.car.zst`),
-  );
-  const starts = [];
-  for (let at = 0; (at = packed.indexOf("28b52ffd", at, "hex")) >= 0; at += 4)
-    starts.push(at);
-  assert.equal(starts.length, 3);
-  // The header of each tells how large its piece is.
-  assert.equal(packed[starts[1] + 4] >> 5, 0b101);
-  assert.equal(packed.readUInt32LE(starts[1] + 5), 2 ** 20);
-  const second = zstdDecompressSync(packed.subarray(starts[1], starts[2]));
-  assert.equal(second.toString(), body.slice(2 ** 20, 2 * 2 ** 20));
-  assert.equal(zstdDecompressSync(packed).toString(), body);
+  const source = "parcel,2026\n".repeat(300_000);
+  for (const size of [1, MB - 1, MB, MB + 1, 2 * MB, 2.5 * MB]) {
+    const work = await makeWork(t, "frames");
+    // One byte alone does not get smaller, so the CAR is packed directly.
+    const body = source.slice(0, size);
+    const car = join(work, `${cid}.car`);
+    const to = join(work, "to.zst");
+    await writeFile(car, body);
+    const child = fork("src/pack-car.ts", ["pack", car, to]);
+    const [sha256] = await once(child, "message");
+    assert.equal(sha256, sha(cid + body));
+
+    const packed = await readFile(to);
+    let at = 0;
+    let read = "";
+    for (; at < packed.length; at += 12 + packed.readUInt32LE(at + 8)) {
+      assert.equal(packed.readUInt32LE(at), 0x184d2a50);
+      assert.equal(packed.readUInt32LE(at + 4), 4);
+      const end = at + 12 + packed.readUInt32LE(at + 8);
+      const piece = zstdDecompressSync(packed.subarray(at + 12, end));
+      assert.equal(piece.length, Math.min(MB, size - read.length));
+      read += piece;
+    }
+    assert.equal(at, packed.length);
+    assert.equal(read, body);
+
+    const out = join(work, "out.car");
+    const min = { path: out, minFreeBytes: 0 };
+    await readPacked({ cid, sha256, path: to }, min);
+    assert.equal(await readFile(out, "utf8"), body);
+    // Whatever is cut off at the end, it is noticed.
+    for (const cut of [1, 4, 5, packed.length - 12, packed.length]) {
+      await writeFile(to, packed.subarray(0, packed.length - cut));
+      await assert.rejects(readPacked({ cid, sha256, path: to }), DamagedCar);
+    }
+  }
 });
 
 test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just once", async (t) => {

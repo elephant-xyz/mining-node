@@ -3,13 +3,13 @@
 // every CAR back before a release that cannot read packed ones is started.
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { readdir, rename, rm, statfs, unlink } from "node:fs/promises";
+import { open, readdir, rename, rm, statfs, unlink } from "node:fs/promises";
 import { constants as os, setPriority } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { constants, createZstdDecompress, zstdCompress } from "node:zlib";
+import { constants, zstdCompress, zstdDecompress } from "node:zlib";
 import { fsyncDir } from "./artifact-store.ts";
 
 const CHUNK_BYTES = 1024 * 1024;
@@ -18,6 +18,57 @@ const DISK_RECHECK_BYTES = 16 * CHUNK_BYTES;
 export const PACK_MIN_FREE_BYTES = 2e9;
 
 const compress = promisify(zstdCompress);
+const decompress = promisify(zstdDecompress);
+
+// A packed CAR is a normal zstd file. Each 1 MB of the CAR is a frame of its own,
+// after a frame that zstd skips and that holds the length of the next one. So a
+// reader can unpack just the part it needs. It also needs no stream decoder: the
+// one of Node before 24.22 can lose the frames after the first ones.
+const SKIPPED_FRAME = 0x184d2a50;
+const FRAME_HEAD_BYTES = 12;
+
+function frameHead(length: number) {
+  const head = Buffer.alloc(FRAME_HEAD_BYTES);
+  head.writeUInt32LE(SKIPPED_FRAME, 0);
+  head.writeUInt32LE(4, 4);
+  head.writeUInt32LE(length, 8);
+  return head;
+}
+
+async function* unpackedFrames(path: string) {
+  const file = await open(path);
+  const read = async (length: number, at: number) => {
+    const { bytesRead, buffer } = await file.read(
+      Buffer.alloc(length),
+      0,
+      length,
+      at,
+    );
+    if (bytesRead && bytesRead < length)
+      throw new DamagedCar(`${path} ends inside a frame`);
+    return bytesRead ? buffer : null;
+  };
+  try {
+    let at = 0;
+    for (let head; (head = await read(FRAME_HEAD_BYTES, at));) {
+      const length = head.readUInt32LE(8);
+      const frame =
+        length <= 2 * CHUNK_BYTES && head.equals(frameHead(length))
+          ? await read(length, at + FRAME_HEAD_BYTES)
+          : null;
+      if (!frame) throw new DamagedCar(`${path} has no frame at ${at}`);
+      yield await decompress(frame, { maxOutputLength: CHUNK_BYTES }).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ZSTD_error_memory_allocation") throw error;
+          throw new DamagedCar(`${path}: ${error.message}`);
+        },
+      );
+      at += FRAME_HEAD_BYTES + length;
+    }
+  } finally {
+    await file.close();
+  }
+}
 
 export async function freeDiskBytes(dir: string): Promise<number> {
   const st = await statfs(dir);
@@ -77,30 +128,21 @@ export async function readPacked(
   to?: { path: string; minFreeBytes: number },
 ) {
   const hash = createHash("sha256").update(cid);
+  async function* body() {
+    const frames = unpackedFrames(path);
+    for await (const chunk of to
+      ? withFreeSpace(frames, dirname(to.path), to.minFreeBytes)
+      : frames) {
+      hash.update(chunk);
+      yield chunk;
+    }
+  }
   await pipeline(
-    createReadStream(path, { highWaterMark: CHUNK_BYTES }),
-    // The hash below tells whether the CAR is complete. Without this, Node 24.10
-    // and later versions disagree on a file that only lost its zstd checksum.
-    createZstdDecompress({
-      chunkSize: CHUNK_BYTES,
-      finishFlush: constants.ZSTD_e_continue,
-    }),
-    async function* (body: AsyncIterable<Buffer>) {
-      for await (const chunk of to
-        ? withFreeSpace(body, dirname(to.path), to.minFreeBytes)
-        : body) {
-        hash.update(chunk);
-        yield chunk;
-      }
-    },
+    body(),
     to
       ? createWriteStream(to.path, { flags: "wx", flush: true })
       : new Writable({ write: (_chunk, _encoding, done) => done() }),
-  ).catch((error: NodeJS.ErrnoException) => {
-    if (/^(ZSTD_|Z_)/.test(String(error.code)))
-      throw new DamagedCar(`${path}: ${error.message}`);
-    throw error;
-  });
+  );
   if (hash.digest("hex") !== sha256)
     throw new DamagedCar(`${path} does not hold the original CAR`);
 }
@@ -109,16 +151,15 @@ export async function readPacked(
 async function pack(car: string, path: string) {
   const cid = cachedCid(basename(car))!;
   const original = createHash("sha256").update(cid);
-  // Each piece is a frame of its own. Together they are still one zstd file, and
-  // a reader can unpack just the part it needs.
   async function* frames() {
     const pieces = createReadStream(car, { highWaterMark: CHUNK_BYTES });
     for await (const piece of pieces) {
       original.update(piece);
-      yield await compress(piece, {
+      const frame = await compress(piece, {
         pledgedSrcSize: piece.length,
         params: { [constants.ZSTD_c_checksumFlag]: 1 },
       });
+      yield Buffer.concat([frameHead(frame.length), frame]);
     }
   }
   await pipeline(
