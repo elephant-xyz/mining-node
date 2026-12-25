@@ -1140,7 +1140,6 @@ export function datasetAssembler(deps: {
                 };
                 let staged: StagedCommitItem[];
                 let consumed = false;
-                let storageFailed = false;
                 try {
                   const root =
                     job!.committedRecords % PAGE_SIZE === 0 &&
@@ -1217,19 +1216,13 @@ export function datasetAssembler(deps: {
                       // An interrupted attempt of this page may already have
                       // consumed the scratch ZIP into permanent storage before
                       // the DB transaction committed.
-                      const stored = await deps.artifacts
-                        .storedAssembledArchive({
+                      const stored =
+                        await deps.artifacts.storedAssembledArchive({
                           fips: plan.fips,
                           configCommit: joinedBy,
                           datasetId,
                           runId,
                           recordKey: rec.record_key,
-                        })
-                        .catch((e) => {
-                          storageFailed ||= !(
-                            e instanceof ArtifactIntegrityError
-                          );
-                          throw e;
                         });
                       if (!stored) throw e;
                       if (stored.sha256 !== rec.archive_sha256)
@@ -1256,8 +1249,11 @@ export function datasetAssembler(deps: {
                 } catch (e) {
                   if (e instanceof ArtifactIntegrityError)
                     return { permanentError: errText(e) };
-                  // Joining again would not repair the storage.
-                  if (storageFailed)
+                  // A failed shared sync, see roundFailed(): the ZIPs are there.
+                  if (
+                    (e as { errorKind?: string }).errorKind ===
+                    "dependency_unavailable"
+                  )
                     return { storageError: errText(e), consumed };
                   return { scratchError: errText(e), consumed };
                 }

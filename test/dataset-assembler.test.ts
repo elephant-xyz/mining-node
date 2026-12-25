@@ -113,11 +113,11 @@ async function setup(
     commitPages: 1 as number | undefined,
     joins: 0,
     mostPuts: 0,
-    /** ZIPs still get linked, but their folder cannot be synced. */
-    syncFails: false,
+    /** Thrown after a ZIP is linked, when its folder is synced. */
+    syncError: undefined as Error | undefined,
   };
   const synced = <T>(value: T) => {
-    if (node.syncFails) throw Error("fsync failed");
+    if (node.syncError) throw node.syncError;
     return value;
   };
   let puts = 0;
@@ -830,7 +830,9 @@ test("losing ownership while joined records are stored leaves none of them", asy
 
 test("stored ZIPs whose folder cannot be synced wait for the disk and are not joined again", async (t) => {
   const s = await setup(t);
-  s.node.syncFails = true;
+  s.node.syncError = Object.assign(Error("fsync failed"), {
+    errorKind: "dependency_unavailable",
+  });
   await s.start(1);
   await s.drain();
   await s.retryAfter(1000);
@@ -841,11 +843,22 @@ test("stored ZIPs whose folder cannot be synced wait for the disk and are not jo
     /fsync/,
   );
   assert.equal(s.joined().length, 0);
-  s.node.syncFails = false;
+  s.node.syncError = undefined;
   await s.retryAfter(8000);
   assert.equal((await s.status())?.phase, "done");
   assert.equal(s.joined().length, 1);
   assert.equal(s.node.joins, 1);
+});
+
+test("stored ZIPs that can never be read are joined again", async (t) => {
+  const s = await setup(t);
+  s.node.syncError = Error("EACCES");
+  await s.start(1);
+  await s.drain();
+  await s.retryAfter(1000);
+  await s.retryAfter(2000);
+  await s.retryAfter(1000); // the rebuild
+  assert.equal(s.node.joins, 2);
 });
 
 test("lost scratch files are rebuilt under the same run, waiting longer after a failed rebuild", async (t) => {

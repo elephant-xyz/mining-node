@@ -33,7 +33,10 @@ parentPort.on("message", (fds) => {
     // Not with fsyncSync(): if the drive refuses, that one does less and stays
     // silent, for the whole round. Then every file gets its own, as without us.
     for (const fd of disks.values())
-      if (fcntl(fd, F_FULLFSYNC) === -1) fds.forEach((each) => fsyncSync(each));
+      if (fcntl(fd, F_FULLFSYNC) === -1) {
+        fds.forEach((each) => fsyncSync(each));
+        break;
+      }
   } catch (e) {
     error = { message: e.message, code: e.code };
   }
