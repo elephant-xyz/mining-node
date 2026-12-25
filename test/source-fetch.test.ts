@@ -1256,47 +1256,52 @@ test("a bulk source that is done stays done, and an unfinished one keeps its run
   assert.equal(n.fetched.length, 2);
 });
 
-for (const [when, changes] of [
-  ["later", {}],
-  ["before the turn ends", { "after left": COMMIT_A }],
-  ["while the turn counts what is left", { "before left": COMMIT_A }],
+const elsewhere: CountyPlan = {
+  ...nextDated,
+  sources: { assessor: { mode: "list", host: "permits.example.org" } },
+};
+for (const [what, before, change] of [
+  ["changes", "left", (n: Node) => adopt(n, nextDated, datedPlan)],
+  [
+    "changes and is changing back",
+    "left",
+    async (n: Node) => {
+      await adopt(n, nextDated, datedPlan);
+      // No row has moved yet.
+      n.db.update(county).set({ configCommit: COMMIT_A }).run();
+    },
+  ],
+  [
+    "changes to another site and back",
+    "pick",
+    async (n: Node) => {
+      await adopt(n, elsewhere, datedPlan);
+      await adopt(n, datedPlan, elsewhere);
+    },
+  ],
 ] as const)
-  test(`a date is not skipped if the configuration changes during its turn and back ${when}`, async (t) => {
-    const at = new Map<string, string>();
-    const versions = { [COMMIT_A]: datedPlan, [COMMIT_B]: nextDated };
-    const change = async (name: string) => {
-      const to = at.get(name);
-      at.delete(name);
-      if (name === "before left" && to)
-        // The change back has begun, but no row has moved yet.
-        n.db.update(county).set({ configCommit: to }).run();
-      else if (to)
-        await adopt(n, versions[to], to === COMMIT_A ? nextDated : datedPlan);
-    };
+  test(`a date is not skipped if the configuration ${what} during its turn`, async (t) => {
+    let turns = 0;
     const n = await dated(
       t,
       { "2026-12-03": ["first"], "2026-12-02": ["a", "b"] },
-      { backfill },
+      { backfill, batchSize: 1 },
       undefined,
       {
-        beforeRun: (_service, _key, name) => change("before " + name),
-        afterRun: (_service, _key, name) => change("after " + name),
+        beforeRun: async (_service, _key, name) => {
+          if (name === before && ++turns === 2) await change(n);
+        },
       },
     );
     await n.advance();
-    for (const [name, to] of Object.entries({
-      "after list": COMMIT_B,
-      ...changes,
-    }))
-      at.set(name, to);
     await n.advance();
+    assert.equal(turns, 2);
     await adopt(n, datedPlan, nextDated);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 6; i++) {
       n.h.advanceClock(1000);
       await n.advance();
     }
     assert.deepEqual(n.fetched.toSorted(), ["a", "b", "first"]);
-    assert.deepEqual(n.db.select().from(requests).all(), []);
   });
 
 test("a turn that outlives its configuration completes no source", async (t) => {

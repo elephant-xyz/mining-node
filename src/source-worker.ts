@@ -107,6 +107,8 @@ export type SourceProgress = SourceWorkerStatus & {
    * rows that have a record are skipped.
    */
   relisting?: boolean;
+  /** When a change of the configuration last moved it. */
+  movedAt?: number;
 };
 
 /** Puts the newest day first, and days before `through` aside. */
@@ -296,10 +298,11 @@ function completeSource(
   { datasetId, configCommit, sources, transforms, assemble }: DatasetMeta,
   sourceId: string,
   now: number,
+  isCurrent: (db: Pick<CountyDb, "select">) => boolean,
 ) {
   return db.transaction(
     (tx) => {
-      if (!isCurrentVersion(tx, configCommit)) return false;
+      if (!isCurrent(tx)) return false;
       // A dataset added later may still wait for ZIPs that were deleted.
       const awaitsZip = tx
         .select({ one: sql`1` })
@@ -409,15 +412,18 @@ export function sourceWorker(
     );
     let hasProgress = false;
     /**
-     * A change of the configuration takes the requests of this version along,
-     * and the progress last. A turn that is still running must not take that
-     * for finished work, nor leave progress behind: a change back would go on
-     * from it.
+     * Whether no change of the configuration came in between, not even one that
+     * was taken back. Such a change moves the requests, and the progress last.
+     * The turn must not take that for finished work, nor save what it knew.
      */
-    const isCurrent = (db: Pick<CountyDb, "select">) =>
-      isCurrentVersion(db, configCommit) &&
-      (!hasProgress || !!db.select().from(sources).where(mine).get());
-    const saveProgress = async (then?: (db: CountyDb) => Promise<void>) => {
+    const isCurrent = (db: Pick<CountyDb, "select">) => {
+      const row = db.select().from(sources).where(mine).get();
+      return (
+        isCurrentVersion(db, configCommit) &&
+        (row ? row.progress.movedAt === s.movedAt : !hasProgress)
+      );
+    };
+    const saveProgress = async (newList?: Run) => {
       if (loaded)
         await ctx.run("save-progress", async () => {
           const { parked = [], ...rest } = s;
@@ -443,7 +449,7 @@ export function sourceWorker(
             },
             { behavior: "immediate" },
           );
-          if (saved) await then?.(db);
+          if (saved && newList) await dropOldLists(db, newList);
         });
       hasProgress = loaded;
       ctx.set("status", s);
@@ -763,7 +769,7 @@ export function sourceWorker(
           const { datasetId } = meta;
           if (
             await step("source-complete", () =>
-              completeSource(deps.db(plan.fips), meta, sourceId, at),
+              completeSource(deps.db(plan.fips), meta, sourceId, at, isCurrent),
             )
           )
             deps.dispatchAssembly(ctx, { c, plan, datasetId });
@@ -933,7 +939,7 @@ export function sourceWorker(
           delete s.relisting;
           // Only now: until the new list is saved, the old one may come back
           // and must still have all its rows.
-          await saveProgress((db) => dropOldLists(db, run));
+          await saveProgress(run);
         }
         return await runStatic(s.list!, () => {
           s.listDone = true;

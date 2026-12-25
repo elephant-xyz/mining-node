@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { and, asc, eq, getTableName, inArray, max } from "drizzle-orm";
+import { setImmediate } from "node:timers/promises";
+import { and, asc, eq, getTableName, inArray, max, sql } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
@@ -302,7 +303,7 @@ function workUnder(db: CountyDb, commit: string) {
       .where(eq(sources.configCommit, commit))
       .orderBy(asc(sources.sourceId))
       .all()
-      .map(({ progress, sourceId }) => ({
+      .map(({ progress: { movedAt: _moved, ...progress }, sourceId }) => ({
         sourceId,
         progress: bare(progress),
       })),
@@ -1085,6 +1086,28 @@ test("work of the old version is refused before the first row moves", async (t) 
   halfway(db);
   const switched = adoptConfig(db, under(B), sacramento, 1);
   assert.equal(isCurrentVersion(db, A), false);
+  await switched;
+});
+
+test("a repeated switch keeps what a turn saves meanwhile", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  let done = false;
+  const switched = adoptConfig(db, sacramento, sacramento, 1).finally(
+    () => (done = true),
+  );
+  const saved = () =>
+    workUnder(db, A).sources.map(({ progress }) => progress.list);
+  let turn = 0;
+  for (; !done; turn++) {
+    const list = "list-" + turn;
+    db.update(sources)
+      .set({ progress: sql`json_set(progress, '$.list', ${list})` })
+      .run();
+    await setImmediate();
+    assert.deepEqual(new Set(saved()), new Set([list]));
+  }
+  assert.ok(turn > 5, `only ${turn} turns`);
   await switched;
 });
 

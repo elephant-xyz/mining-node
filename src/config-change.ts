@@ -262,24 +262,31 @@ async function moveSource(
   await moveRequests(move, sourceId, listsAgain ? undefined : from);
 
   if (!current) return;
-  const { expected, prepared } = current.progress;
-  const progress = {
-    ...(listsAgain
-      ? // Until all is listed once more, rows that have a record are skipped.
-        { sourceId, expected, prepared, relisting: true }
-      : current.progress),
-    mode,
-    host,
-    configCommit: to,
-  };
+  const moved = and(
+    eq(sources.sourceId, sourceId),
+    eq(sources.configCommit, to),
+  );
   db.transaction(
     (tx) => {
       keepOne(tx, sources, eq(sources.sourceId, sourceId), rows, current, to);
+      // Under the same version a turn may have saved more until now.
+      const { progress } = tx.select().from(sources).where(moved).get()!;
+      const { expected, prepared } = progress;
       tx.update(sources)
-        .set({ progress })
-        .where(
-          and(eq(sources.sourceId, sourceId), eq(sources.configCommit, to)),
-        )
+        .set({
+          progress: {
+            ...(listsAgain
+              ? // Until all is listed once more, rows that have a record are skipped.
+                { sourceId, expected, prepared, relisting: true }
+              : progress),
+            mode,
+            host,
+            configCommit: to,
+            // Tells a turn that is still running that its rows were moved.
+            ...(from !== to && { movedAt: now }),
+          },
+        })
+        .where(moved)
         .run();
     },
     { behavior: "immediate" },
