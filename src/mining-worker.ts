@@ -391,8 +391,8 @@ export function miningWorker(deps: {
             const next =
               result.again &&
               !!check &&
-              !deps.updating?.() &&
-              ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage)));
+              ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage))) &&
+              !deps.updating?.();
             if (next)
               ctx.genericSend({
                 service: "MiningWorker",

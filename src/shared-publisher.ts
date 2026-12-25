@@ -753,14 +753,6 @@ export function sharedPublisher(deps: {
     deps.limitPublish ? deps.limitPublish(fn) : fn();
   const runUploadLimited: LimitUpload = (car, fn) =>
     deps.limitUpload ? deps.limitUpload(car, fn) : fn();
-  async function working<T>(key: string, call: () => Promise<T>): Promise<T> {
-    deps.atWork?.add(key);
-    try {
-      return await call();
-    } finally {
-      deps.atWork?.delete(key);
-    }
-  }
   async function resolvePublisherConfig(
     fips: string,
     gKey: string,
@@ -1088,12 +1080,15 @@ export function sharedPublisher(deps: {
     deps.atlas ?? atlasClient({ ...publish, dryRun });
 
   /** Not before the migration, and not by itself while an update waits. */
-  const mayBegin = (ctx: r.ObjectContext, fips: string, byHand = false) =>
-    ctx.run(
+  async function mayBegin(ctx: r.ObjectContext, fips: string, byHand = false) {
+    const begins = await ctx.run(
       "county-migrated",
       async () =>
         (byHand || !deps.updating?.()) && deps.countyDbs.migrated(fips),
     );
+    if (begins) deps.atWork?.add(ctx.key);
+    return begins;
+  }
 
   const isPendingAhead = (
     catalogPending: { pr: string; cid: string } | undefined,
@@ -3382,11 +3377,10 @@ export function sharedPublisher(deps: {
         ): Promise<void> => {
           let again = false;
           try {
-            const result = await working(ctx.key, () =>
-              execute(ctx, input ?? {}),
-            );
+            const result = await execute(ctx, input ?? {});
             again = result.again;
           } finally {
+            deps.atWork?.delete(ctx.key);
             if (input?.fromFleet || again)
               deps.done?.(ctx, { pubKey: ctx.key, again });
           }
@@ -3399,8 +3393,9 @@ export function sharedPublisher(deps: {
           input: SharedCompactInput,
         ): Promise<void> => {
           try {
-            await working(ctx.key, () => compactGroup(ctx, input ?? {}));
+            await compactGroup(ctx, input ?? {});
           } finally {
+            deps.atWork?.delete(ctx.key);
             if (input?.fromFleet)
               deps.compactDone?.(ctx, { pubKey: ctx.key, lease: input.lease });
           }
@@ -3411,11 +3406,18 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectContext,
           request: { dryRun?: boolean } | null,
         ): Promise<SharedPublisherStatus> => {
-          const result = await working(ctx.key, () =>
-            execute(ctx, {}, { forceDryRun: Boolean(request?.dryRun) }),
-          );
-          if (result.again) deps.done?.(ctx, { pubKey: ctx.key, again: true });
-          return result.status;
+          try {
+            const result = await execute(
+              ctx,
+              {},
+              { forceDryRun: Boolean(request?.dryRun) },
+            );
+            if (result.again)
+              deps.done?.(ctx, { pubKey: ctx.key, again: true });
+            return result.status;
+          } finally {
+            deps.atWork?.delete(ctx.key);
+          }
         },
       ),
     },

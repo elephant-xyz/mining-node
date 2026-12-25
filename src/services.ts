@@ -1259,10 +1259,9 @@ export function services(
               let publishing = await ctx.run(
                 "publishing",
                 async () =>
-                  publishersAtWork.size +
-                    publishLimiter.size() +
-                    uploadLanes.pending() >
-                  0,
+                  publishersAtWork.size > 0 ||
+                  publishLimiter.size() > 0 ||
+                  uploadLanes.pending() > 0,
               );
               let busy = false;
               for (const key of await ctx.stateKeys()) {
