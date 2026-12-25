@@ -1065,7 +1065,7 @@ test("an update waits three hours at most for a publisher", async (t) => {
   assert.equal(await fleet.reconcile(ctx), "9.9.9");
 });
 
-test("an update waits for a publisher that the fleet did not start, and no compaction begins meanwhile", async (t) => {
+test("an update waits for a publisher that the fleet did not start, and none begins meanwhile", async (t) => {
   const setup = await stagedUpdate(t);
   const { root, cfg, fleet, publisher, atlas, ctx } = setup;
   // A pass before the release is staged plans the counties.
@@ -1076,14 +1076,19 @@ test("an update waits for a publisher that the fleet did not start, and no compa
   for (const key of ctx.state.keys())
     if (key.startsWith("busy:cli:publish:")) ctx.clear(key);
   markCountyMigrated(root, "pinal", cfg);
-  const retry = fakeFleet("04021~county", {
-    "HarvestFleet/pinnedPlan": ctx.state.get("plan:pinal"),
-  });
-  retry.set("status", {
-    stage: "idle",
-    pinCursor: 0,
-    pending: { pr: "https://github.com/elephant-xyz/atlas/pull/1" },
-  });
+  const call = (key: string) => {
+    const made = fakeFleet(key, {
+      "HarvestFleet/pinnedPlan": ctx.state.get("plan:pinal"),
+    });
+    made.set("status", {
+      stage: "failed",
+      nextRetryAt: 1,
+      pinCursor: 0,
+      counts: {},
+      pending: { pr: "https://github.com/elephant-xyz/atlas/pull/1" },
+    });
+    return made;
+  };
   const asked = Promise.withResolvers<void>();
   const answer = Promise.withResolvers<"open">();
   let checks = 0;
@@ -1092,12 +1097,19 @@ test("an update waits for a publisher that the fleet did not start, and no compa
     asked.resolve();
     return answer.promise;
   };
-  const running = publisher.compact(retry, {});
+  const running = publisher.compact(call("04021~county"), {});
   await asked.promise;
   assert.equal(await fleet.reconcile(ctx), null);
   assert.equal(setup.draining(), false);
-  await publisher.compact(retry, {});
-  assert.equal(checks, 1);
+  for (const method of ["compact", "nudge"]) {
+    const next = call("04021~tax");
+    const before = structuredClone(next.state);
+    await publisher[method](next, { fromFleet: true });
+    assert.equal(checks, 1);
+    assert.deepEqual(next.state, before);
+  }
+  assert.equal(await fleet.reconcile(ctx), null);
+  assert.equal(setup.draining(), false);
   answer.resolve("open");
   await running;
   assert.equal(await fleet.reconcile(ctx), null);

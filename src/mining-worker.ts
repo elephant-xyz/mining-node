@@ -112,6 +112,8 @@ export function miningWorker(deps: {
   root: string;
   // Every tenth batch, whether the fleet's last checks let this worker go on.
   check?: (ctx: r.ObjectContext, c: County, stage: Stage) => Promise<boolean>;
+  /** Whether an update waits for this batch and nothing else. */
+  updating?: () => boolean;
   verify: (c: County) => Promise<void>;
   gate: (c: County) => Gate;
   resolve?: ResolveCli;
@@ -389,6 +391,7 @@ export function miningWorker(deps: {
             const next =
               result.again &&
               !!check &&
+              !deps.updating?.() &&
               ((turn + 1) % 10 !== 0 || (await check(ctx, c, stage)));
             if (next)
               ctx.genericSend({

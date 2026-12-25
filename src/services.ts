@@ -885,6 +885,7 @@ export function services(
         .status()) as FleetStatus | null;
       return continues(status, c, stage);
     },
+    updating: () => updating === "downloads",
     resolve: options?.resolve,
     atlas: options?.atlas,
     done: (ctx, result) =>
@@ -1248,15 +1249,20 @@ export function services(
               async () => (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
-              // From here on no compaction begins, so none can be missed below.
+              // From here on none begins that the check below could miss.
               updating ??= "publishers";
               const now = await ctx.date.now();
               const last = (await ctx.get<FleetStatus>("status"))?.update;
               update = { version, since: last?.since ?? now };
-              // Not every publisher has a mark: a failed one retries by itself.
+              // Not every publisher has a mark: some retry by themselves, and
+              // an operator can start one.
               let publishing = await ctx.run(
                 "publishing",
-                async () => publishersAtWork.size > 0,
+                async () =>
+                  publishersAtWork.size +
+                    publishLimiter.size() +
+                    uploadLanes.pending() >
+                  0,
               );
               let busy = false;
               for (const key of await ctx.stateKeys()) {

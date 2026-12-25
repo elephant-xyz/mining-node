@@ -741,7 +741,7 @@ export function sharedPublisher(deps: {
   limitUpload?: LimitUpload;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
-  /** Whether an update waits, so that no compaction should begin. */
+  /** Whether an update waits, so that no publish or compaction may begin. */
   updating?: () => boolean;
   /** The publishers with a call that has begun and not ended. */
   atWork?: Set<string>;
@@ -1087,8 +1087,13 @@ export function sharedPublisher(deps: {
   const getAtlas = (publish: FencedAssignment["publish"], dryRun: boolean) =>
     deps.atlas ?? atlasClient({ ...publish, dryRun });
 
-  const migrated = (ctx: r.ObjectContext, fips: string) =>
-    ctx.run("county-migrated", async () => deps.countyDbs.migrated(fips));
+  /** Not before the migration, and not by itself while an update waits. */
+  const mayBegin = (ctx: r.ObjectContext, fips: string, byHand = false) =>
+    ctx.run(
+      "county-migrated",
+      async () =>
+        (byHand || !deps.updating?.()) && deps.countyDbs.migrated(fips),
+    );
 
   const isPendingAhead = (
     catalogPending: { pr: string; cid: string } | undefined,
@@ -1465,13 +1470,7 @@ export function sharedPublisher(deps: {
   ): Promise<void> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = await ctx.get<PublisherState>("status");
-    if (!s) return;
-    // In one step, which the calls of earlier releases have too.
-    const begins = await ctx.run(
-      "county-migrated",
-      async () => !deps.updating?.() && deps.countyDbs.migrated(fips),
-    );
-    if (!begins) return;
+    if (!s || !(await mayBegin(ctx, fips))) return;
     const now = await ctx.date.now();
     const step = makeStep(ctx);
 
@@ -1571,7 +1570,7 @@ export function sharedPublisher(deps: {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = (await ctx.get<PublisherState>("status")) ?? emptyStatus(gKey);
     // Calls queued by the previous release arrive before the migration has run.
-    if (!(await migrated(ctx, fips)))
+    if (!(await mayBegin(ctx, fips, Boolean(manual))))
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
     const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
