@@ -1561,7 +1561,10 @@ export function services(
                   try {
                     // Else its rows stay under two versions, and no plan
                     // would find all of them.
-                    if (begun && !(await switchConfig(begun, existing?.plan)))
+                    if (
+                      begun &&
+                      !(await switchConfig(begun, existing?.plan, true))
+                    )
                       throw Error("the last switch has not ended yet");
                     const { cli } = await resolveSharedCli();
                     return {

@@ -1275,6 +1275,29 @@ test("a switch that was cut off ends before the old settings come back", async (
   assert.deepEqual(workUnder(db, A), before);
 });
 
+test("a switch that moved nothing yet is dropped when the old settings come back", async (t) => {
+  const { db, pass, tick, configure, plan } = await nodeWithNewConfig(t);
+  halfway(db);
+  db.$client.exec(`CREATE TRIGGER crash BEFORE UPDATE ON county
+    BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await pass()).county, /^config error: /);
+  db.$client.exec("DROP TRIGGER crash");
+
+  configure(1);
+  plan(sacramento);
+  tick(60001);
+  assert.equal((await pass()).pinned, A);
+  // Neither there nor back: another site would have reset its progress.
+  assert.deepEqual(
+    db
+      .select()
+      .from(sources)
+      .all()
+      .map(({ progress }) => progress.movedAt),
+    [undefined, undefined],
+  );
+});
+
 test("a long switch does not hold up the fleet, and nothing starts before it ends", async (t) => {
   if (!threadsMayWrite())
     return t.skip("this SQLite switches on the main thread");

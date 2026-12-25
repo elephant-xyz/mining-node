@@ -97,13 +97,24 @@ type SwitchInput = { root: string; plan: CountyPlan; previous?: CountyPlan };
  * Switches counties in the background, since a large one takes minutes. Each
  * has a thread of its own, or the downloads of all counties would wait for it.
  * Ask again with the same plan until it answers true; a failure is thrown once
- * and the next call starts over.
+ * and the next call starts over. With `begunOnly` it ends a switch to the plan,
+ * but starts none: nothing has moved before the county names the version.
  */
 export function configSwitcher(root: string) {
   const switching = new Map<string, { plan: string; done: Promise<true> }>();
-  return async (plan: CountyPlan, previous?: CountyPlan): Promise<boolean> => {
+  return async (
+    plan: CountyPlan,
+    previous?: CountyPlan,
+    begunOnly = false,
+  ): Promise<boolean> => {
     const { fips } = plan;
     if (!countyMigrated(root, fips)) return true;
+    if (begunOnly && !switching.has(fips)) {
+      const db = openCountyDb(root, fips);
+      const pinned = db.select().from(county).get()?.configCommit;
+      db.$client.close();
+      if (pinned !== plan.configCommit) return true;
+    }
     const wanted = JSON.stringify(plan);
     let job = switching.get(fips);
     if (job?.plan !== wanted) {
