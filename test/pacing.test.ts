@@ -758,6 +758,24 @@ test("a slot taken through Restate is free again once Restate says so", async (t
   assert.ok(performance.now() - begun >= 35);
 });
 
+test("the largest dailyCap means no cap, so no request waits to be counted", async (t) => {
+  const restate = fakeRestate(t);
+  const pacing = {
+    ...open,
+    concurrency: 6,
+    dailyCap: Number.MAX_SAFE_INTEGER,
+  };
+  const pacer = restate.pacer();
+  const gate = pacer.gate({ county: "a", site: "x", pacing }, ready);
+  const ids = await Promise.all(
+    Array.from({ length: 6 }, () => gate.acquire()),
+  );
+  assert.deepEqual(restate.writes(), []);
+  await gate.release(ids[0], 200);
+  await pacer.close();
+  assert.equal((await restate.site("x"))?.count, 6);
+});
+
 test("a request that cannot be counted is refused without using up a slot or the quota", async (t) => {
   const restate = fakeRestate(t);
   const pacing = { ...open, dailyCap: 1 };
