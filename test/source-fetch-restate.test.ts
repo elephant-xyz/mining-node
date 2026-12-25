@@ -303,6 +303,46 @@ test(
 );
 
 test(
+  "on real Restate, the node restarts soon after the last download ends, not at the next regular pass",
+  live,
+  async (t) => {
+    const n = await setup(t, 1, {});
+    n.settings.interval = 8000;
+    const { send } = process;
+    t.after(() => {
+      process.send = send;
+      delete process.env.MINING_RELEASES;
+    });
+    await n.startNode(fakeCli(ok));
+    const began = Date.now();
+    await n.finished();
+    while (!(await n.calls(SOURCE_DONE, "completed"))) await wait(20);
+    const upgrade = Promise.withResolvers<unknown>();
+    process.env.MINING_RELEASES = n.root;
+    process.send = (message: { upgrade?: string }) => {
+      if (message.upgrade) upgrade.resolve(message.upgrade);
+      return true;
+    };
+    await n.seed("NodeUpdater", "studio", {
+      platform: {
+        checkedAt: Date.now(),
+        checkId: platformCheckId(platformFeed()!),
+        result: "staged",
+        version: "9.9.9",
+      },
+    });
+    // A download of another source, which ends after the second regular pass.
+    const ends = began + 9500;
+    await n.seed("HarvestFleet", "studio", {
+      "busy:cli:source:other~list": ends,
+    });
+    assert.equal(await upgrade.promise, "9.9.9");
+    const late = Date.now() - ends;
+    assert.ok(late >= 0 && late < 4000, `${late} ms after the download`);
+  },
+);
+
+test(
   "on real Restate, a cooldown of the site holds a source that goes on by itself",
   live,
   async (t) => {

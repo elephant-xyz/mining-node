@@ -191,7 +191,17 @@ export async function start({
     } catch (e) {
       if (!stopped) console.error("Fleet reconcile failed", String(e));
     } finally {
-      if (!stopped) timer = setTimeout(poll, interval);
+      const due = Date.now() + interval;
+      // Only the answer to a poll restarts the node, but any pass can stop
+      // the downloads.
+      const next = () => {
+        if (runtime.downloadsStopped() || Date.now() >= due) void poll();
+        else sleep();
+      };
+      const sleep = () => {
+        if (!stopped) timer = setTimeout(next, Math.min(1000, interval));
+      };
+      sleep();
     }
   }
   void poll();

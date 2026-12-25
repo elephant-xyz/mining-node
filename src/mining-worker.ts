@@ -44,6 +44,8 @@ export type FleetStatus = {
   draining?: boolean;
   counties?: Record<string, string>;
   settings?: Record<string, string>;
+  /** The staged release and since when an update waits. */
+  update?: { version: string; since: number };
 };
 // Until the first reconcile there is nothing to stop for. A site hold stops
 // only network work; disabling or changing the county stops every stage.

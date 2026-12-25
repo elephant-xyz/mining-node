@@ -741,10 +741,22 @@ export function sharedPublisher(deps: {
   limitUpload?: LimitUpload;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
+  /** Whether an update waits, so that no compaction should begin. */
+  updating?: () => boolean;
+  /** The publishers with a call that has begun and not ended. */
+  atWork?: Set<string>;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
   let packing = false;
+  async function working<T>(key: string, call: () => Promise<T>): Promise<T> {
+    deps.atWork?.add(key);
+    try {
+      return await call();
+    } finally {
+      deps.atWork?.delete(key);
+    }
+  }
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
   const runUploadLimited: LimitUpload = (car, fn) =>
@@ -1491,6 +1503,7 @@ export function sharedPublisher(deps: {
     }
 
     const compacted = await step("compact-storage", async () => {
+      if (deps.updating?.()) return { ok: true as const };
       const gc = garbageCollectionConfig(await deps.load());
       if (!publicationStorage(gc).cleanBuildFiles) return { ok: true as const };
       if (!(await lstatOrNull(catalogDbPath(work))))
@@ -3365,7 +3378,9 @@ export function sharedPublisher(deps: {
         ): Promise<void> => {
           let again = false;
           try {
-            const result = await execute(ctx, input ?? {});
+            const result = await working(ctx.key, () =>
+              execute(ctx, input ?? {}),
+            );
             again = result.again;
           } finally {
             if (input?.fromFleet || again)
@@ -3380,7 +3395,7 @@ export function sharedPublisher(deps: {
           input: SharedCompactInput,
         ): Promise<void> => {
           try {
-            await compactGroup(ctx, input ?? {});
+            await working(ctx.key, () => compactGroup(ctx, input ?? {}));
           } finally {
             if (input?.fromFleet)
               deps.compactDone?.(ctx, { pubKey: ctx.key, lease: input.lease });
@@ -3392,10 +3407,8 @@ export function sharedPublisher(deps: {
           ctx: r.ObjectContext,
           request: { dryRun?: boolean } | null,
         ): Promise<SharedPublisherStatus> => {
-          const result = await execute(
-            ctx,
-            {},
-            { forceDryRun: Boolean(request?.dryRun) },
+          const result = await working(ctx.key, () =>
+            execute(ctx, {}, { forceDryRun: Boolean(request?.dryRun) }),
           );
           if (result.again) deps.done?.(ctx, { pubKey: ctx.key, again: true });
           return result.status;
