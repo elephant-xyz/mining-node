@@ -18,6 +18,8 @@ import { pipeline } from "../server/collect/pipeline.ts";
 import {
   countAll,
   countEnded,
+  lastHour,
+  newest,
   type Counts,
 } from "../server/collect/pipeline/counts.ts";
 import { readSources } from "../server/collect/pipeline/facts.ts";
@@ -258,6 +260,7 @@ test("counts every record once, across the past, the present and a restart", asy
       up: true,
       restateUp: true,
       startedAt: null,
+      update: null,
       draining: false,
       diskLevel: null,
       dashboard: "test",
@@ -280,6 +283,23 @@ test("counts every record once, across the past, the present and a restart", asy
   } finally {
     rmSync(own, { recursive: true });
   }
+});
+
+test("the last hour is known before the past is read", () => {
+  const { db, download, end } = database();
+  const now = Date.now();
+  for (const hours of [5, 2, 0.5, 0.1]) {
+    const at = now - hours * HOUR;
+    end(download(at), "property", at);
+  }
+  const { downloads, outputs } = lastHour(db, newest(db), now);
+  assert.deepEqual(
+    [downloads, outputs].map((rows) => rows.map((row) => row.n)),
+    [
+      [1, 1],
+      [1, 1],
+    ],
+  );
 });
 
 test("a data group that comes back is counted again, without an alarm", async (t) => {
@@ -402,7 +422,6 @@ test("tells when the work ends, what is paused and what needs a person", () => {
       ["county", { ten: 100, hour: 420 }],
       ["sales_history", { ten: 100, hour: 6000 }],
     ]),
-    measured: true,
     idleAt: new Map(),
     // Longer work is estimated by the day, not by the last ten minutes.
     paces: {
@@ -692,7 +711,6 @@ test("a join that waits only for failing downloads says so", () => {
         idleAt: new Map(),
         switching: false,
         finished: new Map(),
-        measured: true,
         verdict: "running",
       },
       Date.now(),

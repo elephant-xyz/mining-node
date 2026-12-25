@@ -85,8 +85,6 @@ export type Facts = {
   finished: ReadonlyMap<string, { ten: number; hour: number }>;
   /** When a data group last had nothing to do, or we began to look. */
   idleAt: ReadonlyMap<string, number>;
-  /** Whether `finished` covers the last hour. */
-  measured: boolean;
   /** What the node says about the county. */
   verdict: string | undefined;
 };
@@ -305,7 +303,7 @@ function heldBy(
 }
 
 function groupOf(
-  { plan, counts, active, finished, measured, paces, switching }: Facts,
+  { plan, counts, active, finished, paces, switching }: Facts,
   name: string,
   sources: readonly Source[],
   joins: readonly Join[],
@@ -393,8 +391,7 @@ function groupOf(
       retrying,
       active: own.reduce((n, { id }) => n + (active.get(id) ?? 0), 0),
       upstream,
-      perMinute:
-        measured && !switching ? (finished.get(key)?.ten ?? 0) / 10 : null,
+      perMinute: switching ? null : (finished.get(key)?.ten ?? 0) / 10,
       etaAt:
         rest < 1 || unknown
           ? null
@@ -411,7 +408,8 @@ function groupOf(
 const VERDICTS: Record<string, [County["health"], string]> = {
   "disk-pressure": ["waiting", "Paused until there is enough free disk space"],
   cooldown: ["waiting", "The site asked us to slow down"],
-  draining: ["waiting", "Finishing its work before an update"],
+  updating: ["waiting", "Finishing its work before an update"],
+  draining: ["waiting", "Finishing its downloads before new settings"],
   migrating: ["waiting", "Moving its records to a new format"],
   "switching to the new configuration": [
     "waiting",
@@ -485,7 +483,7 @@ export function healthOf(
     ({ key, transform: t }) =>
       t.waiting &&
       !t.active &&
-      facts?.measured &&
+      facts &&
       !facts.finished.get(key)?.hour &&
       // New work starts within a minute or two.
       now - (facts.idleAt.get(key) ?? 0) > 10 * MINUTE,

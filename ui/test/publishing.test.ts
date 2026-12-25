@@ -380,7 +380,8 @@ test("orders the queue and trusts GitHub about merges", () => {
     group("d", { ...due, stage: "failed", error: "No space", nextRetryAt: 5 }),
     group("e", { ...done, pending }, { outputs: 100 }),
     group("f", { ...done, pending: { ...pending, pr: pr + "8" } }),
-    group("g", done),
+    // Its file is compressed now, but was seen when it was built.
+    group("g", done, { carBytes: null }),
   ];
   const see = (draining: boolean) =>
     groupsOf({
@@ -391,7 +392,7 @@ test("orders the queue and trusts GitHub about merges", () => {
       pulls: new Map([
         [pr, { openedAt: T - HOUR, mergedAt: T - MINUTE, refused: false }],
       ]),
-      finished: [],
+      finished: [step({ kind: "built", id: "g", cid: "b", bytes: 900 })],
       now: T,
     });
   const groups = see(false);
@@ -413,6 +414,7 @@ test("orders the queue and trusts GitHub about merges", () => {
   );
   assert.deepEqual(groups[4]!.last, { at: T - MINUTE, records: 150, url: pr });
   assert.equal(groups[5]!.pr!.number, 78);
+  assert.equal(groups[6]!.car!.bytes, 900);
 });
 
 const step = (o: Partial<Finished>): Finished => ({
@@ -449,7 +451,13 @@ test("a file is one row, whatever has happened to it", () => {
 
 test("guesses when the line of builds ends", () => {
   const group = (id: string, phase: string, since: number | null = null) =>
-    ({ id, phase, since, newRecords: id === "empty" ? 0 : 5 }) as PublishGroup;
+    ({
+      id,
+      phase,
+      since,
+      newRecords: id === "empty" ? 0 : 5,
+      position: 1,
+    }) as PublishGroup;
   const finished = [
     step({ id: "a", ms: HOUR }),
     step({ id: "a", ms: 9 * HOUR }),
@@ -467,5 +475,9 @@ test("guesses when the line of builds ends", () => {
   assert.equal(buildsEnd(waiting, finished, 1, T), T + 6.5 * HOUR);
   assert.equal(buildsEnd(waiting, finished, 2, T), T + 3.25 * HOUR);
   assert.equal(buildsEnd(waiting, [], 1, T), null);
+  // It failed and is in line again; the other has to wait before that.
+  const again = group("c", "failed");
+  const later = { ...group("b", "failed"), position: null };
+  assert.equal(buildsEnd([again, later], finished, 1, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting.slice(0, 1), finished, 1, T), null);
 });

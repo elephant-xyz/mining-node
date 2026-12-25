@@ -108,6 +108,8 @@ test("shows what takes the space, again after a restart", async (t) => {
     join(root, "data/publish-shared/12105/tax/out/polk-tax.car"),
     join(root, "data/publish-shared/12105/tax/cars/bagu.car"),
   );
+  put("data/publish-shared/12105/tax/cars/bagc.0f.car.zst", "packed");
+  put("data/publish-shared/12105/tax/cars/.tmp-1.car.zst", "part");
   put(
     "data/prepare/polk-mortgage/mortgage/2026-01-02/prepared/1.zip",
     zip({ "page.html": noise }),
@@ -182,9 +184,10 @@ test("shows what takes the space, again after a restart", async (t) => {
     "system County databases polk  Database 1",
     // The document inside a .tar.gz inside the ZIP.
     "transform Transformed records polk mortgage PDF 1",
-    // Two names, one file.
-    "upload Built files polk tax CAR 1",
+    // Two names of one file, and one that the node has compressed.
+    "upload Built files polk tax CAR 2",
     "upload Publisher catalogs polk tax Database 1",
+    "upload Work in progress polk tax CAR 1",
   ]);
   const car = seen.parts.find(({ what }) => what === "Built files")!;
   assert.equal(car.bytes >= 300_000 && car.bytes < 320_000, true);

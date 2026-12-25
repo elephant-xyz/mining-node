@@ -88,6 +88,8 @@ export function rolesOf(
     if (args.includes(profile)) return plain("browser");
     if (/(^|\/)restate-server /.test(args) && args.includes(root))
       return plain("restate");
+    // It compresses finished files in a process of its own.
+    if (/\bsrc\/pack-car\.ts /.test(args)) return plain("node");
     // A child it is just starting still shows the node's own command.
     if (parent === APP)
       return plain(

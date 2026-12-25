@@ -161,6 +161,25 @@ export function rowsSince(db: DatabaseSync, from: Rows, to: Rows) {
   return { downloads, outputs };
 }
 
+/** What came in the last hour. New rows are at the end, so few are read. */
+export function lastHour(db: DatabaseSync, to: Rows, now: number) {
+  const older = (table: string, time: string, end: number) =>
+    Number(
+      db
+        .prepare(
+          `SELECT rowid AS id FROM ${table} NOT INDEXED
+           WHERE rowid <= ? AND ${time} < ? ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(end, now - HOUR)?.id ?? 0,
+    );
+  const from = {
+    steps: 0,
+    records: older("records", "registered_at", to.records),
+    publications: older("publications", "recorded_at", to.publications),
+  };
+  return rowsSince(db, from, to);
+}
+
 export function stepsSince(
   db: DatabaseSync,
   commit: string,

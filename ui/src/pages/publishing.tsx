@@ -64,7 +64,9 @@ function Content({ publishing }: { publishing: Publishing }) {
           </span>
         }
         active={queue("building", "reading")}
-        waiting={queue("queued")}
+        waiting={queue("queued", "failed").filter(
+          (g) => g.phase === "queued" || g.position !== null,
+        )}
         empty="Nothing is being built"
       />
       <Lane
@@ -131,7 +133,7 @@ function Lane({
                   ? "Getting ready"
                   : g.newRecords
                     ? `${count(g.newRecords)} new`
-                    : null}
+                    : "Nothing new"}
               </span>
             </li>
           ))}

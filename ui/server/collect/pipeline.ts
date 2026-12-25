@@ -19,6 +19,7 @@ import {
   downloadPoints,
   ENDED,
   endedPoints,
+  lastHour,
   newest,
   outputPoints,
   rowsSince,
@@ -70,7 +71,7 @@ type Track = {
   detailsAt: number;
   paces: Paces;
   switching: boolean;
-  /** The history knows its last hour. */
+  /** The history knows all of its past. */
   measured: boolean;
   /** When a data group last had nothing to do, or we began to look. */
   idleAt: Map<string, number>;
@@ -80,6 +81,7 @@ type Track = {
 type FleetStatus = {
   counties?: Record<string, string>;
   version?: string;
+  update?: { version: string };
   draining?: boolean;
 };
 type CollectorStatus = { diskPressure?: { level?: NodeState["diskLevel"] } };
@@ -111,6 +113,8 @@ const collect = Effect.gen(function* () {
   /** The last hour of the history, so that it is not asked again and again. */
   let recent: (Point & { county: string; part: string; at: number })[] = [];
   let writtenAt = 0;
+  /** Every county was looked at once. */
+  let complete = false;
   let downAt = 0;
   let day: { at: number; upload: number | null; publish: number | null } = {
     at: 0,
@@ -181,13 +185,14 @@ const collect = Effect.gen(function* () {
     if (answer?.version && !answer.draining) version = answer.version;
     // Until the update is done it says nothing about single counties.
     verdictOf = (county) =>
-      answer?.draining ? "draining" : answer?.counties?.[county];
+      answer?.draining ? "updating" : answer?.counties?.[county];
     yield* live.set("node", {
       id,
       version,
       up,
       restateUp,
       startedAt: worker?.startedAt ?? null,
+      update: answer?.update ? { version: answer.update.version } : null,
       draining: answer?.draining ?? false,
       diskLevel: disk?.diskPressure?.level ?? null,
       dashboard: env.version,
@@ -270,7 +275,7 @@ const collect = Effect.gen(function* () {
       settle(t, all, now);
     }
     anew(t);
-    yield* seed(t);
+    yield* seed(t, mark?.rows ?? rows);
     yield* readPaces(t, now);
     tracks.set(name, t);
     return t;
@@ -356,12 +361,22 @@ const collect = Effect.gen(function* () {
     for (const { county = "", part = "", at = Date.now(), ...rest } of points)
       recent.push({ ...rest, county, part, at: minuteOf(at) });
   };
-  /** Takes a county's last hour from the history. */
-  const seed = Effect.fnUntraced(function* (t: Track) {
+  /**
+   * Takes a county's last hour from the history. While that still learns the
+   * past, which can take minutes, the rows up to `end` say nearly the same:
+   * only the rejections are missing.
+   */
+  const seed = Effect.fnUntraced(function* (t: Track, end: Rows) {
     const county = t.county.name;
     const todo = yield* history.note(`backfill:${t.county.fips}`);
     t.measured = !todo || todo === "null";
     recent = recent.filter((p) => p.county !== county);
+    if (!t.measured) {
+      const found = lastHour(t.db, end, Date.now());
+      keep(downloadPoints(county, found.downloads));
+      keep(outputPoints(county, found.outputs));
+      return;
+    }
     for (const metrics of [["prepare"], FINISHED] as Metric[][]) {
       const { from, step, series } = yield* history.ask({
         metrics,
@@ -462,7 +477,7 @@ const collect = Effect.gen(function* () {
         });
         if (step) yield* Effect.sleep("100 millis");
         else {
-          yield* seed(t);
+          yield* seed(t, t.rows);
           day.at = 0;
         }
       }
@@ -519,7 +534,6 @@ const collect = Effect.gen(function* () {
   const show = Effect.gen(function* () {
     const now = Date.now();
     const { counties } = yield* fleet.settings;
-    const measured = [...tracks.values()].every((t) => t.measured);
     const byPart = Map.groupBy(
       recent.filter((p) => p.metric !== "prepare"),
       (p) => `${p.county}/${p.part}`,
@@ -536,7 +550,12 @@ const collect = Effect.gen(function* () {
           county,
           state.health !== "ok" || !county.settings.dataGroups
             ? state
-            : { health: "waiting", note: "Its progress cannot be read now" },
+            : {
+                health: "waiting",
+                note: complete
+                  ? "Its progress cannot be read now"
+                  : "Counting its records…",
+              },
         );
       }
       return countyOf(
@@ -570,7 +589,7 @@ const collect = Effect.gen(function* () {
       spark: number[],
       rest: Pick<StageTotal, "waiting" | "active">,
     ): StageTotal => ({
-      perMinute: measured ? Math.round(sum(spark.slice(-10))) / 10 : null,
+      perMinute: complete ? Math.round(sum(spark.slice(-10))) / 10 : null,
       lastDay: null,
       ...rest,
       spark,
@@ -579,11 +598,15 @@ const collect = Effect.gen(function* () {
       at: now,
       totals: {
         prepare: total(perMinute(downloads), {
-          waiting: sum(sources.map((s) => (s.total ?? s.done) - s.done)),
+          waiting: complete
+            ? sum(sources.map((s) => (s.total ?? s.done) - s.done))
+            : null,
           active: sum(sources.map((s) => s.active)),
         }),
         transform: total(perMinute([...byPart.values()].flat()), {
-          waiting: sum(transforms.map((t) => t.waiting + t.retrying)),
+          waiting: complete
+            ? sum(transforms.map((t) => t.waiting + t.retrying))
+            : null,
           active: sum(transforms.map((t) => t.active)),
         }),
         upload: {
@@ -609,7 +632,7 @@ const collect = Effect.gen(function* () {
         },
       },
       counties: views,
-      slow: measured
+      slow: complete
         ? slowOf(
             views.flatMap((view) => {
               const t = tracks.get(view.name);
@@ -693,8 +716,16 @@ const collect = Effect.gen(function* () {
     const ready: Track[] = [];
     for (const county of running) {
       const t = yield* alone(county, follow(county, up));
-      if (t) ready.push(t);
+      if (!t) continue;
+      ready.push(t);
+      // The first count of a large county takes seconds: show those that are
+      // done, and leave the page a moment to get them.
+      if (complete || !(yield* live.watched)) continue;
+      yield* alone(county, details(t, Date.now(), up));
+      yield* show;
+      yield* Effect.sleep("20 millis");
     }
+    complete = true;
     const now = Date.now();
     // With somebody looking, one county after another; else all, but less.
     const oldest = (at: "endedAt" | "detailsAt", age: number) =>

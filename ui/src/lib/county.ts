@@ -2,6 +2,7 @@
 import type {
   County,
   Group,
+  NodeState,
   PublishGroup,
   PublishPhase,
   Source,
@@ -63,7 +64,8 @@ export function summarize(county: County, publishing: PublishGroup[]) {
   const transform = sumTransforms(groups);
   const newRecords = add(publishing, (p) => p.newRecords);
   return {
-    prepared: add(sources, (s) => s.done),
+    /** Null while nothing about the county can be read. */
+    prepared: sources.length ? add(sources, (s) => s.done) : null,
     /** Null when a source walks through dates and nobody knows the end. */
     total:
       sources.length && lists.length === sources.length
@@ -104,6 +106,14 @@ export function standing(
       }
     : { health, note };
 }
+
+/** Why the node starts nothing new, or null. */
+export const updateNote = (node: NodeState | undefined) =>
+  node?.draining
+    ? "The node finishes its work and then restarts into a new release."
+    : node?.update
+      ? `Version ${node.update.version} is ready. The node finishes its uploads first and builds nothing new until it has restarted.`
+      : null;
 
 /** Every known record went through the transform. */
 export const isDone = ({ sources, groups }: County) =>

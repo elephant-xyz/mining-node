@@ -328,6 +328,7 @@ export function groupsOf({
       ? [k.doing.phase, k.doing.detail, k.doing.since]
       : idle;
     const failing = phase === "failed" || phase === "blocked";
+    const built = found("built", k.id, s?.lastBuild?.cid);
     const group: PublishGroup = {
       id: k.id,
       county: k.county,
@@ -360,9 +361,10 @@ export function groupsOf({
       last: current,
       car: s?.lastBuild
         ? {
-            bytes: k.carBytes,
+            // The node may have compressed the file since then.
+            bytes: k.carBytes ?? built?.bytes ?? null,
             records: s.lastBuild.slots,
-            at: found("built", k.id, s.lastBuild.cid)?.at ?? s.lastBuild.at,
+            at: built?.at ?? s.lastBuild.at,
           }
         : null,
     };
@@ -410,6 +412,9 @@ export function groupsOf({
   return groups.map((g) => g.result);
 }
 
+/** A failed group keeps its place, too. */
+const inBuildLine = (g: PublishGroup) =>
+  g.phase === "queued" || (g.phase === "failed" && g.position !== null);
 /**
  * When the last file in line would be built, if each takes as long as the last
  * one of its group. null: nothing waits, or no build has been timed yet.
@@ -424,7 +429,7 @@ export function buildsEnd(
   for (const { kind, id, ms } of finished)
     if (kind === "built" && ms !== null && !took.has(id)) took.set(id, ms);
   // Without new records a group only looks and lets the next one go.
-  const waiting = groups.filter((g) => g.phase === "queued" && g.newRecords);
+  const waiting = groups.filter((g) => inBuildLine(g) && g.newRecords);
   if (!waiting.length || !took.size) return null;
   const all = [...took.values()].toSorted((a, b) => a - b);
   const of = (g: PublishGroup) => took.get(g.id) ?? all[all.length >> 1]!;

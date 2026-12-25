@@ -113,14 +113,15 @@ export async function placesOf(
             const path = `${name}/${file}`;
             if (file === "hashed")
               flat.push(place(path, "Hashed files", "Other"));
-            else if (file === "tables" || file.startsWith("."))
-              small.push(place(path, "Work in progress", "Other"));
             else
               small.push(
                 place(
                   path,
-                  "Built files",
-                  file.endsWith(".car") ? "CAR" : "Other",
+                  file === "tables" || file.startsWith(".")
+                    ? "Work in progress"
+                    : "Built files",
+                  // The node compresses those that no build needs now.
+                  /\.car(\.zst)?$/.test(file) ? "CAR" : "Other",
                 ),
               );
           }

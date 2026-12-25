@@ -35,7 +35,9 @@ export type NodeState = {
   restateUp: boolean;
   /** When its process started; null when that is not known. */
   startedAt: Millis | null;
-  /** A new release waits for running work to finish. */
+  /** A new release waits for the uploads; nothing new is built until then. */
+  update: { version: string } | null;
+  /** The new release is next: all other work comes to an end, too. */
   draining: boolean;
   /** Free space holds mining back. */
   diskLevel: "normal" | "low" | "critical" | null;

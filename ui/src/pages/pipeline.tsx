@@ -125,7 +125,9 @@ function Heads({
         notes={[
           open
             ? `${open} of ${sources.length} open`
-            : `${sources.length} sources, all done`,
+            : sources.length
+              ? `${sources.length} sources, all done`
+              : null,
         ]}
       />
       <Head
@@ -331,6 +333,8 @@ const CountyRow = memo(function CountyRow({
   const { lead } = s;
   const { health, note } = standing(county, publishing);
   const id = `open-${county.name}`;
+  // Not while it is counted, or while it moves to a new configuration.
+  const known = county.sources.length > 0;
   const tracks: Record<Stage, ReactNode> = {
     source: (
       <Track
@@ -457,7 +461,7 @@ const CountyRow = memo(function CountyRow({
         <Cell
           open={open}
           stage="source"
-          figure={sourceCount(county.sources)}
+          figure={known ? sourceCount(county.sources) : count(null)}
           note={<span>{knownRecords(county.sources, s.total)}</span>}
           track={tracks.source}
         />
@@ -487,13 +491,15 @@ const CountyRow = memo(function CountyRow({
         <Cell
           open={open}
           stage="transform"
-          figure={count(finished(t))}
+          figure={count(known ? finished(t) : null)}
           aside={t.perMinute ? rate(t.perMinute) : null}
           note={
-            <>
-              <span>{short(t.waiting + t.retrying)} waiting</span>
-              {bad > 0 ? <Refused part={bad} of={finished(t)} /> : null}
-            </>
+            known ? (
+              <>
+                <span>{short(t.waiting + t.retrying)} waiting</span>
+                {bad > 0 ? <Refused part={bad} of={finished(t)} /> : null}
+              </>
+            ) : null
           }
           track={tracks.transform}
         />

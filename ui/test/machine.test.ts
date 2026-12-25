@@ -73,6 +73,7 @@ test("finds the node's processes by folder and ancestry", () => {
       [21, 20, `${cli} serve --threads 18`],
       [22, 21, "/Users/x/Library/Caches/elephant-cli/mac-ocr-53a --pages 1"],
       [23, 20, app], // forked, not yet the CLI
+      [26, 20, `/usr/local/bin/node ${root}/src/pack-car.ts pack a.car b`],
       [24, 20, "/usr/bin/python3 -u -c import camoucat"],
       [25, 24, "/Applications/Fox --headless"],
       [30, 1, `${root}/bin/restate-server -c ${root}/server.toml`],
@@ -93,6 +94,7 @@ test("finds the node's processes by folder and ancestry", () => {
       23: "cli",
       24: "browser",
       25: "browser",
+      26: "node",
       30: "restate",
       31: "browser",
       32: "browser",

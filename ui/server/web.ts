@@ -92,7 +92,10 @@ const at = (host: string, port: number, scheme = "http") =>
 
 /** The address on the mining computer itself. */
 const homeOf = (name: string | null, env: Env["Service"], open: boolean) =>
-  at(`${name ?? "miner"}.localhost`, open ? env.publicPort : env.port);
+  // `dev/attach.ts` takes any free port there, which nobody can open.
+  env.version === "attached"
+    ? ""
+    : at(`${name ?? "miner"}.localhost`, open ? env.publicPort : env.port);
 
 const view = HttpApiBuilder.group(
   api,

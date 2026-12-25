@@ -10,6 +10,7 @@ import {
   PHASE_NAMES,
   standing,
   summarize,
+  updateNote,
 } from "../lib/county.ts";
 import { bytes, hour, percent, rate, roughly, short } from "../lib/format.ts";
 import { compared, dayOf, pageOf } from "./numbers.ts";
@@ -211,12 +212,7 @@ function alarm(now: number) {
   icon(mark!, down ? (node ? "stop" : "waiting") : stop ? "stop" : "ok");
   text(
     say!,
-    down ||
-      (stop
-        ? stop.title
-        : node?.draining
-          ? "The node finishes its work and then restarts into a new release."
-          : "Nothing needs you"),
+    down || (stop ? stop.title : (updateNote(node) ?? "Nothing needs you")),
   );
   text(
     more!,

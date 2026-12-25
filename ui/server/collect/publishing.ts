@@ -108,7 +108,7 @@ export const publishing = Layer.effectDiscard(
     const outputs = new Map<string, number>();
     const cars = new Map<string, number>();
     let cursor: string | null = null;
-    /** The node updates itself and starts nothing new until then. */
+    /** An update of the node waits, and it starts nothing new until then. */
     let draining = false;
     let sent: { pid: number; at: number; bytes: number | null } | undefined;
     let searchedAt = 0; // All states, wherever Restate keeps them.
@@ -210,9 +210,10 @@ export const publishing = Layer.effectDiscard(
         const group = byKey.get(service_key);
         if (key === "publishCursor")
           cursor = String(JSON.parse(text)).replace("shared:", "");
-        else if (!service_key.includes("~"))
-          draining = Boolean(JSON.parse(text)?.draining);
-        else if (group && states.get(service_key)?.text !== text) {
+        else if (!service_key.includes("~")) {
+          const status = JSON.parse(text);
+          draining = Boolean(status?.draining || status?.update);
+        } else if (group && states.get(service_key)?.text !== text) {
           const status = parseStatus(text);
           states.set(service_key, { text, status });
           if (status) events.push(...eventsOfStatus(idOf(group), status));

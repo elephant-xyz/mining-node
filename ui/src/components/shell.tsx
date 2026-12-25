@@ -21,7 +21,7 @@ import { bytes, percent } from "@/lib/format";
 import { GUEST, useLink, useLive } from "@/lib/live";
 import { Link, useRouter } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import { isWorking } from "@/lib/county";
+import { isWorking, updateNote } from "@/lib/county";
 
 const PAGES = [
   ["/", "Pipeline"],
@@ -366,11 +366,9 @@ function Notice() {
           ? "The mining node is not running. These are its last numbers."
           : !node.up
             ? "The mining node is starting or has stopped. These are its last numbers."
-            : node.draining
-              ? "The node finishes its work and then restarts into a new release."
-              : node.diskLevel === "critical"
-                ? "Mining has stopped: the disk is almost full."
-                : null;
+            : node.diskLevel === "critical"
+              ? "Mining has stopped: the disk is almost full."
+              : updateNote(node);
   return (
     <div role="status">
       {text ? (
