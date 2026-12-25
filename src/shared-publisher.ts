@@ -1465,7 +1465,13 @@ export function sharedPublisher(deps: {
   ): Promise<void> {
     const { fips, groupKey: gKey } = parseKey(ctx.key);
     const s = await ctx.get<PublisherState>("status");
-    if (!s || !(await migrated(ctx, fips))) return;
+    if (!s) return;
+    // In one step, which the calls of earlier releases have too.
+    const begins = await ctx.run(
+      "county-migrated",
+      async () => !deps.updating?.() && deps.countyDbs.migrated(fips),
+    );
+    if (!begins) return;
     const now = await ctx.date.now();
     const step = makeStep(ctx);
 
@@ -1503,7 +1509,6 @@ export function sharedPublisher(deps: {
     }
 
     const compacted = await step("compact-storage", async () => {
-      if (deps.updating?.()) return { ok: true as const };
       const gc = garbageCollectionConfig(await deps.load());
       if (!publicationStorage(gc).cleanBuildFiles) return { ok: true as const };
       if (!(await lstatOrNull(catalogDbPath(work))))

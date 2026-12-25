@@ -181,7 +181,7 @@ export async function start({
         process.send?.("healthy");
         healthy = true;
       }
-      if (upgrade) process.send?.({ upgrade });
+      if (upgrade && !stopped) process.send?.({ upgrade });
       // Until the supervisor removes `pending`, it may still restore the
       // previous release, which knows only config.yaml.
       const releases = process.env.MINING_RELEASES;
@@ -194,12 +194,13 @@ export async function start({
       const due = Date.now() + interval;
       // Only the answer to a poll restarts the node, but any pass can stop
       // the downloads.
-      const next = () => {
-        if (runtime.downloadsStopped() || Date.now() >= due) void poll();
-        else sleep();
-      };
       const sleep = () => {
-        if (!stopped) timer = setTimeout(next, Math.min(1000, interval));
+        if (stopped) return;
+        timer = setTimeout(
+          () =>
+            runtime.downloadsStopped() || Date.now() >= due ? poll() : sleep(),
+          Math.min(1000, interval),
+        );
       };
       sleep();
     }

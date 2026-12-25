@@ -1001,7 +1001,8 @@ async function stagedUpdate(t: import("node:test").TestContext) {
   const { send } = process;
   t.after(() => void (process.send = send));
   process.send = () => true;
-  setup.pPlan.publicationIdentities = { County: ["parcel_identifier"] };
+  for (const plan of [setup.pPlan, setup.hPlan])
+    plan.publicationIdentities = { County: ["parcel_identifier"] };
   for (const c of Object.values(setup.cfg.counties)) c.publish!.dryRun = false;
   const ctx = fakeFleet("studio", {
     "NodeUpdater/platformStatus": {
@@ -1064,13 +1065,16 @@ test("an update waits three hours at most for a publisher", async (t) => {
   assert.equal(await fleet.reconcile(ctx), "9.9.9");
 });
 
-test("an update waits for the running step of a publisher that the fleet did not start", async (t) => {
+test("an update waits for a publisher that the fleet did not start, and no compaction begins meanwhile", async (t) => {
   const setup = await stagedUpdate(t);
-  const { root, cfg, fleet, publisher, atlas, ctx, lease } = setup;
-  // While the fleet waits for this one, it plans the counties.
-  ctx.set("busy:cli:publish:04021~tax", lease);
+  const { root, cfg, fleet, publisher, atlas, ctx } = setup;
+  // A pass before the release is staged plans the counties.
+  const { send } = process;
+  delete process.send;
   await fleet.reconcile(ctx);
-  ctx.clear("busy:cli:publish:04021~tax");
+  process.send = send;
+  for (const key of ctx.state.keys())
+    if (key.startsWith("busy:cli:publish:")) ctx.clear(key);
   markCountyMigrated(root, "pinal", cfg);
   const retry = fakeFleet("04021~county", {
     "HarvestFleet/pinnedPlan": ctx.state.get("plan:pinal"),
@@ -1082,7 +1086,9 @@ test("an update waits for the running step of a publisher that the fleet did not
   });
   const asked = Promise.withResolvers<void>();
   const answer = Promise.withResolvers<"open">();
+  let checks = 0;
   atlas.status = () => {
+    checks++;
     asked.resolve();
     return answer.promise;
   };
@@ -1090,6 +1096,8 @@ test("an update waits for the running step of a publisher that the fleet did not
   await asked.promise;
   assert.equal(await fleet.reconcile(ctx), null);
   assert.equal(setup.draining(), false);
+  await publisher.compact(retry, {});
+  assert.equal(checks, 1);
   answer.resolve("open");
   await running;
   assert.equal(await fleet.reconcile(ctx), null);

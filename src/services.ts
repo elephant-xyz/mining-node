@@ -1248,6 +1248,8 @@ export function services(
               async () => (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
+              // From here on no compaction begins, so none can be missed below.
+              updating ??= "publishers";
               const now = await ctx.date.now();
               const last = (await ctx.get<FleetStatus>("status"))?.update;
               update = { version, since: last?.since ?? now };
@@ -1715,7 +1717,9 @@ export function services(
           draining?: boolean;
         }>("status");
         const versionSettled =
-          lastFleet?.version === runningVersion && !lastFleet.draining;
+          !update &&
+          lastFleet?.version === runningVersion &&
+          !lastFleet.draining;
         if (versionSettled) {
           const REJECT_TTL_MS = 3_600_000;
           const TRANSIENT_DEFER_MS = 5 * 60_000;

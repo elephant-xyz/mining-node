@@ -314,7 +314,6 @@ test(
       delete process.env.MINING_RELEASES;
     });
     await n.startNode(fakeCli(ok));
-    const began = Date.now();
     await n.finished();
     while (!(await n.calls(SOURCE_DONE, "completed"))) await wait(20);
     const upgrade = Promise.withResolvers<unknown>();
@@ -331,14 +330,21 @@ test(
         version: "9.9.9",
       },
     });
-    // A download of another source, which ends after the second regular pass.
-    const ends = began + 9500;
+    // A download of another source, which ends during the wait for it.
     await n.seed("HarvestFleet", "studio", {
-      "busy:cli:source:other~list": ends,
+      "busy:cli:source:other~list": Date.now() + 60_000,
     });
+    const draining = async () => {
+      const url = n.settings.ingress + "/HarvestFleet/studio/status";
+      const res = await fetch(url, { method: "POST" });
+      return ((await res.json()) as { draining?: boolean } | null)?.draining;
+    };
+    while (!(await draining())) await wait(50);
+    await n.seed("HarvestFleet", "studio", {});
+    const ended = Date.now();
     assert.equal(await upgrade.promise, "9.9.9");
-    const late = Date.now() - ends;
-    assert.ok(late >= 0 && late < 4000, `${late} ms after the download`);
+    const late = Date.now() - ended;
+    assert.ok(late < 4000, `${late} ms after the download`);
   },
 );
 
