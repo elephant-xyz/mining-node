@@ -1081,11 +1081,14 @@ export function sharedPublisher(deps: {
 
   /** Not before the migration, and not by itself while an update waits. */
   async function mayBegin(ctx: r.ObjectContext, fips: string, byHand = false) {
-    const begins = await ctx.run(
-      "county-migrated",
-      async () =>
-        (byHand || !deps.updating?.()) && deps.countyDbs.migrated(fips),
-    );
+    const begins = await ctx.run("county-migrated", async () => {
+      if (!byHand && deps.updating?.()) return false;
+      if (!deps.countyDbs.migrated(fips)) return false;
+      // At once, so that no update can miss it.
+      deps.atWork?.add(ctx.key);
+      return true;
+    });
+    // A repeated call does not run the step above again.
     if (begins) deps.atWork?.add(ctx.key);
     return begins;
   }
@@ -3041,7 +3044,9 @@ export function sharedPublisher(deps: {
           | undefined;
         try {
           if (buildStep.newest) {
-            const waited = Date.now() - buildStep.builtAt >= UPDATE_WAITING_MS;
+            const waited =
+              !deps.updating?.() &&
+              Date.now() - buildStep.builtAt >= UPDATE_WAITING_MS;
             const mayBuild = await openCatalog(
               expectedProgress(s),
               async (catalog) => {
