@@ -21,7 +21,7 @@ parentPort.on("message", (fds) => {
   try {
     const disks = new Map();
     for (const fd of fds) {
-      if (fsync(fd)) throw Error("fsync failed");
+      if (fsync(fd) !== 0) throw Error("fsync failed");
       disks.set(fstatSync(fd).dev, fd);
     }
     for (const fd of disks.values()) fsyncSync(fd);
