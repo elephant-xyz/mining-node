@@ -472,7 +472,7 @@ const CountyRow = memo(function CountyRow({
               <span>
                 Paused until <Clock at={s.pausedUntil} />
               </span>
-            ) : s.prepareShare === 1 ? (
+            ) : s.prepareDone ? (
               <span>Done</span>
             ) : s.prepareEtaAt ? (
               <span>

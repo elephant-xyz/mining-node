@@ -127,6 +127,10 @@ const left = (source: Source) =>
 const isOpen = (source: Source) =>
   !source.complete &&
   (source.dates ? source.dates.reached > source.dates.to : left(source) > 0);
+/** Or nobody knows how much there is. */
+const mayBring = (source: Source) =>
+  isOpen(source) ||
+  (!source.complete && !source.dates && source.total === null);
 
 function sourceOf(facts: Facts, id: string, now: number): Source {
   const { county, plan, sources, stored, pacers, active } = facts;
@@ -370,7 +374,7 @@ function groupOf(
     finished.get(key)?.ten ?? 0,
     alive(paces.groups.get(key), now),
   );
-  const open = feeds.filter(isOpen);
+  const open = feeds.filter(mayBring);
   const unknown =
     switching ||
     // With nothing in line it ends with its sources, however fast it is.
@@ -546,7 +550,7 @@ export function countyOf(facts: Facts, now: number): County {
       t.waiting ||
       t.retrying ||
       joining(name) ||
-      sources.some((s) => ids.includes(s.id) && isOpen(s)),
+      sources.some((s) => ids.includes(s.id) && mayBring(s)),
   );
   const etas = unfinished.map(({ transform }) => transform.etaAt);
   return {

@@ -157,7 +157,7 @@ export function refusedShare(
         color: "var(--warning)",
         values: Array.from({ length }, (_, i) => {
           const total = sum(all.map((v) => v[i] ?? null));
-          return total && history.from + (i + 1) * history.step > since
+          return total && history.from + (i + 0.5) * history.step > since
             ? (sum(bad.map((v) => v[i] ?? null)) / total) * 100
             : null;
         }),

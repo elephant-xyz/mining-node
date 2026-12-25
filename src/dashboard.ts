@@ -170,15 +170,19 @@ export async function installDashboard(
   const plist = join(homedir(), "Library/LaunchAgents", LABEL + ".plist");
   const installed = existsSync(plist);
   const releases = join(root, "ui-releases");
-  // A dashboard writes this once it runs, and looks for its updates itself.
-  if (installed && existsSync(join(releases, "checked"))) return;
+  // A dashboard writes this once it runs, and looks for its updates itself:
+  // only then the supervisor can go back from one that does not start.
+  const ran = existsSync(join(releases, "checked"));
+  if (installed && ran) return;
   if ((await settings()).dashboard === false) return;
   const current = join(releases, "current");
-  const version = await stageDashboard(
-    releases,
-    await readFile(current, "utf8").catch(() => "0.0.0"),
-    feed,
-  );
+  const version = ran
+    ? undefined
+    : await stageDashboard(
+        releases,
+        await readFile(current, "utf8").catch(() => "0.0.0"),
+        feed,
+      );
   if (version) {
     await writeFile(current + ".new", version);
     await rename(current + ".new", current);

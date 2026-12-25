@@ -451,12 +451,11 @@ export class ConfigFiles extends Context.Service<
               yield* checkEtag(etagOf(before), etag);
               const now = yield* knobs(name);
               const { counties } = yield* applied;
+              const running = counties.filter((c) => c.running);
               const settings = {
-                ...Object.fromEntries(
-                  counties
-                    .filter((c) => c.running)
-                    .map((c) => [c.name, c.settings]),
-                ),
+                // A stopped county uses no site, so it changes no other one.
+                ...(running.some((c) => c.name === name) &&
+                  Object.fromEntries(running.map((c) => [c.name, c.settings]))),
                 [name]: readSettings(name, before).settings!,
               };
               const edits = new Map([

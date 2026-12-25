@@ -648,6 +648,23 @@ test("sources on one site change together, in both counties", async (t) => {
   assert.equal(forbidden.status, 400);
 });
 
+test("a stopped county changes no running one", async (t) => {
+  const { ask, text, etag, root } = await start(t);
+  const file = join(root, "config.applied.json");
+  const applied = JSON.parse(readFileSync(file, "utf8"));
+  applied.counties.pinellas.enabled = false;
+  writeFileSync(file, JSON.stringify(applied));
+  const done = await ask("PATCH", "/api/config/knobs?name=pinellas", {
+    etag: await etag("pinellas"),
+    changes: [
+      { path: ["sources", "permits", "pacing", "minGapMs"], value: 1500 },
+    ],
+  });
+  assert.equal(done.status, 200);
+  assert.equal(text("pinellas"), PINELLAS.replace("900", "1500"));
+  assert.equal(text("volusia"), VOLUSIA);
+});
+
 test("nothing changes while attached for reading", async (t) => {
   const { ask, node, text, etag } = await start(t, { readOnly: true });
   const save = {

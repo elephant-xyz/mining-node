@@ -67,7 +67,7 @@ export function sumTransforms(groups: Group[]): Group["transform"] {
 export function summarize(county: County, publishing: PublishGroup[]) {
   const { sources, groups } = county;
   const lists = sources.filter((s) => s.total !== null);
-  const shares = sources.map(sourceShare).filter((s) => s !== null);
+  const shares = sources.map(sourceShare);
   const transform = sumTransforms(groups);
   const newRecords = add(publishing, (p) => p.newRecords);
   return {
@@ -78,7 +78,11 @@ export function summarize(county: County, publishing: PublishGroup[]) {
       sources.length && lists.length === sources.length
         ? add(lists, (s) => s.total)
         : null,
-    prepareShare: shares.length ? add(shares, (s) => s) / shares.length : null,
+    /** One of unknown size counts only when it is complete. */
+    prepareShare: shares.some((s) => s !== null)
+      ? add(shares, (s) => s) / shares.length
+      : null,
+    prepareDone: isPrepared(sources),
     preparePerMinute: addKnown(sources, (s) => s.perMinute),
     prepareEtaAt: latest(
       sources.filter((s) => !s.complete).map((s) => s.etaAt),
@@ -121,10 +125,11 @@ export const updateNote = (node: NodeState | undefined) =>
       ? `Version ${node.update.version} is ready. The node finishes its uploads first and builds nothing new until it has restarted.`
       : null;
 
+const isPrepared = (sources: Source[]) =>
+  sources.length > 0 && sources.every((s) => s.complete);
 /** Every known record went through the transform. */
 export const isDone = ({ sources, joins, groups }: County) =>
-  sources.length > 0 &&
-  sources.every((s) => sourceShare(s) === 1) &&
+  isPrepared(sources) &&
   joins.every((j) => j.state === "completed") &&
   groups.every(({ transform: t }) => t.waiting + t.retrying === 0);
 

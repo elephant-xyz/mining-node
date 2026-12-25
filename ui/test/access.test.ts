@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { Effect, Layer, ManagedRuntime } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import { test } from "node:test";
 import {
+  Access,
   identify,
   lanOf,
   mayConnect,
@@ -8,6 +11,7 @@ import {
   parseSelf,
   refuse,
 } from "../server/access.ts";
+import { Env } from "../server/env.ts";
 
 const status = (over: object, more: object = {}) =>
   JSON.stringify({
@@ -238,4 +242,48 @@ test("only neighbours on a private network are near", () => {
   ])
     assert.equal(lan.has(address), false, address);
   assert.deepEqual(lan.hosts, ["192.168.68.110", "[2001:db8:1::5]"]);
+});
+
+test("a peer does not become this computer while Tailscale starts", async (t) => {
+  let answer = '{"BackendState": "Stopped"}';
+  let asked = 0;
+  const runtime = ManagedRuntime.make(
+    Access.layer.pipe(
+      Layer.provide(
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
+          string: ({ args }: { args: string[] }) =>
+            Effect.sync(() => {
+              if (args[0] === "whois")
+                return '{"Node":{"Name":"phone.tail1.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}';
+              asked++;
+              return answer;
+            }),
+        } as never),
+      ),
+      Layer.provide(Layer.succeed(Env, { own: "/nowhere" } as never)),
+    ),
+  );
+  t.after(() => runtime.dispose());
+  const ask = (socket: object) =>
+    runtime.runPromise(
+      Access.use((access) =>
+        access.admit({
+          method: "GET",
+          headers: { host: "localhost" },
+          source: { socket },
+        } as never),
+      ),
+    );
+  const connect = () => ({ remoteAddress: "127.0.0.1", remotePort: 5000 });
+  const own = connect();
+  assert.equal((await ask(own)).trusted, true);
+  assert.equal((await ask(own)).trusted, true);
+  const before = asked;
+  await ask(own);
+  assert.equal(asked, before);
+
+  // It runs without a network device now: peers come in over loopback.
+  answer = status({}, { TUN: false });
+  const peer = await ask(connect());
+  assert.deepEqual([peer.who, peer.trusted], ["bob@example.com", false]);
 });

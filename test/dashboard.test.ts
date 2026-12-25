@@ -137,6 +137,16 @@ test("a dashboard that has never run is replaced, one that has is left alone", a
   assert.equal(await attempt(""), version);
   await writeFile(join(ui, "current"), "0.0.8");
   assert.equal(await attempt("dashboard: true\n"), version);
+
+  // Turned off and on again: it starts as it was, and updates itself.
+  await writeFile(join(ui, "current"), "0.0.8");
+  await writeFile(join(ui, "checked"), "");
+  await rm(join(agents, "xyz.elephant.miner.ui.plist"));
+  const { PATH } = process.env;
+  process.env.PATH = folder; // Neither plutil nor launchctl may run.
+  t.after(() => (process.env.PATH = PATH));
+  await assert.rejects(attempt(""), /plutil/);
+  assert.equal(await current(), "0.0.8");
 });
 
 test("the dashboard's addresses are shown once it answers", async (t) => {

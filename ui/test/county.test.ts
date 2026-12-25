@@ -27,6 +27,13 @@ test("a county is done when nothing is left to download or transform", () => {
   // All is downloaded, and all of it has yet to be joined.
   const joins = [{ state: "running" }] as County["joins"];
   assert.equal(isDone({ ...county(true, 0), joins }), false);
+  // Half of it is a list, the other half nobody can count.
+  const some = [{ complete: true }, { complete: false, total: null }];
+  const { prepareShare, prepareDone } = summarize(
+    { sources: some, groups: [] } as unknown as County,
+    [],
+  );
+  assert.deepEqual([prepareShare, prepareDone], [0.5, false]);
   // Its sources are not known yet.
   assert.equal(isDone({ ...county(true, 0), sources: [] }), false);
 });

@@ -69,9 +69,12 @@ export function HistoryPage() {
     all ? biggest(history.data, label, keys) : undefined;
 
   // Free space is only known for the time the dashboard was there.
-  const known = free.data?.series[0]?.values.findIndex((v) => v !== null) ?? 0;
+  const known = free.data?.series[0]?.values.findIndex((v) => v !== null) ?? -1;
+  // The step in which it came also holds records from before.
   const since =
-    free.data && known > 0 ? free.data.from + known * free.data.step : 0;
+    !free.data || known < 0
+      ? Infinity
+      : known && free.data.from + (known + 1) * free.data.step;
 
   return (
     <Page
@@ -87,7 +90,7 @@ export function HistoryPage() {
       }
     >
       <Unread />
-      {since ? (
+      {since && since < Infinity ? (
         <p className="mb-3 text-muted-foreground">
           The dashboard was installed during this time. Records rejected before
           that are shown when they were last tried, and their share is not

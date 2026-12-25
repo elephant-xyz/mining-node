@@ -6,6 +6,7 @@ import { Cache, Context, Effect, Exit, Layer, Schema } from "effect";
 import type { HttpServerRequest } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { readFileSync } from "node:fs";
+import type { Http2ServerRequest } from "node:http2";
 import { BlockList, isIPv4, isIPv6 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -343,7 +344,7 @@ export class Access extends Context.Service<
       type Known = { command: string; self: Self };
       let last: Known | null = null;
       // Asked again every minute, and only when somebody opens a page.
-      const known = yield* Effect.cachedWithTTL(
+      const [known, forget] = yield* Effect.cachedInvalidateWithTTL(
         Effect.gen(function* (): Effect.fn.Return<
           Known | typeof UNSURE | null
         > {
@@ -387,6 +388,7 @@ export class Access extends Context.Service<
               : "5 seconds",
         },
       );
+      const met = new WeakSet<object>();
       // Read at every request, so a change needs no restart. A broken file
       // opens nothing.
       let wrong = "";
@@ -422,8 +424,8 @@ export class Access extends Context.Service<
         mayConnect: (address) =>
           mayConnect(address) || (near()?.has(address) ?? false),
         admit: Effect.fnUntraced(function* (request) {
-          const { remoteAddress, remotePort } =
-            NodeHttpServerRequest.toIncomingMessage(request).socket;
+          const incoming = NodeHttpServerRequest.toIncomingMessage(request);
+          const { remoteAddress, remotePort } = incoming.socket;
           if (!mayConnect(remoteAddress)) {
             // Anybody in the network can answer for a .local name, and so point
             // a foreign page at it: it counts only here, where nobody can
@@ -443,6 +445,16 @@ export class Access extends Context.Service<
               reason:
                 "The local network can only look. Make changes on the mining computer, or over Tailscale.",
             };
+          }
+          // Without a network device Tailscale hands its peers on as if they
+          // were this computer. It may have started since the last answer, but
+          // not before a connection that was already judged.
+          const connection =
+            (incoming as Partial<Http2ServerRequest>).stream?.session ??
+            incoming.socket;
+          if (within(loopback, remoteAddress) && !met.has(connection)) {
+            met.add(connection);
+            yield* forget;
           }
           const tailscale = yield* known;
           const self = tailscale === UNSURE ? null : (tailscale?.self ?? null);

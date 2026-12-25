@@ -382,6 +382,8 @@ test("orders the queue and trusts GitHub about merges", () => {
     group("f", { ...done, pending: { ...pending, pr: pr + "8" } }),
     // Its file is compressed now, but was seen when it was built.
     group("g", done, { carBytes: null }),
+    // Its retry is due, its schedule is not.
+    group("h", { ...done, stage: "failed", nextRetryAt: T - 1 }),
   ];
   const see = (draining: boolean) =>
     groupsOf({
@@ -399,13 +401,14 @@ test("orders the queue and trusts GitHub about merges", () => {
   assert.deepEqual(
     groups.map((g) => [g.id, g.phase, g.position, g.detail, g.published]),
     [
-      ["a", "queued", 3, "Waits for its turn", 0],
+      ["a", "queued", 4, "Waits for its turn", 0],
       ["b", "building", null, "Hashing 7 records", 0],
       ["c", "queued", 1, "Waits for B, Tax", 0],
       ["d", "failed", 2, null, 0],
       ["e", "idle", null, null, 150],
       ["f", "review", null, null, 0],
       ["g", "waiting", null, null, 0],
+      ["h", "failed", 3, null, 0],
     ],
   );
   assert.deepEqual(
@@ -476,6 +479,14 @@ test("guesses when the line of builds ends", () => {
   assert.equal(buildsEnd(waiting, finished, 2, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting, finished, null, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting, [], 1, T), null);
+  // Nobody runs out of memory over a limit that is no limit.
+  assert.equal(buildsEnd(waiting, finished, 1e9, T), T + 4 * HOUR);
+  // The last one is not always one of those in line.
+  const long = [group("c", "building", T), group("a", "queued")];
+  assert.equal(buildsEnd(long, finished, 2, T), T + 4 * HOUR);
+  // Two run after the limit went down to one: the next waits for both.
+  const both = [group("a", "building", T), ...long];
+  assert.equal(buildsEnd(both, finished, 1, T), T + 5 * HOUR);
   // It failed and is in line again; the other has to wait before that.
   const again = group("c", "failed");
   const later = { ...group("b", "failed"), position: null };

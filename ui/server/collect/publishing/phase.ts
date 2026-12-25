@@ -273,6 +273,10 @@ export function groupsOf({
       s !== null &&
       slot !== null &&
       slot > Math.max(s.armedAt ?? now, s.lastAttempt ?? 0);
+    // Such a group does not wait for its schedule.
+    const again =
+      (s?.stage === "failed" || s?.stage === "building") &&
+      (s.nextRetryAt ?? Infinity) <= now;
     const half = s?.inFlightIngest;
     const read = (s?.pinCursor ?? 0) - startOf(s);
 
@@ -305,7 +309,7 @@ export function groupsOf({
         ? ["blocked", null, s.failingSince ?? null]
         : s?.stage === "failed"
           ? ["failed", null, s.failingSince ?? null]
-          : due || half
+          : due || half || again
             ? [
                 "queued",
                 half && read > 0
@@ -368,7 +372,7 @@ export function groupsOf({
           }
         : null,
     };
-    return { ...k, due: due || !!half, result: group };
+    return { ...k, due: due || !!half || again, result: group };
   });
 
   // Those that wait inside their step go first, then the node's round.
@@ -435,19 +439,20 @@ export function buildsEnd(
   const of = (g: PublishGroup) => took.get(g.id) ?? all[all.length >> 1]!;
   const busy = groups
     .filter((g) => g.phase === "building")
-    .map((g) => Math.max(0, of(g) - (now - g.since!)));
-  // When each slot is free. The next in line takes the first.
+    .map((g) => Math.max(0, of(g) - (now - g.since!)))
+    .toSorted((a, b) => b - a);
+  // When each slot is free. The next in line takes the first. With fewer slots
+  // than builds, which happens after a change, the first to end free none.
+  const jobs = busy.length + waiting.length;
   const free = Array.from(
-    { length: Math.max(busy.length, slots ?? busy.length + waiting.length) },
+    { length: Math.max(1, Math.min(jobs, slots ?? jobs)) },
     (_, i) => busy[i] ?? 0,
   );
-  let last = 0;
   for (const g of waiting.toSorted((a, b) => a.position! - b.position!)) {
-    const end = Math.min(...free) + of(g);
-    free[free.indexOf(Math.min(...free))] = end;
-    last = Math.max(last, end);
+    free.sort((a, b) => a - b);
+    free[0]! += of(g);
   }
-  return Math.ceil((now + last) / MINUTE) * MINUTE;
+  return Math.ceil((now + Math.max(...free)) / MINUTE) * MINUTE;
 }
 
 const STEPS: PublishEvent["kind"][] = [
