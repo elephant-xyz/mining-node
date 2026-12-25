@@ -45,7 +45,7 @@ parentPort.on("message", ({ path, minBytes }) => {
     // The file keeps its size when the log starts over, so ask how full it is.
     // SQLite before 3.51 does not know NOOP and checkpoints right away.
     const { log } = client.prepare("PRAGMA wal_checkpoint(NOOP)").get();
-    if (log * 4096 < minBytes) {
+    if (log >= 0 && log * 4096 < minBytes) {
       parentPort.postMessage({ path, complete: true });
       return;
     }
