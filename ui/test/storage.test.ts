@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { Effect, Fiber, Layer, Stream } from "effect";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {
   linkSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import type { StoragePart } from "../shared/contract.ts";
 import { addUp, limitsOf, storage } from "../server/collect/storage.ts";
 import { Env } from "../server/env.ts";
@@ -20,26 +21,32 @@ import { History, HOUR, openHistory } from "../server/history.ts";
 import { Live } from "../server/live.ts";
 import { Restate } from "../server/restate.ts";
 
-/** A ZIP as far as anybody who only lists it can tell. */
-function zip(files: Record<string, string>) {
+/** A ZIP with the fields a reader needs, and nothing else. */
+function zip(files: Record<string, string | Buffer>) {
   const bodies: Buffer[] = [];
   const list: Buffer[] = [];
-  for (const [name, text] of Object.entries(files)) {
-    const body = deflateRawSync(text);
+  let at = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const body = deflateRawSync(content);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(name.length, 26);
     const entry = Buffer.alloc(46);
     entry.writeUInt32LE(0x02014b50, 0);
     entry.writeUInt32LE(body.length, 20);
     entry.writeUInt16LE(name.length, 28);
-    bodies.push(body);
+    entry.writeUInt32LE(at, 42);
+    bodies.push(local, Buffer.from(name), body);
     list.push(entry, Buffer.from(name));
+    at += local.length + name.length + body.length;
   }
-  const body = Buffer.concat(bodies);
   const directory = Buffer.concat(list);
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
   end.writeUInt32LE(directory.length, 12);
-  end.writeUInt32LE(body.length, 16);
-  return Buffer.concat([body, directory, end]);
+  end.writeUInt32LE(at, 16);
+  return Buffer.concat([...bodies, directory, end]);
 }
 
 test("shows what takes the space, again after a restart", async (t) => {
@@ -83,7 +90,16 @@ test("shows what takes the space, again after a restart", async (t) => {
     );
   put(
     `${store}/aaa/transforms/deeds/mortgage/a1.zip`,
-    zip({ "data/deed_1.json": "{}" }),
+    zip({
+      "data/deed_1.json": "{}",
+      "data/source_document_document.tar.gz": gzipSync(
+        Buffer.concat([
+          Buffer.from("document.pdf"),
+          Buffer.alloc(500),
+          randomBytes(20_000),
+        ]),
+      ),
+    }),
   );
   put("data/publish-shared/12105/tax/catalog.sqlite", noise);
   put("data/publish-shared/12105/tax/out/polk-tax.car", noise.repeat(10));
@@ -152,7 +168,8 @@ test("shows what takes the space, again after a restart", async (t) => {
     "prepare Downloads polk clerk PDF 3",
     "prepare Older downloads polk mortgage HTML 1",
     "system County databases polk  Database 1",
-    "transform Transformed records polk mortgage JSON 1",
+    // The document inside a .tar.gz inside the ZIP.
+    "transform Transformed records polk mortgage PDF 1",
     // Two names, one file.
     "upload Built files polk tax CAR 1",
     "upload Publisher catalogs polk tax Database 1",

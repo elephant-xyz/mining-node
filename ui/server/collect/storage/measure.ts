@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import type { StoragePart } from "../../../shared/contract.ts";
 
 export type Kind = StoragePart["kind"];
@@ -150,12 +151,32 @@ async function zipContent(path: string) {
   let at = tail.readUInt32LE(end + 16) - (size - tail.length);
   const content: { name: string; bytes: number }[] = [];
   while (at >= 0 && at < end && tail.readUInt32LE(at) === 0x02014b50) {
-    const name = tail.readUInt16LE(at + 28);
+    const length = tail.readUInt16LE(at + 28);
+    const name = tail.toString("utf8", at + 46, at + 46 + length);
     content.push({
-      name: tail.toString("utf8", at + 46, at + 46 + name),
+      name: name.endsWith(".tar.gz")
+        ? await packedName(file, tail.readUInt32LE(at + 42)).catch(() => name)
+        : name,
       bytes: tail.readUInt32LE(at + 20),
     });
-    at += 46 + name + tail.readUInt16LE(at + 30) + tail.readUInt16LE(at + 32);
+    at += 46 + length + tail.readUInt16LE(at + 30) + tail.readUInt16LE(at + 32);
   }
   return content;
+}
+
+/** The CLI packs each captured document alone in a .tar.gz: its own name. */
+async function packedName(file: FileHandle, entry: number) {
+  const { buffer, bytesRead } = await file.read(
+    Buffer.alloc(4096),
+    0,
+    4096,
+    entry,
+  );
+  const start = 30 + buffer.readUInt16LE(26) + buffer.readUInt16LE(28);
+  const cut = { finishFlush: constants.Z_SYNC_FLUSH };
+  const body = buffer.subarray(start, bytesRead);
+  const packed =
+    buffer.readUInt16LE(8) === 8 ? inflateRawSync(body, cut) : body;
+  const [name] = gunzipSync(packed, cut).toString("latin1", 0, 100).split("\0");
+  return name!;
 }
