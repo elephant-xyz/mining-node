@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
@@ -170,6 +170,40 @@ test("a listed parcel is stored, registered with one step per reader, and handed
   );
   await n.advance();
   assert.equal(n.fetched.length, 3);
+});
+
+test("Restate remembers an added list, and that nothing is left of it, only once both are on the disk", async (t) => {
+  let synced = 0;
+  const steps: [string, number][] = [];
+  const n = await pinal(t, {
+    ids: ["001", "002", "003"],
+    source: { batchSize: 2 },
+    hooks: {
+      afterRun: (_service, _key, name) => {
+        if (name === "add-list" || name === "left") steps.push([name, synced]);
+        synced = 0;
+      },
+    },
+  });
+  const open = fsPromises.open;
+  t.mock.method(fsPromises, "open", (async (path, ...rest) => {
+    const file = await open(path, ...rest);
+    if (String(path).endsWith(FIPS + ".sqlite-wal")) {
+      const sync = file.sync.bind(file);
+      file.sync = async () => {
+        await sync();
+        synced++;
+      };
+    }
+    return file;
+  }) as typeof open);
+  await n.advance();
+  await n.advance();
+  assert.deepEqual(steps, [
+    ["add-list", 1],
+    ["left", 0],
+    ["left", 1],
+  ]);
 });
 
 test("a record is registered while the next is still downloading, and leading zeros keep parcels apart", async (t) => {
