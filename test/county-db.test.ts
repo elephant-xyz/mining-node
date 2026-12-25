@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import {
   countyDbs,
@@ -25,6 +26,7 @@ import {
   isWalResetSafe,
   openCountyDb,
   syncCountyDb,
+  threadsMayWrite,
   upgradeCountyDbs,
   type CountyDb,
 } from "../src/county-db.ts";
@@ -357,6 +359,21 @@ async function readMainDbMigratedAt(root: string, fips: string) {
   }
 }
 
+/** Writes until the log starts over, then once more; answers that last value. */
+async function restartLog(db: CountyDb) {
+  const write = (migratedAt: number) =>
+    db.update(county).set({ migratedAt }).run();
+  const checkpoint = db.$client.prepare("PRAGMA wal_checkpoint(PASSIVE)");
+  const deadline = Date.now() + 5000;
+  for (let i = 100; ; i++) {
+    write(i);
+    const { log } = checkpoint.get() as { log: number };
+    if (log >= 0 && log < 100) return (write(i + 1), i + 1);
+    assert.ok(Date.now() < deadline);
+    await delay(25);
+  }
+}
+
 test("isWalResetSafe gates concurrent checkpointing on patched SQLite versions", () => {
   for (const unsafe of [
     "3.44.5",
@@ -450,22 +467,35 @@ test("countyDbs checkpoints WAL off the main thread without blocking readers, wr
   // Once the reader finishes, the next sweep backfills row 43 into .sqlite.
   await waitForMigratedAt(43);
 
-  // After PASSIVE publishes backfill completion, a subsequent foreground write
-  // restarts and trims -wal via journal_size_limit without a blocking TRUNCATE.
-  const beforeRestart = (await fsPromises.stat(wal)).size;
-  let lastWritten = 43;
-  const shrinkDeadline = Date.now() + 5000;
-  while (Date.now() < shrinkDeadline) {
-    lastWritten++;
-    db.update(county).set({ migratedAt: lastWritten }).run();
-    if ((await fsPromises.stat(wal)).size < beforeRestart) break;
-    await delay(25);
-  }
-  assert.ok((await fsPromises.stat(wal)).size < beforeRestart);
+  // After PASSIVE publishes backfill completion, a foreground write starts the
+  // log over. The file keeps its size: making it longer again is slow on APFS.
+  const grown = 5 * 1024 * 1024;
+  db.run(sql`CREATE TABLE filler AS SELECT zeroblob(${grown}) AS x`);
+  const lastWritten = await restartLog(db);
+  assert.ok((await fsPromises.stat(wal)).size > grown);
 
   // Closing immediately after a write cleanly awaits any in-flight checkpoint.
   await dbs.close();
   assert.equal(await readMainDbMigratedAt(root, "06067"), lastWritten);
+});
+
+test("a long WAL file with few new frames is not checkpointed", async (t) => {
+  const memory = new DatabaseSync(":memory:");
+  const { old } = memory
+    .prepare("SELECT sqlite_version() < '3.51' AS old")
+    .get()!;
+  memory.close();
+  if (old || !threadsMayWrite()) return t.skip("SQLite is too old");
+  const root = await tempRoot(t);
+  const checkpointBytes = 1024 * 1024;
+  const dbs = countyDbs(root, { checkpointBytes, checkpointIntervalMs: 20 });
+  t.after(() => dbs.close());
+  const db = dbs.get("06067");
+  db.insert(county).values(sacramento).run();
+  db.run(sql`CREATE TABLE filler AS SELECT zeroblob(${checkpointBytes}) AS x`);
+  const lastWritten = await restartLog(db);
+  await delay(200);
+  assert.notEqual(await readMainDbMigratedAt(root, "06067"), lastWritten);
 });
 
 test("a county counts as migrated only once its marker is saved, and asking creates nothing", async (t) => {
