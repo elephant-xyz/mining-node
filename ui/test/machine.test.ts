@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readable } from "../server/collect/machine.ts";
 import { readLinux } from "../server/collect/machine/linux.ts";
 import { parseMac, parseNettop } from "../server/collect/machine/mac.ts";
 import {
   between,
+  byComponent,
   carry,
   networkBetween,
   rolesOf,
@@ -295,6 +297,35 @@ test("reads a Mac with two kinds of cores", () => {
   const intel = parseMac(macText("1000000000", ""), cores);
   assert.equal(intel.processes[0]!.usage!.self, 36);
   assert.deepEqual(intel.clusters, [{ name: "Cores", size: 3 }]);
+});
+
+test("sends no more digits than the page shows", () => {
+  const parts = <T>(value: T) => byComponent(() => value);
+  const exact = {
+    at: 1_798_157_580_432,
+    clusters: [{ name: "Super", cores: [0.87, 0.334] }],
+    cpu: parts(0.0234),
+    memory: {
+      total: 64 * 2 ** 30,
+      used: 17_123_456_789,
+      swap: 0,
+      pressure: "normal" as const,
+      parts: parts(156_789_012),
+    },
+    network: { rx: 1234, tx: 0, parts: parts({ rx: 0.44, tx: 98_765_432 }) },
+    disk: { read: 15, write: 1e6, parts: parts({ read: 15, write: 1e6 }) },
+  };
+  const before = structuredClone(exact);
+  assert.deepEqual(readable(exact), {
+    ...exact,
+    at: 1_798_157_580_000,
+    clusters: [{ name: "Super", cores: [0.88, 0.34] }],
+    cpu: parts(0.02),
+    memory: { ...exact.memory, used: 17_100_000_000, parts: parts(160e6) },
+    network: { rx: 1200, tx: 0, parts: parts({ rx: 0.44, tx: 99e6 }) },
+  });
+  // The history gets these.
+  assert.deepEqual(exact, before);
 });
 
 test("reads the second sample of nettop", () => {

@@ -13,7 +13,7 @@ The dashboard shows what a mining node does now, how fast, what holds it back, a
 | A TV or phone that does not know `.local` | `http://` and the Mac's local IP address                                |
 | A device in the same Tailscale network    | `http://<machine name>`, or `http://<machine name>.<tailnet>.ts.net`    |
 
-The menu beside the node's name shows all of them with the public IP address, and lists the other nodes in the same network. If another program uses port 80, only `http://localhost:18888` on the Mac itself works.
+For somebody without Tailscale, [make a link](#share-it-by-a-link). The menu beside the node's name shows all of them with the public IP address, and lists the other nodes in the same network. If another program uses port 80, only `http://localhost:18888` on the Mac itself works.
 
 - Chrome on a Mac opens `.local` names only when it is allowed under System Settings > Privacy & Security > Local Network. Safari needs nothing.
 - A phone with a VPN on, Tailscale included, may not find `.local` names. Use the Tailscale name there.
@@ -29,6 +29,7 @@ There is no `http://<hostname>.elephant`: no device finds a name that ends like 
 | The Tailscale user the Mac belongs to, and the `allow` list | yes     | yes                            | yes     |
 | Everybody else in the tailnet, and devices with a tag       | yes     | no                             | no      |
 | Everybody in the same local network                         | yes     | no                             | no      |
+| Whoever has a [share link](#share-it-by-a-link)             | yes     | no                             | no      |
 | Anyone else                                                 | no      | no                             | no      |
 
 A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name.
@@ -39,7 +40,21 @@ A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes
 { "allow": ["ann@example.com"], "lan": false }
 ```
 
-It works from the next request on. A page that is already open keeps its live numbers until it is closed. A file that cannot be read allows nobody and shuts the local network out.
+It works from the next request on, and within a minute for a page that is already open. A file that cannot be read allows nobody and shuts the local network out.
+
+## Share it by a link
+
+The share button at the top right makes a link for somebody who is not in your network or tailnet. Choose 1, 8 or 24 hours, then send the link or let them scan the code. Only people who may make changes see the button. Nothing is shared, downloaded or started before you press "Create Link".
+
+- **Whoever has the link can look**, and can pass it on. Nobody can change anything through it. Guests see the node's name and the numbers. They do not see settings, records, error texts, addresses or folders.
+- **Cloudflare carries the traffic and could read it.** The link is one of its [quick tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/), which need no account and come without a promise of uptime. Cloudflare means them for testing and development.
+- **While it is shared**, the button at the top says so on every page, with the number of open pages behind the link. Somebody who leaves is counted for up to 20 seconds more.
+- **It ends** at the chosen time, with "Stop Sharing", and when the dashboard restarts. A new release of the dashboard waits until then. An ended link cannot come back: it shows an error page of Cloudflare, and pages that are still open say that the link may have ended.
+- **If Cloudflare refuses**, this network has made too many links. Try again in half an hour.
+
+The first link downloads Cloudflare's `cloudflared`, 20 MB, into the dashboard's folder. Its version and checksum are fixed in `ui/server/tunnel.ts`; another file is not run. Cloudflare supports a version for one year, so raise it at least once a year.
+
+**Never point a tunnel at the dashboard's own port**, with `cloudflared`, OpenTunnel, `ssh -R` or anything else. Whoever comes in there seems to sit at the mining Mac and may be able to change everything. The share link is safe because its visitors arrive at a separate door that can only show. `tailscale serve` is the one exception, see [below](#https-over-tailscale).
 
 ## HTTPS in the local network
 
@@ -64,7 +79,7 @@ This does not protect somebody who types `http://` in a network with an attacker
 
 ### HTTPS over Tailscale
 
-Tailscale encrypts everything already, so `http://` is safe there. To get a public certificate anyway, which also makes the live numbers cheaper on a mobile connection, turn on HTTPS Certificates in the Tailscale admin console and run `tailscale serve --bg 18888` on the mining Mac. The page is then at `https://<machine name>.<tailnet>.ts.net`. The names of the machine and the tailnet appear in a public list of certificates for good. This has not been tried with a running node.
+Tailscale encrypts everything already, so `http://` is safe there. To get a public certificate anyway, turn on HTTPS Certificates in the Tailscale admin console and run `tailscale serve --bg 18888` on the mining Mac. The page is then at `https://<machine name>.<tailnet>.ts.net`. The names of the machine and the tailnet appear in a public list of certificates for good. This has not been tried with a running node.
 
 ## Look at another node without installing anything
 

@@ -19,8 +19,8 @@ import {
 import { placesOf, type Place } from "./storage/places.ts";
 
 const DAY = 24 * HOUR;
-/** Free space changes all the time; this much is worth telling the page. */
-const VISIBLE = 50e6;
+/** Free space changes all the time; the page shows it in steps of this size. */
+const VISIBLE = 100e6;
 /** Files a second at most: the 2.5 million old ones take about an hour. */
 const SLOWLY = 1000;
 
@@ -51,41 +51,44 @@ type Folder = { bytes: number; files: number; kind: Kind; at: number };
 
 const partOf = (
   { stage, what, county, part }: Place,
-  measured: Pick<StoragePart, "kind" | "bytes" | "files" | "estimated" | "at">,
-): StoragePart => ({ stage, what, county, part, ...measured });
+  { kind, bytes, files }: Pick<StoragePart, "kind" | "bytes" | "files">,
+  estimated: boolean,
+): StoragePart => ({
+  stage,
+  what,
+  county,
+  part,
+  kind,
+  bytes,
+  files,
+  estimated,
+});
 
 /** One line per thing, however many folders hold it, and the rest of the disk. */
 export function addUp(
   measured: readonly StoragePart[],
   used: number,
-  at: number,
-): StoragePart[] {
-  const parts = new Map<string, StoragePart>();
+): Storage["parts"] {
+  const parts: Storage["parts"] = {};
   for (const one of measured) {
     if (one.bytes === 0) continue;
     const key = [one.stage, one.what, one.county, one.part, one.kind].join("|");
-    const known = parts.get(key);
-    parts.set(
-      key,
-      known
-        ? {
-            ...known,
-            bytes: known.bytes + one.bytes,
-            files: (known.files ?? 0) + (one.files ?? 0),
-            estimated: known.estimated || one.estimated,
-            at: Math.min(known.at, one.at),
-          }
-        : one,
-    );
+    const known = parts[key];
+    parts[key] = {
+      ...one,
+      bytes: (known?.bytes ?? 0) + one.bytes,
+      files: (known?.files ?? 0) + (one.files ?? 0),
+      estimated: one.estimated || !!known?.estimated,
+    };
   }
-  const list = [...parts.values()].map((part): StoragePart => ({
-    ...part,
-    bytes: Math.round(part.bytes),
-    files: Math.round(part.files ?? 0),
-  }));
-  const rest = used - list.reduce((sum, { bytes }) => sum + bytes, 0);
+  for (const part of Object.values(parts)) {
+    part.bytes = Math.round(part.bytes);
+    part.files = Math.round(part.files!);
+  }
+  const rest =
+    used - Object.values(parts).reduce((sum, { bytes }) => sum + bytes, 0);
   if (rest > 0)
-    list.push({
+    parts.rest = {
       stage: "system",
       what: "Not measured",
       county: null,
@@ -94,9 +97,8 @@ export function addUp(
       bytes: rest,
       files: null,
       estimated: true,
-      at,
-    });
-  return list;
+    };
+  return parts;
 }
 
 /** Below which free space the node cleans up, and below which it stops. */
@@ -157,8 +159,9 @@ export const storage = Layer.effectDiscard(
     });
 
     let small: StoragePart[] = [];
-    let flat: { place: Place; count: number; at: number }[] = [];
+    let flat: { place: Place; count: number }[] = [];
     let deep: Place[] = [];
+    let ranAt = 0;
     let changed = true;
     let recorded = 0;
 
@@ -184,34 +187,37 @@ export const storage = Layer.effectDiscard(
       const free = disk.bavail * disk.bsize;
       const oneDisk = disks.every(({ id }) => id === disk.id);
       const before = live.get("storage");
-      if (before && !changed && Math.abs(before.disk.free - free) < VISIBLE)
-        return before;
+      const visible = Math.round(free / VISIBLE) * VISIBLE;
+      if (before && !changed && before.disk.free === visible) return before;
       changed = false;
-      const at = Date.now();
+      const read = deep.flatMap((place) => {
+        const known = folders.get(place.path);
+        return known ? { place, known } : [];
+      });
       const measured = [
         ...small,
-        ...flat.flatMap(({ place, count, at }) => {
+        ...flat.flatMap(({ place, count }) => {
           const known = samples.get(place.path);
           return known
-            ? partOf(place, {
-                kind: place.kind ?? known.kind,
-                bytes: count * known.average,
-                files: count,
-                estimated: true,
-                at,
-              })
+            ? partOf(
+                place,
+                {
+                  kind: place.kind ?? known.kind,
+                  bytes: count * known.average,
+                  files: count,
+                },
+                true,
+              )
             : [];
         }),
-        ...deep.flatMap((place) => {
-          const known = folders.get(place.path);
-          return known ? partOf(place, { ...known, estimated: false }) : [];
-        }),
+        ...read.map(({ place, known }) => partOf(place, known, false)),
       ];
       const value: Storage = {
-        at,
-        disk: { total, free, ...limitsOf(now?.shared) },
+        at: Date.now(),
+        disk: { total, free: visible, ...limitsOf(now?.shared) },
+        measuredAt: Math.min(ranAt, ...read.map(({ known }) => known.at)),
         // Across two disks the rest cannot be told.
-        parts: addUp(measured, oneDisk ? total - free : 0, at),
+        parts: addUp(measured, oneDisk ? total - free : 0),
       };
       yield* live.set("storage", value);
       return value;
@@ -227,13 +233,7 @@ export const storage = Layer.effectDiscard(
           ),
           (sizes) =>
             sizes
-              ? partOf(place, {
-                  kind: place.kind ?? "Other",
-                  bytes: sizes.bytes,
-                  files: sizes.files,
-                  estimated: false,
-                  at,
-                })
+              ? partOf(place, { ...sizes, kind: place.kind ?? "Other" }, false)
               : null,
         ),
       );
@@ -243,11 +243,11 @@ export const storage = Layer.effectDiscard(
           found.flat.map(async (place) => ({
             place,
             count: await entries(place.path).catch(() => 0),
-            at,
           })),
         ),
       )).filter(({ count }) => count > 0);
       deep = found.deep;
+      ranAt = at;
       changed = true;
       yield* show;
 
@@ -272,7 +272,7 @@ export const storage = Layer.effectDiscard(
       if (at - recorded < HOUR) return;
       recorded = at;
       const totals = new Map<string, Point>();
-      for (const { county, what, bytes } of parts) {
+      for (const { county, what, bytes } of Object.values(parts)) {
         const key = `${county}|${what}`;
         const value = (totals.get(key)?.value ?? 0) + bytes;
         totals.set(key, {

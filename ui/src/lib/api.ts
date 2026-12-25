@@ -18,6 +18,7 @@ import type {
   Imported,
   Refusal,
   SaveFile,
+  ShareFor,
 } from "../../shared/requests.ts";
 
 export class Refused extends Error {
@@ -79,6 +80,7 @@ export const api = {
       "/counties/command",
       command,
     ),
+  share: (hours: ShareFor["hours"]) => send("POST", "/share", { hours }),
   files: () => ask<ConfigFile[]>("/config"),
   raw: (name: string) => ask<RawFile>("/config/raw" + query({ name })),
   check: (name: string, text: string) =>
@@ -180,9 +182,12 @@ export function useAsk<T>(
     // Fresh enough: another component has just asked the same.
     if (Date.now() - e.at > Math.min(every, 5_000)) void reload();
     if (!Number.isFinite(every)) return;
+    // Looks often, for a page that was hidden or an answer that failed.
     const timer = setInterval(() => {
-      if (!document.hidden) void reload();
-    }, every);
+      const age = Date.now() - e.at;
+      if (!document.hidden && age >= (e.snapshot.error ? 15_000 : every))
+        void reload();
+    }, 5_000);
     return () => clearInterval(timer);
   }, [e, every, reload]);
   const { data, error } = useSyncExternalStore(subscribe, () => e.snapshot);

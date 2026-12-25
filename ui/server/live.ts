@@ -1,17 +1,10 @@
 // The newest value of every section, and who is looking at it. Collectors put
-// sections in, the event stream sends them out. Work that costs something runs
-// only while somebody looks.
-import {
-  Context,
-  Duration,
-  Effect,
-  Latch,
-  Layer,
-  PubSub,
-  Stream,
-} from "effect";
+// sections in, the event stream sends what changed. Work that costs something
+// runs only while somebody looks.
+import { Context, Duration, Effect, Latch, Layer, Stream } from "effect";
 import { redact } from "../../src/redact.ts";
 import type { Live as Sections, Reason, Section } from "../shared/contract.ts";
+import { diff, share } from "../shared/patch.ts";
 
 const isText = (key: string, value: unknown): value is string =>
   typeof value === "string" && /^(error|detail|note)$/.test(key);
@@ -38,7 +31,7 @@ function forOthers(this: object, key: string, value: unknown) {
       count: same.reduce((sum, r) => sum + r.count, 0),
     }));
   }
-  return forTrusted(key, value);
+  return typeof value === "string" ? redact(value) : value;
 }
 
 export class Live extends Context.Service<
@@ -46,8 +39,13 @@ export class Live extends Context.Service<
   {
     set<K extends Section>(section: K, value: Sections[K]): Effect.Effect<void>;
     get<K extends Section>(section: K): Sections[K] | undefined;
-    /** Everything known now, then each change, as server-sent events. */
-    events(trusted: boolean): Stream.Stream<string>;
+    /**
+     * Every two seconds what changed (see patch.ts), as server-sent events.
+     * The first one has everything, or only what is new after `since`.
+     */
+    events(trusted: boolean, since?: string): Stream.Stream<string>;
+    /** Everything known now, and the id to go on from. */
+    snapshot(trusted: boolean): { id: string; state: Partial<Sections> };
     readonly watched: Effect.Effect<boolean>;
     /**
      * Repeats an effect: every `active` while somebody looks, at once when
@@ -66,9 +64,19 @@ export class Live extends Context.Service<
     Effect.gen(function* () {
       const values: Partial<Sections> = {};
       /** What everybody gets, and what those get who may make changes. */
-      const texts = new Map<Section, [others: string, trusted: string]>();
-      // A page that reads slowly skips to the newest value, never piles up.
-      const changed = yield* PubSub.sliding<Section>(32);
+      let shown: [others: Partial<Sections>, trusted: Partial<Sections>] = [
+        {},
+        {},
+      ];
+      /** The last minutes, so that a page that was away gets only the changes. */
+      const past = new Map<string, Partial<Sections>>();
+      const run = Date.now().toString(36);
+      let version = 0;
+      // It names the audience: what the other one was sent is no start.
+      const snapshot = (trusted: boolean) => ({
+        id: `${run}.${version}.${trusted ? 1 : 0}`,
+        state: shown[trusted ? 1 : 0],
+      });
       const eyes = yield* Latch.make(false);
       let viewers = 0;
 
@@ -77,21 +85,22 @@ export class Live extends Context.Service<
         () =>
           Effect.suspend(() => (--viewers === 0 ? eyes.close : Effect.void)),
       );
-      const events = (trusted: boolean) =>
+      const events = (trusted: boolean, since = "") =>
         Stream.unwrap(
           Effect.gen(function* () {
-            const own = trusted ? 1 : 0;
             yield* look;
-            // Subscribed before the first values are read, so none is missed.
-            const news = yield* PubSub.subscribe(changed);
-            return Stream.fromIterable(
-              [...texts.values()].map((t) => t[own]),
-            ).pipe(
-              Stream.concat(
-                Stream.fromSubscription(news).pipe(
-                  Stream.map((section) => texts.get(section)![own]),
-                ),
-              ),
+            let sent = since.endsWith(trusted ? ".1" : ".0")
+              ? past.get(since)
+              : undefined;
+            // A page that reads slowly is asked later and gets the newest
+            // value. An empty change is a sign of life.
+            return Stream.tick("2 seconds").pipe(
+              Stream.map(() => {
+                const { id, state } = snapshot(trusted);
+                const change = diff(sent, state) ?? {};
+                sent = state;
+                return `id: ${id}\ndata: ${JSON.stringify(change)}\n\n`;
+              }),
             );
           }),
         );
@@ -100,15 +109,36 @@ export class Live extends Context.Service<
         set: (section, value) =>
           Effect.suspend(() => {
             values[section] = value;
-            const text = (replacer: (key: string, value: unknown) => unknown) =>
-              `event: ${section}\ndata: ${JSON.stringify(value, replacer)}\n\n`;
-            const trusted = text(forTrusted);
-            if (texts.get(section)?.[1] === trusted) return Effect.void;
-            texts.set(section, [text(forOthers), trusted]);
-            return PubSub.publish(changed, section);
+            const next = (
+              now: Partial<Sections>,
+              replacer: (key: string, value: unknown) => unknown,
+            ) => ({
+              ...now,
+              [section]: share(
+                now[section],
+                JSON.parse(
+                  JSON.stringify(value, replacer),
+                ) as Sections[Section],
+              ),
+            });
+            const trusted = next(shown[1], forTrusted);
+            if (trusted[section] === shown[1][section]) return Effect.void;
+            shown = [
+              // The link lets people in, so only who may share it sees it.
+              next(shown[0], section === "share" ? () => null : forOthers),
+              trusted,
+            ];
+            version++;
+            for (const own of [false, true]) {
+              const { id, state } = snapshot(own);
+              past.set(id, state);
+              if (past.size > 1000) past.delete(past.keys().next().value!);
+            }
+            return Effect.void;
           }),
         get: (section) => values[section],
         events,
+        snapshot,
         watched: Effect.sync(() => viewers > 0),
         poll: (name, effect, { active, idle }) =>
           effect.pipe(

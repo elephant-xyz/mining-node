@@ -14,7 +14,7 @@ export const STAGES = [
 ] as const;
 export type Stage = (typeof STAGES)[number];
 
-/** Each key is one server-sent event. A section is always sent whole. */
+/** What a page knows. Only the changes travel, see patch.ts. */
 export type Live = {
   node: NodeState;
   pipeline: Pipeline;
@@ -22,6 +22,7 @@ export type Live = {
   machine: Machine;
   storage: Storage;
   problems: Problems;
+  share: Share;
 };
 export type Section = keyof Live;
 
@@ -43,6 +44,23 @@ export type NodeState = {
   /** Attached for reading only: no viewer can change anything. */
   readOnly: boolean;
 };
+
+/** The link for people outside. Null for everybody who may not share. */
+export type Share =
+  | {
+      state: "off";
+      /** Why it ended or did not start. */
+      problem: string | null;
+    }
+  | { state: "starting" }
+  | {
+      state: "on";
+      url: string;
+      until: Millis;
+      /** Open pages behind the link now. */
+      guests: number;
+    }
+  | null;
 
 // ---------------------------------------------------------------- pipeline
 
@@ -238,7 +256,6 @@ export type Machine = {
   clusters: { name: string; cores: number[] }[];
   /** Cores in use, so 2.5 is two and a half cores. */
   cpu: Record<Component, number>;
-  load: number;
   memory: {
     total: number;
     used: number;
@@ -266,8 +283,13 @@ export type Storage = {
     /** Below this mining stops. */
     stopAt: number | null;
   };
-  /** Flat on purpose: the page adds it up by stage, county, part or kind. */
-  parts: StoragePart[];
+  /** When the oldest part was last measured. */
+  measuredAt: Millis;
+  /**
+   * Flat on purpose: the page adds it up by stage, county, part or kind. The
+   * keys only name a part, so that a new one does not move the others.
+   */
+  parts: Record<string, StoragePart>;
 };
 
 export type StoragePart = {
@@ -292,8 +314,6 @@ export type StoragePart = {
   files: number | null;
   /** Counted from samples rather than measured file by file. */
   estimated: boolean;
-  /** When this was last measured. */
-  at: Millis;
 };
 
 // ---------------------------------------------------------------- problems
@@ -342,9 +362,10 @@ export type Reason = {
 
 export type Session = {
   canChange: boolean;
-  /** "This computer", "Local network" or the Tailscale login. */
+  /** "This computer", "Local network", "Guest" or the Tailscale login. */
   who: string;
-  via: "here" | "network" | "tailscale";
+  /** "link" is a guest who was given one, see server/share.ts. */
+  via: "here" | "network" | "tailscale" | "link";
   /** Why changes are off, or null. */
   reason: string | null;
   addresses: Addresses;

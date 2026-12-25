@@ -11,6 +11,7 @@ import { Fleet } from "./fleet.ts";
 import { History } from "./history.ts";
 import { Live } from "./live.ts";
 import { Restate } from "./restate.ts";
+import { Tunnel } from "./tunnel.ts";
 import { update } from "./update.ts";
 import { web } from "./web.ts";
 
@@ -22,7 +23,7 @@ const base = Layer.mergeAll(Live.layer, History.layer, Fleet.layer).pipe(
 
 const server = Layer.mergeAll(
   // The built page sits beside the built server.
-  web(join(import.meta.dirname, "../page")),
+  web(join(import.meta.dirname, "../page")).pipe(Layer.provide(Tunnel.layer)),
   machine,
   pipeline,
   problems,

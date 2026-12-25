@@ -4,6 +4,7 @@ if (location.protocol === "http:" && location.hostname.endsWith(".local"))
   fetch(`https://${location.host}/theme.js`, {
     method: "HEAD",
     mode: "no-cors",
+    cache: "no-store",
   }).then(
     () => location.replace(location.href.replace("http:", "https:")),
     () => {},

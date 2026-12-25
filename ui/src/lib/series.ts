@@ -15,7 +15,7 @@ export type Range = keyof typeof RANGES;
 export const asRange = (text: string, or: Range): Range =>
   text in RANGES ? (text as Range) : or;
 
-/** The history of the last `range`, kept up to date every minute. */
+/** The history of the last `range`, asked again when it could look different. */
 export function useHistory(
   range: Range,
   question: Omit<HistoryQuestion, "from" | "to">,
@@ -27,7 +27,7 @@ export function useHistory(
       const to = Date.now();
       return api.history({ ...question, from: to - RANGES[range][1], to });
     },
-    MINUTE,
+    Math.max(MINUTE, RANGES[range][1] / 300),
   );
 }
 

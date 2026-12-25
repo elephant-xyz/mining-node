@@ -32,6 +32,12 @@ export const ChangeKnobs = Schema.Struct({
 });
 export type ChangeKnobs = typeof ChangeKnobs.Type;
 
+/** Show the dashboard outside for so many hours; 0 ends it. */
+export const ShareFor = Schema.Struct({
+  hours: Schema.Literals([0, 1, 8, 24]),
+});
+export type ShareFor = typeof ShareFor.Type;
+
 /** One file of an import. */
 export type ImportFile = {
   /** "" is config.yaml. */

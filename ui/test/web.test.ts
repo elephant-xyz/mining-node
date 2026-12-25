@@ -13,7 +13,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { X509Certificate } from "node:crypto";
-import { createServer, request, type IncomingHttpHeaders } from "node:http";
+import {
+  createServer,
+  request,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+} from "node:http";
 import { connect } from "node:http2";
 import { request as secureRequest } from "node:https";
 import { isIPv4, type AddressInfo } from "node:net";
@@ -21,20 +26,33 @@ import { syncBuiltinESMExports } from "node:module";
 import fsPromises from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { text as textOf } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
-import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
+import {
+  Deferred,
+  type Duration,
+  Effect,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Stream,
+} from "effect";
 import { Zip } from "effect/encoding";
 import { TestClock } from "effect/testing";
-import type { Knobs, RawFile, Session } from "../shared/contract.ts";
+import type { Knobs, RawFile, Session, Share } from "../shared/contract.ts";
 import type { ImportFile, Refusal } from "../shared/requests.ts";
 import { lanOf } from "../server/access.ts";
-import type { Refused } from "../server/api.ts";
+import { Refused } from "../server/api.ts";
 import { Control } from "../server/control.ts";
 import { Env } from "../server/env.ts";
 import { Fleet } from "../server/fleet.ts";
 import { History } from "../server/history.ts";
 import { Live } from "../server/live.ts";
 import { Restate, RestateError } from "../server/restate.ts";
+import { GUEST, makeDoor } from "../server/share.ts";
+import { Tunnel, VERSION } from "../server/tunnel.ts";
 import { web } from "../server/web.ts";
 
 const CONFIG = "nodeId: n1\nstorage: {provider: filesystem, root: /data}\n";
@@ -69,13 +87,14 @@ const freePort = async () => {
 /** A dashboard on a real port, beside a node that answers as it is told. */
 async function start(
   t: TestContext,
-  { readOnly = false, publicPort = 0, tlsPort = 0 } = {},
+  { readOnly = false, publicPort = 0, tlsPort = 0, ownClock = false } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "dashboard-"));
   t.after(() => rmSync(root, { recursive: true }));
   mkdirSync(join(root, "counties"));
   mkdirSync(join(root, "page/assets"), { recursive: true });
-  writeFileSync(join(root, "page/index.html"), "<title>Miner</title>");
+  writeFileSync(join(root, "page/index.html"), "<body>Miner</body>");
+  writeFileSync(join(root, "page/theme.js"), "");
   writeFileSync(join(root, "page/assets/app-1.js"), "let a = 1;".repeat(500));
   const path = (name: string) =>
     join(root, name ? `counties/${name}.yaml` : "config.yaml");
@@ -140,13 +159,43 @@ async function start(
     readOnly,
     version: "test",
   };
+  /** The way in from outside, which ends at our own socket. */
+  const tunnel = {
+    socket: "",
+    open: 0,
+    /** Somebody could still come in while it ended. */
+    late: false,
+    broken: Deferred.makeUnsafe<never, Refused>(),
+  };
   const runtime = ManagedRuntime.make(
     web(join(root, "page")).pipe(
       Layer.provide(Layer.mergeAll(History.layer, Fleet.layer)),
       Layer.provideMerge(Live.layer),
       Layer.provide(Restate.layer),
+      Layer.provide(
+        Layer.succeed(Tunnel, {
+          open: (socket) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                tunnel.socket = socket;
+                tunnel.open++;
+                return {
+                  host: "test.example",
+                  ended: Deferred.await(tunnel.broken),
+                };
+              }),
+              () =>
+                Effect.promise(async () => {
+                  tunnel.late ||= existsSync(tunnel.socket);
+                  await sleep(100);
+                  tunnel.open--;
+                }),
+            ),
+        }),
+      ),
       Layer.provide(Layer.succeed(Env, env)),
       Layer.provide(NodeServices.layer),
+      Layer.provideMerge(ownClock ? TestClock.layer() : Layer.empty),
     ),
   );
   await runtime.runPromise(Effect.void);
@@ -157,6 +206,7 @@ async function start(
     url: string,
     body?: unknown,
     headers: Record<string, string> = {},
+    socketPath?: string,
   ) =>
     new Promise<{
       status: number;
@@ -168,6 +218,7 @@ async function start(
         {
           host: "127.0.0.1",
           port: env.port,
+          socketPath,
           method,
           path: url,
           agent: false,
@@ -204,7 +255,21 @@ async function start(
   const etag = async (name: string): Promise<string> =>
     (await ask("GET", `/api/config/raw?name=${name}`)).json.etag;
   const live = await runtime.runPromise(Live);
-  return { ask, node, text, path, etag, root, live, port: env.port };
+  /** Only with a clock of its own. */
+  const pass = (time: Duration.Input) =>
+    runtime.runPromise(TestClock.adjust(time));
+  return {
+    ask,
+    node,
+    text,
+    path,
+    etag,
+    root,
+    live,
+    pass,
+    tunnel,
+    port: env.port,
+  };
 }
 
 const zip = (entries: Zip.ContentEntry[]) =>
@@ -216,31 +281,61 @@ const zip = (entries: Zip.ContentEntry[]) =>
     ),
   );
 
-test("each change reaches the page at once, packed or not", async (t) => {
+/** The messages of an open event stream, one by one. */
+function messages(body: NodeJS.ReadableStream | ReadableStream) {
+  const lines = createInterface({ input: Readable.from(body) });
+  const all = lines[Symbol.asyncIterator]();
+  return async () => {
+    const message: Record<string, string> = {};
+    for (;;) {
+      const { value, done } = await all.next();
+      if (done) return null;
+      if (!value) return message;
+      const [, key, text] = /^(\w*): ?(.*)$/.exec(value)!;
+      message[key!] = text!;
+    }
+  };
+}
+
+test("the page gets everything once and then the changes, packed or not", async (t) => {
   const { live, port } = await start(t);
   const set = (id: string) =>
     Effect.runPromise(
       live.set("node", { id } as Parameters<typeof live.set<"node">>[1]),
     );
-  for (const packing of ["identity", "gzip", "gzip, deflate, br, zstd"]) {
-    await set("first");
-    const { body, headers } = await fetch(`http://127.0.0.1:${port}/api/live`, {
-      headers: { "accept-encoding": packing },
-      signal: AbortSignal.timeout(5_000),
+  const open = async (query: string, headers: Record<string, string>) => {
+    const leave = new AbortController();
+    const response = await fetch(`http://127.0.0.1:${port}/api/live${query}`, {
+      headers,
+      signal: AbortSignal.any([leave.signal, AbortSignal.timeout(5_000)]),
     });
-    assert.equal(
-      headers.get("content-encoding"),
-      packing === "identity" ? null : packing === "gzip" ? "gzip" : "br",
-    );
-    const reader = body!.pipeThrough(new TextDecoderStream()).getReader();
-    const next = async (): Promise<string> => {
-      const { value } = await reader.read();
-      return value === ":\n\n" ? next() : value!;
+    return {
+      packed: response.headers.get("content-encoding"),
+      next: messages(response.body!),
+      leave: () => leave.abort(),
     };
-    assert.match(await next(), /event: node\ndata: .*first/);
+  };
+  for (const packing of ["identity", "gzip, deflate, br, zstd"]) {
+    await set("first");
+    const headers = { "accept-encoding": packing };
+    const page = await open("?since=", headers);
+    assert.equal(page.packed, packing === "identity" ? null : "gzip");
+    const first = (await page.next())!;
+    assert.deepEqual(JSON.parse(first.data!)[0].node, { id: "first" });
     await set("second");
-    assert.match(await next(), /second/);
-    await reader.cancel();
+    assert.equal((await page.next())!.data, '{"node":{"id":"second"}}');
+    page.leave();
+    // Back again, it hears only what it missed. Nothing new is said too.
+    const back = await open("?since=x", {
+      ...headers,
+      "last-event-id": first.id!,
+    });
+    const missed = (await back.next())!;
+    assert.equal(missed.data, '{"node":{"id":"second"}}');
+    back.leave();
+    const again = await open(`?since=${missed.id}`, headers);
+    assert.equal((await again.next())!.data, "{}");
+    again.leave();
     // Work that costs something stops soon after the visitor has gone.
     for (let i = 0; i < 40 && Effect.runSync(live.watched); i++)
       await sleep(50);
@@ -253,8 +348,10 @@ test("serves the page to this computer and nothing to a foreign site", async (t)
   const page = await ask("GET", "/counties/pinellas", undefined, {
     accept: "text/html",
   });
-  assert.equal(page.bytes.toString(), "<title>Miner</title>");
+  assert.match(page.bytes.toString(), /^<body>Miner<script .*<\/body>$/);
   assert.equal(page.headers["cache-control"], "no-store");
+  const theme = await ask("GET", "/theme.js");
+  assert.equal(theme.headers["cache-control"], "private, max-age=86400");
   assert.match(
     String(page.headers["content-security-policy"]),
     /default-src 'self'.*frame-ancestors 'none'/,
@@ -681,6 +778,80 @@ test("a command the node is slow to answer is pending, not failed", async () => 
   assert.equal(refused.status, 504);
 });
 
+test("what somebody may see changes within a minute", async (t) => {
+  const { live, port, root, pass } = await start(t, { ownClock: true });
+  const allow = (...logins: string[]) =>
+    writeFileSync(
+      join(root, "own/access.json"),
+      JSON.stringify({ allow: logins }),
+    );
+  await Effect.runPromise(
+    live.set("problems", { error: "</script>parcel 7", items: [] } as never),
+  );
+  const ask = (path: string, more = {}) =>
+    new Promise<IncomingMessage>((resolve, reject) =>
+      request(
+        {
+          host: "127.0.0.1",
+          port,
+          path,
+          agent: false,
+          headers: {
+            host: "miner.localhost",
+            accept: "text/html",
+            "x-forwarded-for": "100.64.0.9",
+            "tailscale-user-login": "bob@example.com",
+            ...more,
+          },
+        },
+        resolve,
+      )
+        .once("error", reject)
+        .end(),
+    );
+  const page = async () => {
+    const html = (await textOf(await ask("/"))).toString();
+    const [, since, state] =
+      /<script type="application\/json" id="live" data-via="tailscale" data-since="(\S+)">(.*?)<\/script>/.exec(
+        html,
+      )!;
+    return { since, problems: JSON.parse(state!).problems };
+  };
+
+  const ends = async (next: ReturnType<typeof messages>) => {
+    let open = true;
+    const end = (async () => {
+      while (await next());
+      open = false;
+    })();
+    for (let seconds = 0; seconds < 60 && open; seconds += 5) {
+      await pass("5 seconds");
+      await sleep(20); // The questions to the system take real time.
+    }
+    assert.equal(open, false);
+    await end;
+  };
+
+  allow("bob@example.com");
+  const { since, problems } = await page();
+  assert.equal(problems.error, "</script>parcel 7");
+  const next = messages(await ask(`/api/live?since=${since}`));
+  assert.deepEqual(await next(), { id: since, data: "{}" });
+
+  allow();
+  assert.match((await page()).problems.error, /^Only people/);
+  await ends(next);
+  // What was sent to somebody with more rights is no start for a change.
+  const after = messages(
+    await ask("/api/live?since=", { "last-event-id": since }),
+  );
+  const whole = (await after())!;
+  assert.match(whole.data!, /^\[\{.*"problems":\{"error":"Only people/);
+
+  allow("bob@example.com");
+  await ends(after);
+});
+
 test("only people who may make changes get the texts of errors", async () => {
   const [others, trusted] = await Effect.gen(function* () {
     const live = yield* Live;
@@ -741,4 +912,315 @@ test("nothing changes while a command without an answer may still run", async ()
     Effect.provide(Control.layer.pipe(Layer.provide([restate, fleet]))),
     Effect.runPromise,
   );
+});
+
+/** What a visitor can write to look like the operator. */
+const FORGED = {
+  host: "localhost",
+  origin: "http://localhost",
+  "content-type": "application/json",
+  "tailscale-user-login": "owner@example.com",
+  "x-forwarded-for": "127.0.0.1",
+};
+
+/** A dashboard that can be shared, and somebody at the other end of the link. */
+async function outside(t: TestContext, options = {}) {
+  const dashboard = await start(t, options);
+  const { ask, tunnel, live } = dashboard;
+  const guest = async (
+    method: string,
+    path: string,
+    headers = {},
+    body?: string,
+  ) => {
+    const { status, bytes, ...rest } = await ask(
+      method,
+      path,
+      body === undefined ? undefined : Buffer.from(body),
+      { host: "test.example", ...headers },
+      tunnel.socket,
+    );
+    return { status, headers: rest.headers, body: bytes.toString() };
+  };
+  const { fetch } = globalThis;
+  t.mock.method(globalThis, "fetch", async (...args: [string]) =>
+    args[0] === "https://test.example/" ? guest("GET", "/") : fetch(...args),
+  );
+  const state = () => live.get("share")!;
+  const until = async (wanted: string) => {
+    for (let i = 0; i < 100 && state().state !== wanted; i++) await sleep(20);
+    assert.equal(state().state, wanted);
+    return state();
+  };
+  const share = (hours: number, headers = {}) =>
+    ask("POST", "/api/share", { hours }, headers);
+  /** Shares, and enters with the link. */
+  const enter = async () => {
+    assert.equal((await share(8)).status, 200);
+    const on = (await until("on")) as Share & { state: "on" };
+    const [address, key] = on.url.split("#") as [string, string];
+    assert.equal(address, "https://test.example/");
+    const { status, headers } = await guest("POST", "/enter", {}, key);
+    assert.equal(status, 204);
+    const set = headers["set-cookie"]![0]!;
+    return { key, set, cookie: { cookie: set.split(";")[0]! } };
+  };
+  return { ...dashboard, guest, state, until, share, enter };
+}
+
+test("only somebody who may change things can share the dashboard", async (t) => {
+  const { root, share, state, tunnel } = await outside(t);
+  const off = { state: "off", problem: null };
+  assert.deepEqual(state(), off);
+  // Tailscale Serve adds this for somebody who is not on the list.
+  const ann = { "tailscale-user-login": "ann@example.com" };
+  assert.equal((await share(1, ann)).status, 403);
+  assert.equal((await share(2)).status, 400);
+  assert.deepEqual(state(), off);
+  assert.equal(tunnel.open, 0);
+  assert.deepEqual(
+    readdirSync(join(root, "own")).filter((f) => /^share-|flared/.test(f)),
+    [],
+  );
+  const attached = await outside(t, { readOnly: true });
+  assert.equal((await attached.share(1)).status, 403);
+  assert.equal(attached.state(), null);
+});
+
+test("the address alone shows nothing, whatever the visitor claims to be", async (t) => {
+  const { guest, enter, tunnel, live } = await outside(t);
+  const { key, set } = await enter();
+  assert.match(
+    set,
+    /^__Host-guest=.*; Path=\/; Max-Age=28\d{3}; Secure; HttpOnly; SameSite=Strict$/,
+  );
+  assert.equal(statSync(tunnel.socket).mode & 0o777, 0o600);
+  await Effect.runPromise(live.set("node", { id: "secret-node" } as never));
+  for (const headers of [
+    {},
+    FORGED,
+    { cookie: "__Host-guest=" + key.slice(1) },
+    { cookie: "x=" + key },
+  ])
+    for (const path of [
+      "/",
+      "/settings",
+      "/index.html",
+      "/theme.js",
+      "/api/live?since=",
+      "/api/session",
+      "/api/config",
+      "/api/history",
+      "/assets/app-1.js",
+    ]) {
+      const { status, body, headers: sent } = await guest("GET", path, headers);
+      assert.equal(status, 401, path);
+      assert.doesNotMatch(body, /Miner<|secret|let a/);
+      assert.equal(sent["referrer-policy"], "no-referrer");
+      assert.equal(sent["x-robots-tag"], "noindex, nofollow");
+      assert.equal(sent["cache-control"], "no-store");
+      assert.equal(sent["set-cookie"], undefined);
+    }
+  assert.equal((await guest("POST", "/enter", FORGED, "wrong")).status, 403);
+  assert.equal((await guest("POST", "/enter", {}, key.repeat(50))).status, 403);
+});
+
+test("a guest looks and can do nothing else", async (t) => {
+  const { guest, enter, node } = await outside(t);
+  const { cookie } = await enter();
+  const headers = { ...FORGED, ...cookie };
+  assert.match(
+    (await guest("GET", "/", { ...headers, accept: "text/html" })).body,
+    /Miner<script .* data-via="link"/,
+  );
+  const asset = await guest("GET", "/assets/app-1.js", headers);
+  assert.match(asset.body, /let a = 1;/);
+  // Or Cloudflare would answer strangers from its cache.
+  assert.match(asset.headers["cache-control"]!, /^private/);
+  const { who, via, reason } = GUEST;
+  assert.deepEqual(
+    JSON.parse((await guest("GET", "/api/session", headers)).body),
+    { who, via, addresses: { here: "" }, canChange: false, reason },
+  );
+  assert.equal((await guest("GET", "/api/nodes", headers)).body, "[]");
+  const now = Date.now();
+  const history = `/api/history?metrics=cpu&by=metric&from=${now - 3_600_000}&to=${now}`;
+  assert.equal((await guest("GET", history, headers)).status, 200);
+  for (const path of [
+    "/api/config",
+    "/api/config/raw?name=",
+    "/api/config/knobs?name=",
+    "/api/config/export",
+    "/api/miner.crt",
+    "/api/samples?county=a&transform=b&kind=errored&code=c",
+  ])
+    assert.equal((await guest("GET", path, headers)).status, 403, path);
+  for (const [method, path] of [
+    ["POST", "/api/counties/command"],
+    ["POST", "/api/share"],
+    ["PUT", "/api/config/raw?name="],
+    ["PATCH", "/api/config/knobs?name="],
+    ["DELETE", "/"],
+    ["OPTIONS", "/"],
+  ] as const)
+    assert.equal((await guest(method, path, headers, "{}")).status, 405, path);
+  assert.equal(node.calls.length, 0);
+});
+
+test("guests are counted, see no link and no record, and are cut off at once", async (t) => {
+  const { guest, enter, tunnel, live, state, share, until } = await outside(t);
+  const { cookie, key } = await enter();
+  await Effect.runPromise(
+    live.set("problems", {
+      items: [
+        {
+          severity: "stop",
+          title: "Cannot read /Users/ann/x on 10.1.2.3",
+          detail: "parcel 7",
+        },
+      ],
+      reasons: [
+        { code: "PARCEL_MISSING" },
+        { code: "Ann Smith has no parcel" },
+      ],
+    } as never),
+  );
+  let seen = "";
+  const look = async (path: string, headers = {}) => {
+    const stream = await new Promise<IncomingMessage>((resolve, reject) =>
+      request(
+        {
+          socketPath: tunnel.socket,
+          path,
+          headers: { ...cookie, ...headers },
+        },
+        resolve,
+      )
+        .once("error", reject)
+        .end(),
+    );
+    stream.on("error", () => {});
+    stream.on("data", (chunk) => (seen += chunk));
+    return new Promise((resolve) => stream.once("close", resolve));
+  };
+  const over = [look("/api/live?since=")];
+  await sleep(200);
+  assert.equal((state() as { guests: number }).guests, 1);
+  seen += (await guest("GET", "/", { ...cookie, accept: "text/html" })).body;
+  assert.equal(seen.match(/"share":null/g)?.length, 2);
+  assert.equal(seen.match(/PARCEL_MISSING/g)?.length, 2);
+  assert.doesNotMatch(seen, /Ann|\/ann|10\.1\.2\.3|parcel 7/);
+  assert(!seen.includes(key));
+
+  // No other way to ask for it goes uncounted or stays open.
+  over.push(look("//api/%6cive;x"));
+  over.push(look("/api/live/", { connection: "upgrade", upgrade: "x" }));
+  await sleep(100);
+  assert.equal((state() as { guests: number }).guests, 3);
+
+  const asked = Date.now();
+  assert.equal((await share(0)).status, 200);
+  await Promise.all(over);
+  assert(Date.now() - asked < 1500, "a stream goes on");
+  assert.equal(tunnel.late, false);
+  assert.deepEqual(await until("off"), { state: "off", problem: null });
+  assert.equal(tunnel.open, 0);
+  await assert.rejects(guest("GET", "/", cookie), /ENOENT/);
+});
+
+test("sharing ends also when the page that asked for it goes away", async (t) => {
+  const { enter, port, until, tunnel } = await outside(t);
+  await enter();
+  const leave = AbortSignal.timeout(50); // It takes 100.
+  const headers = {
+    origin: `http://127.0.0.1:${port}`,
+    "content-type": "application/json",
+  };
+  await assert.rejects(
+    fetch(`http://127.0.0.1:${port}/api/share`, {
+      method: "POST",
+      headers,
+      body: '{"hours":0}',
+      signal: leave,
+    }),
+  );
+  assert.deepEqual(await until("off"), { state: "off", problem: null });
+  assert.equal(tunnel.open, 0);
+});
+
+test("a new link, many wrong keys or a broken tunnel end the sharing", async (t) => {
+  const { guest, enter, until, tunnel } = await outside(t);
+  const old = await enter();
+  const { socket } = tunnel;
+  await enter();
+  assert.notEqual(tunnel.socket, socket);
+  assert.equal(tunnel.open, 1);
+  assert.equal((await guest("GET", "/", old.cookie)).status, 401);
+
+  for (let i = 0; i < 98; i++) await guest("POST", "/enter", {}, "no" + i);
+  await guest("GET", "/", { cookie: "__Host-guest=no" }).catch(() => {});
+  const { problem } = (await until("off")) as { problem: string };
+  assert.match(problem, /many wrong keys/);
+
+  await enter();
+  Deferred.doneUnsafe(
+    tunnel.broken,
+    Effect.fail(new Refused({ status: 502, message: "It ended." })),
+  );
+  assert.deepEqual(await until("off"), { state: "off", problem: "It ended." });
+  assert.equal(tunnel.open, 0);
+});
+
+test("a link ends on time, and guests cannot ask without end", async (t) => {
+  // The timer runs on the clock of the test, Date on the real one.
+  const { enter, until, pass, tunnel } = await outside(t, { ownClock: true });
+  await enter();
+  await pass("7 hours");
+  assert.equal(tunnel.open, 1);
+  await pass("1 hour");
+  assert.deepEqual(await until("off"), { state: "off", problem: null });
+  assert.equal(tunnel.open, 0);
+  const door = (until: number) =>
+    makeDoor({ until, count: () => Effect.void, shut: () => Effect.void });
+  const status = ({ pass, key }: ReturnType<typeof door>) =>
+    Effect.runPromise(
+      Effect.scoped(
+        pass({
+          url: "/api/session",
+          method: "GET",
+          cookies: { "__Host-guest": key },
+        } as never),
+      ).pipe(
+        Effect.match({ onSuccess: () => 200, onFailure: (e) => e.status }),
+      ),
+    );
+  assert.equal(await status(door(Date.now() - 1)), 410);
+  const busy = door(Date.now() + 1e6);
+  const answers = new Set<number>();
+  for (let i = 0; i < 1300; i++) answers.add(await status(busy));
+  assert.deepEqual([...answers], [200, 429]);
+});
+
+test("the page hears it when Cloudflare gives no new link", async (t) => {
+  const own = mkdtempSync(join(tmpdir(), "tunnel-"));
+  t.after(() => rmSync(own, { recursive: true }));
+  // Stands in for cloudflared, so nothing is downloaded.
+  writeFileSync(
+    join(own, `cloudflared-${VERSION}`),
+    "#!/bin/sh\necho 'failed to request quick Tunnel: status 429' >&2\nexit 1\n",
+    { mode: 0o700 },
+  );
+  const { message } = await Effect.flatMap(Tunnel, (tunnel) =>
+    Effect.flip(tunnel.open(join(own, "share-1"))),
+  ).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Tunnel.layer.pipe(
+        Layer.provide(Layer.succeed(Env, { own } as Env["Service"])),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Effect.runPromise,
+  );
+  assert.match(message, /no new link for now/);
 });

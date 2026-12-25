@@ -2,9 +2,14 @@
 // all components. Nothing polls; the server pushes.
 import { useSyncExternalStore } from "react";
 import type { Live, Machine, Section } from "../../shared/contract.ts";
-import { share } from "./share.ts";
+import { apply } from "../../shared/patch.ts";
 
-const values: Partial<Live> = {};
+/** The page comes with the numbers in it, except from the development server. */
+const first = document.getElementById("live");
+/** Somebody looks through a share link: there are no settings and no addresses. */
+export const GUEST = first?.dataset.via === "link";
+
+let values: Partial<Live> = {};
 const listeners = new Map<string, Set<() => void>>();
 const tell = (key: string) => listeners.get(key)?.forEach((f) => f());
 const subscribe = (key: string) => (listener: () => void) => {
@@ -20,6 +25,7 @@ const SECTIONS: Section[] = [
   "machine",
   "storage",
   "problems",
+  "share",
 ];
 const subscriptions = Object.fromEntries(
   SECTIONS.map((section) => [section, subscribe(section)]),
@@ -57,43 +63,55 @@ export const holdReload = (hold: boolean) => {
 
 let source: EventSource | undefined;
 let heard = 0;
+/** How long silence may last: the first message is big and the link may be slow. */
+let patience = 15_000;
+let since = "";
 let release: string | undefined;
 
-function receive(section: Section, text: string) {
-  heard = Date.now();
-  setLink("live");
-  const next = share(values[section], JSON.parse(text));
-  if (section === "machine")
-    recent = [...recent.slice(1 - RECENT), next as Machine];
-  if (section === "node") {
-    const { dashboard } = next as Live["node"];
-    release ??= dashboard;
-    if (dashboard !== release && !holding) location.reload();
+function receive(id: string, change: unknown) {
+  since = id;
+  const before = values;
+  // A server that has just started does not know every section yet.
+  values = { ...before, ...(apply(before, change) as Partial<Live>) };
+  const { machine, node } = values;
+  if (machine && machine !== before.machine)
+    recent = [...recent.slice(1 - RECENT), machine];
+  if (node) {
+    release ??= node.dashboard;
+    if (node.dashboard !== release && !holding) location.reload();
   }
-  if (next === values[section]) return;
-  (values as Record<Section, unknown>)[section] = next;
-  tell(section);
+  for (const section of SECTIONS)
+    if (values[section] !== before[section]) tell(section);
 }
 
 function open() {
   source?.close();
   heard = Date.now();
-  source = new EventSource("/api/live");
-  for (const section of SECTIONS)
-    source.addEventListener(section, (e: MessageEvent<string>) =>
-      receive(section, e.data),
-    );
+  patience = 15_000;
+  source = new EventSource(`/api/live?since=${since}`);
+  source.onopen = () => {
+    heard = Date.now();
+    patience = 60_000;
+  };
+  source.onmessage = (e: MessageEvent<string>) => {
+    heard = Date.now();
+    patience = 15_000;
+    receive(e.lastEventId, JSON.parse(e.data));
+    setLink("live");
+  };
   source.onerror = () => setLink("lost");
 }
 
 export function connect() {
+  if (first) receive(first.dataset.since!, [JSON.parse(first.textContent)]);
   open();
   setInterval(() => {
-    if (source && Date.now() - heard > 15_000) {
+    if (source && Date.now() - heard > patience) {
       setLink("lost");
       open();
     }
   }, 5_000);
+  addEventListener("online", open);
   // A hidden page lets go after a minute, so the node does no work for nobody.
   let letGo: ReturnType<typeof setTimeout>;
   document.addEventListener("visibilitychange", () => {
@@ -103,6 +121,7 @@ export function connect() {
         source?.close();
         source = undefined;
       }, 60_000);
-    else if (!source) open();
+    // It may have slept, and the connection may be dead without a word.
+    else if (!source || Date.now() - heard > 6_000) open();
   });
 }

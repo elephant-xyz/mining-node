@@ -25,6 +25,7 @@ import {
   CheckFile,
   CountyCommand,
   SaveFile,
+  ShareFor,
   type Imported,
 } from "../shared/requests.ts";
 
@@ -75,28 +76,34 @@ const Millis = Schema.Int.check(
   Schema.isBetween({ minimum: 0, maximum: 1e13 }),
 );
 
+const view = HttpApiGroup.make("view").add(
+  HttpApiEndpoint.get("session", "/session", {
+    success: answer<Session>(),
+  }),
+  HttpApiEndpoint.get("nodes", "/nodes", {
+    success: answer<Neighbour[]>(),
+  }),
+  HttpApiEndpoint.get("history", "/history", {
+    query: {
+      metrics: list(Schema.Literals(Object.keys(METRICS) as Metric[])),
+      by: Schema.Literals(["metric", "county", "part"]),
+      county: Schema.optional(Name),
+      part: Schema.optional(Name),
+      from: Millis,
+      to: Millis,
+    },
+    success: answer<History>(),
+  }),
+);
+
+/** All that guests may ask. */
+export const look = HttpApi.make("dashboard")
+  .add(view)
+  .prefix("/api")
+  .middleware(Gate);
+
 export const api = HttpApi.make("dashboard")
-  .add(
-    HttpApiGroup.make("view").add(
-      HttpApiEndpoint.get("session", "/session", {
-        success: answer<Session>(),
-      }),
-      HttpApiEndpoint.get("nodes", "/nodes", {
-        success: answer<Neighbour[]>(),
-      }),
-      HttpApiEndpoint.get("history", "/history", {
-        query: {
-          metrics: list(Schema.Literals(Object.keys(METRICS) as Metric[])),
-          by: Schema.Literals(["metric", "county", "part"]),
-          county: Schema.optional(Name),
-          part: Schema.optional(Name),
-          from: Millis,
-          to: Millis,
-        },
-        success: answer<History>(),
-      }),
-    ),
-  )
+  .add(view)
   .add(
     HttpApiGroup.make("operate").add(
       // Errors can quote the record, so not everybody may see them.
@@ -113,6 +120,10 @@ export const api = HttpApi.make("dashboard")
       HttpApiEndpoint.post("command", "/counties/command", {
         payload: CountyCommand,
         success: answer<{ counties: Record<string, string> }>(),
+      }),
+      HttpApiEndpoint.post("share", "/share", {
+        payload: ShareFor,
+        success: answer<object>(),
       }),
       HttpApiEndpoint.get("files", "/config", {
         success: answer<ConfigFile[]>(),

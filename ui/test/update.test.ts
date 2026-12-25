@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Effect, Layer } from "effect";
 import { Env } from "../server/env.ts";
+import { Live } from "../server/live.ts";
 import { update } from "../server/update.ts";
 
 /** Runs the updater of 0.1.4 under a supervisor that only listens. */
-async function supervised(t: TestContext, body: string) {
+async function supervised(t: TestContext, body: string, sharing = false) {
   const directory = mkdtempSync(join(tmpdir(), "ui-releases-"));
   mkdirSync(join(directory, "0.1.5"));
   const { send } = process;
@@ -26,10 +27,15 @@ async function supervised(t: TestContext, body: string) {
     async () => new Response(body),
   );
   const env = Layer.succeed(Env, { version: "0.1.4" } as Env["Service"]);
+  const live = Layer.effectDiscard(
+    Effect.gen(function* () {
+      if (sharing) yield* (yield* Live).set("share", { state: "starting" });
+    }),
+  ).pipe(Layer.provideMerge(Live.layer));
   const run = () =>
     Effect.runPromise(
       Effect.scoped(
-        Layer.build(update.pipe(Layer.provide(env))).pipe(
+        Layer.build(update.pipe(Layer.provide([env, live]))).pipe(
           Effect.andThen(Effect.sleep(500)),
         ),
       ),
@@ -49,6 +55,11 @@ test("a started server says so, then asks for the newer release once per 15 minu
   await run();
   assert.deepEqual(said.slice(2), ["healthy"]);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("a new release waits until the dashboard is no longer shared", async (t) => {
+  const { said } = await supervised(t, '[{"ref":"refs/tags/ui-v0.1.5"}]', true);
+  assert.deepEqual(said, ["healthy"]);
 });
 
 test("an answer that is not a release list changes nothing", async (t) => {

@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { deflateRawSync, gzipSync } from "node:zlib";
-import type { StoragePart } from "../shared/contract.ts";
+import type { Storage, StoragePart } from "../shared/contract.ts";
 import { addUp, limitsOf, storage } from "../server/collect/storage.ts";
 import { Env } from "../server/env.ts";
 import { Fleet } from "../server/fleet.ts";
@@ -141,10 +141,13 @@ test("shows what takes the space, again after a restart", async (t) => {
       const viewer = yield* Effect.forkChild(
         Stream.runDrain(live.events(true)),
       );
-      while (!enough(live.get("storage")?.parts ?? []))
-        yield* Effect.sleep("50 millis");
+      const now = () => {
+        const { parts = {}, ...rest } = live.get("storage") ?? {};
+        return { ...(rest as Storage), parts: Object.values(parts) };
+      };
+      while (!enough(now().parts)) yield* Effect.sleep("50 millis");
       yield* Fiber.interrupt(viewer);
-      return live.get("storage")!;
+      return now();
     }).pipe(
       Effect.provide(storage.pipe(Layer.provideMerge(base))),
       Effect.timeout("30 seconds"),
@@ -182,11 +185,12 @@ test("shows what takes the space, again after a restart", async (t) => {
     seen.parts.find(({ what }) => what === "Downloads")!.estimated,
     true,
   );
-  // Everything together is what the disk has in use.
-  assert.equal(
-    seen.parts.reduce((sum, { bytes }) => sum + bytes, 0),
-    seen.disk.total - seen.disk.free,
-  );
+  // Everything together is what the disk has in use; the page gets free space
+  // in steps of 0.1 GB.
+  const used = seen.parts.reduce((sum, { bytes }) => sum + bytes, 0);
+  assert.ok(Math.abs(seen.disk.total - used - seen.disk.free) <= 50e6);
+  assert.equal(seen.disk.free % 100e6, 0);
+  assert.ok(Math.abs(Date.now() - seen.measuredAt) < 60_000);
 
   // The old folders are not read again within a day, only remembered.
   const older = (s: { parts: StoragePart[] }) =>
@@ -218,10 +222,11 @@ test("adds the versions of one source up and never goes below nothing", () => {
     bytes: 100,
     files: 1,
     estimated: true,
-    at: 5,
   };
-  assert.deepEqual(addUp([one, { ...one, bytes: 50, at: 3 }], 120, 9), [
-    { ...one, bytes: 150, files: 2, at: 3 },
+  // Two halves of files with two names are one.
+  const half = { ...one, bytes: 24.5, files: 0.5, estimated: false };
+  assert.deepEqual(Object.values(addUp([one, half, half], 120)), [
+    { ...one, bytes: 149, files: 2 },
   ]);
 });
 

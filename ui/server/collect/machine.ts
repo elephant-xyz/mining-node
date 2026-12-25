@@ -4,7 +4,6 @@
 import { Effect, Layer } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { statfs } from "node:fs/promises";
-import { loadavg } from "node:os";
 import { COMPONENTS, type Machine } from "../../shared/contract.ts";
 import { Env } from "../env.ts";
 import { History, MINUTE, type Point } from "../history.ts";
@@ -24,6 +23,30 @@ import {
 } from "./machine/usage.ts";
 
 const mac = process.platform === "darwin";
+
+const each = <T>(values: T, round: (n: number) => number): T =>
+  typeof values === "number"
+    ? (round(values) as T)
+    : (Object.fromEntries(
+        Object.entries(values as object).map(([k, v]) => [k, each(v, round)]),
+      ) as T);
+const twoDigits = (n: number) => Number(n.toPrecision(2));
+/** As exact as the page shows it: the rest would be sent and never seen. */
+export const readable = (m: Machine): Machine => ({
+  at: Math.round(m.at / 1000) * 1000,
+  clusters: m.clusters.map((c) => ({
+    ...c,
+    cores: c.cores.map((busy) => Math.round(busy * 50) / 50),
+  })),
+  cpu: each(m.cpu, (n) => Math.round(n * 100) / 100),
+  memory: {
+    ...m.memory,
+    used: Math.round(m.memory.used / 50e6) * 50e6,
+    parts: each(m.memory.parts, (n) => Math.round(n / 10e6) * 10e6),
+  },
+  network: each(m.network, twoDigits),
+  disk: each(m.disk, twoDigits),
+});
 
 export const machine = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -70,12 +93,10 @@ export const machine = Layer.effectDiscard(
         measured = now;
         flows = undefined;
       }
-      yield* live.set("machine", {
-        at: Math.round(now.at),
-        load: loadavg()[0]!,
-        network,
-        ...between(before, now, roles),
-      });
+      yield* live.set(
+        "machine",
+        readable({ at: now.at, network, ...between(before, now, roles) }),
+      );
 
       const since = remembered;
       if (Math.floor(now.at / MINUTE) === Math.floor(since.at / MINUTE)) return;

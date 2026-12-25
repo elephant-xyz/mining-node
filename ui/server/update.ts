@@ -6,6 +6,7 @@ import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stageDashboard } from "../../src/dashboard.ts";
 import { Env } from "./env.ts";
+import { Live } from "./live.ts";
 
 const EVERY = 900_000;
 
@@ -15,6 +16,7 @@ export const update = Layer.effectDiscard(
     const directory = process.env.MINING_RELEASES;
     if (!process.send || !directory) return;
     const { version } = yield* Env;
+    const live = yield* Live;
     process.send("healthy");
 
     // Survives restarts, so that a server that keeps crashing neither uses up
@@ -26,7 +28,10 @@ export const update = Layer.effectDiscard(
       const next = yield* Effect.tryPromise(() =>
         stageDashboard(directory, version),
       );
-      if (next) process.send?.({ upgrade: next });
+      // A restart ends the sharing, which ends by itself within a day.
+      const sharing = live.get("share");
+      if (next && (!sharing || sharing.state === "off"))
+        process.send?.({ upgrade: next });
     });
     yield* check.pipe(
       Effect.catchCause((cause) =>

@@ -3,6 +3,7 @@ import { Failure } from "@/components/failure";
 import { Page, Shell } from "@/components/shell";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
+import { GUEST } from "@/lib/live";
 import { Link, RouterProvider, useRouter } from "@/lib/router";
 import { PipelinePage } from "@/pages/pipeline";
 
@@ -18,8 +19,10 @@ const load = {
     import("@/pages/machine").then((m) => ({ default: m.MachinePage })),
   "/history": () =>
     import("@/pages/history").then((m) => ({ default: m.HistoryPage })),
-  "/settings": () =>
-    import("@/pages/settings").then((m) => ({ default: m.SettingsPage })),
+  ...(!GUEST && {
+    "/settings": () =>
+      import("@/pages/settings").then((m) => ({ default: m.SettingsPage })),
+  }),
 };
 const loadCounty = () =>
   import("@/pages/county").then((m) => ({ default: m.CountyPage }));
@@ -41,7 +44,7 @@ export async function firstPage() {
   if (pathname.startsWith("/county/"))
     CountyPage = (await soon(loadCounty()))?.default ?? CountyPage;
   else if (pathname in load) {
-    const page = await soon(load[pathname as keyof typeof load]());
+    const page = await soon(load[pathname as keyof typeof load]!());
     if (page) PAGES[pathname] = page.default;
   }
 }

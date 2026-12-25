@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { api, useAsk } from "@/lib/api";
 import { useLive } from "@/lib/live";
+import { copy } from "@/lib/utils";
 
 const PLACES: [keyof Addresses, string][] = [
   ["here", "On the mining computer"],
@@ -24,7 +25,7 @@ const PLACES: [keyof Addresses, string][] = [
 ];
 
 /** The one in the browser's address bar. */
-function used({ via, addresses }: Session): keyof Addresses {
+function used({ via, addresses }: Session): keyof Addresses | "link" {
   const host = location.hostname;
   if (host === addresses.localIp) return "localIp";
   if (host === addresses.tailnetIp) return "tailnetIp";
@@ -44,7 +45,7 @@ export function NodeMenu() {
   const { secure } = addresses;
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger className="flex h-8 shrink-0 items-center gap-1 rounded-md px-1 text-xs xl:min-w-32 xl:px-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current">
+      <DropdownMenuTrigger className="flex h-8 shrink-0 items-center gap-1 rounded-md px-1 text-xs pointer-coarse:-my-1.5 pointer-coarse:h-11 max-xl:justify-center max-xl:pointer-coarse:-mx-2.75 max-xl:pointer-coarse:w-11 xl:min-w-32 xl:px-1.5 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current">
         <span className="sr-only">Addresses of this node</span>
         {ip ? <span className="max-xl:hidden">{ip}</span> : null}
         <ChevronDownIcon className="size-3.5" aria-hidden="true" />
@@ -133,20 +134,6 @@ function Address({
       <span className="sr-only">Copy</span>
     </DropdownMenuItem>
   );
-}
-
-/** Browsers offer a clipboard only over HTTPS and on localhost. */
-async function copy(text: string, shown: HTMLElement) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const selection = getSelection()!;
-    selection.selectAllChildren(shown);
-    const done = document.execCommand("copy");
-    selection.removeAllRanges();
-    return done;
-  }
 }
 
 /** Rendered only while the menu is open, so nobody searches for nothing. */

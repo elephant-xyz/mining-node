@@ -35,7 +35,7 @@ MCowBQYDK2VwAyEAGCQqATUkDGKdek8V/weHkQQ0YlxTwqtvBRMLl8nKg5E=
 const byVersion = (a: string, b: string) =>
   a.localeCompare(b, "en", { numeric: true });
 
-async function download(url: string, limit: number) {
+export async function download(url: string, limit: number) {
   const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok || !response.body)
     throw Error(`${url} answered ${response.status}`);

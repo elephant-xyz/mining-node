@@ -1,7 +1,7 @@
 // The one HTTP server: the page, the event stream and everything a viewer may
 // ask or change.
 import { NodeHttpServer, NodeStream } from "@effect/platform-node";
-import { ByteSize, Context, Effect, Layer, Stream } from "effect";
+import { ByteSize, Context, Effect, Layer, Semaphore, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import {
   HttpIncomingMessage,
@@ -19,10 +19,11 @@ import type { X509Certificate } from "node:crypto";
 import { createServer } from "node:http";
 import { createSecureServer } from "node:http2";
 import { isIPv4, type Socket } from "node:net";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { constants, createBrotliCompress, createGzip } from "node:zlib";
+import { constants, createGzip } from "node:zlib";
 import { Access } from "./access.ts";
-import { api, Gate, Refused, Viewer } from "./api.ts";
+import { api, Gate, look, Refused, Viewer, type Asker } from "./api.ts";
 import { samples } from "./collect/problems/samples.ts";
 import { ConfigFiles, unzip } from "./config-files.ts";
 import { Control } from "./control.ts";
@@ -31,6 +32,7 @@ import { Fleet } from "./fleet.ts";
 import { History } from "./history.ts";
 import { Live } from "./live.ts";
 import { announce, findNodes } from "./names.ts";
+import { GUEST, Share, type Door, type Pass } from "./share.ts";
 import { openCertificates } from "./tls.ts";
 
 const answer = ({ status, message, pending }: Refused) =>
@@ -128,39 +130,52 @@ const view = HttpApiBuilder.group(
       ),
       "1 minute",
     );
+    // A question about a year can take a second, and nothing else runs then. All
+    // who only look wait for each other, and get half of the time at most.
+    const turn = Semaphore.makeUnsafe(1);
+    let rested = 0;
+    const gently = <A, E>(answer: Effect.Effect<A, E>) =>
+      Effect.gen(function* () {
+        yield* Effect.sleep(Math.max(0, rested - Date.now()));
+        const start = Date.now();
+        const result = yield* answer;
+        rested = 2 * Date.now() - start;
+        return result;
+      }).pipe(turn.withPermit);
     return handlers.handleAll({
       // Their names lead nowhere from another network.
       nodes: () =>
         Effect.flatMap(Viewer, ({ via }) =>
-          via === "tailscale" ? Effect.succeed([]) : nodes,
+          via === "tailscale" || via === "link" ? Effect.succeed([]) : nodes,
         ),
       session: Effect.fnUntraced(function* () {
         const { who, via, trusted, reason } = yield* Viewer;
         return {
           who,
           via,
-          addresses: yield* addresses(trusted),
+          addresses: via === "link" ? { here: "" } : yield* addresses(trusted),
           canChange: trusted && !env.readOnly,
           reason: env.readOnly ? READ_ONLY : reason,
         };
       }),
-      history: ({ query }) =>
-        query.from < query.to
-          ? history.ask({ ...query, metrics: [...query.metrics] }).pipe(
-              Effect.mapError(
-                () =>
-                  new Refused({
-                    status: 500,
-                    message: "The history cannot be read.",
-                  }),
-              ),
-            )
-          : Effect.fail(
+      history: Effect.fnUntraced(function* ({ query }) {
+        if (query.from >= query.to)
+          return yield* new Refused({
+            status: 400,
+            message: "`from` must be before `to`.",
+          });
+        const { trusted } = yield* Viewer;
+        const answer = history.ask({ ...query, metrics: [...query.metrics] });
+        return yield* (trusted ? answer : gently(answer)).pipe(
+          Effect.mapError(
+            () =>
               new Refused({
-                status: 400,
-                message: "`from` must be before `to`.",
+                status: 500,
+                message: "The history cannot be read.",
               }),
-            ),
+          ),
+        );
+      }),
     });
   }),
 );
@@ -172,6 +187,7 @@ const operate = HttpApiBuilder.group(
     const control = yield* Control;
     const files = yield* ConfigFiles;
     const fleet = yield* Fleet;
+    const share = yield* Share;
     // A change runs to its end even when the page goes away.
     const uninterruptible = { uninterruptible: true };
     return handlers
@@ -188,6 +204,11 @@ const operate = HttpApiBuilder.group(
             ),
           ),
         ),
+      )
+      .handle(
+        "share",
+        ({ payload }) => Effect.as(share.set(payload.hours), {}),
+        uninterruptible,
       )
       .handle("files", () => files.list)
       .handle("raw", ({ query }) => files.raw(query.name))
@@ -289,52 +310,49 @@ const operate = HttpApiBuilder.group(
   }),
 );
 
-/**
- * Sections are sent whole and change little, so brotli, which remembers the
- * last megabytes, sends almost only the changes. Browsers ask for it on
- * localhost and HTTPS, and for gzip everywhere.
- */
-const PACKERS = {
-  br: () =>
-    createBrotliCompress({
-      flush: constants.BROTLI_OPERATION_FLUSH,
-      params: {
-        [constants.BROTLI_PARAM_QUALITY]: 4,
-        [constants.BROTLI_PARAM_LGWIN]: 20,
-      },
-    }),
-  gzip: () => createGzip({ flush: constants.Z_SYNC_FLUSH }),
-};
-
-const events = HttpRouter.add(
-  "GET",
-  "/api/live",
-  Effect.gen(function* () {
-    const live = yield* Live;
-    // A comment every 15 seconds: it finds dead connections on both ends.
-    const beat = Stream.tick("15 seconds").pipe(Stream.map(() => ":\n\n"));
-    const { headers } = yield* HttpServerRequest.HttpServerRequest;
-    const accepted = headers["accept-encoding"] ?? "";
-    const packer = (["br", "gzip"] as const).find((p) =>
-      new RegExp(`\\b${p}\\b`).test(accepted),
-    );
-    const { trusted } = yield* (yield* Access).admit(
-      yield* HttpServerRequest.HttpServerRequest,
-    );
-    const plain = Stream.merge(live.events(trusted), beat).pipe(
-      Stream.encodeText,
-    );
-    return packer
-      ? HttpServerResponse.stream(
-          NodeStream.pipeThroughSimple(plain, PACKERS[packer]),
-          {
+const events = (watch: Door["watch"] | Effect.Effect<void> = Effect.void) =>
+  HttpRouter.add(
+    "GET",
+    "/api/live",
+    Effect.gen(function* () {
+      const live = yield* Live;
+      const access = yield* Access;
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const { trusted } = yield* access.admit(request);
+      yield* watch;
+      // Ends for somebody who may see less or more by now; the page comes back
+      // at once, if it may. Twice, because Tailscale may miss one question.
+      let missed = 0;
+      const over = access.admit(request).pipe(
+        Effect.match({
+          onFailure: () => false,
+          onSuccess: (now) => now.trusted === trusted,
+        }),
+        Effect.delay("20 seconds"),
+        Effect.repeat({
+          until: (same) => (missed = same ? 0 : missed + 1) === 2,
+        }),
+      );
+      const since =
+        new URL(request.url, "http://x").searchParams.get("since") ?? "";
+      const plain = live
+        .events(trusted, request.headers["last-event-id"] ?? since)
+        .pipe(Stream.interruptWhen(over), Stream.encodeText);
+      return /\bgzip\b/.test(request.headers["accept-encoding"] ?? "")
+        ? HttpServerResponse.stream(
+            NodeStream.pipeThroughSimple(plain, () =>
+              createGzip({ flush: constants.Z_SYNC_FLUSH }),
+            ),
+            {
+              contentType: "text/event-stream",
+              headers: { "content-encoding": "gzip" },
+            },
+          )
+        : HttpServerResponse.stream(plain, {
             contentType: "text/event-stream",
-            headers: { "content-encoding": packer },
-          },
-        )
-      : HttpServerResponse.stream(plain, { contentType: "text/event-stream" });
-  }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
-);
+          });
+    }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
+  );
 /** Whoever trusts this file trusts what it says, so it needs a safe way there. */
 const certificate = HttpRouter.add(
   "GET",
@@ -360,13 +378,12 @@ const certificate = HttpRouter.add(
     });
   }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
 );
-const unknown = HttpRouter.add(
-  "*",
-  "/api/*",
-  Effect.succeed(
-    answer(new Refused({ status: 404, message: "There is no such question." })),
-  ),
-);
+const unknown = (status: number, message: string) =>
+  HttpRouter.add(
+    "*",
+    "/api/*",
+    Effect.succeed(answer(new Refused({ status, message }))),
+  );
 
 const SECURITY = {
   // Component libraries write style attributes and small inlined images.
@@ -375,47 +392,88 @@ const SECURITY = {
   "x-frame-options": "DENY",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
+  "x-robots-tag": "noindex, nofollow",
   "cross-origin-resource-policy": "same-origin",
 };
 const compress = HttpMiddleware.compression({
   algorithms: ["gzip"],
-  compressible: (type) => /^text\/(html|css|javascript)/.test(type),
+  compressible: (type) =>
+    /^(text\/(html|css|javascript)|application\/json|image\/svg)/.test(type),
+});
+
+/** The numbers come with the page, so they need no second round trip. */
+const withState = Effect.fnUntraced(function* (
+  page: HttpServerResponse.HttpServerResponse,
+  dist: string,
+  via: Asker["via"],
+  { id, state }: ReturnType<Live["Service"]["snapshot"]>,
+) {
+  if (
+    page.status !== 200 ||
+    !page.headers["content-type"]?.startsWith("text/html")
+  )
+    return page;
+  const html = yield* Effect.promise(() =>
+    readFile(join(dist, "index.html"), "utf8"),
+  );
+  // Texts from outside must not end the script.
+  const json = JSON.stringify(state).replaceAll("<", "\\u003c");
+  return HttpServerResponse.text(
+    html.replace(
+      "</body>",
+      () =>
+        `<script type="application/json" id="live" data-via="${via}" data-since="${id}">${json}</script></body>`,
+    ),
+    { contentType: "text/html; charset=utf-8" },
+  );
 });
 
 /** Stands before every route, also those that do not exist. */
-const guard = HttpRouter.middleware(
-  Effect.map(
-    Access,
-    (access) => (handler) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const response = yield* access.admit(request).pipe(
-          Effect.matchEffect({
-            onFailure: (e) => Effect.succeed(answer(e)),
-            onSuccess: () => compress(handler),
-          }),
-        );
-        return HttpServerResponse.setHeaders(response, {
-          ...SECURITY,
-          // The page at http:// asks for it at https://, to see whether this
-          // device trusts the certificate. See theme.js.
-          ...(request.url === "/theme.js" && {
-            "cross-origin-resource-policy": "cross-origin",
-          }),
-          "cache-control":
-            request.url.startsWith("/assets/") && response.status < 300
-              ? "public, max-age=31536000, immutable"
-              : "no-store",
-        });
-      }).pipe(
-        Effect.provideService(
-          HttpIncomingMessage.MaxBodySize,
-          ByteSize.mebibytes(16),
-        ),
-      ),
-  ),
-  { global: true },
-);
+const guard = <R>(dist: string, door: Effect.Effect<Pass, never, R>) =>
+  HttpRouter.middleware(
+    Effect.map(
+      Effect.all([door, Live]),
+      ([pass, live]) =>
+        (handler) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const response = yield* pass(request).pipe(
+              Effect.matchEffect({
+                onFailure: Effect.succeed,
+                onSuccess: ({ trusted, via }) =>
+                  compress(
+                    Effect.flatMap(handler, (page) =>
+                      withState(page, dist, via, live.snapshot(trusted)),
+                    ),
+                  ),
+              }),
+            );
+            return HttpServerResponse.setHeaders(response, {
+              ...SECURITY,
+              // The page at http:// asks for it at https://, to see whether this
+              // device trusts the certificate. See theme.js.
+              ...(request.url === "/theme.js" && {
+                "cross-origin-resource-policy": "cross-origin",
+              }),
+              // Private: Cloudflare would answer strangers from its cache.
+              "cache-control":
+                response.status >= 300
+                  ? "no-store"
+                  : request.url.startsWith("/assets/")
+                    ? "private, max-age=31536000, immutable"
+                    : /^\/(theme\.js|favicon\.svg)$/.test(request.url)
+                      ? "private, max-age=86400"
+                      : "no-store",
+            });
+          }).pipe(
+            Effect.provideService(
+              HttpIncomingMessage.MaxBodySize,
+              ByteSize.mebibytes(16),
+            ),
+          ),
+    ),
+    { global: true },
+  );
 
 /** One set of routes behind every listener, and the addresses to open. */
 const listeners = Layer.effectContext(
@@ -424,7 +482,9 @@ const listeners = Layer.effectContext(
     const { self, name, near, mayConnect } = yield* Access;
     // An open event stream must not hold up the end of the process.
     const gracefulShutdownTimeout = "1 second" as const;
-    const local = yield* NodeHttpServer.make(createServer, {
+    // Node's own five seconds end before the next click.
+    const http = () => createServer({ keepAliveTimeout: 75_000 });
+    const local = yield* NodeHttpServer.make(http, {
       port: env.port,
       host: "127.0.0.1",
       gracefulShutdownTimeout,
@@ -437,7 +497,7 @@ const listeners = Layer.effectContext(
     const open = !env.publicPort
       ? null
       : yield* NodeHttpServer.make(
-          () => createServer().prependListener("connection", refuseStrangers),
+          () => http().prependListener("connection", refuseStrangers),
           { port: env.publicPort, ...everywhere },
         ).pipe(
           Effect.catch((e) =>
@@ -529,17 +589,42 @@ const listeners = Layer.effectContext(
   }),
 );
 
+/** For guests: only what shows something, and only past the door. */
+const guests =
+  (dist: string) =>
+  ({ pass, watch }: Door) =>
+    HttpRouter.serve(
+      Layer.mergeAll(
+        guard(dist, Effect.succeed(pass)),
+        HttpApiBuilder.layer(look).pipe(
+          Layer.provide(view),
+          Layer.provide(gate),
+        ),
+        events(watch),
+        unknown(403, GUEST.reason),
+        HttpStaticServer.layer({ root: dist, spa: true }),
+      ),
+      { disableLogger: true, disableListenLog: true },
+    ).pipe(Layer.provide(Layer.succeed(Doors, { http: false, tls: null })));
+
 export const web = (dist: string) =>
   HttpRouter.serve(
     Layer.mergeAll(
-      guard,
+      guard(
+        dist,
+        Effect.map(
+          Access,
+          (access) => (request) =>
+            Effect.mapError(access.admit(request), answer),
+        ),
+      ),
       HttpApiBuilder.layer(api).pipe(
         Layer.provide([view, operate]),
         Layer.provide(gate),
       ),
-      events,
+      events(),
       certificate,
-      unknown,
+      unknown(404, "There is no such question."),
       HttpStaticServer.layer({ root: dist, spa: true }),
     ),
     { disableLogger: true, disableListenLog: true },
@@ -547,5 +632,7 @@ export const web = (dist: string) =>
     Layer.provide([listeners, NodeHttpServer.layerHttpServices]),
     Layer.provide(ConfigFiles.layer),
     Layer.provide(Control.layer),
+    Layer.provide(Share.layer(guests(dist))),
+    Layer.provide(NodeHttpServer.layerHttpServices),
     Layer.provide(Access.layer),
   );
