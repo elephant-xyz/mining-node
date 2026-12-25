@@ -254,6 +254,7 @@ test("joins equal causes and leaves ordinary retries out", () => {
         pipeline: {
           at: 0,
           slow: [],
+          unread: 0,
           totals: {} as never,
           counties: [
             lake([
@@ -345,6 +346,7 @@ test("says that work is slow, but not just after a start", () => {
             totals: {} as never,
             counties: [],
             slow: [{ stage: "transform", perMinute: 70, usual: 1213 }],
+            unread: 0,
           },
         },
       }),
@@ -372,6 +374,7 @@ test("tells of a join that waits for a failing download", () => {
         pipeline: {
           at: 0,
           slow: [],
+          unread: 0,
           totals: {} as never,
           counties: [
             {
@@ -423,6 +426,7 @@ test("notices rejections far above the county's own, but not redone ones", () =>
       {
         at: time,
         slow: [],
+        unread: 0,
         totals: {} as never,
         counties: [
           {

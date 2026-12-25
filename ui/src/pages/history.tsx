@@ -3,6 +3,7 @@ import { CountySelect, useTitles } from "@/components/county-select";
 import { RangeChoice } from "@/components/range-choice";
 import { Page } from "@/components/shell";
 import { bytes, short } from "@/lib/format";
+import { useLive } from "@/lib/live";
 import { useParam } from "@/lib/router";
 import {
   asRange,
@@ -19,6 +20,18 @@ import {
 
 const HOURLY = "records per hour";
 const share = (v: number) => `${v < 10 ? v.toFixed(1) : v.toFixed(0)}%`;
+
+/** The charts grow for some minutes after the first start. */
+function Unread() {
+  const unread = useLive("pipeline")?.unread;
+  return unread ? (
+    <p role="status" className="mb-3 text-muted-foreground">
+      The dashboard is new here and still reads the past of{" "}
+      {unread === 1 ? "one county" : `${unread} counties`}. Until then these
+      charts show too little.
+    </p>
+  ) : null;
+}
 
 export function HistoryPage() {
   const [text, setRange] = useParam("range", "24h");
@@ -68,6 +81,7 @@ export function HistoryPage() {
         </div>
       }
     >
+      <Unread />
       <div className="grid gap-3 md:grid-cols-2">
         <Chart
           title="Prepared"

@@ -632,6 +632,9 @@ const collect = Effect.gen(function* () {
         },
       },
       counties: views,
+      unread: complete
+        ? [...tracks.values()].filter((t) => !t.measured).length
+        : 0,
       slow: complete
         ? slowOf(
             views.flatMap((view) => {

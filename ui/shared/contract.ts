@@ -72,6 +72,8 @@ export type Pipeline = {
   counties: County[];
   /** Stages far below their average of the last 24 hours. */
   slow: { stage: Stage; perMinute: number; usual: number }[];
+  /** Counties whose past is still being read, after the first start. */
+  unread: number;
 };
 
 export type StageTotal = {

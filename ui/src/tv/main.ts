@@ -97,9 +97,11 @@ function open() {
 type Day = ReturnType<typeof dayOf>;
 let days: Record<string, Day> = {};
 let asked = 0;
+let lacked = false;
 /** What the stream does not have. `now` is the server's: a TV's may be wrong. */
-function ask(now: number) {
-  if (Date.now() - asked < AGAIN) return;
+function ask(now: number, unread: number) {
+  if (Date.now() - asked < AGAIN && lacked === unread > 0) return;
+  lacked = unread > 0;
   asked = Date.now();
   const get = <T>(path: string) =>
     fetch(`/api/${path}`).then((r) =>
@@ -108,9 +110,12 @@ function ask(now: number) {
   const ended = ["done", "skipped", "rejected", "invalid", "errored"] as const;
   Promise.all([
     get<Session>("session"),
-    get<History>(
-      `history?by=metric&metrics=prepare,${ended.join()}&from=${now - 86_400_000}&to=${now}`,
-    ),
+    // Its first answer would lack most of a past that is still being read.
+    unread
+      ? null
+      : get<History>(
+          `history?by=metric&metrics=prepare,${ended.join()}&from=${now - 86_400_000}&to=${now}`,
+        ),
   ]).then(
     ([{ addresses }, history]) => {
       const { network, localIp } = addresses;
@@ -120,10 +125,11 @@ function ask(now: number) {
           .filter(Boolean)
           .join("  ·  "),
       );
-      days = {
-        prepare: dayOf(history, ["prepare"]),
-        transform: dayOf(history, [...ended]),
-      };
+      if (history)
+        days = {
+          prepare: dayOf(history, ["prepare"]),
+          transform: dayOf(history, [...ended]),
+        };
       draw();
     },
     () => {
@@ -260,7 +266,7 @@ function draw() {
     attribute(el("free"), "class", low ? "warn" : "");
   }
   if (!pipeline) return;
-  ask(pipeline.at);
+  ask(pipeline.at, pipeline.unread);
 
   const { totals, slow } = pipeline;
   const groups = publishing?.groups ?? [];

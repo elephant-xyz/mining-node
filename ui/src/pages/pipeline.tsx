@@ -257,7 +257,7 @@ function WholeNode({ counties }: { counties: County[] }) {
         </Figure>
       ) : (
         <Figure unit={open.length ? "time left unknown" : undefined}>
-          {open.length ? null : "All done"}
+          {open.length ? "–" : "All done"}
         </Figure>
       )}
       <Notes>
