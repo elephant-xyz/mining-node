@@ -21,18 +21,7 @@ export async function command(
 ) {
   try {
     await api.command({ action, counties: [county.name] });
-    toast.success(
-      DONE[action](county.title),
-      action === "stop"
-        ? {
-            duration: 10_000,
-            action: {
-              label: "Undo",
-              onClick: () => void command("start", county),
-            },
-          }
-        : undefined,
-    );
+    toast.success(DONE[action](county.title));
     return true;
   } catch (e) {
     const { message, pending } = e as Refused;

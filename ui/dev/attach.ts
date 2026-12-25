@@ -44,15 +44,16 @@ execFileSync(
   ],
   { input: bundle },
 );
-// Any port but the one of a dashboard that is installed there: a tunnel to that
-// one could change things.
+// A tunnel to a dashboard that is installed there could change things. On a
+// port that is taken this one ends, and the tunnel with it.
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 // The remote server dies with its input, so a lost connection leaves nothing.
 const script = `
 DASHBOARD_READ_ONLY=true DASHBOARD_PUBLIC_PORT=0 DASHBOARD_PORT=${port} \
 DASHBOARD_DATA=${folder}/data DASHBOARD_VERSION=attached \
 nice -n 10 ${values.node} ${folder}/dist/server/main.js </dev/null & pid=$!
-cat >/dev/null; kill $pid; rm -rf ${folder}/dist`;
+exec 3<&0; (cat <&3; kill $pid) >/dev/null 2>&1 &
+wait $pid; rm -rf ${folder}/dist`;
 const ssh = spawn(
   "ssh",
   [

@@ -1,5 +1,5 @@
 // Commands to the mining node: start, stop and apply.
-import { Context, Effect, Layer, Semaphore } from "effect";
+import { Context, Effect, Fiber, Layer, Semaphore } from "effect";
 import { Refused } from "./api.ts";
 import type { CountyCommand } from "../shared/requests.ts";
 import { Fleet } from "./fleet.ts";
@@ -19,9 +19,12 @@ export class Control extends Context.Service<
   {
     /**
      * One change at a time, in the files and in the node: a command reads the
-     * files, so it must not see half of a change to them.
+     * files, so it must not see half of a change to them, nor a later one.
+     * Whoever asked waits a minute at most; the work goes on to its end.
      */
-    alone<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R>;
+    alone<A, E, R>(
+      work: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | Refused, R>;
     /** Fails when the node does not listen. */
     readonly awake: Effect.Effect<void, Refused>;
     readonly status: Effect.Effect<SettingsStatus, Refused>;
@@ -52,26 +55,15 @@ export class Control extends Context.Service<
         function* (handler: string, body?: readonly string[]) {
           yield* awake;
           const { nodeId } = (yield* fleet.settings).shared;
-          // Interruptible, so the timeout works inside a protected change.
+          // Interruptible, so the dashboard can stop inside a protected change.
           return yield* Effect.interruptible(
             restate.call<SettingsStatus>(
               `NodeSettings/${nodeId}/${handler}`,
               body,
-              90_000,
+              // ponytail: a node that needs longer could still see a later
+              // edit; ask Restate about the invocation if that ever happens.
+              600_000,
             ),
-          ).pipe(
-            Effect.timeoutOrElse({
-              duration: "60 seconds",
-              orElse: () =>
-                Effect.fail(
-                  new Refused({
-                    status: 504,
-                    pending: true,
-                    message:
-                      "The node has not answered yet. The command is not lost: look at the county's state before you send it again.",
-                  }),
-                ),
-            }),
           );
         },
         Effect.catchTag("FleetError", ({ message }) =>
@@ -87,7 +79,26 @@ export class Control extends Context.Service<
           ),
         ),
       );
-      const { withPermit: alone } = yield* Semaphore.make(1);
+      const { withPermit } = yield* Semaphore.make(1);
+      const scope = yield* Effect.scope;
+      const alone = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkIn(withPermit(work), scope);
+          return yield* Effect.interruptible(Fiber.join(fiber)).pipe(
+            Effect.timeoutOrElse({
+              duration: "60 seconds",
+              orElse: () =>
+                Effect.fail(
+                  new Refused({
+                    status: 504,
+                    pending: true,
+                    message:
+                      "The node has not answered yet. The change is not lost: look at the county's state before you repeat it.",
+                  }),
+                ),
+            }),
+          );
+        });
       return Control.of({ alone, awake, status: ask("status"), command: ask });
     }),
   );

@@ -430,6 +430,7 @@ export const publishing = Layer.effectDiscard(
           county: g.info.name,
           countyTitle: g.info.title,
           group: g.group,
+          dryRun: g.info.settings.publish!.dryRun ?? true,
           schedule: g.info.settings.publish!.schedule ?? {
             cron: "0 * * * *",
             timeZone: "UTC",

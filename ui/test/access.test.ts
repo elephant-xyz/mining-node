@@ -20,7 +20,7 @@ const status = (over: object) =>
     },
     User: { 7: { LoginName: "ann@example.com" } },
   });
-const self = parseSelf(status({}));
+const self = parseSelf(status({}))!;
 
 test("only this computer and tailnet addresses get a connection", () => {
   for (const address of [
@@ -55,7 +55,10 @@ test("a tagged machine belongs to nobody", () => {
     owner: "ann@example.com",
     tun: true,
   });
-  assert.equal(parseSelf(status({ Tags: ["tag:shared"] })).owner, null);
+  assert.equal(parseSelf(status({ Tags: ["tag:shared"] }))?.owner, null);
+  // Off, or its program does not run.
+  assert.equal(parseSelf('{"BackendState": "Stopped"}'), null);
+  assert.equal(parseSelf(""), null);
   assert.equal(
     parsePeer(
       '{"Node":{"Name":"ci.tail1.ts.net.","Tags":["tag:ci"]},"UserProfile":{"LoginName":"tagged-devices"}}',
@@ -147,7 +150,10 @@ test("only this computer, its owner and listed logins are trusted", () => {
   // Such a peer can write any header, and may come while Tailscale is slow.
   const forged = { "tailscale-user-login": "ann@example.com" };
   assert.equal(who("127.0.0.1", forged, { peer: bob })?.who, bob.login);
-  assert.equal(who("127.0.0.1", {}, { peer: "unsure" }), null);
+  const unsure = { peer: "unsure" } as const;
+  assert.equal(who("127.0.0.1", {}, unsure)?.trusted, false);
+  assert.equal(who("127.0.0.1", forged, unsure), null);
+  assert.equal(who("100.64.0.9", {}, unsure), null);
 
   assert.equal(who("100.64.0.9"), null);
   assert.equal(who("192.168.1.5", {}, { peer: bob }), null);

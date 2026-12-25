@@ -26,7 +26,7 @@ const SINGLE: Record<string, [label: string, help: string]> = {
   retryMs: ["Pause before a retry, ms", "After a download that failed"],
   "publish.schedule.cron": [
     "Publish schedule",
-    "Five cron fields in UTC: minute, hour, day, month, weekday",
+    "Five cron fields: minute, hour, day, month, weekday",
   ],
 };
 export const whatApplyDoes = (name: string) =>
@@ -186,7 +186,10 @@ export function KnobsForm({
               >
                 <div className="w-80 max-w-full">
                   <div className="font-medium">{label}</div>
-                  <div className="text-xs text-muted-foreground">{help}</div>
+                  <div className="text-xs text-muted-foreground">
+                    {help}
+                    {knob.timeZone ? `, in ${knob.timeZone} time` : null}
+                  </div>
                 </div>
                 {field(knob, label, true)}
               </div>

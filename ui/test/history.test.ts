@@ -26,6 +26,20 @@ test("adds flows up, averages gauges and keeps gaps apart from silence", () => {
   assert.deepEqual(ask(["memory"], "metric").series, [
     { key: "memory", values: [16, null, null] },
   ]);
+  // Longer ranges join many minutes into one point.
+  const five = Math.floor(at / (5 * MINUTE)) * 5 * MINUTE;
+  const wide = openHistory(":memory:");
+  wide.add(
+    [0, 1, 2, 3, 4].map((i) => ({
+      metric: "done",
+      value: 1,
+      at: five + i * MINUTE,
+    })),
+  );
+  const day = { metrics: ["done" as const], by: "metric" as const };
+  const joined = wide.ask({ ...day, from: five, to: five + 24 * HOUR });
+  assert.equal(joined.step, 5 * MINUTE);
+  assert.equal(joined.series[0]!.values[0], 5);
   // Older than two days: only the hours are left.
   const old = now - (now % HOUR) - 72 * HOUR;
   store.add([{ metric: "done", county: "a", value: 9, at: old + MINUTE }]);

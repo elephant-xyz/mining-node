@@ -179,6 +179,8 @@ export type PublishGroup = {
   countyTitle: string;
   group: string;
   phase: PublishPhase;
+  /** It builds files but never sends one. */
+  dryRun: boolean;
   /** What exactly is going on, such as "Hashing 77,321 records". */
   detail: string | null;
   since: Millis | null;
@@ -399,5 +401,7 @@ export type Knob = {
   value: number | string | null;
   /** What the node uses when the value is null. */
   fallback: number | string | null;
+  /** Of a schedule. */
+  timeZone?: string;
 };
 export type Knobs = { name: string; etag: string; file: string; knobs: Knob[] };

@@ -13,11 +13,19 @@ import {
 import { redact } from "../../src/redact.ts";
 import type { Live as Sections, Section } from "../shared/contract.ts";
 
-/** Error texts can quote addresses with keys in them, and everybody looks. */
-const safe = (key: string, value: unknown) =>
-  typeof value === "string" && /^(error|detail|note)$/.test(key)
-    ? redact(value)
-    : value;
+const isText = (key: string, value: unknown): value is string =>
+  typeof value === "string" && /^(error|detail|note)$/.test(key);
+/** Error texts can quote addresses with keys in them. */
+const forTrusted = (key: string, value: unknown) =>
+  isText(key, value) ? redact(value) : value;
+/** They can also quote the record, which is not for everybody. */
+function forOthers(this: object, key: string, value: unknown) {
+  if (key === "error" && value)
+    return "Only people who may make changes see the error";
+  // A problem's detail is mostly such a text.
+  if (key === "detail" && "severity" in this) return null;
+  return forTrusted(key, value);
+}
 
 export class Live extends Context.Service<
   Live,
@@ -25,7 +33,7 @@ export class Live extends Context.Service<
     set<K extends Section>(section: K, value: Sections[K]): Effect.Effect<void>;
     get<K extends Section>(section: K): Sections[K] | undefined;
     /** Everything known now, then each change, as server-sent events. */
-    readonly events: Stream.Stream<string>;
+    events(trusted: boolean): Stream.Stream<string>;
     readonly watched: Effect.Effect<boolean>;
     /**
      * Repeats an effect: every `active` while somebody looks, at once when
@@ -43,7 +51,8 @@ export class Live extends Context.Service<
     Live,
     Effect.gen(function* () {
       const values: Partial<Sections> = {};
-      const texts = new Map<Section, string>();
+      /** What everybody gets, and what those get who may make changes. */
+      const texts = new Map<Section, [others: string, trusted: string]>();
       // A page that reads slowly skips to the newest value, never piles up.
       const changed = yield* PubSub.sliding<Section>(32);
       const eyes = yield* Latch.make(false);
@@ -54,28 +63,34 @@ export class Live extends Context.Service<
         () =>
           Effect.suspend(() => (--viewers === 0 ? eyes.close : Effect.void)),
       );
-      const events = Stream.unwrap(
-        Effect.gen(function* () {
-          yield* look;
-          // Subscribed before the first values are read, so none is missed.
-          const news = yield* PubSub.subscribe(changed);
-          return Stream.fromIterable([...texts.values()]).pipe(
-            Stream.concat(
-              Stream.fromSubscription(news).pipe(
-                Stream.map((section) => texts.get(section)!),
+      const events = (trusted: boolean) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const own = trusted ? 1 : 0;
+            yield* look;
+            // Subscribed before the first values are read, so none is missed.
+            const news = yield* PubSub.subscribe(changed);
+            return Stream.fromIterable(
+              [...texts.values()].map((t) => t[own]),
+            ).pipe(
+              Stream.concat(
+                Stream.fromSubscription(news).pipe(
+                  Stream.map((section) => texts.get(section)![own]),
+                ),
               ),
-            ),
-          );
-        }),
-      );
+            );
+          }),
+        );
 
       return Live.of({
         set: (section, value) =>
           Effect.suspend(() => {
             values[section] = value;
-            const text = `event: ${section}\ndata: ${JSON.stringify(value, safe)}\n\n`;
-            if (texts.get(section) === text) return Effect.void;
-            texts.set(section, text);
+            const text = (replacer: (key: string, value: unknown) => unknown) =>
+              `event: ${section}\ndata: ${JSON.stringify(value, replacer)}\n\n`;
+            const trusted = text(forTrusted);
+            if (texts.get(section)?.[1] === trusted) return Effect.void;
+            texts.set(section, [text(forOthers), trusted]);
             return PubSub.publish(changed, section);
           }),
         get: (section) => values[section],

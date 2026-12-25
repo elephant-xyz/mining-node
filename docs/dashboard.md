@@ -14,7 +14,7 @@ From another device in the same Tailscale network, open the Mac's Tailscale name
 - The Tailscale user the Mac belongs to. A Mac with a Tailscale tag belongs to nobody.
 - Everyone in the `allow` list.
 
-Everybody else in the tailnet can only look. They see no settings files and no single records. To allow someone, put their Tailscale login into `~/.local/share/elephant-miner/dashboard/access.json`. It works from the next request on:
+Everybody else in the tailnet can only look. They see no settings files, no error texts and no single records. To allow someone, put their Tailscale login into `~/.local/share/elephant-miner/dashboard/access.json`. It works from the next request on:
 
 ```json
 { "allow": ["ann@example.com"] }

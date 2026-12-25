@@ -19,6 +19,7 @@ import {
   installDashboard,
   stageDashboard,
 } from "../src/dashboard.ts";
+import { openSettings } from "../src/settings.ts";
 import info from "../ui/package.json" with { type: "json" };
 
 const keys = generateKeyPairSync("ed25519");
@@ -118,14 +119,23 @@ test("a dashboard that has never run is replaced, one that has is left alone", a
   t.after(() => (process.env.HOME = HOME));
   const current = () => readFile(join(ui, "current"), "utf8");
 
+  const attempt = async (dashboard: string) => {
+    await writeFile(
+      join(root, "config.yaml"),
+      `nodeId: test\nstorage: { provider: filesystem, root: ${root} }\ncounties: {}\n${dashboard}`,
+    );
+    const settings = await openSettings(join(root, "config.yaml"));
+    await installDashboard(root, () => settings.load(), feed);
+    return current();
+  };
+
   await writeFile(join(ui, "checked"), "");
-  await installDashboard(root, async () => true, feed);
-  assert.equal(await current(), "0.0.8");
+  assert.equal(await attempt(""), "0.0.8");
   await rm(join(ui, "checked"));
-  await installDashboard(root, async () => false, feed);
-  assert.equal(await current(), "0.0.8");
-  await installDashboard(root, async () => true, feed);
-  assert.equal(await current(), version);
+  assert.equal(await attempt("dashboard: false\n"), "0.0.8");
+  assert.equal(await attempt(""), version);
+  await writeFile(join(ui, "current"), "0.0.8");
+  assert.equal(await attempt("dashboard: true\n"), version);
 });
 
 test("a dashboard that is not exactly what was signed is never put in place", async (t) => {

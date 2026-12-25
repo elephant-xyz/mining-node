@@ -8,7 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { Metric } from "../shared/contract.ts";
 import { pipeline } from "../server/collect/pipeline.ts";
-import type { Counts } from "../server/collect/pipeline/counts.ts";
+import {
+  countAll,
+  countEnded,
+  type Counts,
+} from "../server/collect/pipeline/counts.ts";
 import { countyOf, type Facts } from "../server/collect/pipeline/view.ts";
 import { Env } from "../server/env.ts";
 import { Fleet, type CountyInfo, type Plan } from "../server/fleet.ts";
@@ -154,7 +158,7 @@ test("counts every record once, across the past, the present and a restart", asy
   const session = Effect.gen(function* () {
     const live = yield* Live;
     const history = yield* History;
-    const viewer = yield* Effect.forkChild(Stream.runDrain(live.events));
+    const viewer = yield* Effect.forkChild(Stream.runDrain(live.events(true)));
     for (let i = 0; i < 5; i++) yield* TestClock.adjust("20 seconds");
     const total = (metric: Metric) =>
       Effect.map(
@@ -423,4 +427,19 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     ]),
     [["attention", "This county belongs to another node"]],
   );
+});
+
+test("rejections that are done again leave the right kinds behind", () => {
+  const { db } = database();
+  db.exec("DELETE FROM steps");
+  const step = db.prepare(
+    `INSERT INTO steps (archive_id, config_commit, consumer_id, kind, dataset_id, transform_id, publication_group, status, attempts, updated_at, reason)
+     VALUES (?, 'new', 'transform:parcels:property', 'transform', 'parcels', 'property', 'County', 'rejected', 1, 1, ?)`,
+  );
+  step.run("a", "VALIDATION_FAILED");
+  step.run("b", "BAD");
+  const { all } = countAll(db, "new");
+  db.exec("UPDATE steps SET status = 'ready' WHERE archive_id = 'a'");
+  const [now] = countEnded(db, "new", all).values();
+  assert.deepEqual([now!.rejected, now!.invalid, now!.errored], [1, 0, 0]);
 });

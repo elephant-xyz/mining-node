@@ -228,6 +228,7 @@ export type Known = {
   county: string;
   countyTitle: string;
   group: string;
+  dryRun: boolean;
   schedule: Schedule;
   status: Status | null;
   /** Records in the county's list, or null while its database is closed. */
@@ -333,6 +334,7 @@ export function groupsOf({
       countyTitle: k.countyTitle,
       group: k.group,
       phase,
+      dryRun: k.dryRun,
       detail,
       since,
       progress: k.doing?.progress ?? null,

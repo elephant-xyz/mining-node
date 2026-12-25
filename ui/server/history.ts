@@ -82,13 +82,18 @@ export function openHistory(path: string) {
   const forgetHours = forget("hours");
   let forgotten = { minutes: 0, hours: 0 };
   // Looked up once: finding it reads the whole table.
-  const first = new Map(
-    (
-      db
-        .prepare("SELECT metric, min(t) AS t FROM hours GROUP BY metric")
-        .all() as { metric: Metric; t: number }[]
-    ).map(({ metric, t }) => [metric, t]),
+  const oldest = db.prepare(
+    "SELECT metric, min(t) AS t FROM hours GROUP BY metric",
   );
+  const readFirst = () =>
+    new Map(
+      (oldest.all() as { metric: Metric; t: number }[]).map(({ metric, t }) => [
+        metric,
+        t,
+      ]),
+    );
+  let first = readFirst();
+  const forgetPublishes = db.prepare("DELETE FROM publishes WHERE at < ?");
   const setNote = db.prepare("INSERT OR REPLACE INTO notes VALUES (?, ?)");
   // The same step is seen from several sides: the earliest time is the true
   // one, and each side may know something the others do not.
@@ -146,6 +151,8 @@ export function openHistory(path: string) {
       }
       if (now - forgotten.hours > 24 * HOUR) {
         forgetHours(now - KEEP_HOURS);
+        forgetPublishes.run(now - KEEP_HOURS);
+        first = readFirst();
         forgotten.hours = now;
       }
     },
@@ -165,7 +172,7 @@ export function openHistory(path: string) {
       const rows = db
         .prepare(
           // Parts are added up; the samples of one part are averaged.
-          `SELECT metric, county, part, (t - ?) / ? AS i, sum(v) AS v, sum(n) AS n
+          `SELECT metric, county, part, CAST((t - ?) / ? AS INTEGER) AS i, sum(v) AS v, sum(n) AS n
            FROM ${base === MINUTE ? "minutes" : "hours"}
            WHERE metric IN (${metrics.map(() => "?").join()}) AND t >= ? AND t <= ?
              ${county === undefined ? "" : "AND county = ?"} ${part === undefined ? "" : "AND part = ?"}
@@ -216,8 +223,8 @@ export function openHistory(path: string) {
           .toSorted((a, b) => a.key.localeCompare(b.key)),
       };
     },
-    /** The oldest hour anything is known about, of these metrics or of all. */
-    since(metrics = Object.keys(METRICS) as Metric[]): number | null {
+    /** The oldest hour anything is known about these metrics. */
+    since(metrics: readonly Metric[]): number | null {
       const t = Math.min(...metrics.map((m) => first.get(m) ?? Infinity));
       return t === Infinity ? null : t;
     },
@@ -273,8 +280,6 @@ export class History extends Context.Service<
       note?: { key: string; value: string },
     ): Effect.Effect<void, HistoryError>;
     ask(question: Question): Effect.Effect<Answer, HistoryError>;
-    /** The oldest hour anything is known about. */
-    readonly since: Effect.Effect<number | null, HistoryError>;
     finish<E extends Finished>(
       events: readonly E[],
       pointsOf: (event: E & { before: number | null }) => Point[],
@@ -304,7 +309,6 @@ export class History extends Context.Service<
       return History.of({
         add: (points, note) => run((s) => s.add(points, note)),
         ask: (question) => run((s) => s.ask(question)),
-        since: run((s) => s.since()),
         finish: (events, pointsOf) => run((s) => s.finish(events, pointsOf)),
         finished: (since) => run((s) => s.finished(since)),
         note: (key) => run((s) => s.note(key)),

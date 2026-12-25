@@ -78,6 +78,8 @@ export const problems = Layer.effectDiscard(
     });
 
     const askFleet = Effect.gen(function* () {
+      // Restate would keep the question until the node is back.
+      if (!(yield* restate.nodeUp)) return void (verdicts = {});
       const { nodeId } = (yield* fleet.settings).shared;
       const { counties } = yield* restate.call<{
         counties?: Record<string, string>;

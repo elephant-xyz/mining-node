@@ -512,7 +512,8 @@ const collect = Effect.gen(function* () {
     const downloads = recent.filter((p) => p.metric === "prepare");
     const sources = views.flatMap((v) => v.sources);
     const transforms = views.flatMap((v) => v.groups.map((g) => g.transform));
-    const groups = live.get("publishing")?.groups;
+    // A dry run builds files, but nothing waits to be sent.
+    const groups = live.get("publishing")?.groups.filter((g) => !g.dryRun);
     const inPhase = (...phases: string[]) =>
       groups?.filter((g) => phases.includes(g.phase)).length ?? 0;
     const total = (

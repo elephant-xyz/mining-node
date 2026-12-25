@@ -252,6 +252,11 @@ export function GroupTable({
                   {g.phase === "failed" && g.attempt > 1
                     ? ` ${g.attempt} times`
                     : null}
+                  {g.dryRun ? (
+                    <span className="text-muted-foreground">
+                      · dry run, sends nothing
+                    </span>
+                  ) : null}
                 </span>
                 {g.error ? (
                   <span

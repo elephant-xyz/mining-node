@@ -85,6 +85,16 @@ test("counts why records did not come out, for the current version only", () => 
     ],
   );
   assert.deepEqual(steps, []);
+
+  // Codes with record numbers in them do not hide the two that mean something.
+  const many = county();
+  for (let i = 0; i < 300; i++)
+    many.step({ status: "rejected", reason: `BAD_${i}` });
+  many.step({ status: "rejected", reason: "VALIDATION_FAILED" });
+  const capped = finish(readFacts(many.db, "new")).reasons;
+  assert.equal(capped.length, 202);
+  assert.deepEqual([capped[0]!.code, capped[0]!.count], ["Other reasons", 100]);
+  assert.equal(capped.at(-1)!.kind, "invalid");
 });
 
 test("shows the newest records behind a reason by the name people use", () => {
@@ -164,6 +174,7 @@ const group = (o: Partial<PublishGroup>): PublishGroup => ({
   countyTitle: "Lake, FL",
   group: "Mortgage",
   phase: "failed",
+  dryRun: false,
   detail: null,
   since: null,
   progress: null,

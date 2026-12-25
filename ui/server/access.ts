@@ -38,7 +38,7 @@ export type Self = {
 };
 /** `login` is null for a tagged device. */
 export type Peer = { name: string; login: string | null };
-/** Tailscale should know the socket but did not answer. */
+/** Tailscale is there but did not answer. */
 const UNSURE = "unsure" as const;
 
 const hostOf = (text: string) => {
@@ -123,19 +123,29 @@ export function identify(
           : `To make changes, add "${login}" to the "allow" list in ${file} on the mining computer.`,
     };
   };
-  if (peer === UNSURE) return null;
   // Before any header: a peer that seems local can write its own.
-  if (peer && (within(tailnet, address) || within(loopback, address)))
+  if (
+    peer &&
+    peer !== UNSURE &&
+    (within(tailnet, address) || within(loopback, address))
+  )
     return tailscale(peer.login ?? peer.name, peer.login);
   if (!within(loopback, address)) return null;
   // Tailscale Serve and other proxies also come from this computer.
   if (Object.keys(headers).some((name) => PROXY.test(name))) {
     const login = headers["tailscale-user-login"];
-    return login ? tailscale(login, login) : null;
+    return login && peer !== UNSURE ? tailscale(login, login) : null;
   }
-  return isLocalName(hostOf(headers.host ?? ""))
-    ? { who: "This computer", trusted: true, reason: null }
-    : null;
+  if (!isLocalName(hostOf(headers.host ?? ""))) return null;
+  // It may be a peer that only seems local. Those may look too.
+  return peer === UNSURE
+    ? {
+        who: "This computer",
+        trusted: false,
+        reason:
+          "Tailscale does not answer, so the dashboard cannot tell this computer from others. Try again in a minute, or restart Tailscale.",
+      }
+    : { who: "This computer", trusted: true, reason: null };
 }
 
 const Node = Schema.Struct({
@@ -167,7 +177,9 @@ const Allowed = Schema.fromJsonString(
   Schema.Struct({ allow: Schema.Array(Schema.String) }),
 );
 
-export const parseSelf = (json: string): Self => {
+/** Null when Tailscale is off, so nobody can come through it. */
+export const parseSelf = (json: string): Self | null => {
+  if (!json.trim() || /"BackendState": *"(?!Running")/.test(json)) return null;
   const { TUN, Self: self, User } = Schema.decodeUnknownSync(Status)(json);
   const name = self.DNSName.replace(/\.$/, "").toLowerCase();
   return {
@@ -234,22 +246,29 @@ export class Access extends Context.Service<
             Effect.flatMap((json) => Effect.try(() => parse(json))),
           );
 
-      let last: { command: string; self: Self } | null = null;
+      type Known = { command: string; self: Self };
+      let last: Known | null = null;
       // Asked again every minute, and only when somebody opens a page.
       const known = yield* Effect.cachedWithTTL(
-        Effect.gen(function* () {
+        Effect.gen(function* (): Effect.fn.Return<
+          Known | typeof UNSURE | null
+        > {
           for (const command of COMMANDS) {
             const self = yield* ask(
               command,
               ["status", "--json", "--peers=false"],
               parseSelf,
             ).pipe(
-              // Slow is not gone: peers may still come in.
-              Effect.catchTag("TimeoutError", () =>
-                Effect.succeed(last?.self ?? null),
+              Effect.catch((e) =>
+                Effect.succeed(
+                  e._tag === "PlatformError" && e.reason._tag === "NotFound"
+                    ? null
+                    : UNSURE,
+                ),
               ),
-              Effect.orElseSucceed(() => null),
             );
+            // No answer is not gone: peers may still come in.
+            if (self === UNSURE) return last ?? UNSURE;
             if (self) return (last = { command, self });
           }
           return (last = null);
@@ -259,7 +278,7 @@ export class Access extends Context.Service<
       const peers = yield* Cache.makeWith(
         Effect.fnUntraced(function* (socket: string) {
           const tailscale = yield* known;
-          if (!tailscale) return null;
+          if (!tailscale || tailscale === UNSURE) return tailscale;
           return yield* ask(
             tailscale.command,
             ["whois", "--json", socket],
@@ -269,7 +288,9 @@ export class Access extends Context.Service<
         {
           capacity: 256,
           timeToLive: (exit) =>
-            Exit.isSuccess(exit) && exit.value ? "1 minute" : "5 seconds",
+            Exit.isSuccess(exit) && exit.value && exit.value !== UNSURE
+              ? "1 minute"
+              : "5 seconds",
         },
       );
       const allow = Effect.try(() => {
@@ -291,9 +312,10 @@ export class Access extends Context.Service<
       );
 
       return Access.of({
-        self: Effect.map(known, (k) => k?.self ?? null),
+        self: Effect.map(known, (k) => (k && k !== UNSURE ? k.self : null)),
         admit: Effect.fnUntraced(function* (request) {
-          const self = (yield* known)?.self ?? null;
+          const tailscale = yield* known;
+          const self = tailscale === UNSURE ? null : (tailscale?.self ?? null);
           const denied = refuse(request, self);
           if (denied)
             return yield* new Refused({ status: 403, message: denied });
@@ -306,11 +328,14 @@ export class Access extends Context.Service<
             : self?.tun === false && address && isIPv4(address)
               ? `${address}:${remotePort}`
               : undefined;
-          const peer = socket
-            ? yield* Cache.get(peers, socket).pipe(
-                Effect.orElseSucceed(() => UNSURE),
-              )
-            : null;
+          const peer =
+            tailscale === UNSURE
+              ? UNSURE
+              : socket
+                ? yield* Cache.get(peers, socket).pipe(
+                    Effect.orElseSucceed(() => UNSURE),
+                  )
+                : null;
           const asker = identify(
             { address, headers: request.headers },
             { self, peer, allow: yield* allow, file },

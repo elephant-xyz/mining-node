@@ -28,9 +28,6 @@ for (const sig of ["SIGTERM", "SIGINT"])
 // Under the supervisor, the folder of the releases is in the install root.
 if (process.env.MINING_RELEASES) {
   const root = dirname(process.env.MINING_RELEASES);
-  bringDashboard(root, async () => {
-    const settings = await (await openSettings(config)).load();
-    return settings.dashboard !== false;
-  });
+  bringDashboard(root, async () => (await openSettings(config)).load());
   console.log(await installLauncher(root));
 }

@@ -163,7 +163,7 @@ export function dashboardAgent(root: string, env: NodeJS.ProcessEnv) {
 /** Installs the dashboard once and returns a line about it, if it did. */
 export async function installDashboard(
   root: string,
-  wanted: () => Promise<boolean>,
+  settings: () => Promise<{ dashboard?: boolean }>,
   feed = dashboardFeed,
 ) {
   const plist = join(homedir(), "Library/LaunchAgents", LABEL + ".plist");
@@ -171,7 +171,7 @@ export async function installDashboard(
   const releases = join(root, "ui-releases");
   // A dashboard writes this once it runs, and looks for its updates itself.
   if (installed && existsSync(join(releases, "checked"))) return;
-  if (!(await wanted())) return;
+  if ((await settings()).dashboard === false) return;
   const current = join(releases, "current");
   const version = await stageDashboard(
     releases,
@@ -200,7 +200,10 @@ export async function installDashboard(
  * Installs the dashboard on a supervised Mac: soon after the start, and again
  * every day in case it could not. Mining never waits for it.
  */
-export function bringDashboard(root: string, wanted: () => Promise<boolean>) {
+export function bringDashboard(
+  root: string,
+  settings: () => Promise<{ dashboard?: boolean }>,
+) {
   if (
     process.platform !== "darwin" ||
     !process.send ||
@@ -209,7 +212,7 @@ export function bringDashboard(root: string, wanted: () => Promise<boolean>) {
   )
     return;
   const attempt = () =>
-    installDashboard(root, wanted).then(
+    installDashboard(root, settings).then(
       (line) => line && console.log(line),
       (e) => console.warn("The dashboard is not installed: " + e.message),
     );

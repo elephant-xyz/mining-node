@@ -84,11 +84,8 @@ function* node({ live }: Known): Generator<Draft> {
   const disk = storage?.disk;
   const level =
     node?.diskLevel ??
-    (disk && disk.free < (disk.stopAt ?? 0)
-      ? "critical"
-      : disk && disk.free < (disk.lowAt ?? 0)
-        ? "low"
-        : "normal");
+    // Only the node knows that it has paused.
+    (disk && disk.free < (disk.lowAt ?? 0) ? "low" : "normal");
   const detail = disk
     ? `${bytes(disk.free)} of ${bytes(disk.total)} are free`
     : null;

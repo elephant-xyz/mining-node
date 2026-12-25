@@ -346,6 +346,7 @@ test("orders the queue and trusts GitHub about merges", () => {
     county: id,
     countyTitle: id.toUpperCase(),
     group: "Tax",
+    dryRun: false,
     schedule,
     status,
     outputs: 130,

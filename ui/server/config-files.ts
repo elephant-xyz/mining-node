@@ -4,6 +4,7 @@ import { Context, Effect, Layer, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  link,
   mkdir,
   open,
   readdir,
@@ -161,12 +162,14 @@ export class ConfigFiles extends Context.Service<
             : Effect.succeed(text),
         );
       // Survives a power cut, and nobody ever sees half a file. All are on the
-      // disk before the first takes its place, so a full disk changes nothing.
+      // disk before the first takes its place, and the old ones stay until the
+      // last did, so a full disk changes nothing.
       const write = (files: { name: string; text: string | null }[]) =>
         io(async () => {
           const staged = files.map(({ name, text }) => {
             const path = pathOf(name);
-            return { path, text, temporary: `${path}.${randomUUID()}` };
+            const temporary = `${path}.${randomUUID()}`;
+            return { path, text, temporary, old: `${temporary}.old` };
           });
           const folders = new Set(staged.map(({ path }) => dirname(path)));
           try {
@@ -179,12 +182,27 @@ export class ConfigFiles extends Context.Service<
                   mode: 0o600,
                   flush: true,
                 });
-            for (const { path, temporary, text } of staged)
-              if (text === null) await rm(path, { force: true });
-              else await rename(temporary, path);
+            for (const { path, old } of staged)
+              await link(path, old).catch((e: NodeJS.ErrnoException) => {
+                if (e.code !== "ENOENT") throw e;
+              });
+            const replaced: typeof staged = [];
+            try {
+              for (const file of staged) {
+                if (file.text === null) await rm(file.path, { force: true });
+                else await rename(file.temporary, file.path);
+                replaced.push(file);
+              }
+            } catch (e) {
+              for (const { path, old } of replaced)
+                await rename(old, path).catch(() => rm(path, { force: true }));
+              throw e;
+            }
           } finally {
-            for (const { temporary } of staged)
+            for (const { temporary, old } of staged) {
               await rm(temporary, { force: true });
+              await rm(old, { force: true });
+            }
           }
           for (const folder of folders) {
             await using handle = await open(folder);
@@ -232,6 +250,8 @@ export class ConfigFiles extends Context.Service<
         apply: boolean,
       ) {
         if (apply) yield* control.awake;
+        yield* write(files);
+        if (!apply) return;
         const restore = Effect.gen(function* () {
           const written = [];
           for (const { name, before, text } of files)
@@ -240,8 +260,6 @@ export class ConfigFiles extends Context.Service<
               written.push({ name, text: before });
           yield* write(written);
         });
-        yield* write(files).pipe(Effect.tapError(() => restore));
-        if (!apply) return;
         yield* control
           .command(
             "apply",

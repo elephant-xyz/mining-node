@@ -121,7 +121,9 @@ test("shows what takes the space, again after a restart", async (t) => {
   const watch = (enough: (parts: StoragePart[]) => boolean) =>
     Effect.gen(function* () {
       const live = yield* Live;
-      const viewer = yield* Effect.forkChild(Stream.runDrain(live.events));
+      const viewer = yield* Effect.forkChild(
+        Stream.runDrain(live.events(true)),
+      );
       while (!enough(live.get("storage")?.parts ?? []))
         yield* Effect.sleep("50 millis");
       yield* Fiber.interrupt(viewer);
@@ -206,6 +208,12 @@ test("adds the versions of one source up and never goes below nothing", () => {
 });
 
 test("uses the node's own limits when nothing is set", () => {
+  const off = { lowAt: null, stopAt: null };
+  for (const garbageCollection of [
+    { enabled: false },
+    { diskPressure: { enabled: false } },
+  ])
+    assert.deepEqual(limitsOf({ nodeId: "test", garbageCollection }), off);
   assert.deepEqual(limitsOf({ nodeId: "test" }), {
     lowAt: 100e9,
     stopAt: 10e9,

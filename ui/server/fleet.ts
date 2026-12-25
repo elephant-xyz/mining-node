@@ -52,7 +52,9 @@ export type SharedSettings = {
   ocrTransformConcurrency?: number | false;
   storage?: { provider: string; root: string };
   garbageCollection?: {
+    enabled?: boolean;
     diskPressure?: {
+      enabled?: boolean;
       lowWatermarkGB?: number;
       criticalWatermarkGB?: number;
     };

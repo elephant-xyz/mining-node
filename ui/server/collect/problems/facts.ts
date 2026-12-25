@@ -85,7 +85,12 @@ function* readReasons(
         let read = 0;
         for (const { code: own, transform, group, n, last: id } of rows) {
           // A script that puts record numbers into its codes has millions.
-          const code = counts.has(own) || counts.size < CODES ? own : REST;
+          const code =
+            counts.has(own) ||
+            counts.size < CODES ||
+            kindOf(status, own) !== kindOf(status, REST)
+              ? own
+              : REST;
           read += n;
           last = Math.max(last, id);
           const known = counts.get(code);

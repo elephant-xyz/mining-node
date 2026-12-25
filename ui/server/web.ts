@@ -248,7 +248,12 @@ const events = HttpRouter.add(
     const packer = (["br", "gzip"] as const).find((p) =>
       new RegExp(`\\b${p}\\b`).test(accepted),
     );
-    const plain = Stream.merge(live.events, beat).pipe(Stream.encodeText);
+    const { trusted } = yield* (yield* Access).admit(
+      yield* HttpServerRequest.HttpServerRequest,
+    );
+    const plain = Stream.merge(live.events(trusted), beat).pipe(
+      Stream.encodeText,
+    );
     return packer
       ? HttpServerResponse.stream(
           NodeStream.pipeThroughSimple(plain, PACKERS[packer]),
@@ -258,7 +263,7 @@ const events = HttpRouter.add(
           },
         )
       : HttpServerResponse.stream(plain, { contentType: "text/event-stream" });
-  }),
+  }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
 );
 const unknown = HttpRouter.add(
   "*",

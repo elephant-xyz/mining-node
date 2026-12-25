@@ -14,15 +14,17 @@ import {
 } from "node:fs";
 import { createServer, request, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import { TestClock } from "effect/testing";
 import type { Knobs, RawFile, Session } from "../shared/contract.ts";
-import type { Refusal } from "../shared/requests.ts";
-import type { ImportFile } from "../shared/requests.ts";
+import type { ImportFile, Refusal } from "../shared/requests.ts";
+import type { Refused } from "../server/api.ts";
 import { Control } from "../server/control.ts";
 import { Env } from "../server/env.ts";
 import { Fleet } from "../server/fleet.ts";
@@ -470,6 +472,34 @@ test("an export comes back in, file by file", async (t) => {
     (await files(Buffer.from("no zip"), "preview=true")).status,
     400,
   );
+  // The second file cannot take its place: the first gets its old text back.
+  const two = await zip([
+    Zip.file("counties/lake.yaml", "state: GA\n"),
+    Zip.file("counties/pinellas.yaml", PINELLAS + "retryMs: 9000\n"),
+  ]);
+  const both = (await files(two, "preview=true")).json.etag;
+  const { rename } = fsPromises;
+  let renames = 0;
+  const full = t.mock.method(
+    fsPromises,
+    "rename",
+    async (from: string, to: string) => {
+      if (++renames === 2) throw Error("ENOSPC");
+      return rename(from, to);
+    },
+  );
+  syncBuiltinESMExports();
+  const failed = await files(two, `names=lake,pinellas&etag=${both}`);
+  full.mock.restore();
+  syncBuiltinESMExports();
+  assert.equal(failed.status, 500);
+  assert.equal(text("lake"), "state: FL\n");
+  assert.equal(text("pinellas"), PINELLAS);
+  assert.deepEqual(readdirSync(dirname(path("lake"))).toSorted(), [
+    "lake.yaml",
+    "pinellas.yaml",
+    "volusia.yaml",
+  ]);
   const shared = Buffer.from(CONFIG + "publishConcurrency: 2\n");
   const yaml = { "content-type": "application/yaml" };
   const url = "/api/config/import?name=config&";
@@ -495,14 +525,20 @@ test("a command the node is slow to answer is pending, not failed", async () => 
   const fleet = Layer.mock(Fleet, {
     settings: Effect.succeed({ shared: { nodeId: "n1" }, counties: [] }),
   });
-  const refused = await Effect.gen(function* () {
+  const { refused, next } = await Effect.gen(function* () {
     const control = yield* Control;
     // As in a request that must not be cut short.
     const sent = yield* Effect.uninterruptible(
-      Effect.flip(control.command("stop", ["a"])),
+      Effect.flip(control.alone(control.command("stop", ["a"]))),
     ).pipe(Effect.forkChild);
     yield* TestClock.adjust("61 seconds");
-    return yield* Fiber.join(sent);
+    // The node may still read the files, so nobody may write them.
+    let next = "waits";
+    yield* control
+      .alone(Effect.sync(() => (next = "ran")))
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    return { refused: yield* Fiber.join(sent), next };
   }).pipe(
     Effect.provide(
       Control.layer.pipe(
@@ -512,6 +548,24 @@ test("a command the node is slow to answer is pending, not failed", async () => 
     ),
     Effect.runPromise,
   );
-  assert.equal(refused.pending, true);
+  assert.equal(next, "waits");
+  assert.equal((refused as Refused).pending, true);
   assert.equal(refused.status, 504);
+});
+
+test("only people who may make changes get the texts of errors", async () => {
+  const [others, trusted] = await Effect.gen(function* () {
+    const live = yield* Live;
+    const problem = { severity: "slow", title: "2 fail", detail: "parcel 7" };
+    yield* live.set("problems", {
+      items: [problem],
+      error: "parcel 7",
+    } as never);
+    return yield* Effect.all(
+      [false, true].map((t) => Stream.runHead(live.events(t))),
+    );
+  }).pipe(Effect.provide(Live.layer), Effect.runPromise);
+  assert.match(JSON.stringify(others), /2 fail/);
+  assert.doesNotMatch(JSON.stringify(others), /parcel 7/);
+  assert.match(JSON.stringify(trusted), /parcel 7.*parcel 7/);
 });

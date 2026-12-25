@@ -16,6 +16,7 @@ const addKnown = <T>(items: T[], of: (item: T) => number | null) =>
 const DAY = 86_400_000;
 /** How much of its work a source has done, 0 to 1, or null when unknowable. */
 export function sourceShare(s: Source): number | null {
+  if (s.complete) return 1;
   if (s.dates) {
     const { from, to, reached } = s.dates;
     const [start, end, at] = [from, to, reached].map((d) => Date.parse(d));
@@ -23,7 +24,6 @@ export function sourceShare(s: Source): number | null {
     // The day it has reached is not walked yet.
     return Math.min(1, Math.max(0, Math.abs(at! - start!) / all));
   }
-  if (s.complete) return 1;
   return s.total ? Math.min(1, s.done / s.total) : null;
 }
 

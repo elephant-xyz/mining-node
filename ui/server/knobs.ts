@@ -72,12 +72,14 @@ export function countyKnobs(county: Raw, planned: string[] = []): Knob[] {
     }
   add(["retryMs"], county.retryMs, 60_000);
   const { publish } = county;
-  if (publish && !(publish.schedule && "weekday" in publish.schedule))
+  if (publish && !(publish.schedule && "weekday" in publish.schedule)) {
     add(
       ["publish", "schedule", "cron"],
       publish.schedule?.cron,
       county.dataGroups ? "0 * * * *" : null,
     );
+    knobs.at(-1)!.timeZone = publish.schedule?.timeZone ?? "UTC";
+  }
   return knobs;
 }
 

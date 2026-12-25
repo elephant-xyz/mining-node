@@ -111,8 +111,14 @@ export function countEnded(
         if (status === "rejected") rejected = n;
         else setStatus(counts, status, n);
       const more = rejected - old.rejected - old.invalid - old.errored;
-      counts.rejected += more;
-      if (more > 0) explain(db, commit, id, counts, more);
+      if (more < 0) {
+        // Some are done again, and nothing tells which.
+        Object.assign(counts, { rejected, invalid: 0, errored: 0 });
+        explain(db, commit, id, counts, rejected);
+      } else if (more) {
+        counts.rejected += more;
+        explain(db, commit, id, counts, more);
+      }
       return [id, counts];
     }),
   );

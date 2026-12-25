@@ -101,7 +101,8 @@ export function addUp(
 
 /** Below which free space the node cleans up, and below which it stops. */
 export function limitsOf(shared: SharedSettings | undefined) {
-  const set = shared?.garbageCollection?.diskPressure;
+  const { enabled = true, diskPressure: set } = shared?.garbageCollection ?? {};
+  if (!enabled || set?.enabled === false) return { lowAt: null, stopAt: null };
   return {
     lowAt: (set?.lowWatermarkGB ?? 100) * 1e9,
     stopAt: (set?.criticalWatermarkGB ?? 10) * 1e9,
