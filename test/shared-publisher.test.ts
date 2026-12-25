@@ -3097,7 +3097,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
     fakeAtlas().atlas,
     undefined,
     undefined,
-    { publishConcurrency: 2 },
+    { publishConcurrency: 1 },
   );
   t.after(() => runtime.close());
   const runs: Promise<unknown>[] = [];

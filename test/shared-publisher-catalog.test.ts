@@ -242,12 +242,13 @@ test("counting the changes of a large group lets other work run", async (t) => {
   t.after(() => rm(work, { recursive: true, force: true }));
   const catalog = (await SharedPublisherCatalog.open(work))!;
   t.after(() => catalog.close());
-  // Every third slot is published as it is.
+  // Every third slot and adopted ZIP is published as it is.
   catalog["db"].exec(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
     INSERT INTO works SELECT 'w' || i, 'x', 1, '{}' FROM n;
     INSERT INTO slots (slot_id, published_work_id, staged_work_id)
-      SELECT 's' || work_id, iif(rowid % 3, NULL, work_id), work_id FROM works;`);
+      SELECT 's' || work_id, iif(rowid % 3, NULL, work_id), work_id FROM works;
+    INSERT INTO legacy_records SELECT work_id, 'x', 1, rowid % 3 = 0, 0 FROM works;`);
   const count = catalog.changedInputs();
   let turns = 0;
   for (let done = false; !done; turns++)
@@ -255,8 +256,8 @@ test("counting the changes of a large group lets other work run", async (t) => {
       count.then(() => true),
       new Promise<boolean>((next) => setImmediate(next, false)),
     ]);
-  assert.equal(await count, 2000);
-  assert.ok(turns > 3, `${turns} turns`);
+  assert.equal(await count, 4000);
+  assert.ok(turns > 9, `${turns} turns`);
 });
 
 test("every catalog commit is synced to disk, since Restate remembers how far it got", async (t) => {

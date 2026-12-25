@@ -227,8 +227,12 @@ export function answerOf<T>(worker: Worker) {
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", () => reject(Error("The count was stopped")));
-    // A stuck one must not hold up what waits for it.
-    setTimeout(() => void worker.terminate(), 120_000).unref();
+    // A stuck one must not hold up what waits for it. It ends only after the
+    // SQLite call it is in, so do not wait for that.
+    setTimeout(() => {
+      reject(Error("The count took too long"));
+      void worker.terminate();
+    }, 120_000).unref();
   });
 }
 
@@ -236,6 +240,8 @@ export function answerOf<T>(worker: Worker) {
  * Runs a query in a thread of its own and returns the columns of each row. For
  * queries that read much of a table: from a busy disk that takes seconds, and
  * on the main thread everything else waits.
+ * ponytail: one thread per call, about 11 MB each. Limit them if hundreds of
+ * sources ever end a turn at once.
  */
 export function readAside<Row extends unknown[]>(
   { $client }: Pick<CountyDb, "$client">,

@@ -30,6 +30,7 @@ import {
   isCurrentVersion,
   type CountyDb,
   readAside,
+  syncCountyDb,
 } from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
@@ -696,7 +697,7 @@ export function sourceWorker(
         if (halted)
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
         if (catchingUp) return { more: false, retryOnly: false, stopped };
-        // A list can have millions of rows left.
+        // A list can have more than a million rows left.
         const left = await step("left", async () => {
           const db = deps.db(plan.fips);
           const [[rows, tried, due]] = await readAside<
@@ -712,6 +713,9 @@ export function sourceWorker(
               .from(requests)
               .where(inRun(run)),
           );
+          // Restate will remember that nothing is left, so a power cut must
+          // not bring requests back.
+          if (!rows) await syncCountyDb(db);
           return { rows, tried, due };
         });
         if (resolved.list || planned.mode === "bulk")

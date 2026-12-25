@@ -1884,7 +1884,7 @@ test("the status counts the catalog outside the main thread", async (t) => {
 test("a stuck count does not hold up the next one", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const [stuck, next] = [1, 2].map(() => countMined("missing", {}));
-  const failed = assert.rejects(stuck, /was stopped/);
+  const failed = assert.rejects(stuck, /took too long/);
   await Promise.resolve();
   t.mock.timers.tick(120_000);
   await failed;

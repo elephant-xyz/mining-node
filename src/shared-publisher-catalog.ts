@@ -198,8 +198,8 @@ const SCHEMA_VERSION = 1;
 // The newest CAR has replaced its ZIPs. Versions that build from the ZIPs know
 // only version 1, so they refuse this catalog instead of publishing the rest.
 export const NEWEST_CAR_VERSION = 2;
-// A pass changes much of the catalog. The default cache of 2 MB would write and
-// read pages again and again, and move the log into the file at every commit.
+// A pass changes much of the catalog, more than the default cache of 2 MB holds.
+// Moving the log into the file less often does not change what a commit syncs.
 const BULK = "PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000;";
 const READ_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
@@ -612,20 +612,23 @@ export class SharedPublisherCatalog {
    */
   async changedInputs(): Promise<number> {
     const { slot, legacy } = this.changed();
-    let changed = this.count(
-      `SELECT COUNT(*) AS c FROM legacy_records WHERE ${legacy}`,
-    );
-    await this.forEachKeysetChunk<{ slot_id: string; changed: number }>(
-      `SELECT s.slot_id, ${slot} AS changed FROM slots s LEFT JOIN works w
+    let changed = 0;
+    for (const page of [
+      `SELECT s.slot_id AS id, ${slot} AS changed FROM slots s LEFT JOIN works w
        ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
        WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
-      "",
-      READ_CHUNK_SIZE,
-      (row) => row.slot_id,
-      (rows) => {
-        for (const row of rows) changed += row.changed;
-      },
-    );
+      `SELECT name AS id, ${legacy} AS changed FROM legacy_records
+       WHERE name > ? ORDER BY name LIMIT ?`,
+    ])
+      await this.forEachKeysetChunk<{ id: string; changed: number }>(
+        page,
+        "",
+        READ_CHUNK_SIZE,
+        (row) => row.id,
+        (rows) => {
+          for (const row of rows) changed += row.changed;
+        },
+      );
     return changed;
   }
 
