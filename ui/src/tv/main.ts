@@ -301,7 +301,7 @@ function draw() {
     const { perMinute } = totals[stage];
     const [n, per] = rate(perMinute).split("/");
     text(figure, n!);
-    text(unit!, per ? `per ${per === "h" ? "hour" : "minute"}` : "");
+    text(unit!, per ? `/${per}` : "");
     const low = slow.find((s) => s.stage === stage);
     const day = days[stage];
     text(
