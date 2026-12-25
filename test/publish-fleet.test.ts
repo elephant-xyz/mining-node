@@ -1020,12 +1020,16 @@ test("HarvestFleet never starves compact or publish across default/uncapped/cap-
 /** Answers as Restate's admin API: these publishers have a call. */
 async function restateWith(
   t: import("node:test").TestContext,
-  publishers: string[] | "broken",
+  publishers: string[] | "broken" | "reporting",
 ) {
   const server = createServer((_req, res) => {
     if (publishers === "broken") res.statusCode = 500;
-    const rows = publishers === "broken" ? [] : publishers;
-    res.end(JSON.stringify({ rows: rows.map((key) => ({ key })) }));
+    const rows = Array.isArray(publishers)
+      ? publishers.map((key) => ({ report: false, key }))
+      : publishers === "reporting"
+        ? [{ report: true, key: "studio" }]
+        : [];
+    res.end(JSON.stringify({ rows }));
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
@@ -1038,6 +1042,12 @@ for (const { name, publishers, age, held } of [
   { name: "was killed", publishers: [], age: HOUR, held: false },
   { name: "still has a call", publishers: [TAX], age: HOUR, held: true },
   { name: "was started just now", publishers: [], age: 60_000, held: true },
+  {
+    name: "has a report on its way",
+    publishers: "reporting" as const,
+    age: HOUR,
+    held: true,
+  },
   {
     name: "Restate says nothing about",
     publishers: "broken" as const,

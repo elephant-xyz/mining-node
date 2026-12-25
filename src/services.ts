@@ -737,12 +737,14 @@ export function services(
   let lookedForPublishers = -Infinity;
   /**
    * The shared publishers with a call that has not ended, or only just did.
-   * Undefined if it is not known, or was asked a short time ago.
+   * Undefined if it is not known, was asked a short time ago, or a publisher's
+   * report still waits for the fleet.
    */
   async function livePublishers(): Promise<string[] | undefined> {
     const at = performance.now();
     if (!options?.admin || at - lookedForPublishers < LOST_AFTER_MS / 2) return;
     lookedForPublishers = at;
+    const atWork = [...publishersAtWork];
     try {
       const res = await fetch(options.admin + "/query", {
         method: "POST",
@@ -751,16 +753,26 @@ export function services(
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          query: `SELECT DISTINCT target_service_key AS key FROM sys_invocation
+          query: `SELECT DISTINCT target_handler_name = 'sharedPublishDone' AS report,
+              target_service_key AS key FROM sys_invocation
             WHERE target_service_name = 'SharedPublisher'
-              AND target_handler_name IN ('nudge', 'run', 'compact')
-              AND (status <> 'completed' OR completed_at > now() - interval '10 minutes')`,
+                AND target_handler_name IN ('nudge', 'run', 'compact')
+                AND (status <> 'completed' OR completed_at > now() - interval '10 minutes')
+              OR target_service_name = 'HarvestFleet'
+                AND target_handler_name = 'sharedPublishDone'
+                AND status <> 'completed'`,
         }),
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw Error("HTTP " + res.status);
-      const { rows } = (await res.json()) as { rows: { key: string }[] };
-      return rows.map(({ key }) => key);
+      const { rows } = (await res.json()) as {
+        rows: { report: boolean; key: string }[];
+      };
+      if (rows.some(({ report }) => report)) return;
+      const live = rows.map(({ key }) => key);
+      for (const key of atWork)
+        if (!live.includes(key)) publishersAtWork.delete(key);
+      return live;
     } catch (e) {
       console.warn("Cannot ask Restate for the publishers:", errText(e));
     }
@@ -780,7 +792,6 @@ export function services(
     if (!pubKey || !live || live.includes(pubKey)) return false;
     if (now - (until - DAY_MS) < LOST_AFTER_MS) return false;
     console.warn(`The publisher ${pubKey} ended without a word`);
-    publishersAtWork.delete(pubKey);
     return true;
   };
   // Dispatch eligible publishers in round-robin order while fewer than `limit` run.
