@@ -1227,12 +1227,11 @@ export function datasetAssembler(deps: {
                 const joined = puts.flatMap((put) =>
                   put.status === "fulfilled" ? [put.value] : [],
                 );
-                const errors = puts.flatMap((put) =>
-                  put.status === "rejected" ? [put.reason] : [],
-                );
-                if (errors.length) {
-                  await checkOwner();
-                  const [e] = errors;
+                // First, so that a lost assignment hides any other failure.
+                await checkOwner();
+                const failed = puts.find((put) => put.status === "rejected");
+                if (failed) {
+                  const e: unknown = failed.reason;
                   if (e instanceof AssignmentAborted) throw e;
                   if (e instanceof StagedArtifactError)
                     return { scratchError: errText(e), consumed };
@@ -1240,7 +1239,6 @@ export function datasetAssembler(deps: {
                     return { permanentError: errText(e) };
                   return { storageError: errText(e), consumed };
                 }
-                await checkOwner();
                 const {
                   rebuildAttempts: _rebuilds,
                   scratchFailed: _scratch,
