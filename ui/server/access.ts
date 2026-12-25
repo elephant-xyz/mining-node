@@ -2,7 +2,7 @@
 // change things, others in the same network may look, everybody else gets
 // nothing. Guests with a link come in elsewhere, see share.ts.
 import { NodeHttpServerRequest } from "@effect/platform-node";
-import { Cache, Context, Effect, Exit, Layer, Schema } from "effect";
+import { Cache, Context, Duration, Effect, Exit, Layer, Schema } from "effect";
 import type { HttpServerRequest } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { readFileSync } from "node:fs";
@@ -243,6 +243,13 @@ export const parsePeer = (text: string): string | null => {
     : UserProfile.LoginName;
 };
 
+/** Nobody is refused because of it: a page asks again by itself, see web.ts. */
+const SLOW = new Refused({
+  status: 503,
+  message:
+    "The mining computer is busy and has not said yet who you are. Try again in a moment.",
+});
+
 const COMMANDS = [
   "/opt/homebrew/bin/tailscale",
   "/usr/local/bin/tailscale",
@@ -276,6 +283,7 @@ export class Access extends Context.Service<
         command: string,
         args: string[],
         parse: (json: string) => A,
+        time: Duration.Input = "3 seconds",
       ) =>
         spawner
           .string(
@@ -288,15 +296,18 @@ export class Access extends Context.Service<
             { includeStderr: true },
           )
           .pipe(
-            Effect.timeout("3 seconds"),
+            Effect.timeout(time),
             Effect.flatMap((json) => Effect.try(() => parse(json))),
           );
 
       type Known = { command: string; self: Self };
       let last: Known | null = null;
-      // Asked again every minute, and only when somebody opens a page.
-      const known = yield* Effect.cachedWithTTL(
-        Effect.gen(function* (): Effect.fn.Return<Known | null> {
+      // Asked again every minute, and only when somebody opens a page. Undefined
+      // when it is not known yet: Tailscale did not answer in time.
+      const status = yield* Cache.makeWith(
+        Effect.fnUntraced(function* (): Effect.fn.Return<
+          Known | null | undefined
+        > {
           for (const command of COMMANDS) {
             const self = yield* ask(
               command,
@@ -312,13 +323,24 @@ export class Access extends Context.Service<
               ),
             );
             // No answer is not gone: peers may still come in.
-            if (self === undefined) return last;
+            if (self === undefined) return last ?? undefined;
             if (self) return (last = { command, self });
           }
           return (last = null);
         }),
-        "1 minute",
+        {
+          capacity: 1,
+          timeToLive: (exit) =>
+            Exit.isSuccess(exit) && exit.value !== undefined
+              ? "1 minute"
+              : "1 second",
+        },
       );
+      const known = Cache.get(status, "status");
+      // A busy computer can take long to say who comes. That is no reason to
+      // turn away a device it has already named. A relayed one has no address of
+      // its own, and somebody else may get its port.
+      const met = new Map<string, string>();
       const peers = yield* Cache.makeWith(
         Effect.fnUntraced(function* (socket: string) {
           const tailscale = yield* known;
@@ -327,12 +349,25 @@ export class Access extends Context.Service<
             tailscale.command,
             ["whois", "--json", socket],
             parsePeer,
+            met.has(socket) ? "3 seconds" : "20 seconds",
+          ).pipe(
+            Effect.tap((peer) =>
+              Effect.sync(() =>
+                peer && within(tailnet, socket)
+                  ? met.set(socket, peer)
+                  : met.delete(socket),
+              ),
+            ),
+            Effect.catch((e) => {
+              const peer = met.get(socket);
+              return peer ? Effect.succeed(peer) : Effect.fail(e);
+            }),
           );
         }),
         {
           capacity: 256,
           timeToLive: (exit) =>
-            Exit.isSuccess(exit) && exit.value ? "1 minute" : "5 seconds",
+            Exit.isSuccess(exit) && exit.value ? "1 minute" : "1 second",
         },
       );
       // Read at every request, so a change needs no restart. A broken file
@@ -394,7 +429,13 @@ export class Access extends Context.Service<
                 "The local network can only look. Make changes on the mining computer, or over Tailscale.",
             };
           }
-          const self = (yield* known)?.self;
+          // This computer itself does not wait for Tailscale.
+          const here =
+            within(loopback, remoteAddress) &&
+            isLocalName(hostOf(request.headers.host ?? ""));
+          const tailscale = here ? null : yield* known;
+          if (tailscale === undefined) return yield* SLOW;
+          const self = tailscale?.self;
           const denied = refuse(request, self?.hosts);
           if (denied)
             return yield* new Refused({ status: 403, message: denied });
@@ -406,9 +447,7 @@ export class Access extends Context.Service<
               ? `${address}:${remotePort}`
               : undefined;
           const peer = socket
-            ? yield* Cache.get(peers, socket).pipe(
-                Effect.orElseSucceed(() => null),
-              )
+            ? yield* Effect.mapError(Cache.get(peers, socket), () => SLOW)
             : null;
           const asker = identify({ address, headers: request.headers }, peer);
           return (

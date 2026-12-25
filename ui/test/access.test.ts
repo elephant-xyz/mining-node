@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { Effect, Exit, Fiber, Layer } from "effect";
+import { ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { test } from "node:test";
 import {
+  Access,
   identify,
   lanOf,
   mayConnect,
@@ -8,6 +12,7 @@ import {
   parseSelf,
   refuse,
 } from "../server/access.ts";
+import { Env } from "../server/env.ts";
 
 const status = (over: object, more: object = {}) =>
   JSON.stringify({
@@ -208,4 +213,83 @@ test("only neighbours on a private network are near", () => {
   ])
     assert.equal(lan.has(address), false, address);
   assert.deepEqual(lan.hosts, ["192.168.1.110", "[2001:db8:1::5]"]);
+});
+
+test("a busy computer keeps nobody out who may come in", async () => {
+  const BOB =
+    '{"Node":{"Name":"phone.tail1.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}';
+  const says: Record<string, Effect.Effect<string>> = {
+    status: Effect.never,
+    whois: Effect.never,
+  };
+  const spawner = {
+    string: ({ args }: { args: string[] }) =>
+      Effect.suspend(() => says[args[0]!]!),
+  };
+  await Effect.gen(function* () {
+    const access = yield* Access;
+    /** What somebody is told, and after how many seconds. */
+    const visit = Effect.fnUntraced(function* (address: string, host: string) {
+      const source = { socket: { remoteAddress: address, remotePort: 5000 } };
+      const asked = yield* Effect.forkChild(
+        access.admit({ method: "GET", headers: { host }, source } as never),
+      );
+      let seconds = 0;
+      yield* Effect.yieldNow;
+      while (asked.pollUnsafe() === undefined && seconds < 60) {
+        yield* TestClock.adjust("1 second");
+        seconds++;
+      }
+      const exit = yield* Fiber.await(asked);
+      return Exit.isSuccess(exit)
+        ? [exit.value.who, seconds]
+        : [(yield* Effect.flip(exit)).status, seconds];
+    });
+    const bob = () => visit("100.64.0.9", "studio");
+
+    // Tailscale has said nothing yet. This computer does not wait for it.
+    assert.deepEqual(yield* visit("127.0.0.1", "localhost"), [
+      "This computer",
+      0,
+    ]);
+    assert.deepEqual(yield* bob(), [503, 3]);
+    // It takes long to say who comes.
+    yield* TestClock.adjust("2 seconds");
+    says.status = Effect.succeed(status({}));
+    says.whois = Effect.delay(Effect.succeed(BOB), "10 seconds");
+    assert.deepEqual(yield* bob(), ["bob@example.com", 10]);
+    // It does not answer any more, but has named this device before.
+    yield* TestClock.adjust("2 minutes");
+    says.status = says.whois = Effect.never;
+    assert.deepEqual(yield* bob(), ["bob@example.com", 6]);
+    assert.equal((yield* visit("100.64.0.10", "studio"))[0], 503);
+    // Without a network device it knows only a port, which others get later.
+    yield* TestClock.adjust("2 minutes");
+    says.status = Effect.succeed(status({}, { TUN: false }));
+    says.whois = Effect.succeed(BOB);
+    const relayed = () => visit("127.0.0.1", "studio");
+    assert.deepEqual(yield* relayed(), ["bob@example.com", 0]);
+    yield* TestClock.adjust("2 minutes");
+    says.whois = Effect.never;
+    assert.deepEqual(yield* relayed(), [503, 20]);
+    // It answers, and the device is gone.
+    yield* TestClock.adjust("2 minutes");
+    says.status = Effect.succeed(status({}));
+    says.whois = Effect.succeed("peer not found");
+    assert.deepEqual(yield* bob(), [403, 0]);
+  }).pipe(
+    Effect.provide(
+      Access.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner as never,
+          ),
+        ),
+        Layer.provide(Layer.succeed(Env, { own: "/nowhere" } as never)),
+        Layer.provideMerge(TestClock.layer()),
+      ),
+    ),
+    Effect.runPromise,
+  );
 });
