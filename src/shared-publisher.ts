@@ -121,6 +121,9 @@ const MAX_INGEST_STEPS_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
 // The busy main thread answers each file operation late, so many wait at once.
 const MATERIALIZE_CONCURRENCY = 128;
+// Fewer, so downloads get their turn at the disk. ZIPs must still go faster
+// than new ones come: half as many can halve the speed.
+const CLEANUP_CONCURRENCY = 64;
 // A CAR that waited this long for its upload takes the new records first.
 const UPDATE_WAITING_MS = 3600_000;
 
@@ -1003,7 +1006,7 @@ export function sharedPublisher(deps: {
             checkCleanup(assignment),
           ).catch(keepDamaged);
         },
-        MATERIALIZE_CONCURRENCY,
+        CLEANUP_CONCURRENCY,
       );
     }
     const keep = [
@@ -1036,19 +1039,19 @@ export function sharedPublisher(deps: {
     await catalog.forEachSlot(
       (_, entry) => retireZip(assignment, key, entry),
       "published",
-      MATERIALIZE_CONCURRENCY,
+      CLEANUP_CONCURRENCY,
     );
     await catalog.retireReplaced(
       cid,
       (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
-      MATERIALIZE_CONCURRENCY,
+      CLEANUP_CONCURRENCY,
     );
     await catalog.forEachLegacyRecord(
       async (name, rec) => {
         await retireAdoptedZip(work, name, rec, () => checkCleanup(assignment));
       },
       "published",
-      MATERIALIZE_CONCURRENCY,
+      CLEANUP_CONCURRENCY,
     );
   }
 
