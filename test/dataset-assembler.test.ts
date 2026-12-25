@@ -771,14 +771,6 @@ test("a failed write is only tried again, but a damaged index is rebuilt", async
   );
 });
 
-test("the records of a page are stored at the same time", async (t) => {
-  const s = await setup(t);
-  await s.start(27);
-  await s.drain();
-  assert.equal(s.joined().length, 27);
-  assert.equal(s.node.mostPuts, 25);
-});
-
 test("the assembler gets its own parameters and time limit, and an empty result is a finished one", async (t) => {
   const calls: unknown[] = [];
   const empty: Cli = async (args, timeoutMs) => {
@@ -1390,6 +1382,7 @@ test("DatasetAssembler verifies and commits 100 and 101 record assemblies cleanl
     await s.drain();
     assert.equal((await s.status())?.phase, "done", `count=${total}`);
     assert.equal(s.node.joins, 1, `count=${total}`);
+    assert.equal(s.node.mostPuts, 25, "a page is stored at once");
     assert.equal(s.joined().length, total, `count=${total}`);
     assert.deepEqual(
       s.joined().map((r) => r.recordKey),

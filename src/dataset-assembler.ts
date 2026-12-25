@@ -1224,13 +1224,15 @@ export function datasetAssembler(deps: {
                     };
                   }),
                 );
-                const joined: (typeof records.$inferInsert)[] = [];
-                for (const put of puts) {
-                  if (put.status === "fulfilled") {
-                    joined.push(put.value);
-                    continue;
-                  }
-                  const e = put.reason;
+                const joined = puts.flatMap((put) =>
+                  put.status === "fulfilled" ? [put.value] : [],
+                );
+                const errors = puts.flatMap((put) =>
+                  put.status === "rejected" ? [put.reason] : [],
+                );
+                if (errors.length) {
+                  await checkOwner();
+                  const [e] = errors;
                   if (e instanceof AssignmentAborted) throw e;
                   if (e instanceof StagedArtifactError)
                     return { scratchError: errText(e), consumed };
