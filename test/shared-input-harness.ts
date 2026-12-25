@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import fsPromises, {
@@ -66,6 +66,9 @@ export type ServiceDef = {
   object?: Record<string, HandlerFn>;
   workflow?: Record<string, HandlerFn>;
 };
+/** One try of an invocation. A repeat after a lost connection has the same id. */
+export type Attempt = { id: string; attemptCompletedSignal: AbortSignal };
+
 export type HarnessHooks = {
   beforeRun?: (
     service: string,
@@ -117,7 +120,7 @@ export function createRuntimeHarness(
   let now = Date.parse("2026-12-19T10:00:00Z");
   let runningSteps = 0;
 
-  const makeCtx = (service: string, key: string) => {
+  const makeCtx = (service: string, key: string, attempt: Attempt) => {
     const id = service + "::" + key;
     const state = stores.get(id) ?? stores.set(id, new Map()).get(id)!;
     let inRun = false;
@@ -209,6 +212,9 @@ export function createRuntimeHarness(
           } finally {
             inRun = false;
             runningSteps--;
+            // Nothing comes back over a lost connection, so the handler hangs.
+            if (attempt.attemptCompletedSignal.aborted)
+              await new Promise(() => {});
           }
           await hooks?.afterRun?.(service, key, name);
           hooks?.journal?.set(entry, structuredClone(out));
@@ -226,7 +232,7 @@ export function createRuntimeHarness(
         };
         return durable(pass());
       },
-      request: () => ({ id: "inv", headers: new Map() }),
+      request: () => ({ ...attempt, headers: new Map() }),
       console: { warn() {} },
       objectClient: makeClient(false),
       workflowClient: makeClient(false),
@@ -239,11 +245,18 @@ export function createRuntimeHarness(
     key: string,
     method: string,
     input?: unknown,
+    attempt: Attempt = {
+      id: randomUUID(),
+      attemptCompletedSignal: new AbortController().signal,
+    },
   ): Promise<T> {
     hooks?.beforeInvoke?.(service, key, method);
     const fn = byName.get(service)?.[method];
     assert.ok(fn, `Missing handler ${service}/${method}`);
-    return (await fn(makeCtx(service, key), structuredClone(input))) as T;
+    return (await fn(
+      makeCtx(service, key, attempt),
+      structuredClone(input),
+    )) as T;
   }
 
   return {

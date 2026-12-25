@@ -76,6 +76,7 @@ import {
   groupKey,
   keepFree,
   lock,
+  LockBusy,
   NoSpace,
   readJson,
   readLast,
@@ -262,6 +263,7 @@ type StepFailure = {
   ok: false;
   kind: "aborted" | "blocked" | "failed";
   error: string;
+  busy?: boolean;
 };
 
 class AssignmentAborted extends Error {}
@@ -275,6 +277,7 @@ function classifyStepError(e: unknown): StepFailure {
     ok: false,
     kind: "failed",
     error: e instanceof Error ? e.message : String(e),
+    ...(e instanceof LockBusy ? { busy: true } : {}),
   };
 }
 
@@ -902,11 +905,12 @@ export function sharedPublisher(deps: {
       delete s.retryAttempt;
       delete s.nextRetryAt;
     } else if (options?.scheduleRetry) {
-      s.retryAttempt = (s.retryAttempt ?? 0) + 1;
-      const delayMs = Math.min(
-        MAX_BACKOFF_MS,
-        assignment.config.retryMs * 2 ** (s.retryAttempt - 1),
-      );
+      const { retryMs } = assignment.config;
+      let delayMs = retryMs;
+      if (!failure.busy) {
+        s.retryAttempt = (s.retryAttempt ?? 0) + 1;
+        delayMs = Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (s.retryAttempt - 1));
+      }
       s.nextRetryAt = at + delayMs;
       ctx.objectSendClient(self, ctx.key).nudge(
         {
@@ -1353,15 +1357,36 @@ export function sharedPublisher(deps: {
     return { base, kept, cleanup, reserveGB, recovery };
   }
 
+  // Restate repeats a call when it loses the connection to this node, but the
+  // work goes on here. So the repeat takes over the steps of the try before it,
+  // running or finished. Only the last call of each publisher is kept.
+  type Call = {
+    id: string;
+    steps: Map<string, Promise<unknown>>;
+    /** After a restart the files in out/ may belong to another build. */
+    filesReady: boolean;
+  };
+  const calls = new Map<string, Call>();
+  function callOf(ctx: r.ObjectContext): Call {
+    const { id } = ctx.request();
+    let call = calls.get(ctx.key);
+    if (call?.id !== id) {
+      call = { id, steps: new Map(), filesReady: false };
+      calls.set(ctx.key, call);
+    }
+    return call;
+  }
+
   function makeStep(ctx: r.ObjectContext) {
-    const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
+    const { steps } = callOf(ctx);
     return <T extends { ok: boolean }>(name: string, fn: () => Promise<T>) =>
-      ctx.run<T | StepFailure>(name, () =>
-        fn().catch((e) => {
-          if (attemptSignal?.aborted) throw e;
-          return classifyStepError(e);
-        }),
-      );
+      ctx.run<T | StepFailure>(name, () => {
+        const work =
+          (steps.get(name) as Promise<T | StepFailure> | undefined) ??
+          fn().catch(classifyStepError);
+        steps.set(name, work);
+        return work;
+      });
   }
 
   async function checkPendingPr(
@@ -1555,7 +1580,7 @@ export function sharedPublisher(deps: {
     if (!(await migrated(ctx, fips)))
       return { status: publicStatus(s), again: false };
     const now = await ctx.date.now();
-    const attemptSignal = ctx.request?.()?.attemptCompletedSignal;
+    const call = callOf(ctx);
     const step = makeStep(ctx);
 
     const fenced = await fence(ctx, fips, gKey, "start", input);
@@ -2167,8 +2192,6 @@ export function sharedPublisher(deps: {
     ctx.set("status", s);
 
     // Step 3: Materialize frozen snapshot, run hash -> validate -> export-tables.
-    // After a restart the files in out/ may belong to another build.
-    let filesReady = false;
     // The proposed or published CAR `cid` has all current records.
     const settle = async (
       catalog: SharedPublisherCatalog,
@@ -2300,8 +2323,8 @@ export function sharedPublisher(deps: {
       const rebuiltDir = join(work, "rebuilt");
       const rebuiltCar = join(rebuiltDir, "base.car");
       return limit(() => {
-        attemptSignal?.throwIfAborted();
         const build = async (catalog: SharedPublisherCatalog) => {
+          call.filesReady = false;
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
           const builds = catalog.carBuilds(
@@ -2375,7 +2398,6 @@ export function sharedPublisher(deps: {
           const { cli, version } = await deps.resolve();
           const pinned = keepFree(pinnedCli(cli, plan.configCommit), {
             reserveGB,
-            signal: attemptSignal,
           });
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
@@ -2792,7 +2814,7 @@ export function sharedPublisher(deps: {
                   );
               throw error;
             });
-          filesReady = true;
+          call.filesReady = true;
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
           if (base?.rebuilt && base.cid === baseCid)
@@ -3020,7 +3042,6 @@ export function sharedPublisher(deps: {
     // Step 5: Upload CAR + tables and persist CID history before proposal.
     const uploadStep = await step("upload-artifacts", () =>
       runUploadLimited(buildStep.car, async () => {
-        attemptSignal?.throwIfAborted();
         let update: Build | undefined;
         // A waiting CAR also takes outputs that came after the ingest above.
         let progress:
@@ -3050,7 +3071,9 @@ export function sharedPublisher(deps: {
                 const { pinCursor, ingestedWorks, activeSlots } =
                   catalog.readMeta();
                 progress = { pinCursor, ingestedWorks, activeSlots };
-                return (update || !filesReady) && catalog.changedInputs() > 0;
+                return (
+                  (update || !call.filesReady) && catalog.changedInputs() > 0
+                );
               },
             );
             // ponytail: the lane stands still while this builds. Let the next
@@ -3059,12 +3082,12 @@ export function sharedPublisher(deps: {
             // With nothing new it only exports the tables of the finished CAR
             // again. That needs no place among the builds, which can be taken
             // for an hour.
-            else if (!filesReady) update = await buildSnapshot((fn) => fn());
+            else if (!call.filesReady)
+              update = await buildSnapshot((fn) => fn());
           }
           const ready = update ?? buildStep;
           if (ready.action !== "ready-to-upload")
             return { ok: true as const, mined: undefined, update, progress };
-          attemptSignal?.throwIfAborted();
           return await openCatalog(expectedProgress(s), async (catalog) => {
             const { cli } = await deps.resolve();
             await uploadGroupArtifacts({
@@ -3089,7 +3112,7 @@ export function sharedPublisher(deps: {
             };
           });
         } catch (e) {
-          if (!progress || attemptSignal?.aborted) throw e;
+          if (!progress) throw e;
           return { ...classifyStepError(e), update, progress };
         }
       }),

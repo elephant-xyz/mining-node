@@ -606,10 +606,13 @@ const sha = (data: string | Buffer) =>
 // One run at a time per county (the node and the command line share the
 // work directory). A lock left by a process that died is taken over.
 const held = new Set<string>();
+/** Someone else works in the directory. That says nothing about the publish. */
+export class LockBusy extends Error {}
 export async function lock(work: string) {
   await mkdir(work, { recursive: true });
   const path = resolve(work, ".lock");
-  if (held.has(path)) throw Error("Another publish is running in " + work);
+  if (held.has(path))
+    throw new LockBusy("Another publish is running in " + work);
   held.add(path);
   try {
     await acquire(path);
@@ -656,11 +659,11 @@ async function acquire(path: string) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const pid = Number(await readFile(path, "utf8").catch(() => "0"));
       if (lockOwnerAlive(path, pid, true))
-        throw Error("Another publish is running (pid " + pid + ")");
+        throw new LockBusy("Another publish is running (pid " + pid + ")");
       await rm(path, { force: true });
     }
   }
-  throw Error("Cannot lock " + path);
+  throw new LockBusy("Cannot lock " + path);
 }
 
 // The key of a data group on an Atlas county page: Mortgage -> mortgage.

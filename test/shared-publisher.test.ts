@@ -3118,3 +3118,108 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
     assert.equal(status.stage, "published");
   }
 });
+
+// Restate drops every connection of a node that does not answer for a while,
+// and repeats the calls that were open. The node itself still works on them.
+async function loseConnection(
+  t: TestContext,
+  during: string,
+  next: (o: {
+    /** Starts a call from the state that the first one began with. */
+    call: (id: string) => Promise<unknown>;
+    finishWork: () => void;
+    h: ReturnType<typeof createRuntimeHarness>;
+    key: string;
+  }) => Promise<void>,
+) {
+  const { root, listPath } = await tmpRoot(t, "lost-connection");
+  const fake = fakePublishCli(pinalPlanReport(COMMIT_A, ["Tax"]));
+  const commands: string[] = [];
+  let finishWork: (() => void) | undefined;
+  const cli: Cli = async (args, ...rest) => {
+    commands.push(args[0]);
+    if (args[0] === during && !finishWork)
+      await new Promise<void>((resolve) => (finishWork = resolve));
+    return fake.cli(args, ...rest);
+  };
+  const { h, runtime } = await setupSharedNode(
+    root,
+    "pinal",
+    pinalCountyCfg(listPath, HOURLY_LIVE, { dataGroups: ["Tax"] }),
+    cli,
+    undefined,
+    fakeAtlas().atlas,
+  );
+  t.after(() => runtime.close());
+  const key = sharedPublisherKey("04021", "Tax");
+  await seedValidatedOutput({
+    root,
+    publicationGroup: "Tax",
+    transformId: "taxes",
+    runId: "run-1",
+    recordKey: "p-1",
+    payload: "zip-tax",
+  });
+  await tick(h, key);
+  h.advanceClock(3600000);
+  h.sent.length = 0;
+
+  const state = "SharedPublisher::" + key;
+  const before = h.stores.get(state)!;
+  const call = (id: string, connection = new AbortController()) => {
+    h.stores.set(state, structuredClone(before));
+    return h.invoke("SharedPublisher", key, "nudge", undefined, {
+      id,
+      attemptCompletedSignal: connection.signal,
+    });
+  };
+  const connection = new AbortController();
+  void call("inv-1", connection);
+  await t.waitFor(() => assert.ok(finishWork), { timeout: 3000 });
+  connection.abort();
+  await next({ call, finishWork: finishWork!, h, key });
+  await t.waitFor(async () =>
+    (await lock(join(root, "publish-shared", "04021", "tax")))(),
+  );
+  return commands.filter((c) => c !== "prepare");
+}
+
+for (const during of ["validate", "upload"])
+  for (const finished of [false, true])
+    test(`a call repeated after a connection lost during ${during} takes the ${finished ? "finished" : "running"} work over`, async (t) => {
+      const commands = await loseConnection(
+        t,
+        during,
+        async ({ call, finishWork, h, key }) => {
+          if (finished) finishWork();
+          await wait(100);
+          const repeat = call("inv-1");
+          await wait(50);
+          finishWork();
+          await repeat;
+          const status = await statusOf(h, key);
+          assert.equal(status.error, undefined);
+          assert.equal(status.stage, "published");
+        },
+      );
+      assert.deepEqual(commands, [
+        "hash",
+        "validate",
+        "export-tables",
+        "upload",
+        "upload",
+      ]);
+    });
+
+test("a call that meets the work of another one tries again soon and counts no failure", async (t) => {
+  await loseConnection(t, "validate", async ({ call, finishWork, h, key }) => {
+    await call("inv-2");
+    const { stage, error, retryAttempt } = await statusOf(h, key);
+    assert.equal(stage, "failed");
+    assert.match(error!, /Another publish is running/);
+    assert.equal(retryAttempt, undefined);
+    const retry = h.sent.find((s) => s.method === "nudge");
+    assert.equal(retry?.delayMs, 60000);
+    finishWork();
+  });
+});
