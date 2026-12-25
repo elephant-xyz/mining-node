@@ -8,7 +8,7 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
-import { answerOf, DURABLE } from "./county-db.ts";
+import { answerOf, DURABLE, rowsAside } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 
@@ -93,8 +93,9 @@ export type AttemptMeta = {
   changedCount: number;
 };
 
-const REPLACED =
-  "s.published_work_id <> COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+const CURRENT =
+  "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+const REPLACED = `s.published_work_id <> ${CURRENT}`;
 
 /**
  * Which inputs: all, those the next CAR takes, the others, the published, or
@@ -201,7 +202,8 @@ export const NEWEST_CAR_VERSION = 2;
 // A pass changes much of the catalog, more than the default cache of 2 MB holds.
 // Moving the log into the file less often does not change what a commit syncs.
 const BULK = "PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000;";
-const READ_CHUNK_SIZE = 500;
+const READ_CHUNK_SIZE = 5000;
+const RETIRE_CHUNK_SIZE = 500;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;
 const MAX_RETAINED_ATTEMPTS = 5;
@@ -520,7 +522,8 @@ export class SharedPublisherCatalog {
                ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
             )
             .run(cid, snapshot, scope, Number(accounted));
-          if (!baseChecked) return;
+          // Once there is a newest CAR, it lists what may go.
+          if (!baseChecked || this.newestCar()) return;
           this.db
             .prepare(
               `INSERT OR IGNORE INTO replaced_works
@@ -599,23 +602,19 @@ export class SharedPublisherCatalog {
     const lacks = (id: string) =>
       `NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = ${id})`;
     return this.newestCar()
-      ? { slot: lacks("w.work_id"), legacy: lacks("'legacy/' || name") }
+      ? { slot: lacks(CURRENT), legacy: lacks("'legacy/' || name") }
       : {
-          slot: "w.work_id IS NOT s.published_work_id",
+          slot: `${CURRENT} IS NOT s.published_work_id`,
           legacy: "is_published = 0",
         };
   }
 
-  /**
-   * How many ZIPs the next CAR takes. In pages: from a busy disk, counting a
-   * million slots at once stops the node for seconds.
-   */
+  /** How many ZIPs the next CAR takes. */
   async changedInputs(): Promise<number> {
     const { slot, legacy } = this.changed();
     let changed = 0;
     for (const page of [
-      `SELECT s.slot_id AS id, ${slot} AS changed FROM slots s LEFT JOIN works w
-       ON w.work_id = COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)
+      `SELECT s.slot_id AS id, ${slot} AS changed FROM slots s
        WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
       `SELECT name AS id, ${legacy} AS changed FROM legacy_records
        WHERE name > ? ORDER BY name LIMIT ?`,
@@ -738,7 +737,7 @@ export class SharedPublisherCatalog {
       "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
     );
     while (true) {
-      const rows = page.all(READ_CHUNK_SIZE) as (WorkRow & {
+      const rows = page.all(RETIRE_CHUNK_SIZE) as (WorkRow & {
         id: string;
         name: string | null;
         sha256: string;
@@ -778,6 +777,11 @@ export class SharedPublisherCatalog {
     return Boolean(this.db.prepare(sql).get());
   }
 
+  /**
+   * Reads each page in a thread of its own: from a busy disk that takes long,
+   * and the downloads wait for the main thread. Only this connection sees what
+   * its open transaction has changed.
+   */
   private async forEachKeysetChunk<Row>(
     sql: string,
     startAfter: string,
@@ -786,10 +790,12 @@ export class SharedPublisherCatalog {
     onChunk: (rows: Row[], lastKey: string) => void | Promise<void>,
     params: SQLInputValue[] = [],
   ): Promise<void> {
-    const stmt = this.db.prepare(sql);
     let after = startAfter;
     while (true) {
-      const rows = stmt.all(...params, after, chunkSize) as Row[];
+      const page = [...params, after, chunkSize];
+      const rows = this.db.isTransaction
+        ? (this.db.prepare(sql).all(...page) as Row[])
+        : await rowsAside<Row>(this.db, sql, page);
       if (!rows.length) break;
       const lastKey = keyOf(rows[rows.length - 1]);
       await onChunk(rows, lastKey);
@@ -1702,9 +1708,7 @@ export class SharedPublisherCatalog {
       { workId: string; sha256: string; bytes: number } | undefined
     >,
   ): Promise<CatalogSnapshotSummary> {
-    const id = publishedOnly
-      ? "s.published_work_id"
-      : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+    const id = publishedOnly ? "s.published_work_id" : CURRENT;
     const hash = createHash("sha256");
     let slotCount = 0;
     let legacyCount = 0;
@@ -1799,7 +1803,7 @@ export class SharedPublisherCatalog {
     const id =
       mode === "published" || mode === "replaced"
         ? "s.published_work_id"
-        : "COALESCE(s.staged_work_id, s.pending_work_id, s.published_work_id)";
+        : CURRENT;
     await this.forEachKeysetChunk<WorkRow & { slot_id: string }>(
       `SELECT s.slot_id,
               ${id} AS work_id, w.archive_bytes,w.archive_sha256,w.record_json

@@ -3,7 +3,7 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { test } from "node:test";
 import {
   catalogDbPath,
@@ -674,4 +674,82 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
     async () => assert.fail("already retired"),
     3,
   );
+});
+
+test("a walk over the catalog reads outside the main thread, and only the first CARs list what they replaced", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-aside-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+  const ingest = async (commit: string, version: number, count: number) => {
+    await catalog.switchPin(commit);
+    catalog.ingestPage({
+      pageOffset: 0,
+      pageLength: count,
+      items: Array.from({ length: count }, (_, i) => ({
+        idx: i,
+        slot: makeSyntheticWork(i, commit, version),
+      })),
+    });
+  };
+  await ingest(COMMIT_A, 1, 8);
+  const first = await catalog.computeSnapshotSummary();
+  await catalog.recoverPublishedFromEffective({
+    cid: "cid-1",
+    snapshotHash: first.snapshotHash,
+    slotCount: 8,
+    publishedAt: 1000,
+  });
+  await ingest(COMMIT_B, 2, 3);
+
+  const { all } = StatementSync.prototype;
+  const onMain: string[] = [];
+  const spy = t.mock.method(
+    StatementSync.prototype,
+    "all",
+    function (this: StatementSync, ...params: unknown[]) {
+      if (/ LIMIT /.test(this.sourceSQL)) onMain.push(this.sourceSQL);
+      return Reflect.apply(all, this, params);
+    },
+  );
+  const walk = async () => {
+    const changed: string[] = [];
+    await catalog.forEachSlot(async (_, { workId }) => {
+      changed.push(workId);
+    }, "changes");
+    const { slotCount, changedCount } = await catalog.computeSnapshotSummary();
+    return [
+      changed.length,
+      await catalog.changedInputs(),
+      changedCount,
+      slotCount,
+    ];
+  };
+  assert.deepEqual(await walk(), [3, 3, 3, 8]);
+  assert.deepEqual(onMain, []);
+  spy.mock.restore();
+
+  // One page can search a whole catalog for the few records that changed.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow = walk();
+  t.mock.timers.tick(120_000);
+  assert.deepEqual(await slow, [3, 3, 3, 8]);
+  t.mock.timers.reset();
+
+  const replaced = (cid: string) =>
+    catalog["db"]
+      .prepare("SELECT COUNT(*) AS c FROM replaced_works WHERE cid = ?")
+      .get(cid)!.c;
+  const { snapshotHash } = await catalog.computeSnapshotSummary();
+  catalog.carBuilds("scope").record("cid-2", snapshotHash, true);
+  assert.equal(replaced("cid-2"), 3);
+  await catalog.commitNewestCar(
+    { cid: "cid-2", records: 8, atlasCid: null },
+    { snapshotHash, slotCount: 8, changedCount: 3 },
+    2000,
+  );
+  assert.deepEqual(await walk(), [0, 0, 3, 8]);
+  // From now on the CAR lists what may go, so finding this is wasted time.
+  catalog.carBuilds("scope").record("cid-3", "hash-3", true);
+  assert.equal(replaced("cid-3"), 0);
 });
