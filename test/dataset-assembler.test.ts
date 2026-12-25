@@ -109,6 +109,8 @@ async function setup(
   const store = createArtifactStore(cfg.storage);
   const node = {
     ownedChecks: Infinity,
+    // Like release 0.1.385 and before, so that few records make several steps.
+    commitPages: 1 as number | undefined,
     joins: 0,
     mostPuts: 0,
   };
@@ -133,6 +135,9 @@ async function setup(
       if (node.ownedChecks-- <= 0) throw Error("Assignment changed");
     },
     resolve: async () => ({ cli, version: "2.11.0-test" }),
+    get commitPages() {
+      return node.commitPages;
+    },
     feedRecords: (ctx, msg) =>
       ctx
         .objectSendClient(
@@ -704,6 +709,45 @@ test("a finished join is used after a restart, and a damaged or unfinished one i
       name,
     );
   }
+});
+
+test("one step stores 250 records, a few at a time, and the release before goes on from there", async (t) => {
+  let commits = 0;
+  const s = await setup(t, {
+    hooks: {
+      beforeRun: (_service, _key, name) => {
+        // The node stops when some of the first ZIPs are moved.
+        if (name === "commit-page" && ++commits === 1) s.node.ownedChecks = 90;
+      },
+    },
+  });
+  s.node.commitPages = undefined;
+  await s.start(530);
+  await s.drain();
+  assert.equal(commits, 1);
+  assert.equal(s.joined().length, 0);
+
+  s.node.ownedChecks = Infinity;
+  await s.run();
+  assert.equal(commits, 2);
+  assert.equal(s.joined().length, 250);
+  assert.equal(s.dataset().job?.committedRecords, 250);
+  assert.equal(s.node.mostPuts, 32);
+
+  s.node.commitPages = 1;
+  await s.run();
+  assert.equal(s.joined().length, 275);
+
+  s.node.commitPages = undefined;
+  await s.drain();
+  assert.equal(commits, 5); // 250, 25, 250 and 5
+  assert.equal(s.dataset().status, "completed");
+  assert.equal(s.dataset().attempts, 1);
+  assert.deepEqual(
+    s.joined().map((r) => r.recordKey),
+    parcels(530),
+  );
+  assert.ok(s.joined().every((r) => zipOf(s, r)));
 });
 
 test("losing ownership while joined records are stored leaves none of them", async (t) => {
