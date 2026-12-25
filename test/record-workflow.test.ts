@@ -2004,6 +2004,16 @@ test("nextRecords reuses cached prepared SQLite statements per DB instance acros
   );
 });
 
+test("without redos, a search that finds nothing builds no redo queries", async (t) => {
+  const root = await tmpRoot(t, "no-redos-");
+  const plan = pinalPlan(COMMIT_A);
+  const db = openMigratedCounty(t, root, plan);
+  nextRecords(db, plan, 1000, 1);
+  const prepare = t.mock.method(db.$client, "prepare");
+  assert.deepEqual(nextRecords(db, plan, 1000, 1), []);
+  assert.ok(prepare.mock.callCount() <= 1);
+});
+
 type CombinedSuccessReport = Record<string, unknown> & {
   validation?: Record<string, unknown>;
 };
