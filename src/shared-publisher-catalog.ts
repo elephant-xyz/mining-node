@@ -1974,6 +1974,11 @@ export function countMined(work: string, expected: ExpectedCatalogProgress) {
         worker.once("message", resolve);
         worker.once("error", reject);
         worker.once("exit", () => reject(Error("The count was stopped")));
+        // A stuck count must not hold up the counts after it.
+        setTimeout(() => {
+          reject(Error("The count took over 2 minutes"));
+          void worker.terminate();
+        }, 120_000).unref();
       }),
   );
   lastCount = count.catch(() => {});

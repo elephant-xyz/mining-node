@@ -3281,16 +3281,18 @@ export function sharedPublisher(deps: {
         ): Promise<SharedPublisherStatus | null> => {
           const s = await ctx.get<PublisherState>("status");
           if (!s) return null;
-          const { fips, groupKey: gKey } = parseKey(ctx.key);
-          const mined = await ctx.run("count-mined", () =>
-            countMined(
-              workDirFor(deps.root, fips, gKey),
-              expectedProgress(s, { allowClearedPending: true }),
-            ).catch((e) => {
+          const mined = await ctx.run("count-mined", async () => {
+            try {
+              const { fips, groupKey: gKey } = parseKey(ctx.key);
+              return await countMined(
+                workDirFor(deps.root, fips, gKey),
+                expectedProgress(s, { allowClearedPending: true }),
+              );
+            } catch (e) {
               console.warn("Cannot read the catalog of", ctx.key, String(e));
               return undefined;
-            }),
-          );
+            }
+          });
           return { ...publicStatus(s), mined };
         },
       ),

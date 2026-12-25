@@ -17,7 +17,10 @@ import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
 import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
-import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
+import {
+  countMined,
+  SharedPublisherCatalog,
+} from "../src/shared-publisher-catalog.ts";
 import AdmZip from "adm-zip";
 import type {
   SharedCompactInput,
@@ -1834,6 +1837,16 @@ test("the status counts the catalog outside the main thread", async (t) => {
     throw Error("counted on the main thread");
   });
   assert.deepEqual(await mined(), { records: 1, published: 1, pinCursor: 1 });
+});
+
+test("a stuck count does not hold up the next one", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [stuck, next] = [1, 2].map(() => countMined("missing", {}));
+  const failed = assert.rejects(stuck, /over 2 minutes/);
+  await Promise.resolve();
+  t.mock.timers.tick(120_000);
+  await failed;
+  assert.equal(await next, undefined);
 });
 
 test("a closed proposal loses nothing: its records go out with the next version", async (t) => {
