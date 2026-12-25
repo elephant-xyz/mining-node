@@ -261,7 +261,11 @@ export const nodeUpdater = r.object({
         const checkedAt = await ctx.date.now();
         const checkId = platformCheckId(cfg);
         if (
-          previous?.checkId === checkId &&
+          previous &&
+          // The release before staged this one: skip as long as it would, in
+          // case it has to end this call after a rollback.
+          (previous.checkId === checkId ||
+            previous.version === runningVersion) &&
           checkedAt - previous.checkedAt < 900000
         )
           return;

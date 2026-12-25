@@ -1695,8 +1695,12 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
   // Nor in a second pass, while the supervisor may still roll it back.
   const pending = join(fleet.root, "pending");
   await writeFile(pending, runningVersion);
+  const original = process.env.MINING_RELEASES;
+  t.after(() => {
+    if (original === undefined) delete process.env.MINING_RELEASES;
+    else process.env.MINING_RELEASES = original;
+  });
   process.env.MINING_RELEASES = fleet.root;
-  t.after(() => delete process.env.MINING_RELEASES);
   for (let pass = 0; pass < 2; pass++)
     assert.deepEqual(await fleet.reconcile(), {
       county: "migrating",
