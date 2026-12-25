@@ -750,6 +750,41 @@ test("one step stores 250 records, a few at a time, and the release before goes 
   assert.ok(s.joined().every((r) => zipOf(s, r)));
 });
 
+test("a damaged ZIP does not keep the pages before it from being stored", async (t) => {
+  let args: string[] = [];
+  const s = await setup(t, {
+    cli: async (a) => {
+      const report = await joinByParcel(a);
+      if (!args.length) {
+        const { archive } = (await readIndex(a))[60];
+        await writeFile(join(cliFlag(a, "--output"), archive), "damaged");
+      }
+      args = a;
+      return report;
+    },
+  });
+  s.node.commitPages = undefined;
+  await s.start(100);
+  await s.drain();
+  assert.equal(s.joined().length, 0);
+  await s.retryAfter(1000);
+  assert.equal(s.joined().length, 25);
+  await s.retryAfter(1000);
+  assert.equal(s.joined().length, 50);
+  await s.retryAfter(1000);
+  assert.equal(s.node.joins, 1);
+  await s.retryAfter(1000);
+  assert.equal(s.node.joins, 2);
+  assert.equal(s.dataset().status, "completed");
+  assert.deepEqual(
+    s
+      .joined()
+      .map((r) => r.recordKey)
+      .sort(),
+    parcels(100),
+  );
+});
+
 test("losing ownership while joined records are stored leaves none of them", async (t) => {
   const s = await setup(t, {
     hooks: {

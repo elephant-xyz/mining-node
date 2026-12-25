@@ -319,8 +319,9 @@ function verifyPageMerkle(
   expectedRoot: string,
 ) {
   const width = tree.length / 64;
+  const valid = Number.isInteger(Math.log2(width)) && pageIdx < width;
   let cur = pageDigest;
-  if (Number.isInteger(Math.log2(width)) && pageIdx < width)
+  if (valid)
     for (let idx = width + pageIdx; idx > 1; idx >>= 1) {
       const sibling = tree.subarray((idx ^ 1) * 32, ((idx ^ 1) + 1) * 32);
       cur = createHash("sha256")
@@ -328,7 +329,7 @@ function verifyPageMerkle(
         .update((idx & 1) === 0 ? sibling : cur)
         .digest();
     }
-  if (cur.toString("hex") !== expectedRoot)
+  if (!valid || cur.toString("hex") !== expectedRoot)
     throw Error("Assembly index.jsonl digest mismatch before commit");
 }
 
@@ -1145,7 +1146,10 @@ export function datasetAssembler(deps: {
                       ? job!.pageRoot
                       : undefined;
                   const tree = root && (await readPageTree(treePath));
-                  const most = PAGE_SIZE * (deps.commitPages ?? COMMIT_PAGES);
+                  // After a failure one page at a time, so that those before a
+                  // damaged ZIP are stored.
+                  const pages = deps.commitPages ?? COMMIT_PAGES;
+                  const most = PAGE_SIZE * (job!.commitRetries ? 1 : pages);
                   while (!page.eof && page.records.length < most) {
                     const { records: read, ...position } =
                       await readIndexLinesPage(
@@ -1198,7 +1202,6 @@ export function datasetAssembler(deps: {
                       .all()
                       .map((row) => row.key),
                   );
-                  page.records.forEach(assertAssemblyArchivePath);
                   const find = async (
                     rec: AssemblyIndexRecord,
                   ): Promise<StagedCommitItem> => {
@@ -1230,11 +1233,18 @@ export function datasetAssembler(deps: {
                       return { rec, kind: "stored", archive: stored };
                     }
                   };
-                  staged = await Promise.all(
-                    page.records
-                      .filter((rec) => !known.has(rec.record_key))
-                      .map((rec) => storing.run(() => find(rec))),
+                  const found = await Promise.allSettled(
+                    page.records.flatMap((rec) => {
+                      if (!known.has(rec.record_key))
+                        return storing.run(() => find(rec));
+                      assertAssemblyArchivePath(rec);
+                      return [];
+                    }),
                   );
+                  staged = found.map((item) => {
+                    if (item.status === "rejected") throw item.reason;
+                    return item.value;
+                  });
                 } catch (e) {
                   if (e instanceof ArtifactIntegrityError)
                     return { permanentError: errText(e) };
