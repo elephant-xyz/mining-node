@@ -284,6 +284,12 @@ type StorageBackend = {
     consumed?: boolean;
   }>;
   readStream(key: string): Promise<Readable>;
+  /** The file itself, once it is known to be whole by its size. */
+  storedPath(
+    key: string,
+    bytes: number,
+    options?: { label?: string; mismatchMessage?: string },
+  ): Promise<string>;
   linkTo(
     key: string,
     destPath: string,
@@ -429,14 +435,19 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
       return createReadStream(target);
     },
 
-    async linkTo(key, destPath, expected, options) {
+    async storedPath(key, bytes, options) {
       const { path: target, stat } = await containedPathStat(key);
       assertReadableFileStat(stat, target, options?.label);
-      if (stat.size !== BigInt(expected.bytes))
+      if (stat.size !== BigInt(bytes))
         throw new ArtifactIntegrityError(
           options?.mismatchMessage ??
             `Corrupt artifact size mismatch for ${key}`,
         );
+      return target;
+    },
+
+    async linkTo(key, destPath, expected, options) {
+      const target = await this.storedPath(key, expected.bytes, options);
       if (!options?.dirExists)
         await mkdir(dirname(destPath), { recursive: true });
       try {
@@ -692,6 +703,12 @@ export function createArtifactStore(
         },
         beforeDelete,
       );
+    },
+
+    /** The stored file itself. Only read it, and nothing may delete it meanwhile. */
+    async storedPath(ref: StorageArchiveRef) {
+      assertArchiveRef(ref);
+      return backend.storedPath(ref.location, ref.bytes);
     },
 
     async materialize(

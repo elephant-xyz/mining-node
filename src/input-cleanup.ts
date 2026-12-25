@@ -109,6 +109,9 @@ export function releaseInput(tx: Tx, archiveId: string, now: number) {
   return true;
 }
 
+/** `<archiveId>-<uuid>` of each transform that runs now: it reads that ZIP. */
+export const activeTransformAttempts = new Set<string>();
+
 class OwnerChanged extends Error {}
 
 /** Deletes one input ZIP that nobody needs any more, or says why it stays. */
@@ -169,7 +172,13 @@ export async function deleteInput(
     const { alreadyMissing } = await deps.artifacts.deleteInputArchive(
       archiveRef(record),
       expectedLocation,
-      checkOwner,
+      async () => {
+        await checkOwner();
+        // A stopped redo or a replaced drain can still be at work.
+        for (const attempt of activeTransformAttempts)
+          if (attempt.startsWith(archiveId + "-"))
+            throw Error("A transform still reads this ZIP");
+      },
     );
     save({ cleanupPhase: "deleted", cleanupAlreadyMissing: alreadyMissing });
     return { outcome: alreadyMissing ? "already_missing" : "deleted", attempt };

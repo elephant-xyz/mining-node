@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, rm } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
@@ -42,6 +42,7 @@ import {
   type TransformNonProducingOutcome,
 } from "./dataset-dispatch.ts";
 import {
+  activeTransformAttempts,
   archiveRef,
   deleteInput,
   releaseInput,
@@ -572,8 +573,6 @@ export function pickRecords(
   );
 }
 
-const activeTransformAttempts = new Set<string>();
-
 /** Whether this process currently owns an in-flight transform attempt directory. */
 export const isTransformAttemptActive = (attemptName: string) =>
   activeTransformAttempts.has(attemptName);
@@ -622,12 +621,10 @@ async function transformRecord(
   );
   activeTransformAttempts.add(attemptName);
   try {
-    const inputZip = join(workDir, "input.zip");
+    // Not a link to it: on a busy Mac each one waits long for the disk.
+    const inputZip = await deps.artifacts.storedPath(archiveRef(record));
     const outputZip = join(workDir, "output.zip");
-
-    await deps.artifacts.materialize(archiveRef(record), inputZip, {
-      link: true,
-    });
+    await mkdir(workDir, { recursive: true });
 
     const { cli, version } = await deps.resolve();
     const combined = supportsTransformValidate(version);

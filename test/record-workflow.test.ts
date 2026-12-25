@@ -1827,10 +1827,64 @@ test("RecordFeeder/drain routes OCR transforms (including group-only matches) th
   );
 });
 
-test("transformRecord hard-links immutable input ZIPs without creating a workDir lock file and preserves stored inputs on sibling failure", async (t) => {
+test("an input ZIP stays while a transform reads it, even once nobody waits for the result", async (t) => {
+  let tried = false;
+  let whileRead: unknown;
+  const remove = (now: number) =>
+    deleteInput(
+      {
+        db: n.db,
+        fips: n.plan.fips,
+        artifacts: createArtifactStore({
+          provider: "filesystem",
+          root: n.root,
+        }),
+        verify: async () => {},
+      },
+      id,
+      1000,
+      now,
+    );
+  const { cli } = transformCli(async () => {
+    if (tried) return;
+    tried = true;
+    // Like a redo that is stopped, or a drain that took over from this one.
+    n.db.update(records).set({ cleanupPhase: "deleting" }).run();
+    whileRead = await remove(1);
+    assert.equal(existsSync(n.zip(id)), true);
+  });
+  const n = await pinal(t, cli);
+  const [id] = await n.seed(["P-1"]);
+
+  await n.drain();
+
+  assert.partialDeepStrictEqual(whileRead, {
+    outcome: "retry_scheduled",
+    error: "A transform still reads this ZIP",
+  });
+  assert.equal(n.step(id, "tax").status, "completed");
+  await remove(Date.now() + 1e9);
+  assert.equal(existsSync(n.zip(id)), false);
+});
+
+test("a damaged input ZIP never reaches the CLI", async (t) => {
+  const { cli, calls } = transformCli();
+  const n = await pinal(t, cli);
+  const [id] = await n.seed(["P-1"]);
+  await writeFile(n.zip(id), "cut");
+  n.db.update(records).set({ bytes: 99 }).run();
+
+  await n.drain();
+
+  assert.deepEqual(calls, []);
+  assert.match(n.step(id, "tax").lastError!, /size mismatch/);
+});
+
+test("transformRecord reads the stored input ZIP itself without creating a workDir lock file and preserves stored inputs on sibling failure", async (t) => {
   const seenInputs: {
     transform: string;
-    inputIno: bigint;
+    inputZip: string;
+    links: bigint;
     hasLock: boolean;
     workDir: string;
   }[] = [];
@@ -1842,10 +1896,11 @@ test("transformRecord hard-links immutable input ZIPs without creating a workDir
   const inspectedCli: Cli = async (args, timeoutMs, env) => {
     if (args[0] === "transform") {
       const inputZip = cliFlag(args, "--input-zip");
-      const workDir = dirname(inputZip);
+      const workDir = dirname(cliFlag(args, "--output-zip"));
       seenInputs.push({
         transform: cliFlag(args, "--transform"),
-        inputIno: (await lstat(inputZip, { bigint: true })).ino,
+        inputZip,
+        links: (await lstat(inputZip, { bigint: true })).nlink,
         hasLock: existsSync(join(workDir, ".lock")),
         workDir,
       });
@@ -1862,11 +1917,7 @@ test("transformRecord hard-links immutable input ZIPs without creating a workDir
 
   assert.equal(seenInputs.length, 3);
   for (const seen of seenInputs) {
-    assert.equal(
-      seen.inputIno,
-      storedIno,
-      `expected ${seen.transform} input.zip to hard-link stored input inode`,
-    );
+    assert.deepEqual([seen.inputZip, seen.links], [storedZip, 1n]);
     assert.equal(
       seen.hasLock,
       false,
