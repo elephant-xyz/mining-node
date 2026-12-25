@@ -11,6 +11,7 @@ import { services } from "../src/services.ts";
 import {
   platformCheckId,
   platformFeed,
+  runningVersion,
   updatesSchema,
   verifiedPayload,
 } from "../src/updates.ts";
@@ -37,6 +38,7 @@ const handlersOf = (definition: unknown) =>
 // calls to other objects answer from `replies`.
 function fakeFleet(key: string, replies: Record<string, unknown>) {
   const state = new Map<string, unknown>();
+  const steps: string[] = [];
   const sent: { to: string; key: string; method: string; input: unknown }[] =
     [];
   let now = Date.parse("2026-12-16T04:00:00Z");
@@ -63,7 +65,11 @@ function fakeFleet(key: string, replies: Record<string, unknown>) {
     clear: (k: string) => state.delete(k),
     stateKeys: async () => [...state.keys()],
     date: { now: async () => now },
-    run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+    steps,
+    run: async (name: string, fn: () => Promise<unknown>) => {
+      if (typeof name === "string") steps.push(name);
+      return fn();
+    },
     request: () => ({ id: randomUUID(), headers: new Map<string, string>() }),
     objectClient: client(false),
     objectSendClient: client(true),
@@ -127,6 +133,18 @@ test("a supervised fleet checks signed official releases with an unchanged count
   const stage = { result: "staged", version: "0.2.1", checkedAt: Date.now() };
   const stale = fakeFleet("studio", { "NodeUpdater/platformStatus": stage });
   assert.equal(await fleet.reconcile(stale), null);
+  // A release that is rolled back in its first pass leaves the rest of that pass
+  // to the release before, for which the staged version is not the running one.
+  const own = fakeFleet("studio", {
+    "NodeUpdater/platformStatus": {
+      ...stage,
+      version: runningVersion,
+      checkId: platformCheckId(feed),
+    },
+  });
+  assert.equal(await fleet.reconcile(own), null);
+  for (const pass of [stale, own])
+    assert.ok(pass.steps.includes("check-rejected"));
   const ready = fakeFleet("studio", {
     "NodeUpdater/platformStatus": { ...stage, checkId: platformCheckId(feed) },
   });

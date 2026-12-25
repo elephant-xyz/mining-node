@@ -1253,15 +1253,16 @@ export function services(
           const stage = await ctx
             .objectClient(nodeUpdater, cfg.nodeId)
             .platformStatus();
-          if (
-            stage?.version &&
-            stage.checkId === platformCheckId(platform) &&
-            stage.version !== runningVersion
-          ) {
+          if (stage?.version) {
             const version = stage.version;
+            // The running version counts only inside the step: a pass that one
+            // release starts and the other one ends must take the same steps.
             const allowed = await ctx.run(
               "check-rejected",
-              async () => (await rejected(platform.directory)) !== version,
+              async () =>
+                stage.checkId === platformCheckId(platform) &&
+                version !== runningVersion &&
+                (await rejected(platform.directory)) !== version,
             );
             if (allowed) {
               // From here on none begins that the check below could miss.
