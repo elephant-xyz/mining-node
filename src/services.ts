@@ -1402,11 +1402,17 @@ export function services(
               // After one whole pass of this version, so that a release which
               // fails its startup check is rolled back with nothing moved.
               // The release before leaves this version too, with "draining".
+              // Before the supervisor commits this release a second pass may
+              // begin, and the release before may have to end that one.
               const last = await ctx.get<{
                 version?: string;
                 draining?: boolean;
               }>("status");
-              if (last?.version === runningVersion && !last.draining)
+              if (
+                cappedPublish &&
+                last?.version === runningVersion &&
+                !last.draining
+              )
                 ctx.objectSendClient(migration.definition, fips).migrate({
                   county: { state: c.state, ...canonical },
                   name,
@@ -1738,6 +1744,7 @@ export function services(
           draining?: boolean;
         }>("status");
         const versionSettled =
+          cappedPublish &&
           !update &&
           lastFleet?.version === runningVersion &&
           !lastFleet.draining;

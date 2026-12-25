@@ -67,7 +67,7 @@ function fakeFleet(key: string, replies: Record<string, unknown>) {
     date: { now: async () => now },
     steps,
     run: async (name: string, fn: () => Promise<unknown>) => {
-      if (typeof name === "string") steps.push(name);
+      steps.push(name);
       return fn();
     },
     request: () => ({ id: randomUUID(), headers: new Map<string, string>() }),

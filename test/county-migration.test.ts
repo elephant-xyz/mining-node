@@ -1692,7 +1692,17 @@ test("the fleet gives a county no work until it is migrated", async (t) => {
   ]);
   fleet.stores.set("HarvestFleet::studio", state);
   // A release that fails its first pass is rolled back: nothing has moved yet.
-  assert.deepEqual(await fleet.reconcile(), { county: "migrating", sent: [] });
+  // Nor in a second pass, while the supervisor may still roll it back.
+  const pending = join(fleet.root, "pending");
+  await writeFile(pending, runningVersion);
+  process.env.MINING_RELEASES = fleet.root;
+  t.after(() => delete process.env.MINING_RELEASES);
+  for (let pass = 0; pass < 2; pass++)
+    assert.deepEqual(await fleet.reconcile(), {
+      county: "migrating",
+      sent: [],
+    });
+  await rm(pending);
   assert.deepEqual(await fleet.reconcile(), {
     county: "migrating",
     sent: ["CountyDatabase.migrate"],
