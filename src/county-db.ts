@@ -224,15 +224,18 @@ parentPort.postMessage(rows);
 /** The one message of a thread that only counts or reads. */
 export function answerOf<T>(worker: Worker) {
   return new Promise<T>((resolve, reject) => {
-    worker.once("message", resolve);
-    worker.once("error", reject);
-    worker.once("exit", () => reject(Error("The count was stopped")));
     // A stuck one must not hold up what waits for it. It ends only after the
     // SQLite call it is in, so do not wait for that.
-    setTimeout(() => {
+    const limit = setTimeout(() => {
       reject(Error("The count took too long"));
       void worker.terminate();
     }, 120_000).unref();
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => {
+      clearTimeout(limit);
+      reject(Error("The count was stopped"));
+    });
   });
 }
 
