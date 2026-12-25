@@ -39,6 +39,7 @@ import {
   type SourceMode,
 } from "./county-plan.ts";
 import {
+  county,
   datasets,
   records,
   requests,
@@ -426,6 +427,8 @@ export function sourceWorker(
      * The turn must not take that for finished work, nor save what it knew.
      */
     const isCurrent = (db: Pick<CountyDb, "select">) => {
+      const pinned = db.select().from(county).get()?.configCommit;
+      if (!pinned) return true; // The county was never switched.
       const rows = db
         .select()
         .from(sources)
@@ -435,7 +438,7 @@ export function sourceWorker(
         .all();
       const own = rows.find((row) => row.configCommit === configCommit);
       return (
-        isCurrentVersion(db, configCommit) &&
+        pinned === configCommit &&
         // Only a source without any progress may start without.
         (own ? own.progress.movedAt === s.movedAt : !rows.length)
       );
