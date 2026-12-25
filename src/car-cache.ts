@@ -356,22 +356,26 @@ const packedOf = async (carsDir: string, cid: string) =>
  * That is enough to delete CARs which this one replaces. ZIPs that only it still
  * has are deleted after the CLI has checked the unpacked CAR.
  */
-export async function packedCarIntact(work: string, cid: string) {
+export const packedCarIntact = async (work: string, cid: string) =>
+  !!(await packedBaseline(work, cid));
+
+/** The packed copy of a CAR that is only here packed, if it is complete. */
+export async function packedBaseline(work: string, cid: string) {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
-  if (await lstatOrNull(join(carsDir, cid + ".car"))) return false;
-  return hasIntactCopy(carsDir, cid);
+  if (await lstatOrNull(join(carsDir, cid + ".car"))) return null;
+  return intactCopy(carsDir, cid);
 }
 
-async function hasIntactCopy(carsDir: string, cid: string) {
+async function intactCopy(carsDir: string, cid: string) {
   for (const packed of await packedOf(carsDir, cid))
     try {
       await readPacked(packed);
-      return true;
+      return packed.path;
     } catch (error) {
       if (!(error instanceof DamagedCar)) throw error;
     }
-  return false;
+  return null;
 }
 
 // The CARs that were damaged when they were last read, with the files as they
@@ -399,7 +403,7 @@ export async function cachedCarIntact(work: string, cid: string, cli: Cli) {
   if (
     ((await lstatOrNull(car))?.isFile() &&
       (await validateCar(carsDir, car, cid, cli)).ok) ||
-    (await hasIntactCopy(carsDir, cid))
+    (await intactCopy(carsDir, cid))
   )
     return true;
   notIntact.set(car, seen);

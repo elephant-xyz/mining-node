@@ -41,6 +41,12 @@ export function cliAsset(platform: string, arch: string) {
   return `elephant-cli-${cpu}-${target}.tar.gz`;
 }
 
+/** Whether `hash --base-car` reads a CAR as `pack-car.ts` packs it. */
+export function readsPackedBase(version: string) {
+  const [major, minor] = version.split(".").map(Number);
+  return major > 2 || (major === 2 && minor >= 20);
+}
+
 const sha256 = (data: Uint8Array) =>
   createHash("sha256").update(data).digest("hex");
 const MiB = 1024 * 1024;
