@@ -7,6 +7,7 @@
 // to the drive, and one F_FULLFSYNC puts "all buffered data" on permanent
 // storage (see their man pages), once per disk. Node has the plain one only through node:ffi.
 import type { FileHandle } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { Worker } from "node:worker_threads";
 
 const SYNC_THREAD = `
@@ -26,38 +27,43 @@ parentPort.on("message", (fds) => {
     }
     for (const fd of disks.values()) fsyncSync(fd);
   } catch (e) {
-    error = String(e);
+    error = e;
   }
   parentPort.postMessage(error);
 });
 `;
 
+class ThreadStopped extends Error {}
+
 /** Takes one list of open files at a time. */
 export function startSyncThread() {
-  const worker = new Worker(SYNC_THREAD, { eval: true });
-  worker.unref();
-  let stopped: Error | undefined;
   let waiting: PromiseWithResolvers<void> | undefined;
-  const settle = (error?: Error) => {
-    worker.unref();
-    if (error) waiting?.reject(error);
-    else waiting?.resolve();
-    waiting = undefined;
-  };
-  worker.on("message", (error?: string) =>
-    settle(error ? Error(error) : undefined),
-  );
-  worker.on("error", (e) => (stopped = e as Error));
-  worker.on("exit", () => {
-    stopped ??= Error("The sync thread stopped");
+  let stopped: ThreadStopped | undefined;
+  const stop = (cause: unknown) => {
+    if (stopped) return;
+    stopped = new ThreadStopped("The sync thread stopped", { cause });
     console.warn("Every file is synced on its own from now on:", stopped);
-    settle(stopped);
-  });
+    waiting?.reject(stopped);
+  };
+  let worker: Worker | undefined;
+  try {
+    worker = new Worker(SYNC_THREAD, { eval: true });
+    worker.on("message", (error?: Error) => {
+      worker!.unref();
+      if (error) waiting!.reject(error);
+      else waiting!.resolve();
+    });
+    worker.on("error", stop);
+    worker.on("exit", stop);
+    worker.unref();
+  } catch (e) {
+    stop(e);
+  }
   return async (fds: number[]) => {
     if (stopped) throw stopped;
     waiting = Promise.withResolvers<void>();
-    worker.ref();
-    worker.postMessage(fds);
+    worker!.ref();
+    worker!.postMessage(fds);
     await waiting.promise;
   };
 }
@@ -85,12 +91,16 @@ export function createSharedSync(syncAll: (fds: number[]) => Promise<void>) {
   };
 }
 
-const hasFfi = !!process.getBuiltinModule("node:ffi" as "node:fs");
 let shared: ReturnType<typeof createSharedSync> | undefined;
 
 /** Puts an open file or folder on disk, where a power cut cannot undo it. */
 export async function syncFile(file: FileHandle) {
-  if (process.platform !== "darwin" || !hasFfi) return file.sync();
+  if (process.platform !== "darwin" || !isBuiltin("node:ffi"))
+    return file.sync();
   shared ??= createSharedSync(startSyncThread());
-  await shared(file.fd).catch(() => file.sync());
+  await shared(file.fd).catch((e) => {
+    // After a disk error a second sync can succeed although data was lost.
+    if (!(e instanceof ThreadStopped)) throw e;
+    return file.sync();
+  });
 }

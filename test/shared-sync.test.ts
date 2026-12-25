@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { mkdtemp, open, rm } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createSharedSync, startSyncThread } from "../src/shared-sync.ts";
+import { Worker } from "node:worker_threads";
+import {
+  createSharedSync,
+  startSyncThread,
+  syncFile,
+} from "../src/shared-sync.ts";
 
 test("files that wait while a sync runs share the next one, and a failure stays in its round", async () => {
   const rounds: { fds: number[]; gate: PromiseWithResolvers<void> }[] = [];
@@ -41,7 +47,7 @@ test("files that wait while a sync runs share the next one, and a failure stays 
 
 test(
   "the sync thread syncs files and folders, reports a bad one and goes on",
-  { skip: !process.getBuiltinModule("node:ffi" as "node:fs") && "no node:ffi" },
+  { skip: !isBuiltin("node:ffi") && "no node:ffi" },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "shared-sync-"));
     t.after(() => rm(dir, { recursive: true }));
@@ -52,5 +58,35 @@ test(
     await syncAll([file.fd, folder.fd]);
     await assert.rejects(syncAll([file.fd, 1_000_000]), /fsync/);
     await syncAll([folder.fd]);
+  },
+);
+
+test(
+  "a disk error is passed on, but a thread that stops only costs the sharing",
+  { skip: !isBuiltin("node:ffi") && "no node:ffi" },
+  async (t) => {
+    const { platform } = process;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    t.after(() =>
+      Object.defineProperty(process, "platform", { value: platform }),
+    );
+    const own: string[] = [];
+    const file = (fd: number) =>
+      ({ fd, sync: async () => void own.push("synced") }) as never;
+    await assert.rejects(syncFile(file(1_000_000)), /fsync/);
+    assert.deepEqual(own, []);
+
+    const emit = t.mock.method(
+      Worker.prototype,
+      "postMessage",
+      function (this: Worker) {
+        void this.terminate();
+      },
+    );
+    t.mock.method(console, "warn", () => {});
+    await syncFile(file(1));
+    emit.mock.restore();
+    await syncFile(file(1));
+    assert.deepEqual(own, ["synced", "synced"]);
   },
 );
