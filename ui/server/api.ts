@@ -39,7 +39,7 @@ export class Refused extends Schema.TaggedError<Refused>()("Refused", {
   pending: Schema.optional(Schema.Boolean),
 }) {}
 
-/** Who asks. `reason` says how to get access when it is not trusted. */
+/** Who asks. `reason` says how to make changes when it is not trusted. */
 export type Asker = {
   who: string;
   via: Session["via"];
@@ -97,6 +97,24 @@ const view = HttpApiGroup.make("view").add(
     },
     success: answer<History>(),
   }),
+  HttpApiEndpoint.get("samples", "/samples", {
+    query: {
+      county: Name,
+      group: Name,
+      transform: Name,
+      kind: Schema.Literals(Object.keys(FAILURES) as FailureKind[]),
+      /** Sometimes a whole error message. */
+      code: Schema.String.check(Schema.isMaxLength(4000)),
+    },
+    success: answer<Sample[]>(),
+  }),
+  HttpApiEndpoint.get("find", "/failures", {
+    query: {
+      county: Name,
+      text: Schema.String.check(Schema.isMinLength(3), Schema.isMaxLength(100)),
+    },
+    success: answer<Found[]>(),
+  }),
 );
 
 /** All that guests may ask. */
@@ -109,28 +127,6 @@ export const api = HttpApi.make("dashboard")
   .add(view)
   .add(
     HttpApiGroup.make("operate").add(
-      // Errors can quote the record, so not everybody may see them.
-      HttpApiEndpoint.get("samples", "/samples", {
-        query: {
-          county: Name,
-          group: Name,
-          transform: Name,
-          kind: Schema.Literals(Object.keys(FAILURES) as FailureKind[]),
-          /** Sometimes a whole error message. */
-          code: Schema.String.check(Schema.isMaxLength(4000)),
-        },
-        success: answer<Sample[]>(),
-      }),
-      HttpApiEndpoint.get("find", "/failures", {
-        query: {
-          county: Name,
-          text: Schema.String.check(
-            Schema.isMinLength(3),
-            Schema.isMaxLength(100),
-          ),
-        },
-        success: answer<Found[]>(),
-      }),
       HttpApiEndpoint.post("command", "/counties/command", {
         payload: CountyCommand,
         success: answer<{ counties: Record<string, string> }>(),

@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { Effect, Layer, ManagedRuntime } from "effect";
-import { ChildProcessSpawner } from "effect/process";
 import { test } from "node:test";
 import {
-  Access,
   identify,
   lanOf,
   mayConnect,
@@ -11,7 +8,6 @@ import {
   parseSelf,
   refuse,
 } from "../server/access.ts";
-import { Env } from "../server/env.ts";
 
 const status = (over: object, more: object = {}) =>
   JSON.stringify({
@@ -19,14 +15,13 @@ const status = (over: object, more: object = {}) =>
     BackendState: "Running",
     Self: {
       DNSName: "studio.tail1.ts.net.",
-      UserID: 7,
       TailscaleIPs: ["100.100.1.2", "fd7a:115c:a1e0::1:2"],
       Addrs: ["192.168.1.117:41641", "8.8.4.4:1090", "[2001:db8::1]:41641"],
       ...over,
     },
-    User: { 7: { LoginName: "ann@example.com" } },
     ...more,
   });
+
 const self = parseSelf(status({}))!;
 
 test("only this computer and tailnet addresses get a connection", () => {
@@ -51,7 +46,7 @@ test("only this computer and tailnet addresses get a connection", () => {
     assert.equal(mayConnect(address), false, address);
 });
 
-test("a tagged machine belongs to nobody", () => {
+test("what Tailscale says about this machine and its peers", () => {
   assert.deepEqual(self, {
     hosts: [
       "studio.tail1.ts.net",
@@ -61,7 +56,6 @@ test("a tagged machine belongs to nobody", () => {
     ],
     name: "studio",
     ip: "100.100.1.2",
-    owner: "ann@example.com",
     tun: true,
     publicIp: "8.8.4.4",
   });
@@ -69,7 +63,6 @@ test("a tagged machine belongs to nobody", () => {
   const away = status({}, { ExitNodeStatus: { ID: "n1", Online: true } });
   assert.equal(parseSelf(away)?.publicIp, null);
   assert.equal(parseSelf(status({ Addrs: null }))?.publicIp, null);
-  assert.equal(parseSelf(status({ Tags: ["tag:shared"] }))?.owner, null);
   // Off.
   assert.equal(parseSelf('{"BackendState": "Stopped"}'), null);
   const failed = "failed to connect to local tailscaled";
@@ -80,8 +73,14 @@ test("a tagged machine belongs to nobody", () => {
   assert.equal(
     parsePeer(
       '{"Node":{"Name":"ci.tail1.ts.net.","Tags":["tag:ci"]},"UserProfile":{"LoginName":"tagged-devices"}}',
-    )?.login,
-    null,
+    ),
+    "ci.tail1.ts.net",
+  );
+  assert.equal(
+    parsePeer(
+      '{"Node":{"Name":"phone.tail1.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}',
+    ),
+    "bob@example.com",
   );
   assert.equal(parsePeer("peer not found\n"), null);
 });
@@ -132,71 +131,38 @@ test("a foreign site cannot reach the dashboard through a browser", () => {
   assert.match(post({ "content-type": "" })!, /Send JSON/);
 });
 
-test("only this computer, its owner and listed logins are trusted", () => {
+test("this computer and everybody on the tailnet may change things", () => {
   const who = (
     address: string,
     headers: Record<string, string> = {},
-    known: Partial<Parameters<typeof identify>[1]> = {},
-  ) =>
-    identify(
-      { address, headers: { host: "localhost", ...headers } },
-      { self, peer: null, allow: [], ...known },
-    );
-  const bob = { name: "phone", login: "bob@example.com" };
-  const tagged = { ...self, owner: null };
+    peer: string | null = null,
+  ) => identify({ address, headers: { host: "localhost", ...headers } }, peer);
+  const trusted = { trusted: true, reason: null };
+  const here = { who: "This computer", via: "here", ...trusted };
+  const bob = { who: "bob@example.com", via: "tailscale", ...trusted };
 
-  assert.equal(who("127.0.0.1")?.who, "This computer");
-  assert.equal(who("127.0.0.1")?.trusted, true);
+  assert.deepEqual(who("127.0.0.1"), here);
   // Tailscale Serve comes from this computer too, and is not it.
-  const served = who("127.0.0.1", {
+  const served = {
+    host: "studio.tail1.ts.net",
     "x-forwarded-for": "100.64.0.9",
     "tailscale-user-login": "bob@example.com",
-  });
-  assert.deepEqual(served, {
-    who: "bob@example.com",
-    via: "tailscale",
-    trusted: false,
-    reason:
-      'To make changes, add "bob@example.com" to the "allow" list in access.json on the mining computer.',
-  });
-  // Funnel visitors and tagged devices have no login.
+  };
+  assert.deepEqual(who("127.0.0.1", served), bob);
+  // Any other proxy passes on whatever login its visitor writes.
+  assert.equal(who("127.0.0.1", { ...served, host: "localhost" }), null);
+  // Funnel visitors have no login.
   assert.equal(who("127.0.0.1", { "x-forwarded-for": "8.8.8.8" }), null);
   assert.equal(who("127.0.0.1", { "tailscale-funnel-request": "?1" }), null);
   assert.equal(who("127.0.0.1", { host: "studio.tail1.ts.net" }), null);
-  // Without a network device a peer looks local, but Tailscale knows better.
-  assert.equal(who("127.0.0.1", {}, { peer: bob })?.trusted, false);
 
-  // Such a peer can write any header, and may come while Tailscale is slow.
-  const forged = { "tailscale-user-login": "ann@example.com" };
-  assert.equal(who("127.0.0.1", forged, { peer: bob })?.who, bob.login);
-  const unsure = { peer: "unsure" } as const;
-  assert.equal(who("127.0.0.1", {}, unsure)?.trusted, false);
-  assert.equal(who("127.0.0.1", forged, unsure), null);
-  assert.equal(who("100.64.0.9", {}, unsure), null);
-
+  // An address alone proves nothing: other networks use the same ones.
   assert.equal(who("100.64.0.9"), null);
-  assert.equal(who("192.168.1.5", {}, { peer: bob }), null);
-  assert.equal(who("100.64.0.9", {}, { peer: bob })?.trusted, false);
-  // A peer cannot borrow a login.
-  assert.equal(
-    who(
-      "100.64.0.9",
-      { "tailscale-user-login": "ann@example.com" },
-      { peer: bob },
-    )?.who,
-    "bob@example.com",
-  );
-  const listed = { peer: bob, self: tagged, allow: ["Bob@example.com"] };
-  assert.equal(who("100.64.0.9", {}, listed)?.trusted, true);
-  const ann = { name: "laptop", login: "ann@example.com" };
-  assert.equal(who("100.64.0.9", {}, { peer: ann })?.trusted, true);
-  assert.equal(
-    who("100.64.0.9", {}, { peer: ann, self: tagged })?.trusted,
-    false,
-  );
-  const ci = who("100.64.0.9", {}, { peer: { name: "ci", login: null } });
-  assert.equal(ci?.trusted, false);
-  assert.match(ci!.reason!, /tag instead of a user/);
+  assert.equal(who("192.168.1.5", {}, bob.who), null);
+  // A peer cannot borrow a login. Without a network device it looks local.
+  const forged = { "tailscale-user-login": "ann@example.com" };
+  for (const address of ["100.64.0.9", "127.0.0.1"])
+    assert.deepEqual(who(address, forged, bob.who), bob);
 });
 
 test("only neighbours on a private network are near", () => {
@@ -242,48 +208,4 @@ test("only neighbours on a private network are near", () => {
   ])
     assert.equal(lan.has(address), false, address);
   assert.deepEqual(lan.hosts, ["192.168.1.110", "[2001:db8:1::5]"]);
-});
-
-test("a peer does not become this computer while Tailscale starts", async (t) => {
-  let answer = '{"BackendState": "Stopped"}';
-  let asked = 0;
-  const runtime = ManagedRuntime.make(
-    Access.layer.pipe(
-      Layer.provide(
-        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
-          string: ({ args }: { args: string[] }) =>
-            Effect.sync(() => {
-              if (args[0] === "whois")
-                return '{"Node":{"Name":"phone.tail1.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}';
-              asked++;
-              return answer;
-            }),
-        } as never),
-      ),
-      Layer.provide(Layer.succeed(Env, { own: "/nowhere" } as never)),
-    ),
-  );
-  t.after(() => runtime.dispose());
-  const ask = (socket: object) =>
-    runtime.runPromise(
-      Access.use((access) =>
-        access.admit({
-          method: "GET",
-          headers: { host: "localhost" },
-          source: { socket },
-        } as never),
-      ),
-    );
-  const connect = () => ({ remoteAddress: "127.0.0.1", remotePort: 5000 });
-  const own = connect();
-  assert.equal((await ask(own)).trusted, true);
-  assert.equal((await ask(own)).trusted, true);
-  const before = asked;
-  await ask(own);
-  assert.equal(asked, before);
-
-  // It runs without a network device now: peers come in over loopback.
-  answer = status({}, { TUN: false });
-  const peer = await ask(connect());
-  assert.deepEqual([peer.who, peer.trusted], ["bob@example.com", false]);
 });

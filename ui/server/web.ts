@@ -105,6 +105,7 @@ const view = HttpApiBuilder.group(
     const history = yield* History;
     const access = yield* Access;
     const fleet = yield* Fleet;
+    const live = yield* Live;
     const doors = yield* Doors;
     const addresses = Effect.fnUntraced(function* (trusted: boolean) {
       const { publicPort, tlsPort } = env;
@@ -145,11 +146,40 @@ const view = HttpApiBuilder.group(
       Effect.gen(function* () {
         yield* Effect.sleep(Math.max(0, rested - Date.now()));
         const start = Date.now();
-        const result = yield* answer;
-        rested = 2 * Date.now() - start;
-        return result;
+        // Also when whoever asked does not wait for the answer.
+        return yield* Effect.ensuring(
+          answer,
+          Effect.sync(() => (rested = 2 * Date.now() - start)),
+        );
       }).pipe(turn.withPermit);
+    // One at a time at each door: it can read every failing record of a county.
+    const reading = yield* Semaphore.make(1);
+    const records = Effect.fnUntraced(function* <A, E>(
+      work: Effect.Effect<A, E, Fleet | Live>,
+    ) {
+      const { trusted } = yield* Viewer;
+      const answer = reading.withPermit(work).pipe(
+        Effect.provideService(Fleet, fleet),
+        Effect.provideService(Live, live),
+        Effect.catchCause((cause) =>
+          Effect.andThen(
+            // Strangers must not be able to fill the log.
+            trusted
+              ? Effect.logWarning("Failures cannot be read", cause)
+              : Effect.void,
+            new Refused({
+              status: 503,
+              message: "The county's records cannot be read now.",
+            }),
+          ),
+        ),
+      );
+      return yield* trusted ? answer : gently(answer);
+    });
     return handlers.handleAll({
+      samples: ({ query: { county, ...question } }) =>
+        records(samples(county, question)),
+      find: ({ query: { county, text } }) => records(find(county, text)),
       // Their names lead nowhere from another network.
       nodes: () =>
         Effect.flatMap(Viewer, ({ via }) =>
@@ -193,34 +223,10 @@ const operate = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const control = yield* Control;
     const files = yield* ConfigFiles;
-    const fleet = yield* Fleet;
     const share = yield* Share;
-    const live = yield* Live;
     // A change runs to its end even when the page goes away.
     const uninterruptible = { uninterruptible: true };
-    // One at a time: it can read every failing record of a county.
-    const reading = yield* Semaphore.make(1);
-    const records = <A, E>(work: Effect.Effect<A, E, Fleet | Live>) =>
-      reading.withPermit(work).pipe(
-        Effect.provideService(Fleet, fleet),
-        Effect.provideService(Live, live),
-        Effect.catchCause((cause) =>
-          Effect.andThen(
-            Effect.logWarning("Failures cannot be read", cause),
-            new Refused({
-              status: 503,
-              message: "The county's records cannot be read now.",
-            }),
-          ),
-        ),
-      );
     return handlers
-      .handle("samples", ({ query: { county, ...question } }) =>
-        records(samples(county, question)),
-      )
-      .handle("find", ({ query: { county, text } }) =>
-        records(find(county, text)),
-      )
       .handle(
         "share",
         ({ payload }) => Effect.as(share.set(payload.hours), {}),
@@ -340,17 +346,14 @@ const events = (
       const request = yield* HttpServerRequest.HttpServerRequest;
       const { trusted } = yield* access.admit(request);
       yield* watch;
-      // Ends for somebody who may see less or more by now; the page comes back
-      // at once, if it may. Twice, because Tailscale may miss one question.
+      // Ends for somebody who may not look any more. Twice, because Tailscale may
+      // miss one question.
       let missed = 0;
       const over = access.admit(request).pipe(
-        Effect.match({
-          onFailure: () => false,
-          onSuccess: (now) => now.trusted === trusted,
-        }),
+        Effect.isSuccess,
         Effect.delay("20 seconds"),
         Effect.repeat({
-          until: (same) => (missed = same ? 0 : missed + 1) === 2,
+          until: (may) => (missed = may ? 0 : missed + 1) === 2,
         }),
       );
       const since =

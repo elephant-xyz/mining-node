@@ -117,7 +117,7 @@ An installation that has all counties in `config.yaml` moves to these files by i
 
 ## Operator dashboard
 
-Run `elephant-miner dashboard`, or open `http://miner.localhost` on the mining Mac, to see what the node downloads, transforms and publishes, what stops it, and how fast it goes, and to start and stop counties or change their settings. The node installs the dashboard by itself soon after it starts. It runs as an agent of its own, `xyz.elephant.miner.ui`, and updates itself. Set `dashboard: false` in `config.yaml` to do without it. Devices in the same network can look at it at `http://<hostname>.local`, without error texts, records or settings; `{"lan": false}` in its `access.json` shuts them out. See [the operator dashboard](docs/dashboard.md) for addresses, access, HTTPS and releases.
+Run `elephant-miner dashboard`, or open `http://miner.localhost` on the mining Mac, to see what the node downloads, transforms and publishes, what stops it, and how fast it goes, and to start and stop counties or change their settings. The node installs the dashboard by itself soon after it starts. It runs as an agent of its own, `xyz.elephant.miner.ui`, and updates itself. Set `dashboard: false` in `config.yaml` to do without it. Devices in the same network can look at it at `http://<hostname>.local`, without settings; `{"lan": false}` in its `access.json` shuts them out. See [the operator dashboard](docs/dashboard.md) for addresses, access, HTTPS and releases.
 
 ## Configure a county
 

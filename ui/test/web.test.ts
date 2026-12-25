@@ -29,6 +29,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { text as textOf } from "node:stream/consumers";
+import { ChildProcessSpawner } from "effect/process";
 import { test, type TestContext } from "node:test";
 import {
   Deferred,
@@ -85,6 +86,14 @@ const freePort = async () => {
 };
 
 /** A dashboard on a real port, beside a node that answers as it is told. */
+const TAILNET = "studio.tail1.ts.net";
+/** What Tailscale Serve sends on for somebody. */
+const BOB = {
+  host: TAILNET,
+  origin: `https://${TAILNET}`,
+  "x-forwarded-for": "100.64.0.9",
+  "tailscale-user-login": "bob@example.com",
+};
 async function start(
   t: TestContext,
   { readOnly = false, publicPort = 0, tlsPort = 0, ownClock = false } = {},
@@ -168,6 +177,23 @@ async function start(
     late: false,
     broken: Deferred.makeUnsafe<never, Refused>(),
   };
+  /** What Tailscale says here, whatever runs on the computer of the test. */
+  const tailscale = { state: "Running" };
+  const spawner = Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.map(ChildProcessSpawner.ChildProcessSpawner, (real) => ({
+      ...real,
+      string: (command, options) =>
+        "command" in command && /tailscale$/i.test(command.command)
+          ? Effect.sync(() =>
+              JSON.stringify({
+                BackendState: tailscale.state,
+                Self: { DNSName: TAILNET + ".", TailscaleIPs: ["100.64.0.1"] },
+              }),
+            )
+          : real.string(command, options),
+    })),
+  );
   const runtime = ManagedRuntime.make(
     web(join(root, "page")).pipe(
       Layer.provide(Layer.mergeAll(History.layer, Fleet.layer)),
@@ -195,6 +221,7 @@ async function start(
         }),
       ),
       Layer.provide(Layer.succeed(Env, env)),
+      Layer.provide(spawner),
       Layer.provide(NodeServices.layer),
       Layer.provideMerge(ownClock ? TestClock.layer() : Layer.empty),
     ),
@@ -269,6 +296,7 @@ async function start(
     live,
     pass,
     tunnel,
+    tailscale,
     port: env.port,
   };
 }
@@ -394,32 +422,31 @@ test("serves the page to this computer and nothing to a foreign site", async (t)
   assert.equal((await ask("GET", "/api/miner.crt")).status, 404);
 });
 
-test("a visitor through Tailscale Serve looks until the list names them", async (t) => {
-  const { ask, node, root } = await start(t);
-  const bob = {
-    "x-forwarded-for": "100.64.0.9",
-    "tailscale-user-login": "bob@example.com",
-  };
-  const command = { action: "stop", counties: ["pinellas"] };
-  const session = await ask("GET", "/api/session", undefined, bob);
-  assert.equal(session.json.canChange, false);
-  assert.match(session.json.reason!, /access\.json/);
-  assert.equal(session.json.reason!.includes("/"), false, "a folder");
-  for (const secret of ["publicIp", "tailnet", "tailnetIp"])
-    assert.equal(secret in session.json.addresses, false, secret);
-  for (const [method, url, body] of [
-    ["POST", "/api/counties/command", command],
-    ["GET", "/api/config/raw?name=pinellas"],
-    ["GET", "/api/config/knobs?name=pinellas"],
-    ["GET", "/api/config/export"],
-  ] as const)
-    assert.equal((await ask(method, url, body, bob)).status, 403, url);
-  assert.equal(node.calls.length, 0);
+test("everybody on the tailnet may change things", async (t) => {
+  const { ask, node } = await start(t);
+  const { json: session } = await ask("GET", "/api/session", undefined, BOB);
+  assert.deepEqual(
+    [session.who, session.canChange, session.reason],
+    ["bob@example.com", true, null],
+  );
+  assert.equal(session.addresses.tailnetIp, "100.64.0.1");
+  const file = "/api/config/raw?name=pinellas";
+  assert.equal((await ask("GET", file, undefined, BOB)).status, 200);
 
-  writeFileSync(join(root, "own/access.json"), '{"allow":["bob@example.com"]}');
+  const command = { action: "stop", counties: ["pinellas"] };
+  const stop = (headers: Record<string, string>) =>
+    ask("POST", "/api/counties/command", command, headers);
+  // A foreign page in Bob's browser, and a proxy that is not Tailscale's.
+  for (const other of [
+    { origin: "https://evil.example" },
+    { host: "localhost", origin: "http://localhost" },
+  ])
+    assert.equal((await stop({ ...BOB, ...other })).status, 403);
+  assert.equal(node.calls.length, 0);
   node.answer = { counties: { pinellas: { state: "stopped" } } };
-  const done = await ask("POST", "/api/counties/command", command, bob);
-  assert.deepEqual(done.json, { counties: { pinellas: "stopped" } });
+  assert.deepEqual((await stop(BOB)).json, {
+    counties: { pinellas: "stopped" },
+  });
   assert.equal(node.calls[0]!.path, "/NodeSettings/n1/stop");
   assert.equal(node.calls[0]!.body, '["pinellas"]');
 });
@@ -533,7 +560,10 @@ test("the local network looks, over HTTPS too, until it is shut out", async (t) 
   }
 
   mkdirSync(join(root, "own"), { recursive: true });
-  for (const text of ['{"lan":false}', "{broken"]) {
+  // The first two have a list of logins, which is not read any more.
+  writeFileSync(join(root, "own/access.json"), '{"allow":["a@example.com"]}');
+  assert.equal((await over("http")("/")).status, 200);
+  for (const text of ['{"allow":[],"lan":false}', '{"lan":false}', "{broken"]) {
     writeFileSync(join(root, "own/access.json"), text);
     t.mock.method(console, "warn", () => {});
     await assert.rejects(over("http")("/"), /ECONNRESET|hang up/);
@@ -821,17 +851,12 @@ test("a command the node is slow to answer is pending, not failed", async () => 
   assert.equal(refused.status, 504);
 });
 
-test("what somebody may see changes within a minute", async (t) => {
-  const { live, port, root, pass } = await start(t, { ownClock: true });
-  const allow = (...logins: string[]) =>
-    writeFileSync(
-      join(root, "own/access.json"),
-      JSON.stringify({ allow: logins }),
-    );
+test("a page goes on where it was, until its visitor may not look", async (t) => {
+  const { live, port, pass, tailscale } = await start(t, { ownClock: true });
   await Effect.runPromise(
     live.set("problems", { error: "</script>parcel 7", items: [] } as never),
   );
-  const ask = (path: string, more = {}) =>
+  const ask = (path: string) =>
     new Promise<IncomingMessage>((resolve, reject) =>
       request(
         {
@@ -839,84 +864,62 @@ test("what somebody may see changes within a minute", async (t) => {
           port,
           path,
           agent: false,
-          headers: {
-            host: "miner.localhost",
-            accept: "text/html",
-            "x-forwarded-for": "100.64.0.9",
-            "tailscale-user-login": "bob@example.com",
-            ...more,
-          },
+          headers: { ...BOB, accept: "text/html" },
         },
         resolve,
       )
         .once("error", reject)
         .end(),
     );
-  const page = async () => {
-    const html = (await textOf(await ask("/"))).toString();
-    const [, since, state] =
-      /<script type="application\/json" id="live" data-via="tailscale" data-since="(\S+)">(.*?)<\/script>/.exec(
-        html,
-      )!;
-    return { since, problems: JSON.parse(state!).problems };
-  };
-
-  const ends = async (next: ReturnType<typeof messages>) => {
-    let open = true;
-    const end = (async () => {
-      while (await next());
-      open = false;
-    })();
-    for (let seconds = 0; seconds < 60 && open; seconds += 5) {
-      await pass("5 seconds");
-      await sleep(20); // The questions to the system take real time.
-    }
-    assert.equal(open, false);
-    await end;
-  };
-
-  allow("bob@example.com");
-  const { since, problems } = await page();
-  assert.equal(problems.error, "</script>parcel 7");
+  const [, since, state] =
+    /<script type="application\/json" id="live" data-via="tailscale" data-since="(\S+)">(.*?)<\/script>/.exec(
+      (await textOf(await ask("/"))).toString(),
+    )!;
+  assert.equal(JSON.parse(state!).problems.error, "</script>parcel 7");
   const next = messages(await ask(`/api/live?since=${since}`));
   assert.deepEqual(await next(), { id: since, data: "{}" });
 
-  allow();
-  assert.match((await page()).problems.error, /^Only people/);
-  await ends(next);
-  // What was sent to somebody with more rights is no start for a change.
-  const after = messages(
-    await ask("/api/live?since=", { "last-event-id": since }),
-  );
-  const whole = (await after())!;
-  assert.match(whole.data!, /^\[\{.*"problems":\{"error":"Only people/);
-
-  allow("bob@example.com");
-  await ends(after);
+  tailscale.state = "Stopped";
+  let open = true;
+  const end = (async () => {
+    while (await next());
+    open = false;
+  })();
+  for (let seconds = 0; seconds < 120 && open; seconds += 5) {
+    await pass("5 seconds");
+    await sleep(20); // The questions to the system take real time.
+  }
+  assert.equal(open, false);
+  await end;
 });
 
-test("only people who may make changes get the texts of errors", async () => {
-  const [others, trusted] = await Effect.gen(function* () {
+test("everybody gets the texts of errors, and only who may share it the link", async () => {
+  const [others, trusted, moved] = await Effect.gen(function* () {
     const live = yield* Live;
-    const problem = { severity: "slow", title: "2 fail", detail: "parcel 7" };
     yield* live.set("problems", {
-      items: [problem],
-      reasons: ["INVALID_SITUS", "PARCEL_77", "No such parcel 7"].map(
-        (code) => ({ county: "lake", code, count: 2 }),
-      ),
-      error: "parcel 7",
+      items: [{ severity: "slow", title: "2 fail", detail: "parcel 7" }],
+      reasons: [{ county: "lake", code: "No such parcel 7", count: 2 }],
+      error: "parcel 7 at https://x.example/?token=abc in /Users/ann/x",
     } as never);
-    return yield* Effect.all(
-      [false, true].map((t) => Stream.runHead(live.events(t))),
-    );
+    yield* live.set("share", { state: "on", url: "https://a.b/#key" } as never);
+    const first = (trusted: boolean, since?: string) =>
+      Effect.map(Stream.runHead(live.events(trusted, since)), (event) =>
+        JSON.stringify(event),
+      );
+    return [
+      yield* first(false),
+      yield* first(true),
+      // What was sent to somebody with more rights is no start for a change.
+      yield* first(false, live.snapshot(true).id),
+    ];
   }).pipe(Effect.provide(Live.layer), Effect.runPromise);
-  assert.match(JSON.stringify(others), /2 fail/);
-  assert.match(
-    JSON.stringify(others),
-    /INVALID_SITUS\\",\\"count\\":2\}.*OTHER\\",\\"count\\":4\}/,
-  );
-  assert.doesNotMatch(JSON.stringify(others), /parcel.?7/i);
-  assert.match(JSON.stringify(trusted), /parcel 7.*PARCEL_77/);
+  for (const seen of [others!, trusted!]) {
+    assert.equal(seen.match(/parcel 7/g)?.length, 3);
+    assert.doesNotMatch(seen, /token=abc|ann/);
+  }
+  assert.match(trusted!, /#key/);
+  assert.doesNotMatch(others!, /#key/);
+  assert.equal(moved, others);
 });
 
 test("nothing changes while a command without an answer may still run", async () => {
@@ -1015,7 +1018,7 @@ test("only somebody who may change things can share the dashboard", async (t) =>
   const { root, share, state, tunnel } = await outside(t);
   const off = { state: "off", problem: null };
   assert.deepEqual(state(), off);
-  // Tailscale Serve adds this for somebody who is not on the list.
+  // Not from Tailscale Serve, which keeps the name in the address bar.
   const ann = { "tailscale-user-login": "ann@example.com" };
   assert.equal((await share(1, ann)).status, 403);
   assert.equal((await share(2)).status, 400);
@@ -1069,7 +1072,7 @@ test("the address alone shows nothing, whatever the visitor claims to be", async
 });
 
 test("a guest looks and can do nothing else", async (t) => {
-  const { guest, enter, node } = await outside(t);
+  const { ask, guest, enter, node } = await outside(t);
   const { cookie } = await enter();
   const headers = { ...FORGED, ...cookie };
   assert.match(
@@ -1093,14 +1096,26 @@ test("a guest looks and can do nothing else", async (t) => {
   const now = Date.now();
   const history = `/api/history?metrics=cpu&by=metric&from=${now - 3_600_000}&to=${now}`;
   assert.equal((await guest("GET", history, headers)).status, 200);
+  // Allowed, but this county has no records to read. The log is not for guests.
+  const log = t.mock.method(console, "log", () => {});
+  for (const path of [
+    "/api/samples?county=a&group=g&transform=b&kind=errored&code=c",
+    "/api/failures?county=a&text=parcel",
+  ])
+    assert.equal((await guest("GET", path, headers)).status, 503, path);
+  assert.equal(log.mock.callCount(), 0);
+  assert.equal(
+    (await ask("GET", "/api/failures?county=a&text=abc")).status,
+    503,
+  );
+  assert.notEqual(log.mock.callCount(), 0);
+  log.mock.restore();
   for (const path of [
     "/api/config",
     "/api/config/raw?name=",
     "/api/config/knobs?name=",
     "/api/config/export",
     "/api/miner.crt",
-    "/api/samples?county=a&group=g&transform=b&kind=errored&code=c",
-    "/api/failures?county=a&text=parcel",
   ])
     assert.equal((await guest("GET", path, headers)).status, 403, path);
   for (const [method, path] of [
@@ -1115,7 +1130,7 @@ test("a guest looks and can do nothing else", async (t) => {
   assert.equal(node.calls.length, 0);
 });
 
-test("guests are counted, see no link and no record, and are cut off at once", async (t) => {
+test("guests are counted, see errors but no link, and are cut off at once", async (t) => {
   const { guest, enter, tunnel, live, state, share, until } = await outside(t);
   const { cookie, key } = await enter();
   await Effect.runPromise(
@@ -1156,8 +1171,9 @@ test("guests are counted, see no link and no record, and are cut off at once", a
   assert.equal((state() as { guests: number }).guests, 1);
   seen += (await guest("GET", "/", { ...cookie, accept: "text/html" })).body;
   assert.equal(seen.match(/"share":null/g)?.length, 2);
-  assert.equal(seen.match(/PARCEL_MISSING/g)?.length, 2);
-  assert.doesNotMatch(seen, /Ann|\/ann|10\.1\.2\.3|parcel 7/);
+  for (const error of [/PARCEL_MISSING/g, /Ann Smith has/g, /parcel 7/g])
+    assert.equal(seen.match(error)?.length, 2);
+  assert.doesNotMatch(seen, /\/ann|10\.1\.2\.3/);
   assert(!seen.includes(key));
 
   // No other way to ask for it goes uncounted or stays open.

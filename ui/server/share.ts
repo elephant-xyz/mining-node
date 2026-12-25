@@ -46,7 +46,7 @@ export const GUEST = {
   who: "Guest",
   via: "link",
   trusted: false,
-  reason: "This link is only for looking. It shows no records and no settings.",
+  reason: "This link is only for looking. It shows no settings.",
 } satisfies Asker;
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
