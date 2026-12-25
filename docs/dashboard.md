@@ -86,7 +86,7 @@ This does not protect somebody who types `http://` in a network with an attacker
 
 ### HTTPS over Tailscale
 
-Tailscale encrypts everything already, so `http://` is safe there. To get a public certificate anyway, turn on HTTPS Certificates in the Tailscale admin console and run `tailscale serve --bg 18888` on the mining Mac. The page is then at `https://<machine name>.<tailnet>.ts.net`. The names of the machine and the tailnet appear in a public list of certificates for good. This has not been tried with a running node.
+Tailscale encrypts everything already, so `http://` is safe there. To get a public certificate anyway, turn on HTTPS Certificates in the Tailscale admin console and run `tailscale serve --bg 18888` on the mining Mac. The page is then at `https://<machine name>.<tailnet>.ts.net`. The names of the machine and the tailnet appear in a public list of certificates for good. A device with a Tailscale tag instead of a user cannot open that address; it uses the `http://` one. This has not been tried with a running node.
 
 ## Look at another node without installing anything
 

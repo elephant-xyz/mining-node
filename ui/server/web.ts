@@ -146,11 +146,13 @@ const view = HttpApiBuilder.group(
       Effect.gen(function* () {
         yield* Effect.sleep(Math.max(0, rested - Date.now()));
         const start = Date.now();
-        const result = yield* answer;
-        rested = 2 * Date.now() - start;
-        return result;
+        // Also when whoever asked does not wait for the answer.
+        return yield* Effect.ensuring(
+          answer,
+          Effect.sync(() => (rested = 2 * Date.now() - start)),
+        );
       }).pipe(turn.withPermit);
-    // One at a time: it can read every failing record of a county.
+    // One at a time at each door: it can read every failing record of a county.
     const reading = yield* Semaphore.make(1);
     const records = Effect.fnUntraced(function* <A, E>(
       work: Effect.Effect<A, E, Fleet | Live>,
@@ -161,7 +163,10 @@ const view = HttpApiBuilder.group(
         Effect.provideService(Live, live),
         Effect.catchCause((cause) =>
           Effect.andThen(
-            Effect.logWarning("Failures cannot be read", cause),
+            // Strangers must not be able to fill the log.
+            trusted
+              ? Effect.logWarning("Failures cannot be read", cause)
+              : Effect.void,
             new Refused({
               status: 503,
               message: "The county's records cannot be read now.",

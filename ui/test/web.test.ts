@@ -1072,7 +1072,7 @@ test("the address alone shows nothing, whatever the visitor claims to be", async
 });
 
 test("a guest looks and can do nothing else", async (t) => {
-  const { guest, enter, node } = await outside(t);
+  const { ask, guest, enter, node } = await outside(t);
   const { cookie } = await enter();
   const headers = { ...FORGED, ...cookie };
   assert.match(
@@ -1096,12 +1096,20 @@ test("a guest looks and can do nothing else", async (t) => {
   const now = Date.now();
   const history = `/api/history?metrics=cpu&by=metric&from=${now - 3_600_000}&to=${now}`;
   assert.equal((await guest("GET", history, headers)).status, 200);
-  // Allowed, but this county has no records to read.
+  // Allowed, but this county has no records to read. The log is not for guests.
+  const log = t.mock.method(console, "log", () => {});
   for (const path of [
     "/api/samples?county=a&group=g&transform=b&kind=errored&code=c",
     "/api/failures?county=a&text=parcel",
   ])
     assert.equal((await guest("GET", path, headers)).status, 503, path);
+  assert.equal(log.mock.callCount(), 0);
+  assert.equal(
+    (await ask("GET", "/api/failures?county=a&text=abc")).status,
+    503,
+  );
+  assert.notEqual(log.mock.callCount(), 0);
+  log.mock.restore();
   for (const path of [
     "/api/config",
     "/api/config/raw?name=",
