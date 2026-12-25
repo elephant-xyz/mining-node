@@ -18,17 +18,18 @@ const NAMES: Record<string, string> = {
 export function reasonName(code: string) {
   if (NAMES[code]) return NAMES[code];
   // An error text is best as it is.
-  if (!/^[A-Z][A-Z0-9_]*$/.test(code)) return readable(code);
+  if (!/^[A-Z][A-Z0-9_]*$/.test(code))
+    return readable(code).replace(/^Error: /, "");
   const words = code.toLowerCase().replaceAll("_", " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** The steps in the order a record takes them, and what failing means there. */
-export const STEPS: Record<FailureStep, { name: string; note: string }> = {
-  download: { name: "Download", note: "Tried again until they work" },
-  join: { name: "Join", note: "Tried again until they work" },
-  transform: { name: "Transform", note: "Left out of the published file" },
-  publish: { name: "Publish", note: "Nothing newer gets to Atlas" },
+/** The steps in the order a record takes them. */
+export const STEPS: Record<FailureStep, string> = {
+  download: "Download",
+  join: "Join",
+  transform: "Transform",
+  publish: "Publish",
 };
 export const stepOf = (kind: FailureKind): FailureStep => FAILURES[kind];
 /** Where a problem of the whole list belongs, or null: to the node itself. */
@@ -44,8 +45,8 @@ export const stepOfProblem = ({ stage }: Pick<Problem, "stage">) =>
     } as const
   )[stage];
 
-/** The address of the failures list with only these in it. */
-export function failuresAt(only: {
+/** The address of the list of problems with only these in it. */
+export function problemsAt(only: {
   county: string;
   step?: FailureStep;
   /** A source, a join or a data group. */

@@ -1,6 +1,7 @@
 // Turns everything known into a short list of what holds work up.
 import {
   alike,
+  short,
   type Live,
   type Pipeline,
   type Problem,
@@ -18,8 +19,6 @@ export type Known = {
   /** The fleet's last word on every county. */
   verdicts: Readonly<Record<string, string>>;
   facts: ReadonlyMap<string, Facts>;
-  /** "<county>.<source>" to the last error of its listing. */
-  listing: ReadonlyMap<string, string>;
   /** Counties whose newer scripts were turned down, and why. */
   outdated: ReadonlyMap<string, string>;
   surges: Surge[];
@@ -30,8 +29,6 @@ type Draft = Partial<Problem> &
   Pick<Problem, "id" | "severity" | "stage" | "title"> & { county?: string };
 
 const n = (value: number) => value.toLocaleString("en-US");
-/** "Volusia": the state would only be in the way inside a sentence. */
-const short = (title: string) => title.replace(/, [A-Z]{2}$/, "");
 const bytes = (value: number) => `${Math.round(value / 1e9)} GB`;
 export const list = (names: string[]) =>
   names.length > 5
@@ -48,7 +45,7 @@ export function problemsOf(known: Known): Problem[] {
     ...publishing(known),
     ...transforms(known),
     ...joins(known),
-    ...[...sources(known)].toSorted((a, b) => (b.count ?? 0) - (a.count ?? 0)),
+    ...sources(known),
     ...scripts(known),
   ];
   return drafts
@@ -59,7 +56,7 @@ export function problemsOf(known: Known): Problem[] {
       hint: null,
       since: null,
       retryAt: null,
-      count: null,
+      about: [],
       each: [],
       ...draft,
     }))
@@ -224,24 +221,24 @@ function* joins({ live }: Known): Generator<Draft> {
 /** Errors the node writes down while everything goes as planned. */
 const ROUTINE = /^Waiting to retry|Assignment changed/;
 
-function* sources({ live, facts, listing }: Known): Generator<Draft> {
+function* sources({ live }: Known): Generator<Draft> {
   for (const county of live.pipeline?.counties ?? []) {
     if (!county.running) continue;
-    for (const source of county.sources) {
-      const about = {
-        stage: "source",
-        county: county.name,
-        where: source.id,
-      } as const;
-      const id = `${county.name}/${source.id}`;
-      const name = `${short(county.title)} ${source.id}`;
+    for (const source of county.sources)
       if (source.error && !ROUTINE.test(source.error))
         yield {
-          ...about,
-          id: `source:${id}`,
+          id: `source:${county.name}/${source.id}`,
           severity: "stop",
-          title: `${name} cannot download`,
+          stage: "source",
+          county: county.name,
+          where: source.id,
+          title: `${short(county.title)} ${source.id} cannot download`,
           detail: source.error,
+          about: (["list", "download"] as const).map((kind) => ({
+            kind,
+            county: county.name,
+            group: source.id,
+          })),
           hint: CHALLENGE.test(source.error)
             ? PASS_CHECK
             : source.error.startsWith("Source proxy unreachable")
@@ -249,66 +246,25 @@ function* sources({ live, facts, listing }: Known): Generator<Draft> {
               : null,
           retryAt: source.pausedUntil,
         };
-      const failing = facts
-        .get(county.name)
-        ?.downloads.find((d) => d.source === source.id);
-      // The node's list of dates to try again also holds the dates whose
-      // listing worked and only some downloads failed.
-      const dates = (source.dates?.failed ?? 0) - (failing?.runs ?? 0);
-      const cap = source.pace.dailyCap;
-      if (dates >= MANY)
-        yield {
-          ...about,
-          id: `list:${id}`,
-          severity: "slow",
-          title: `${name} cannot list the records of ${n(dates)} dates`,
-          detail: listing.get(`${county.name}.${source.id}`) ?? null,
-          hint:
-            cap !== null && cap < MANY
-              ? `Its settings allow only ${n(cap)} ${cap === 1 ? "request" : "requests"} a day (dailyCap).`
-              : null,
-          count: dates,
-        };
-      if (failing && failing.stubborn >= MANY)
-        yield {
-          ...about,
-          id: `download:${id}`,
-          severity: "slow",
-          title: `${n(failing.stubborn)} downloads from ${name} keep failing`,
-          detail:
-            failing.error ??
-            "The node cut the error text off before its cause.",
-          count: failing.stubborn,
-        };
-    }
   }
 }
 
 function* transforms({ facts, titles, surges }: Known): Generator<Draft> {
   for (const [county, { steps, joins }] of facts) {
     const title = short(titles.get(county) ?? county);
-    for (const { group, transform, status, count, error, retryAt } of steps) {
-      const about = {
-        id: `${status}:${county}/${transform}`,
+    const blocked = steps.filter((x) => x.status === "blocked");
+    for (const [group, own] of Map.groupBy(blocked, (x) => x.group)) {
+      const count = own.reduce((sum, x) => sum + x.count, 0);
+      yield {
+        id: `blocked:${county}/${group}`,
+        severity: "stop",
         stage: "transform",
         county,
         where: group,
-        detail: error,
-        count,
-      } as const;
-      if (status === "blocked")
-        yield {
-          ...about,
-          severity: "stop",
-          title: `${title} ${group} waits because of ${count === 1 ? "one blocked record" : `${n(count)} blocked records`}`,
-        };
-      else if (count >= MANY)
-        yield {
-          ...about,
-          severity: "slow",
-          title: `${n(count)} records of ${title} ${group} keep failing`,
-          retryAt,
-        };
+        detail: own.find((x) => x.error)?.error ?? null,
+        about: [{ kind: "blocked", county, group }],
+        title: `${title} ${group} waits because of ${count === 1 ? "one blocked record" : `${n(count)} blocked records`}`,
+      };
     }
     for (const { id, error, retryAt } of joins)
       yield {
@@ -320,9 +276,10 @@ function* transforms({ facts, titles, surges }: Known): Generator<Draft> {
         title: `${title}: joining ${id} failed`,
         detail: error,
         retryAt,
+        about: [{ kind: "join", county, group: id }],
       };
   }
-  for (const { county, group, now, before, code, since, count } of surges)
+  for (const { county, group, now, before, code, since } of surges)
     yield {
       id: `rejects:${county}/${group}`,
       severity: "slow",
@@ -332,7 +289,6 @@ function* transforms({ facts, titles, surges }: Known): Generator<Draft> {
       title: `${short(titles.get(county) ?? county)} ${group} now rejects ${percent(now)} of records, before ${percent(before)}`,
       detail: code && `Mostly ${code}`,
       since,
-      count,
     };
 }
 const percent = (share: number) => `${Math.round(share * 100)}%`;
@@ -411,7 +367,11 @@ function* publishing({ live }: Known): Generator<Draft> {
             : (cause?.hint ?? null),
         since: oldest.length ? Math.min(...oldest) : null,
         retryAt: retries.length ? Math.min(...retries) : null,
-        count: groups.length,
+        about: groups.map(({ county, group }) => ({
+          kind: "publish",
+          county,
+          group,
+        })),
       };
     };
     const own = [...Map.groupBy(all, (g) => g.county).values()];
@@ -435,7 +395,7 @@ function* scripts({ outdated, titles }: Known): Generator<Draft> {
       hint: reasons.some((r) => r.includes("not in consented hosts"))
         ? "Add the named hosts to the county's hosts and apply its settings."
         : null,
-      count: counties.length,
+      about: [],
     };
   };
   const all = [...outdated.keys()].toSorted();

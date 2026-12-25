@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type {
-  County,
-  PublishGroup,
-  Reason,
-  Source,
+import {
+  NO_CAUSE,
+  type County,
+  type FailureKind,
+  type PublishGroup,
+  type Reason,
+  type Source,
 } from "../shared/contract.ts";
 import { failuresOf, readFacts } from "../server/collect/problems/facts.ts";
 import {
@@ -22,6 +24,7 @@ import {
 } from "../server/collect/problems/samples.ts";
 import { cause, readLogLine } from "../server/collect/problems/texts.ts";
 import { Live } from "../server/live.ts";
+import { matches, problemRows } from "../src/lib/problems.ts";
 import { causes } from "../src/lib/reasons.ts";
 
 const finish = <A>(work: Generator<void, A>): A => {
@@ -174,8 +177,6 @@ test("reads failing downloads per source and what most of them say", () => {
     {
       source: "clerk",
       runs: 2,
-      stubborn: 2,
-      error: "HTTP 500 for 1",
       errors: [
         { text: "HTTP 500 for 1", count: 2 },
         { text: "Timeout", count: 2 },
@@ -401,7 +402,6 @@ const known = (o: Partial<Known>): Known => ({
   ]),
   verdicts: {},
   facts: new Map(),
-  listing: new Map(),
   outdated: new Map(),
   surges: [],
   ...o,
@@ -463,31 +463,25 @@ test("joins equal causes and leaves ordinary retries out", () => {
             reasons: [],
             steps: [],
             joins: [],
-            downloads: [
-              { source: "clerk", runs: 7, stubborn: 99, error: "", errors: [] },
-            ],
+            downloads: [{ source: "clerk", runs: 7, errors: [] }],
           },
         ],
       ]),
-      listing: new Map([["lake.clerk", "rate_limited"]]),
     }),
   );
   assert.deepEqual(
-    items.map((i) => [i.severity, i.title, i.count]),
+    items.map((i) => [i.severity, i.title]),
     [
-      ["stop", "Polk: The county's plan cannot be made", null],
+      ["stop", "Polk: The county's plan cannot be made"],
       [
         "stop",
         "Atlas already has records this node did not publish: Lake County",
-        1,
       ],
-      ["stop", "Lake gis cannot download", null],
+      ["stop", "Lake gis cannot download"],
       [
         "slow",
         "Not enough disk space to build Lake Mortgage and Polk Mortgage",
-        2,
       ],
-      ["slow", "Lake clerk cannot list the records of 20,338 dates", 20_338],
     ],
   );
   const { detail, since, retryAt, counties } = items[3]!;
@@ -503,9 +497,120 @@ test("joins equal causes and leaves ordinary retries out", () => {
       [["polk"], "Not enough disk space to build Polk Mortgage", space(222), 5],
     ],
   );
-  assert.equal(
-    items[4]!.hint,
-    "Its settings allow only 1 request a day (dailyCap).",
+});
+
+test("tells every problem once, in the words of what happens next", () => {
+  const reason = (kind: FailureKind, o: Partial<Reason> = {}): Reason => ({
+    kind,
+    county: "lake",
+    group: "clerk",
+    transform: "",
+    code: "HTTP 500",
+    count: 2,
+    ...o,
+  });
+  const counties = [
+    lake([
+      source({ pace: { concurrency: 1, gapMs: 0, dailyCap: 1, today: 1 } }),
+    ]),
+    { ...lake([]), name: "polk", title: "Polk, FL" },
+  ];
+  const full =
+    "Insufficient disk space for publication: need 5 bytes including reserve, 9 available";
+  const mortgage = { group: "Mortgage", code: full, count: 1 };
+  const items = problemsOf(
+    known({
+      live: {
+        publishing: {
+          at: 0,
+          slots: 1,
+          builtAt: null,
+          recent: [],
+          groups: [
+            group({ error: full, attempt: 21, retryAt: 50 }),
+            group({
+              id: "polk/mortgage",
+              county: "polk",
+              countyTitle: "Polk, FL",
+              error: full,
+              attempt: 22,
+              retryAt: 60,
+            }),
+          ],
+        },
+        pipeline: {
+          at: 0,
+          slow: [],
+          unread: 0,
+          totals: {} as never,
+          counties: [lake([source({ id: "gis", error: "no such file" })])],
+        },
+      },
+    }),
+  );
+  const reasons = [
+    reason("publish", mortgage),
+    reason("publish", { ...mortgage, county: "polk" }),
+    reason("download", { group: "gis", count: 4 }),
+    reason("list", { code: NO_CAUSE, count: 20_337 }),
+    reason("download", { code: NO_CAUSE, count: 9 }),
+    reason("download"),
+    reason("rejected", { group: "Permits", code: "NO_ADDRESS" }),
+    reason("rejected", { county: "polk", group: "Tax", code: "NO_ADDRESS" }),
+    reason("rejected", { group: "Permits", code: "Error: bad", count: 1 }),
+  ];
+  const tell = (only?: string) =>
+    problemRows({ items, reasons }, counties, only).map((r) => [
+      r.state,
+      r.title,
+      r.why,
+      r.reasons.length,
+    ]);
+  const cap = "Its settings allow only 1 request a day (dailyCap).";
+  assert.deepEqual(tell(), [
+    ["stopped", "Lake gis cannot download", "no such file", 1],
+    [
+      "slowed",
+      "Not enough disk space to build Lake Mortgage and Polk Mortgage",
+      problemRows({ items, reasons }, counties)[1]!.why,
+      2,
+    ],
+    ["slowed", "Lake clerk cannot list 20,337 dates", cap, 1],
+    ["slowed", "Lake clerk cannot download 11 records", "HTTP 500", 2],
+    ["rejected", "No address", "2 data groups in 2 counties", 2],
+    ["rejected", "bad", "Lake Permits", 1],
+  ]);
+  assert.deepEqual(
+    tell("polk").map(([state, title, , n]) => [state, title, n]),
+    [
+      ["slowed", "Not enough disk space to build Polk Mortgage", 1],
+      ["rejected", "No address", 1],
+    ],
+  );
+  // Of a part only its own records are counted.
+  const tax = reason("rejected", { group: "Tax", code: "NO_ADDRESS" });
+  const [one] = problemRows(
+    { items, reasons: [...reasons, tax] },
+    counties,
+    "lake",
+    "Tax",
+  );
+  assert.deepEqual(one!.reasons, [tax]);
+  // The line says "2 data groups in 2 counties", a search still finds them.
+  const titles = new Map([["polk", "Polk, FL"]]);
+  for (const text of ["polk, fl", "permits", "NO_ADDRESS", "no address"])
+    assert.ok(
+      problemRows({ items, reasons }, counties).some(
+        (r) => r.count === 4 && matches(r, text, titles),
+      ),
+      text,
+    );
+  // No reason is lost, and none is told twice.
+  assert.deepEqual(
+    problemRows({ items, reasons }, counties)
+      .flatMap((r) => r.reasons)
+      .toSorted((a, b) => reasons.indexOf(a) - reasons.indexOf(b)),
+    reasons,
   );
 });
 

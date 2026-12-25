@@ -4,11 +4,14 @@ import { cn } from "@/lib/utils";
 /** A flat, bordered part of a page with its own heading. */
 export function Panel({
   title,
+  heading = title,
   aside,
   children,
   className,
 }: {
   title: string;
+  /** More than the title, in its place. */
+  heading?: ReactNode;
   aside?: ReactNode;
   children: ReactNode;
   className?: string;
@@ -19,7 +22,7 @@ export function Panel({
       className={cn("min-w-0 rounded-lg border bg-card", className)}
     >
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 px-4 py-1.5">
-        <h2 className="font-semibold">{title}</h2>
+        <h2 className="font-semibold">{heading}</h2>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           {aside}
         </div>

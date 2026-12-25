@@ -3,9 +3,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CountyInfo, Plan } from "../../fleet.ts";
 import { HOUR, MINUTE } from "../../history.ts";
-import { PATIENCE } from "../problems/facts.ts";
 import { recordName } from "../problems/samples.ts";
 import { cause, commonest } from "../problems/texts.ts";
+
+/** Failures of one download: half an hour of trying. */
+const PATIENCE = 5;
 
 /** What the node keeps about a source, as far as it is shown. */
 export type Progress = {

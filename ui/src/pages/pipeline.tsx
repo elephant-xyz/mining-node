@@ -39,7 +39,7 @@ import {
 } from "@/lib/county";
 import { bytes, count, percent, rate, readable, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
-import { failuresAt } from "@/lib/reasons";
+import { problemsAt } from "@/lib/reasons";
 import { Link, useParam } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -740,7 +740,7 @@ function Refused({
 }: {
   part: number;
   of: number;
-  at: Parameters<typeof failuresAt>[0];
+  at: Parameters<typeof problemsAt>[0];
 }) {
   return (
     <Why
@@ -763,12 +763,12 @@ const Why = ({
   className,
   children,
 }: {
-  at: Parameters<typeof failuresAt>[0];
+  at: Parameters<typeof problemsAt>[0];
   className?: string;
   children: ReactNode;
 }) => (
   <Link
-    to={failuresAt(at)}
+    to={problemsAt(at)}
     className={cn(
       "underline decoration-input underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:decoration-current",
       className,

@@ -17,11 +17,7 @@ export type Facts = {
     source: string;
     /** Dates with such downloads among those the node tries again. */
     runs: number;
-    /** Failed at least PATIENCE times. */
-    stubborn: number;
-    /** The most frequent one. */
-    error: string | null;
-    /** All of them, those that differ only in numbers as one. */
+    /** The most frequent first, those that differ only in numbers as one. */
     errors: { text: string | null; count: number }[];
   }[];
   /** Transforms that are tried again, or held up by one record. */
@@ -31,14 +27,11 @@ export type Facts = {
     status: "failed" | "blocked";
     count: number;
     error: string | null;
-    retryAt: number | null;
   }[];
   joins: { id: string; error: string | null; retryAt: number | null }[];
 };
 
 const PAGE = 2000;
-/** Failures of one download: half an hour of trying. */
-export const PATIENCE = 5;
 const CODES = 200;
 export const NO_CODE = "UNKNOWN";
 
@@ -206,7 +199,7 @@ function* readDownloads(
     .all(commit) as { id: string }[];
   const found: Facts["downloads"] = [];
   for (const { id: source } of sources) {
-    const one = { source, runs: 0, stubborn: 0 };
+    const one = { source, runs: 0 };
     const errors = new Map<string, { text: string | null; count: number }>();
     const retries = new Set(
       retriesOf(db, commit, source).map(({ run }) => run),
@@ -217,8 +210,7 @@ function* readDownloads(
       // The date that is walked now is not among them yet.
       if (retries.has(run)) one.runs++;
       for (const rows of failedDownloads(db, commit, source, run)) {
-        for (const { attempts, error } of rows) {
-          if (attempts >= PATIENCE) one.stubborn++;
+        for (const { error } of rows) {
           const text = causeName(error);
           const key = text === null ? "" : alike(text);
           const known = errors.get(key);
@@ -236,8 +228,7 @@ function* readDownloads(
     }
     if (!errors.size) continue;
     const all = [...errors.values()].toSorted((a, b) => b.count - a.count);
-    const error = all.find(({ text }) => text !== null && text !== REST);
-    found.push({ ...one, error: error?.text ?? null, errors: all });
+    found.push({ ...one, errors: all });
   }
   return found;
 }
@@ -247,9 +238,7 @@ function* readSteps(
   commit: string,
 ): Generator<void, Facts["steps"]> {
   const where = "config_commit = ? AND consumer_id = ? AND status = ?";
-  const count = db.prepare(
-    `SELECT count(*) AS n, min(next_retry_at) AS at FROM steps WHERE ${where}`,
-  );
+  const count = db.prepare(`SELECT count(*) AS n FROM steps WHERE ${where}`);
   const some = db.prepare(
     `SELECT publication_group AS "group", transform_id AS transform, last_error AS error
      FROM steps WHERE ${where} LIMIT 200`,
@@ -257,10 +246,7 @@ function* readSteps(
   const found: Facts["steps"] = [];
   for (const consumer of consumers(db, commit))
     for (const status of ["failed", "blocked"] as const) {
-      const { n, at } = count.get(commit, consumer, status) as {
-        n: number;
-        at: number | null;
-      };
+      const { n } = count.get(commit, consumer, status) as { n: number };
       yield;
       if (!n) continue;
       const rows = some.all(commit, consumer, status) as {
@@ -275,7 +261,6 @@ function* readSteps(
         status,
         count: n,
         error: commonest(rows.map((r) => cause(r.error))),
-        retryAt: at,
       });
     }
   return found;

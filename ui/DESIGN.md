@@ -246,9 +246,11 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on 
 
 What nobody can know is said, never guessed. A total that will grow has a plus, its percent says "of known" where there is room, and the end of its track is hatched, so it never looks full. Without a total there is no percent and the track stays empty, except that Prepare shows how many of its dates a source has walked through. A county ends with the data groups that have an end, and names the others: "5 d left, without Tax".
 
-### Failures
+### Problems
 
-The Problems page starts with what is stuck and goes on with everything that fails, by step: Download, Join, Transform, Publish. The same error is one row, which opens to its records, their tries and the next one, and the whole error with a Copy button. The filters stand in the address, so each "17% rejected" or "Joining failed" elsewhere is a link to its own rows. Long errors are cut, never the place they happen in.
+There is one list of what is wrong, and one word for it: a problem. It is sorted by what happens next. **Stopped**: no work is done there, mostly until the operator acts. **Slowed Down**: the node goes on and keeps trying. **Rejected Records**: left out of what is published. Nothing is in it twice.
+
+A problem is one line: what is wrong, why, and at the right how many records or when the next try is. Under a stopped one stands what to do, in full. A line opens to its causes or places at the left and their records at the right, with Copy. No bars and no percent: the numbers are aligned and sorted, that is enough. All filters stand together at the top and in the address. A county's own page has the same lines.
 
 ### Status
 

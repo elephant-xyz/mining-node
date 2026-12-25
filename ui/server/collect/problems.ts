@@ -201,11 +201,6 @@ export const problems = Layer.effectDiscard(
           titles: new Map(counties.map((c) => [c.name, c.title])),
           verdicts,
           facts: new Map([...facts].map(([name, { facts }]) => [name, facts])),
-          listing: new Map(
-            told.flatMap((x) =>
-              x.kind === "list" ? [[x.source, x.error]] : [],
-            ),
-          ),
           outdated: new Map(
             told.flatMap((x) =>
               x.kind === "update" && running.has(x.county)

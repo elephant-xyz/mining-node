@@ -2,7 +2,7 @@ import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { ViewTransition, type ReactNode } from "react";
 import type { County, Source, StoragePart } from "../../shared/contract.ts";
 import { Breakdown, total } from "@/components/breakdown";
-import { Failures } from "@/components/causes";
+import { ProblemRows, StateName } from "@/components/problems";
 import { Chart } from "@/components/chart";
 import { StartStop } from "@/components/county-actions";
 import { KnobsForm } from "@/components/knobs-form";
@@ -26,7 +26,8 @@ import {
 } from "@/lib/county";
 import { bytes, count, percent, rate, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
-import { failuresAt } from "@/lib/reasons";
+import { problemRows, STATES } from "@/lib/problems";
+import { problemsAt } from "@/lib/reasons";
 import { Link, useParam } from "@/lib/router";
 import {
   asRange,
@@ -39,7 +40,6 @@ import {
   useHistory,
 } from "@/lib/series";
 import { cn } from "@/lib/utils";
-import { ProblemItem } from "@/pages/problems";
 import { GroupTable } from "@/pages/publishing";
 
 export function CountyPage({ name }: { name: string }) {
@@ -87,13 +87,17 @@ function Content({ county }: { county: County }) {
   const { canChange } = useSession();
   const { health, note } = standing(county, publishing ?? []);
   const without = leftOut(county);
-  // Of a problem that several counties share, only what is about this one.
-  const items = (problems?.items ?? [])
-    .filter((p) => p.counties.includes(county.name))
-    .map((p) => p.each?.find((e) => e.counties[0] === county.name) ?? p);
-  const reasons = problems?.reasons.filter(
-    (r) => r.county === county.name && r.kind !== "skipped",
-  );
+  const rows = problems
+    ? problemRows(
+        {
+          ...problems,
+          reasons: problems.reasons.filter((r) => r.kind !== "skipped"),
+        },
+        [county],
+        county.name,
+        // A link to this page would lead nowhere new.
+      ).map((r) => ({ ...r, counties: [] }))
+    : [];
   return (
     <>
       <Title>{county.title}</Title>
@@ -136,13 +140,33 @@ function Content({ county }: { county: County }) {
         </div>
       </div>
       <div className="grid gap-3">
-        {items.length ? (
-          <Panel title="Problems">
-            <ul>
-              {items.map((p) => (
-                <ProblemItem key={p.id} problem={p} />
-              ))}
-            </ul>
+        {rows.length || (problems && county.running) ? (
+          <Panel
+            title="Problems"
+            aside={
+              <Link
+                to={problemsAt({ county: county.name })}
+                className="underline underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:text-foreground"
+              >
+                Search and Filter
+              </Link>
+            }
+          >
+            {rows.length ? null : (
+              <None>
+                {problems?.missing.includes(county.name)
+                  ? "Not counted yet"
+                  : "No problems"}
+              </None>
+            )}
+            {[...Map.groupBy(rows, (r) => r.state)].map(([state, own]) => (
+              <section key={state} aria-label={STATES[state].name}>
+                <h3 className="border-t px-4 pt-3 pb-2">
+                  <StateName state={state} />
+                </h3>
+                <ProblemRows rows={own} all={state === "stopped"} />
+              </section>
+            ))}
           </Panel>
         ) : null}
         {county.running ? (
@@ -162,25 +186,6 @@ function Content({ county }: { county: County }) {
           </Panel>
         ) : null}
         <Past county={county.name} />
-        {reasons && county.running ? (
-          <Panel
-            title="Failures"
-            aside={
-              <Link
-                to={failuresAt({ county: county.name })}
-                className="underline underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:text-foreground"
-              >
-                Search and Filter
-              </Link>
-            }
-          >
-            {problems?.missing?.includes(county.name) ? (
-              <None>Not counted yet</None>
-            ) : (
-              <Failures reasons={reasons} />
-            )}
-          </Panel>
-        ) : null}
         {canChange ? (
           <Panel title="Pacing">
             <KnobsForm name={county.name} sources={county.sources} />

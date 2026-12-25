@@ -343,7 +343,13 @@ export type Problems = {
   missing: string[];
 };
 
-/** Something that slows or stops work now. */
+/** "Volusia": the state would only be in the way inside a sentence. */
+export const short = (title: string) => title.replace(/, [A-Z]{2}$/, "");
+
+/**
+ * Something that slows or stops work now and needs words of its own. Downloads,
+ * dates and records that only fail are told by their reasons alone.
+ */
 export type Problem = {
   id: string;
   /** stop: nothing moves there until somebody acts. */
@@ -360,7 +366,8 @@ export type Problem = {
   hint: string | null;
   since: Millis | null;
   retryAt: Millis | null;
-  count: number | null;
+  /** The reasons that tell of the same: a page shows them as one. */
+  about: Pick<Reason, "kind" | "county" | "group">[];
   /** The same for each county alone, when it holds back several. */
   each: Omit<Problem, "each">[];
 };
