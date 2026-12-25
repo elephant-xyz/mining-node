@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import {
+  isMainThread,
+  parentPort,
+  Worker,
+  workerData,
+} from "node:worker_threads";
 import { DURABLE } from "./county-db.ts";
 import { Blocked } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
@@ -1946,4 +1952,47 @@ export class SharedPublisherCatalog {
       total,
     };
   }
+}
+
+type CountInput = { work: string; expected: ExpectedCatalogProgress };
+
+let lastCount: Promise<unknown> = Promise.resolve();
+
+/**
+ * `minedCounts` in a thread of its own. It reads all slots, and every heartbeat
+ * asks for every group: on the main thread that held up the downloads.
+ * One count at a time, because each thread takes about 90 MiB.
+ */
+export function countMined(work: string, expected: ExpectedCatalogProgress) {
+  const countMined: CountInput = { work, expected };
+  const count = lastCount.then(
+    () =>
+      new Promise<CatalogMinedCounts | undefined>((resolve, reject) => {
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: { countMined },
+        });
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", () => reject(Error("The count was stopped")));
+        // A stuck count must not hold up the counts after it.
+        setTimeout(() => void worker.terminate(), 120_000).unref();
+      }),
+  );
+  lastCount = count.catch(() => {});
+  return count;
+}
+
+if (!isMainThread && workerData?.countMined) {
+  const { work, expected }: CountInput = workerData.countMined;
+  const catalog = await SharedPublisherCatalog.open(work, {
+    createIfMissing: false,
+    expected,
+  });
+  let counts: CatalogMinedCounts | undefined;
+  try {
+    counts = await catalog?.minedCounts();
+  } finally {
+    catalog?.close();
+  }
+  parentPort!.postMessage(counts);
 }
