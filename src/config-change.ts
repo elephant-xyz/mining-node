@@ -124,27 +124,35 @@ export function configSwitcher(root: string) {
     /** Two switches of one county never run at the same time. */
     async function run(earlier?: Promise<true>): Promise<true> {
       await earlier?.catch(() => {});
-      const input: SwitchInput = { root, plan, previous };
-      if (threadsMayWrite()) {
-        const worker = new Worker(new URL(import.meta.url), {
-          workerData: { switchCounty: input },
-        });
-        const [code] = await once(worker, "exit");
-        if (code) throw Error("The switch was stopped");
-      } else await switchCounty(input);
+      const db = openCountyDb(root, fips);
+      try {
+        // Starting a thread takes longer than moving a few rows.
+        const isSmall = [records, requests].every(
+          (t) => lastRow(db, t) <= CHUNK,
+        );
+        if (isSmall || !threadsMayWrite()) {
+          await adoptConfig(db, plan, previous);
+          return true;
+        }
+      } finally {
+        db.$client.close();
+      }
+      const switchCounty: SwitchInput = { root, plan, previous };
+      const worker = new Worker(new URL(import.meta.url), {
+        workerData: { switchCounty },
+      });
+      const [code] = await once(worker, "exit");
+      if (code) throw Error("The switch was stopped");
       return true;
     }
   };
 }
 
-async function switchCounty({ root, plan, previous }: SwitchInput) {
-  const db = openCountyDb(root, plan.fips);
-  try {
-    await adoptConfig(db, plan, previous);
-  } finally {
-    db.$client.close();
-  }
-}
+const lastRow = (db: CountyDb, table: typeof records | typeof requests) =>
+  db
+    .select({ rowid: sql`max(rowid)`.mapWith(Number) })
+    .from(table)
+    .get()!.rowid;
 
 /** Whether a county's work can still be under several versions. */
 export function neverAdopted(
@@ -313,10 +321,7 @@ async function moveRecords(
     (a, b) => Number(b === from) - Number(a === from),
   );
   for (const version of versions) {
-    const { end } = db
-      .select({ end: sql`max(rowid)`.mapWith(Number) })
-      .from(records)
-      .get()!;
+    const end = lastRow(db, records);
     // In the order they were stored, which reads the disk least.
     let start = 0;
     await inChunks(move, (tx) => {
@@ -729,5 +734,12 @@ async function moveOutputs(
     });
 }
 
-if (!isMainThread && workerData?.switchCounty)
-  await switchCounty(workerData.switchCounty);
+if (!isMainThread && workerData?.switchCounty) {
+  const { root, plan, previous }: SwitchInput = workerData.switchCounty;
+  const db = openCountyDb(root, plan.fips);
+  try {
+    await adoptConfig(db, plan, previous);
+  } finally {
+    db.$client.close();
+  }
+}
