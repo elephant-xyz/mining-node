@@ -104,10 +104,19 @@ async function setup(
       migratedAt: opts.migrated === false ? null : 1,
     })
     .run();
-  const artifacts = createArtifactStore(cfg.storage);
+  const store = createArtifactStore(cfg.storage);
   const node = {
     ownedChecks: Infinity,
     joins: 0,
+    mostPuts: 0,
+  };
+  let puts = 0;
+  const artifacts: typeof store = {
+    ...store,
+    putAssembledArchive: async (...args) => {
+      node.mostPuts = Math.max(node.mostPuts, ++puts);
+      return store.putAssembledArchive(...args).finally(() => puts--);
+    },
   };
   const cli: Cli = async (args, timeoutMs, env) => {
     assert.deepEqual(args.slice(0, 2), ["prepare", "assemble"]);
@@ -760,6 +769,14 @@ test("a failed write is only tried again, but a damaged index is rebuilt", async
     s.joined().map((r) => r.recordKey),
     parcels(27),
   );
+});
+
+test("the records of a page are stored at the same time", async (t) => {
+  const s = await setup(t);
+  await s.start(27);
+  await s.drain();
+  assert.equal(s.joined().length, 27);
+  assert.equal(s.node.mostPuts, 25);
 });
 
 test("the assembler gets its own parameters and time limit, and an empty result is a finished one", async (t) => {

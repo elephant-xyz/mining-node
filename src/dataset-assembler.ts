@@ -1187,21 +1187,20 @@ export function datasetAssembler(deps: {
                   return { scratchError: errText(e), consumed };
                 }
 
-                const joined: (typeof records.$inferInsert)[] = [];
-                for (const item of staged) {
-                  await checkOwner();
-                  const { rec } = item;
-                  const identity = {
-                    configCommit: joinedBy,
-                    datasetId,
-                    runId,
-                    recordKey: rec.record_key,
-                  };
-                  let archive: StorageArchiveRef;
-                  if (item.kind === "stored") {
-                    archive = item.archive;
-                  } else {
-                    try {
+                // All at once: each waits for the disk several times.
+                const puts = await Promise.allSettled(
+                  staged.map(async (item) => {
+                    await checkOwner();
+                    const { rec } = item;
+                    const identity = {
+                      configCommit: joinedBy,
+                      datasetId,
+                      runId,
+                      recordKey: rec.record_key,
+                    };
+                    let archive: StorageArchiveRef;
+                    if (item.kind === "stored") archive = item.archive;
+                    else {
                       ({ archive } = await deps.artifacts.putAssembledArchive(
                         { fips: plan.fips, ...identity },
                         item.abs,
@@ -1209,27 +1208,35 @@ export function datasetAssembler(deps: {
                         { consume: true, label: "assembled archive" },
                       ));
                       consumed = true;
-                    } catch (e) {
-                      if (e instanceof StagedArtifactError)
-                        return { scratchError: errText(e), consumed };
-                      if (e instanceof ArtifactIntegrityError)
-                        return { permanentError: errText(e) };
-                      return { storageError: errText(e), consumed };
                     }
-                  }
-                  joined.push({
-                    archiveId: assembledArchiveKey({
-                      fips: plan.fips,
+                    return {
+                      archiveId: assembledArchiveKey({
+                        fips: plan.fips,
+                        ...identity,
+                      }),
+                      kind: "assembled" as const,
                       ...identity,
-                    }),
-                    kind: "assembled",
-                    ...identity,
-                    configCommit: plan.configCommit,
-                    location: archive.location,
-                    sha256: archive.sha256,
-                    bytes: archive.bytes,
-                    registeredAt: storedAt,
-                  });
+                      configCommit: plan.configCommit,
+                      location: archive.location,
+                      sha256: archive.sha256,
+                      bytes: archive.bytes,
+                      registeredAt: storedAt,
+                    };
+                  }),
+                );
+                const joined: (typeof records.$inferInsert)[] = [];
+                for (const put of puts) {
+                  if (put.status === "fulfilled") {
+                    joined.push(put.value);
+                    continue;
+                  }
+                  const e = put.reason;
+                  if (e instanceof AssignmentAborted) throw e;
+                  if (e instanceof StagedArtifactError)
+                    return { scratchError: errText(e), consumed };
+                  if (e instanceof ArtifactIntegrityError)
+                    return { permanentError: errText(e) };
+                  return { storageError: errText(e), consumed };
                 }
                 await checkOwner();
                 const {
