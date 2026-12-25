@@ -729,6 +729,13 @@ test("a walk over the catalog reads outside the main thread, and only the first 
   assert.deepEqual(onMain, []);
   spy.mock.restore();
 
+  // One page can search a whole catalog for the few records that changed.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow = walk();
+  t.mock.timers.tick(120_000);
+  assert.deepEqual(await slow, [3, 3, 3, 8]);
+  t.mock.timers.reset();
+
   const replaced = (cid: string) =>
     catalog["db"]
       .prepare("SELECT COUNT(*) AS c FROM replaced_works WHERE cid = ?")

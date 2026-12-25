@@ -222,14 +222,14 @@ parentPort.postMessage(rows);
 `;
 
 /** The one message of a thread that only counts or reads. */
-export function answerOf<T>(worker: Worker) {
+export function answerOf<T>(worker: Worker, limitMs = 120_000) {
   return new Promise<T>((resolve, reject) => {
     // A stuck one must not hold up what waits for it. It ends only after the
     // SQLite call it is in, so do not wait for that.
     const limit = setTimeout(() => {
       reject(Error("The count took too long"));
       void worker.terminate();
-    }, 120_000).unref();
+    }, limitMs).unref();
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", () => {
@@ -251,21 +251,26 @@ export function readAside<Row extends unknown[]>(
   query: { toSQL(): Query },
 ): Promise<Row[]> {
   const { sql, params } = query.toSQL();
-  return rowsAside($client, sql, params, true);
+  return rowsAside($client, sql, params, true, 120_000);
 }
 
-/** `readAside` for plain SQL. Its rows are objects unless `arrays` is set. */
+/**
+ * `readAside` for plain SQL. Its rows are objects unless `arrays` is set. A
+ * query may search a whole catalog for a few rows, so it gets an hour.
+ */
 export function rowsAside<Row>(
   client: DatabaseSync,
   sql: string,
   params: unknown[],
   arrays = false,
+  limitMs = 3_600_000,
 ): Promise<Row[]> {
   return answerOf<Row[]>(
     new Worker(READER, {
       eval: true,
       workerData: { path: client.location(), sql, params, arrays },
     }),
+    limitMs,
   );
 }
 
