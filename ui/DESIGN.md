@@ -240,6 +240,8 @@ Outline, 28px high (`size="sm"`), with an icon if it helps. One filled button at
 
 One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on a phone the disk alone), share, theme. Whoever came by a share link sees no addresses and no Settings (`GUEST` in `lib/live.ts`). A new page goes into `PAGES` in `shell.tsx` and in `App.tsx`. All pages come in one file; only the YAML editor and the share dialog load when they are opened. Counts in it are pills of one width.
 
+**The Visible Link Rule.** A word that leads somewhere is underlined at rest, in `--input`, and the line darkens under the pointer. Never show it only on hover: a finger has none, and nobody looks for it. A county's line on the pipeline opens the county wherever it is clicked; the arrow at its left only unfolds the data groups.
+
 ### Track
 
 `Track` is a 4px bar. Green is done, amber was rejected or failed, and bare ground is still to come. Every bar of a county or data group is a share of the number under Data Source, so no stage seems ahead of the one before it, and that column needs no bar. It always has a label with the numbers.

@@ -1,5 +1,12 @@
-import { ChevronRightIcon } from "lucide-react";
-import { Fragment, memo, useMemo, ViewTransition, type ReactNode } from "react";
+import { ArrowRightIcon, ChevronRightIcon } from "lucide-react";
+import {
+  Fragment,
+  memo,
+  useMemo,
+  ViewTransition,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import {
   STAGES,
   type County,
@@ -613,6 +620,30 @@ function Prepared({
   ) : null;
 }
 
+/**
+ * A click anywhere on a county's line follows the link on its name. The other
+ * links and buttons on it do their own work.
+ */
+function toCounty(e: MouseEvent<HTMLElement>) {
+  const { ctrlKey, metaKey, shiftKey, currentTarget: row } = e;
+  const target = e.target as Element;
+  // A dialog of the line is elsewhere on the page.
+  if (!row.contains(target)) return;
+  // A second click on Stop meets a disabled button, which lets it through.
+  if (target.closest("a, button, [data-actions]")) return;
+  // Whoever marks a number wants to copy it.
+  if (getSelection()?.toString()) return;
+  row.querySelector("[role=rowheader] a")!.dispatchEvent(
+    new window.MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey,
+      metaKey,
+      shiftKey,
+    }),
+  );
+}
+
 const CountyRow = memo(function CountyRow({
   county,
   publishing,
@@ -635,9 +666,10 @@ const CountyRow = memo(function CountyRow({
     <>
       <div
         role="row"
+        onClick={toCounty}
         className={cn(
-          "border-b bg-card max-lg:relative max-lg:px-4 max-lg:py-3 lg:min-h-14",
-          "has-[button[aria-expanded]:hover]:bg-muted/60",
+          "group/county cursor-pointer border-b bg-card max-lg:relative max-lg:px-4 max-lg:py-3 lg:min-h-14",
+          "hover:bg-muted/60",
           open && "lg:border-b-0",
           ROW,
         )}
@@ -650,7 +682,8 @@ const CountyRow = memo(function CountyRow({
             type="button"
             aria-expanded={open}
             aria-controls={id}
-            aria-label={`${open ? "Close" : "Open"} ${county.title}`}
+            aria-label={`${open ? "Hide" : "Show"} data groups of ${county.title}`}
+            title={`${open ? "Hide" : "Show"} data groups`}
             onClick={() => {
               const rest = opened
                 .split(",")
@@ -677,7 +710,7 @@ const CountyRow = memo(function CountyRow({
                 <Link
                   to={`/county/${county.name}`}
                   direction="nav-forward"
-                  className="truncate font-semibold underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:underline"
+                  className="truncate font-semibold underline decoration-input underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 group-hover/county:decoration-current"
                 >
                   {county.title}
                 </Link>
@@ -719,7 +752,8 @@ const CountyRow = memo(function CountyRow({
         />
         <div
           role="cell"
-          className="grid place-items-center max-lg:absolute max-lg:top-3 max-lg:right-4 max-lg:pointer-coarse:top-2"
+          data-actions
+          className="grid cursor-default place-items-center max-lg:absolute max-lg:top-3 max-lg:right-4 max-lg:pointer-coarse:top-2"
         >
           <StartStop county={county} variant="ghost" size="icon-sm" />
         </div>
@@ -880,6 +914,29 @@ function Inside({
   );
   return (
     <div id={id} role="rowgroup" className={cn("border-b bg-background", ROW)}>
+      <div role="row" className="lg:col-span-full">
+        <div
+          role="cell"
+          aria-colspan={7}
+          className="px-4 pt-3 pb-1.5 max-lg:border-b max-lg:pb-3 lg:pl-11"
+        >
+          <Link
+            to={`/county/${county.name}`}
+            direction="nav-forward"
+            className="group/open inline-flex flex-wrap items-center gap-x-2 pointer-coarse:-my-3 pointer-coarse:py-3"
+          >
+            <span className="inline-flex items-center gap-1 font-medium">
+              <span className="underline decoration-input underline-offset-3 group-hover/open:decoration-current">
+                Open {county.title}
+              </span>
+              <ArrowRightIcon aria-hidden="true" className="size-3.5" />
+            </span>
+            <span className="text-xs text-muted-foreground">
+              Problems, charts and storage
+            </span>
+          </Link>
+        </div>
+      </div>
       {county.groups.map((g) => (
         <GroupRow
           key={g.key}
@@ -1196,7 +1253,7 @@ function Stopped({ counties }: { counties: County[] }) {
             <Link
               to={`/county/${c.name}`}
               direction="nav-forward"
-              className="truncate underline-offset-3 pointer-coarse:py-3 hover:underline"
+              className="truncate underline decoration-input underline-offset-3 pointer-coarse:py-3 hover:decoration-current"
             >
               {c.title}
             </Link>

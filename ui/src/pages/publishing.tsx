@@ -85,7 +85,7 @@ const Name = ({ group }: { group: PublishGroup | PublishEvent }) => (
     <Link
       to={`/county/${group.id.split("/")[0]}`}
       direction="nav-forward"
-      className="font-medium underline-offset-3 hover:underline"
+      className="font-medium underline decoration-input underline-offset-3 hover:decoration-current"
     >
       {group.countyTitle}
     </Link>{" "}
