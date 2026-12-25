@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readdir,
   link,
+  open,
   readFile,
   rename,
   rm,
@@ -815,7 +816,17 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
   const short = packed.subarray(0, third);
   // The way a CAR would be packed without frames.
   const plain = zstdCompressSync(body);
-  const damaged = [packed.subarray(0, -10), flipped, swapped, short, plain];
+  // Some versions of Node ignore the checksum that such a frame no longer names.
+  const noSum = Buffer.from(packed);
+  noSum[12 + 4] &= ~4;
+  const damaged = [
+    packed.subarray(0, -10),
+    flipped,
+    swapped,
+    short,
+    plain,
+    noSum,
+  ];
   for (const bytes of damaged) {
     await writeFile(path, bytes);
     assert.equal(await packedCarIntact(work, cid), false);
@@ -824,6 +835,33 @@ test("a damaged packed CAR is reported and never replaces or loses anything", as
       `${cid}.${sha(cid + body)}.car.zst`,
     ]);
   }
+});
+
+test("a packed CAR is read to its end when the disk returns less than asked", async (t) => {
+  const work = await makeWork(t, "short-reads");
+  const body = "parcel,2026\n".repeat(200_000);
+  const { cli } = makeValidateCli(new Map([[body, "bagushort"]]));
+  await mkdir(join(work, "cars"));
+  await writeFile(join(work, "cars", "bagushort.car"), body);
+  await packCar(work, "bagushort", join(work, "none"), cli);
+  const file = await open(work);
+  const handle = Object.getPrototypeOf(file);
+  await file.close();
+  const read = handle.read;
+  t.mock.method(
+    handle,
+    "read",
+    function (
+      this: unknown,
+      to: Buffer,
+      offset: number,
+      n: number,
+      at: number,
+    ) {
+      return read.call(this, to, offset, Math.ceil(n / 2), at);
+    },
+  );
+  assert.equal(await packedCarIntact(work, "bagushort"), true);
 });
 
 test("a CAR of any size is packed in frames that can be read one by one", async (t) => {

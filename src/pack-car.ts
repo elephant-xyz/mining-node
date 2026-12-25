@@ -38,15 +38,13 @@ function frameHead(length: number) {
 async function* unpackedFrames(path: string) {
   const file = await open(path);
   const read = async (length: number, at: number) => {
-    const { bytesRead, buffer } = await file.read(
-      Buffer.alloc(length),
-      0,
-      length,
-      at,
-    );
-    if (bytesRead && bytesRead < length)
+    const buffer = Buffer.alloc(length);
+    let done = 0;
+    for (let bytesRead = -1; bytesRead && done < length; done += bytesRead)
+      ({ bytesRead } = await file.read(buffer, done, length - done, at + done));
+    if (done && done < length)
       throw new DamagedCar(`${path} ends inside a frame`);
-    return bytesRead ? buffer : null;
+    return done ? buffer : null;
   };
   try {
     let at = 0;
@@ -56,7 +54,10 @@ async function* unpackedFrames(path: string) {
         length <= 2 * CHUNK_BYTES && head.equals(frameHead(length))
           ? await read(length, at + FRAME_HEAD_BYTES)
           : null;
-      if (!frame) throw new DamagedCar(`${path} has no frame at ${at}`);
+      // `pack` gives every frame a checksum. Without the flag for it, some
+      // versions of Node accept the frame and others do not.
+      if (!frame || !(frame[4] & 4))
+        throw new DamagedCar(`${path} has no good frame at ${at}`);
       yield await decompress(frame, { maxOutputLength: CHUNK_BYTES }).catch(
         (error: NodeJS.ErrnoException) => {
           if (error.code === "ZSTD_error_memory_allocation") throw error;
