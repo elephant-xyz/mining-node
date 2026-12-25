@@ -806,7 +806,15 @@ publish:
   pausedGroups: [Mortgage]
 ```
 
-The node goes on with downloads and transforms, and keeps their ZIPs. It does not build, upload, propose, pack or clean up this group, and does not look for its CAR. Other groups of the county are published as before. Pause the group before you delete a CAR that is pinned on Filebase, and put the same file back in `cars/` before you remove the setting. Otherwise the next build downloads it from the gateway while all other builds wait. It has one hour for that, which can be too short for a CAR of 50 GB. Remove the setting before a rollback to a release that does not know it.
+Mining goes on, and the validated ZIPs wait for the next build. The node does not build, upload, propose or pack this group. Other groups of the county are published as before.
+
+To take the CAR away:
+
+1. Check that all of it is on Filebase and that you can restore the same file.
+2. `apply` the county's file and wait until no build or upload of this group runs.
+3. Delete `cars/<cid>.car`. A file in `out/` can be a second link to it. The space is free only when both are gone.
+
+Put the same file back in `cars/` before you remove the setting. Otherwise the next build downloads it. That takes a build slot, for up to an hour per gateway, which can be too short for a CAR of 50 GB. Remove the setting before a rollback to a release that does not know it.
 
 For groups with record keys, `allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. For groups without record keys, `allowReplace` drops those records: every build has only this node's records. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
 

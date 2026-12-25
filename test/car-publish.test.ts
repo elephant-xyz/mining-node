@@ -1034,10 +1034,18 @@ test("a paused group needs no CAR, and goes on from the restored one", async (t)
   const builds = inputs.length;
   const paused = await run();
   assert.equal(paused.stage, "published", paused.error);
-  assert.equal(paused.error, undefined);
+  // This one had begun, and waited for another build during the change.
+  delete publish.pausedGroups;
+  const page = atlas.atlas.page;
+  atlas.atlas.page = async (...args) => {
+    publish.pausedGroups = ["County"];
+    return page(...args);
+  };
+  assert.equal((await run()).error, undefined);
+  atlas.atlas.page = page;
   assert.equal(inputs.length, builds);
   assert.equal(atlas.proposals.length, 1);
-  assert.equal(existsSync(cars), false);
+  assert.deepEqual(existsSync(cars) ? await readdir(cars) : [], []);
 
   await rename(away, cars);
   delete publish.pausedGroups;

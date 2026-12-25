@@ -2356,6 +2356,8 @@ export function sharedPublisher(deps: {
           const { cleanup, reserveGB, recovery } = pre;
           const page = await atlas.page(publish.atlasRepo, atlasPath);
           const publishedCid = page?.groups?.[gKey]?.cid;
+          // Other builds can take hours, and the settings can change meanwhile.
+          await verifyBeforeSideEffect(assignment, !effectiveDryRun);
 
           // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
           // promote its exact snapshot into published before building the next CAR.
