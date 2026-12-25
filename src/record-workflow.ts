@@ -1217,13 +1217,13 @@ async function drainWave(
         continue;
       laneStarted[lane]++;
       laneCount[lane]++;
-      // A failed one stays, so that the wave sees it even if it is picking.
+      // A failed one ends the wave and stays, so that the wave throws its error.
       const task = processRecord(job, lane).then(() => {
         finished = true;
         laneCount[lane]--;
         inFlight.delete(archiveId);
       });
-      task.catch(() => {});
+      task.catch(() => (stop = true));
       inFlight.set(archiveId, task);
     }
   };
