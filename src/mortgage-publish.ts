@@ -20,7 +20,7 @@ import {
   publicationStorage,
   type PublicationStorage,
 } from "./build-space.ts";
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   link,
@@ -88,13 +88,19 @@ export function elephantCli(binary: string): Cli {
       if (!served.fallback) return served.result;
     }
     let stdout: string;
+    let child: ChildProcess | undefined;
+    // The next node uploads the file again, and must not do so beside this one.
+    const stop = () => child?.kill("SIGKILL");
+    if (args[0] === "upload") process.once("exit", stop);
     try {
-      ({ stdout } = await run(binary, ["--json", ...args], {
+      const running = run(binary, ["--json", ...args], {
         maxBuffer: 256 * 1024 * 1024,
         timeout: timeoutMs,
         killSignal: args[0] === "upload" ? "SIGKILL" : "SIGTERM",
         ...(env ? { env: { ...process.env, ...env } } : {}),
-      }));
+      });
+      child = running.child;
+      ({ stdout } = await running);
     } catch (e) {
       const error = e as {
         code?: number | string;
@@ -130,6 +136,8 @@ export function elephantCli(binary: string): Cli {
       );
       if (typeof error.code === "string") wrapped.code = error.code;
       throw wrapped;
+    } finally {
+      process.off("exit", stop);
     }
     try {
       return { ok: true, report: JSON.parse(stdout) };
