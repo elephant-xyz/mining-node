@@ -811,10 +811,10 @@ Mining goes on, and the validated ZIPs wait for the next build. The node does no
 To take the CAR away:
 
 1. Check that all of it is on Filebase and that you can restore the same file.
-2. `apply` the county's file and wait until no build or upload of this group runs.
+2. `apply` the county's file and wait until no build, upload or clean-up of this group runs.
 3. Delete `cars/<cid>.car`. A file in `out/` can be a second link to it. The space is free only when both are gone.
 
-Put the same file back in `cars/` before you remove the setting. Otherwise the next build downloads it. That takes a build slot, for up to an hour per gateway, which can be too short for a CAR of 50 GB. Remove the setting before a rollback to a release that does not know it.
+Put the same file back in `cars/` before you remove the setting and `apply` the file again. Otherwise the next build downloads it. That takes a build slot, for up to an hour per gateway, which can be too short for a CAR of 50 GB. Before a rollback to a release that does not know the setting, remove it and `apply` too.
 
 For groups with record keys, `allowReplace` keeps the other publisher's records, because the first CAR starts from that group's CAR. The CLI can do this only with a `DataGroupIndex` v2 archive. For groups without record keys, `allowReplace` drops those records: every build has only this node's records. To replace an older archive, or one whose records your sources already cover, name its exact CID for that group instead:
 
