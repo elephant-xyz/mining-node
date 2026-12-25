@@ -23,6 +23,7 @@ import {
   syncCountyDb,
   type CountyDb,
 } from "./county-db.ts";
+import type { CountyJob } from "./county-jobs.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { publications, records, steps } from "./county-schema.ts";
 import {
@@ -164,6 +165,7 @@ type Deps = {
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
   db: (fips: string) => CountyDb;
+  job: CountyJob;
   limitTransform?: TransformLimiter["run"];
   limitOcrTransform?: TransformLimiter["run"];
 };
@@ -549,6 +551,27 @@ function readJob(
   return { record, todo };
 }
 
+/**
+ * The next records with the transforms to run now, see nextRecords(). Null if
+ * the county has moved on to another configuration.
+ */
+export function pickRecords(
+  db: CountyDb,
+  plan: CountyPlan,
+  now: number,
+  ...rest: [
+    limit: number,
+    running: string[],
+    exclude: string[],
+    lane: DrainLane,
+  ]
+) {
+  if (!isCurrentVersion(db, plan.configCommit)) return null;
+  return nextRecords(db, plan, now, ...rest).flatMap(
+    ({ archiveId, runs }) => readJob(db, plan, archiveId, runs, now) ?? [],
+  );
+}
+
 const activeTransformAttempts = new Set<string>();
 
 /** Whether this process currently owns an in-flight transform attempt directory. */
@@ -711,7 +734,7 @@ async function transformRecord(
 
     if (
       redoRun === undefined &&
-      hasNewerOutput(deps.db(plan.fips), plan.fips, record, step)
+      (await deps.job("hasNewerOutput", plan.fips, plan.fips, record, step))
     )
       return SUPERSEDED;
     await checkOwner();
@@ -744,7 +767,7 @@ async function transformRecord(
 }
 
 /** Whether a later download of the same row already gave this output. */
-function hasNewerOutput(
+export function hasNewerOutput(
   tx: CountyDb | Tx,
   fips: string,
   { recordKey, registeredAt, archiveId }: RecordRow,
@@ -909,7 +932,7 @@ function stepAfter(
  * Writes a finished run in one transaction. Repeating it changes nothing.
  * Returns whether the input ZIP can go.
  */
-function storeResults(
+export function storeResults(
   db: CountyDb,
   input: FeederInput,
   archiveId: string,
@@ -1096,8 +1119,9 @@ async function drainWave(
       () => true,
       () => false,
     );
-    const canDelete = storeResults(
-      db,
+    const canDelete = await deps.job(
+      "storeResults",
+      plan.fips,
       input,
       archiveId,
       run,
@@ -1166,50 +1190,49 @@ async function drainWave(
     return Math.min(DRAIN_CONCURRENCY - laneCount[lane], budget);
   };
 
-  const fillLane = (lane: DrainLane) => {
+  const fillLane = async (lane: DrainLane) => {
     const want = laneWant(lane);
     if (stop || signal?.aborted || want <= 0) return;
-    const nowAt = stamp();
     const excludeReleased = deletingIds.length
       ? [...released, ...deletingIds]
       : released;
-    for (const { archiveId, runs } of nextRecords(
-      db,
+    const picked = await deps.job(
+      "pickRecords",
+      plan.fips,
       plan,
-      nowAt,
+      stamp(),
       want,
       [...inFlight.keys()],
       excludeReleased,
       lane,
-    )) {
-      const job = readJob(db, plan, archiveId, runs, nowAt);
-      if (!job) continue;
+    );
+    if (!picked) stop = true;
+    if (!picked || stop || signal?.aborted) return;
+    for (const job of picked) {
+      const { archiveId } = job.record;
       // Let the fast lane commit non-OCR steps first so slow OCR never holds
       // up fast outputs on the same record.
       if (lane === "ocr" && job.todo.some((s) => stepInLane(s, "fast")))
         continue;
       laneStarted[lane]++;
       laneCount[lane]++;
-      const task = processRecord(job, lane).finally(() => {
+      // A failed one stays, so that the wave sees it even if it is picking.
+      const task = processRecord(job, lane).then(() => {
         laneCount[lane]--;
         inFlight.delete(archiveId);
       });
+      task.catch(() => {});
       inFlight.set(archiveId, task);
     }
   };
 
-  const fill = () => {
+  const fill = async () => {
     if (laneCount.ocr > 0 && released.length >= maxRecords) startDeleteBatch();
-    if (stop || signal?.aborted || !lanes.some((l) => laneWant(l) > 0)) return;
-    if (!isCurrentVersion(db, plan.configCommit)) {
-      stop = true;
-      return;
-    }
-    for (const lane of lanes) fillLane(lane);
+    for (const lane of lanes) await fillLane(lane);
   };
 
   try {
-    fill();
+    await fill();
     while (inFlight.size) {
       const waits: Promise<void>[] = [...inFlight.values()];
       if (deleting) waits.push(deleting);
@@ -1226,7 +1249,7 @@ async function drainWave(
       } else {
         await Promise.race(waits);
       }
-      fill();
+      await fill();
     }
   } finally {
     await Promise.allSettled(inFlight.values());

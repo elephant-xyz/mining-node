@@ -24,6 +24,7 @@ import {
   nextRecords,
 } from "../src/record-workflow.ts";
 import { cliError, CliTransportError } from "../src/cli-serve.ts";
+import { threadsMayWrite } from "../src/county-db.ts";
 import {
   transformCli,
   outcome,
@@ -136,6 +137,40 @@ test("the feeder runs every transform of each ready record and stores its output
     assert.equal(n.step(id, "tax").attempts, 1);
     assert.equal(n.record(id).runs, 1);
   }
+});
+
+test("a drain waits for the county's database without holding up the node", async (t) => {
+  if (!threadsMayWrite()) return t.skip("no thread may write");
+  let locked = false;
+  const { cli } = transformCli(() => {
+    if (locked) return;
+    locked = true;
+    n.db.$client.exec("BEGIN IMMEDIATE");
+    // Never comes if the main thread is the one that waits.
+    setTimeout(() => n.db.$client.exec("COMMIT"), 300);
+  });
+  const n = await pinal(t, cli);
+  const [id] = await n.seed(["P-1"]);
+
+  await n.drain();
+
+  assert.ok(locked);
+  assert.deepEqual(n.releaseState(id), ["completed", "deleted", false]);
+});
+
+test("a drain hands over a failure of the database, and a later one goes on", async (t) => {
+  const n = await pinal(t, transformCli().cli);
+  const [id] = await n.seed(["P-1"]);
+  n.db.$client.exec(
+    "CREATE TRIGGER broken BEFORE INSERT ON publications BEGIN SELECT RAISE(ABORT, 'no luck'); END",
+  );
+  await assert.rejects(n.drain(), /insert into "publications"/);
+  assert.equal(n.step(id, "tax").status, "ready");
+  n.db.$client.exec("DROP TRIGGER broken");
+
+  await n.drain();
+
+  assert.equal(n.step(id, "tax").status, "completed");
 });
 
 test("a temporary failure is retried alone with a growing delay and keeps its siblings' results", async (t) => {

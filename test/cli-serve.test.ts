@@ -23,6 +23,7 @@ import {
   isOcrTransform,
   routeCliCommand,
 } from "../src/cli-serve.ts";
+import { jobHere } from "../src/county-jobs.ts";
 import { prepareCommand } from "../src/cli-prepare.ts";
 import { pinnedCli } from "../src/county-plan.ts";
 import { requests, steps } from "../src/county-schema.ts";
@@ -1612,6 +1613,7 @@ test("RecordWorkflow / guardedRun / stepAfter treats CliTransportError as retrya
     verify: async () => {},
     resolve: async () => ({ cli, version: "2.13.1" }),
     db: () => db,
+    job: jobHere(() => db),
   });
   const runHandler = (
     wf as unknown as {
@@ -2266,6 +2268,7 @@ test("FetchRecord durably retries transient CliTransportError without burning re
   const wf = fetchRecord({
     root,
     db: () => db,
+    job: jobHere(() => db),
     artifacts,
     verify: async () => {},
     gate: () => ({
