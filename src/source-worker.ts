@@ -299,6 +299,7 @@ function completeSource(
 ) {
   return db.transaction(
     (tx) => {
+      if (!isCurrentVersion(tx, configCommit)) return false;
       // A dataset added later may still wait for ZIPs that were deleted.
       const awaitsZip = tx
         .select({ one: sql`1` })
@@ -402,7 +403,21 @@ export function sourceWorker(
     };
     let loaded = false;
     let isRetry: boolean | undefined;
-    const saveProgress = async () => {
+    const mine = and(
+      eq(sources.sourceId, sourceId),
+      eq(sources.configCommit, configCommit),
+    );
+    let hasProgress = false;
+    /**
+     * A change of the configuration takes the requests of this version along,
+     * and the progress last. A turn that is still running must not take that
+     * for finished work, nor leave progress behind: a change back would go on
+     * from it.
+     */
+    const isCurrent = (db: Pick<CountyDb, "select">) =>
+      isCurrentVersion(db, configCommit) &&
+      (!hasProgress || !!db.select().from(sources).where(mine).get());
+    const saveProgress = async (then?: (db: CountyDb) => Promise<void>) => {
       if (loaded)
         await ctx.run("save-progress", async () => {
           const { parked = [], ...rest } = s;
@@ -413,16 +428,24 @@ export function sourceWorker(
             // not keep new days waiting.
             retried: isRetry ?? s.retried,
           };
-          deps
-            .db(plan.fips)
-            .insert(sources)
-            .values({ sourceId, configCommit, progress })
-            .onConflictDoUpdate({
-              target: [sources.sourceId, sources.configCommit],
-              set: { progress },
-            })
-            .run();
+          const db = deps.db(plan.fips);
+          const saved = db.transaction(
+            (tx) => {
+              if (!isCurrent(tx)) return false;
+              tx.insert(sources)
+                .values({ sourceId, configCommit, progress })
+                .onConflictDoUpdate({
+                  target: [sources.sourceId, sources.configCommit],
+                  set: { progress },
+                })
+                .run();
+              return true;
+            },
+            { behavior: "immediate" },
+          );
+          if (saved) await then?.(db);
         });
+      hasProgress = loaded;
       ctx.set("status", s);
     };
     let retryMs = c.retryMs;
@@ -450,12 +473,7 @@ export function sourceWorker(
           .db(plan.fips)
           .select({ progress: sources.progress })
           .from(sources)
-          .where(
-            and(
-              eq(sources.sourceId, sourceId),
-              eq(sources.configCommit, configCommit),
-            ),
-          )
+          .where(mine)
           .get()?.progress;
         if (!saved) return null;
         // Decided here, so another release that replays the turn takes the
@@ -465,6 +483,7 @@ export function sourceWorker(
       });
       Object.assign(s, { ...prior, ...s });
       loaded = true;
+      hasProgress = !!prior;
       const resolved = resolveSourceConfig(c, sourceId);
       retryMs = resolved.retryMs;
       if (resolved.proxy !== undefined) {
@@ -494,7 +513,10 @@ export function sourceWorker(
         const output = await ctx.run(name, async () => {
           try {
             await deps.verify(c, sourceId, sourceProxy);
-            return await fn();
+            const output = await fn();
+            if (!isCurrent(deps.db(plan.fips)))
+              throw Error("Configuration changed");
+            return output;
           } catch (e) {
             console.warn(
               `${c.county}.${sourceId}`,
@@ -904,13 +926,14 @@ export function sourceWorker(
             const rows = [...uniqueRows(list.rows)];
             const db = deps.db(plan.fips);
             await addList(db, run, rows);
-            await dropOldLists(db, run);
             await syncCountyDb(db);
             return rows.length;
           });
           Object.assign(s, { list: runId, expected, listDone: false });
           delete s.relisting;
-          await saveProgress();
+          // Only now: until the new list is saved, the old one may come back
+          // and must still have all its rows.
+          await saveProgress((db) => dropOldLists(db, run));
         }
         return await runStatic(s.list!, () => {
           s.listDone = true;

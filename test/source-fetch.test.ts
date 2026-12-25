@@ -10,6 +10,7 @@ import { adoptConfig } from "../src/config-change.ts";
 import { openCountyDb, threadsMayWrite } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
+  county,
   datasets,
   records,
   requests,
@@ -465,6 +466,34 @@ test("a list larger than one transaction, cut off while it was added, is complet
   assert.equal((await n.status()).expected, 2500);
 });
 
+test("going back to a list whose rows were being removed misses none of them", async (t) => {
+  const ids = Array.from({ length: 2100 }, (_, i) => String(i + 1));
+  const n = await pinal(t, { ids, source: { batchSize: 1 } });
+  await n.advance();
+  await writeFile(n.listPath, csv("new"));
+  // The node stops after the first of three transactions.
+  n.db.$client.exec(`CREATE TRIGGER crash BEFORE DELETE ON requests
+    WHEN old.record_index > 1500 BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  await n.advance().catch(() => {});
+  assert.ok(n.db.$count(requests).sync() < 1500);
+  n.db.$client.exec("DROP TRIGGER crash");
+
+  await writeFile(n.listPath, csv(...ids));
+  n.h.advanceClock(1000);
+  await n.advance();
+  const known = [records, requests].flatMap((table) =>
+    n.db
+      .select({ row: table.row })
+      .from(table)
+      .all()
+      .map(({ row }) => row),
+  );
+  assert.deepEqual(
+    ids.filter((id) => !known.includes(parcel(id))),
+    [],
+  );
+});
+
 test("a list the previous release named but never wrote down is listed, not taken for finished", async (t) => {
   const n = await pinal(t, { ids: ["1", "2"] });
   const { id } = await readList(n.listPath);
@@ -718,11 +747,13 @@ async function dated(
   days: Record<string, string[] | "truncated">,
   source: Record<string, unknown>,
   fetch?: (row: string) => ReturnType<Cli>,
+  hooks?: HarnessHooks,
 ) {
   const listed: string[] = [];
   const n = await pinal(t, {
     source: { list: undefined, pacing, ...source },
     fetch,
+    hooks,
     list: async (args) => {
       const date = cliFlag(args, "--from");
       listed.push(date);
@@ -1015,6 +1046,7 @@ async function adopt(n: { root: string }, next: CountyPlan, before = plan) {
   await adoptConfig(own, next, before).finally(() => own.$client.close());
 }
 const nextPlan = pinalPlan(COMMIT_B);
+const nextDated: CountyPlan = { ...datedPlan, configCommit: COMMIT_B };
 /** One transform more, which has to read every parcel. */
 const withRolls: CountyPlan = {
   ...nextPlan,
@@ -1222,6 +1254,81 @@ test("a bulk source that is done stays done, and an unfinished one keeps its run
   await advance(COMMIT_C);
   assert.equal((await n.status()).bulkDone, true);
   assert.equal(n.fetched.length, 2);
+});
+
+for (const [when, changes] of [
+  ["later", {}],
+  ["before the turn ends", { "after left": COMMIT_A }],
+  ["while the turn counts what is left", { "before left": COMMIT_A }],
+] as const)
+  test(`a date is not skipped if the configuration changes during its turn and back ${when}`, async (t) => {
+    const at = new Map<string, string>();
+    const versions = { [COMMIT_A]: datedPlan, [COMMIT_B]: nextDated };
+    const change = async (name: string) => {
+      const to = at.get(name);
+      at.delete(name);
+      if (name === "before left" && to)
+        // The change back has begun, but no row has moved yet.
+        n.db.update(county).set({ configCommit: to }).run();
+      else if (to)
+        await adopt(n, versions[to], to === COMMIT_A ? nextDated : datedPlan);
+    };
+    const n = await dated(
+      t,
+      { "2026-12-03": ["first"], "2026-12-02": ["a", "b"] },
+      { backfill },
+      undefined,
+      {
+        beforeRun: (_service, _key, name) => change("before " + name),
+        afterRun: (_service, _key, name) => change("after " + name),
+      },
+    );
+    await n.advance();
+    for (const [name, to] of Object.entries({
+      "after list": COMMIT_B,
+      ...changes,
+    }))
+      at.set(name, to);
+    await n.advance();
+    await adopt(n, datedPlan, nextDated);
+    for (let i = 0; i < 4; i++) {
+      n.h.advanceClock(1000);
+      await n.advance();
+    }
+    assert.deepEqual(n.fetched.toSorted(), ["a", "b", "first"]);
+    assert.deepEqual(n.db.select().from(requests).all(), []);
+  });
+
+test("a turn that outlives its configuration completes no source", async (t) => {
+  let turns = 0;
+  const joined: CountyPlan = {
+    ...plan,
+    datasets: {
+      parcel_detail: { sources: ["assessor", "other"], assemble: "by_parcel" },
+    },
+  };
+  const n = await pinal(t, {
+    ids: ["1", "2"],
+    source: { batchSize: 1 },
+    hooks: {
+      afterRun: async (_service, _key, name) => {
+        if (name === "left" && ++turns === 2)
+          await adopt(n, { ...joined, configCommit: COMMIT_B }, joined);
+      },
+    },
+  });
+  await advanceSource(n.h, n.c, joined, "assessor");
+  await advanceSource(n.h, n.c, joined, "assessor");
+  assert.equal(turns, 2);
+  assert.deepEqual(n.db.select().from(datasets).all(), []);
+  assert.deepEqual(
+    n.db
+      .select()
+      .from(sources)
+      .all()
+      .map((row) => row.configCommit),
+    [COMMIT_B],
+  );
 });
 
 test("a source on another site is listed again, but fetches only what it does not have", async (t) => {
