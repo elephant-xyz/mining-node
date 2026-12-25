@@ -90,8 +90,9 @@ export function KnobsForm({
         });
       setEdits({});
     } catch (e) {
-      toast.error("Not saved", {
-        description: (e as Refused).message,
+      const { message, pending } = e as Refused;
+      toast[pending ? "info" : "error"](pending ? "Sent" : "Not saved", {
+        description: message,
         duration: 15_000,
       });
     }

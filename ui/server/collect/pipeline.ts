@@ -269,7 +269,11 @@ const collect = Effect.gen(function* () {
     settle(t, all, now);
   };
 
-  const details = Effect.fnUntraced(function* (t: Track, now: number) {
+  const details = Effect.fnUntraced(function* (
+    t: Track,
+    now: number,
+    up: boolean,
+  ) {
     const { db, county, plan, stored } = t;
     const before = t.sources;
     t.sources = readSources(db, county, plan, now);
@@ -284,6 +288,8 @@ const collect = Effect.gen(function* () {
       stored.set(id, same ? Math.max(prepared, stored.get(id) ?? 0) : prepared);
     }
     t.detailsAt = now;
+    // Restate would keep the questions until the node is back.
+    if (!up) return;
     yield* Effect.forEach(
       new Set(Object.keys(plan.sources).map((id) => siteOf(county, id))),
       (site) =>
@@ -651,7 +657,7 @@ const collect = Effect.gen(function* () {
       const stale = oldest("detailsAt", 90_000);
       // Somebody just came: first what is known, then what takes a second.
       if (stale.length > 1 && ready.every((t) => t.detailsAt)) yield* show;
-      for (const t of stale) yield* alone(t.county, details(t, now));
+      for (const t of stale) yield* alone(t.county, details(t, now, up));
     }
     if (minuteOf(now) > writtenAt) yield* write(now);
     if (watched) {

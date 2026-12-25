@@ -104,7 +104,7 @@ function Heads({
   const storage = useLive("storage");
   const sources = counties.flatMap((c) => c.sources);
   const inPhase = (...phases: PublishGroup["phase"][]) =>
-    groups.filter((g) => phases.includes(g.phase)).length;
+    groups.filter((g) => !g.dryRun && phases.includes(g.phase)).length;
   const open = sources.filter((s) => !s.complete).length;
   const { source, prepare, transform, upload, publish } = totals;
   return (
@@ -538,6 +538,8 @@ function Review({ groups }: { groups: PublishGroup[] }) {
   const open = groups.filter((g) => g.pr);
   const last = Math.max(0, ...groups.map((g) => g.last?.at ?? 0));
   if (open.length) return <span>{open.length} in review</span>;
+  if (groups.length && groups.every((g) => g.dryRun))
+    return <span>Dry run</span>;
   return last ? (
     <span>
       Last <Clock at={last} />
@@ -773,6 +775,8 @@ function GroupLine({
             >
               #{p.pr.number} in review
             </a>
+          ) : p?.dryRun ? (
+            "Dry run"
           ) : p?.last ? (
             <Clock at={p.last.at} />
           ) : p ? (

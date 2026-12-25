@@ -324,11 +324,10 @@ export function healthOf(
   facts?: Facts,
 ): Pick<County, "health" | "note"> {
   const attention = (note: string) => ({ health: "attention", note }) as const;
-  const [state, rest] = verdict?.split(/: (.*)/s) ?? [];
+  const state = verdict?.split(": ")[0];
   if (state === "plan error")
-    return attention(`The plan for this county does not work: ${rest}`);
-  if (state === "config error")
-    return attention(`The settings do not work: ${rest}`);
+    return attention("The plan for this county does not work");
+  if (state === "config error") return attention("The settings do not work");
   const known = VERDICTS[verdict ?? ""];
   if (known?.[0] === "attention") return { health: known[0], note: known[1] };
 

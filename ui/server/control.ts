@@ -60,8 +60,6 @@ export class Control extends Context.Service<
             restate.call<SettingsStatus>(
               `NodeSettings/${nodeId}/${handler}`,
               body,
-              // ponytail: a node that needs longer could still see a later
-              // edit; ask Restate about the invocation if that ever happens.
               600_000,
             ),
           );
@@ -79,11 +77,50 @@ export class Control extends Context.Service<
           ),
         ),
       );
+      // Its answer may get lost, or somebody else has sent it. Only Restate
+      // knows whether a command is still going to read the files.
+      let lost = false;
+      const settled = Effect.gen(function* () {
+        const open = yield* restate.query(
+          "SELECT id FROM sys_invocation_status WHERE target_service_name = 'NodeSettings' AND target_handler_name IN ('start', 'stop', 'apply') AND status != 'completed' LIMIT 1",
+        );
+        if (open.length)
+          return yield* new Refused({
+            status: 409,
+            message:
+              "The node still works on an earlier command. Try again when it is done.",
+          });
+        lost = false;
+      }).pipe(
+        Effect.catchTag("RestateError", () =>
+          lost
+            ? Effect.fail(
+                new Refused({
+                  status: 503,
+                  message:
+                    "An earlier command got no answer and may still run, so nothing was changed. Try again when Restate answers.",
+                }),
+              )
+            : Effect.void,
+        ),
+      );
+      const command = (
+        action: CountyCommand["action"],
+        counties: readonly string[],
+      ) =>
+        ask(action, counties).pipe(
+          Effect.tapError(({ status }) =>
+            Effect.sync(() => (lost ||= status >= 500)),
+          ),
+        );
       const { withPermit } = yield* Semaphore.make(1);
       const scope = yield* Effect.scope;
       const alone = <A, E, R>(work: Effect.Effect<A, E, R>) =>
         Effect.gen(function* () {
-          const fiber = yield* Effect.forkIn(withPermit(work), scope);
+          const fiber = yield* Effect.forkIn(
+            withPermit(Effect.andThen(settled, work)),
+            scope,
+          );
           return yield* Effect.interruptible(Fiber.join(fiber)).pipe(
             Effect.timeoutOrElse({
               duration: "60 seconds",
@@ -99,7 +136,7 @@ export class Control extends Context.Service<
             }),
           );
         });
-      return Control.of({ alone, awake, status: ask("status"), command: ask });
+      return Control.of({ alone, awake, status: ask("status"), command });
     }),
   );
 }

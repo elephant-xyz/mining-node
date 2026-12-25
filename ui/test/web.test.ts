@@ -30,7 +30,7 @@ import { Env } from "../server/env.ts";
 import { Fleet } from "../server/fleet.ts";
 import { History } from "../server/history.ts";
 import { Live } from "../server/live.ts";
-import { Restate } from "../server/restate.ts";
+import { Restate, RestateError } from "../server/restate.ts";
 import { web } from "../server/web.ts";
 
 const CONFIG = "nodeId: n1\nstorage: {provider: filesystem, root: /data}\n";
@@ -479,19 +479,23 @@ test("an export comes back in, file by file", async (t) => {
   ]);
   const both = (await files(two, "preview=true")).json.etag;
   const { rename } = fsPromises;
-  let renames = 0;
-  const full = t.mock.method(
-    fsPromises,
-    "rename",
-    async (from: string, to: string) => {
-      if (++renames === 2) throw Error("ENOSPC");
-      return rename(from, to);
-    },
-  );
-  syncBuiltinESMExports();
-  const failed = await files(two, `names=lake,pinellas&etag=${both}`);
-  full.mock.restore();
-  syncBuiltinESMExports();
+  const failing = async (...at: number[]) => {
+    let renames = 0;
+    const full = t.mock.method(
+      fsPromises,
+      "rename",
+      async (from: string, to: string) => {
+        if (at.includes(++renames)) throw Error("ENOSPC");
+        return rename(from, to);
+      },
+    );
+    syncBuiltinESMExports();
+    const answer = await files(two, `names=lake,pinellas&etag=${both}`);
+    full.mock.restore();
+    syncBuiltinESMExports();
+    return answer;
+  };
+  const failed = await failing(2);
   assert.equal(failed.status, 500);
   assert.equal(text("lake"), "state: FL\n");
   assert.equal(text("pinellas"), PINELLAS);
@@ -500,6 +504,12 @@ test("an export comes back in, file by file", async (t) => {
     "pinellas.yaml",
     "volusia.yaml",
   ]);
+  // Not even that works: the old text stays beside the new one.
+  const { message } = (await failing(2, 3)).json as unknown as Refusal;
+  const [kept] = /\S+\.old/.exec(message)!;
+  assert.equal(readFileSync(kept, "utf8"), "state: FL\n");
+  rmSync(kept);
+  writeFileSync(path("lake"), "state: FL\n");
   const shared = Buffer.from(CONFIG + "publishConcurrency: 2\n");
   const yaml = { "content-type": "application/yaml" };
   const url = "/api/config/import?name=config&";
@@ -519,7 +529,7 @@ test("a command the node is slow to answer is pending, not failed", async () => 
     Restate.of({
       nodeUp: Effect.succeed(true),
       call: () => Effect.never,
-      query: () => Effect.never,
+      query: () => Effect.succeed([]),
     }),
   );
   const fleet = Layer.mock(Fleet, {
@@ -568,4 +578,42 @@ test("only people who may make changes get the texts of errors", async () => {
   assert.match(JSON.stringify(others), /2 fail/);
   assert.doesNotMatch(JSON.stringify(others), /parcel 7/);
   assert.match(JSON.stringify(trusted), /parcel 7.*parcel 7/);
+});
+
+test("nothing changes while a command without an answer may still run", async () => {
+  let open: object[] | null = null;
+  const restate = Layer.succeed(
+    Restate,
+    Restate.of({
+      nodeUp: Effect.succeed(true),
+      call: () =>
+        Effect.fail(new RestateError({ message: "gone", status: null })),
+      query: () =>
+        open
+          ? Effect.succeed(open as never[])
+          : Effect.fail(new RestateError({ message: "gone", status: null })),
+    }),
+  );
+  const fleet = Layer.mock(Fleet, {
+    settings: Effect.succeed({ shared: { nodeId: "n1" }, counties: [] }),
+  });
+  await Effect.gen(function* () {
+    const control = yield* Control;
+    const write = Effect.match(control.alone(Effect.succeed("written")), {
+      onSuccess: (done) => done as string | number,
+      onFailure: ({ status }) => status,
+    });
+    assert.equal(yield* write, "written"); // Files alone do not need Restate.
+    yield* Effect.flip(control.alone(control.command("apply", ["a"])));
+    assert.equal(yield* write, 503);
+    open = [{ id: "inv_1" }];
+    assert.equal(yield* write, 409);
+    open = [];
+    assert.equal(yield* write, "written");
+    open = null;
+    assert.equal(yield* write, "written");
+  }).pipe(
+    Effect.provide(Control.layer.pipe(Layer.provide([restate, fleet]))),
+    Effect.runPromise,
+  );
 });

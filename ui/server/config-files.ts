@@ -1,6 +1,6 @@
 // config.yaml and counties/<name>.yaml: what the operator writes, next to what
 // the node runs on. Saving a file changes nothing until the node applies it.
-import { Context, Effect, Layer, Stream } from "effect";
+import { Context, Effect, identity, Layer, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -161,54 +161,81 @@ export class ConfigFiles extends Context.Service<
               )
             : Effect.succeed(text),
         );
-      // Survives a power cut, and nobody ever sees half a file. All are on the
-      // disk before the first takes its place, and the old ones stay until the
-      // last did, so a full disk changes nothing.
-      const write = (files: { name: string; text: string | null }[]) =>
-        io(async () => {
-          const staged = files.map(({ name, text }) => {
-            const path = pathOf(name);
-            const temporary = `${path}.${randomUUID()}`;
-            return { path, text, temporary, old: `${temporary}.old` };
-          });
-          const folders = new Set(staged.map(({ path }) => dirname(path)));
-          try {
-            for (const folder of folders)
-              await mkdir(folder, { recursive: true, mode: 0o700 });
-            for (const { temporary, text } of staged)
-              if (text !== null)
-                await writeFile(temporary, text, {
-                  flag: "wx",
-                  mode: 0o600,
-                  flush: true,
-                });
-            for (const { path, old } of staged)
-              await link(path, old).catch((e: NodeJS.ErrnoException) => {
-                if (e.code !== "ENOENT") throw e;
-              });
-            const replaced: typeof staged = [];
-            try {
-              for (const file of staged) {
-                if (file.text === null) await rm(file.path, { force: true });
-                else await rename(file.temporary, file.path);
-                replaced.push(file);
-              }
-            } catch (e) {
-              for (const { path, old } of replaced)
-                await rename(old, path).catch(() => rm(path, { force: true }));
-              throw e;
-            }
-          } finally {
-            for (const { temporary, old } of staged) {
-              await rm(temporary, { force: true });
-              await rm(old, { force: true });
-            }
-          }
+      /**
+       * Writes the files so that they survive a power cut and nobody ever sees
+       * half of one. All are on the disk before the first takes its place, and
+       * the old ones stay beside them until `use` is done, so putting them
+       * back needs no space. `use` gets the way back.
+       */
+      const replace = <A>(
+        files: { name: string; text: string }[],
+        use: (undo: Effect.Effect<void, Refused>) => Effect.Effect<A, Refused>,
+      ) => {
+        const staged = files.map(({ name, text }) => {
+          const path = pathOf(name);
+          const fresh = `${path}.${randomUUID()}`;
+          return { path, text, fresh, old: `${fresh}.old`, had: false };
+        });
+        const folders = new Set(staged.map(({ path }) => dirname(path)));
+        const settle = async () => {
           for (const folder of folders) {
             await using handle = await open(folder);
             await handle.sync();
           }
+        };
+        const stage = io(async () => {
+          for (const folder of folders)
+            await mkdir(folder, { recursive: true, mode: 0o700 });
+          for (const { fresh, text } of staged)
+            await writeFile(fresh, text, {
+              flag: "wx",
+              mode: 0o600,
+              flush: true,
+            });
+          for (const file of staged)
+            file.had = await link(file.path, file.old).then(
+              () => true,
+              (e: NodeJS.ErrnoException) => {
+                if (e.code === "ENOENT") return false;
+                throw e;
+              },
+            );
         });
+        const place = io(async () => {
+          for (const { fresh, path } of staged) await rename(fresh, path);
+          await settle();
+        });
+        const undo = io(async () => {
+          const stuck = [];
+          for (const file of staged) {
+            const now = await readFile(file.path, "utf8").catch(() => null);
+            // Not in its place yet, or somebody has edited it since.
+            if (now !== file.text) continue;
+            try {
+              if (file.had) await rename(file.old, file.path);
+              else await rm(file.path);
+            } catch {
+              if (file.had) stuck.push(file.old);
+              file.had = false; // Keep the old text for a person.
+            }
+          }
+          await settle();
+          if (stuck.length)
+            throw Error(
+              `The old settings could not be put back. They are in ${stuck.join(" and ")}.`,
+            );
+        });
+        const tidy = Effect.promise(async () => {
+          for (const { fresh, old, had } of staged)
+            for (const path of had ? [fresh, old] : [fresh])
+              await rm(path, { force: true }).catch(() => {});
+        });
+        return stage.pipe(
+          Effect.andThen(Effect.tapError(place, () => undo)),
+          Effect.andThen(use(undo)),
+          Effect.ensuring(tidy),
+        );
+      };
 
       const applied = fleet.settings.pipe(
         Effect.map(({ shared, counties }) => ({
@@ -246,38 +273,33 @@ export class ConfigFiles extends Context.Service<
 
       /** Writes files and applies them; a refusal puts the old ones back. */
       const put = Effect.fnUntraced(function* (
-        files: { name: string; before: string | null; text: string }[],
+        files: { name: string; text: string }[],
         apply: boolean,
       ) {
         if (apply) yield* control.awake;
-        yield* write(files);
-        if (!apply) return;
-        const restore = Effect.gen(function* () {
-          const written = [];
-          for (const { name, before, text } of files)
-            // Unless somebody has edited it in the meantime.
-            if ((yield* read(name)) === text)
-              written.push({ name, text: before });
-          yield* write(written);
-        });
-        yield* control
-          .command(
-            "apply",
-            files.map((f) => f.name).filter((name) => name !== ""),
-          )
-          .pipe(
-            Effect.tapError(({ status }) =>
-              status < 500 ? restore : Effect.void,
-            ),
-            Effect.mapError((e) =>
-              e.status < 500
-                ? e
-                : new Refused({
-                    ...e,
-                    message: `The file is saved, but it is not certain that it is applied. ${e.message}`,
-                  }),
-            ),
-          );
+        yield* replace(files, (undo) =>
+          apply
+            ? control
+                .command(
+                  "apply",
+                  files.map((f) => f.name).filter((name) => name !== ""),
+                )
+                .pipe(
+                  Effect.tapError(({ status }) =>
+                    status < 500 ? undo : Effect.void,
+                  ),
+                  Effect.mapError((e) =>
+                    e.status < 500
+                      ? e
+                      : new Refused({
+                          ...e,
+                          message: `The file is saved, but it is not certain that it is applied. ${e.message}`,
+                        }),
+                  ),
+                  Effect.asVoid,
+                )
+            : Effect.void,
+        );
       });
       const checkEtag = (now: string | null, etag: string | null | undefined) =>
         now === etag
@@ -387,7 +409,7 @@ export class ConfigFiles extends Context.Service<
               const before = yield* read(name);
               yield* checkEtag(before === null ? null : etagOf(before), etag);
               yield* refuseInvalid(name, text);
-              yield* put([{ name, before, text }], apply);
+              yield* put([{ name, text }], apply);
               return { name, text, etag: etagOf(text) };
             }),
           ),
@@ -448,7 +470,6 @@ export class ConfigFiles extends Context.Service<
                   });
                 files.push({
                   name: county,
-                  before: text,
                   text: edit(
                     text,
                     [...own.values()].map((c) => ({ ...c, path: [...c.path] })),
@@ -462,7 +483,7 @@ export class ConfigFiles extends Context.Service<
           ),
         all,
         import: (files, choice) =>
-          alone(
+          (choice ? alone : identity)(
             Effect.gen(function* () {
               const found = [];
               for (const [name, text] of files) {

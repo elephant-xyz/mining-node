@@ -177,10 +177,20 @@ const Allowed = Schema.fromJsonString(
   Schema.Struct({ allow: Schema.Array(Schema.String) }),
 );
 
-/** Null when Tailscale is off, so nobody can come through it. */
-export const parseSelf = (json: string): Self | null => {
-  if (!json.trim() || /"BackendState": *"(?!Running")/.test(json)) return null;
-  const { TUN, Self: self, User } = Schema.decodeUnknownSync(Status)(json);
+/** Null when Tailscale says that it is off, so nobody can come through it. */
+export const parseSelf = (text: string): Self | null => {
+  if (
+    /"BackendState": *"(?!Running")/.test(text) ||
+    /failed to connect to local tailscaled(?!.*appears to be running)/s.test(
+      text,
+    )
+  )
+    return null;
+  const {
+    TUN,
+    Self: self,
+    User,
+  } = Schema.decodeUnknownSync(Status)(objectIn(text));
   const name = self.DNSName.replace(/\.$/, "").toLowerCase();
   return {
     hosts: [
@@ -191,12 +201,14 @@ export const parseSelf = (json: string): Self | null => {
     tun: TUN !== false,
   };
 };
+/** Tailscale may warn about its version around the answer. */
+const objectIn = (text: string) =>
+  text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
 /** Null for a socket that no peer has. */
 export const parsePeer = (text: string): Peer | null => {
   if (/^peer not found$/m.test(text)) return null;
-  // Tailscale may warn about its version around the answer.
   const { Node: node, UserProfile } = Schema.decodeUnknownSync(Whois)(
-    text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1),
+    objectIn(text),
   );
   return {
     name: node.Name.replace(/\.$/, ""),
@@ -239,7 +251,8 @@ export class Access extends Context.Service<
               env: { TAILSCALE_BE_CLI: "1" },
               extendEnv: true,
             }),
-            { includeStderr: args[0] === "whois" },
+            // What is wrong is only there; the exit code is not looked at.
+            { includeStderr: true },
           )
           .pipe(
             Effect.timeout("3 seconds"),

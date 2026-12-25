@@ -31,11 +31,13 @@ export function ImportFiles() {
   const [found, setFound] = useState<Imported>({ etag: "", files: [] });
   const [chosen, setChosen] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const failed = (e: unknown) =>
-    toast.error("Nothing imported", {
-      description: (e as Refused).message,
+  const failed = (e: unknown) => {
+    const { message, pending } = e as Refused;
+    toast[pending ? "info" : "error"](pending ? "Sent" : "Nothing imported", {
+      description: message,
       duration: 15_000,
     });
+  };
 
   const preview = async (picked: File) => {
     setBusy(true);

@@ -56,9 +56,13 @@ test("a tagged machine belongs to nobody", () => {
     tun: true,
   });
   assert.equal(parseSelf(status({ Tags: ["tag:shared"] }))?.owner, null);
-  // Off, or its program does not run.
+  // Off.
   assert.equal(parseSelf('{"BackendState": "Stopped"}'), null);
-  assert.equal(parseSelf(""), null);
+  const failed = "failed to connect to local tailscaled";
+  assert.equal(parseSelf(`${failed}; it doesn't appear to be running`), null);
+  // It runs but did not answer, which says nothing about its peers.
+  for (const text of ["", "x", `${failed} (which appears to be running)`])
+    assert.throws(() => parseSelf(text));
   assert.equal(
     parsePeer(
       '{"Node":{"Name":"ci.tail1.ts.net.","Tags":["tag:ci"]},"UserProfile":{"LoginName":"tagged-devices"}}',

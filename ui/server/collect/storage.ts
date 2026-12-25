@@ -2,7 +2,7 @@
 // No names or sizes of millions of files are read to keep this current: long
 // folders are counted and sampled, and the old deep ones are read once a day.
 import { Effect, Layer, Schema } from "effect";
-import { statfs } from "node:fs/promises";
+import { stat, statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 import type { Storage, StoragePart } from "../../shared/contract.ts";
 import { Env } from "../env.ts";
@@ -160,9 +160,26 @@ export const storage = Layer.effectDiscard(
     let recorded = 0;
 
     const show = Effect.gen(function* () {
-      const disk = yield* Effect.promise(() => statfs(env.data));
+      const now = yield* settings;
+      const store = now?.shared.storage;
+      // The node stops for the fuller one of its two disks.
+      const disks = yield* Effect.promise(() =>
+        Promise.all(
+          [
+            env.data,
+            ...(store?.provider === "filesystem" ? [store.root] : []),
+          ].map(async (path) => ({
+            id: (await stat(path)).dev,
+            ...(await statfs(path)),
+          })),
+        ),
+      );
+      const disk = disks.reduce((a, b) =>
+        b.bavail * b.bsize < a.bavail * a.bsize ? b : a,
+      );
       const total = disk.blocks * disk.bsize;
       const free = disk.bavail * disk.bsize;
+      const oneDisk = disks.every(({ id }) => id === disk.id);
       const before = live.get("storage");
       if (before && !changed && Math.abs(before.disk.free - free) < VISIBLE)
         return before;
@@ -189,8 +206,9 @@ export const storage = Layer.effectDiscard(
       ];
       const value: Storage = {
         at,
-        disk: { total, free, ...limitsOf((yield* settings)?.shared) },
-        parts: addUp(measured, total - free, at),
+        disk: { total, free, ...limitsOf(now?.shared) },
+        // Across two disks the rest cannot be told.
+        parts: addUp(measured, oneDisk ? total - free : 0, at),
       };
       yield* live.set("storage", value);
       return value;
