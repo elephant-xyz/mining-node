@@ -747,6 +747,115 @@ test("a backfill lists each date once, retries cut-off listings and failed rows,
   assert.equal(n.db.select().from(records).all().length, 5);
 });
 
+/** Lists 2026-12-03, -02 and -01 in vain, so all three wait for a retry. */
+async function threeFailedDays(t: TestContext) {
+  const days: Record<string, string[] | "truncated"> = {
+    "2026-12-03": "truncated",
+    "2026-12-02": "truncated",
+    "2026-12-01": "truncated",
+  };
+  const n = await dated(t, days, { backfill });
+  for (let i = 0; i < 3; i++) await n.advance();
+  n.listed.length = 0;
+  return { ...n, days };
+}
+
+test("the newest due day is retried first, however often it has failed", async (t) => {
+  const n = await threeFailedDays(t);
+  n.h.advanceClock(1000);
+  await n.advance();
+  n.h.advanceClock(2000);
+  await n.advance();
+  await n.advance();
+  await n.advance();
+  assert.deepEqual(n.listed, [
+    "2026-12-03",
+    "2026-12-03",
+    "2026-12-02",
+    "2026-12-01",
+  ]);
+});
+
+test("raising backfill.through parks older failed days, and lowering it brings them back", async (t) => {
+  const days: Record<string, string[] | "truncated"> = {
+    "2026-12-03": ["a"],
+    "2026-12-02": ["b", "c"],
+    "2026-12-01": "truncated",
+  };
+  let ok = false;
+  const n = await dated(t, days, { backfill }, async (row) =>
+    idOf(row) === "c" && !ok ? broken : { ok: true, report: {} },
+  );
+  /** A turn after the operator applied another `through`, and the same `pass`. */
+  const advance = (through: string) => {
+    const own = structuredClone(n.c);
+    own.sources.assessor.backfill!.through = through;
+    n.cfg.counties.pinal = own;
+    return advanceSource(n.h, own, datedPlan, "assessor");
+  };
+  for (let i = 0; i < 3; i++) await n.advance();
+  assert.deepEqual(n.fetched, ["a", "b", "c"]);
+  const before = await n.status();
+  assert.equal(before.error, "Waiting to retry failed preparation");
+  ok = true;
+  days["2026-12-01"] = ["d"];
+  n.h.advanceClock(86400000);
+
+  await advance("2026-12-03");
+  await advance("2026-12-03");
+  assert.deepEqual(n.listed, ["2026-12-03", "2026-12-02", "2026-12-01"]);
+  assert.deepEqual(n.fetched, ["a", "b", "c"]);
+  const parked = await n.status();
+  assert.deepEqual(parked.retries, []);
+  assert.deepEqual(parked.parked, before.retries);
+  // An older release finds them where it left them.
+  const saved = n.db.select().from(sources).get()!.progress;
+  assert.deepEqual(saved.retries, before.retries);
+  assert.equal(parked.error, undefined);
+  assert.equal(afterRound(n.h).goesOn, false);
+
+  await advance("2026-12-01");
+  await advance("2026-12-01");
+  // The rest of the older day, and nothing that was already stored.
+  assert.deepEqual(n.fetched, ["a", "b", "c", "c", "d"]);
+  const done = await n.status();
+  assert.deepEqual(done.retries, []);
+  assert.equal(done.cursor, "2026-11-30");
+  assert.equal(n.db.select().from(records).all().length, 4);
+});
+
+const hopeless = {
+  "holds the site": () => limited(1),
+  "breaks the listing": () => ({ ok: true, report: { count: 1 } }),
+};
+for (const [what, answer] of Object.entries(hopeless))
+  test(`an old day that always ${what} does not keep new days waiting`, async (t) => {
+    const listed: string[] = [];
+    let hold = false;
+    const n = await pinal(t, {
+      source: { list: undefined, pacing, backfill },
+      list: async (args) => {
+        const date = cliFlag(args, "--from");
+        listed.push(date);
+        if (date === "2026-12-03")
+          return hold ? answer() : { ok: false, report: {} };
+        await writeFile(cliFlag(args, "--output-jsonl"), "");
+        return { ok: true, report: { count: 0 } };
+      },
+    });
+    for (let i = 0; i < 4; i++) {
+      await advanceSource(n.h, n.c, datedPlan, "assessor");
+      hold = true;
+      n.h.advanceClock(1000);
+    }
+    assert.deepEqual(listed, [
+      "2026-12-03",
+      "2026-12-03",
+      "2026-12-02",
+      "2026-12-03",
+    ]);
+  });
+
 test("recent days go before the backfill and remember where they got to", async (t) => {
   const n = await dated(
     t,
