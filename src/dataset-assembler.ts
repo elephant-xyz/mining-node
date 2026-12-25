@@ -1187,21 +1187,20 @@ export function datasetAssembler(deps: {
                   return { scratchError: errText(e), consumed };
                 }
 
-                const joined: (typeof records.$inferInsert)[] = [];
-                for (const item of staged) {
-                  await checkOwner();
-                  const { rec } = item;
-                  const identity = {
-                    configCommit: joinedBy,
-                    datasetId,
-                    runId,
-                    recordKey: rec.record_key,
-                  };
-                  let archive: StorageArchiveRef;
-                  if (item.kind === "stored") {
-                    archive = item.archive;
-                  } else {
-                    try {
+                // All at once: each waits for the disk several times.
+                const puts = await Promise.allSettled(
+                  staged.map(async (item) => {
+                    await checkOwner();
+                    const { rec } = item;
+                    const identity = {
+                      configCommit: joinedBy,
+                      datasetId,
+                      runId,
+                      recordKey: rec.record_key,
+                    };
+                    let archive: StorageArchiveRef;
+                    if (item.kind === "stored") archive = item.archive;
+                    else {
                       ({ archive } = await deps.artifacts.putAssembledArchive(
                         { fips: plan.fips, ...identity },
                         item.abs,
@@ -1209,29 +1208,37 @@ export function datasetAssembler(deps: {
                         { consume: true, label: "assembled archive" },
                       ));
                       consumed = true;
-                    } catch (e) {
-                      if (e instanceof StagedArtifactError)
-                        return { scratchError: errText(e), consumed };
-                      if (e instanceof ArtifactIntegrityError)
-                        return { permanentError: errText(e) };
-                      return { storageError: errText(e), consumed };
                     }
-                  }
-                  joined.push({
-                    archiveId: assembledArchiveKey({
-                      fips: plan.fips,
+                    return {
+                      archiveId: assembledArchiveKey({
+                        fips: plan.fips,
+                        ...identity,
+                      }),
+                      kind: "assembled" as const,
                       ...identity,
-                    }),
-                    kind: "assembled",
-                    ...identity,
-                    configCommit: plan.configCommit,
-                    location: archive.location,
-                    sha256: archive.sha256,
-                    bytes: archive.bytes,
-                    registeredAt: storedAt,
-                  });
-                }
+                      configCommit: plan.configCommit,
+                      location: archive.location,
+                      sha256: archive.sha256,
+                      bytes: archive.bytes,
+                      registeredAt: storedAt,
+                    };
+                  }),
+                );
+                const joined = puts.flatMap((put) =>
+                  put.status === "fulfilled" ? [put.value] : [],
+                );
+                // First, so that a lost assignment hides any other failure.
                 await checkOwner();
+                const failed = puts.find((put) => put.status === "rejected");
+                if (failed) {
+                  const e: unknown = failed.reason;
+                  if (e instanceof AssignmentAborted) throw e;
+                  if (e instanceof StagedArtifactError)
+                    return { scratchError: errText(e), consumed };
+                  if (e instanceof ArtifactIntegrityError)
+                    return { permanentError: errText(e) };
+                  return { storageError: errText(e), consumed };
+                }
                 const {
                   rebuildAttempts: _rebuilds,
                   scratchFailed: _scratch,
@@ -1241,49 +1248,52 @@ export function datasetAssembler(deps: {
                   ...rest
                 } = job!;
                 try {
-                  db.transaction((tx) => {
-                    if (!isCurrentVersion(tx, plan.configCommit))
-                      throw new AssignmentAborted("Configuration changed");
-                    // Read again: the county may have got more of them.
-                    const { transforms } = tx
-                      .select({ transforms: datasets.transforms })
-                      .from(datasets)
-                      .where(thisDataset)
-                      .get()!;
-                    for (const record of joined) {
-                      tx.insert(records).values(record).run();
-                      for (const target of transforms)
-                        tx.insert(steps)
-                          .values({
-                            archiveId: record.archiveId,
-                            configCommit: plan.configCommit,
-                            ...buildConsumer(
-                              { kind: "transform", datasetId, ...target },
-                              storedAt,
-                            ),
-                          })
-                          .run();
-                    }
-                    tx.update(datasets)
-                      .set({
-                        job: {
-                          ...rest,
-                          phase: page.eof ? "ack" : "commit",
-                          commitOffset: page.nextByteOffset,
-                          committedRecords:
-                            rest.committedRecords + page.records.length,
+                  db.transaction(
+                    (tx) => {
+                      if (!isCurrentVersion(tx, plan.configCommit))
+                        throw new AssignmentAborted("Configuration changed");
+                      // Read again: the county may have got more of them.
+                      const { transforms } = tx
+                        .select({ transforms: datasets.transforms })
+                        .from(datasets)
+                        .where(thisDataset)
+                        .get()!;
+                      for (const record of joined) {
+                        tx.insert(records).values(record).run();
+                        for (const target of transforms)
+                          tx.insert(steps)
+                            .values({
+                              archiveId: record.archiveId,
+                              configCommit: plan.configCommit,
+                              ...buildConsumer(
+                                { kind: "transform", datasetId, ...target },
+                                storedAt,
+                              ),
+                            })
+                            .run();
+                      }
+                      tx.update(datasets)
+                        .set({
+                          job: {
+                            ...rest,
+                            phase: page.eof ? "ack" : "commit",
+                            commitOffset: page.nextByteOffset,
+                            committedRecords:
+                              rest.committedRecords + page.records.length,
+                            updatedAt: storedAt,
+                          },
                           updatedAt: storedAt,
-                        },
-                        updatedAt: storedAt,
-                        ...(page.eof && {
-                          status: "completed" as const,
-                          lastError: null,
-                          completedAt: storedAt,
-                        }),
-                      })
-                      .where(thisDataset)
-                      .run();
-                  });
+                          ...(page.eof && {
+                            status: "completed" as const,
+                            lastError: null,
+                            completedAt: storedAt,
+                          }),
+                        })
+                        .where(thisDataset)
+                        .run();
+                    },
+                    { behavior: "immediate" },
+                  );
                   // Restate goes on from this page even if a power cut undoes it
                   // here. Its records would be lost once the inputs are deleted.
                   await syncCountyDb(db);

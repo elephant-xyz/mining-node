@@ -49,6 +49,8 @@ export type GarbageCollectionInput = {
   config: GarbageCollectionConfig;
   now?: number;
   loadCounties?: () => Promise<Config["counties"]>;
+  /** Whether the CAR in a shared publisher's folder is complete. */
+  carIntact?: (work: string, cid: string) => Promise<boolean>;
 };
 
 export type GarbageCollectionResult = {
@@ -72,7 +74,7 @@ const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const TRANSFORM_ATTEMPT_RE = new RegExp(`^[sa]-[0-9a-f]{64}-${UUID_RE}$`, "i");
 const MATERIALIZE_TMP_RE = new RegExp(`^\\.materialize-${UUID_RE}$`, "i");
 const CAR_TEMP_RE = new RegExp(
-  `^\\.(?:(?:download|tmp)-${UUID_RE}\\.car|validate-${UUID_RE}\\.csv|retired-${UUID_RE}\\.tmp)$`,
+  `^\\.(?:(?:download|tmp)-${UUID_RE}\\.car(?:\\.zst)?|validate-${UUID_RE}\\.csv|retired-${UUID_RE}\\.tmp)$`,
   "i",
 );
 const LOCK_TMP_RE = new RegExp(`^\\.lock\\.${UUID_RE}$`, "i");
@@ -154,6 +156,7 @@ type SweepCtx = {
   now: number;
   result: GarbageCollectionResult;
   loadCounties?: () => Promise<Config["counties"]>;
+  carIntact?: (work: string, cid: string) => Promise<boolean>;
 };
 
 function emptyResult(): GarbageCollectionResult {
@@ -593,8 +596,8 @@ type CatalogAdoptionSnapshot = {
   adopted: NonNullable<CatalogLegacyAdoption["adopted"]>;
   parsed: ParsedAdoptedSource;
   legacyRecords: Map<string, CatalogLegacyRecordRow>;
-  // Published records are in a CAR then, and their copies may be gone.
-  hasCompactedBuild: boolean;
+  // The CAR that has the published records whose copies are gone.
+  compactedCid?: string;
 };
 
 function isProtectedByLegacyConfig(
@@ -705,13 +708,14 @@ async function readCatalogAdoption(
     db = new DatabaseSync(location, { readOnly: true, timeout: 5000 });
     const meta = db
       .prepare(
-        `SELECT schema_version, legacy_adoption_json, op_json
+        `SELECT schema_version, legacy_adoption_json, last_json, op_json
          FROM meta WHERE id = 1`,
       )
       .get() as
       | {
           schema_version: number;
           legacy_adoption_json: string | null;
+          last_json: string | null;
           op_json: string | null;
         }
       | undefined;
@@ -777,20 +781,21 @@ async function readCatalogAdoption(
       });
     }
 
-    const hasCompactedBuild =
-      meta.schema_version === NEWEST_CAR_VERSION ||
-      Boolean(
-        db
-          .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
-          )
-          .get() &&
-        db
-          .prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1")
-          .get(),
-      );
+    let compactedCid: string | undefined;
+    if (meta.schema_version === NEWEST_CAR_VERSION)
+      compactedCid = db.prepare("SELECT cid FROM newest_car").get()
+        ?.cid as string;
+    else if (
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'car_builds' LIMIT 1",
+        )
+        .get() &&
+      db.prepare("SELECT 1 FROM car_builds WHERE compacted = 1 LIMIT 1").get()
+    )
+      compactedCid = JSON.parse(meta.last_json ?? "null")?.cid;
 
-    return { adopted: a, parsed, legacyRecords, hasCompactedBuild };
+    return { adopted: a, parsed, legacyRecords, compactedCid };
   } catch {
     return null;
   } finally {
@@ -805,9 +810,10 @@ async function verifyCatalogLegacyRecords(
   dataRoot: string,
   snap: CatalogAdoptionSnapshot,
   verifyHash: boolean,
-): Promise<boolean> {
+): Promise<false | "zips" | "car"> {
   if (snap.legacyRecords.size < snap.adopted.recordCount) return false;
-  if (snap.legacyRecords.size === 0) return true;
+  let proof: "zips" | "car" = "zips";
+  if (snap.legacyRecords.size === 0) return proof;
 
   const lvDir = join(sharedDir, "legacy-validated");
   const lvStat = await safeLstat(lvDir).catch(() => null);
@@ -831,11 +837,13 @@ async function verifyCatalogLegacyRecords(
         ).catch(() => null);
         if (!actual || actual.sha256 !== rec.sha256) return false;
       }
-    } else if (!rec.isPublished || !snap.hasCompactedBuild) {
+    } else if (rec.isPublished && snap.compactedCid) {
+      proof = "car";
+    } else {
       return false;
     }
   }
-  return true;
+  return proof;
 }
 
 async function verifyCanonicalLegacyTarget(
@@ -1099,7 +1107,7 @@ async function scanAdoptedLegacy(
   for (const { fips, group, sharedDir, snap } of claims) {
     const { parsed, adopted } = snap;
     const bucketItems: DirDeleteUnit[] = [];
-    let catalogVerified: boolean | undefined;
+    let catalogVerified: false | "zips" | "car" | undefined;
     const checkCatalog = async () => {
       catalogVerified ??= await verifyCatalogLegacyRecords(
         sharedDir,
@@ -1604,17 +1612,14 @@ async function deleteAdoptedLegacyDir(
       releases.push(acquired.release);
     }
 
-    // Verify recovery by SHA-256 (or completed compaction) under locks before removing the legacy copy.
-    if (
-      !(await verifyCatalogLegacyRecords(
-        check.sharedDir,
-        ctx.dataRoot,
-        snap,
-        true,
-      ))
-    ) {
-      return { status: "unsafe", bytes: 0 };
-    }
+    // Verify recovery by SHA-256 under locks before removing the legacy copy.
+    const proof = await verifyCatalogLegacyRecords(
+      check.sharedDir,
+      ctx.dataRoot,
+      snap,
+      true,
+    );
+    if (!proof) return { status: "unsafe", bytes: 0 };
     const inspected = await inspectAdoptedTarget(
       targetPath,
       check.kind,
@@ -1624,6 +1629,15 @@ async function deleteAdoptedLegacyDir(
       initialDirMtimes,
     );
     if (inspected.status !== "ready") return { status: "unsafe", bytes: 0 };
+
+    // Some records are only here and in the CAR. It is read last, because that
+    // can take long.
+    if (
+      proof === "car" &&
+      !(await ctx.carIntact?.(check.sharedDir, snap.compactedCid!))
+    ) {
+      return { status: "unsafe", bytes: 0 };
+    }
 
     // Re-check active config immediately before rm to minimize TOCTOU against a legacy rollback.
     const latestCounties = await ctx.loadCounties().catch(() => null);
@@ -1843,6 +1857,7 @@ export async function collectGarbage({
   config,
   now = Date.now(),
   loadCounties,
+  carIntact,
 }: GarbageCollectionInput): Promise<GarbageCollectionResult> {
   validateConfig(config, now);
   if (!config.enabled) return emptyResult();
@@ -1869,6 +1884,7 @@ export async function collectGarbage({
     now,
     result: emptyResult(),
     loadCounties,
+    carIntact,
   };
 
   const data = { ...ctx, root: resolvedRoot };

@@ -987,6 +987,77 @@ test("an existing Atlas group supplies the first baseline when adoption is autho
   );
 });
 
+test("a group named for replacement is replaced without its records, and only that exact CID", async (t) => {
+  const { atlas, cfg, car, dir, inputs, seed, run } = await makePublisher(t);
+  const publish = cfg.counties.pinal.publish!;
+  publish.carBaseline = { gateway: "https://127.0.0.1:1" };
+  const list = (cid: string) =>
+    atlas.pages.set("counties/AZ/pinal.json", {
+      county: "pinal",
+      state: "AZ",
+      fips: "04021",
+      groups: { county: { cid, schema: "schema", tables: "tables" } },
+    });
+  list("bagunewer");
+  await seed("200", "200=new");
+  publish.replaceGroups = { County: "baguold" };
+  for (const allowReplace of [false, true]) {
+    publish.allowReplace = allowReplace;
+    const refused = await run();
+    assert.equal(refused.stage, "blocked");
+    assert.match(refused.error!, /lists bagunewer.*names baguold/);
+  }
+  publish.allowReplace = false;
+  assert.deepEqual(inputs, []);
+
+  list("baguold");
+  // The operator withdraws the setting during the last look at Atlas.
+  const page = atlas.atlas.page;
+  let reads = 0;
+  atlas.atlas.page = async (...args) => {
+    if (++reads === 2) delete publish.replaceGroups;
+    return page(...args);
+  };
+  await run();
+  assert.equal(reads, 2);
+  assert.equal(atlas.proposals.length, 0);
+  atlas.atlas.page = page;
+  publish.replaceGroups = { County: "baguold" };
+
+  const first = await run();
+  assert.equal(first.stage, "published", first.error);
+  assert.equal(await car(), "200=new");
+  assert.match(atlas.proposals.at(-1)!.body, /replaces \| `baguold`/);
+  assert.equal(atlas.proposals.at(-1)!.replaces, "baguold");
+
+  // The proposal is still open, so Atlas still lists the old group.
+  await seed("300", "300=later");
+  const second = await run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await car(), "200=new,300=later");
+
+  // This CAR lacks the old records, so only the exact name lets it replace them.
+  delete publish.replaceGroups;
+  publish.allowReplace = true;
+  await seed("400", "400=last");
+  const unnamed = await run();
+  assert.equal(unnamed.stage, "blocked");
+  assert.match(unnamed.error!, /records are not in this node's newest CAR/);
+
+  publish.replaceGroups = { County: "baguold" };
+  publish.allowReplace = false;
+  const third = await run();
+  assert.equal(third.stage, "published", third.error);
+  atlas.setPrStatus(third.pending!.pr, "merged");
+  await seed("500", "500=after");
+  const after = await run();
+  assert.equal(after.stage, "published", after.error);
+  assert.equal(
+    await readCar(dir, after.pending!.cid),
+    "200=new,300=later,400=last,500=after",
+  );
+});
+
 test("retiring old CARs waits for verification of the current Atlas root even on idle passes", async (t) => {
   const { seed, run, atlas, dir, cfg } = await makePublisher(t);
   cfg.counties.pinal.publish!.carBaseline = { gateway: "https://127.0.0.1:1" };
@@ -3042,4 +3113,72 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   // Idle compact (no pending PR, no catalog) never constructs atlasClient either.
   h.stores.get(id)!.set("status", { ...first, pending: undefined });
   await h.invoke(...pub, "compact", {});
+});
+
+test("an uploaded CAR stays packed between builds, once the release has run for an hour", async (t) => {
+  const p = await makePublisher(t);
+  const big = (key: string) => key + "=" + "value".repeat(100_000);
+  const cars = async () =>
+    (await readdir(join(p.dir, "cars")))
+      .filter((n) => !n.startsWith("."))
+      .map((n) => n.replace(/\.[0-9a-f]{64}\.car\.zst$/, ".packed"));
+  await p.seed("100", big("100"));
+  const first = (await p.run()).pending!;
+
+  // The node may still return to the release before this one.
+  let uptime = 3599;
+  t.mock.method(process, "uptime", () => uptime);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  uptime = 3600;
+  const releases = join(p.root, "releases");
+  await mkdir(releases);
+  await writeFile(join(releases, "pending"), "0.1.999");
+  process.env.MINING_RELEASES = releases;
+  t.after(() => delete process.env.MINING_RELEASES);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  await rm(join(releases, "pending"));
+
+  Object.assign(p.cfg, { garbageCollection: { packCars: false } });
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  Reflect.deleteProperty(p.cfg, "garbageCollection");
+
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+  assert.ok(!existsSync(join(p.dir, "out", "pinal-county.car")));
+
+  // The merge is taken over without unpacking anything.
+  p.atlas.setPrStatus(first.pr, "merged");
+  const merged = await p.compact();
+  assert.equal(merged.last?.cid, first.cid);
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+
+  // A build that dies has unpacked its base. The next one goes on from there.
+  await p.seed("200", big("200"));
+  p.faults.crashAt = "hash+";
+  await p.run();
+  assert.deepEqual(await cars(), [first.cid + ".car"]);
+  await p.compact();
+  assert.deepEqual(await cars(), [first.cid + ".packed"]);
+  delete p.faults.crashAt;
+
+  const second = await p.run();
+  assert.equal(second.stage, "published", second.error);
+  assert.equal(await p.car(), big("100") + "," + big("200"));
+  p.atlas.setPrStatus(second.pending!.pr, "merged");
+  await p.compact();
+  assert.deepEqual(await cars(), [second.pending!.cid + ".packed"]);
+});
+
+test("a CAR whose upload failed is not packed", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=" + "value".repeat(100_000));
+  p.network.offline = true;
+  const failed = await p.run();
+  assert.ok(failed.error);
+  t.mock.method(process, "uptime", () => 9999);
+  await p.compact();
+  assert.deepEqual(await carNames(p.dir), [failed.lastBuild!.cid]);
 });

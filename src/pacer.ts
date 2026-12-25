@@ -357,9 +357,9 @@ type LocalSiteEntry = {
  * In-process site pacer that runs the same pure `permit()` / `report()` state
  * machine in memory on the happy path and writes through to Restate `SitePacer`
  * only for durable transitions (challenges, 403/429/503 cooldowns, and each
- * request counted against a configured `dailyCap`). Every request of the node
- * goes through one instance: the `SitePacer/acquire` handler cannot see the
- * slots taken here, and stays only because handlers are never removed.
+ * request counted against a `dailyCap` that can be reached). Every request of
+ * the node goes through one instance: the `SitePacer/acquire` handler cannot see
+ * the slots taken here, and stays only because handlers are never removed.
  */
 export function createLocalPacer(ingress: string, refreshMs = 2_000) {
   const starts = new Map<string, Promise<number>>();
@@ -568,8 +568,10 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
               // challenge can arrive during the call.
               // ponytail: a request stopped that way can still use up one of the
               // day's quota; add a refund to SitePacer/sync if that matters.
+              // The largest number means no cap. Saving takes 150 ms or more on
+              // a busy node, and the site's next request waits for it.
               if (
-                c.pacing.dailyCap !== undefined &&
+                (c.pacing.dailyCap ?? Infinity) < Number.MAX_SAFE_INTEGER &&
                 !(provider && provider.next > now)
               ) {
                 const { state, id } = decide(structuredClone(entry.state));

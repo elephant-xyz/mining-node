@@ -2,6 +2,8 @@ import { publicationStorage } from "./build-space.ts";
 import {
   downloadBaseline,
   localBaseline,
+  packCar,
+  packedCarIntact,
   lstatOrNull,
   protectOutput,
   discardFailedBuild,
@@ -10,6 +12,7 @@ import {
   pruneCars,
   recordsIn,
 } from "./car-cache.ts";
+import { cachedCid } from "./pack-car.ts";
 import { createHash } from "node:crypto";
 import {
   copyFile,
@@ -480,6 +483,12 @@ export function countOutputs(
   return (last ?? -1) + 1;
 }
 
+/** Unless a change of the configuration has just taken them: `listDb` throws. */
+function lostOutputs(listDb: () => CountyDb, message: string) {
+  listDb();
+  return new Blocked(message);
+}
+
 /**
  * Counts the outputs. A county database that lost some gives their positions
  * to other ones, which the cursor would skip for good. So every planned output
@@ -497,7 +506,8 @@ async function countKeptOutputs(
   const listed = outputsOf(group, plan.configCommit);
   const total = countOutputs(listDb(), group, plan.configCommit);
   if (total < pinCursor)
-    throw new Blocked(
+    throw lostOutputs(
+      listDb,
       `The county database has ${total} outputs of ${group}, but ${pinCursor} were already taken from it; restore its latest copy`,
     );
   for (let from = 0; from < pinCursor; from += INGEST_PAGE_SIZE) {
@@ -515,7 +525,8 @@ async function countKeptOutputs(
       .where(and(listed, positions(from, to)))
       .all();
     if (page.length !== to - from)
-      throw new Blocked(
+      throw lostOutputs(
+        listDb,
         `The county database is missing outputs of ${group} before ${pinCursor}; restore its latest copy`,
       );
     for (const { position, slotId, workId, ...producer } of page) {
@@ -530,7 +541,8 @@ async function countKeptOutputs(
         WHERE ${listed} AND ${eq(publications.slotId, slotId)}
           AND ${positions(position + 1, pinCursor)}`);
       if (!later)
-        throw new Blocked(
+        throw lostOutputs(
+          listDb,
           `The county database lost outputs of ${group}: number ${position} was not taken, but the cursor is at ${pinCursor}; restore its latest copy`,
         );
     }
@@ -561,14 +573,14 @@ export const countRedone = (
     .sync();
 
 function readOutputs(
-  db: CountyDb,
+  listDb: () => CountyDb,
   county: CanonicalCounty,
   group: string,
   configCommit: string,
   from: number,
   to: number,
 ): CatalogWork[] {
-  const rows = db
+  const rows = listDb()
     .select()
     .from(publications)
     .where(and(outputsOf(group, configCommit), positions(from, to)))
@@ -576,7 +588,8 @@ function readOutputs(
     .all();
   // The cursor counts positions, so going past a gap would lose an output.
   if (rows.length !== to - from)
-    throw new Blocked(
+    throw lostOutputs(
+      listDb,
       `Expected outputs ${from} to ${to - 1} of ${group}, found ${rows.length}`,
     );
   return rows.map((row) => ({
@@ -725,9 +738,12 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   limitUpload?: LimitUpload;
+  /** Not while the node may still return to a release that cannot unpack. */
+  mayPackCars?: () => boolean;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
+  let packing = false;
   const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     deps.limitPublish ? deps.limitPublish(fn) : fn();
   const runUploadLimited: LimitUpload = (car, fn) =>
@@ -799,20 +815,34 @@ export function sharedPublisher(deps: {
     return { ok: true, assignment: { ...match, plan } };
   }
 
-  // A verification draft writes a fresh branch, leaving the existing group
-  // and any production proposal untouched.
-  function canStageOverExistingGroup(live: Omit<FencedAssignment, "plan">) {
-    return (
-      live.publish.allowReplace || live.publish.verificationId !== undefined
-    );
-  }
+  const namedForReplacement = (a: Omit<FencedAssignment, "plan">) =>
+    a.publish.replaceGroups?.[a.publicationGroup];
 
-  function foreignCidBlocked(
-    county: CanonicalCounty,
-    gKey: string,
+  /** Whether `foreignCid` goes without its records. Throws if it must stay. */
+  function replacesForeignCid(
+    live: Omit<FencedAssignment, "plan">,
     foreignCid: string,
+    dryRun: boolean,
   ) {
-    return `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`;
+    const { county, groupKey: gKey, publish } = live;
+    const named = namedForReplacement(live);
+    if (named) {
+      if (named === foreignCid) return true;
+      throw new Blocked(
+        `${county.state}/${county.county} lists ${foreignCid} as its ${gKey} group, but publish.replaceGroups names ${named}; check the records of the listed group first`,
+      );
+    }
+    // A verification draft writes a fresh branch, leaving the existing group
+    // and any production proposal untouched.
+    if (
+      !dryRun &&
+      !publish.allowReplace &&
+      publish.verificationId === undefined
+    )
+      throw new Blocked(
+        `${county.state}/${county.county} already publishes a ${gKey} group (${foreignCid}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
+      );
+    return false;
   }
 
   async function verifyBeforeSideEffect(
@@ -840,13 +870,11 @@ export function sharedPublisher(deps: {
       live.publish.carBaseline?.gateway !==
         assignment.publish.carBaseline?.gateway ||
       live.publish.verificationId !== assignment.publish.verificationId ||
+      namedForReplacement(live) !== namedForReplacement(assignment) ||
       (requireLive && live.publish.dryRun)
     )
       throw new AssignmentAborted("Assignment or publish settings changed");
-    if (requireLive && foreignCid && !canStageOverExistingGroup(live))
-      throw new Blocked(
-        foreignCidBlocked(assignment.county, assignment.groupKey, foreignCid),
-      );
+    if (requireLive && foreignCid) replacesForeignCid(live, foreignCid, false);
     return live;
   }
 
@@ -1167,6 +1195,10 @@ export function sharedPublisher(deps: {
     const identity = plan.publicationIdentities?.[assignment.publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
+    const isCached = async (cid: string) =>
+      (await listDir(join(work, "cars"))).some(
+        (name) => cachedCid(name) === cid,
+      );
     const builds = catalog.carBuilds(
       identity && JSON.stringify([publish.atlasRepo, key, identity]),
     );
@@ -1203,7 +1235,7 @@ export function sharedPublisher(deps: {
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
         catalog.changedInputs() > 0 &&
-        (await lstatOrNull(join(work, "cars", s.lastBuild.cid + ".car")))
+        (await isCached(s.lastBuild.cid))
       )
         throw new Blocked(
           "Publisher catalog lost latest build CAR tracked by Restate; restore work directory before continuing",
@@ -1223,13 +1255,20 @@ export function sharedPublisher(deps: {
         key,
         now,
         async () => {
+          // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
+          if (
+            !base &&
+            !catalog.hasTakenZips() &&
+            (await packedCarIntact(work, newest.cid))
+          )
+            return true;
           if (!base) {
             const { cli } = await deps.resolve();
             const path = await localBaseline(
               work,
               newest.cid,
               pinnedCli(cli, plan.configCommit),
-              recovery.previousOutput,
+              recovery,
             );
             if (path) base = { cid: newest.cid, path };
           }
@@ -1249,9 +1288,10 @@ export function sharedPublisher(deps: {
 
       if (
         !last &&
-        (await listDir(join(work, "cars"))).some(
-          (name) => name.endsWith(".car") && !keep.has(name.slice(0, -4)),
-        )
+        (await listDir(join(work, "cars"))).some((name) => {
+          const cid = cachedCid(name);
+          return cid && !keep.has(cid);
+        })
       ) {
         const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
         const cid = head?.groups?.[gKey]?.cid;
@@ -1266,27 +1306,21 @@ export function sharedPublisher(deps: {
             (await deps.resolve()).cli,
             plan.configCommit,
           );
-          const path = download
-            ? await requireBaseline(
-                work,
-                last.cid,
-                pinned,
-                publish.carBaseline?.gateway,
-                recovery,
-              )
-            : await localBaseline(
-                work,
-                last.cid,
-                pinned,
-                recovery.previousOutput,
-              );
+          const intact = !download && (await packedCarIntact(work, last.cid));
+          const path = intact
+            ? null
+            : download
+              ? await requireBaseline(
+                  work,
+                  last.cid,
+                  pinned,
+                  publish.carBaseline?.gateway,
+                  recovery,
+                )
+              : await localBaseline(work, last.cid, pinned, recovery);
           // A missing live CAR is already protected by CID. A damaged
           // cache still warrants suspending deletion until repaired.
-          if (
-            !path &&
-            (await listDir(join(work, "cars"))).includes(last.cid + ".car")
-          )
-            return false;
+          if (!path && !intact && (await isCached(last.cid))) return false;
           const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
           if (head?.groups?.[gKey]?.cid !== last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
@@ -1465,8 +1499,8 @@ export function sharedPublisher(deps: {
         work,
         expectedProgress(s),
         verificationSubset,
-        (catalog) =>
-          cleanupCatalog({
+        async (catalog) => {
+          const { recovery } = await cleanupCatalog({
             catalog,
             s,
             assignment,
@@ -1475,7 +1509,31 @@ export function sharedPublisher(deps: {
             key: ctx.key,
             now,
             effectiveDryRun: false,
-          }),
+          });
+          if (packing) return;
+          packing = true;
+          try {
+            for (const name of await listDir(join(work, "cars"))) {
+              const cid = cachedCid(name);
+              // Until its upload is confirmed, a CAR is needed as it is.
+              if (!cid || !name.endsWith(".car") || !catalog.hasCid(cid))
+                continue;
+              await checkCleanup(assignment);
+              if (!garbageCollectionConfig(await deps.load()).packCars) return;
+              if (!deps.mayPackCars?.()) return;
+              const { cli } = await deps.resolve();
+              await packCar(
+                work,
+                cid,
+                recovery.previousOutput,
+                pinnedCli(cli, plan.configCommit),
+                ctx.request?.()?.attemptCompletedSignal,
+              );
+            }
+          } finally {
+            packing = false;
+          }
+        },
       );
       return { ok: true as const };
     });
@@ -2015,9 +2073,9 @@ export function sharedPublisher(deps: {
       pageOffset: number,
       targetOffset: number,
     ) => {
-      const db = listDb();
+      const db = deps.countyDbs.get(fips);
       const page = readOutputs(
-        db,
+        listDb,
         county,
         publicationGroup,
         plan.configCommit,
@@ -2291,8 +2349,9 @@ export function sharedPublisher(deps: {
 
           const foreign =
             publishedCid && !catalog.hasCid(publishedCid) ? publishedCid : null;
-          if (foreign && !canStageOverExistingGroup(live) && !effectiveDryRun)
-            throw new Blocked(foreignCidBlocked(county, gKey, foreign));
+          const replaced =
+            foreign !== null &&
+            replacesForeignCid(live, foreign, effectiveDryRun);
 
           const newest = catalog.newestCar();
           // A CID that this node uploaded once can still be from before the
@@ -2300,6 +2359,7 @@ export function sharedPublisher(deps: {
           if (
             newest &&
             publishedCid &&
+            !replaced &&
             ![
               newest.cid,
               newest.atlasCid,
@@ -2322,7 +2382,8 @@ export function sharedPublisher(deps: {
           // On an authorized takeover the live Atlas root is the only baseline.
           // Subset verification has its own isolated record set.
           const baseCid =
-            meta.last?.cid ?? (!verificationSubset ? publishedCid : undefined);
+            meta.last?.cid ??
+            (!verificationSubset && !replaced ? publishedCid : undefined);
           const out = join(work, "out");
           const groupDir = join(work, "group");
           const previous = s.lastBuild;
@@ -2355,7 +2416,7 @@ export function sharedPublisher(deps: {
               ) {
                 const db = listDb();
                 for (const entry of readOutputs(
-                  db,
+                  listDb,
                   county,
                   publicationGroup,
                   plan.configCommit,
@@ -2630,12 +2691,7 @@ export function sharedPublisher(deps: {
           }
           const startCid = newest?.cid ?? (identity ? baseCid : undefined);
           if (startCid && base?.cid !== startCid) {
-            const path = await localBaseline(
-              work,
-              startCid,
-              pinned,
-              recovery.previousOutput,
-            );
+            const path = await localBaseline(work, startCid, pinned, recovery);
             if (!path && newest && !catalog.hasCid(startCid))
               throw new Blocked(
                 `The newest CAR cars/${startCid}.car is missing or damaged and was never uploaded. Restore it from a backup; it has records that are nowhere else.`,
@@ -2770,7 +2826,8 @@ export function sharedPublisher(deps: {
                 {
                   cid: entry.cid,
                   records: records!,
-                  atlasCid: publishedCid ?? null,
+                  // Without its records, only the named CID may be replaced.
+                  atlasCid: replaced ? null : (publishedCid ?? null),
                 },
                 {
                   snapshotHash: summary.snapshotHash,
@@ -3124,7 +3181,6 @@ export function sharedPublisher(deps: {
         return { ok: true as const, action, ...result };
       }
 
-      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       if (identity) {
         const current = await atlas.page(publish.atlasRepo, atlasPath);
         if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
@@ -3132,11 +3188,13 @@ export function sharedPublisher(deps: {
             "Atlas baseline changed during upload; rebuild before proposing",
           );
       }
+      await verifyBeforeSideEffect(assignment, true, ready.foreign);
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
         branch: `mining-node/${gKey}-${county.state.toLowerCase()}-${county.county}`,
         path: ready.atlasPath,
         group: gKey,
+        replaces: ready.foreign ?? undefined,
         content: ready.updatedContent,
         title: ready.title,
         body: ready.body,

@@ -8,7 +8,9 @@
 // A crash can stop this anywhere: running it again finishes it. Each source and
 // each joined dataset moves its own row last, since that row tells which
 // version to continue from.
-import { setImmediate as breathe, setTimeout } from "node:timers/promises";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { isMainThread, Worker, workerData } from "node:worker_threads";
 import {
   and,
   eq,
@@ -32,6 +34,7 @@ import {
   countyMigrated,
   openCountyDb,
   syncCountyDb,
+  threadsMayWrite,
   type CountyDb,
   type CountyDbs,
 } from "./county-db.ts";
@@ -53,7 +56,7 @@ import {
   type ArchiveConsumer,
 } from "./input-state.ts";
 
-/** Rows per transaction: the node stands still while one runs. */
+/** Rows per transaction: other writers of the county wait while one runs. */
 const CHUNK = 250;
 
 // Several versions can hold the same record. One of them goes on, the others
@@ -88,10 +91,13 @@ function versionsOf(
 
 type Move = { db: CountyDb; to: string; now: number; chunk: number };
 
+type SwitchInput = { root: string; plan: CountyPlan; previous?: CountyPlan };
+
 /**
- * Switches counties in the background, since a large one takes minutes. Ask
- * again with the same plan until it answers true; a failure is thrown once and
- * the next call starts over.
+ * Switches counties in the background, since a large one takes minutes. Each
+ * has a thread of its own, or the downloads of all counties would wait for it.
+ * Ask again with the same plan until it answers true; a failure is thrown once
+ * and the next call starts over.
  */
 export function configSwitcher(root: string) {
   const switching = new Map<string, { plan: string; done: Promise<true> }>();
@@ -120,14 +126,33 @@ export function configSwitcher(root: string) {
       await earlier?.catch(() => {});
       const db = openCountyDb(root, fips);
       try {
-        await adoptConfig(db, plan, previous);
-        return true;
+        // Starting a thread takes longer than moving a few rows.
+        const isSmall = [records, requests].every(
+          (t) => lastRow(db, t) <= CHUNK,
+        );
+        if (isSmall || !threadsMayWrite()) {
+          await adoptConfig(db, plan, previous);
+          return true;
+        }
       } finally {
         db.$client.close();
       }
+      const switchCounty: SwitchInput = { root, plan, previous };
+      const worker = new Worker(new URL(import.meta.url), {
+        workerData: { switchCounty },
+      });
+      const [code] = await once(worker, "exit");
+      if (code) throw Error("The switch was stopped");
+      return true;
     }
   };
 }
+
+const lastRow = (db: CountyDb, table: typeof records | typeof requests) =>
+  db
+    .select({ rowid: sql`max(rowid)`.mapWith(Number) })
+    .from(table)
+    .get()!.rowid;
 
 /** Whether a county's work can still be under several versions. */
 export function neverAdopted(
@@ -174,7 +199,13 @@ async function inChunks(
   { db }: Move,
   work: (tx: Tx) => { done: boolean },
 ): Promise<void> {
-  while (!db.transaction(work, { behavior: "immediate" }).done) await breathe();
+  for (;;) {
+    const start = performance.now();
+    if (db.transaction(work, { behavior: "immediate" }).done) return;
+    // The main thread stands still while it waits for the lock, so leave the
+    // lock free for as long as it was held.
+    await setTimeout(performance.now() - start);
+  }
 }
 
 /** The row to continue from: a move already finished, or the version in use. */
@@ -290,10 +321,7 @@ async function moveRecords(
     (a, b) => Number(b === from) - Number(a === from),
   );
   for (const version of versions) {
-    const { end } = db
-      .select({ end: sql`max(rowid)`.mapWith(Number) })
-      .from(records)
-      .get()!;
+    const end = lastRow(db, records);
     // In the order they were stored, which reads the disk least.
     let start = 0;
     await inChunks(move, (tx) => {
@@ -704,4 +732,14 @@ async function moveOutputs(
           WHERE ${publications}.rowid = moved.value`);
       }
     });
+}
+
+if (!isMainThread && workerData?.switchCounty) {
+  const { root, plan, previous }: SwitchInput = workerData.switchCounty;
+  const db = openCountyDb(root, plan.fips);
+  try {
+    await adoptConfig(db, plan, previous);
+  } finally {
+    db.$client.close();
+  }
 }

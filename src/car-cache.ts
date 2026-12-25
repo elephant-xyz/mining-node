@@ -1,5 +1,6 @@
 // Durable content-addressed CAR cache under <work>/cars/<cid>.car.
 // All exported operations must run under the caller's publisher lock.
+import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import {
@@ -9,14 +10,32 @@ import {
   open,
   readdir,
   rename,
-  statfs,
   unlink,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { zstdCompress } from "node:zlib";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
-import { readJson, short, writeJson, type Cli } from "./mortgage-publish.ts";
+import {
+  cachedCid,
+  DamagedCar,
+  freeDiskBytes,
+  NoRoom,
+  PACK_MIN_FREE_BYTES,
+  packedCars,
+  readPacked,
+} from "./pack-car.ts";
+import {
+  NoSpace,
+  throwIfNoSpace,
+  readJson,
+  short,
+  writeJson,
+  type Cli,
+} from "./mortgage-publish.ts";
 
 const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MS_PER_DAY = 86_400_000;
@@ -88,6 +107,7 @@ async function validateCar(
       "--output-csv",
       csv,
     ]);
+    throwIfNoSpace(res.report);
     const report = res.report as {
       error?: string;
       valid?: boolean;
@@ -242,9 +262,182 @@ function gatewayUrl(gateway: string, cid: string): URL {
   return url;
 }
 
-async function freeDiskBytes(dir: string): Promise<number> {
-  const st = await statfs(dir);
-  return st.bavail * st.bsize;
+/** The size of a compressed copy, judged by a few samples. */
+async function packedSize(path: string, size: number): Promise<number> {
+  const file = await open(path);
+  try {
+    let read = 0;
+    let packed = 0;
+    for (let i = 0; i < 8; i++) {
+      const sample = Buffer.alloc(Math.min(1024 * 1024, size));
+      const at = Math.floor(((size - sample.length) * i) / 7);
+      const { bytesRead } = await file.read(sample, 0, sample.length, at);
+      read += bytesRead;
+      packed += (await promisify(zstdCompress)(sample.subarray(0, bytesRead)))
+        .length;
+    }
+    return (packed / read) * size;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Returns the hash of the CAR that the copy was checked against. */
+async function runPack(car: string, to: string, signal?: AbortSignal) {
+  const child = fork(
+    fileURLToPath(new URL("./pack-car.ts", import.meta.url)),
+    ["pack", car, to],
+    { signal, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+  );
+  let sha256: string | undefined;
+  let stderr = "";
+  await new Promise<void>((resolve, reject) => {
+    // Once it runs, wait for its end: until then it can still write.
+    child.on("error", (error) => {
+      stderr += String(error);
+      if (!child.pid) reject(error);
+    });
+    child.on("close", () => resolve());
+    child.on("message", (message) => (sha256 = String(message)));
+    child.stderr?.on("data", (chunk) => (stderr += chunk));
+  });
+  if (!sha256) throw new Error(`Packing ${car} failed: ${stderr}`);
+  return sha256;
+}
+
+/**
+ * Replaces a cached CAR by a compressed copy, once that copy is on the disk and
+ * has given the same bytes back. `localBaseline` unpacks it when a build needs
+ * it. A CAR that would stay almost as large, like the PDFs of mortgages, or
+ * whose copy has no room is left as it is, and so is a damaged one.
+ */
+export async function packCar(
+  work: string,
+  cid: string,
+  output: string,
+  cli: Cli,
+  signal?: AbortSignal,
+) {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const car = join(carsDir, cid + ".car");
+  const file = await lstatOrNull(car);
+  if (!file?.isFile() || !file.size) return;
+  const needed = await packedSize(car, file.size);
+  if (
+    needed > file.size * 0.8 ||
+    (await freeDiskBytes(carsDir)) < needed * 1.2 + PACK_MIN_FREE_BYTES ||
+    !(await validateCar(carsDir, car, cid, cli)).ok
+  )
+    return;
+  const stagePath = join(carsDir, `.tmp-${randomUUID()}.car.zst`);
+  try {
+    const sha256 = await runPack(car, stagePath, signal);
+    // After this attempt a build may be using the original.
+    signal?.throwIfAborted();
+    const older = await packedOf(carsDir, cid);
+    const packed = join(carsDir, `${cid}.${sha256}.car.zst`);
+    await rename(stagePath, packed);
+    await fsyncDir(carsDir);
+    for (const { path } of older) if (path !== packed) await unlink(path);
+  } finally {
+    await unlink(stagePath).catch(() => {});
+  }
+  const out = await lstatOrNull(output);
+  if (out?.dev === file.dev && out.ino === file.ino) await unlink(output);
+  await unlink(car);
+}
+
+const packedOf = async (carsDir: string, cid: string) =>
+  (await packedCars(carsDir)).filter((packed) => packed.cid === cid);
+
+/**
+ * Reads a packed CAR to its end and compares it with the CAR it was made of.
+ * That is enough to delete CARs which this one replaces. ZIPs that only it still
+ * has are deleted after the CLI has checked the unpacked CAR.
+ */
+export async function packedCarIntact(work: string, cid: string) {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  if (await lstatOrNull(join(carsDir, cid + ".car"))) return false;
+  return hasIntactCopy(carsDir, cid);
+}
+
+async function hasIntactCopy(carsDir: string, cid: string) {
+  for (const packed of await packedOf(carsDir, cid))
+    try {
+      await readPacked(packed);
+      return true;
+    } catch (error) {
+      if (!(error instanceof DamagedCar)) throw error;
+    }
+  return false;
+}
+
+// The CARs that were damaged when they were last read, with the files as they
+// were then. A CAR can have 100 GB, too much to read it every hour in vain.
+const notIntact = new Map<string, string>();
+
+/** Whether a CAR is here, packed or not, and complete. It changes nothing. */
+export async function cachedCarIntact(work: string, cid: string, cli: Cli) {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const car = join(carsDir, cid + ".car");
+  const files = (await readdir(carsDir)).filter(
+    (name) => cachedCid(name) === cid,
+  );
+  if (!files.length) return false;
+  const seen = JSON.stringify(
+    await Promise.all(
+      files.sort().map(async (name) => {
+        const { ino, size, mtimeMs } = await lstat(join(carsDir, name));
+        return [name, ino, size, mtimeMs];
+      }),
+    ),
+  );
+  if (notIntact.get(car) === seen) return false;
+  if (
+    ((await lstatOrNull(car))?.isFile() &&
+      (await validateCar(carsDir, car, cid, cli)).ok) ||
+    (await hasIntactCopy(carsDir, cid))
+  )
+    return true;
+  notIntact.set(car, seen);
+  return false;
+}
+
+async function unpackCar(
+  carsDir: string,
+  cid: string,
+  cli: Cli,
+  minFreeBytes = DEFAULT_MIN_FREE_BYTES,
+) {
+  const car = join(carsDir, cid + ".car");
+  for (const packed of await packedOf(carsDir, cid)) {
+    const tempPath = join(carsDir, `.tmp-${randomUUID()}.car`);
+    try {
+      await readPacked(packed, { path: tempPath, minFreeBytes });
+      await commitValidatedCar(carsDir, tempPath, car, cid, cli);
+    } catch (error) {
+      if (error instanceof DamagedCar || error instanceof InvalidCar) continue;
+      // Other work can fill the disk between two looks at it.
+      if (
+        error instanceof NoRoom ||
+        (error as NodeJS.ErrnoException).code === "ENOSPC"
+      )
+        throw new NoSpace(
+          await freeDiskBytes(carsDir),
+          undefined,
+          `Cannot unpack CAR ${cid}`,
+        );
+      throw error;
+    } finally {
+      await unlink(tempPath).catch(() => {});
+    }
+    await unlink(packed.path);
+    return car;
+  }
+  return null;
 }
 
 async function downloadCarFromGateway(
@@ -315,7 +508,7 @@ export async function localBaseline(
   work: string,
   cid: string,
   cli: Cli,
-  previousOutput?: string,
+  { previousOutput, minFreeBytes }: RequireBaselineOptions = {},
 ): Promise<string | null> {
   assertSafeCid(cid);
   const carsDir = await ensureCarsDir(work);
@@ -329,6 +522,8 @@ export async function localBaseline(
       if (checked.ok) return destPath;
     }
   }
+  const path = await unpackCar(carsDir, cid, cli, minFreeBytes);
+  if (path) return path;
 
   // Upgrade from a pre-cache node. The last output may be an unrelated
   // dry run, so only adopt it after checking the entire CAR against Atlas.
@@ -354,7 +549,7 @@ export async function requireBaseline(
   options?: RequireBaselineOptions,
 ): Promise<string> {
   return (
-    (await localBaseline(work, cid, cli, options?.previousOutput)) ??
+    (await localBaseline(work, cid, cli, options)) ??
     (await downloadBaseline(work, cid, cli, gateway, options))
   );
 }
@@ -446,9 +641,8 @@ export async function pruneCars(
 
   for (const name of await readdir(carsDir)) {
     const filePath = join(carsDir, name);
-    if (!name.endsWith(".car")) continue;
-    const cid = name.slice(0, -4);
-    if (!SAFE_CID.test(cid)) continue;
+    const cid = cachedCid(name);
+    if (!cid || !SAFE_CID.test(cid)) continue;
     if (!(await lstatOrNull(filePath))?.isFile()) continue;
     if (keep.has(cid)) continue;
 
