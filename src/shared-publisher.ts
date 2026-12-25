@@ -262,9 +262,9 @@ type FencedAssignment = {
 
 type StepFailure = {
   ok: false;
-  kind: "aborted" | "blocked" | "failed";
+  /** Busy: the lock is taken, mostly by a killed call. Nothing has failed. */
+  kind: "aborted" | "blocked" | "failed" | "busy";
   error: string;
-  busy?: boolean;
 };
 
 class AssignmentAborted extends Error {}
@@ -276,9 +276,8 @@ function classifyStepError(e: unknown): StepFailure {
     return { ok: false, kind: "blocked", error: e.message };
   return {
     ok: false,
-    kind: "failed",
+    kind: e instanceof LockBusy ? "busy" : "failed",
     error: e instanceof Error ? e.message : String(e),
-    ...(e instanceof LockBusy ? { busy: true } : {}),
   };
 }
 
@@ -857,6 +856,7 @@ export function sharedPublisher(deps: {
     foreignCid?: string | null,
     cfg?: Config,
   ): Promise<Omit<FencedAssignment, "plan">> {
+    deps.stopping?.throwIfAborted();
     const resolved = await resolvePublisherConfig(
       assignment.county.fips,
       assignment.groupKey,
@@ -898,10 +898,11 @@ export function sharedPublisher(deps: {
       ctx.set("status", s);
       return { status: publicStatus(s), again: false };
     }
-    s.stage = failure.kind;
+    const busy = failure.kind === "busy";
+    s.stage = failure.kind === "busy" ? "building" : failure.kind;
     s.error = failure.error.slice(0, 500);
     s.errorPin = assignment.plan.configCommit;
-    s.failingSince ??= at;
+    if (!busy) s.failingSince ??= at;
     if (options?.updateAttempt) s.lastAttempt = at;
     s.updatedAt = at;
     if (failure.kind === "blocked") {
@@ -910,7 +911,7 @@ export function sharedPublisher(deps: {
     } else if (options?.scheduleRetry) {
       const { retryMs } = assignment.config;
       let delayMs = retryMs;
-      if (!failure.busy) {
+      if (!busy) {
         s.retryAttempt = (s.retryAttempt ?? 0) + 1;
         delayMs = Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (s.retryAttempt - 1));
       }
@@ -1380,7 +1381,7 @@ export function sharedPublisher(deps: {
     return call;
   }
 
-  function makeStep(ctx: r.ObjectContext, { steps } = callOf(ctx)) {
+  function makeStep(ctx: r.ObjectContext, { steps }: Call) {
     return <T extends { ok: boolean }>(name: string, fn: () => Promise<T>) =>
       ctx.run<T | StepFailure>(name, () => {
         const work =
@@ -1394,12 +1395,26 @@ export function sharedPublisher(deps: {
       });
   }
 
+  const catalogOpener =
+    (key: string, call: Call, work: string, verificationSubset?: string) =>
+    <T>(
+      expected: ExpectedCatalogProgress | undefined,
+      fn: (catalog: SharedPublisherCatalog) => Promise<T>,
+    ) =>
+      withCatalog(work, expected, verificationSubset, async (catalog) => {
+        deps.stopping?.throwIfAborted();
+        // Restate killed this one. The files in out/ may be of the next one.
+        if (calls.get(key) !== call)
+          throw new AssignmentAborted("Another call has started");
+        return fn(catalog);
+      });
+
   async function checkPendingPr(
     step: ReturnType<typeof makeStep>,
+    openCatalog: ReturnType<typeof catalogOpener>,
     s: PublisherState,
     assignment: FencedAssignment,
     atlasPath: string,
-    work: string,
     now: number,
   ): Promise<{ ok: true; changed: boolean } | StepFailure> {
     const prCheck = await step("check-pending-pr", async () => {
@@ -1414,10 +1429,8 @@ export function sharedPublisher(deps: {
       );
       if (prStatus === "open") {
         if (s.lastUpload && s.lastUpload.cid !== s.pending!.cid) {
-          const synced = await withCatalog(
-            work,
+          const synced = await openCatalog(
             expectedProgress(s, { allowClearedPending: true }),
-            assignment.verificationSubset,
             async (catalog) => {
               const meta = catalog.readMeta();
               return isPendingAhead(meta.pending, s.pending!, s.lastUpload!.cid)
@@ -1430,10 +1443,8 @@ export function sharedPublisher(deps: {
         }
         return { ok: true as const, outcome: "open" as const };
       }
-      return withCatalog(
-        work,
+      return openCatalog(
         expectedProgress(s, { allowClearedPending: true }),
-        assignment.verificationSubset,
         async (catalog) => {
           const res = await reconcilePendingOnCatalog(
             catalog,
@@ -1484,7 +1495,8 @@ export function sharedPublisher(deps: {
     const s = await ctx.get<PublisherState>("status");
     if (!s || !(await migrated(ctx, fips))) return;
     const now = await ctx.date.now();
-    const step = makeStep(ctx);
+    const call = callOf(ctx);
+    const step = makeStep(ctx, call);
 
     const fenced = await fence(ctx, fips, gKey, "compact", input);
     if (!fenced.ok) return;
@@ -1496,14 +1508,15 @@ export function sharedPublisher(deps: {
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
     const work = workDirFor(deps.root, fips, gKey);
+    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
 
     if (s.pending) {
       const prCheck = await checkPendingPr(
         step,
+        openCatalog,
         s,
         assignment,
         atlasPath,
-        work,
         now,
       );
       if (!prCheck.ok) {
@@ -1525,46 +1538,41 @@ export function sharedPublisher(deps: {
       if (!(await lstatOrNull(catalogDbPath(work))))
         return { ok: true as const };
       await verifyBeforeSideEffect(assignment, true);
-      await withCatalog(
-        work,
-        expectedProgress(s),
-        verificationSubset,
-        async (catalog) => {
-          const { recovery } = await cleanupCatalog({
-            catalog,
-            s,
-            assignment,
-            atlasPath,
-            work,
-            key: ctx.key,
-            now,
-            effectiveDryRun: false,
-          });
-          if (packing) return;
-          packing = true;
-          try {
-            for (const name of await listDir(join(work, "cars"))) {
-              const cid = cachedCid(name);
-              // Until its upload is confirmed, a CAR is needed as it is.
-              if (!cid || !name.endsWith(".car") || !catalog.hasCid(cid))
-                continue;
-              await checkCleanup(assignment);
-              if (!garbageCollectionConfig(await deps.load()).packCars) return;
-              if (!deps.mayPackCars?.()) return;
-              const { cli } = await deps.resolve();
-              await packCar(
-                work,
-                cid,
-                recovery.previousOutput,
-                pinnedCli(cli, plan.configCommit),
-                ctx.request?.()?.attemptCompletedSignal,
-              );
-            }
-          } finally {
-            packing = false;
+      await openCatalog(expectedProgress(s), async (catalog) => {
+        const { recovery } = await cleanupCatalog({
+          catalog,
+          s,
+          assignment,
+          atlasPath,
+          work,
+          key: ctx.key,
+          now,
+          effectiveDryRun: false,
+        });
+        if (packing) return;
+        packing = true;
+        try {
+          for (const name of await listDir(join(work, "cars"))) {
+            const cid = cachedCid(name);
+            // Until its upload is confirmed, a CAR is needed as it is.
+            if (!cid || !name.endsWith(".car") || !catalog.hasCid(cid))
+              continue;
+            await checkCleanup(assignment);
+            if (!garbageCollectionConfig(await deps.load()).packCars) return;
+            if (!deps.mayPackCars?.()) return;
+            const { cli } = await deps.resolve();
+            await packCar(
+              work,
+              cid,
+              recovery.previousOutput,
+              pinnedCli(cli, plan.configCommit),
+              ctx.request?.()?.attemptCompletedSignal,
+            );
           }
-        },
-      );
+        } finally {
+          packing = false;
+        }
+      });
       return { ok: true as const };
     });
     if (!compacted.ok && compacted.kind !== "aborted") {
@@ -1616,17 +1624,7 @@ export function sharedPublisher(deps: {
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = <T>(
-      expected: ExpectedCatalogProgress | undefined,
-      fn: (catalog: SharedPublisherCatalog) => Promise<T>,
-    ) =>
-      withCatalog(work, expected, verificationSubset, async (catalog) => {
-        deps.stopping?.throwIfAborted();
-        // Restate killed this one. The files in out/ may be of the next one.
-        if (calls.get(ctx.key) !== call)
-          throw new AssignmentAborted("Another call has started");
-        return fn(catalog);
-      });
+    const openCatalog = catalogOpener(ctx.key, call, work, verificationSubset);
 
     s.county = county;
     s.publicationGroup = publicationGroup;
@@ -2012,7 +2010,7 @@ export function sharedPublisher(deps: {
     if (s.inFlightIngest && s.inFlightIngest.configCommit !== plan.configCommit)
       delete s.inFlightIngest;
     const isRetryDue =
-      s.stage === "failed" &&
+      (s.stage === "failed" || s.stage === "building") &&
       s.nextRetryAt !== undefined &&
       now >= s.nextRetryAt;
     const reason: "schedule" | "manual" | null = manual
@@ -2044,10 +2042,10 @@ export function sharedPublisher(deps: {
     if (s.pending && !effectiveDryRun) {
       const prCheck = await checkPendingPr(
         step,
+        openCatalog,
         s,
         assignment,
         atlasPath,
-        work,
         now,
       );
       if (!prCheck.ok)

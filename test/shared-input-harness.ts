@@ -212,11 +212,11 @@ export function createRuntimeHarness(
           } finally {
             inRun = false;
             runningSteps--;
-            // Nothing comes back over a lost connection, so the handler hangs.
-            if (attempt.attemptCompletedSignal.aborted)
-              await new Promise(() => {});
           }
           await hooks?.afterRun?.(service, key, name);
+          // Nothing comes back over a lost connection, so the handler hangs.
+          if (attempt.attemptCompletedSignal.aborted)
+            await new Promise(() => {});
           hooks?.journal?.set(entry, structuredClone(out));
           return out;
         };
