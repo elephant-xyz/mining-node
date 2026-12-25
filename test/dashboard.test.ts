@@ -17,6 +17,7 @@ import {
   dashboardAgent,
   dashboardFeed,
   installDashboard,
+  showDashboard,
   stageDashboard,
 } from "../src/dashboard.ts";
 import { openSettings } from "../src/settings.ts";
@@ -136,6 +137,50 @@ test("a dashboard that has never run is replaced, one that has is left alone", a
   assert.equal(await attempt(""), version);
   await writeFile(join(ui, "current"), "0.0.8");
   assert.equal(await attempt("dashboard: true\n"), version);
+});
+
+test("the dashboard's addresses are shown once it answers", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "dashboard-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { HOME } = process.env;
+  process.env.HOME = root; // No launch agent of this computer.
+  t.after(() => (process.env.HOME = HOME));
+  let answers: (object | null)[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, "http://127.0.0.1:18888/api/session");
+    const answer = answers.shift();
+    if (!answer) throw Error("refused");
+    return Response.json(answer);
+  });
+  const show = async (wait: number) => {
+    const lines: string[] = [];
+    // A terminal would also open a browser.
+    process.env.SSH_CONNECTION ??= "test";
+    await showDashboard(root, (line) => lines.push(line), wait);
+    return lines;
+  };
+  answers = [
+    null,
+    {
+      addresses: {
+        here: "http://mini.localhost",
+        network: "http://mini.local",
+      },
+    },
+  ];
+  assert.deepEqual(await show(50), [
+    "The node is installing the dashboard. This takes about two minutes",
+    "Dashboard on this Mac:  http://mini.localhost",
+    "In the same network:    http://mini.local",
+  ]);
+  answers = [{ who: "a release from before the addresses" }];
+  assert.deepEqual(await show(50), [
+    "Dashboard on this Mac:  http://localhost:18888",
+  ]);
+  await assert.rejects(show(0), /not installed yet.*miner\.node\.log/);
+  await mkdir(join(root, "ui-releases"));
+  await writeFile(join(root, "ui-releases/checked"), "");
+  await assert.rejects(show(0), /does not answer.*miner\.ui\.log/);
 });
 
 test("a dashboard that is not exactly what was signed is never put in place", async (t) => {

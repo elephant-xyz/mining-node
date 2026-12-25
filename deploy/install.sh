@@ -193,6 +193,8 @@ main() {
   if [ -e "$HOME/Library/LaunchAgents/xyz.elephant.miner.node.plist" ]; then
     say "The mining node is already installed"
     echo "It updates itself from signed releases. Check it with: $root/bin/elephant-miner status"
+    # A release from before this command only prints its usage.
+    "$root/bin/elephant-miner" dashboard 2>/dev/null || true
     return
   fi
   install_packages
@@ -229,6 +231,7 @@ The node runs now and after every login, and updates itself.
 
   Node name:       $(awk '/^nodeId:/ {print $2}' "$root/config.yaml")  (county files name it as their owner)
 
+  Dashboard:       http://miner.localhost, about two minutes from now
   Status:          $root/bin/elephant-miner status
   Add a county:    put its settings in $root/counties/<name>.yaml
   Start a county:  $root/bin/elephant-miner start <name>
@@ -240,6 +243,8 @@ General > Login Items must allow restate-server, ipfs and node.
 Run the node on office or home internet, not a phone hotspot: gateways must
 reach its IPFS node to fetch what it publishes.
 EOF
+  echo
+  "$root/bin/elephant-miner" dashboard 2>/dev/null || true
 }
 
 main "$@"

@@ -99,6 +99,7 @@ elephant-miner stop duval     # take no new work, keep all progress
 elephant-miner apply duval    # go on with the edited file; a stopped county stays stopped
 elephant-miner apply          # take the edited shared settings of config.yaml
 elephant-miner status         # what runs, with which settings, and which files differ
+elephant-miner dashboard      # where the dashboard is, and open it
 ```
 
 The installer sets this command up. An older installation gets it with its next update. It is a link beside `node`, or in `~/.local/bin` if that folder is read-only, to `~/.local/share/elephant-miner/bin/elephant-miner`, which runs the current release. If something else already has the name, the node's log says so and the full path works. For development, use `npm run county -- status` in the folder of `config.yaml`.
@@ -116,7 +117,7 @@ An installation that has all counties in `config.yaml` moves to these files by i
 
 ## Operator dashboard
 
-Open `http://miner.localhost` on the mining Mac to see what the node downloads, transforms and publishes, what stops it, and how fast it goes, and to start and stop counties or change their settings. The node installs the dashboard by itself soon after it starts. It runs as an agent of its own, `xyz.elephant.miner.ui`, and updates itself. Set `dashboard: false` in `config.yaml` to do without it. See [the operator dashboard](docs/dashboard.md) for use from other devices, access and releases.
+Run `elephant-miner dashboard`, or open `http://miner.localhost` on the mining Mac, to see what the node downloads, transforms and publishes, what stops it, and how fast it goes, and to start and stop counties or change their settings. The node installs the dashboard by itself soon after it starts. It runs as an agent of its own, `xyz.elephant.miner.ui`, and updates itself. Set `dashboard: false` in `config.yaml` to do without it. Devices in the same network can look at it at `http://<hostname>.local`, without error texts, records or settings; `{"lan": false}` in its `access.json` shuts them out. See [the operator dashboard](docs/dashboard.md) for addresses, access, HTTPS and releases.
 
 ## Configure a county
 

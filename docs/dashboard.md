@@ -4,21 +4,67 @@ The dashboard shows what a mining node does now, how fast, what holds it back, a
 
 ## Open it
 
-On the mining Mac, open `http://miner.localhost`. If another program uses port 80, open `http://localhost:18888`.
+`elephant-miner dashboard` on the mining Mac prints the addresses and opens the page. `<hostname>` is the Mac's own name, the Local hostname under System Settings > General > Sharing, so several nodes in one network do not get in each other's way. If another node has the same name, macOS adds a number.
 
-From another device in the same Tailscale network, open the Mac's Tailscale name, such as `http://mac-studio` or `http://mac-studio.<tailnet>.ts.net`. Nothing has to be set up. Devices outside the tailnet, including those on the same Wi-Fi, are refused.
+| From                                      | Address                                                                 |
+| ----------------------------------------- | ----------------------------------------------------------------------- |
+| The mining Mac                            | `http://<hostname>.localhost`, or `http://miner.localhost`              |
+| A device in the same network              | `http://<hostname>.local`, or [with HTTPS](#https-in-the-local-network) |
+| A TV or phone that does not know `.local` | `http://` and the Mac's local IP address                                |
+| A device in the same Tailscale network    | `http://<machine name>`, or `http://<machine name>.<tailnet>.ts.net`    |
 
-## Who may change things
+The menu beside the node's name shows all of them with the public IP address, and lists the other nodes in the same network. If another program uses port 80, only `http://localhost:18888` on the Mac itself works.
 
-- Anyone on the mining Mac itself.
-- The Tailscale user the Mac belongs to. A Mac with a Tailscale tag belongs to nobody.
-- Everyone in the `allow` list.
+- Chrome on a Mac opens `.local` names only when it is allowed under System Settings > Privacy & Security > Local Network. Safari needs nothing.
+- A phone with a VPN on, Tailscale included, may not find `.local` names. Use the Tailscale name there.
+- Guest Wi-Fi often keeps devices apart. Then only Tailscale works.
 
-Everybody else in the tailnet can only look. They see no settings files, no error texts and no single records. To allow someone, put their Tailscale login into `~/.local/share/elephant-miner/dashboard/access.json`. It works from the next request on:
+There is no `http://<hostname>.elephant`: no device finds a name that ends like that by itself, and in a foreign network anybody could answer for it. On the mining Mac, `http://<hostname>.elephant.localhost` works without any setup.
+
+## Who sees what
+
+| Visitor                                                     | Numbers | Error texts, records, settings | Changes |
+| ----------------------------------------------------------- | ------- | ------------------------------ | ------- |
+| The mining Mac                                              | yes     | yes                            | yes     |
+| The Tailscale user the Mac belongs to, and the `allow` list | yes     | yes                            | yes     |
+| Everybody else in the tailnet, and devices with a tag       | yes     | no                             | no      |
+| Everybody in the same local network                         | yes     | no                             | no      |
+| Anyone else                                                 | no      | no                             | no      |
+
+A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name.
+
+`~/.local/share/elephant-miner/dashboard/access.json` changes both rules. `allow` takes Tailscale logins. `lan: false` shuts the local network out, for a Mac in an office or another place with strangers:
 
 ```json
-{ "allow": ["ann@example.com"] }
+{ "allow": ["ann@example.com"], "lan": false }
 ```
+
+It works from the next request on. A page that is already open keeps its live numbers until it is closed. A file that cannot be read allows nobody and shuts the local network out.
+
+## HTTPS in the local network
+
+`https://<hostname>.local` works on a device after it has trusted the node's certificate once. Until then the device warns, so open `http://<hostname>.local`. A device that trusts the certificate moves on to HTTPS from there by itself. A TV can stay on HTTP.
+
+Choose "Save certificate for phones and laptops" in the menu beside the node's name, on the mining Mac or over Tailscale. The local network cannot download it, because somebody there could swap the file. Send `miner.crt` to the device with AirDrop or in a message to yourself, and then:
+
+| Device  | Steps                                                                                                                                                                           |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| iPhone  | Open the file. Settings > Profile Downloaded > Install. Then Settings > General > About > Certificate Trust Settings, and turn it on                                            |
+| Mac     | Open the file, which adds it to Keychain Access. Open it there, and set Trust > When using this certificate to Always Trust                                                     |
+| Android | Settings > Security & privacy > More security settings > Encryption & credentials > Install a certificate > CA certificate. Android then says that the network may be monitored |
+| Windows | Open the file. Install Certificate > Current User > Place all certificates in the following store > Trusted Root Certification Authorities                                      |
+| Linux   | Chrome: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n miner -i miner.crt`                                                                                                      |
+| Firefox | Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import                                                                                         |
+
+Tested: Chromium on Linux with this server, and Safari's engine and the certificate check of macOS with a prototype. Not tested: a real iPhone, iPad, Android phone, Windows PC or TV, and Firefox. The menus above are from their makers' documentation and may differ.
+
+The certificate is good for `<hostname>.local` only and for ten years. The key that signed it is thrown away as soon as it is made, so nobody can use it to pretend to be another site. The server's own key is in `~/.local/share/elephant-miner/dashboard/tls`, readable only by you. If that folder is lost or the Mac gets a new name, every device has to trust a new certificate.
+
+This does not protect somebody who types `http://` in a network with an attacker. Use the `https://` address as the bookmark.
+
+### HTTPS over Tailscale
+
+Tailscale encrypts everything already, so `http://` is safe there. To get a public certificate anyway, which also makes the live numbers cheaper on a mobile connection, turn on HTTPS Certificates in the Tailscale admin console and run `tailscale serve --bg 18888` on the mining Mac. The page is then at `https://<machine name>.<tailnet>.ts.net`. The names of the machine and the tailnet appear in a public list of certificates for good. This has not been tried with a running node.
 
 ## Look at another node without installing anything
 
@@ -33,16 +79,16 @@ This builds the dashboard, copies it to a folder in `/tmp` there, runs it at low
 
 ## How it is installed
 
-A supervised node on macOS installs the newest signed dashboard a minute after it starts, and tries again every day until a dashboard has run once. Its log then says `The dashboard runs at …`. A node with [another install root](../README.md#isolated-side-by-side-run) installs none.
+A supervised node on macOS installs the newest signed dashboard a minute after it starts. After a failure it tries again every ten minutes, otherwise every day, until a dashboard has run once. Its log then says `The dashboard runs at …`. A node with [another install root](../README.md#isolated-side-by-side-run) installs none.
 
-| What                    | Where                                                          |
-| ----------------------- | -------------------------------------------------------------- |
-| Agent                   | `~/Library/LaunchAgents/xyz.elephant.miner.ui.plist`           |
-| Releases                | `~/.local/share/elephant-miner/ui-releases`                    |
-| History and access list | `~/.local/share/elephant-miner/dashboard`                      |
-| Log                     | `~/.local/share/elephant-miner/logs/xyz.elephant.miner.ui.log` |
+| What                              | Where                                                          |
+| --------------------------------- | -------------------------------------------------------------- |
+| Agent                             | `~/Library/LaunchAgents/xyz.elephant.miner.ui.plist`           |
+| Releases                          | `~/.local/share/elephant-miner/ui-releases`                    |
+| History, access list, certificate | `~/.local/share/elephant-miner/dashboard`                      |
+| Log                               | `~/.local/share/elephant-miner/logs/xyz.elephant.miner.ui.log` |
 
-The node writes the agent only if it does not exist, so your edits stay. To move the dashboard to other ports, set `DASHBOARD_PORT` or `DASHBOARD_PUBLIC_PORT` (`0` for none) in the agent's `EnvironmentVariables` and load it again. The agent gets none of the node's secrets.
+The node writes the agent only if it does not exist, so your edits stay. To move the dashboard to other ports, set `DASHBOARD_PORT` (18888, for the Mac itself), `DASHBOARD_PUBLIC_PORT` (80, for other devices) or `DASHBOARD_TLS_PORT` (443, HTTPS) in the agent's `EnvironmentVariables` and load it again. `0` turns either of the last two off, and without the public port HTTPS is off too. The agent gets none of the node's secrets.
 
 ## Turn it off
 
@@ -76,4 +122,4 @@ npm run dev                     # the page with live reload, on those numbers
 npm run check && npm test
 ```
 
-To run the server here beside a local node, use `npm run server` with the node's `MINING_CONFIG` and port variables, and `DASHBOARD_PUBLIC_PORT=0`. The server is one process with one thread and must cost the miner nothing you can notice: keep every query short, and poll only while somebody looks.
+To run the server here beside a local node, use `npm run server` with the node's `MINING_CONFIG` and port variables, and `DASHBOARD_PUBLIC_PORT=0`, which also turns HTTPS off. The server is one process with one thread and must cost the miner nothing you can notice: keep every query short, and poll only while somebody looks.

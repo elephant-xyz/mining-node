@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const LABEL = "xyz.elephant.miner.ui";
@@ -197,8 +198,59 @@ export async function installDashboard(
 }
 
 /**
+ * Prints where the dashboard is and opens it, for `elephant-miner dashboard`.
+ * Waits while the node still installs it.
+ */
+export async function showDashboard(
+  root: string,
+  log: (line: string) => void = console.log,
+  wait = 180_000,
+) {
+  const plist = join(homedir(), "Library/LaunchAgents", LABEL + ".plist");
+  const setting = "EnvironmentVariables.DASHBOARD_PORT";
+  // One that ran before needs a moment; the first one has to be downloaded.
+  const ran = existsSync(join(root, "ui-releases/checked"));
+  const end = Date.now() + (ran ? Math.min(wait, 15_000) : wait);
+  for (let said = false; ; said = true) {
+    const port = await run("plutil", ["-extract", setting, "raw", plist]).then(
+      ({ stdout }) => stdout.trim(),
+      () => "18888",
+    );
+    const session = await fetch(`http://127.0.0.1:${port}/api/session`, {
+      signal: AbortSignal.timeout(5_000),
+    })
+      .then((r) => r.json() as Promise<{ addresses?: Record<string, string> }>)
+      .catch(() => null);
+    if (session) {
+      const { here, network, tailnet } = session.addresses ?? {
+        here: `http://localhost:${port}`,
+      };
+      log(`Dashboard on this Mac:  ${here}`);
+      if (network) log(`In the same network:    ${network}`);
+      if (tailnet) log(`Over Tailscale:         ${tailnet}`);
+      if (process.stdout.isTTY && !process.env.SSH_CONNECTION)
+        await run("open", [here]).catch(() => {});
+      return;
+    }
+    if (Date.now() >= end)
+      throw Error(
+        ran
+          ? `The dashboard does not answer. See ${join(root, "logs", LABEL + ".log")}`
+          : `The dashboard is not installed yet. See ${join(root, "logs/xyz.elephant.miner.node.log")}`,
+      );
+    if (!said)
+      log(
+        ran
+          ? "Waiting for the dashboard"
+          : "The node is installing the dashboard. This takes about two minutes",
+      );
+    await sleep(Math.min(wait, 2_000));
+  }
+}
+
+/**
  * Installs the dashboard on a supervised Mac: soon after the start, and again
- * every day in case it could not. Mining never waits for it.
+ * ten minutes after a failure or every day. Mining never waits for it.
  */
 export function bringDashboard(
   root: string,
@@ -211,11 +263,18 @@ export function bringDashboard(
     root !== join(homedir(), ".local/share/elephant-miner")
   )
     return;
-  const attempt = () =>
-    installDashboard(root, settings).then(
-      (line) => line && console.log(line),
-      (e) => console.warn("The dashboard is not installed: " + e.message),
-    );
+  const attempt = async () => {
+    let wait = DAY;
+    try {
+      const line = await installDashboard(root, settings);
+      if (line) console.log(line);
+    } catch (e) {
+      wait = 600_000;
+      console.warn(
+        `The dashboard is not installed: ${(e as Error).message}. Trying again in 10 minutes`,
+      );
+    }
+    setTimeout(attempt, wait).unref();
+  };
   setTimeout(attempt, 60_000).unref();
-  setInterval(attempt, DAY).unref();
 }
