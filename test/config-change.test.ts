@@ -9,6 +9,7 @@ import { adoptConfig, neverAdopted } from "../src/config-change.ts";
 import {
   isCurrentVersion,
   openCountyDb,
+  threadsMayWrite,
   type CountyDb,
 } from "../src/county-db.ts";
 import { planFingerprint, type CountyPlan } from "../src/county-plan.ts";
@@ -1246,6 +1247,8 @@ test("a switch that fails keeps the old plan, says why and is tried again", asyn
 });
 
 test("a long switch does not hold up the fleet, and nothing starts before it ends", async (t) => {
+  if (!threadsMayWrite())
+    return t.skip("this SQLite switches on the main thread");
   const { db, pass, configure, plan } = await nodeWithNewConfig(t);
   db.$client.exec(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 15000)

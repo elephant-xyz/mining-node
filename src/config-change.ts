@@ -8,6 +8,7 @@
 // A crash can stop this anywhere: running it again finishes it. Each source and
 // each joined dataset moves its own row last, since that row tells which
 // version to continue from.
+import { once } from "node:events";
 import { setTimeout } from "node:timers/promises";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
 import {
@@ -124,17 +125,13 @@ export function configSwitcher(root: string) {
     async function run(earlier?: Promise<true>): Promise<true> {
       await earlier?.catch(() => {});
       const input: SwitchInput = { root, plan, previous };
-      if (threadsMayWrite())
-        await new Promise<void>((resolve, reject) => {
-          const worker = new Worker(new URL(import.meta.url), {
-            workerData: { switchCounty: input },
-          });
-          worker.once("error", reject);
-          worker.once("exit", (code) =>
-            code ? reject(Error("The switch was stopped")) : resolve(),
-          );
+      if (threadsMayWrite()) {
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: { switchCounty: input },
         });
-      else await switchCounty(input);
+        const [code] = await once(worker, "exit");
+        if (code) throw Error("The switch was stopped");
+      } else await switchCounty(input);
       return true;
     }
   };
