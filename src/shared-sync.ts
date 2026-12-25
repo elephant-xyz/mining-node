@@ -14,9 +14,11 @@ const SYNC_THREAD = `
 import { fstatSync, fsyncSync } from "node:fs";
 import { dlopen } from "node:ffi";
 import { parentPort } from "node:worker_threads";
-const { fsync } = dlopen(null, {
+const { fsync, fcntl } = dlopen(null, {
   fsync: { arguments: ["int32"], return: "int32" },
+  fcntl: { arguments: ["int32", "int32"], return: "int32" },
 }).functions;
+const F_FULLFSYNC = 51;
 parentPort.on("message", (fds) => {
   let error;
   try {
@@ -28,7 +30,10 @@ parentPort.on("message", (fds) => {
       }
       disks.set(fstatSync(fd).dev, fd);
     }
-    for (const fd of disks.values()) fsyncSync(fd);
+    // Not with fsyncSync(): if the drive refuses, that one does less and stays
+    // silent, for the whole round. Then every file gets its own, as without us.
+    for (const fd of disks.values())
+      if (fcntl(fd, F_FULLFSYNC) === -1) fds.forEach((each) => fsyncSync(each));
   } catch (e) {
     error = { message: e.message, code: e.code };
   }

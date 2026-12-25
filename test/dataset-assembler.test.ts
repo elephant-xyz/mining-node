@@ -113,14 +113,25 @@ async function setup(
     commitPages: 1 as number | undefined,
     joins: 0,
     mostPuts: 0,
+    /** ZIPs still get linked, but their folder cannot be synced. */
+    syncFails: false,
+  };
+  const synced = <T>(value: T) => {
+    if (node.syncFails) throw Error("fsync failed");
+    return value;
   };
   let puts = 0;
   const artifacts: typeof store = {
     ...store,
     putAssembledArchive: async (...args) => {
       node.mostPuts = Math.max(node.mostPuts, ++puts);
-      return store.putAssembledArchive(...args).finally(() => puts--);
+      return store
+        .putAssembledArchive(...args)
+        .then(synced)
+        .finally(() => puts--);
     },
+    storedAssembledArchive: (params) =>
+      store.storedAssembledArchive(params).then(synced),
   };
   const cli: Cli = async (args, timeoutMs, env) => {
     assert.deepEqual(args.slice(0, 2), ["prepare", "assemble"]);
@@ -815,6 +826,26 @@ test("losing ownership while joined records are stored leaves none of them", asy
   await s.drain();
   assert.equal(s.joined().length, 2);
   assert.equal(s.dataset().attempts, 1);
+});
+
+test("stored ZIPs whose folder cannot be synced wait for the disk and are not joined again", async (t) => {
+  const s = await setup(t);
+  s.node.syncFails = true;
+  await s.start(1);
+  await s.drain();
+  await s.retryAfter(1000);
+  await s.retryAfter(2000);
+  await s.retryAfter(4000);
+  assert.match(
+    s.dataset().lastError ?? s.dataset().job?.lastError ?? "",
+    /fsync/,
+  );
+  assert.equal(s.joined().length, 0);
+  s.node.syncFails = false;
+  await s.retryAfter(8000);
+  assert.equal((await s.status())?.phase, "done");
+  assert.equal(s.joined().length, 1);
+  assert.equal(s.node.joins, 1);
 });
 
 test("lost scratch files are rebuilt under the same run, waiting longer after a failed rebuild", async (t) => {
