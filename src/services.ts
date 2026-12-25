@@ -199,6 +199,15 @@ export function services(
   // gives the place among the builds to the next publisher.
   const limitStepUpload: LimitUpload = (...args) =>
     publishLimiter.outside(() => uploadLanes.run(...args));
+  let deleting = 0;
+  const outsidePublish = async <T>(fn: () => Promise<T>) => {
+    deleting++;
+    try {
+      return await publishLimiter.outside(fn);
+    } finally {
+      deleting--;
+    }
+  };
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
@@ -1077,6 +1086,7 @@ export function services(
     readPinnedPlan,
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
+    outsidePublish,
     limitUpload: uploadLanes.run,
     stopping: stopping.signal,
     mayPackCars: () =>
@@ -1299,10 +1309,13 @@ export function services(
             return {
               ...loaded,
               _cappedPublish: true,
-              // A publisher whose file is or waits to be uploaded builds
-              // nothing. Journaled, because a replay would count others.
+              // A publisher that deletes what its build replaced, or whose file
+              // is or waits to be uploaded, builds nothing. Journaled, because
+              // a replay would count others.
               _publishLimit:
-                builds === null ? null : builds + uploadLanes.pending(),
+                builds === null
+                  ? null
+                  : builds + deleting + uploadLanes.pending(),
               _compact: true,
               _publishers: await livePublishers(),
             };
