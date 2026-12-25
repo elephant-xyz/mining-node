@@ -134,10 +134,12 @@ const folders = async (path: string) =>
 /** Unpacks the CARs of all groups under `publish-shared`. */
 async function unpackAll(root: string) {
   let left = 0;
+  let searched = 0;
   for (const county of await folders(root))
     for (const group of await folders(county)) {
       const carsDir = join(group, "cars");
       if (!(await folders(group)).includes(carsDir)) continue;
+      searched++;
       for (const packed of await packedCars(carsDir)) {
         const car = join(carsDir, packed.cid + ".car");
         const temp = car + ".unpacking";
@@ -163,6 +165,7 @@ async function unpackAll(root: string) {
           console.error("Still packed:", join(carsDir, name));
         }
     }
+  if (!searched) throw new Error(`No <county>/<group>/cars folder in ${root}`);
   console.log(left ? `${left} CARs are still packed` : "No CAR is packed");
   return left;
 }

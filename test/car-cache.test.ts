@@ -837,9 +837,11 @@ test("the unpack command brings every packed CAR back for an older release", asy
       `baguone.${sha("baguone" + body)}.car.zst`,
     ]);
   }
-  const unpack = () =>
-    promisify(execFile)(process.execPath, ["src/pack-car.ts", "unpack", root]);
+  const unpack = (from = root) =>
+    promisify(execFile)(process.execPath, ["src/pack-car.ts", "unpack", from]);
   assert.match((await unpack()).stdout, /No CAR is packed/);
+  // The wrong folder is not taken for one without packed CARs.
+  await assert.rejects(unpack(cars[0]), /No <county>\/<group>\/cars folder/);
   // A copy with the name of another CAR or a broken name stays, and is reported.
   const packed = zstdCompressSync(body);
   const wrong = [
