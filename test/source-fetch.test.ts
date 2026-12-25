@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import fsPromises, { readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
@@ -222,6 +223,10 @@ test("a record is registered while the next is still downloading, and leading ze
   assert.equal(new Set(keys.map((k) => k.key)).size, 2);
 });
 
+const rejectAfter = (ms: number) =>
+  new Promise<never>((_, reject) => {
+    setTimeout(() => reject(Error("still waiting")), ms).unref();
+  });
 const limited = (seconds?: number) => ({
   ok: false as const,
   report: {
@@ -267,6 +272,89 @@ test("pacing.concurrency is how many fetches run at once; a browser profile keep
     }),
     1,
   );
+});
+
+/** Holds every ZIP between its download and its place in the storage. */
+function holdStoring(t: TestContext) {
+  const { link } = fsPromises;
+  const storing = Promise.withResolvers<void>();
+  t.mock.method(fsPromises, "link", async (from: string, to: string) => {
+    await storing.promise;
+    return link(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return storing;
+}
+
+test("the next downloads start while ZIPs are being stored, with never more at the site than pacing allows", async (t) => {
+  const storing = holdStoring(t);
+  let atSite = 0;
+  let most = 0;
+  const four = Promise.withResolvers<void>();
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+    source: { pacing: { minGapMs: 100, concurrency: 2 } },
+    fetch: async () => {
+      most = Math.max(most, ++atSite);
+      await new Promise((done) => setTimeout(done, 20));
+      atSite--;
+      if (n.fetched.length === 4) four.resolve();
+      return { ok: true, report: {} };
+    },
+  });
+  const turn = n.advanceBatched();
+  await Promise.race([four.promise, turn, rejectAfter(5000)]);
+  await new Promise((done) => setTimeout(done, 100));
+  // A slow disk must not collect any number of ZIPs that are not stored yet.
+  assert.equal(n.fetched.length, 4);
+  assert.equal(n.db.select().from(records).all().length, 0);
+  storing.resolve();
+  await turn;
+  assert.equal(most, 2);
+  assert.equal(n.fetched.length, 9);
+  assert.equal(n.db.select().from(records).all().length, 9);
+});
+
+test("a push-back while a ZIP is being stored starts nothing new and keeps the ZIP", async (t) => {
+  const storing = holdStoring(t);
+  const n = await pinal(t, {
+    ids: ["1", "2", "3", "4"],
+    source: { pacing },
+    fetch: async (row) => {
+      if (idOf(row) === "1") return { ok: true, report: {} };
+      setTimeout(storing.resolve, 100);
+      return limited(120);
+    },
+  });
+  const turn = n.advanceBatched();
+  await Promise.race([turn, rejectAfter(5000)]);
+  assert.deepEqual(n.fetched, ["1", "2"]);
+  assert.equal(n.db.select().from(records).all().length, 1);
+  assert.deepEqual(
+    n.db
+      .select()
+      .from(requests)
+      .all()
+      .map((r) => [idOf(r.row), r.attempts]),
+    ["2", "3", "4"].map((id) => [id, 0]),
+  );
+  assert.ok((await n.status()).blockedUntil);
+});
+
+test("a turn takes 300 records", async (t) => {
+  const ids = Array.from({ length: 301 }, (_, i) => String(i + 1));
+  const n = await pinal(t, {
+    ids,
+    source: { pacing: { minGapMs: 0, concurrency: 50 } },
+  });
+  await n.advanceBatched();
+  assert.equal(n.fetched.length, 300);
+  await n.advanceBatched();
+  assert.equal(n.fetched.length, 301);
 });
 
 test("a failed row keeps its error, waits out its own back-off, and goes after new rows", async (t) => {
