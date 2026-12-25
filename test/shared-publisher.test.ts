@@ -32,6 +32,7 @@ import {
   sharedPublisherKey,
   type SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
+import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import {
   addUnplanned,
   cliFlag,
@@ -385,6 +386,53 @@ test("adopts unambiguous legacy publish-runs preserving validated files, CID his
   assert.equal(retained.total, 1);
 });
 
+test("an adopted record is left out once its named newer version is published, and only then", async (t) => {
+  const { root, run, add, setPrStatus } = await pinalPublisher(t, "old", []);
+  const legacyDir = join(root, "publish-runs", "pinal", "county", "validated");
+  await mkdir(legacyDir, { recursive: true });
+  for (const name of ["old-1", "old-2", "old-3"])
+    await writeFile(join(legacyDir, name + ".zip"), name);
+  const first = await add("1");
+  const work = join(root, "publish-shared", "04021", "county");
+  const publish = async () => {
+    const { stage, error, pending } = await run();
+    assert.equal(stage, "published", error);
+    setPrStatus(pending!.pr, "merged");
+    const car = await readCar(root, "04021", "county");
+    const kept = ["old-1", "old-2", "old-3", "parcel-1", "parcel-2"].filter(
+      (payload) => car.includes(sha256(payload)),
+    );
+    assert.equal(pending!.slotCount, kept.length);
+    return kept;
+  };
+  const name = (newer: Record<string, string>) =>
+    writeFile(join(work, "replaced-legacy.json"), JSON.stringify(newer));
+
+  await mkdir(work, { recursive: true });
+  await name({ "old-1.zip": first.slotId, "old-2.zip": "o-rejected" });
+  assert.deepEqual(await publish(), ["old-1", "old-2", "old-3", "parcel-1"]);
+  // Nothing new arrived, but the newer version is on Atlas now.
+  assert.deepEqual(await publish(), ["old-2", "old-3", "parcel-1"]);
+
+  const second = await add("2");
+  assert.deepEqual(await publish(), ["old-2", "old-3", "parcel-1", "parcel-2"]);
+  const all = {
+    "old-1.zip": first.slotId,
+    "old-2.zip": second.slotId,
+    "old-3.zip": second.slotId,
+  };
+  await name(all);
+  assert.deepEqual(await publish(), ["parcel-1", "parcel-2"]);
+  assert.equal((await run()).pending, undefined);
+  // If the group gets an identity, no old version is merged as a new one.
+  const catalog = (await SharedPublisherCatalog.open(work))!;
+  assert.equal(catalog.changedInputs(), 0);
+  catalog.close();
+  // A mistake can be corrected: the old ZIPs are still there.
+  await name({ ...all, "old-3.zip": "o-rejected" });
+  assert.deepEqual(await publish(), ["old-3", "parcel-1", "parcel-2"]);
+});
+
 test("blocks unsafe or ambiguous legacy adoption with actionable error", async (t) => {
   const cases = [
     {
@@ -733,7 +781,7 @@ async function pinalPublisher(
 ) {
   const { root, listPath } = await tmpRoot(t, tag);
   const { cli } = fakePublishCli(pinalPlanReport());
-  const { atlas, proposals } = fakeAtlas();
+  const { atlas, proposals, setPrStatus } = fakeAtlas();
   const { h, runtime } = await setupSharedNode(
     root,
     "pinal",
@@ -765,7 +813,7 @@ async function pinalPublisher(
       transformId,
       payload: `parcel-${recordKey}`,
     });
-  return { root, h, pubKey, proposals, run, add };
+  return { root, h, pubKey, proposals, setPrStatus, run, add };
 }
 
 test("leaves a county alone until its old progress has been moved", async (t) => {
