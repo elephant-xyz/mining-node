@@ -126,7 +126,7 @@ components:
 
 **Creative North Star: "One Pipe"**
 
-The node is one pipe: Data Source, Prepare, Transform, Upload, Publish. The home page is one table with those stages as columns, and every county is one line running through them. Green fills what is behind us.
+The node is one pipe: Data Source, Prepare, Transform, Upload, Publish. The home page is one table with those stages as columns, and every county is one line running through them, with one bar for each stage under its own number. Green fills what is behind us.
 
 The rest is quiet: warm paper or dark roast ground, one espresso band on top, flat 1px lines, small dense type. One operator watches this for hours. Show a number only if it helps run the node, and show the unknown as unknown.
 
@@ -194,13 +194,17 @@ Warm neutrals, espresso ink and one green. All values, light and dark, live in `
 - Panels sit 12px apart, in one column, and in two from 768px (`md`).
 - `lg` is the main break. Below it the band takes two rows: the one with the name scrolls away, the page list stays and scrolls sideways.
 - A phone that is folded or turned keeps its place on the page (`lib/keep-place.ts`).
-- The pipeline's heads, county rows and opened rows share one set of columns (`COLUMNS`). Change it there only.
+- The pipeline's heads, counties and data groups share one set of columns (`COLUMNS`). Change it there only.
+
+**The True Line Rule.** Things on one line belong together, for that is how everybody reads a table. An open county shows its data groups as lines through the same columns. Its sources have a list of their own below, because one source can feed several groups. Never put two unrelated lists side by side.
+
+**The One Unit Rule.** All five columns count records, one for each data group that a property is in. Downloads are something else and are called downloads.
 
 **The Standing Still Rule.** A page has its final height before its numbers arrive: "–" in a table, "Loading…" in a chart, a `Skeleton` of the real size. A count that comes and goes keeps its place (`invisible`). The room for the scrollbar is always there.
 
 **The Wide Table Rule.** A wide table scrolls sideways inside its panel (`table.wrap`), never the page, and a shade at the edge says that there is more. Do not drop columns to make it fit; put the ones that matter most right after the name. One exception: below `md` the data groups are cards, because a list of names without states says nothing.
 
-**The Phone Strip Rule.** Below `lg` a closed county is one compact strip: name, state, one five-part track, and the prepare and transform rates. The five stages appear only when it is opened. Never stack five cells for every county.
+**The Phone Strip Rule.** Below `lg` a closed county, and every data group, is one compact strip: name, state and four short bars, each with its stage and percent. The five full stages appear only for the county that is opened. Never stack five cells for every county or group.
 
 **The Finger Rule.** With a finger (`pointer-coarse:`) whatever is pressed is 44px high, icon buttons are 44px wide too, and fields have 16px letters, or an iPhone zooms in. Stop acts at once, so it stands apart from its neighbours. A finger cannot read a `title`: an error must also be on the page as text.
 
@@ -238,7 +242,7 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on 
 
 ### Track
 
-`Track` is a 4px stretch of pipe. Green is done, amber rejected, red failed, grey waits here, and bare ground is still to come. In a county, transform, upload and publish are measured against the same total, all records expected, so none seems ahead of the one before it. If the end is unknown the track stays empty. It always has a label with the numbers.
+`Track` is a 4px bar. Green is done, amber was rejected or failed, and bare ground is still to come. Every bar of a county or data group is a share of the number under Data Source, so no stage seems ahead of the one before it, and that column needs no bar. If the end is unknown the track stays empty and there is no percent; a total that will grow has a plus. It always has a label with the numbers.
 
 ### Status
 

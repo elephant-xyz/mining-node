@@ -143,6 +143,8 @@ export type Source = {
 export type Join = {
   id: string;
   sources: string[];
+  /** Names of the data groups made from it. */
+  groups: string[];
   state: "waiting" | "ready" | "running" | "completed" | "failed";
   done: number;
   total: number | null;

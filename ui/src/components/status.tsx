@@ -33,15 +33,16 @@ function Mark({
 }
 
 const HEALTH = {
-  ok: [CircleCheckIcon, "text-success", "Running"],
+  ok: [CirclePlayIcon, "text-success", "Running"],
+  done: [CircleCheckIcon, "text-success", "Everything transformed"],
   waiting: [CirclePauseIcon, "text-muted-foreground", "Waiting"],
   attention: [CircleAlertIcon, "text-warning", "Needs attention"],
   stopped: [CircleStopIcon, "text-muted-foreground", "Stopped"],
 } as const satisfies Record<
-  County["health"],
+  County["health"] | "done",
   readonly [LucideIcon, string, string]
 >;
-export function HealthMark({ health }: { health: County["health"] }) {
+export function HealthMark({ health }: { health: keyof typeof HEALTH }) {
   const [icon, className, label] = HEALTH[health];
   return <Mark icon={icon} className={className} label={label} />;
 }

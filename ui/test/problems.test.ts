@@ -367,7 +367,13 @@ test("says that work is slow, but not just after a start", () => {
 test("tells of a join that waits for a failing download", () => {
   const stuck = "County and Tax wait for one download that keeps failing";
   const error = "clerk cannot download 12-3: HTTP 404";
-  const join = { id: "parcels", sources: ["clerk"], done: 0, total: 9 };
+  const join = {
+    id: "parcels",
+    sources: ["clerk"],
+    groups: [],
+    done: 0,
+    total: 9,
+  };
   const [item, ...more] = problemsOf(
     known({
       live: {

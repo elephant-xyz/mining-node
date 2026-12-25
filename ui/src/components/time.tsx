@@ -38,6 +38,15 @@ export function Until({ at }: { at: number }) {
 export function Roughly({ at }: { at: number }) {
   return <Time at={at}>{roughly(at - useNow())}</Time>;
 }
+/** "3 d left" */
+export const Left = ({ at }: { at: number }) => (
+  <span>
+    <span className="inline-block first-letter:uppercase">
+      <Roughly at={at} />
+    </span>{" "}
+    left
+  </span>
+);
 export function Clock({ at }: { at: number }) {
   return <Time at={at}>{clock(at, useNow())}</Time>;
 }

@@ -2,11 +2,13 @@
 import type {
   County,
   Group,
+  Join,
   NodeState,
   PublishGroup,
   PublishPhase,
   Source,
 } from "../../shared/contract.ts";
+import { percent } from "./format.ts";
 
 const add = <T>(items: T[], of: (item: T) => number | null) =>
   items.reduce((sum, item) => sum + (of(item) ?? 0), 0);
@@ -26,110 +28,151 @@ const DAY = 86_400_000;
 export function sourceShare(s: Source): number | null {
   if (s.complete) return 1;
   if (s.dates) {
-    const { from, to, reached } = s.dates;
+    const { from, to, reached, failed } = s.dates;
     const [start, end, at] = [from, to, reached].map((d) => Date.parse(d));
     const all = Math.abs(end! - start!) + DAY;
-    // The day it has reached is not walked yet.
-    return Math.min(1, Math.max(0, Math.abs(at! - start!) / all));
+    // The day it has reached is not walked yet, and a failed one brought nothing.
+    const walked = Math.abs(at! - start!) - failed * DAY;
+    return Math.min(1, Math.max(0, walked / all));
   }
   return s.total ? Math.min(1, s.done / s.total) : null;
 }
+
+/** Through all of its dates: only failed ones are tried again. */
+export const isWalked = ({ dates }: Source) =>
+  !!dates && dates.reached <= dates.to;
 
 /** Everything that left the transform, with or without a result. */
 export const finished = (t: Group["transform"]) =>
   t.done + t.skipped + t.rejected + t.invalid + t.errored;
 /** Refused or failed. Skipped records are fine: they had nothing to publish. */
-export const refused = (t: Group["transform"]) =>
-  t.rejected + t.invalid + t.errored;
+export const refused = (
+  t: Pick<Group["transform"], "rejected" | "invalid" | "errored">,
+) => t.rejected + t.invalid + t.errored;
 
-export function sumTransforms(groups: Group[]): Group["transform"] {
-  const of = (key: Exclude<keyof Group["transform"], "etaAt">) =>
-    add(groups, (g) => g.transform[key]);
+function sumTransforms(groups: Group[]) {
+  const of = (
+    key: "rejected" | "invalid" | "errored" | "waiting" | "retrying",
+  ) => add(groups, (g) => g.transform[key]);
   return {
-    done: of("done"),
-    skipped: of("skipped"),
     rejected: of("rejected"),
     invalid: of("invalid"),
     errored: of("errored"),
     waiting: of("waiting"),
     retrying: of("retrying"),
-    active: of("active"),
     upstream: addKnown(groups, (g) => g.transform.upstream),
     perMinute: addKnown(groups, (g) => g.transform.perMinute),
-    etaAt: latest(
-      groups
-        .filter(({ transform: t }) => t.waiting > 0 || t.etaAt !== null)
-        .map((g) => g.transform.etaAt),
-    ),
   };
 }
 
-export function summarize(county: County, publishing: PublishGroup[]) {
-  const { sources, groups } = county;
-  const lists = sources.filter((s) => s.total !== null);
-  const shares = sources.map(sourceShare);
+/** One data group with the sources and joins that feed it, as if it were all. */
+export const partOf = (county: County, group: Group): County => ({
+  ...county,
+  sources: county.sources.filter((s) => group.sources.includes(s.id)),
+  joins: county.joins.filter((j) => j.groups.includes(group.name)),
+  groups: [group],
+});
+
+export function summarize(
+  { sources, joins, groups }: County,
+  publishing: PublishGroup[],
+) {
   const transform = sumTransforms(groups);
-  const published = add(publishing, (p) => p.published);
-  const built = add(publishing, (p) => p.car?.records ?? null);
+  const lines = groups.map(({ name, transform: t }) => {
+    const p = publishing.find(({ group }) => group === name);
+    const published = p?.published ?? 0;
+    return {
+      ready: finished(t) + t.waiting + t.retrying,
+      transformed: finished(t),
+      packed: Math.max(published, p?.car?.records ?? 0),
+      published,
+      open: t.upstream === null,
+    };
+  });
+  const sum = (of: (line: (typeof lines)[number]) => number) => add(lines, of);
+  const ready = sum((l) => l.ready);
+  const known = ready + (transform.upstream ?? 0);
+  /** The data groups whose end nobody can tell. */
+  const open = lines.filter((l) => l.open);
   return {
-    /** Null while nothing about the county can be read. */
-    prepared: sources.length ? add(sources, (s) => s.done) : null,
-    /** Null when a source walks through dates and nobody knows the end. */
-    total:
-      sources.length && lists.length === sources.length
-        ? add(lists, (s) => s.total)
-        : null,
-    /** One of unknown size counts only when it is complete. */
-    prepareShare: shares.some((s) => s !== null)
-      ? add(shares, (s) => s) / shares.length
-      : null,
-    prepareDone: isPrepared(sources),
-    preparePerMinute: addKnown(sources, (s) => s.perMinute),
-    prepareEtaAt: latest(
-      sources.filter((s) => !s.complete).map((s) => s.etaAt),
-    ),
-    retrying: add(sources, (s) => s.retrying),
-    active: add(sources, (s) => s.active),
-    /** Set when every unfinished source is paused: nothing can move. */
-    pausedUntil: pausedUntil(sources),
-    transform,
+    /** False while nothing about the county can be read. */
+    read: sources.length > 0,
+    /** All records known to come, one for each data group a property is in. */
+    known,
+    /** There will be more than that, and nobody can tell how many. */
+    more: open.length > 0,
     /**
-     * All records the county is expected to have. The transform, the upload and
-     * the publish are all measured against it, so none seems ahead of the one
-     * before it.
+     * What every stage is measured against, so none seems ahead of the one
+     * before. Null when half of the groups or of the records have no known end.
      */
-    expected:
-      finished(transform) +
-      transform.waiting +
-      transform.retrying +
-      (transform.upstream ?? 0),
+    total:
+      known > 0 &&
+      open.length < lines.length / 2 &&
+      add(open, (l) => l.ready) < known / 2
+        ? known
+        : null,
     /**
-     * How many of them are in the newest files, and on Atlas. Both can hold
+     * How many of them got through each stage. Files and Atlas can hold more:
      * older versions of records that are being made again.
      */
-    packed: Math.min(transform.done, Math.max(built, published)),
-    onAtlas: Math.min(transform.done, published),
+    through: {
+      prepare: ready,
+      transform: sum((l) => l.transformed),
+      upload: sum((l) => Math.min(l.transformed, l.packed)),
+      publish: sum((l) => Math.min(l.transformed, l.published)),
+    },
+    /** What each stage has, old versions too. Null when that is not known. */
+    has: {
+      prepare: sources.length ? ready : null,
+      transform: sources.length ? sum((l) => l.transformed) : null,
+      upload: publishing.length ? sum((l) => l.packed) : null,
+      publish: publishing.length ? sum((l) => l.published) : null,
+    },
+    prepareDone:
+      isPrepared(sources) && joins.every((j) => j.state === "completed"),
+    /** Downloads, not records: one can bring a record for several groups. */
+    preparePerMinute: addKnown(sources, (s) => s.perMinute),
+    prepareEtaAt: latest(
+      sources.filter((s) => !s.complete && !isWalked(s)).map((s) => s.etaAt),
+    ),
+    /** The source that goes on first, when every unfinished one is paused. */
+    paused: pausedFirst(sources),
+    transform,
     newRecords: add(publishing, (p) => p.newRecords),
-    published,
     lead: publishing.toSorted((a, b) => order(a) - order(b))[0],
   };
 }
 export type Summary = ReturnType<typeof summarize>;
 
+/** The words beside the number of a stage, or null when there are none. */
+export function shareOf(
+  { has, through, total }: Summary,
+  stage: keyof Summary["has"],
+) {
+  const records = has[stage];
+  if (records === null) return null;
+  // More than was transformed: most are older versions, not progress.
+  if (records > Math.max(through[stage], through.transform))
+    return "from before";
+  return total === null ? null : percent(through[stage], total);
+}
+
 /** A county that runs well but cannot publish needs attention too. */
 export function standing(
-  { health, note }: County,
+  county: County,
   publishing: PublishGroup[],
-): Pick<County, "health" | "note"> {
+): { health: County["health"] | "done"; note: string | null } {
+  const { health, note } = county;
+  if (health !== "ok") return { health, note };
   const stuck = publishing.find(
     (p) => p.phase === "blocked" || p.phase === "failed",
   );
-  return health === "ok" && stuck
+  return stuck
     ? {
         health: "attention",
         note: `Publishing ${stuck.phase}: ${stuck.group}`,
       }
-    : { health, note };
+    : { health: isDone(county) ? "done" : "ok", note };
 }
 
 /** Why the node starts nothing new, or null. */
@@ -142,17 +185,29 @@ export const updateNote = (node: NodeState | undefined) =>
 
 const isPrepared = (sources: Source[]) =>
   sources.length > 0 && sources.every((s) => s.complete);
+export const JOINING: Record<Join["state"], string> = {
+  waiting: "Waits for its sources",
+  ready: "Next in line",
+  running: "Joining",
+  completed: "Done",
+  failed: "Failed",
+};
+
 /** Every known record went through the transform. */
 export const isDone = ({ sources, joins, groups }: County) =>
   isPrepared(sources) &&
   joins.every((j) => j.state === "completed") &&
   groups.every(({ transform: t }) => t.waiting + t.retrying === 0);
 
-function pausedUntil(sources: Source[]) {
+function pausedFirst(sources: Source[]) {
   const open = sources.filter((s) => !s.complete);
-  if (!open.length || open.some((s) => s.pausedUntil === null)) return null;
-  return Math.min(...open.map((s) => s.pausedUntil!));
+  return open.every((s) => s.pausedUntil !== null)
+    ? open.toSorted((a, b) => a.pausedUntil! - b.pausedUntil!)[0]
+    : undefined;
 }
+/** Why it is paused: our own limit, or the site. */
+export const isCapped = ({ pace: { dailyCap, today } }: Source) =>
+  dailyCap !== null && today !== null && today >= dailyCap;
 
 /** The phases by how much they deserve to be seen first. */
 export const PHASES: PublishPhase[] = [

@@ -15,12 +15,18 @@ import { None, Panel, table } from "@/components/panel";
 import { RangeChoice } from "@/components/range-choice";
 import { PageTransition, Title } from "@/components/shell";
 import { HealthMark } from "@/components/status";
-import { Clock, Roughly } from "@/components/time";
+import { Clock, Left, Roughly } from "@/components/time";
 import { Track } from "@/components/track";
 import { buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSession } from "@/lib/api";
-import { finished, refused, sourceShare, standing } from "@/lib/county";
+import {
+  finished,
+  JOINING,
+  refused,
+  sourceShare,
+  standing,
+} from "@/lib/county";
 import { bytes, count, percent, rate, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
 import { Link, useParam } from "@/lib/router";
@@ -107,10 +113,7 @@ function Content({ county }: { county: County }) {
           <p className="text-muted-foreground max-sm:basis-full">
             {county.etaAt ? (
               <>
-                <span className="inline-block first-letter:uppercase">
-                  <Roughly at={county.etaAt} />
-                </span>{" "}
-                left, estimated{note ? " · " : null}
+                <Left at={county.etaAt} />, estimated{note ? " · " : null}
               </>
             ) : null}
             {county.running ? note : "Stopped"}
@@ -227,14 +230,7 @@ function Prepare({ county: { sources, joins } }: { county: County }) {
                 <td className="text-right">{count(j.total)}</td>
                 <td className="text-right">{count(j.done)}</td>
                 <td className={cn(j.error && "text-warning")} colSpan={5}>
-                  {j.error ??
-                    {
-                      waiting: "Waits for its sources",
-                      ready: "Next in line",
-                      running: "Joining",
-                      completed: "Done",
-                      failed: "Failed",
-                    }[j.state]}
+                  {j.error ?? JOINING[j.state]}
                 </td>
               </tr>
             ))}
@@ -263,9 +259,13 @@ function SourceRow({ source: s }: { source: Source }) {
     <tr className="align-top whitespace-nowrap">
       <Named name={s.id} note={s.host} />
       <td className="text-right">
-        {s.dates ? `${s.dates.from} – ${s.dates.to}` : count(s.total)}
+        {s.dates
+          ? `${s.dates.from} – ${s.dates.to}`
+          : s.kind === "bulk"
+            ? "One file"
+            : count(s.total)}
       </td>
-      <td className="text-right">{count(s.done)}</td>
+      <td className="text-right">{s.kind === "bulk" ? null : count(s.done)}</td>
       <td>
         <div className="flex h-5 items-center">
           <Track

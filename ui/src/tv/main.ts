@@ -5,10 +5,10 @@ import "./tv.css";
 import type { History, Live, Session } from "../../shared/contract.ts";
 import { apply } from "../../shared/patch.ts";
 import {
-  finished,
   isDone,
   isMoving,
   PHASE_NAMES,
+  refused,
   standing,
   summarize,
   updateNote,
@@ -169,7 +169,7 @@ function bars(path: Element, { hours, usual }: Day) {
   );
 }
 
-type Tone = "done" | "warning" | "failed" | "quiet";
+type Tone = "done" | "warning";
 function track(e: Element, total: number, parts: [Tone, number][]) {
   parts.forEach(([tone, value], i) => {
     const part = (e.children[i] ??
@@ -330,54 +330,50 @@ function draw() {
     const mine = groups.filter((g) => g.county === county.name);
     const s = summarize(county, mine);
     const t = s.transform;
-    const all = s.expected;
+    const share = (stage: keyof typeof s.has) =>
+      s.total && s.has[stage] !== null
+        ? percent(s.through[stage], s.total)
+        : amount(s.has[stage]);
     const { health, note } = standing(county, mine);
     const [first, ...cells] = row.children;
     const [title, state] = first!.lastElementChild!.children;
-    icon(first!.firstElementChild!, health === "stopped" ? "waiting" : health);
+    icon(
+      first!.firstElementChild!,
+      health === "stopped" ? "waiting" : health === "done" ? "ok" : health,
+    );
     text(title!, county.title);
-    text(state!, withoutHosts(note ?? "Running"));
+    text(
+      state!,
+      withoutHosts(
+        note ?? (health === "done" ? "Everything transformed" : "Running"),
+      ),
+    );
     const cell = (
       k: number,
       figure: string,
       aside: string,
-      total: number,
       parts: [Tone, number][],
     ) => {
       const [b, small, u] = cells[k]!.children;
       text(b!, figure);
       text(small!, aside);
-      track(u!, total, parts);
+      track(u!, s.total ?? 0, parts);
     };
+    const bad = refused(t);
     cell(
       0,
-      s.prepareShare === null ? amount(s.prepared) : percent(s.prepareShare, 1),
+      share("prepare"),
       s.preparePerMinute ? rate(s.preparePerMinute) : "",
-      1,
-      [["done", s.prepareShare ?? 0]],
+      [["done", s.through.prepare]],
     );
-    cell(
-      1,
-      percent(finished(t), all),
-      t.perMinute ? rate(t.perMinute) : "",
-      all,
-      [
-        ["done", t.done + t.skipped],
-        ["warning", t.rejected],
-        ["failed", t.invalid + t.errored],
-        ["quiet", t.waiting + t.retrying],
-      ],
-    );
-    cell(
-      2,
-      percent(s.packed, mine.length ? all : 0),
-      s.lead ? PHASE_NAMES[s.lead.phase] : "",
-      all,
-      [["done", s.packed]],
-    );
-    cell(3, percent(s.onAtlas, mine.length ? all : 0), "", all, [
-      ["done", s.onAtlas],
+    cell(1, share("transform"), t.perMinute ? rate(t.perMinute) : "", [
+      ["done", s.through.transform - bad],
+      ["warning", bad],
     ]);
+    cell(2, share("upload"), s.lead ? PHASE_NAMES[s.lead.phase] : "", [
+      ["done", s.through.upload],
+    ]);
+    cell(3, share("publish"), "", [["done", s.through.publish]]);
     text(
       cells[4]!,
       county.etaAt ? left(county.etaAt) : isDone(county) ? "Done" : "–",

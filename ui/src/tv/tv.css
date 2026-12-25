@@ -300,12 +300,6 @@ i + i {
 .warning {
   background: var(--warning);
 }
-.failed {
-  background: var(--failed);
-}
-.quiet {
-  background: var(--quiet);
-}
 
 /* An old phone lands here as well. */
 @media (max-aspect-ratio: 1/1) {

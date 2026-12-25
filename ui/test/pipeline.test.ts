@@ -481,6 +481,27 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     [now + 30 * MINUTE, now + 30 * MINUTE],
   );
 
+  // Through all dates: a few that fail change no total, but many hide it.
+  const missing = (failedDates: number) =>
+    countyOf(
+      {
+        ...facts,
+        sources: new Map([
+          [
+            "permits",
+            {
+              ...idle,
+              failedDates,
+              progress: { cursor: "2023-12-31", pass: "initial" },
+              walk: null,
+            },
+          ],
+        ]),
+      },
+      now,
+    ).groups[1]!.transform.upstream;
+  assert.deepEqual([missing(1), missing(5)], [0, null]);
+
   // One source without an end leaves the county without one.
   const unknown = countyOf(
     { ...facts, paces: { ...facts.paces, sources: new Map() } },
@@ -715,6 +736,7 @@ test("a join that waits only for failing downloads says so", () => {
       },
       Date.now(),
     );
+    assert.deepEqual(joins[0]!.groups, ["County", "Sales History"]);
     return [health, note, joins[0]!.stuck, joins[0]!.error];
   };
   // Failed once or twice: it may work the next time.

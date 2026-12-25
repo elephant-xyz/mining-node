@@ -127,6 +127,18 @@ const left = (source: Source) =>
 const isOpen = (source: Source) =>
   !source.complete &&
   (source.dates ? source.dates.reached > source.dates.to : left(source) > 0);
+/** Some dates always fail for a while. A tenth of all walked is no accident. */
+const failsOften = ({ failed, from, reached }: NonNullable<Source["dates"]>) =>
+  failed * 10 > dayNumber(from) - dayNumber(reached) + 10;
+/**
+ * Through all dates but for a few, or only the newest ones are looked at again:
+ * what they still bring changes no total.
+ */
+const walkedWell = (source: Source) =>
+  !!source.dates &&
+  source.done > 0 &&
+  !isOpen(source) &&
+  !failsOften(source.dates);
 /** Or nobody knows how much there is. */
 const mayBring = (source: Source) =>
   isOpen(source) ||
@@ -258,6 +270,7 @@ function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
   return {
     id,
     sources: ids,
+    groups: groupsOf(facts.plan, id),
     state,
     done: row?.stored ?? 0,
     total:
@@ -270,6 +283,11 @@ function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
     error: held.error ?? row?.error ?? null,
   };
 }
+
+const groupsOf = ({ publications, transforms }: Plan, dataset: string) =>
+  Object.keys(publications).filter((name) =>
+    publications[name]!.some((t) => transforms[t]!.dataset === dataset),
+  );
 
 /** A join starts when it has every record, so one that never comes stops it. */
 function heldBy(
@@ -286,9 +304,7 @@ function heldBy(
   )
     return { stuck: null, error: null };
   const n = rest.reduce((sum, { s }) => sum + s.retrying, 0);
-  const groups = Object.entries(plan.publications).flatMap(([name, ids]) =>
-    ids.some((t) => plan.transforms[t]!.dataset === id) ? name : [],
-  );
+  const groups = groupsOf(plan, id);
   return {
     stuck: `${list(groups)} ${groups.length === 1 ? "waits" : "wait"} for ${n === 1 ? "one download that keeps" : `${n.toLocaleString("en-US")} downloads that keep`} failing`,
     error: rest
@@ -327,9 +343,11 @@ function groupOf(
         : Math.max(0, join.total - total)
       : feeds.reduce<number | null>(
           (sum, s) =>
-            sum === null || (s.total === null && !s.complete)
-              ? null
-              : sum + (s.complete ? 0 : Math.max(0, s.total! - s.done)),
+            s.complete || walkedWell(s)
+              ? sum
+              : sum === null || s.total === null
+                ? null
+                : sum + Math.max(0, s.total - s.done),
           0,
         );
     return { id: `${dataset}/${id}`, feeds, count, join, missing };
@@ -452,13 +470,7 @@ export function healthOf(
     if (facts && isChallenged(facts, s.id))
       return attention(`${nameOf(s)} wants proof that a person is there`);
     if (s.error) return attention(`Downloads from ${nameOf(s)} keep failing`);
-    // Some dates always fail for a while. A tenth of all walked is no accident.
-    if (
-      s.dates &&
-      s.pausedUntil === null &&
-      s.dates.failed * 10 >
-        dayNumber(s.dates.from) - dayNumber(s.dates.reached) + 10
-    )
+    if (s.dates && s.pausedUntil === null && failsOften(s.dates))
       return attention(
         `${s.dates.failed.toLocaleString("en-US")} dates of ${nameOf(s)} keep failing`,
       );

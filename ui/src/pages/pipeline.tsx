@@ -15,19 +15,24 @@ import { StartStop } from "@/components/county-actions";
 import { PageTransition, Title } from "@/components/shell";
 import { Spark } from "@/components/spark";
 import { HealthMark, PhaseMark, SeverityMark } from "@/components/status";
-import { Ago, Clock, Roughly, Until } from "@/components/time";
+import { Ago, Clock, Left, Roughly, Until } from "@/components/time";
 import { Track } from "@/components/track";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  finished,
+  isCapped,
   isDone,
   isMoving,
+  isWalked,
   isWorking,
+  JOINING,
+  partOf,
   PHASE_NAMES,
   refused,
+  shareOf,
   sourceShare,
   standing,
   summarize,
+  type Summary,
 } from "@/lib/county";
 import { bytes, count, percent, rate, readable, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
@@ -41,10 +46,18 @@ const NAMES: Record<Stage, string> = {
   upload: "Upload",
   publish: "Publish",
 };
+/** What the number in a column counts, after the word "records". */
+const COUNTED: Record<Stage, string> = {
+  source: "",
+  prepare: "ready",
+  transform: "done",
+  upload: "packed",
+  publish: "on Atlas",
+};
 
 // One set of columns for the heads, the counties and what opens under them.
 const COLUMNS =
-  "lg:grid-cols-[minmax(10.5rem,1.15fr)_minmax(8rem,.8fr)_minmax(10.5rem,1.15fr)_minmax(12rem,1.35fr)_minmax(9.5rem,1fr)_minmax(9.5rem,1fr)_2.75rem]";
+  "lg:grid-cols-[minmax(10.5rem,1.15fr)_minmax(8rem,.85fr)_minmax(10.5rem,1.15fr)_minmax(12rem,1.35fr)_minmax(9.5rem,1fr)_minmax(9.5rem,1fr)_2.75rem]";
 const ROW = "lg:col-span-full lg:grid lg:grid-cols-subgrid";
 const NONE: PublishGroup[] = [];
 
@@ -108,6 +121,8 @@ function Heads({
   const sources = counties.flatMap((c) => c.sources);
   const inLine = groups.filter((g) => !g.dryRun && isMoving(g)).length;
   const open = sources.filter((s) => !s.complete).length;
+  const lines = counties.map((c) => summarize(c, NONE)).filter((s) => s.read);
+  const known = lines.reduce((sum, s) => sum + s.known, 0);
   const { prepare, transform, upload, publish } = totals;
   return (
     <div
@@ -120,13 +135,20 @@ function Heads({
       <WholeNode counties={counties} />
       <Head
         stage="source"
-        figure={short(addTotals(sources))}
-        unit="known"
+        figure={
+          lines.length
+            ? atLeast(
+                known,
+                lines.length < counties.length || lines.some((s) => s.more),
+              )
+            : "–"
+        }
+        unit={<span className="lg:hidden">records</span>}
         notes={[
           open
-            ? `${open} of ${sources.length} open`
+            ? `${open} of ${sources.length} sources open`
             : sources.length
-              ? `${sources.length} sources, all done`
+              ? `${sourceCount(sources)}, all done`
               : null,
         ]}
       />
@@ -134,7 +156,10 @@ function Heads({
         stage="prepare"
         figure={rate(prepare.perMinute)}
         values={prepare.spark}
-        notes={[`${short(prepare.waiting)} waiting`, space(storage, "prepare")]}
+        notes={[
+          prepare.waiting ? `${short(prepare.waiting)} to fetch` : null,
+          space(storage, "prepare"),
+        ]}
       />
       <Head
         stage="transform"
@@ -168,8 +193,9 @@ function Heads({
   );
 }
 
-const addTotals = (sources: Source[]) =>
-  sources.reduce((sum, s) => sum + (s.total ?? s.done), 0);
+/** A plus: there will be more, and nobody can tell how many. */
+const atLeast = (known: number, more: boolean) =>
+  `${short(known)}${more ? "+" : ""}`;
 const space = (storage: Storage | undefined, stage: string) =>
   storage
     ? bytes(
@@ -195,7 +221,13 @@ function Head({
 }) {
   return (
     <div role="columnheader" className={HEAD}>
-      <div className="font-semibold">{NAMES[stage]}</div>
+      <div className="truncate font-semibold">
+        {NAMES[stage]}{" "}
+        <span className="text-xs font-normal text-muted-foreground max-lg:hidden">
+          <span className="lg:max-xl:hidden">records </span>
+          {COUNTED[stage]}
+        </span>
+      </div>
       <div className="flex items-end justify-between gap-2">
         <Figure unit={unit}>{figure}</Figure>
         {values?.some((v) => v > 0) ? <Spark values={values} /> : null}
@@ -231,7 +263,7 @@ const Figure = ({
 );
 /** A line of short facts. Each is cut on its own when there is no room. */
 const Notes = ({ children }: { children: ReactNode }) => (
-  <div className="flex h-4 items-center gap-x-3 text-xs leading-4 text-muted-foreground *:min-w-0 *:truncate">
+  <div className="flex h-4 items-center gap-x-3 lg:max-xl:gap-x-1.5 text-xs leading-4 text-muted-foreground *:min-w-0 *:truncate">
     {children}
   </div>
 );
@@ -267,10 +299,11 @@ function WholeNode({ counties }: { counties: County[] }) {
 
 // ------------------------------------------------------------------ county
 
-/** A cell stands on its stretch of the county's pipe. */
+/** One number under the head of its stage, and how far that is. */
 function Cell({
   stage,
   figure,
+  share,
   aside,
   note,
   track,
@@ -280,33 +313,237 @@ function Cell({
   /** A narrow window shows the stages only of an open county. */
   open: boolean;
   figure: ReactNode;
+  share?: string | null;
   aside?: ReactNode;
   note?: ReactNode;
-  track: ReactNode;
+  track?: ReactNode;
 }) {
   return (
     <div
       role="cell"
       className={cn(
-        "flex min-w-0 flex-col justify-end gap-1.5 max-lg:grid max-lg:grid-cols-[6rem_1fr] max-lg:gap-y-1 max-lg:py-1",
+        "min-w-0 max-lg:grid max-lg:grid-cols-[6.5rem_1fr] max-lg:py-1.5 lg:px-3 lg:py-1.5",
         !open && "max-lg:hidden",
       )}
     >
-      <span className="text-xs text-muted-foreground lg:hidden">
+      <div className="lg:hidden">
         {NAMES[stage]}
-      </span>
-      <div className="min-w-0 lg:px-3">
+        <div className="text-xs text-muted-foreground">
+          records {COUNTED[stage]}
+        </div>
+      </div>
+      <div className="min-w-0">
         <div className="flex justify-between gap-2 whitespace-nowrap">
-          <span className="truncate font-medium">{figure}</span>
+          <span className="flex min-w-0">
+            <span className="font-medium">{figure}</span>
+            {share ? (
+              <span className="ml-1.5 text-muted-foreground lg:max-xl:hidden">
+                {share}
+              </span>
+            ) : null}
+          </span>
           {aside ? (
             <span className="text-muted-foreground">{aside}</span>
           ) : null}
         </div>
         <Notes>{note}</Notes>
+        {track ? <div className="mt-1.5">{track}</div> : null}
       </div>
-      <div className="max-lg:col-start-2">{track}</div>
     </div>
   );
+}
+
+const ON_THE_WAY = STAGES.filter((stage) => stage !== "source");
+
+/** How much of all known records got through a stage. */
+function StageTrack({
+  stage,
+  of: { total, through, has, transform: t },
+}: {
+  stage: Exclude<Stage, "source">;
+  of: Summary;
+}) {
+  const bad = stage === "transform" ? refused(t) : 0;
+  return (
+    <Track
+      className="rounded-full"
+      parts={[
+        { value: through[stage] - bad, tone: "done" },
+        { value: bad, tone: "warning" },
+      ]}
+      total={total}
+      label={`${NAMES[stage]}: ${has[stage] === null ? "unknown" : count(through[stage])} of ${total ? count(total) : "an unknown number of"} records${bad ? `, ${count(bad)} of them rejected or failed` : ""}`}
+    />
+  );
+}
+
+/**
+ * The five cells of a county, and just the same of one data group. Its sources
+ * are named only for a group.
+ */
+function Stages({
+  county: { sources, joins },
+  summary: s,
+  publishing,
+  open,
+  names,
+}: {
+  county: County;
+  summary: Summary;
+  publishing: PublishGroup[];
+  open: boolean;
+  names?: string;
+}) {
+  const { read, known, through, has, transform: t, lead } = s;
+  const bad = refused(t);
+  const share = (stage: keyof typeof has) => shareOf(s, stage);
+  return (
+    <>
+      <Cell
+        open={open}
+        stage="source"
+        figure={read && (known || !s.more) ? atLeast(known, s.more) : "–"}
+        note={
+          <>
+            {names ? (
+              <span translate="no" title={names}>
+                {names}
+              </span>
+            ) : read ? (
+              <span>{sourceCount(sources)}</span>
+            ) : null}
+            {s.more ? (
+              <span className="shrink-0 lg:max-xl:hidden">More to come</span>
+            ) : null}
+          </>
+        }
+      />
+      <Cell
+        open={open}
+        stage="prepare"
+        figure={count(has.prepare)}
+        share={share("prepare")}
+        aside={
+          s.preparePerMinute && !names ? rate(s.preparePerMinute) : undefined
+        }
+        note={<Prepared of={s} sources={sources} joins={joins} />}
+        track={<StageTrack stage="prepare" of={s} />}
+      />
+      <Cell
+        open={open}
+        stage="transform"
+        figure={count(has.transform)}
+        share={share("transform")}
+        aside={t.perMinute ? rate(t.perMinute) : null}
+        note={
+          read ? (
+            <>
+              {t.waiting + t.retrying > 0 ? (
+                <span>{short(t.waiting + t.retrying)} waiting</span>
+              ) : (
+                <span>
+                  {t.upstream === 0 && !s.more ? "Done" : "Waits for records"}
+                </span>
+              )}
+              {bad > 0 ? <Refused part={bad} of={through.transform} /> : null}
+            </>
+          ) : null
+        }
+        track={<StageTrack stage="transform" of={s} />}
+      />
+      <Cell
+        open={open}
+        stage="upload"
+        figure={count(has.upload)}
+        share={share("upload")}
+        aside={
+          s.newRecords ? (
+            <>
+              +{short(s.newRecords)}
+              <span className="lg:max-xl:sr-only"> new</span>
+            </>
+          ) : null
+        }
+        note={lead ? <Phase group={lead} alone={!!names} /> : null}
+        track={<StageTrack stage="upload" of={s} />}
+      />
+      <Cell
+        open={open}
+        stage="publish"
+        figure={count(has.publish)}
+        share={share("publish")}
+        note={<Review groups={publishing} />}
+        track={<StageTrack stage="publish" of={s} />}
+      />
+    </>
+  );
+}
+
+/** The stages of a narrow window: how far each is, and what else matters. */
+function Strip({ of: s, children }: { of: Summary; children?: ReactNode }) {
+  return (
+    <div role="cell" className="pt-2 text-xs lg:hidden">
+      <div className="grid grid-cols-4 gap-x-2">
+        {ON_THE_WAY.map((stage) => (
+          <div key={stage}>
+            <StageTrack stage={stage} of={s} />
+            <div className="mt-1.5 text-muted-foreground">{NAMES[stage]}</div>
+            <div className="font-medium">
+              {s.total && s.has[stage] !== null
+                ? percent(s.through[stage], s.total)
+                : short(s.has[stage])}
+            </div>
+          </div>
+        ))}
+      </div>
+      {children ? (
+        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+          {children}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Until when nothing is downloaded. */
+const Paused = ({ source }: { source: Source }) => (
+  <>
+    {isCapped(source) ? "Daily limit" : "Paused"} until{" "}
+    <Clock at={source.pausedUntil!} />
+  </>
+);
+
+/** What the downloads wait for, or when they end. */
+function Prepared({
+  of: s,
+  sources,
+  joins,
+}: {
+  of: Summary;
+  sources: Source[];
+  joins: Join[];
+}) {
+  const failing = sources.reduce((sum, x) => sum + (x.dates?.failed ?? 0), 0);
+  const retrying = sources.reduce((sum, x) => sum + x.retrying, 0);
+  const joining = joins.find((j) => j.state === "running");
+  if (joins.some((j) => j.state === "failed"))
+    return <span className="text-warning">Joining failed</span>;
+  if (s.paused)
+    return (
+      <span>
+        <Paused source={s.paused} />
+      </span>
+    );
+  if (s.prepareDone) return <span>Done</span>;
+  if (s.prepareEtaAt) return <Left at={s.prepareEtaAt} />;
+  if (failing) return <span>{count(failing)} dates fail</span>;
+  if (retrying) return <span>{count(retrying)} retrying</span>;
+  return joining ? (
+    <span>
+      Joining
+      {joining.total ? ` ${percent(joining.done, joining.total)}` : null}
+    </span>
+  ) : null;
 }
 
 const CountyRow = memo(function CountyRow({
@@ -324,58 +561,14 @@ const CountyRow = memo(function CountyRow({
   onToggle: (opened: string) => void;
 }) {
   const s = summarize(county, publishing);
-  const t = s.transform;
-  const all = s.expected;
-  const bad = refused(t);
-  const { lead } = s;
   const { health, note } = standing(county, publishing);
   const id = `open-${county.name}`;
-  // Not while it is counted, or while it moves to a new configuration.
-  const known = county.sources.length > 0;
-  const tracks: Record<Stage, ReactNode> = {
-    source: (
-      <Track
-        className="lg:rounded-l-full"
-        parts={[
-          {
-            value: county.sources.filter((x) => x.complete || x.total).length,
-            tone: "done",
-          },
-        ]}
-        total={county.sources.length}
-        label="Sources whose records are known"
-      />
-    ),
-    prepare: (
-      <Track
-        parts={[{ value: s.prepareShare ?? 0, tone: "done" }]}
-        total={1}
-        label={`${percent(s.prepareShare ?? 0, 1)} prepared`}
-      />
-    ),
-    transform: <TransformTrack transform={t} total={all} />,
-    upload: (
-      <Track
-        parts={[{ value: s.packed, tone: "done" }]}
-        total={all}
-        label={`${percent(s.packed, all)} packed for upload`}
-      />
-    ),
-    publish: (
-      <Track
-        className="lg:rounded-r-full"
-        parts={[{ value: s.onAtlas, tone: "done" }]}
-        total={all}
-        label={`${percent(s.onAtlas, all)} published`}
-      />
-    ),
-  };
   return (
     <>
       <div
         role="row"
         className={cn(
-          "border-b bg-card max-lg:relative max-lg:px-4 max-lg:py-3 lg:h-14",
+          "border-b bg-card max-lg:relative max-lg:px-4 max-lg:py-3 lg:min-h-14",
           "has-[button[aria-expanded]:hover]:bg-muted/60",
           open && "lg:border-b-0",
           ROW,
@@ -383,7 +576,7 @@ const CountyRow = memo(function CountyRow({
       >
         <div
           role="rowheader"
-          className="flex min-w-0 items-center gap-1 max-lg:pr-14 lg:pl-1.5"
+          className="flex min-w-0 items-center gap-1 max-lg:pr-14 lg:self-start lg:py-1.5 lg:pl-1.5"
         >
           <button
             type="button"
@@ -429,10 +622,8 @@ const CountyRow = memo(function CountyRow({
             >
               {county.etaAt ? (
                 <>
-                  <span className="inline-block first-letter:uppercase">
-                    <Roughly at={county.etaAt} />
-                  </span>{" "}
-                  left{note ? " · " : null}
+                  <Left at={county.etaAt} />
+                  {note ? " · " : null}
                 </>
               ) : null}
               {note ??
@@ -442,83 +633,12 @@ const CountyRow = memo(function CountyRow({
             </div>
           </div>
         </div>
-        {open ? null : (
-          <div role="cell" className="pt-2 lg:hidden">
-            <div className="grid grid-cols-5 gap-px">
-              {STAGES.map((stage) => (
-                <Fragment key={stage}>{tracks[stage]}</Fragment>
-              ))}
-            </div>
-            <div className="mt-1.5 flex gap-4 text-xs text-muted-foreground">
-              <span>{rate(s.preparePerMinute)} prepared</span>
-              <span>{rate(t.perMinute)} transformed</span>
-            </div>
-          </div>
-        )}
-        <Cell
+        {open ? null : <Strip of={s} />}
+        <Stages
+          county={county}
+          summary={s}
+          publishing={publishing}
           open={open}
-          stage="source"
-          figure={known ? sourceCount(county.sources) : count(null)}
-          note={<span>{knownRecords(county.sources, s.total)}</span>}
-          track={tracks.source}
-        />
-        <Cell
-          open={open}
-          stage="prepare"
-          figure={count(s.prepared)}
-          aside={s.preparePerMinute ? rate(s.preparePerMinute) : null}
-          note={
-            s.pausedUntil ? (
-              <span>
-                Paused until <Clock at={s.pausedUntil} />
-              </span>
-            ) : s.prepareDone ? (
-              <span>Done</span>
-            ) : s.prepareEtaAt ? (
-              <span>
-                {percent(s.prepareShare ?? 0, 1)},{" "}
-                <Roughly at={s.prepareEtaAt} /> left
-              </span>
-            ) : s.prepareShare !== null ? (
-              <span>{percent(s.prepareShare, 1)}</span>
-            ) : null
-          }
-          track={tracks.prepare}
-        />
-        <Cell
-          open={open}
-          stage="transform"
-          figure={count(known ? finished(t) : null)}
-          aside={t.perMinute ? rate(t.perMinute) : null}
-          note={
-            known ? (
-              <>
-                <span>{short(t.waiting + t.retrying)} waiting</span>
-                {bad > 0 ? <Refused part={bad} of={finished(t)} /> : null}
-              </>
-            ) : null
-          }
-          track={tracks.transform}
-        />
-        <Cell
-          open={open}
-          stage="upload"
-          figure={
-            s.newRecords
-              ? `${count(s.newRecords)} new`
-              : lead
-                ? "Nothing new"
-                : count(null)
-          }
-          note={lead ? <Phase group={lead} /> : null}
-          track={tracks.upload}
-        />
-        <Cell
-          open={open}
-          stage="publish"
-          figure={count(lead ? s.published : null)}
-          note={<Review groups={publishing} />}
-          track={tracks.publish}
         />
         <div
           role="cell"
@@ -532,12 +652,6 @@ const CountyRow = memo(function CountyRow({
   );
 });
 
-/** A walk through dates finds its records on the way. */
-function knownRecords(sources: Source[], total: number | null) {
-  if (total !== null) return `${short(total)} records`;
-  const open = sources.filter((s) => !s.complete).length;
-  return open ? `${open} open` : sources.length ? "All done" : null;
-}
 const sourceCount = (sources: Source[]) =>
   `${sources.length} ${sources.length === 1 ? "source" : "sources"}`;
 
@@ -545,44 +659,45 @@ const sourceCount = (sources: Source[]) =>
 function Refused({ part, of }: { part: number; of: number }) {
   return (
     <span className={part / of > 0.05 ? "text-warning" : undefined}>
+      {/* The colour of that part of the bar. */}
+      <span
+        aria-hidden="true"
+        className="mr-1 inline-block h-1 w-2 rounded-full bg-warning align-middle lg:max-xl:hidden"
+      />
       {percent(part, of)} rejected
     </span>
   );
 }
 
-function TransformTrack({
-  transform: t,
-  total,
+function Phase({
+  group,
+  alone,
 }: {
-  transform: Group["transform"];
-  total: number;
+  group: PublishGroup;
+  /** Its line has the name already. */
+  alone: boolean;
 }) {
-  return (
-    <Track
-      parts={[
-        { value: t.done + t.skipped, tone: "done" },
-        { value: t.rejected, tone: "warning" },
-        { value: t.invalid + t.errored, tone: "destructive" },
-        { value: t.waiting + t.retrying, tone: "quiet" },
-      ]}
-      total={total}
-      label={`${count(t.done)} done, ${count(t.skipped)} skipped, ${count(t.rejected)} rejected, ${count(t.invalid + t.errored)} failed, ${count(t.waiting + t.retrying)} waiting, of ${count(total)}`}
-    />
-  );
-}
-
-function Phase({ group }: { group: PublishGroup }) {
   const { phase, progress } = group;
   return (
-    <span className="flex min-w-0 items-center gap-1">
+    <span
+      className="flex min-w-0 items-center gap-1"
+      title={group.error ?? group.detail ?? undefined}
+    >
       <PhaseMark phase={phase} />
       <span className="truncate">
-        {isWorking(phase)
-          ? `${PHASE_NAMES[phase]} ${group.group}`
-          : phase === "blocked" || phase === "failed"
-            ? `${group.group} ${phase}`
-            : PHASE_NAMES[phase]}
+        {alone
+          ? PHASE_NAMES[phase]
+          : isWorking(phase)
+            ? `${PHASE_NAMES[phase]} ${group.group}`
+            : phase === "blocked" || phase === "failed"
+              ? `${group.group} ${phase}`
+              : PHASE_NAMES[phase]}
         {progress ? ` ${percent(progress.done, progress.total)}` : null}
+        {alone && phase === "waiting" && group.nextAt ? (
+          <>
+            , next in <Until at={group.nextAt} />
+          </>
+        ) : null}
       </span>
     </span>
   );
@@ -591,6 +706,17 @@ function Phase({ group }: { group: PublishGroup }) {
 function Review({ groups }: { groups: PublishGroup[] }) {
   const open = groups.filter((g) => g.pr);
   const last = Math.max(0, ...groups.map((g) => g.last?.at ?? 0));
+  if (groups.length === 1 && open[0]?.pr)
+    return (
+      <a
+        href={open[0].pr.url}
+        target="_blank"
+        rel="noreferrer"
+        className="underline underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:text-foreground"
+      >
+        #{open[0].pr.number} in review
+      </a>
+    );
   if (open.length) return <span>{open.length} in review</span>;
   if (groups.length && groups.every((g) => g.dryRun))
     return <span>Dry run</span>;
@@ -598,14 +724,17 @@ function Review({ groups }: { groups: PublishGroup[] }) {
     <span>
       Last <Clock at={last} />
     </span>
+  ) : groups.length ? (
+    <span>Never published</span>
   ) : null;
 }
 
 // ----------------------------------------------------------- inside a county
 
 /**
- * Sources stand under the left columns and data groups under the right ones,
- * because one source can feed several groups.
+ * Each data group is one line through the same stages as its county. The
+ * sources have a list of their own below, because one can feed several groups:
+ * side by side they would look like pairs.
  */
 function Inside({
   id,
@@ -616,251 +745,240 @@ function Inside({
   county: County;
   publishing: PublishGroup[];
 }) {
+  // A file that is only taken apart into its records is one line with them.
+  const opened = new Map(
+    county.sources.flatMap((s) => {
+      const joins = county.joins.filter((j) => j.sources.includes(s.id));
+      return s.kind === "bulk" &&
+        joins.length === 1 &&
+        joins[0]!.sources.length === 1
+        ? [[s.id, joins[0]!]]
+        : [];
+    }),
+  );
+  return (
+    <div id={id} role="rowgroup" className={cn("border-b bg-background", ROW)}>
+      {county.groups.map((g) => (
+        <GroupRow
+          key={g.key}
+          county={partOf(county, g)}
+          group={g}
+          publishing={publishing.filter((p) => p.group === g.name)}
+        />
+      ))}
+      <div role="row" className="lg:col-span-full">
+        <div role="cell" aria-colspan={7} className="px-4 pt-3 pb-4 lg:pl-11">
+          <h2 className="font-semibold">Sources of {county.title}</h2>
+          <ul className="mt-1 lg:grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.1fr)_minmax(0,1.9fr)_minmax(0,1.2fr)] lg:gap-x-6">
+            {county.sources.map((s) => (
+              <SourceLine
+                key={s.id}
+                source={s}
+                join={opened.get(s.id)}
+                groups={county.groups.filter((g) => g.sources.includes(s.id))}
+              />
+            ))}
+            {county.joins
+              .filter((j) => !opened.has(j.sources[0]!))
+              .map((j) => (
+                <JoinLine key={j.id} join={j} />
+              ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GroupRow({
+  county,
+  group,
+  publishing,
+}: {
+  county: County;
+  group: Group;
+  publishing: PublishGroup[];
+}) {
+  const { etaAt } = group.transform;
+  const s = summarize(county, publishing);
+  const bad = refused(s.transform);
+  const error = publishing[0]?.error;
   return (
     <div
-      id={id}
       role="row"
-      className={cn("border-b bg-background max-lg:px-4 max-lg:pb-4", ROW)}
+      className={cn("max-lg:border-b max-lg:px-4 max-lg:py-3", ROW)}
     >
-      <div
-        role="cell"
-        className="lg:col-span-3 lg:grid lg:grid-cols-subgrid lg:content-start lg:py-2"
-      >
-        {county.sources.map((s) => (
-          <SourceLine key={s.id} source={s} />
-        ))}
-        {county.joins.map((j) => (
-          <JoinLine key={j.id} join={j} />
-        ))}
+      <div role="rowheader" className="min-w-0 max-lg:pb-1 lg:py-1.5 lg:pl-11">
+        <div className="truncate font-medium">{group.name}</div>
+        <div
+          className={cn(
+            "truncate text-xs text-muted-foreground",
+            error && ERROR,
+          )}
+          title={error ?? undefined}
+        >
+          {error ? readable(error) : etaAt ? <Left at={etaAt} /> : null}
+        </div>
       </div>
-      <div
-        role="cell"
-        className="lg:col-span-3 lg:grid lg:grid-cols-subgrid lg:content-start lg:py-2"
-      >
-        {county.groups.map((g) => (
-          <GroupLine
-            key={g.key}
-            group={g}
-            publishing={publishing.find((p) => p.group === g.name)}
-          />
-        ))}
-      </div>
+      <Strip of={s}>
+        {group.sources.length ? (
+          <span translate="no">From {group.sources.join(", ")}</span>
+        ) : null}
+        {s.lead && s.lead.phase !== "review" ? (
+          <Phase group={s.lead} alone />
+        ) : null}
+        <Review groups={publishing} />
+        {bad > 0 ? <Refused part={bad} of={s.through.transform} /> : null}
+      </Strip>
+      <Stages
+        open={false}
+        county={county}
+        summary={s}
+        publishing={publishing}
+        names={group.sources.join(", ")}
+      />
     </div>
   );
 }
 
 // A finger cannot ask for the title, so there the whole error is shown.
 const ERROR =
-  "text-warning pointer-coarse:break-words pointer-coarse:whitespace-normal";
-const LINE = "py-1.5 lg:col-span-full lg:grid lg:grid-cols-subgrid";
+  "text-warning pointer-coarse:line-clamp-4 pointer-coarse:break-words pointer-coarse:whitespace-normal";
 
-/** On a narrow window the stage is named here, for there are no columns. */
-const Part = ({ stage, children }: { stage: Stage; children: ReactNode }) => (
-  <div className="min-w-0 max-lg:grid max-lg:grid-cols-[6rem_1fr] max-lg:gap-x-1.5 max-lg:py-0.5 lg:px-3">
-    <span className="text-xs leading-5 text-muted-foreground lg:hidden">
-      {NAMES[stage]}
-    </span>
-    <div className="min-w-0">{children}</div>
-  </div>
-);
-
-function SourceLine({ source: s }: { source: Source }) {
-  const share = sourceShare(s);
+/** One line of the list: what it is, how much it has, how it goes, who needs it. */
+function Feed({
+  name,
+  from,
+  amount,
+  share,
+  state,
+  error,
+  groups,
+}: {
+  name: string;
+  from: string | null;
+  amount: string;
+  /** 0 to 1, or null when nobody knows the end. */
+  share: number | null;
+  state: ReactNode;
+  error: string | null;
+  groups: string[];
+}) {
   return (
-    <div className={LINE}>
-      <div className="min-w-0 lg:pl-11">
-        <div className="truncate font-medium" translate="no">
-          {s.id}
-        </div>
-        <div className="truncate text-xs text-muted-foreground" translate="no">
-          {s.host}
-        </div>
+    <li className="py-1.5 max-lg:flex max-lg:flex-wrap max-lg:gap-x-4 max-lg:gap-y-0.5 max-lg:border-t max-lg:py-2.5 max-lg:first:border-t-0 lg:col-span-full lg:grid lg:grid-cols-subgrid">
+      <div className="truncate max-lg:basis-full" translate="no">
+        <span className="font-medium">{name}</span>{" "}
+        <span className="text-xs text-muted-foreground">{from}</span>
       </div>
-      <Part stage="source">
-        <div className="truncate">
-          {s.dates ? (
-            <>
-              <span className="lg:max-xl:hidden">Back to </span>
-              {s.dates.reached}
-            </>
-          ) : (
-            `${short(s.total)} ${s.total === 1 ? "record" : "records"}`
-          )}
-        </div>
-        <div className="truncate text-xs text-muted-foreground">
-          {s.dates?.failed ? (
-            <span className="text-warning">
-              {count(s.dates.failed)} dates fail
-            </span>
-          ) : (
-            { list: "List", dates: `until ${s.dates?.to}`, bulk: "One file" }[
-              s.kind
-            ]
-          )}
-        </div>
-      </Part>
-      <Part stage="prepare">
-        <div className="flex justify-between gap-2 whitespace-nowrap">
-          <span>{count(s.done)}</span>
-          {s.perMinute ? (
-            <span className="text-muted-foreground">{rate(s.perMinute)}</span>
-          ) : null}
-        </div>
-        <div
+      <div className="truncate">{amount}</div>
+      <div className="flex min-w-0 items-center gap-3">
+        <Track
+          className="w-16 shrink-0 rounded-full max-md:hidden"
+          parts={[{ value: share ?? 0, tone: "done" }]}
+          total={1}
+          label={share === null ? "Unknown" : percent(share, 1)}
+        />
+        <span
           className={cn(
-            "truncate text-xs text-muted-foreground",
-            s.error && !s.pausedUntil && ERROR,
+            "truncate text-muted-foreground max-lg:whitespace-normal",
+            error && ERROR,
           )}
-          title={s.error ?? undefined}
+          title={error ?? undefined}
         >
-          {s.pausedUntil ? (
-            <>
-              Paused until <Clock at={s.pausedUntil} />
-            </>
-          ) : s.error ? (
-            s.error
-          ) : s.complete ? (
-            "Done"
-          ) : (
-            <>
-              {share === null ? null : percent(share, 1)}
-              {s.etaAt ? (
-                <>
-                  , <Roughly at={s.etaAt} /> left
-                </>
-              ) : null}
-              {s.retrying ? ` · ${short(s.retrying)} retrying` : null}
-            </>
-          )}
-        </div>
-      </Part>
-    </div>
+          {state}
+        </span>
+      </div>
+      <div
+        className="truncate text-muted-foreground max-lg:basis-full"
+        title={groups.join(", ")}
+      >
+        {groups.length ? `For ${groups.join(", ")}` : null}
+      </div>
+    </li>
   );
 }
+
+function SourceLine({
+  source: s,
+  join,
+  groups,
+}: {
+  source: Source;
+  /** What takes its one file apart. */
+  join: Join | undefined;
+  groups: Group[];
+}) {
+  const share = join && s.complete ? joinShare(join) : sourceShare(s);
+  const failing = s.dates?.failed
+    ? `${count(s.dates.failed)} dates fail`
+    : null;
+  const error = s.error ?? join?.error ?? null;
+  const facts: ReactNode[] = [
+    error,
+    s.pausedUntil ? (
+      <>
+        <Paused source={s} />
+        {error || isCapped(s) ? null : ", the site asked us to slow down"}
+      </>
+    ) : error ? null : s.complete ? (
+      join ? (
+        JOINING[join.state]
+      ) : (
+        "Done"
+      )
+    ) : s.etaAt ? (
+      <Left at={s.etaAt} />
+    ) : null,
+    failing,
+    share !== null && share < 1 ? percent(share, 1) : null,
+    s.perMinute ? rate(s.perMinute) : null,
+    s.dates && !isWalked(s)
+      ? `At ${s.dates.reached}, going back to ${s.dates.to}`
+      : null,
+    s.retrying ? `${short(s.retrying)} retrying` : null,
+  ].filter(Boolean);
+  return (
+    <Feed
+      name={s.id}
+      from={s.host}
+      amount={
+        s.kind === "bulk"
+          ? `One file${join ? `, ${joined(join)}` : ""}`
+          : s.total !== null && !s.complete
+            ? `${count(s.done)} of ${count(s.total)} downloads`
+            : `${count(s.done)} downloads`
+      }
+      share={share}
+      error={error ?? (s.pausedUntil ? null : failing)}
+      state={facts.map((fact, i) => (
+        <Fragment key={i}>
+          {i ? " · " : null}
+          {fact}
+        </Fragment>
+      ))}
+      groups={groups.map((g) => g.name)}
+    />
+  );
+}
+
+const joinShare = ({ state, done, total }: Join) =>
+  state === "completed" ? 1 : total ? done / total : null;
+const joined = ({ state, done, total }: Join) =>
+  total !== null && state !== "completed"
+    ? `${count(done)} of ${count(total)} records`
+    : `${count(done)} records`;
 
 function JoinLine({ join: j }: { join: Join }) {
-  const state = {
-    waiting: "Waits for its sources",
-    ready: "Next in line",
-    running: "Joining",
-    completed: "Done",
-    failed: "Failed",
-  }[j.state];
   return (
-    <div className={LINE}>
-      <div className="min-w-0 lg:col-span-2 lg:pl-11">
-        <div className="truncate font-medium" translate="no">
-          {j.id}
-        </div>
-        <div className="truncate text-xs text-muted-foreground" translate="no">
-          Joins {j.sources.join(", ")}
-        </div>
-      </div>
-      <Part stage="prepare">
-        <div>{count(j.done)}</div>
-        <div
-          className={cn(
-            "truncate text-xs text-muted-foreground",
-            j.error && ERROR,
-          )}
-          title={j.error ?? undefined}
-        >
-          {j.state === "running" && j.total
-            ? `${state} ${percent(j.done, j.total)}`
-            : (j.error ?? state)}
-        </div>
-      </Part>
-    </div>
-  );
-}
-
-function GroupLine({
-  group: g,
-  publishing: p,
-}: {
-  group: Group;
-  publishing: PublishGroup | undefined;
-}) {
-  const t = g.transform;
-  const bad = refused(t);
-  return (
-    <div className={LINE}>
-      <div className="font-medium lg:hidden">{g.name}</div>
-      <Part stage="transform">
-        <div className="flex justify-between gap-2 whitespace-nowrap">
-          <span className="truncate font-medium max-lg:hidden">{g.name}</span>
-          <span>{count(finished(t))}</span>
-        </div>
-        <div className="flex justify-between gap-2 truncate text-xs text-muted-foreground">
-          <span className="truncate">
-            {t.waiting + t.retrying > 0
-              ? `${short(t.waiting + t.retrying)} waiting`
-              : t.upstream
-                ? "Waits for records"
-                : "Done"}
-            {bad > 0 ? (
-              <>
-                {" · "}
-                <Refused part={bad} of={finished(t)} />
-              </>
-            ) : null}
-          </span>
-          {t.perMinute ? <span>{rate(t.perMinute)}</span> : null}
-        </div>
-      </Part>
-      <Part stage="upload">
-        <div className="truncate">
-          {p?.newRecords ? `${count(p.newRecords)} new` : "Nothing new"}
-        </div>
-        {p ? (
-          <div
-            className="flex items-center gap-1 truncate text-xs text-muted-foreground"
-            title={p.error ?? p.detail ?? undefined}
-          >
-            <PhaseMark phase={p.phase} />
-            <span className="truncate">
-              {PHASE_NAMES[p.phase]}
-              {p.progress
-                ? ` ${percent(p.progress.done, p.progress.total)}`
-                : null}
-              {p.phase === "waiting" && p.nextAt ? (
-                <>
-                  , next in <Until at={p.nextAt} />
-                </>
-              ) : null}
-            </span>
-          </div>
-        ) : null}
-        {p?.error ? (
-          <div
-            className={cn("hidden text-xs pointer-coarse:line-clamp-3", ERROR)}
-          >
-            {readable(p.error)}
-          </div>
-        ) : null}
-      </Part>
-      <Part stage="publish">
-        <div>{count(p?.published)}</div>
-        <div className="truncate text-xs text-muted-foreground">
-          {p?.pr ? (
-            <a
-              href={p.pr.url}
-              target="_blank"
-              rel="noreferrer"
-              className="underline underline-offset-3 hover:text-foreground"
-            >
-              #{p.pr.number} in review
-            </a>
-          ) : p?.dryRun ? (
-            "Dry run"
-          ) : p?.last ? (
-            <Clock at={p.last.at} />
-          ) : p ? (
-            "Never published"
-          ) : null}
-        </div>
-      </Part>
-    </div>
+    <Feed
+      name={j.id}
+      from={`Joined from ${j.sources.join(", ")}`}
+      amount={joined(j)}
+      share={joinShare(j)}
+      error={j.error}
+      state={j.error ?? JOINING[j.state]}
+      groups={j.groups}
+    />
   );
 }
 

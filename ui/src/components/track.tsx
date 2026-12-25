@@ -1,17 +1,10 @@
 import { cn } from "@/lib/utils";
 
-export type Tone = "done" | "quiet" | "warning" | "destructive" | "info";
-const TONES: Record<Tone, string> = {
-  done: "bg-primary",
-  quiet: "bg-input/60",
-  warning: "bg-warning",
-  destructive: "bg-destructive",
-  info: "bg-info",
-};
+const TONES = { done: "bg-primary", warning: "bg-warning" };
 
 /**
- * A stretch of pipe: green is behind us, grey (quiet) waits right here, and the
- * ground is what is still to come. A part that exists is always visible, however small.
+ * Green is behind us, amber was rejected or failed, and the ground is what is
+ * still to come. A part that exists is always visible, however small.
  */
 export function Track({
   parts,
@@ -19,7 +12,7 @@ export function Track({
   label,
   className,
 }: {
-  parts: { value: number; tone: Tone }[];
+  parts: { value: number; tone: keyof typeof TONES }[];
   /** Null or 0: nothing is known about the end, so the track stays empty. */
   total: number | null;
   label: string;

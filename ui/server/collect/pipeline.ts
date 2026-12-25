@@ -519,9 +519,9 @@ const collect = Effect.gen(function* () {
     };
   });
 
-  /** Sixty full minutes, oldest first. */
+  /** Sixty full minutes, oldest first. One not yet written would look empty. */
   const perMinute = (points: Iterable<{ at: number; value: number }>) => {
-    const from = minuteOf(Date.now()) - HOUR;
+    const from = minuteOf(writtenAt || Date.now()) - HOUR;
     const spark: number[] = Array(60).fill(0);
     for (const { at, value } of points) {
       const i = (at - from) / MINUTE;
